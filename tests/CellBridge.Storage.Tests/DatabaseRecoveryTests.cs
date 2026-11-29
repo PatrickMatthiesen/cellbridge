@@ -414,7 +414,8 @@ public sealed class DatabaseRecoveryTests
             Assert.Equal(id, container.GetProperty("Id").GetString());
             var config = container.GetProperty("Config");
             Assert.Equal(marker, config.GetProperty("Labels").GetProperty("cellbridge.recovery").GetString());
-            Assert.Contains(config.GetProperty("Image").GetString(), new[] { "postgres:18.3", "docker.io/library/postgres:18.3" });
+            var image = $"postgres:{DatabaseRecoveryFixture.PostgreSqlImageTag}";
+            Assert.Contains(config.GetProperty("Image").GetString(), new[] { image, $"docker.io/library/{image}" });
             var env = config.GetProperty("Env").EnumerateArray().Select(e => e.GetString()).ToArray();
             Assert.True(env.Contains("CELLBRIDGE_RECOVERY_RUN=" + marker), "Container run marker does not match.");
             Assert.True(env.Contains("PGDATA=/cellbridge-recovery-data/" + marker), "Container PGDATA is not disposable.");

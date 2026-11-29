@@ -42,9 +42,9 @@ The repository selects the .NET 11 SDK pinned in `global.json`, currently
 Retain `dotnet --info`, the environment report and test results for each
 qualification run.
 
-The PostgreSQL EF provider is `11.0.0-rc.3` and requires EF Core
-`11.0.0-rc.3.26522.148` exactly. Keep the EF Core packages and Identity EF
-integration on that version until a compatible PostgreSQL provider is available.
+The PostgreSQL EF provider, EF Core packages and Identity EF integration use
+`11.0.0`. Upgrade them together and verify that the PostgreSQL provider supports
+the selected EF Core version.
 
 ## Limits and recovery
 

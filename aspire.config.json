@@ -3,7 +3,7 @@
     "path": "src/CellBridge.AppHost/CellBridge.AppHost.csproj"
   },
   "sdk": {
-    "version": "17.1.0-preview.1.26566.9"
+    "version": "17.1.0-preview.1.26579.2"
   },
   "channel": "daily"
 }

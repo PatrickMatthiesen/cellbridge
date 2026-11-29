@@ -8,6 +8,8 @@ namespace CellBridge.Storage.Tests;
 
 public sealed class DatabaseRecoveryFixture : IAsyncLifetime
 {
+    internal const string PostgreSqlImageTag = "18.6";
+
     private DistributedApplication? application;
     private IDistributedApplicationTestingBuilder? testingBuilder;
     private readonly string marker = Guid.NewGuid().ToString("N");
@@ -26,6 +28,7 @@ public sealed class DatabaseRecoveryFixture : IAsyncLifetime
         // The fault tests restart this exact container. PGDATA uses its writable
         // layer, and the ownership checks below limit cleanup to this run.
         builder.CreateResourceBuilder<PostgresServerResource>("storage")
+            .WithImageTag(PostgreSqlImageTag)
             .WithContainerName($"cellbridge-recovery-{marker}")
             .WithLifetime(ContainerLifetime.Persistent)
             .WithEnvironment("PGDATA", $"/cellbridge-recovery-data/{marker}")

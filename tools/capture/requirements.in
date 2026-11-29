@@ -1,6 +1,5 @@
-# The latest published release 12.2.3 excludes patched dependencies.
-# Pin the upstream source commit until a compatible stable release is published.
-mitmproxy @ https://github.com/mitmproxy/mitmproxy/archive/5253dcbd1d8f0522de097bfe56918fe12a0f267a.tar.gz
+# The launcher verifies the PyPI wheel URL and SHA-256 from the lock.
+mitmproxy @ https://files.pythonhosted.org/packages/a7/b2/886992a28a7bf86e47691d7a33e26eba370ee71d89b77d3128412910a33e/mitmproxy-12.3.1-py3-none-any.whl
 cryptography==50.0.2
 h2==4.4.1
 tornado==6.5.10
