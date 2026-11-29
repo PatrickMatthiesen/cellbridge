@@ -1,6 +1,6 @@
 # Capture Word and SharePoint traffic
 
-The kit uses a pinned mitmproxy source revision to record Office traffic for
+The kit uses a pinned mitmproxy release to record Office traffic for
 comparison with SharePoint. It streams HTTP application bodies unchanged, records WebSocket
 application messages and provides offline validation and SOAP/MTOM extraction.
 
@@ -21,21 +21,15 @@ Copy the `tools/capture` source directory to another client and run setup there.
 Virtual environments, captures and generated certificate authorities stay local.
 Setup does not alter proxy settings or certificate trust.
 
-The current pin is upstream commit
-`5253dcbd1d8f0522de097bfe56918fe12a0f267a`, version `13.0.0.dev0`.
-The published `12.2.3` release excludes patched transitive dependencies through
-its version bounds. The source revision accepts the patched graph without
-package metadata overrides. `requirements.txt` and `requirements-dev.txt` lock
-source/dependency versions and hashes for Python 3.12 or newer on Linux and
-Windows. Install with `--require-hashes`. The launcher verifies the engine's
-source URL and archive hash. Input requirements live in the matching `.in`
-files; regenerate and test both platforms when changing the pins.
+The kit pins the mitmproxy 12.3.1 wheel from PyPI. The launcher checks the
+installed version, wheel URL and SHA-256 in the installation metadata.
+`requirements.txt` and `requirements-dev.txt` lock package versions and hashes
+for Python 3.12 or newer on Linux and Windows. Install with `--require-hashes`.
+Input requirements live in the matching `.in` files. Regenerate the locks and
+test both platforms when changing the pins.
 
-This is an unreleased transport engine. Package advisory tools do not match its
-source version against PyPI advisories. The isolated source-build backend is
-selected by upstream's build configuration. Local process tests cover forwarding
-and evidence recording, but a dependency update still needs live Office capture
-validation before replacing an established reference setup.
+Local process tests cover forwarding and evidence recording. Validate dependency
+updates with live Office capture before replacing an established reference setup.
 
 ## Capture the CellBridge server
 
@@ -446,6 +440,6 @@ References: [Aspire certificates](https://aspire.dev/app-host/certificate-config
 [options](https://docs.mitmproxy.org/stable/concepts/options/) and
 [certificates](https://docs.mitmproxy.org/stable/concepts/certificates/).
 WebSocket behavior follows the pinned engine's
-[relay hooks](https://github.com/mitmproxy/mitmproxy/blob/5253dcbd1d8f0522de097bfe56918fe12a0f267a/mitmproxy/proxy/layers/websocket.py)
-and [message model](https://github.com/mitmproxy/mitmproxy/blob/5253dcbd1d8f0522de097bfe56918fe12a0f267a/mitmproxy/websocket.py),
+[relay hooks](https://github.com/mitmproxy/mitmproxy/blob/v12.3.1/mitmproxy/proxy/layers/websocket.py)
+and [message model](https://github.com/mitmproxy/mitmproxy/blob/v12.3.1/mitmproxy/websocket.py),
 with [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455) as the transport reference.

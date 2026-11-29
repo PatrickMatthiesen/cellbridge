@@ -18,9 +18,9 @@ from uuid import uuid4
 from private_files import private_directory, private_write
 
 ROOT = Path(__file__).resolve().parent
-MITMPROXY_VERSION = "13.0.0.dev0"
-MITMPROXY_SOURCE_URL = "https://github.com/mitmproxy/mitmproxy/archive/5253dcbd1d8f0522de097bfe56918fe12a0f267a.tar.gz"
-MITMPROXY_SOURCE_HASH = "1060a52f22a3e9097767c49fe9f72b6efb072fdbe87c87fc83ab62c0047f7748"
+MITMPROXY_VERSION = "12.3.1"
+MITMPROXY_SOURCE_URL = "https://files.pythonhosted.org/packages/a7/b2/886992a28a7bf86e47691d7a33e26eba370ee71d89b77d3128412910a33e/mitmproxy-12.3.1-py3-none-any.whl"
+MITMPROXY_SOURCE_HASH = "87afb808ac8d55383dbe6aa30eadeb0fedaeffd26210e7e23c25c9cd43bdb36a"
 
 
 def positive_int(value: str) -> int:
@@ -144,7 +144,10 @@ def main() -> int:
         if source.get("url") != MITMPROXY_SOURCE_URL or hashes.get("sha256") != MITMPROXY_SOURCE_HASH:
             raise ValueError()
     except (TypeError, ValueError):
-        parser.error("requires the hash-verified mitmproxy source from requirements.txt; run setup.ps1")
+        parser.error(
+            "requires the hash-verified mitmproxy source from requirements.txt. "
+            "Run setup.ps1 to install the PyPI wheel."
+        )
 
     output_root = args.output_root.resolve()
     private_directory(output_root)
