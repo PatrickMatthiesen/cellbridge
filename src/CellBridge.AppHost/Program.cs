@@ -19,6 +19,7 @@ else Directory.CreateDirectory(temporaryDirectory,
 // Keep the existing development database when changing AppHost project paths.
 // Concurrent checkouts can select their own volume; tests remove this mount.
 var postgres = builder.AddPostgres("storage")
+    .WithImageTag("18.7")
     .WithDataVolume(builder.Configuration["Parameters:StorageVolume"] ?? "cellbridge-storage-data");
 var database = postgres.AddDatabase("cellbridge");
 var initialization = builder.AddDotnetProject("storage-init", "../../tools/CellBridge.Storage.Setup/CellBridge.Storage.Setup.csproj")
