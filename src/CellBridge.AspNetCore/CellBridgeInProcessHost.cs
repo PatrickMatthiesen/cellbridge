@@ -181,7 +181,10 @@ public sealed partial class CellBridgeInProcessHost
             // Use the wire model for execution. XML attributes and binary sizes are normalized by the
             // same codec as the HTTP transport. Keep the original binary memories to avoid a full body copy.
             contentType = mtom?.ContentType ?? request.SoapContentType;
+            // Only the trusted in-process caller can bind an application revision.
+            var expectedPackage = request.ExpectedPackage;
             request = CellStorageRequestParser.Parse(envelope);
+            request.ExpectedPackage = expectedPackage;
             if (parts is not null)
             {
                 var attachments = parts.Select((content, index) => (content, id: "cid:" + MtomResponseMessage.ContentId(index + 1)))

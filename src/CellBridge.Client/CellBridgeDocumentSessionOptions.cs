@@ -1,3 +1,5 @@
+using CellBridge.Storage.Abstractions;
+
 namespace CellBridge.Client;
 
 public enum CellBridgeDocumentSessionMode
@@ -20,6 +22,9 @@ public sealed class CellBridgeDocumentSessionOptions
     public int MaxPackageBytes { get; init; } = 128 * 1024 * 1024;
     /// <summary>Maximum serialized size of the graphs retained by one session.</summary>
     public long MaxGraphBytes { get; init; } = 512L * 1024 * 1024;
+
+    // The host serializes reuse and owns release. A one-shot session never resends an ambiguous proposal.
+    internal (Guid ParticipantId, DocumentPackage ExpectedPackage)? HostManagedCommit { get; init; }
 }
 
 public sealed record CellBridgeDocumentSnapshot(string Revision, byte[] Package);

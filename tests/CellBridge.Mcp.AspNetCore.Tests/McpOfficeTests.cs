@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.Tests;
+using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using A = DocumentFormat.OpenXml.Drawing;
 using P = DocumentFormat.OpenXml.Presentation;
@@ -79,7 +80,7 @@ public sealed class McpOfficeTests
         var appended = await SuccessAsync(mcp, "append_word_paragraph",
             new { documentHandle, text = "Appendix", baseRevision = Revision(inserted), operationId = "append" });
         AssertWriteStatus(appended, "Success");
-        var commentArgs = new { documentHandle, target = new { index = 2 }, text = "Reviewed", author = "Reviewer",
+        var commentArgs = new { documentHandle, target = new { index = 2 }, text = "Reviewed",
             initials = "R", baseRevision = Revision(appended), operationId = "comment" };
         var commented = await SuccessAsync(mcp, "add_word_comment", commentArgs);
         AssertWriteStatus(commented, "Success");
@@ -94,9 +95,132 @@ public sealed class McpOfficeTests
         var mainPart = saved.MainDocumentPart!;
         Assert.Equal(new[] { "Agenda", "Approved", "Appendix" },
             mainPart.Document!.Body!.Elements<W.Paragraph>().Select(paragraph => paragraph.InnerText));
-        Assert.Equal("Reviewed", Assert.Single(mainPart.WordprocessingCommentsPart!.Comments!.Elements<W.Comment>()).InnerText);
+        var comment = Assert.Single(mainPart.WordprocessingCommentsPart!.Comments!.Elements<W.Comment>());
+        Assert.Equal("Reviewed", comment.InnerText);
+        Assert.Equal(McpTestHost.Owner.Identity.DisplayName, comment.Author?.Value);
         Assert.True((await SuccessAsync(mcp, "close_word_document", new { documentHandle })).GetProperty("closed").GetBoolean());
         await AssertReleasedAsync(host, document.ResourceId);
+    }
+
+    [Fact]
+    public async Task WordReviewUsesBoundRevisionAndBodyBlockAndRejectsStaleTargets()
+    {
+        await using var host = await McpTestHost.StartAsync(configure: options => options.MaxReadCells = 1);
+        var document = await host.CreateOfficeDocumentAsync(WordPath, WordReviewPackage());
+        using var http = host.CreateHttp("owner");
+        var mcp = new McpHttpSession(http);
+        var otherSession = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+        await otherSession.InitializeAsync();
+
+        var opened = await SuccessAsync(mcp, "open_word_document", new { resourceId = document.ResourceId });
+        var documentHandle = opened.GetProperty("documentHandle").GetString();
+        var otherOpened = await SuccessAsync(otherSession, "open_word_document", new { resourceId = document.ResourceId });
+        var otherHandle = otherOpened.GetProperty("documentHandle").GetString();
+        var first = await SuccessAsync(mcp, "list_word_revisions", new { documentHandle });
+        var baseRevision = Revision(first);
+        Assert.Equal(Revision(opened), baseRevision);
+        var insertion = Assert.Single(first.GetProperty("revisions").EnumerateArray());
+        Assert.Equal("insert", insertion.GetProperty("kind").GetString());
+        Assert.Equal(" inserted", Text(insertion));
+        Assert.Equal("Reviewer", insertion.GetProperty("author").GetString());
+        Assert.Equal(new DateTimeOffset(2026, 12, 12, 12, 0, 0, TimeSpan.Zero), insertion.GetProperty("date").GetDateTimeOffset());
+        Assert.True(insertion.GetProperty("canReview").GetBoolean());
+        var source = insertion.GetProperty("source").GetInt32();
+        Assert.Equal(2, source);
+        var id = insertion.GetProperty("id").GetString();
+        var second = await SuccessAsync(mcp, "list_word_revisions",
+            new { documentHandle, startIndex = first.GetProperty("nextIndex").GetInt32(), maxRevisions = 1 });
+        var deletion = Assert.Single(second.GetProperty("revisions").EnumerateArray());
+        Assert.Equal("delete", deletion.GetProperty("kind").GetString());
+        Assert.False(second.TryGetProperty("nextIndex", out var nextIndex) && nextIndex.ValueKind == JsonValueKind.Number);
+        Assert.Equal(baseRevision, Revision(second));
+        await ErrorAsync(mcp, "list_word_revisions", new { documentHandle, startIndex = -1 });
+        await ErrorAsync(mcp, "list_word_revisions", new { documentHandle, maxRevisions = 2 });
+        await ErrorAsync(otherSession, "list_word_revisions", new { documentHandle });
+
+        const string accept = "accept_word_revision";
+        const string reject = "reject_word_revision";
+        var args = new { documentHandle, source, id, baseRevision, operationId = "accept" };
+        var foreign = await SuccessAsync(mcp, accept,
+            new { documentHandle, source, id, baseRevision = Revision(otherOpened), operationId = "foreign" });
+        AssertWriteStatus(foreign, "BaseRevisionUnavailable");
+        var wrongSource = await SuccessAsync(mcp, accept,
+            new { documentHandle, source = source - 1, id, baseRevision, operationId = "table" });
+        AssertWriteStatus(wrongSource, "Conflict");
+        var accepted = await SuccessAsync(mcp, accept, args);
+        AssertWriteStatus(accepted, "Success");
+        Assert.Contains("different tool or arguments", await ErrorAsync(mcp, reject, args));
+
+        var deletionId = deletion.GetProperty("id").GetString();
+        var deletionSource = deletion.GetProperty("source").GetInt32();
+        var stale = await SuccessAsync(otherSession, reject, new
+        {
+            documentHandle = otherHandle, source = deletionSource, id = deletionId,
+            baseRevision = Revision(otherOpened), operationId = "stale",
+        });
+        AssertWriteStatus(stale, "Conflict");
+
+        var current = await SuccessAsync(mcp, "list_word_revisions", new { documentHandle });
+        Assert.Equal(Revision(accepted), Revision(current));
+        var remaining = Assert.Single(current.GetProperty("revisions").EnumerateArray());
+        Assert.Equal(deletionId, remaining.GetProperty("id").GetString());
+        var rejected = await SuccessAsync(mcp, reject,
+            new { documentHandle, source = deletionSource, id = deletionId, baseRevision = Revision(current), operationId = "reject" });
+        AssertWriteStatus(rejected, "Success");
+        var reviewed = await SuccessAsync(mcp, "list_word_revisions", new { documentHandle });
+        Assert.Empty(reviewed.GetProperty("revisions").EnumerateArray());
+        Assert.Equal(Revision(rejected), Revision(reviewed));
+        Assert.True(JsonElement.DeepEquals(accepted, await SuccessAsync(mcp, accept, args)));
+
+        using var saved = WordprocessingDocument.Open(new MemoryStream(await http.GetByteArrayAsync(WordPath)), false);
+        var body = saved.MainDocumentPart!.Document!.Body!;
+        Assert.Equal(new[] { "Agenda", "Draft inserted", "Issue restored" },
+            body.Elements<W.Paragraph>().Select(paragraph => paragraph.InnerText));
+        Assert.Equal("Table", Assert.Single(body.Elements<W.Table>()).InnerText);
+        Assert.Empty(body.Descendants<W.InsertedRun>());
+        Assert.Empty(body.Descendants<W.DeletedRun>());
+    }
+
+    [Fact]
+    public async Task UnresolvedWordReviewRequiresOriginalProposalAndCurrentWriteAccess()
+    {
+        SaveFailureRepository? repository = null;
+        await using var host = await McpTestHost.StartAsync(wrapRepository: inner => repository = new(inner));
+        var document = await host.CreateOfficeDocumentAsync(WordPath, WordReviewPackage());
+        await host.SetPeerAccessAsync(document.ResourceId, DocumentAccess.Read | DocumentAccess.Write);
+        using var http = host.CreateHttp("peer");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+        var opened = await SuccessAsync(mcp, "open_word_document", new { resourceId = document.ResourceId });
+        var documentHandle = opened.GetProperty("documentHandle").GetString();
+        var listed = await SuccessAsync(mcp, "list_word_revisions", new { documentHandle });
+        var item = listed.GetProperty("revisions")[0];
+        var source = item.GetProperty("source").GetInt32();
+        var id = item.GetProperty("id").GetString();
+        var baseRevision = Revision(listed);
+        var args = new { documentHandle, source, id, baseRevision, operationId = "lost-review" };
+        var version = (await host.ReadControlAsync(document.ResourceId)).Head.ContentVersion;
+        const string accept = "accept_word_revision";
+        repository!.DropSaveResponses = true;
+        var unknown = await SuccessAsync(mcp, accept, args);
+        AssertWriteStatus(unknown, "OutcomeUnknown");
+        Assert.Equal(baseRevision, Revision(unknown));
+        Assert.DoesNotContain(SaveFailureRepository.Error, unknown.GetProperty("detail").GetString());
+        Assert.Equal(version + 1, (await host.ReadControlAsync(document.ResourceId)).Head.ContentVersion);
+
+        repository.DropSaveResponses = false;
+        Assert.Contains("same arguments", await ErrorAsync(mcp, accept,
+            new { documentHandle, source, id, baseRevision, operationId = "another-review" }));
+        Assert.Contains("different tool or arguments", await ErrorAsync(mcp, "reject_word_revision", args));
+        var replay = await SuccessAsync(mcp, accept, args);
+        AssertWriteStatus(replay, "Success");
+        await host.SetPeerAccessAsync(document.ResourceId, DocumentAccess.Read);
+        await ErrorAsync(mcp, accept, args);
+        Assert.Equal(Revision(replay), Revision(await SuccessAsync(mcp, "list_word_revisions", new { documentHandle })));
+        await host.SetPeerAccessAsync(document.ResourceId, DocumentAccess.Read | DocumentAccess.Write);
+        Assert.True(JsonElement.DeepEquals(replay, await SuccessAsync(mcp, accept, args)));
+        Assert.Equal(version + 1, (await host.ReadControlAsync(document.ResourceId)).Head.ContentVersion);
     }
 
     [Fact]
@@ -266,7 +390,7 @@ public sealed class McpOfficeTests
         string[] reads =
         [
             "open_word_document", "get_word_editors", "sync_word_document", "get_word_summary",
-            "list_word_headings", "read_word_paragraphs", "diff_word_document",
+            "list_word_headings", "read_word_paragraphs", "diff_word_document", "list_word_revisions",
             "open_presentation", "get_presentation_editors", "sync_presentation", "list_slides",
             "read_slide", "diff_presentation",
         ];
@@ -278,22 +402,24 @@ public sealed class McpOfficeTests
         [
             "replace_word_paragraph", "delete_word_paragraph", "set_shape_text", "set_slide_notes", "delete_slide",
         ];
+        string[] review = ["accept_word_revision", "reject_word_revision"];
         foreach (var name in reads)
             Assert.True(tools[name].GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean());
-        foreach (var name in additive.Concat(destructive))
+        foreach (var name in additive.Concat(destructive).Concat(review))
         {
             var tool = tools[name];
             var annotations = tool.GetProperty("annotations");
             Assert.False(annotations.TryGetProperty("readOnlyHint", out var readOnly) && readOnly.GetBoolean());
-            Assert.Equal(destructive.Contains(name),
+            Assert.Equal(!additive.Contains(name),
                 !annotations.TryGetProperty("destructiveHint", out var destructiveHint) || destructiveHint.GetBoolean());
             var required = tool.GetProperty("inputSchema").GetProperty("required").EnumerateArray()
                 .Select(item => item.GetString()).ToArray();
             Assert.Contains("baseRevision", required);
-            Assert.Equal(additive.Contains(name), required.Contains("operationId"));
-            Assert.Equal(additive.Contains(name),
+            Assert.Equal(!destructive.Contains(name), required.Contains("operationId"));
+            Assert.Equal(!destructive.Contains(name),
                 annotations.TryGetProperty("idempotentHint", out var idempotent) && idempotent.GetBoolean());
         }
+        Assert.False(tools["add_word_comment"].GetProperty("inputSchema").GetProperty("properties").TryGetProperty("author", out _));
         foreach (var name in new[] { "close_word_document", "close_presentation" })
             Assert.False(tools[name].GetProperty("annotations").GetProperty("destructiveHint").GetBoolean());
     }
@@ -463,6 +589,31 @@ public sealed class McpOfficeTests
             var first = body.GetFirstChild<W.Paragraph>()!;
             first.Append(new W.ParagraphProperties(new W.OutlineLevel { Val = 0 }), new W.Run(new W.Text("Agenda")));
             body.InsertAfter(new W.Paragraph(new W.Run(new W.Text(text))), first);
+        }
+        return stream.ToArray();
+    }
+
+    private static byte[] WordReviewPackage()
+    {
+        using var stream = new MemoryStream();
+        stream.Write(WordPackage());
+        stream.Position = 0;
+        using (var package = WordprocessingDocument.Open(stream, true))
+        {
+            var body = package.MainDocumentPart!.Document!.Body!;
+            var paragraph = body.Elements<W.Paragraph>().Last();
+            var table = new W.Table(new W.TableProperties(), new W.TableGrid(new W.GridColumn { Width = "1200" }),
+                new W.TableRow(new W.TableCell(new W.Paragraph(new W.Run(new W.Text("Table"))))));
+            body.InsertBefore(table, paragraph);
+            paragraph.Append(new W.InsertedRun(new W.Run(new W.Text(" inserted") { Space = SpaceProcessingModeValues.Preserve }))
+            {
+                Id = "1", Author = "Reviewer", Date = new DateTime(2026, 12, 12, 12, 0, 0, DateTimeKind.Utc),
+            });
+            var deleted = new W.DeletedRun(new W.Run(new W.DeletedText(" restored") { Space = SpaceProcessingModeValues.Preserve }))
+            {
+                Id = "2", Author = "Reviewer",
+            };
+            body.InsertAfter(new W.Paragraph(new W.Run(new W.Text("Issue")), deleted), paragraph);
         }
         return stream.ToArray();
     }

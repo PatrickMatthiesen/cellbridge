@@ -26,6 +26,15 @@ internal sealed class ExcelStyles(XElement? root, Func<string> themeSignature)
     private static uint Index(XElement? cell, string attribute) => (uint?)cell?.Attribute(attribute) ?? 0;
     private static bool Applied(XElement? cell, string attribute) => (string?)cell?.Attribute(attribute) is not ("0" or "false");
 
+    internal bool IsGeneral(uint index)
+    {
+        if (_cells.Length == 0)
+            return index == 0;
+        var cell = Cell(index);
+        return cell is not null && Index(cell, "numFmtId") == 0 &&
+            (cell.Attribute("xfId") is null || Base(cell) is { } parent && Index(parent, "numFmtId") == 0);
+    }
+
     internal bool IsLocked(uint index)
     {
         var cell = Cell(index);

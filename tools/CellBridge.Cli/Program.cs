@@ -29,16 +29,47 @@ catch (Exception error) when (error is ArgumentException or FormatException or I
 
 static async Task<int> RunAsync(string[] args, CancellationToken ct)
 {
+    if (args is ["--backend", "native" or "office", "word", "revisions", ..])
+        return await ReviewCommands.RunAsync(args[1], args[4..], ct);
+
+    string? backend = null;
+    if (args is ["--backend", "native" or "office", ..])
+    {
+        backend = args[1];
+        args = args[2..];
+    }
+    else if (args is ["--backend", ..])
+    {
+        Console.Error.WriteLine("Choose --backend office or --backend native.");
+        return 2;
+    }
+
     if (args.Length == 0 || args is ["--help" or "-h"])
     {
         PrintUsage();
         return args.Length == 0 ? 2 : 0;
     }
 
-    if (args.Length < 2 || !Uri.TryCreate(args[1], UriKind.Absolute, out var document) ||
+    if (args is ["word", "revisions", ..])
+    {
+        Console.Error.WriteLine("Word revisions requires --backend office or --backend native.");
+        return 2;
+    }
+
+    if (backend == "native")
+    {
+        Console.Error.WriteLine("The native backend supports word revisions.");
+        return 2;
+    }
+
+    int documentIndex = args is ["diagnostics", "watch", ..] ? 2 : 1;
+    if (args.Length <= documentIndex || !Uri.TryCreate(args[documentIndex], UriKind.Absolute, out var document) ||
         document.Scheme is not ("http" or "https") || document.UserInfo.Length != 0 ||
         document.Query.Length != 0 || document.Fragment.Length != 0)
-        throw new ArgumentException("Supply the absolute HTTP(S) document URL as the second argument.");
+    {
+        Console.Error.WriteLine("Supply an absolute HTTP(S) document URL without credentials, a query or a fragment.");
+        return 2;
+    }
 
     var origin = new Uri(document.GetLeftPart(UriPartial.Authority));
     var mount = Environment.GetEnvironmentVariable("CELLBRIDGE_PATH_BASE") ?? "";
@@ -46,23 +77,24 @@ static async Task<int> RunAsync(string[] args, CancellationToken ct)
     {
         case ["word" or "powerpoint", _, ..]:
             return await OfficeCommands.RunAsync(origin, mount, document, args[0], args[2..], ct);
-        case ["scenario", _, _, _, _, _, ..] when Array.IndexOf(args, "--wam", 5) >= 0:
-            throw new ArgumentException("Scenarios do not support --wam.");
-        case ["scenario", _, "coauthor", var workers, var scenarioSheet] when
+        case ["simulate", _, ..] when Array.IndexOf(args, "--wam", 2) >= 0:
+            Console.Error.WriteLine("Simulations do not support --wam.");
+            return 2;
+        case ["simulate", _, "coauthor", var workers, var scenarioSheet] when
             int.TryParse(workers, NumberStyles.None, CultureInfo.InvariantCulture, out var count) && count is >= 2 and <= 32:
             await Scenarios.CoauthorAsync(origin, mount, document, count, ParseSheet(scenarioSheet), ct);
             return 0;
-        case ["scenario", _, "conflict", _, _] or ["scenario", _, "conflict", _, _, "--local-wins" or "--remote-wins"]:
+        case ["simulate", _, "conflict", _, _] or ["simulate", _, "conflict", _, _, "--local-wins" or "--remote-wins"]:
             var policy = args.Length == 5 ? ExcelConflictPolicy.FailWithConflict :
                 args[5] == "--local-wins" ? ExcelConflictPolicy.LocalWins : ExcelConflictPolicy.RemoteWins;
             await Scenarios.ConflictAsync(origin, mount, document, ParseSheet(args[3]), args[4], policy, ct);
             return 0;
-        case ["watch", _] or ["watch", _, "--editor" or "--wam"] or
-             ["watch", _, "--editor", "--wam"] or ["watch", _, "--wam", "--editor"]:
+        case ["diagnostics", "watch", _] or ["diagnostics", "watch", _, "--editor" or "--wam"] or
+             ["diagnostics", "watch", _, "--editor", "--wam"] or ["diagnostics", "watch", _, "--wam", "--editor"]:
             using (var connection = await EmulatorConnection.ConnectAsync(origin, mount, ct,
-                wam: Array.IndexOf(args, "--wam", 2) >= 0))
+                wam: Array.IndexOf(args, "--wam", 3) >= 0))
                 await EmulatorCommands.WatchAsync(connection.Transport, document,
-                    Array.IndexOf(args, "--editor", 2) >= 0, ct);
+                    Array.IndexOf(args, "--editor", 3) >= 0, ct);
             return 0;
         case ["interactive", _] or ["interactive", _, "--wam"]:
             using (var connection = await EmulatorConnection.ConnectAsync(origin, mount, ct, wam: args.Length == 3))
@@ -83,13 +115,17 @@ static uint ParseSheet(string value) =>
         ? sheet : throw new ArgumentException("Supply a numeric sheet ID. The interactive sheets command lists IDs.");
 
 static void PrintUsage() => Console.WriteLine("""
-    CellBridge.Emulator watch <document-url> [--editor] [--wam]
-    CellBridge.Emulator interactive <document-url> [--wam]
-    CellBridge.Emulator save <document-url> <sheet-id> <cell> <json-value> [--wam]
-    CellBridge.Emulator scenario <document-url> coauthor <accounts> <sheet-id>
-    CellBridge.Emulator scenario <document-url> conflict <sheet-id> <cell> [--local-wins|--remote-wins]
-    CellBridge.Emulator word <document-url> [--editor] [--account <number> | --wam] [--script <file|->]
-    CellBridge.Emulator powerpoint <document-url> [--editor] [--account <number> | --wam] [--script <file|->]
+    cellbridge [--backend office] diagnostics watch <document-url> [--editor] [--wam]
+    cellbridge [--backend office] interactive <document-url> [--wam]
+    cellbridge [--backend office] save <document-url> <sheet-id> <cell> <json-value> [--wam]
+    cellbridge [--backend office] simulate <document-url> coauthor <accounts> <sheet-id>
+    cellbridge [--backend office] simulate <document-url> conflict <sheet-id> <cell> [--local-wins|--remote-wins]
+    cellbridge [--backend office] word <document-url> [--editor] [--account <number> | --wam] [--script <file|->]
+    cellbridge [--backend office] powerpoint <document-url> [--editor] [--account <number> | --wam] [--script <file|->]
+    cellbridge --backend native|office word revisions list|accept|reject <document-url-or-guid>
+        [--version V --source N --id ID] [--server URL] [--wam] [--json]
+
+    Native Word review requires --server and accepts --prefix <path>.
 
     Set CELLBRIDGE_BEARER_TOKEN or CELLBRIDGE_LOGIN and CELLBRIDGE_PASSWORD.
     Set CELLBRIDGE_PASSWORD_STDIN=1 to read one password line instead.
@@ -97,7 +133,7 @@ static void PrintUsage() => Console.WriteLine("""
     Set CELLBRIDGE_PATH_BASE if CellBridge is mounted beneath the origin.
     Set CELLBRIDGE_SHAREPOINT=1 to connect to SharePoint.
     For SharePoint, supply CELLBRIDGE_BEARER_TOKEN, CELLBRIDGE_WLID_TICKET, or CELLBRIDGE_USE_DEFAULT_CREDENTIALS=1.
-    --wam uses silent Windows sign-in with a personal Microsoft account for https://d.docs.live.net.
+    --wam uses silent sign-in on Windows 10 version 2004 or later with a personal Microsoft account for https://d.docs.live.net.
     It selects SharePoint transport and requires all other credential settings to be unset.
     Set CELLBRIDGE_CELLSTORAGE_ENDPOINT to override the initial SharePoint service URI with a same-origin URI.
     Cell values use JSON strings, numbers, booleans, or null. A string beginning with '=' is a formula.
@@ -167,16 +203,20 @@ sealed class EmulatorConnection : IDisposable
         {
             throw new ArgumentException("Set CELLBRIDGE_SHAREPOINT=1 to use default credentials, a WLID ticket, or a service URI override.");
         }
+        else if (!string.IsNullOrEmpty(bearer) && (!string.IsNullOrEmpty(login) || password is not null || readPassword))
+        {
+            throw new ArgumentException("Choose either a bearer token or WebDemo login credentials.");
+        }
 
-        var http = new HttpClient(new HttpClientHandler
+        var http = new HttpClient(new OriginHandler(origin, new HttpClientHandler
         {
             CookieContainer = new CookieContainer(),
             AllowAutoRedirect = false,
             UseDefaultCredentials = useDefaultCredentials,
-        });
+        }));
         try
         {
-            http.DefaultRequestHeaders.UserAgent.ParseAdd("CellBridge.Emulator");
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("CellBridge.Cli");
             var transport = sharePoint
                 ? HttpCellBridgeTransport.ForSharePoint(http, origin, initialEndpoint)
                 : new HttpCellBridgeTransport(http, origin, mount);
@@ -215,7 +255,40 @@ sealed class EmulatorConnection : IDisposable
     }
 
     private static bool IsOneDriveOrigin(Uri uri) =>
-        string.Equals(uri.GetLeftPart(UriPartial.Authority), "https://d.docs.live.net", StringComparison.OrdinalIgnoreCase);
+        uri.Scheme == Uri.UriSchemeHttps && uri.IdnHost == "d.docs.live.net" &&
+        uri.IsDefaultPort && uri.UserInfo.Length == 0;
+
+    private sealed class OriginHandler(Uri origin, HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.RequestUri is not { IsAbsoluteUri: true } uri || !IsSameOrigin(uri))
+                throw new HttpRequestException("The Office request must stay on the configured origin.");
+
+            var response = await base.SendAsync(request, ct).ConfigureAwait(false);
+            if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location is { } location &&
+                (!Uri.TryCreate(uri, location, out var destination) || !IsSameOrigin(destination)))
+            {
+                response.Dispose();
+                throw new HttpRequestException("The Office server redirected the request outside its configured origin.");
+            }
+
+            return response;
+        }
+
+        private bool IsSameOrigin(Uri uri)
+        {
+            // RTC uses a WebSocket on the same host and port as the HTTP session.
+            var scheme = uri.Scheme switch
+            {
+                "ws" => "http",
+                "wss" => "https",
+                _ => uri.Scheme,
+            };
+            return scheme == origin.Scheme && uri.Port == origin.Port &&
+                string.Equals(uri.IdnHost, origin.IdnHost, StringComparison.OrdinalIgnoreCase) && uri.UserInfo.Length == 0;
+        }
+    }
 
     public void Dispose() => _http.Dispose();
 }

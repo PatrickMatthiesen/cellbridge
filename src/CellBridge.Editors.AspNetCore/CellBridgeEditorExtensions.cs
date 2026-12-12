@@ -1,0 +1,133 @@
+using System.Text.Encodings.Web;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace CellBridge.Editors.AspNetCore;
+
+public sealed class CellBridgeEditorOptions
+{
+    public bool EnableWord { get; set; } = true;
+    public bool EnableWorkbook { get; set; } = true;
+    public bool EnableSlides { get; set; } = true;
+    public string LibraryPath { get; set; } = "/";
+}
+
+public static class CellBridgeEditorExtensions
+{
+    private const string ResourcePrefix = "CellBridge.Editors.Assets.";
+    private const string AssetPath = "/_cellbridge/editors";
+    private const string JavaScript = "text/javascript; charset=utf-8";
+    private const string Css = "text/css; charset=utf-8";
+    private const string Text = "text/plain; charset=utf-8";
+    private static readonly string AssetVersion = typeof(CellBridgeEditorExtensions).Module.ModuleVersionId.ToString("N");
+
+    public static IServiceCollection AddCellBridgeEditors(this IServiceCollection services) => services.AddAntiforgery();
+
+    public static IEndpointRouteBuilder MapCellBridgeEditors(this IEndpointRouteBuilder app,
+        Action<CellBridgeEditorOptions>? configure = null)
+    {
+        ArgumentNullException.ThrowIfNull(app);
+        var options = new CellBridgeEditorOptions();
+        configure?.Invoke(options);
+        var libraryPath = ValidateLibraryPath(options.LibraryPath);
+        if (!options.EnableWord && !options.EnableWorkbook && !options.EnableSlides) return app;
+
+        var assets = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["cellbridge-icon.png"] = "image/png",
+            ["editor-session.js"] = JavaScript,
+        };
+        if (options.EnableWord)
+        {
+            MapPage(app, "word", "Word.html", libraryPath);
+            assets["word.css"] = Css;
+            assets["word.js"] = JavaScript;
+            assets["word-engine.js"] = JavaScript;
+            assets["word-engine.LICENSE.txt"] = Text;
+            assets["word-workspace.js"] = JavaScript;
+        }
+        if (options.EnableWorkbook)
+        {
+            MapPage(app, "workbooks", "Workbook.html", libraryPath);
+            assets["workbook.css"] = Css;
+            assets["workbook.js"] = JavaScript;
+            assets["workbook-client.js"] = JavaScript;
+            assets["workbook-summary.js"] = JavaScript;
+            assets["workbook-client.d.ts"] = Text;
+        }
+        if (options.EnableSlides)
+        {
+            MapPage(app, "slides", "Slides.html", libraryPath);
+            assets["slides.css"] = Css;
+            assets["slides.js"] = JavaScript;
+        }
+
+        app.MapBrowserDocuments(options.EnableWord, options.EnableWorkbook, options.EnableSlides);
+        app.MapGet(AssetPath + "/{version}/{file}", (HttpContext context, string version, string file) =>
+        {
+            if (version != AssetVersion || !assets.TryGetValue(file, out var contentType) ||
+                OpenResource(file) is not { } stream)
+                return Results.NotFound();
+
+            context.Response.Headers.CacheControl = "public, max-age=31536000, immutable";
+            return Results.Stream(stream, contentType);
+        });
+        return app;
+    }
+
+    private static void MapPage(IEndpointRouteBuilder app, string section, string file, PathString libraryPath)
+    {
+        using var stream = OpenResource(file) ?? throw new InvalidOperationException($"Missing editor template {file}.");
+        using var reader = new StreamReader(stream);
+        var template = reader.ReadToEnd();
+        app.MapGet($"/{section}/{{id:guid}}", (HttpContext context, Guid id) =>
+        {
+            var request = context.Request;
+            // Routing matched /{section}/{id}. The preceding segments belong to the host's route group.
+            var pagePath = request.Path.Value!.TrimEnd('/');
+            var idSeparator = pagePath.LastIndexOf('/');
+            var groupEnd = pagePath.LastIndexOf('/', idSeparator - 1);
+            var routeBase = request.PathBase.Add(new PathString(pagePath[..groupEnd]));
+            var assetUrl = routeBase.Add(new PathString($"{AssetPath}/{AssetVersion}")).ToUriComponent();
+            var apiUrl = routeBase.Add(new PathString($"/api/{section}/{id:D}")).ToUriComponent();
+            var libraryUrl = request.PathBase.Add(libraryPath).ToUriComponent();
+            if (assetUrl.StartsWith("//", StringComparison.Ordinal) || libraryUrl.StartsWith("//", StringComparison.Ordinal))
+                return Results.BadRequest();
+
+            var returnUrls = request.Query["returnUrl"];
+            if (returnUrls.Count == 1 && returnUrls[0] is { } returnUrl && IsSafeLocalUrl(returnUrl))
+                libraryUrl = returnUrl;
+
+            var encoder = HtmlEncoder.Default;
+            var html = template.Replace("{{documentId}}", encoder.Encode(id.ToString("D")), StringComparison.Ordinal)
+                .Replace("{{assets}}", encoder.Encode(assetUrl), StringComparison.Ordinal)
+                .Replace("{{apiUrl}}", encoder.Encode(apiUrl), StringComparison.Ordinal)
+                .Replace("{{libraryUrl}}", encoder.Encode(libraryUrl), StringComparison.Ordinal);
+            return Results.Content(html, "text/html; charset=utf-8");
+        }).RequireAuthorization();
+    }
+
+    private static Stream? OpenResource(string name) =>
+        typeof(CellBridgeEditorExtensions).Assembly.GetManifestResourceStream(ResourcePrefix + name);
+
+    private static PathString ValidateLibraryPath(string? path)
+    {
+        if (path is null || !IsSafeLocalUrl(path) || path.IndexOfAny(['?', '#']) >= 0 ||
+            Uri.UnescapeDataString(path).Split('/').Any(segment => segment is "." or ".."))
+            throw new ArgumentException("LibraryPath must be a local path starting with '/'.", nameof(CellBridgeEditorOptions.LibraryPath));
+
+        return new PathString(path);
+    }
+
+    private static bool IsSafeLocalUrl(string url)
+    {
+        if (!url.StartsWith('/') || url.Contains("//", StringComparison.Ordinal) || url.Contains('\\') || url.Any(char.IsControl))
+            return false;
+
+        var pathEnd = url.IndexOfAny(['?', '#']);
+        var path = Uri.UnescapeDataString(pathEnd < 0 ? url : url[..pathEnd]);
+        return !path.Contains("//", StringComparison.Ordinal) && !path.Contains('\\') && !path.Any(char.IsControl);
+    }
+}

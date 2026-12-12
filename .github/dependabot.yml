@@ -13,6 +13,7 @@ updates:
       - "/src/CellBridge.AppHost"
       - "/src/CellBridge.AspNetCore"
       - "/src/CellBridge.Authentication"
+      - "/src/CellBridge.Editors.AspNetCore"
       - "/src/CellBridge.FssHttpB"
       - "/src/CellBridge.Lists"
       - "/src/CellBridge.Lists.AspNetCore"

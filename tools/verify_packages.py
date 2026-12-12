@@ -1,10 +1,10 @@
-"""Pack an exact library set and validate consumers using an isolated package feed."""
+"""Pack the shipping libraries and CLI and verify them from an isolated package feed."""
 import argparse
 import hashlib
 import json
 import os
 import pathlib
-from package_manifest import PROJECTS, build_manifest
+from package_manifest import PROJECTS, TOOL_PROJECT, build_manifest
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
@@ -36,7 +36,8 @@ if not version or "-beta." not in version:
 source_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
 source_status = subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)
 for name in PROJECTS:
-    run(["dotnet", "pack", str(root / "src" / name),
+    project_directory = root / ("tools" if name == TOOL_PROJECT else "src") / name
+    run(["dotnet", "pack", str(project_directory),
          "-c", "Release", "-o", str(output), "--nologo", "--verbosity", "quiet", *build_options])
 if source_commit != subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip() or \
         source_status != subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True):
@@ -68,6 +69,12 @@ config.write_text(f'''<configuration>
   <packageSources><clear/><add key="local" value="{escape(str(output), {'"': '&quot;'})}"/><add key="nuget" value="https://api.nuget.org/v3/index.json"/></packageSources>
   <packageSourceMapping><clear/><packageSource key="local"><package pattern="CellBridge"/><package pattern="CellBridge.*"/></packageSource><packageSource key="nuget"><package pattern="*"/></packageSource></packageSourceMapping>
 </configuration>''')
+tool_path = output / "cli-tools"
+subprocess.run(["dotnet", "tool", "install", TOOL_PROJECT, "--version", version,
+                "--tool-path", str(tool_path), "--configfile", str(config),
+                "--source", str(output), "--no-http-cache"],
+               check=True, env=dict(environment, NUGET_PACKAGES=str(output / "tool-cache")))
+run([str(tool_path / ("cellbridge.exe" if os.name == "nt" else "cellbridge")), "--help"])
 for project in projects:
     # A previous build must not supply an unreferenced CellBridge assembly.
     for folder in ("bin", "obj"):

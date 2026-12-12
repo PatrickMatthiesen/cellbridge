@@ -1,10 +1,9 @@
-#if WINDOWS
 using Windows.Security.Authentication.Web.Core;
-#endif
+
+namespace CellBridge.Cli.Windows;
 
 internal static class OneDriveSignIn
 {
-#if WINDOWS
     internal static async Task<string> GetTicketAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -56,8 +55,4 @@ internal static class OneDriveSignIn
             _ => throw new InvalidOperationException("Windows Web Account Manager could not complete OneDrive sign-in.")
         };
     }
-#else
-    internal static Task<string> GetTicketAsync(CancellationToken ct) =>
-        throw new InvalidOperationException("Windows OneDrive sign-in requires a Windows build of CellBridge.Emulator.");
-#endif
 }

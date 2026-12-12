@@ -1,4 +1,5 @@
 using CellBridge.AspNetCore;
+using CellBridge.Editors.AspNetCore;
 using Microsoft.AspNetCore.Antiforgery;
 
 namespace CellBridge.WebDemo;
@@ -8,6 +9,7 @@ public static class WebDemoEndpoints
     public static IServiceCollection AddWebDemo(this IServiceCollection services)
     {
         services.AddRazorPages(options => options.Conventions.AuthorizeFolder("/"));
+        services.AddCellBridgeEditors();
         services.AddScoped<DocumentWorkspace>();
         return services;
     }
@@ -16,6 +18,7 @@ public static class WebDemoEndpoints
     {
         app.MapGet("/", () => Results.LocalRedirect("/library")).AllowAnonymous();
         app.MapRazorPages();
+        app.MapCellBridgeEditors(options => options.LibraryPath = "/library");
         app.MapCellBridgeDocumentDeletion();
         app.MapGet("/api/documents", async (HttpContext context, DocumentWorkspace workspace) =>
         {

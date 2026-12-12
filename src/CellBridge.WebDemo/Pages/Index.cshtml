@@ -10,7 +10,7 @@
         <div class="masthead-row">
             <div>
                 <h1>One place for<br /><em>shared files.</em></h1>
-                <p class="lede">Browse files on the collaboration server and open them in your desktop Office app.</p>
+                <p class="lede">Edit documents, workbooks and presentations in your browser or open them in desktop Office.</p>
             </div>
             <div class="catalog-mark" aria-hidden="true"><span>CB</span><small>LIBRARY<br />/ 01</small></div>
         </div>
@@ -77,6 +77,7 @@
             @foreach (var document in Model.Documents)
             {
                 var extension = System.IO.Path.GetExtension(document.Name).TrimStart('.').ToUpperInvariant();
+                var editor = extension == "DOCX" ? "word" : extension == "XLSX" ? "workbooks" : extension == "PPTX" ? "slides" : null;
                 <article class="file-card" data-file-name="@document.Name.ToLowerInvariant()">
                     <div class="file-card-top"><span class="file-type type-@extension.ToLowerInvariant()">@(string.IsNullOrEmpty(extension) ? "FILE" : extension)</span><span class="version">v@(document.Version)</span></div>
                     <div class="file-card-body">
@@ -92,7 +93,7 @@
                             <div class="presence quiet"><span class="presence-dot"></span>Ready to open</div>
                         }
                     </div>
-                    <div class="file-actions">
+                    <div class="file-actions" style="flex-wrap: wrap">
                         @if (document.OfficeLaunchUrl is not null)
                         {
                             <a class="button button-primary" href="@document.OfficeLaunchUrl" title="Open @document.Name in @document.ApplicationLabel">Open in @document.ApplicationLabel <span>↗</span></a>
@@ -100,6 +101,11 @@
                         else
                         {
                             <span class="unsupported">Office launch unavailable</span>
+                        }
+                        @if (editor is not null && document.ResourceId != Guid.Empty)
+                        {
+                            var editorUrl = Url.Content($"~/{editor}/{document.ResourceId}");
+                            <a class="button button-quiet" href="@editorUrl">Edit in browser</a>
                         }
                         @if (document.DownloadUri is not null)
                         {
@@ -118,7 +124,7 @@
             }
         </section>
         <p class="no-results" id="no-results" hidden>No files match that search.</p>
-        <footer class="page-note">Authenticated desktop editing requires live validation. Two-desktop coauthoring remains unverified.</footer>
+        <footer class="page-note">The browser and desktop apps share one file. Close desktop editing sessions before saving in the browser.</footer>
     }
 </main>
 

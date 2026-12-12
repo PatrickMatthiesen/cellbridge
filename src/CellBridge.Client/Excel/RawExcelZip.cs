@@ -21,7 +21,8 @@ internal sealed class RawExcelZip : IDisposable
 
     private sealed record Entry(string Name, int CentralOffset, int CentralLength, int LocalOffset, int CompressedSize);
 
-    internal RawExcelZip(byte[] bytes, long maxExpandedBytes, ExcelMemoryBudget budget)
+    internal RawExcelZip(byte[] bytes, long maxExpandedBytes, ExcelMemoryBudget budget,
+        long maxPartBytes = long.MaxValue, int maxEntries = ushort.MaxValue - 1)
     {
         _bytes = bytes;
         _end = FindEnd(bytes);
@@ -33,6 +34,8 @@ internal sealed class RawExcelZip : IDisposable
         if (U32(bytes, _end + 4) != 0 || count != U16(bytes, _end + 8) ||
             count == ushort.MaxValue || (long)directory + size != _end)
             throw new InvalidDataException("Excel requires a single-disk ZIP32 package.");
+        if (count > maxEntries)
+            throw new InvalidDataException("The workbook exceeds the package entry limit.");
         _directory = (int)directory;
         budget.Charge(count * 640L + size * 2L + 65_536);
 
@@ -62,7 +65,7 @@ internal sealed class RawExcelZip : IDisposable
                     throw new InvalidDataException("The workbook contains duplicate part names.");
                 _entries[i] = new Entry(part.FullName, centralOffset, centralLength, (int)localOffset, (int)compressedSize);
                 centralOffset += centralLength;
-                if (part.Length > maxExpandedBytes - expanded)
+                if (part.Length > maxPartBytes || part.Length > maxExpandedBytes - expanded)
                     throw new InvalidDataException("The workbook exceeds the expanded package limit.");
                 using var stream = part.Open();
                 long partLength = 0;
@@ -92,6 +95,8 @@ internal sealed class RawExcelZip : IDisposable
     internal int PackageBytes => _bytes.Length;
     internal long ExpandedBytes { get; }
     internal bool Contains(string part) => _parts.ContainsKey(part);
+    internal bool ContainsPathPrefix(string prefix) =>
+        _parts.Keys.Any(path => path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
     internal long PartLength(string part) => GetPart(part).Length;
 
     internal string? ReadRootAttribute(string part, XName name)
@@ -108,7 +113,7 @@ internal sealed class RawExcelZip : IDisposable
         return reader.GetAttribute(name.LocalName, name.NamespaceName);
     }
 
-    internal XDocument ReadXml(string part, ExcelMemoryBudget budget)
+    internal XDocument ReadXml(string part, ExcelMemoryBudget budget, int maxDepth = 128)
     {
         var entry = GetPart(part);
         var settings = new XmlReaderSettings
@@ -121,7 +126,7 @@ internal sealed class RawExcelZip : IDisposable
         using var reader = XmlReader.Create(stream, settings);
         using var checkedReader = new CheckedXmlReader(reader, node =>
         {
-            if (node.Depth > 128)
+            if (node.Depth > maxDepth)
                 throw new InvalidDataException("The workbook XML exceeds the nesting limit.");
             budget.Charge(96L + node.AttributeCount * 96L);
         });
@@ -149,7 +154,8 @@ internal sealed class RawExcelZip : IDisposable
                 xml.Save(target, SaveOptions.DisableFormatting);
             }
         }
-        using var changedZip = new RawExcelZip(replacements.ToArray(), limits.MaxExpandedBytes, budget);
+        using var changedZip = new RawExcelZip(replacements.ToArray(), limits.MaxExpandedBytes, budget,
+            limits.MaxPartBytes, limits.MaxEntries);
         var changedNames = changedZip._entries.ToDictionary(entry => entry.Name, StringComparer.OrdinalIgnoreCase);
         var added = changedZip._entries.Where(entry => !_parts.ContainsKey(entry.Name)).ToArray();
         long expanded = ExpandedBytes + changedZip.ExpandedBytes;
@@ -159,7 +165,7 @@ internal sealed class RawExcelZip : IDisposable
         foreach (var name in removed)
             expanded -= PartLength(name);
         var entryCount = _entries.Length - removed.Count + added.Length;
-        if (expanded > limits.MaxExpandedBytes || entryCount >= ushort.MaxValue)
+        if (expanded > limits.MaxExpandedBytes || entryCount > limits.MaxEntries)
             throw new InvalidDataException("The edited workbook exceeds the expanded package or ZIP32 entry limit.");
 
         using var output = new MemoryStream();

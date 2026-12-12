@@ -204,11 +204,12 @@ python3 tools/verify_packages.py --sqlserver
 python3 tools/check_release.py --version <version> --commit <sha>
 ```
 
-The verifier packs the shipping libraries, builds package-only examples and runs
-[consumer checks](../tests/CellBridge.Packages.Tests/README.md) against an isolated
-local feed and cache. It validates the thirteen shipping packages and symbols, readmes,
-license, repository metadata and package versions, then writes
-`artifacts/packages/manifest.json`.
+The verifier packs 14 shipping libraries with their symbols and the
+`CellBridge.Cli` .NET tool at the same version. It validates package readmes,
+licenses, repository metadata and the tool's Windows broker files, then writes
+`artifacts/packages/manifest.json`. It installs the tool and runs
+`cellbridge --help` from the isolated feed. The same feed supplies the
+[package-only consumer checks](../tests/CellBridge.Packages.Tests/README.md).
 
 The default command builds document and Lists package consumers and reports
 database checks as skipped. `--sqlserver` runs them against separate disposable

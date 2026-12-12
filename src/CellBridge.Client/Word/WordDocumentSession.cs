@@ -26,6 +26,30 @@ public sealed class WordDocumentSession
     public IReadOnlyList<WordParagraph> ListHeadings() =>
         _session.Read(package => WordDocument.Open(package).ListHeadings());
 
+    /// <summary>Lists tracked changes in the current revision. Use the same revision when submitting a decision.</summary>
+    public IReadOnlyList<WordTrackedChange> ListTrackedChanges() => _session.Read(WordEditingPackage.ListTrackedChanges);
+
+    /// <summary>Accepts or rejects a tracked change at the supplied document revision.</summary>
+    /// <param name="source">The zero-based Word body block index, including tables.</param>
+    /// <param name="id">The tracked change ID from <see cref="ListTrackedChanges"/>.</param>
+    /// <param name="decision">Whether to accept or reject the change.</param>
+    /// <param name="baseRevision">The revision at which the tracked change was listed.</param>
+    /// <param name="cancellationToken">A token that cancels the operation.</param>
+    public Task<OfficeWriteResult> ReviewAsync(int source, string id, WordReviewDecision decision, string baseRevision,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(source);
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        if (decision is not (WordReviewDecision.Accept or WordReviewDecision.Reject))
+            throw new ArgumentOutOfRangeException(nameof(decision));
+
+        return _session.ApplyAsync(baseRevision, (original, _) =>
+        {
+            var package = WordEditingPackage.TryReview(original, source, id, decision);
+            return package is null ? new(null, ["The tracked change is unavailable or cannot be reviewed."]) : new(package, []);
+        }, cancellationToken, requireExactRevision: true);
+    }
+
     /// <summary>Compares two retained revisions. Throws if either revision is unavailable.</summary>
     public WordDiffResult ComputeDiff(string beforeRevision, string afterRevision, int maxChanges = 1000) =>
         _session.Diff(beforeRevision, afterRevision, maxChanges,

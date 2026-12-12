@@ -8,6 +8,7 @@
     <Project Path="src/CellBridge.OfficeInspectors/CellBridge.OfficeInspectors.csproj" />
     <Project Path="src/CellBridge.Authentication/CellBridge.Authentication.csproj" />
     <Project Path="src/CellBridge.AspNetCore/CellBridge.AspNetCore.csproj" />
+    <Project Path="src/CellBridge.Editors.AspNetCore/CellBridge.Editors.AspNetCore.csproj" />
     <Project Path="src/CellBridge.Mcp.AspNetCore/CellBridge.Mcp.AspNetCore.csproj" />
     <Project Path="src/CellBridge/CellBridge.csproj" />
     <Project Path="src/CellBridge.Client/CellBridge.Client.csproj" />
@@ -40,7 +41,8 @@
     <Project Path="tools/CellBridge.Lists.Setup/CellBridge.Lists.Setup.csproj" />
     <Project Path="tools/OfficeInspectors.Dump/OfficeInspectors.Dump.csproj" />
     <Project Path="tools/CellBridge.Admin/CellBridge.Admin.csproj" />
-    <Project Path="tools/CellBridge.Emulator/CellBridge.Emulator.csproj" />
+    <Project Path="tools/CellBridge.Cli/CellBridge.Cli.csproj" />
+    <Project Path="tools/CellBridge.Cli.Windows/CellBridge.Cli.Windows.csproj" />
     <Project Path="tools/CellBridge.Storage.Setup/CellBridge.Storage.Setup.csproj" />
     <Project Path="tools/CellBridge.Storage.ProcessProbe/CellBridge.Storage.ProcessProbe.csproj" />
     <Project Path="tools/CellBridge.Storage.Portability/CellBridge.Storage.Portability.csproj" />
