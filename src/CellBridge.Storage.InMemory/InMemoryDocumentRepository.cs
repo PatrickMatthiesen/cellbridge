@@ -37,6 +37,7 @@ public sealed partial class InMemoryDocumentRepository : IDocumentRepository, II
         public readonly Dictionary<int, Partition> Partitions = [];
         public readonly SortedList<ulong, DocumentRevisionRecord> Revisions = [];
         public readonly Dictionary<SaveOperationIdentity, DocumentOperationReceipt> Receipts = [];
+        public readonly HashSet<ulong> ReceiptPinnedRevisions = [];
         public readonly Dictionary<string, ContentHandle> References = new(StringComparer.Ordinal);
         public readonly Dictionary<string, long> ReferenceCounts = new(StringComparer.Ordinal);
         public readonly Dictionary<string, long> AdmissionBytes = new(StringComparer.Ordinal);
@@ -46,6 +47,13 @@ public sealed partial class InMemoryDocumentRepository : IDocumentRepository, II
         public readonly HashSet<string> OwnedPaths = new(StringComparer.Ordinal) { head.PathKey };
         public long MetadataBytes;
         public long PhysicalBytes;
+
+        public void AddReceipt(DocumentOperationReceipt receipt)
+        {
+            Receipts.Add(receipt.Operation, receipt);
+            if (receipt.Operation.Family is SaveOperationFamily.WholeFile or SaveOperationFamily.Restore)
+                ReceiptPinnedRevisions.Add(receipt.RevisionNumber);
+        }
     }
 
     private sealed class Partition(PartitionHead head)

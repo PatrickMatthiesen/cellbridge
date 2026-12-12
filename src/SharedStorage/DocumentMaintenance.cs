@@ -1,3 +1,4 @@
+using System.Text.Json;
 using CellBridge.Storage.Abstractions;
 using Microsoft.EntityFrameworkCore;
 
@@ -28,7 +29,7 @@ internal sealed class DocumentMaintenance<TContext>(IDocumentDatabase<TContext> 
             long snapshots = 0, snapshotBytes = 0;
             await foreach (var row in db.Set<StateRow>().AsNoTracking().AsAsyncEnumerable().WithCancellation(cancellationToken))
             {
-                var state = DocumentStateJson.Deserialize(row.StateJson, strict: true, limits);
+                var state = ReadLegacySnapshot(row.StateJson);
                 if (state.ResourceId != row.ResourceId || state.StateVersion != row.StateVersion ||
                     !pointers.TryGetValue(row.ResourceId, out var pointer) || row.StateVersion > pointer.StateVersion)
                     throw new StorageCorruptionException("Maintenance snapshot identity disagrees with its pointer.");
@@ -102,5 +103,26 @@ internal sealed class DocumentMaintenance<TContext>(IDocumentDatabase<TContext> 
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex) when (database.IsDatabaseException(ex))
         { throw new StorageUnavailableException("Maintenance failed or its commit outcome is unknown. Inspect the store before retrying.", ex); }
+    }
+
+    private DocumentState ReadLegacySnapshot(string json)
+    {
+        if (limits?.RetainLatestRevisions is null)
+            return DocumentStateJson.Deserialize(json, strict: true, limits);
+
+        // Legacy snapshots retain their roots even after normalized history is pruned.
+        // Use the stored array length for the history budget, then validate the entire snapshot.
+        var snapshotLimits = limits;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty(nameof(DocumentState.Revisions), out var revisions) &&
+                revisions.ValueKind == JsonValueKind.Array)
+                snapshotLimits = limits.AllowExistingHistory(revisions.GetArrayLength());
+        }
+        catch (JsonException ex) { throw new StorageCorruptionException("Invalid persisted document state.", ex); }
+        return DocumentStateJson.Deserialize(json, strict: true, snapshotLimits);
     }
 }

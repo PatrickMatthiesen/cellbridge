@@ -62,8 +62,10 @@ Unpublished immutable content is never exposed as the selected partition.
 ## Limits and remaining work
 
 Graph bytes, element count, object bytes, stored receipt count, history count and
-stored bytes use the existing StorageLimits admission checks. Automatic pruning
-remains disabled. There is no accepted partial staging state, expiry or abort API.
+stored bytes use the existing StorageLimits admission checks. Opt-in
+[retention](revision-history.md#retention-and-upgrades) prunes application revision
+rows. Automatic protocol graph pruning remains disabled. There is no accepted
+partial staging state, expiry or abort API.
 Partial and PartialLast, alternate coherency modes, coalescing metadata writes and
 buffered metadata writes remain explicit unsupported operations.
 

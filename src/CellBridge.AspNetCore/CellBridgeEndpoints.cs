@@ -117,11 +117,19 @@ public static class CellBridgeEndpoints
             context.Response.Headers.CacheControl = "private, no-store";
             context.Response.Headers.ContentSecurityPolicy = "default-src 'none'; frame-ancestors 'self'";
             context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            var limits = service.Provider.Limits;
+            var retentionDescription = limits.RetainLatestRevisions is { } retain
+                ? $"When a save or restore adds a revision, the server keeps the latest {retain} revisions. " +
+                  "The server also keeps older revisions protected by whole-file save receipts, restore receipts or pending deliveries. " +
+                  "Those revisions count toward the limit. " +
+                  "Other older entries are removed from version history."
+                : "Automatic removal of older revisions is disabled.";
             return Results.Content($"""
                 <!doctype html><html lang="en"><meta charset="utf-8"><title>Version history settings</title>
                 <h1>Version history settings</h1>
-                <p>A document can have up to {service.Provider.Limits.MaxHistoryRevisions} saved revisions.</p>
-                <p>The server rejects a publication that would exceed this limit. It does not automatically delete older revisions.</p>
+                <p>The publication limit is {limits.MaxHistoryRevisions} saved revisions per document.</p>
+                <p>{retentionDescription}</p>
+                <p>The server rejects a publication that would exceed this limit.</p>
                 <p>These settings are managed by the server administrator.</p></html>
                 """, "text/html; charset=utf-8");
         });

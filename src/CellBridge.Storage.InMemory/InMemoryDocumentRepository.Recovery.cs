@@ -195,7 +195,7 @@ public sealed partial class InMemoryDocumentRepository
         var elementKeys = snapshot.Elements.Select(value => value.Element.Payload.Key).ToHashSet(StringComparer.Ordinal);
         await VerifyReferencesAsync(snapshot.ContentReferences.Where(value => !value.IsPending && !elementKeys.Contains(value.Handle.Key)).Select(value => value.Handle), cancellationToken);
         foreach (var revision in snapshot.ApplicationRevisions.OrderBy(value => value.RevisionNumber)) entry.Revisions.Add(revision.RevisionNumber, revision);
-        foreach (var value in snapshot.Receipts) entry.Receipts.Add(value.Operation, value);
+        foreach (var value in snapshot.Receipts) entry.AddReceipt(value);
         foreach (var delivery in snapshot.Deliveries.OrderBy(value => value.Sequence)) entry.Deliveries.Add(delivery.Sequence, delivery);
         entry.PhysicalBytes = snapshot.ContentReferences.Sum(reference => reference.Handle.Length);
         entry.MetadataBytes = checked(snapshot.Current.Head.Counters.StoredBytes - entry.PhysicalBytes - NormalizedDocumentRecovery.CanonicalHeadBytes(entry.Head));

@@ -47,6 +47,48 @@ public sealed class SqlServerMaintenanceTests(SqlServerFixture fixture)
     }
 
     [Fact]
+    public async Task LoweredHistoryLimitWithRetentionAllowsCleanupAndCaptureButRejectsImport()
+    {
+        var database = await SqlServerDocuments.CreateAsync(fixture);
+        var original = database.Provider();
+        var initialBytes = MinimalDocx.Create("first revision");
+        var head = (await new CellBridgeDocumentService(original).CreateAsync("/existing-history.docx", initialBytes, SqlServerDocuments.Actor))!;
+        var historicalPackage = head.Package;
+        await SqlServerDocuments.SaveAsync(original, head, "second revision");
+        var expected = await original.Documents.CaptureRecoveryAsync();
+        Assert.Equal(2, Assert.Single(expected.Snapshots).ApplicationRevisions.Length);
+
+        var limits = database.Limits with { MaxHistoryRevisions = 1, RetainLatestRevisions = 1 };
+        var provider = (database with { Limits = limits }).Provider();
+        var orphanBytes = new byte[] { 91, 92, 93 };
+        var orphan = await provider.Content.WriteAsync(new MemoryStream(orphanBytes));
+        var maintenance = new StorageMaintenance(database.Options(admin: true), limits);
+        var dryRun = await maintenance.CollectOrphansAsync();
+        Assert.False(dryRun.Applied);
+        Assert.Equal(1, dryRun.OrphanObjects);
+        Assert.Equal(orphanBytes.Length, dryRun.OrphanBytes);
+        Assert.Equal(orphanBytes, await provider.Content.ReadVerifiedAsync(orphan));
+
+        var snapshot = await provider.Documents.CaptureRecoveryAsync();
+        Assert.Equal(SnapshotJson(expected), SnapshotJson(snapshot));
+        var applied = await maintenance.CollectOrphansAsync(apply: true, quiescent: true);
+        Assert.Equal(dryRun with { StoredBytes = dryRun.StoredBytes - orphanBytes.Length, Applied = true }, applied);
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Content.OpenReadAsync(orphan).AsTask());
+        Assert.Equal(SnapshotJson(expected), SnapshotJson(await provider.Documents.CaptureRecoveryAsync()));
+        Assert.Equal(initialBytes, await SqlServerDocuments.PackageAsync(provider, historicalPackage));
+
+        var target = (await SqlServerDocuments.CreateAsync(fixture, limits)).Provider();
+        await SqlServerNamespaceTests.CopyContent(provider, target, snapshot);
+        var receipt = new RecoveryReceipt(Guid.NewGuid(), new string('a', 64), 1, 1);
+        var rejected = await Assert.ThrowsAsync<StorageQuotaExceededException>(() => target.Documents.ImportRecoveryAsync(snapshot, receipt).AsTask());
+        Assert.Equal("history revisions", rejected.Budget);
+        Assert.Equal(2, rejected.Used);
+        Assert.Equal(1, rejected.Limit);
+        Assert.Empty((await target.Documents.CaptureRecoveryAsync()).Snapshots);
+        Assert.Null(await target.Documents.FindRecoveryReceiptAsync(receipt.OperationId));
+    }
+
+    [Fact]
     public async Task UnreferencedEmptyObjectIsReclaimed()
     {
         var database = await SqlServerDocuments.CreateAsync(fixture);

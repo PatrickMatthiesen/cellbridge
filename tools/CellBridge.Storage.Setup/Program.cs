@@ -14,20 +14,43 @@ var flags = new HashSet<string>(["--collect-orphans", "--apply", "--quiescent", 
 if (args.Any(argument => !flags.Contains(argument)))
     throw new ArgumentException("Supported options: --initialize-lists or --collect-orphans [--apply --quiescent]. Document initialization migrates PostgreSQL storage schema 3 through 8 to 9; older development schemas require recreation.");
 var initializeLists = args.Contains("--initialize-lists", StringComparer.Ordinal);
+var collectOrphans = args.Contains("--collect-orphans", StringComparer.Ordinal);
 if (initializeLists && args.Length != 1)
     throw new ArgumentException("--initialize-lists cannot be combined with other options.");
-if (!initializeLists && !args.Contains("--collect-orphans", StringComparer.Ordinal) && args.Length != 0)
+if (!initializeLists && !collectOrphans && args.Length != 0)
     throw new ArgumentException("--apply and --quiescent require --collect-orphans.");
+if (collectOrphans && args.Contains("--apply", StringComparer.Ordinal) && !args.Contains("--quiescent", StringComparer.Ordinal))
+{
+    Console.Error.WriteLine("Stop all readers and writers before using --apply with --quiescent.");
+    Environment.ExitCode = 2;
+    return;
+}
 var builder = Host.CreateApplicationBuilder();
-var sqlServer = string.Equals(builder.Configuration[initializeLists ? "Lists:Provider" : "Storage:Provider"], "SqlServer", StringComparison.OrdinalIgnoreCase);
+var providerKey = initializeLists ? "Lists:Provider" : "Storage:Provider";
+var provider = builder.Configuration[providerKey];
+var sqlServer = string.Equals(provider, "SqlServer", StringComparison.OrdinalIgnoreCase);
+if (!sqlServer && !string.Equals(provider, "PostgreSql", StringComparison.OrdinalIgnoreCase)
+    && ((IConfigurationRoot)builder.Configuration).Providers.Any(configurationProvider => configurationProvider.TryGet(providerKey, out _)))
+{
+    Console.Error.WriteLine($"{providerKey} must be PostgreSql or SqlServer.");
+    Environment.ExitCode = 2;
+    return;
+}
 var connectionName = initializeLists ? "lists" : sqlServer ? "documents" : "cellbridge";
 var connectionString = builder.Configuration.GetConnectionString(connectionName)
     ?? throw new InvalidOperationException($"Set ConnectionStrings:{connectionName} for storage setup.");
 var limits = builder.Configuration.GetSection("Storage").Get<StorageLimits>() ?? new StorageLimits();
 if (sqlServer)
 {
-    if (args.Contains("--collect-orphans", StringComparer.Ordinal))
-        throw new ArgumentException("SQL Server orphan collection uses the public StorageMaintenance API.");
+    if (collectOrphans)
+    {
+        var options = new DbContextOptionsBuilder<SqlServerDocumentDbContext>().UseSqlServer(connectionString).Options;
+        var report = await new CellBridge.Storage.SqlServer.StorageMaintenance(options, limits).CollectOrphansAsync(
+            apply: args.Contains("--apply", StringComparer.Ordinal),
+            quiescent: args.Contains("--quiescent", StringComparer.Ordinal));
+        Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(report));
+        return;
+    }
     var section = initializeLists ? "Lists" : "Storage";
     var role = builder.Configuration[section + ":RuntimeRole"];
     var password = builder.Configuration[section + ":RuntimePassword"];
@@ -102,6 +125,11 @@ if (sqlServer)
             await using var grant = new SqlCommand($"GRANT SELECT,INSERT ON cellbridge_documents.[repository_{table}] TO {identifier}", connection);
             await grant.ExecuteNonQueryAsync();
         }
+        if (limits.RetainLatestRevisions.HasValue)
+        {
+            await using var grant = new SqlCommand($"GRANT DELETE ON cellbridge_documents.repository_revisions TO {identifier}", connection);
+            await grant.ExecuteNonQueryAsync();
+        }
         await using var visibilityGrant = new SqlCommand($"GRANT SELECT,INSERT ON cellbridge_documents.repository_visibility TO {identifier}; GRANT UPDATE (EndSequence) ON cellbridge_documents.repository_visibility TO {identifier}", connection);
         await visibilityGrant.ExecuteNonQueryAsync();
         await using var mappingIntervalsGrant = new SqlCommand($"GRANT SELECT,INSERT ON cellbridge_documents.repository_mapping_intervals TO {identifier}; GRANT UPDATE (EndSequence) ON cellbridge_documents.repository_mapping_intervals TO {identifier}", connection);
@@ -146,7 +174,7 @@ if (initializeLists)
     await check.OpenAsync();
     Console.WriteLine("CellBridge Lists schema and restricted runtime login are ready.");
 }
-else if (args.Contains("--collect-orphans", StringComparer.Ordinal))
+else if (collectOrphans)
 {
     var report = await new CellBridge.Storage.PostgreSql.StorageMaintenance(source, limits).CollectOrphansAsync(
         apply: args.Contains("--apply", StringComparer.Ordinal),

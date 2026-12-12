@@ -48,28 +48,29 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         { throw new StorageUnavailableException("Document publication failed or its commit outcome is unknown. Resolve it through the operation receipt before retrying.", error); }
     }
     private sealed class RepositoryConflictException(Exception inner) : IOException("A document identity or path was claimed concurrently.", inner);
-    private DocumentHead SetHead(RepositoryHeadRow row, DocumentHead head)
+    private DocumentHead SetHead(RepositoryHeadRow row, DocumentHead head, StorageLimits? operationLimits = null)
     {
         var previous = row.Json.Length == 0 ? 0 : NormalizedDocumentRecovery.CanonicalHeadBytes(Decode<DocumentHead>(row.Json));
         head = head with { Counters = head.Counters with { StoredBytes = checked(head.Counters.StoredBytes +
             NormalizedDocumentRecovery.CanonicalHeadBytes(head) - previous) } };
-        CheckCounters(head.Counters);
+        CheckCounters(head.Counters, operationLimits);
         row.ResourceId = head.ResourceId; row.PathKey = head.PathKey; row.PathHash = Hash(head.PathKey); row.Lifecycle = head.LifecycleGeneration;
         row.StateVersion = head.StateVersion; row.IsDeleted = head.IsDeleted; row.PendingDeliveries = head.Counters.PendingDeliveries; row.DeliveryBlocked = head.Delivery?.BlockedReason is not null; row.Json = Encode(head);
         return head;
     }
-    private void CheckCounters(DocumentCounters counters)
+    private void CheckCounters(DocumentCounters counters, StorageLimits? operationLimits = null)
     {
-        StorageLimits.Check("document stored bytes", counters.StoredBytes, limits.MaxDocumentStoredBytes);
-        StorageLimits.Check("graph bytes", counters.GraphBytes, limits.MaxGraphBytes);
-        StorageLimits.Check("graph elements", counters.GraphElements, limits.MaxGraphElements);
-        StorageLimits.Check("history revisions", counters.Revisions, limits.MaxHistoryRevisions);
-        StorageLimits.Check("save receipts", counters.SaveReceipts, limits.MaxSaveReceipts);
-        StorageLimits.Check("restore receipts", counters.RestoreReceipts, limits.MaxRestoreReceipts);
-        StorageLimits.Check("whole-file save receipts", counters.WholeFileSaveReceipts, limits.MaxWholeFileSaveReceipts);
-        StorageLimits.Check("retired path keys", counters.RetiredPaths, limits.MaxRetiredPathKeys);
-        StorageLimits.Check("pending external revisions", counters.PendingDeliveries, limits.MaxPendingExternalRevisions);
-        StorageLimits.Check("pending external bytes", counters.PendingDeliveryBytes, limits.MaxPendingExternalBytes);
+        var effectiveLimits = operationLimits ?? limits;
+        StorageLimits.Check("document stored bytes", counters.StoredBytes, effectiveLimits.MaxDocumentStoredBytes);
+        StorageLimits.Check("graph bytes", counters.GraphBytes, effectiveLimits.MaxGraphBytes);
+        StorageLimits.Check("graph elements", counters.GraphElements, effectiveLimits.MaxGraphElements);
+        StorageLimits.Check("history revisions", counters.Revisions, effectiveLimits.MaxHistoryRevisions);
+        StorageLimits.Check("save receipts", counters.SaveReceipts, effectiveLimits.MaxSaveReceipts);
+        StorageLimits.Check("restore receipts", counters.RestoreReceipts, effectiveLimits.MaxRestoreReceipts);
+        StorageLimits.Check("whole-file save receipts", counters.WholeFileSaveReceipts, effectiveLimits.MaxWholeFileSaveReceipts);
+        StorageLimits.Check("retired path keys", counters.RetiredPaths, effectiveLimits.MaxRetiredPathKeys);
+        StorageLimits.Check("pending external revisions", counters.PendingDeliveries, effectiveLimits.MaxPendingExternalRevisions);
+        StorageLimits.Check("pending external bytes", counters.PendingDeliveryBytes, effectiveLimits.MaxPendingExternalBytes);
     }
     private static void ValidatePackage(DocumentHead head, DocumentPackage package)
     {
@@ -141,6 +142,11 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             if (row is null || row.IsDeleted) return false;
             var head = Head(row);
             if (!DocumentControlReducer.Access(head, admission).HasFlag(DocumentAccess.Write)) return false;
+            if (limits.RetainLatestRevisions is not null && head.Counters.Revisions >= limits.MaxHistoryRevisions)
+            {
+                var removable = await PlanRevisionPruningAsync(db, head, cancellationToken);
+                StorageLimits.Check("history revisions", head.Counters.Revisions + 1L - removable.Length, limits.MaxHistoryRevisions);
+            }
             var references = await PrefetchAsync(db, db.Set<RepositoryReferenceRow>().Where(value => value.ResourceId == head.ResourceId),
                 unique.Select(handle => handle.Key).ToArray(), key => value => value.ObjectKey == key,
                 value => value.ObjectKey, value => value.ResourceId == head.ResourceId, "staging-references", cancellationToken);
@@ -160,8 +166,9 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             }
             if (addedBytes != 0)
             {
-                var next = SetHead(row, head with { Counters = head.Counters with { StoredBytes = checked(head.Counters.StoredBytes + addedBytes) } });
-                DocumentPublicationRules.CheckLimits(next, limits);
+                StorageLimits.Check("document bytes", head.Package.Length, limits.MaxDocumentBytes);
+                SetHead(row, head with { Counters = head.Counters with { StoredBytes = checked(head.Counters.StoredBytes + addedBytes) } },
+                    limits.AllowExistingHistory(head.Counters.Revisions));
             }
             return true;
         }, cancellationToken);
@@ -180,7 +187,8 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             foreach (var reference in owner) released = checked(released + reference.Length + reference.AdmissionBytes);
             var remaining = checked(head.Counters.StoredBytes - released);
             if (remaining < 0) throw new StorageCorruptionException("Pending content reservations exceed their owner's stored-byte charge.");
-            SetHead(row, head with { Counters = head.Counters with { StoredBytes = remaining } });
+            SetHead(row, head with { Counters = head.Counters with { StoredBytes = remaining } },
+                limits.AllowExistingHistory(head.Counters.Revisions));
         }
         db.Set<RepositoryReferenceRow>().RemoveRange(pending);
     }
@@ -268,6 +276,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             ActiveEditors = create.Editors.Count(editor => editor.ExpiresUtc > now),
             NextEditorExpiryUtc = create.Editors.IsEmpty ? null : create.Editors.Min(editor => editor.ExpiresUtc) };
         if (head.ResourceId == Guid.Empty || head.LifecycleGeneration <= 0 || head.StateVersion != 0 || head.IsDeleted || head.LatestRevisionNumber == 0 ||
+            head.PrunedThroughRevision != 0 ||
             head.PathKey != StorageIds.PathKey(head.Path) || create.Partitions.Select(p => p.After.Kind).Distinct().Count() != create.Partitions.Length)
             throw new InvalidDataException("Invalid prepared document identity.");
         if (create.InitialRevision.RevisionNumber != head.LatestRevisionNumber || create.InitialRevision.ContentVersion != head.ContentVersion || create.InitialRevision.Package != head.Package)
@@ -320,7 +329,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                 var metadata = await WriteControlAsync(db, result.Current, cancellationToken);
                 var next = result.Current.Head with { StateVersion = checked(head.StateVersion + 1), Counters = result.Current.Head.Counters with
                     { StoredBytes = checked(head.Counters.StoredBytes + metadata) } };
-                next = SetHead(row!, next);
+                next = SetHead(row!, next, limits.AllowExistingHistory(head.Counters.Revisions));
                 result = result with { Current = result.Current with { Head = next } };
             }
             return result;
@@ -394,11 +403,16 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                 metadata = checked(metadata + await AddRevisionAsync(db, head, revision, cancellationToken));
             }
             else if (publication.Package is not null) throw new InvalidOperationException("A new package requires an application revision.");
+            else if (publication.Receipt.RevisionNumber != head.LatestRevisionNumber)
+                throw new InvalidDataException("A receipt without a new revision must reference the current revision.");
+            else StorageLimits.Check("document bytes", head.Package.Length, limits.MaxDocumentBytes);
+            var pruning = await PruneRevisionsAsync(db, head, publication.Revision, cancellationToken);
+            metadata = checked(metadata - pruning.MetadataBytes);
             metadata = checked(metadata + await AddReceiptAsync(db, head.ResourceId, publication.Receipt, cancellationToken));
             var references = publication.NewDocumentReferences.Concat(publication.Partitions.SelectMany(p => p.AddedElements).Select(e => e.Payload));
             if (publication.Receipt.Response is { } response) references = references.Append(response);
             var contentBytes = await AddReferencesAsync(db, head.ResourceId, references, cancellationToken);
-            var counters = DocumentPublicationRules.NextCounters(head.Counters,
+            var counters = DocumentPublicationRules.NextCounters(head.Counters with { Revisions = checked(head.Counters.Revisions - pruning.Count) },
                 publication with { CounterChange = publication.CounterChange with { StoredBytes = metadata } },
                 contentBytes, addedElements, addedElementBytes);
             var filePublication = publication.Receipt.ContentVersion != head.ContentVersion;
@@ -411,6 +425,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             var next = expiration.Current.Head with { StateVersion = checked(head.StateVersion + 1), ModifiedUtc = filePublication ? publication.RequestedModifiedUtc ?? now : head.ModifiedUtc,
                 ContentVersion = publication.Receipt.ContentVersion, Package = publication.Package ?? head.Package,
                 LatestRevisionNumber = publication.Revision?.RevisionNumber ?? head.LatestRevisionNumber,
+                PrunedThroughRevision = pruning.PrunedThroughRevision,
                 Security = filePublication ? head.Security with { ModifiedBy = publication.Admission.Actor } : head.Security, Counters = counters };
             if (head.Delivery is not null && filePublication && (publication.DeliveryOperationId is null || publication.DeliveryOperationId == Guid.Empty))
                 throw new InvalidOperationException("A destination-bound file publication requires a stable outbox operation identity.");
@@ -422,8 +437,8 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                     { PendingDeliveries = checked(next.Counters.PendingDeliveries + 1), PendingDeliveryBytes = checked(next.Counters.PendingDeliveryBytes + next.Package.Length),
                       StoredBytes = checked(next.Counters.StoredBytes + Encoding.UTF8.GetByteCount(Encode(delivery))) } };
             }
-            DocumentPublicationRules.CheckLimits(next, limits);
-            next = SetHead(row!, next);
+            var operationLimits = publication.Revision is null ? limits.AllowExistingHistory(head.Counters.Revisions) : limits;
+            next = SetHead(row!, next, operationLimits);
             return new PublicationResult(PublicationStatus.Accepted, next) { Receipt = publication.Receipt };
         }, cancellationToken, measurePublication: true,
             beforeGuard: stageContent,

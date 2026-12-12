@@ -288,7 +288,9 @@ public static class IndexedPartitionSavePreparer
             if (attributes.ContainsKey("LastModifiedTime") && !CellSubRequestDataValidation.TryGetLastModifiedTime(attributes, out modified))
                 return new(response, ErrorCode: "InvalidArgument");
             // Reject known publication limits before reserving or writing physical content.
-            StorageLimits.Check("history revisions", head.Counters.Revisions + 1L, limits.MaxHistoryRevisions);
+            // With retention, the provider checks this count after pruning under its publication guard.
+            if (limits.RetainLatestRevisions is null)
+                StorageLimits.Check("history revisions", head.Counters.Revisions + 1L, limits.MaxHistoryRevisions);
             switch (identity.Operation.Family)
             {
                 case SaveOperationFamily.Protocol:

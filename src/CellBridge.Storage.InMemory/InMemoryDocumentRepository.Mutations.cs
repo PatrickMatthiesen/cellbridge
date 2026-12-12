@@ -26,6 +26,12 @@ public sealed partial class InMemoryDocumentRepository
         try
         {
             if (!DocumentControlReducer.Access(entry.Head, admission).HasFlag(DocumentAccess.Write)) return false;
+            var currentRevisions = entry.Head.Counters.Revisions;
+            if (_limits.RetainLatestRevisions is not null && currentRevisions >= _limits.MaxHistoryRevisions)
+            {
+                var removable = PlanRevisionPruning(entry, cancellationToken);
+                StorageLimits.Check("history revisions", currentRevisions + 1L - removable.Count, _limits.MaxHistoryRevisions);
+            }
             foreach (var reference in references)
                 if (entry.References.TryGetValue(reference.Key, out var existing) && existing != reference)
                     throw new StorageCorruptionException("Conflicting document content descriptors share a key.");
@@ -33,7 +39,7 @@ public sealed partial class InMemoryDocumentRepository
             var physicalBytes = added.Sum(reference => reference.Length);
             var metadataBytes = added.Sum(NormalizedContentReference.StagingMetadataBytes);
             var next = AccountedHead(entry, entry.Head, metadataBytes, physicalBytes);
-            DocumentPublicationRules.CheckLimits(next, _limits);
+            DocumentPublicationRules.CheckLimits(next, _limits.AllowExistingHistory(currentRevisions));
             cancellationToken.ThrowIfCancellationRequested();
             foreach (var reference in added)
             {
@@ -79,7 +85,7 @@ public sealed partial class InMemoryDocumentRepository
             !create.Partitions.Select(p => p.After.Kind).Order().SequenceEqual(new[] { 0, 1, 2 }) ||
             create.InitialRevision.ResourceId != head.ResourceId || create.InitialRevision.LifecycleGeneration != head.LifecycleGeneration ||
             create.InitialRevision.Package != head.Package || create.InitialRevision.RevisionNumber != head.LatestRevisionNumber ||
-            create.InitialRevision.ContentVersion != head.ContentVersion || head.LatestRevisionNumber == 0)
+            create.InitialRevision.ContentVersion != head.ContentVersion || head.LatestRevisionNumber == 0 || head.PrunedThroughRevision != 0)
             throw new InvalidDataException("Invalid initial document identity or history.");
         var references = ContentStoreReader.UniqueHandles(create.Partitions.SelectMany(p => p.AddedElements).Select(e => e.Payload));
         foreach (var partition in create.Partitions)
@@ -130,7 +136,7 @@ public sealed partial class InMemoryDocumentRepository
             if (!result.Changed) return result;
             var metadataDelta = checked(ControlMetadataBytes(result.Current) - ControlMetadataBytes(current));
             var next = AccountedHead(entry, result.Current.Head with { StateVersion = checked(entry.Head.StateVersion + 1) }, metadataDelta);
-            DocumentPublicationRules.CheckLimits(next, _limits);
+            DocumentPublicationRules.CheckLimits(next, _limits.AllowExistingHistory(current.Head.Counters.Revisions));
             entry.Coordination = result.Current.Coordination;
             entry.Editors = result.Current.Editors;
             foreach (var partition in result.Current.Partitions) entry.Partitions[partition.Kind].Head = partition;
@@ -213,27 +219,42 @@ public sealed partial class InMemoryDocumentRepository
             {
                 if (publication.DeliveryOperationId is not { } operation || operation == Guid.Empty || entry.Deliveries.Values.Any(d => d.OperationId == operation))
                     throw new InvalidDataException("A bound file publication requires a new stable delivery operation identity.");
+                if (entry.Deliveries.ContainsKey(binding.NextSequence))
+                    throw new StorageCorruptionException("The next delivery sequence is already in use.");
                 delivery = new(operation, entry.Head.ResourceId, entry.Head.LifecycleGeneration,
                     binding.NextSequence, publication.Receipt.ContentVersion, publication.Package!);
                 binding = binding with { NextSequence = checked(binding.NextSequence + 1) };
             }
             var expiry = DocumentControlReducer.ExpireForPublication(current);
             var expiryMetadata = expiry.Changed ? checked(ControlMetadataBytes(expiry.Current) - ControlMetadataBytes(current)) : 0;
-            var metadataBytes = checked(PublicationMetadataDelta(entry, publication, delivery) + expiryMetadata);
+            IReadOnlyList<int> pruning = publication.Revision is null ? [] : PlanRevisionPruning(entry, cancellationToken);
+            var prunedThrough = entry.Head.PrunedThroughRevision;
+            long prunedBytes = 0;
+            foreach (var position in pruning)
+            {
+                var expired = entry.Revisions.Values[position];
+                prunedBytes = checked(prunedBytes + Bytes(expired));
+                prunedThrough = Math.Max(prunedThrough, expired.RevisionNumber);
+            }
+            var metadataBytes = checked(PublicationMetadataDelta(entry, publication, delivery) + expiryMetadata - prunedBytes);
             var charged = publication with { CounterChange = publication.CounterChange with { StoredBytes = metadataBytes } };
-            var counters = DocumentPublicationRules.NextCounters(entry.Head.Counters, charged, newPhysicalBytes,
+            var counters = DocumentPublicationRules.NextCounters(entry.Head.Counters with
+                { Revisions = checked(entry.Head.Counters.Revisions - pruning.Count) }, charged, newPhysicalBytes,
                 added.Length, added.Sum(p => p.Element.Payload.Length), delivery is null ? 0 : 1, delivery?.Package.Length ?? 0);
             var next = expiry.Current.Head with
             {
                 StateVersion = checked(entry.Head.StateVersion + 1), Package = publication.Package ?? entry.Head.Package,
                 ContentVersion = fileChanged ? publication.Receipt.ContentVersion : entry.Head.ContentVersion,
                 LatestRevisionNumber = applicationChanged ? publication.Receipt.RevisionNumber : entry.Head.LatestRevisionNumber,
+                PrunedThroughRevision = prunedThrough,
                 ModifiedUtc = fileChanged ? publication.RequestedModifiedUtc ?? current.UtcNow : entry.Head.ModifiedUtc,
                 Security = fileChanged ? entry.Head.Security with { ModifiedBy = publication.Admission.Actor } : entry.Head.Security,
                 Counters = counters, Delivery = binding,
             };
             next = AccountedHead(entry, next, metadataBytes, newPhysicalBytes);
-            DocumentPublicationRules.CheckLimits(next, _limits);
+            var operationLimits = applicationChanged ? _limits : _limits.AllowExistingHistory(entry.Head.Counters.Revisions);
+            DocumentPublicationRules.CheckLimits(next, operationLimits);
+            cancellationToken.ThrowIfCancellationRequested();
             foreach (var part in publication.Partitions) ApplyPartition(entry.Partitions[part.After.Kind], part);
             if (expiry.Changed)
             {
@@ -249,14 +270,34 @@ public sealed partial class InMemoryDocumentRepository
                 entry.PendingReferences.Remove(reference.Key);
             }
             if (publication.Revision is { } accepted) entry.Revisions.Add(accepted.RevisionNumber, accepted);
-            entry.Receipts.Add(publication.Receipt.Operation, publication.Receipt);
+            entry.AddReceipt(publication.Receipt);
             if (delivery is not null) entry.Deliveries.Add(delivery.Sequence, delivery);
             entry.MetadataBytes = checked(entry.MetadataBytes + metadataBytes);
             entry.PhysicalBytes = checked(entry.PhysicalBytes + newPhysicalBytes);
+            for (var i = pruning.Count - 1; i >= 0; i--) entry.Revisions.RemoveAt(pruning[i]);
             Volatile.Write(ref entry.Head, next);
             return new(PublicationStatus.Accepted, next) { Receipt = publication.Receipt };
         }
         finally { entry.Guard.Release(); }
+    }
+
+    private IReadOnlyList<int> PlanRevisionPruning(Entry entry, CancellationToken ct)
+    {
+        if (_limits.RetainLatestRevisions is not { } retain || entry.Revisions.Count < retain)
+            return [];
+
+        var pendingRevisions = entry.Deliveries.Values.Select(delivery => delivery.Package.RevisionNumber).ToHashSet();
+        var positions = new List<int>();
+        // The incoming revision occupies one slot in the window of newest rows.
+        var older = entry.Revisions.Count - (retain - 1);
+        for (var i = 0; i < older; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var revision = entry.Revisions.Values[i];
+            if (entry.ReceiptPinnedRevisions.Contains(revision.RevisionNumber) || pendingRevisions.Contains(revision.RevisionNumber)) continue;
+            positions.Add(i);
+        }
+        return positions;
     }
 
     private async ValueTask VerifyReferencesAsync(IEnumerable<ContentHandle> handles, CancellationToken cancellationToken)

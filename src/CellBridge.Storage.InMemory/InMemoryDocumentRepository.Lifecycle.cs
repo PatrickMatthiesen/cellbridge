@@ -32,7 +32,7 @@ public sealed partial class InMemoryDocumentRepository
                 },
             };
             next = AccountedHead(entry, next, metadataDelta);
-            DocumentPublicationRules.CheckLimits(next, _limits);
+            DocumentPublicationRules.CheckLimits(next, _limits.AllowExistingHistory(entry.Head.Counters.Revisions));
             if (!_paths.TryAdd(command.NewPathKey, command.ResourceId) && _paths[command.NewPathKey] != command.ResourceId)
                 return new(entry.Head, false, "FileAlreadyExists");
             if (retiring) entry.RetiredPaths.Add(entry.Head.PathKey);
@@ -83,7 +83,7 @@ public sealed partial class InMemoryDocumentRepository
             var retiredMetadata = checked(-Encoding.UTF8.GetByteCount(head.PathKey));
             var retired = AccountedHead(entry, head with { ReplacedBy = replacement.Head.ResourceId,
                 StateVersion = checked(head.StateVersion + 1) }, retiredMetadata);
-            DocumentPublicationRules.CheckLimits(retired, _limits);
+            DocumentPublicationRules.CheckLimits(retired, _limits.AllowExistingHistory(head.Counters.Revisions));
             // Reserve only the new resource and existing path. Other documents use neither guard.
             await replacement.Guard.WaitAsync(cancellationToken);
             try
@@ -173,7 +173,7 @@ public sealed partial class InMemoryDocumentRepository
             }
             next = next with { StateVersion = checked(head.StateVersion + 1) };
             next = AccountedHead(entry, next, metadataDelta);
-            DocumentPublicationRules.CheckLimits(next, _limits);
+            DocumentPublicationRules.CheckLimits(next, _limits.AllowExistingHistory(head.Counters.Revisions));
             if (command is DocumentDeliveryCommand.Complete) entry.Deliveries.RemoveAt(0);
             entry.MetadataBytes = checked(entry.MetadataBytes + metadataDelta);
             Volatile.Write(ref entry.Head, next);

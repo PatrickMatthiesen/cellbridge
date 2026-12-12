@@ -23,6 +23,9 @@ public sealed record DocumentHead(Guid ResourceId, string Path, string PathKey,
     public DateTime? NextEditorExpiryUtc { get; init; }
     public int ActiveEditors { get; init; }
     public DocumentDeliveryBinding? Delivery { get; init; }
+    /// <summary>The highest application revision removed by retention. Older retained revisions can still exist.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public ulong PrunedThroughRevision { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public string Etag => $"\"{{{ResourceId.ToString("D").ToUpperInvariant()}}},{ContentVersion}\"";
     [System.Text.Json.Serialization.JsonIgnore]

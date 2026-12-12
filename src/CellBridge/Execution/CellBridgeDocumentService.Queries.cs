@@ -19,20 +19,15 @@ public sealed partial class CellBridgeDocumentService
             // MS-FSSHTTPB 2.2.2.1.3 defines 0.0 as current. Published Office
             // version N.0 selects the same immutable revision as GetVersions.
             if (major != 0)
-            {
-                try { revisionNumber = (await GetRevisionAsync(id, major, actor, cancellationToken)).RevisionNumber; }
-                catch (KeyNotFoundException)
-                {
-                    var missing = new FsshttpbResponse { SubResponses = { new() {
-                        RequestId = operation.RequestId, RequestType = RequestTypes.QueryChanges, Status = true,
-                        Error = new ResponseError(ErrorType.Cell, (ulong)CellErrorCode.RevisionIDNotFound,
-                            "The selected document revision does not exist.") } } };
-                    return new(missing, await CurrentAsync(id, cancellationToken));
-                }
-            }
+                revisionNumber = major;
         }
         if (kind == DocumentPartitionKind.EditorsTable)
         {
+            if (revisionNumber is { } number)
+            {
+                try { await GetRevisionAsync(id, number, actor, cancellationToken); }
+                catch (KeyNotFoundException) { return await MissingRevisionAsync(); }
+            }
             var controls = await provider.Documents.ReadControlAsync(id, cancellationToken) ?? throw MissingDocument();
             Demand(actor, controls.Head, DocumentAccess.Read);
             if (controls.Editors.Any(editor => editor.ExpiresUtc <= controls.UtcNow))
@@ -49,7 +44,13 @@ public sealed partial class CellBridgeDocumentService
         }
         var read = await provider.Documents.ReadPartitionAsync(id,
             new((int)kind) { RevisionNumber = revisionNumber, IncludeCatalog = true,
-                IncludeBindings = FileQueryResponseBuilder.IsScoped(request), IncludeMappings = true }, cancellationToken) ?? throw MissingDocument();
+                IncludeBindings = FileQueryResponseBuilder.IsScoped(request), IncludeMappings = true }, cancellationToken);
+        if (read is null)
+        {
+            if (revisionNumber is not null) return await MissingRevisionAsync();
+            throw MissingDocument();
+        }
+        if (read.Current.IsDeleted) throw MissingDocument();
         Demand(actor, read.Current, DocumentAccess.Read);
         var partition = read.Partition;
         if (partition.StorageIndex is null)
@@ -125,6 +126,16 @@ public sealed partial class CellBridgeDocumentService
         Demand(actor, current, DocumentAccess.Read);
         if (current.LifecycleGeneration != read.Current.LifecycleGeneration) throw new UnauthorizedAccessException("The document lifecycle changed.");
         return new(response, read.Current);
+
+        async ValueTask<CellExecution> MissingRevisionAsync()
+        {
+            var head = await CurrentAsync(id, cancellationToken);
+            Demand(actor, head, DocumentAccess.Read);
+            return new(new FsshttpbResponse { SubResponses = { new() {
+                RequestId = operation.RequestId, RequestType = RequestTypes.QueryChanges, Status = true,
+                Error = new ResponseError(ErrorType.Cell, (ulong)CellErrorCode.RevisionIDNotFound,
+                    "The selected document revision does not exist.") } } }, head);
+        }
 
         async ValueTask<DataElement> ReadElement(IndexedGraphScope selectedScope, ExtendedId elementId, CancellationToken ct)
         {

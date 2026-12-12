@@ -44,10 +44,10 @@ provide their own customer lifecycle and user interface.
 | Document library | Create blank Office files, import existing documents and download saved files. |
 | Accounts and permissions | Local and optional [Microsoft Entra sign-in](docs/authentication.md), document ownership, read-only/editing access and revocation. |
 | Persistent storage | PostgreSQL document state with PostgreSQL or filesystem file content. |
-| Revision history | Native Word, Excel and PowerPoint version listing, historical open and restore tested on Microsoft 365 16.0.20527. Authorized SOAP and reusable APIs use the same persisted history. |
+| Revision history | Native Word, Excel and PowerPoint version listing, historical open and restore tested on Microsoft 365 16.0.20527. Authorized SOAP and reusable APIs use the same history. Hosts can opt in to [retaining recent revisions](docs/revision-history.md#retention-and-upgrades). |
 | Incremental transfers | Reuse stored file parts and send parts the client does not already have. |
-| Coauthoring | Two Windows desktops exchanged Word, Excel and PowerPoint changes under distinct accounts with AutoSave. Independent downloads retained both editors' changes. See the bounded [client coverage](docs/interoperability.md#client-coverage). |
-| Real-time collaboration | RTC is enabled by default. Multiple hosts require [Redis coordination](docs/multi-host-rtc.md). Set `CellBridgeOptions.EnableOfficeRealTime = false` to disable it, or `Protocol:EnableOfficeRealTime=false` in WebDemo. Remote Excel selections and Word cursor indicators were observed on a single host. Participant names, typing latency and reliable startup across all three apps remain unqualified. OCS is not implemented. |
+| Coauthoring | Two Windows desktops exchanged saved Word, Excel and PowerPoint changes under distinct accounts with AutoSave. Independent downloads retained both editors' changes. See [client coverage](docs/interoperability.md#client-coverage). |
+| Real-time collaboration | RTC is enabled by default. Multiple hosts require [Redis coordination](docs/multi-host-rtc.md). Set `CellBridgeOptions.EnableOfficeRealTime = false` to disable it, or `Protocol:EnableOfficeRealTime=false` in WebDemo. Tests observed remote Excel selections and Word cursor indicators on a single host. Desktop trials have not reproduced [live typing before a save](docs/capture-kit.md#compare-typing-before-commit). Reliable startup across all three apps remains unverified. OCS is unimplemented. |
 | Programmatic Office editing | The .NET client, emulator and opt-in bearer-authenticated MCP endpoint support targeted edits to existing `.xlsx`, `.docx` and `.pptx` files. See the [demo guide](docs/demo-library.md#edit-word-and-powerpoint-files-with-the-emulator) and [MCP Office tools](docs/mcp-workbooks.md). |
 
 Direct personal Microsoft accounts are currently unsupported in CellBridge's
@@ -85,8 +85,9 @@ the HTTPS endpoint shown for `webdemo`, followed by `/library`. Sign in, create
 a document and use its Office open link to edit and save it.
 
 For native Version History, configure one stable catalog GUID through
-`Parameters__DocumentLibraryId`. See [revision history](docs/revision-history.md)
-for reusable-host configuration, retention limits and tested client behavior.
+`Parameters__DocumentLibraryId`. To opt in to revision retention in WebDemo, set
+`Storage__RetainLatestRevisions`. See [revision history](docs/revision-history.md)
+for the rollout steps, limits and tested client behavior.
 
 For another computer, set `Parameters__PublicOrigin` to an HTTPS origin that
 Office can reach and trust. The [demo guide](docs/demo-library.md) covers imports

@@ -379,6 +379,64 @@ and backend versions, distinct identities, trusted interception and reachable
 allowlisted destinations. No RTC/OCS service or native Excel coauthoring is
 implemented by this tooling.
 
+## Compare typing before commit
+
+Run the same trial against a working reference and CellBridge. Use two distinct
+Office users, a fresh synthetic document for each trial, and comparable Office
+builds, AutoSave settings and capture routing. Check the scenario directly and
+through the proxy. Use one capture per backend if the same proxy sees both
+clients. If process-local capture produces one run per client, compare the
+matching writer runs and matching observer runs separately.
+
+After both clients join, record each action's time in UTC on a clock synchronized
+with the proxy. Use four windows in this order.
+
+1. **Idle.** Leave the document, cursor and selection alone.
+2. **Presence.** Move the cursor or change the selection without editing.
+3. **Typing.** For Excel, enter a short string in a cell and pause in edit mode
+   without pressing Enter, leaving the cell or saving. Record when the observer
+   first sees the text, if it appears. In Word, record the interval before the
+   explicit save and check for background saves before interpreting it.
+4. **Commit.** Start this window at the Excel cell commit or Word save. Record
+   when the observer sees the change and whether reopen confirms persistence.
+
+Keep the durations comparable and close the clients before stopping capture.
+Pass one window per phase for each schema 2 proxy run. Each window includes its
+start and excludes its end. Bounds must fall within the run's manifest timestamps
+and may use `Z` or an explicit offset. Start the commit window at the end of the
+typing window so neither window misses an event at that boundary.
+
+```sh
+python tools/capture/inspect_capture.py compare-typing path/to/reference path/to/cellbridge \
+  --reference-window idle     2026-01-01T12:00:10Z 2026-01-01T12:00:20Z \
+  --reference-window presence 2026-01-01T12:00:20Z 2026-01-01T12:00:30Z \
+  --reference-window typing   2026-01-01T12:00:30Z 2026-01-01T12:00:40Z \
+  --reference-window commit   2026-01-01T12:00:40Z 2026-01-01T12:00:50Z \
+  --cellbridge-window idle     2026-01-01T13:00:10Z 2026-01-01T13:00:20Z \
+  --cellbridge-window presence 2026-01-01T13:00:20Z 2026-01-01T13:00:30Z \
+  --cellbridge-window typing   2026-01-01T13:00:30Z 2026-01-01T13:00:40Z \
+  --cellbridge-window commit   2026-01-01T13:00:40Z 2026-01-01T13:00:50Z
+```
+
+The JSON report uses the recorder's hook timestamps. It counts HTTP request
+starts and response headers separately, so a request and its response can appear
+in different windows. The HTTP categories are CellStorage POSTs, successful
+WebSocket upgrades and other HTTP. For each WebSocket connection that overlaps
+a window, the report shows whether it opened or closed in that window and counts
+text and binary messages by direction. Connection numbers apply only within a run.
+The report omits timestamps, absolute paths, URLs, capture IDs, headers and
+payloads. It validates both runs before emitting counts and creates no files.
+
+If only the reference observer sees text before commit, compare the reference
+typing traffic with its idle and presence traffic and with the CellBridge trial.
+WebSocket activity in the typing window can include presence or background
+traffic. A CellStorage POST can carry a query, lock operation or save. Confirm
+saves locally with existing SOAP and binary inspection or the
+[CellBridge server save verifier](automated-testing.md#verify-the-server-save).
+The reference may use other HTTP routes or services outside the capture.
+Use the observer's notes to establish when the text appeared. A zero count
+means the proxy recorded no matching event in that window.
+
 ## Files and privacy
 
 Each run has `manifest.json`, `flows/*.json` and `files/*.body.bin`.

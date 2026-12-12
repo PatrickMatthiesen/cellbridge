@@ -15,15 +15,22 @@ from urllib.parse import unquote
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from private_files import private_directory, private_open, private_write
 
 MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+TYPING_PHASES = ("idle", "presence", "typing", "commit")
+HTTP_CATEGORIES = ("cellstorage_post", "websocket_upgrade", "other")
+TimeWindow = tuple[datetime, datetime]
 
 
 class CaptureError(Exception):
+    pass
+
+
+class ComparisonError(Exception):
     pass
 
 
@@ -435,6 +442,118 @@ def inspect_run(run: Path, output: Path) -> tuple[int, list[str]]:
     return extracted, []
 
 
+def _trial_timestamp(value: Any) -> datetime:
+    if not _iso_timestamp(value):
+        raise ComparisonError("trial and capture timestamps must use ISO 8601 with a timezone")
+    return datetime.fromisoformat(value).astimezone(timezone.utc)
+
+
+def _typing_windows(rows: list[list[str]], manifest: dict) -> dict[str, TimeWindow]:
+    windows = {phase: (_trial_timestamp(start), _trial_timestamp(end)) for phase, start, end in rows}
+    if len(rows) != len(TYPING_PHASES) or windows.keys() != set(TYPING_PHASES):
+        raise ComparisonError("supply one window each for idle, presence, typing and commit")
+    previous_end = _trial_timestamp(manifest.get("started_at"))
+    capture_end = _trial_timestamp(manifest.get("updated_at"))
+    for phase in TYPING_PHASES:
+        start, end = windows[phase]
+        if not previous_end <= start < end <= capture_end:
+            raise ComparisonError("windows must be positive, ordered and non-overlapping within the capture")
+        previous_end = end
+    return windows
+
+
+def _typing_phase(timestamp: datetime, windows: dict[str, TimeWindow]) -> str | None:
+    return next((phase for phase, (start, end) in windows.items() if start <= timestamp < end), None)
+
+
+def _http_category(flow: dict) -> str:
+    if "websocket" in flow:
+        return "websocket_upgrade"
+    request = flow["request"]
+    path = request.get("path")
+    if not isinstance(path, str) or not path or not isinstance(request.get("method"), str):
+        raise ComparisonError("HTTP request method or path is missing")
+    route = unquote(path.partition("?")[0].partition("#")[0]).lower()
+    if request["method"] == "POST" and "/_vti_bin/cellstorage.svc/" in route + "/":
+        return "cellstorage_post"
+    return "other"
+
+
+def _count_websocket(run: Path, flow_id: str, ws: dict, connection: int,
+                     windows: dict[str, TimeWindow], report: dict) -> None:
+    opened = _trial_timestamp(ws["start"]["timestamp"])
+    closed = _trial_timestamp(ws["end"]["timestamp"])
+    if closed < opened:
+        raise ComparisonError("WebSocket recorder timestamps are out of order")
+    connection_windows = {}
+    for phase, (start, end) in windows.items():
+        if opened < end and start <= closed:
+            counts = {
+                "connection": connection,
+                "opened": start <= opened < end,
+                "closed": start <= closed < end,
+                "messages": {direction: dict.fromkeys(("text", "binary"), 0)
+                             for direction in ("client_to_server", "server_to_client")},
+            }
+            connection_windows[phase] = counts
+            report[phase]["websockets"].append(counts)
+    for message_path in sorted((run / "websockets" / flow_id).glob("*.json")):
+        message = _json(message_path)
+        timestamp = _trial_timestamp(message.get("timestamp"))
+        if not opened <= timestamp <= closed:
+            raise ComparisonError("WebSocket recorder timestamps are out of order")
+        phase = _typing_phase(timestamp, windows)
+        if phase is not None:
+            connection_windows[phase]["messages"][message["direction"]][message["type"]] += 1
+
+
+def _typing_trial(run: Path, rows: list[list[str]]) -> dict:
+    _, problems = validate_run(run)
+    if problems:
+        raise ComparisonError("capture failed validation; run validate locally for details")
+    manifest = _json(run / "manifest.json")
+    if manifest["schema_version"] != 2:
+        raise ComparisonError("comparison requires a schema 2 proxy capture")
+    windows = _typing_windows(rows, manifest)
+    report = {}
+    for phase in TYPING_PHASES:
+        start, end = windows[phase]
+        report[phase] = {
+            "duration_seconds": (end - start).total_seconds(),
+            "http_request_starts": dict.fromkeys(HTTP_CATEGORIES, 0),
+            "http_response_headers": dict.fromkeys(HTTP_CATEGORIES, 0),
+            "websockets": [],
+        }
+    connection = 0
+    for path in sorted((run / "flows").glob("*.json")):
+        flow = _json(path)
+        category = _http_category(flow)
+        for side, counter in (("request", "http_request_starts"), ("response", "http_response_headers")):
+            phase = _typing_phase(_trial_timestamp(flow[side].get("timestamp")), windows)
+            if phase is not None:
+                report[phase][counter][category] += 1
+        if "websocket" in flow:
+            connection += 1
+            _count_websocket(run, path.stem, flow["websocket"], connection, windows, report)
+    return report
+
+
+def _compare_typing(args: argparse.Namespace) -> int:
+    report = {}
+    for label, run, rows in (("reference", args.reference, args.reference_window),
+                             ("cellbridge", args.cellbridge, args.cellbridge_window)):
+        try:
+            report[label] = _typing_trial(run, rows)
+        except ComparisonError as exc:
+            print(f"error: {label}: {exc}", file=sys.stderr)
+            return 1
+        except (CaptureError, OSError, ValueError, OverflowError):
+            print(f"error: {label}: capture could not be read for comparison", file=sys.stderr)
+            return 1
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
@@ -443,7 +562,16 @@ def main(argv: list[str] | None = None) -> int:
     ins = subs.add_parser("inspect", aliases=["extract"], help="extract HTTP bodies and MIME parts for local review")
     ins.add_argument("run", type=Path)
     ins.add_argument("--output", required=True, type=Path)
+    comparison = subs.add_parser("compare-typing", help="compare timed reference and CellBridge capture counts")
+    comparison.add_argument("reference", type=Path)
+    comparison.add_argument("cellbridge", type=Path)
+    for trial in ("reference", "cellbridge"):
+        comparison.add_argument(f"--{trial}-window", action="append", nargs=3, required=True,
+                                metavar=("PHASE", "START", "END"),
+                                help="repeat for idle, presence, typing and commit with ISO 8601 bounds")
     args = parser.parse_args(argv)
+    if args.command == "compare-typing":
+        return _compare_typing(args)
     if args.command == "validate":
         count, problems = validate_run(args.run)
         print(f"flows={count} status={'valid' if not problems else 'invalid'}")

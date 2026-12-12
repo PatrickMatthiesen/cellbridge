@@ -29,9 +29,9 @@ bounded selectors described in [revision history](revision-history.md).
 
 `Implemented` below means that a dispatch/handler exists for the described subset.
 It does not mean every optional field, error precedence or client interaction has
-independent reference coverage. Word, Excel and PowerPoint editing have bounded
-manual evidence; desktop OneNote and two-desktop coauthoring remain unqualified.
-See [README](../README.md) and [interoperability](interoperability.md).
+independent reference coverage. Manual tests verified two-desktop AutoSave
+coauthoring in Word, Excel and PowerPoint 16.0.20527. Desktop OneNote remains
+unqualified. See [README](../README.md) and [tested scope](interoperability.md#tested-scope).
 
 GetDocMetaInfo and GetVersions are implemented, but their normative client rules
 require discovery 1.1 or higher. They are not advertised by the current 1.0
@@ -324,7 +324,7 @@ intersection of wire, parser, graph, storage and host limits.
 | HTTP request body / SOAP characters | 128 MiB body; 16 Mi characters SOAP. Inline base64 can hit XML limits before the body cap. | `CellBridgeOptions`, `CellStorageRequestParser` |
 | MTOM | 128 parts; 16 KiB part-header budget | `CellBridgeOptions` |
 | Materialized document / graph / object | 128 MiB document; 512 MiB graph; 512 MiB object; 100000 graph elements | `StorageLimits` |
-| History / receipts | 1000 retained revisions; 10000 save receipts; 1000 restore receipts | `StorageLimits`; no automatic history pruning inferred |
+| History / receipts | 1000 revisions, 10000 save receipts, 1000 restore receipts | `StorageLimits.RetainLatestRevisions` enables [rolling history retention](revision-history.md#retention-and-upgrades). |
 | Stored bytes | 1 GiB per document; no provider-wide byte or document-count cap | `StorageLimits`; provider-wide quotas were removed by the approved policy |
 | Knowledge / author lists | 10000 decoded knowledge entries; 1024 author logins and 64 Ki UTF-16 characters combined | `ClientKnowledge`, `PutChangesSubRequestData` |
 | Rename / property get | 255-character path segment; 256 requested property IDs | `OuterDocumentOperations` |

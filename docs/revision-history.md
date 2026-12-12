@@ -36,8 +36,8 @@ keep it unchanged across documents, hosts and restarts. Without this setting,
 `GetVersions` returns `RequestNotSupported`; the reusable revision API and
 `Versioning/GetVersionList` remain available. The response includes the library
 GUID and the authenticated `/_cellbridge/history/settings` page, with the host's
-mount path and validated public origin. That read-only page describes the actual
-publication limit and does not offer settings changes or automatic pruning.
+mount path and validated public origin. The read-only page shows the publication
+limit and the configured retention policy.
 
 For WebDemo, set `Protocol:DocumentLibraryId`. Through the Aspire AppHost, set
 `Parameters__DocumentLibraryId`. Generate the catalog GUID once, for example with
@@ -123,25 +123,56 @@ Ordinary requests still require their explicit lock identifiers.
 
 ## Retention and upgrades
 
-History has no automatic expiration in this batch. The defaults allow 1,000 history
-revisions and 1,000 keyed restore receipts per document. Existing document/global
-stored-byte limits also charge unique historical content handles and repeated JSON
-snapshot metadata. Admission rejects a publication atomically when a limit would be
-exceeded. Staged unreferenced objects can remain charged until existing quiescent
-maintenance reclaims them. History, current graphs, inherited records and pending
-external delivery all contribute references to content collection.
-Reservations cannot recover paths released before this feature was installed.
+Automatic retention is off by default. `StorageLimits.MaxHistoryRevisions`
+defaults to 1,000 per document. To opt in, set `StorageLimits.RetainLatestRevisions`
+to an integer between 1 and `MaxHistoryRevisions`, inclusive. Use
+`Storage:RetainLatestRevisions` or `Storage__RetainLatestRevisions` in WebDemo.
 
-Graph element, byte and revision-depth limits still apply. Restore explicitly fails
-for an incomplete graph or unsupported transition from legacy inline metadata to an
-opaque application-metadata graph. It does not recover by guessing BLOBs. Live graph
-pruning remains separate work. The [provider recovery tool](provider-portability.md)
-exports/imports retained history and provides an operator restore-version command.
+When a save or restore adds a revision, the server keeps the configured number
+of newest revisions. It also keeps previously visible revisions that
+are the results of keyed whole-file saves or restores, or that are needed for
+pending external delivery. The publication deletes the other older application
+revision rows in the same commit. Removed revisions become unavailable for
+listing, download and restore. Protected revisions count toward the hard limit.
+If the kept revisions would exceed that limit, publication fails. For saves that
+stage content separately, the repository rejects a known history quota violation
+before it commits a reservation. A failure after a successful reservation can
+still leave pending references charged against the document's stored-byte limit.
+The repository checks the final history count under the document guard at
+publication.
+
+The policy retains protocol graph records, operation receipts and physical content
+references. Receipt, graph and stored-byte limits still apply. Restore fails for
+an incomplete graph or an unsupported transition from legacy inline metadata to
+opaque application metadata.
+
+Before enabling retention, back up the history you need to keep and test the
+restore in a separate database.
+
+- For PostgreSQL with stored grants, the [provider recovery tool](provider-portability.md)
+  can export and validate an archive. Set the tool's `Storage:MaxHistoryRevisions`
+  high enough to cover the longest existing history. Import enforces the destination
+  limits.
+- For SQL Server, back up the document database with SQL Server's backup tools.
+  The portability CLI only connects to PostgreSQL. Rerun setup to grant the runtime
+  role [permission to delete expired revision rows](storage-providers.md#sql-server-retention-permissions).
+- If the host manages permissions externally, back up its permission data at the
+  same recovery point as the document database.
+- For filesystem content, preserve every immutable file referenced by the database
+  backup. Orphan cleanup only checks references in the live database.
+
+Choose a count below the hard limit to allow room for protected revisions.
+Leave `MaxHistoryRevisions` unchanged when enabling retention. Upgrade all writers
+and give them the same retention settings before resuming writes. Confirm the policy on the
+history settings page if the catalog is configured. Retention runs when a document
+next publishes a revision. Clearing the setting stops future expiration.
+Previously removed history requires a retained export or backup to recover.
 
 The JSON state codec remains format 2 with additive defaults. New binaries read
 old state and preserve history/lifecycle/publication fields through detached capture.
-Upgrade all hosts together: old binaries can discard unknown JSON fields when writing.
-Rolling downgrade compatibility is not supported.
+Upgrade all hosts together because old binaries can discard unknown JSON fields
+when writing. Rolling downgrades are unsupported. Reservations cannot recover
+paths released before they were introduced.
 
 ## Evidence and remaining gates
 
@@ -164,8 +195,8 @@ restart. Fresh Office processes repeated listing and historical open. See
 
 Independent decoded SharePoint version/rename/property reference traces and
 qualification on other Office builds remain open in [#7][history-issue] and
-[#30][outer-issue]. No OneNote or two-desktop coauthoring compatibility follows
-from these checks.
+[#30][outer-issue]. Native Version History tests used one desktop and covered
+Word, Excel and PowerPoint.
 
 [products]: https://learn.microsoft.com/en-us/openspecs/sharepoint_protocols/ms-fsshttpb/d006ebd9-c3df-4ef5-8be0-1c1db78c6d2c
 [index]: https://learn.microsoft.com/en-us/openspecs/sharepoint_protocols/ms-fsshttpb/f5724986-bd0f-488d-9b85-7d5f954d8e9a

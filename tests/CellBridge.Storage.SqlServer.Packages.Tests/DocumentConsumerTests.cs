@@ -14,10 +14,11 @@ public sealed class DocumentConsumerTests(ITestOutputHelper output)
     private static DbContextOptions<SqlServerDocumentDbContext> Options(string connection) =>
         new DbContextOptionsBuilder<SqlServerDocumentDbContext>().UseSqlServer(connection).Options;
 
-    private static StorageProvider Provider(DbContextOptions<SqlServerDocumentDbContext> options)
+    private static StorageProvider Provider(DbContextOptions<SqlServerDocumentDbContext> options, StorageLimits? limits = null)
     {
-        var content = new SqlServerContentStore(options);
-        return new(new SqlServerStateStore(options, validationContent: content), content);
+        limits ??= new();
+        var content = new SqlServerContentStore(options, limits.MaxObjectBytes);
+        return new(new SqlServerStateStore(options, limits, validationContent: content), content, limits);
     }
 
     [Fact]
@@ -64,7 +65,7 @@ public sealed class DocumentConsumerTests(ITestOutputHelper output)
             GRANT SELECT,INSERT ON cellbridge_documents.repository_mapping_intervals TO [runtime];
             GRANT UPDATE (EndSequence) ON cellbridge_documents.repository_mapping_intervals TO [runtime];
             """;
-        var runtime = await database.RuntimeAsync("""
+        var grants = """
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.documents TO [runtime];
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.snapshots TO [runtime];
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.metadata TO [runtime];
@@ -74,7 +75,8 @@ public sealed class DocumentConsumerTests(ITestOutputHelper output)
             GRANT SELECT,INSERT ON cellbridge_documents.objects TO [runtime];
             GRANT SELECT,INSERT ON cellbridge_documents.chunks TO [runtime];
             GRANT SELECT ON cellbridge_documents.schema_version TO [runtime];
-            """ + normalizedGrants);
+            """ + normalizedGrants;
+        var runtime = await database.RuntimeAsync(grants);
         var options = Options(runtime);
         var provider = Provider(options);
         await provider.CheckHealthAsync();
@@ -105,5 +107,23 @@ public sealed class DocumentConsumerTests(ITestOutputHelper output)
         Assert.Equal(tables, await database.ScalarAsync<int>("SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped=0"));
         Assert.Equal(0, await database.ScalarAsync<int>("SELECT COUNT(*) FROM sys.schemas WHERE name='cellbridge_lists'"));
         output.WriteLine("Explicit empty initialization, restricted runtime create, rename and fresh-provider content/state continuation passed.");
+
+        var retentionRuntime = await database.RuntimeAsync(grants +
+            "\nGRANT DELETE ON cellbridge_documents.repository_revisions TO [runtime];");
+        var limits = new StorageLimits { RetainLatestRevisions = 1, MaxHistoryRevisions = 1 };
+        var retentionProvider = Provider(Options(retentionRuntime), limits);
+        var retentionService = new CellBridgeDocumentService(retentionProvider);
+        var initial = (await retentionService.CreateAsync("/shared/retained.docx", [], actor))!;
+        var replacement = OfficeDocumentTemplates.CreateWordDocument();
+        using var input = new MemoryStream(replacement);
+        var saved = await retentionService.SaveWholeFileAsync(initial.ResourceId, input, "first-save", actor);
+        Assert.False(saved.IsReplay);
+        Assert.Equal(2UL, saved.Revision.RevisionNumber);
+
+        var history = (await retentionProvider.Documents.ReadRevisionsAsync(initial.ResourceId, 0, 10))!;
+        Assert.Equal(2UL, Assert.Single(history.Revisions).RevisionNumber);
+        Assert.Equal(1, history.Current.Counters.Revisions);
+        Assert.Null((await retentionProvider.Documents.ReadRevisionAsync(initial.ResourceId, 1))!.Revision);
+        Assert.Equal(2, await database.ScalarAsync<int>("SELECT COUNT(*) FROM cellbridge_documents.repository_revisions"));
     }
 }

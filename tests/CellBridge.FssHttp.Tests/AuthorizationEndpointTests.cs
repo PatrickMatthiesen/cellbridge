@@ -58,19 +58,23 @@ public sealed partial class AuthorizationEndpointTests
         Assert.Equal(HttpStatusCode.Unauthorized, result.StatusCode);
     }
 
-    [Fact]
-    public async Task ConfiguredHistorySettingsDescribeThePublicationLimitWithoutOfferingMutation()
+    [Theory]
+    [InlineData(null, "Automatic removal of older revisions is disabled.")]
+    [InlineData(3, "When a save or restore adds a revision, the server keeps the latest 3 revisions.")]
+    public async Task ConfiguredHistorySettingsDescribeRetentionWithoutOfferingMutation(int? retain, string description)
     {
         await using var fixture = await Fixture.Start(configure: options =>
-            options.DocumentLibraryId = Guid.Parse("8c51b086-c566-4b12-b4d2-d37847129acc"));
+            options.DocumentLibraryId = Guid.Parse("8c51b086-c566-4b12-b4d2-d37847129acc"),
+            limits: new() { RetainLatestRevisions = retain });
         using var client = fixture.CreateClient("reader");
         using var result = await client.GetAsync("/_cellbridge/history/settings");
         Assert.Equal(HttpStatusCode.OK, result.StatusCode);
         Assert.Equal("text/html", result.Content.Headers.ContentType?.MediaType);
         Assert.True(result.Headers.CacheControl?.NoStore);
         var html = await result.Content.ReadAsStringAsync();
-        Assert.Contains($"up to {fixture.Provider.Limits.MaxHistoryRevisions} saved revisions", html);
-        Assert.Contains("does not automatically delete older revisions", html);
+        Assert.Contains($"The publication limit is {fixture.Provider.Limits.MaxHistoryRevisions} saved revisions per document.", html);
+        Assert.Contains(description, html);
+        Assert.Contains("rejects a publication that would exceed this limit", html);
         Assert.DoesNotContain("<form", html);
     }
 
@@ -468,9 +472,10 @@ public sealed partial class AuthorizationEndpointTests
         public DocumentHead State => state;
         public HttpClient Client => client;
         public HttpClient CreateClient(string user) => TestActor.CreateClient(app.GetTestServer(), user);
-        public static async Task<Fixture> Start(bool otherCanWrite = false, bool externalPolicy = false, Action<CellBridgeOptions>? configure = null)
+        public static async Task<Fixture> Start(bool otherCanWrite = false, bool externalPolicy = false,
+            Action<CellBridgeOptions>? configure = null, StorageLimits? limits = null)
         {
-            var provider = TestStorage.Memory();
+            var provider = TestStorage.Memory(limits);
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
             TestActor.Register(builder.Services);
