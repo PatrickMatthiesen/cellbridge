@@ -91,8 +91,10 @@ public static class DocumentPublicationRules
         if (value.ResourceId == Guid.Empty || value.Admission.ResourceId != value.ResourceId ||
             value.Admission.LifecycleGeneration != value.Fence.LifecycleGeneration ||
             value.Receipt.Operation.LifecycleGeneration != value.Fence.LifecycleGeneration ||
+            !Enum.IsDefined(value.Receipt.Operation.Family) || value.Receipt.Operation.PartitionKind is < 0 or > 2 ||
+            string.IsNullOrWhiteSpace(value.Receipt.OwnerSubject) ||
             value.Receipt.OwnerSubject != value.Admission.Actor.Subject ||
-            string.IsNullOrEmpty(value.Receipt.Digest) || string.IsNullOrEmpty(value.Receipt.Operation.OperationKey) ||
+            string.IsNullOrWhiteSpace(value.Receipt.Digest) || string.IsNullOrWhiteSpace(value.Receipt.Operation.OperationKey) ||
             value.Partitions.IsDefault || value.Fence.ExpectedMappings.IsDefault ||
             value.Partitions.Select(p => p.After.Kind).Distinct().Count() != value.Partitions.Length)
             throw new InvalidDataException("Invalid publication identity, receipt, or partition set.");

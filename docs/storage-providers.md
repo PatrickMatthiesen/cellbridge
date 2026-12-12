@@ -23,6 +23,10 @@ actual storage. Live Office editing against SQL Server remains unverified.
 Initialize the database with setup credentials and all hosts stopped. Constructors,
 registration, health checks and requests do not create or migrate schemas.
 
+The setup tool accepts `PostgreSql` and `SqlServer` for `Storage:Provider` or
+`Lists:Provider`. It defaults to PostgreSQL when the relevant setting is absent.
+It rejects empty or unknown values before selecting a database.
+
 For PostgreSQL:
 
 ```csharp
@@ -91,8 +95,22 @@ SQL Server requires `DELAYED_DURABILITY = DISABLED` and
 `ALLOW_SNAPSHOT_ISOLATION = ON`. Explicit initialization enables snapshot isolation.
 Runtime credentials need access to the normalized document tables, immutable
 objects/chunks and recovery receipts, and read access to the schema version.
+
+### SQL Server retention permissions
+
 Initialization and maintenance use separate credentials. The setup tool grants
 runtime access without permission to migrate schemas or delete content objects.
+Before enabling revision retention, rerun `tools/CellBridge.Storage.Setup` with
+the SQL Server setup connection, the existing runtime role and password, and
+the same `Storage:RetainLatestRevisions` value you plan to use in the host.
+Setup grants that role `DELETE` on `cellbridge_documents.repository_revisions`.
+Clearing `Storage:RetainLatestRevisions` stops future revision pruning. The SQL
+Server grant remains in effect. To remove the grant, a database administrator
+must run this statement in the document database with the actual runtime role.
+
+```sql
+REVOKE DELETE ON OBJECT::cellbridge_documents.repository_revisions FROM [runtime_role];
+```
 
 Use a non-retrying EF execution strategy. `EnableRetryOnFailure` is rejected
 because CellBridge owns transactions and resolves uncertain outcomes through
@@ -187,6 +205,7 @@ Environment variables use double underscores, such as
 | `Storage:ContentRoot` | Absolute filesystem content directory, required for filesystem objects and their migration. |
 | `Storage:MultipleInstances` | Require shared repository and content guarantees. |
 | `Storage:SharedContent` | Operator declaration that the filesystem root is actually shared and has verified flush/rename behavior. Default false. |
+| `Storage:RetainLatestRevisions` | Optional number of recent application revisions to retain at each new publication. See [retention and upgrades](revision-history.md#retention-and-upgrades). |
 | `Protocol:MaxRequestBytes` | Maximum SOAP/MTOM body, default 128 MiB. |
 | SOAP XML limit | Fixed 16 Mi characters, independent of the HTTP body limit. Inline base64 reaches this ceiling before a 128 MiB transport body. |
 | `Protocol:MaxConcurrentRequests` | Cellstorage POSTs and current/history document GETs share eight active requests per process, including reconstruction and delivery. Excess requests return HTTP 503. |
@@ -334,17 +353,20 @@ Failed staging can leave unreferenced physical objects. Interrupted filesystem
 writes can leave `.tmp` files. File age and the latest package alone cannot
 establish that an object is unreferenced.
 
-Preview PostgreSQL-backed inventory:
+Use the setup tool to preview orphan content on PostgreSQL or SQL Server.
 
 ```sh
 dotnet tools/CellBridge.Storage.Setup/bin/Release/net11.0/CellBridge.Storage.Setup.dll --collect-orphans
 ```
 
-Supply the connection string and filesystem root through configuration. Stop every
-host, reader, writer and delivery worker before applying collection with
-`--apply --quiescent`. There is no ordinary global gate that makes an online sweep
-safe. Collection preserves normalized document-owned physical references and
-retained legacy snapshot roots, including tombstones and recreated ancestors.
+Supply the maintenance connection as `ConnectionStrings:cellbridge` for
+PostgreSQL. For SQL Server, set `Storage:Provider=SqlServer` and use
+`ConnectionStrings:documents`. Set `Storage:ContentRoot` for a PostgreSQL
+filesystem store. Collection needs only the configured maintenance connection
+and storage settings. Stop every host, reader, writer and delivery worker before
+adding `--apply --quiescent` to the command. Collection preserves normalized
+document-owned physical references and retained legacy snapshot roots, including
+tombstones and recreated ancestors.
 It checks complete normalized metadata and reference inventories before deleting
 orphan candidates. Missing reference records fail collection before any deletion.
 Deletion and recreation reject a document with pending delivery entries.
@@ -484,7 +506,8 @@ usage counter or allowance bucket.
 | `MaxDocumentStoredBytes` | 1 GiB | Canonically charged metadata and unique document-owned physical references. |
 | `MaxObjectBytes` | 512 MiB | One physical content object. |
 | `MaxSaveReceipts` | 10,000 | Protocol operation receipts per document. |
-| `MaxHistoryRevisions` | 1,000 | Application revisions per document. |
+| `MaxHistoryRevisions` | 1,000 | Hard limit on application revisions per document, including revisions protected by receipts or pending deliveries. |
+| `RetainLatestRevisions` | Unset | Number of newest revisions kept at each publication, including the incoming revision, plus any protected older revisions. Valid values are 1 through `MaxHistoryRevisions`. |
 | `MaxRestoreReceipts` | 1,000 | Keyed restore receipts per document. |
 | `MaxWholeFileSaveReceipts` | 10,000 | Keyed whole-file save receipts per document. |
 | `MaxRetiredPathKeys` | 128 | Permanently claimed aliases per resource. |
@@ -502,6 +525,7 @@ bounds; it does not define normal repository reads.
 Creation maps quota failures to HTTP 507; file saves use Win32 `ERROR_DISK_FULL`
 112. Oversized HTTP bodies return 413, and a proxy can reject a request earlier.
 Defaults are admission bounds rather than qualified Office file-size claims.
-Automatic graph/history pruning remains disabled. See
-[protocol retention](protocol-version-decision.md#synchronization-knowledge) and
-[automated testing](automated-testing.md) for constraints and evidence.
+Opt-in [revision retention](revision-history.md#retention-and-upgrades) removes
+application revision rows only. Protocol graphs, receipts and physical content
+references remain stored and count toward their existing limits. See
+[protocol retention](protocol-version-decision.md#synchronization-knowledge).

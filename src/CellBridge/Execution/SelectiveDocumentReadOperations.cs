@@ -81,8 +81,7 @@ public sealed partial class CellBridgeDocumentService
         if (result.Current.IsDeleted) throw MissingDocument();
         Demand(actor, result.Current, DocumentAccess.Read);
         var revision = result.Revision ?? throw new KeyNotFoundException("The requested version does not exist.");
-        ValidateRevision(result.Current, revision);
-        if (revision.RevisionNumber != revisionNumber) throw new StorageCorruptionException("The selected revision number disagrees.");
+        ValidateRevision(result.Current, revision, revisionNumber);
         return revision;
     }
 
@@ -100,13 +99,18 @@ public sealed partial class CellBridgeDocumentService
             var selected = await provider.Documents.ReadRevisionAsync(head.ResourceId, number, cancellationToken) ?? throw MissingDocument();
             Demand(actor, selected.Current, DocumentAccess.Read);
             var revision = selected.Revision ?? throw new KeyNotFoundException("The requested version does not exist.");
-            ValidateRevision(selected.Current, revision);
+            ValidateRevision(selected.Current, revision, number);
             head = selected.Current;
             package = revision.Package;
             modifiedUtc = revision.CreatedUtc;
         }
-        else package = head.Package;
-        var stream = await provider.Packages.OpenReadAsync(package, cancellationToken);
+        else
+        {
+            package = head.Package;
+            if (package.RevisionNumber != head.LatestRevisionNumber)
+                throw new StorageCorruptionException("The current package disagrees with the latest revision number.");
+        }
+        var stream = await provider.OpenSelectedPackageAsync(head, package, cancellationToken);
         try
         {
             var current = await CurrentAsync(head.ResourceId, cancellationToken);
@@ -117,10 +121,12 @@ public sealed partial class CellBridgeDocumentService
         catch { await stream.DisposeAsync(); throw; }
     }
 
-    private static void ValidateRevision(DocumentHead current, DocumentRevisionRecord revision)
+    private static void ValidateRevision(DocumentHead current, DocumentRevisionRecord revision, ulong? selection = null)
     {
         if (revision.ResourceId != current.ResourceId || revision.LifecycleGeneration != current.LifecycleGeneration)
             throw new StorageCorruptionException("The selected revision identity disagrees with the current document.");
+        if ((selection is { } number && revision.RevisionNumber != number) || revision.Package.RevisionNumber != revision.RevisionNumber)
+            throw new StorageCorruptionException("The selected revision number disagrees.");
     }
 
     private static KeyNotFoundException MissingDocument() => new("Document does not exist.");

@@ -1,6 +1,7 @@
 using System.Data.Common;
 using System.Text.Json;
 using CellBridge.AspNetCore;
+using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.SqlServer;
 using CellBridge.TestFixtures;
@@ -61,6 +62,112 @@ public sealed class SqlServerLifecycleRecoveryTests(SqlServerFixture fixture)
     }
 
     [Fact]
+    public async Task RevisionRetentionPreservesReceiptResultsAndPendingDeliveriesAcrossReopenAndRecovery()
+    {
+        var limits = new StorageLimits { RetainLatestRevisions = 2, MaxHistoryRevisions = 5 };
+        var database = await SqlServerDocuments.CreateAsync(fixture, limits);
+        var provider = database.Provider();
+        var service = new CellBridgeDocumentService(provider);
+        var actor = SqlServerDocuments.Actor;
+        var initial = (await service.CreateAsync("/retention.docx", MinimalDocx.Create(), actor))!;
+        var id = initial.ResourceId;
+        var locks = new SharedDocumentLocks(service);
+        const string hostToken = "retention-host";
+        var replacement = MinimalDocx.Create("whole-file revision");
+        Assert.True((await locks.ApplyAsync(id, HostLockOperation.Acquire, hostToken, actor)).Success);
+        using var input = new MemoryStream(replacement);
+        var wholeFile = await service.SaveWholeFileAsync(id, input, "whole-file", actor, hostToken);
+        Assert.False(wholeFile.IsReplay);
+        Assert.True((await locks.ApplyAsync(id, HostLockOperation.Release, hostToken, actor)).Success);
+        var restore = await service.RestoreRevisionAsync(id, 1, 2, "restore", actor);
+        Assert.False(restore.IsReplay);
+
+        var head = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(id)))!;
+        head = await SqlServerDocuments.SaveAsync(provider, head, "first ordinary revision");
+        head = await SqlServerDocuments.SaveAsync(provider, head, "second ordinary revision");
+        var unboundHistory = (await provider.Documents.ReadRevisionsAsync(id, 0, 100))!;
+        Assert.Equal(new ulong[] { 5, 4, 3, 2 }, unboundHistory.Revisions.Select(revision => revision.RevisionNumber));
+        Assert.True((await provider.Documents.UpdateDeliveryAsync(new DocumentDeliveryCommand.Bind(id,
+            head.LifecycleGeneration, head.StateVersion, new(Guid.NewGuid(), "destination", "remote-0", 1)))).Applied);
+        head = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(id)))!;
+        var pendingBytes = MinimalDocx.Create("oldest pending delivery");
+        head = await SqlServerDocuments.SaveAsync(provider, head, pendingBytes);
+        head = await SqlServerDocuments.SaveAsync(provider, head, "second pending delivery");
+        head = await SqlServerDocuments.SaveAsync(provider, head, "latest pending delivery");
+
+        var reopened = database.Provider();
+        var page = (await reopened.Documents.ReadRevisionsAsync(id, 0, 100))!;
+        Assert.Equal(new ulong[] { 8, 7, 6, 3, 2 }, page.Revisions.Select(revision => revision.RevisionNumber));
+        Assert.Equal(8UL, page.Current.LatestRevisionNumber);
+        Assert.Equal(head.Counters, page.Current.Counters);
+        Assert.Equal(5, page.Current.Counters.Revisions);
+        Assert.Equal(5, page.Current.Counters.SaveReceipts);
+        Assert.Equal(1, page.Current.Counters.WholeFileSaveReceipts);
+        Assert.Equal(1, page.Current.Counters.RestoreReceipts);
+        Assert.Equal(3, page.Current.Counters.PendingDeliveries);
+        Assert.Null((await reopened.Documents.ReadRevisionAsync(id, 1))!.Revision);
+
+        var reopenedService = new CellBridgeDocumentService(reopened);
+        using var replayInput = new MemoryStream(replacement);
+        var wholeFileReplay = await reopenedService.SaveWholeFileAsync(id, replayInput, "whole-file", actor, hostToken);
+        Assert.True(wholeFileReplay.IsReplay);
+        Assert.Equal(wholeFile.Revision.Package, wholeFileReplay.Revision.Package);
+        var restoreReplay = await reopenedService.RestoreRevisionAsync(id, 1, 2, "restore", actor);
+        Assert.True(restoreReplay.IsReplay);
+        Assert.Equal(restore.Revision.Package, restoreReplay.Revision.Package);
+
+        var recovery = await reopened.Documents.CaptureRecoveryAsync();
+        var snapshot = Assert.Single(recovery.Snapshots);
+        Assert.Equal(new ulong[] { 2, 3, 6, 7, 8 }, snapshot.ApplicationRevisions.Select(revision => revision.RevisionNumber));
+        Assert.Equal(new ulong[] { 6, 7, 8 }, snapshot.Deliveries.Select(delivery => delivery.Package.RevisionNumber));
+        Assert.Equal(NormalizedDocumentRecovery.StoredBytes(snapshot), head.Counters.StoredBytes);
+
+        var target = await SqlServerDocuments.CreateAsync(fixture, limits);
+        var destination = target.Provider();
+        await SqlServerNamespaceTests.CopyContent(reopened, destination, recovery);
+        var receipt = new RecoveryReceipt(Guid.NewGuid(), new string('a', 64), 1, 1);
+        Assert.Equal(receipt, await destination.Documents.ImportRecoveryAsync(recovery, receipt));
+        var recoveredPage = (await destination.Documents.ReadRevisionsAsync(id, 0, 100))!;
+        Assert.Equal(page.Revisions.Select(revision => revision.Package), recoveredPage.Revisions.Select(revision => revision.Package));
+        Assert.Equal(head.Counters, recoveredPage.Current.Counters);
+        var pending = (await destination.Documents.ReadNextDeliveryAsync(id))!;
+        Assert.Equal(6UL, pending.Revision.Package.RevisionNumber);
+        Assert.Equal(pendingBytes, await SqlServerDocuments.PackageAsync(destination, pending.Revision.Package));
+    }
+
+    [Fact]
+    public async Task RevisionRetentionRollsBackPruningWhenPublicationCommitFails()
+    {
+        var database = await SqlServerDocuments.CreateAsync(fixture, new() { RetainLatestRevisions = 1, MaxHistoryRevisions = 1 });
+        var provider = database.Provider();
+        var actor = SqlServerDocuments.Actor;
+        var initial = (await new CellBridgeDocumentService(provider).CreateAsync("/retention-rollback.docx", MinimalDocx.Create(), actor))!;
+        var id = initial.ResourceId;
+        var bytes = MinimalDocx.Create("retained after retry");
+        var proposal = await SqlServerDocuments.ProposalAsync(provider, initial, bytes);
+        var before = SqlServerDocuments.SnapshotJson(await provider.Documents.CaptureRecoveryAsync());
+
+        var fault = new FailRetainedPublicationCommit();
+        var failingService = new CellBridgeDocumentService(database.Provider(fault));
+        var attributes = new Dictionary<string, string>();
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => failingService.ExecuteAsync(id, DocumentPartitionKind.FileContents,
+            proposal, attributes, actor).AsTask());
+        Assert.True(fault.OldRevisionWasDeleted);
+
+        var reopened = database.Provider();
+        Assert.Equal(before, SqlServerDocuments.SnapshotJson(await reopened.Documents.CaptureRecoveryAsync()));
+        var saved = await new CellBridgeDocumentService(reopened).ExecuteAsync(id, DocumentPartitionKind.FileContents, proposal, attributes, actor);
+        Assert.False(Assert.Single(saved.Response.SubResponses).Status);
+        Assert.False(Assert.Single(saved.AcceptedSaves).IsReplay);
+        var page = (await reopened.Documents.ReadRevisionsAsync(id, 0, 100))!;
+        Assert.Equal(2UL, Assert.Single(page.Revisions).RevisionNumber);
+        Assert.Equal(1, page.Current.Counters.Revisions);
+        Assert.Equal(1, page.Current.Counters.SaveReceipts);
+        Assert.Equal(bytes, await SqlServerDocuments.PackageAsync(reopened, page.Current.Package));
+        await database.AssertInventoryAsync();
+    }
+
+    [Fact]
     public async Task IndependentHostsCreateDocumentsAndDurabilityConfigurationIsExplicit()
     {
         var database=await SqlServerDocuments.CreateAsync(fixture); var providers=new[] {database.Provider(),database.Provider()};
@@ -101,6 +208,25 @@ public sealed class SqlServerLifecycleRecoveryTests(SqlServerFixture fixture)
         await Assert.ThrowsAsync<RecoveryConflictException>(()=>recovered.ImportRecoveryAsync(snapshot,receipt with {OperationId=Guid.NewGuid()}).AsTask());
         await target.AssertInventoryAsync();
     }
+
+    private sealed class FailRetainedPublicationCommit : DbTransactionInterceptor
+    {
+        public bool OldRevisionWasDeleted { get; private set; }
+
+        public override async ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
+            TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
+        {
+            if (!eventData.Context!.ChangeTracker.Entries().Any(entry => entry.Metadata.GetTableName() == "repository_receipts"))
+                return result;
+
+            await using var command = transaction.Connection!.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "SELECT COUNT(*) FROM cellbridge_documents.repository_revisions WHERE RevisionNumber = 1";
+            OldRevisionWasDeleted = Equals(0, await command.ExecuteScalarAsync(cancellationToken));
+            throw new IOException("Injected retention publication failure before commit");
+        }
+    }
+
     private sealed class FailPublication:DbCommandInterceptor
     {
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,CommandEventData eventData,

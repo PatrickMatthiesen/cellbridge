@@ -33,8 +33,11 @@ public sealed class ExternalRevisionPublisher(StorageProvider provider, IExterna
         ExternalDeliveryResult result;
         try
         {
-            await using var stream = await provider.Packages.OpenReadAsync(read.Revision.Package, timeout.Token);
-            result = await destination.CompareExchangeAsync(request, stream, timeout.Token);
+            Stream stream;
+            try { stream = await provider.OpenSelectedPackageAsync(read.Current, read.Revision.Package, timeout.Token); }
+            catch (KeyNotFoundException) { return PublicationAttempt.Superseded; }
+            await using (stream)
+                result = await destination.CompareExchangeAsync(request, stream, timeout.Token);
         }
         catch (StorageCorruptionException)
         {

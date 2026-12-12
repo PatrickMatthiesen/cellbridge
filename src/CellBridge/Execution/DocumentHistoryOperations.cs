@@ -16,19 +16,27 @@ public sealed partial class CellBridgeDocumentService
         CancellationToken cancellationToken = default)
     {
         actor = await AuthorizeResourceActorAsync(actor, resourceId, DocumentAccess.Read, cancellationToken);
-        var revisions = new List<DocumentRevisionRecord>();
-        ulong? beforeRevision = null;
         long? lifecycle = null;
-        while (true)
+        for (var attempt = 0; attempt < 4; attempt++)
         {
-            var page = await ReadRevisionPageAsync(resourceId, 0, 256, actor, beforeRevision, cancellationToken);
-            lifecycle ??= page.Current.LifecycleGeneration;
-            if (page.Current.LifecycleGeneration != lifecycle)
-                throw new UnauthorizedAccessException("The document lifecycle changed.");
-            revisions.AddRange(page.Revisions);
-            if (page.Revisions.IsEmpty || page.NextOffset is null) return revisions;
-            beforeRevision = page.Revisions[^1].RevisionNumber;
+            var revisions = new List<DocumentRevisionRecord>();
+            ulong? beforeRevision = null;
+            int? expectedCount = null;
+            while (true)
+            {
+                var page = await ReadRevisionPageAsync(resourceId, 0, 256, actor, beforeRevision, cancellationToken);
+                lifecycle ??= page.Current.LifecycleGeneration;
+                if (page.Current.LifecycleGeneration != lifecycle)
+                    throw new UnauthorizedAccessException("The document lifecycle changed.");
+                expectedCount ??= page.Current.Counters.Revisions;
+                revisions.AddRange(page.Revisions);
+                if (page.Revisions.IsEmpty || page.NextOffset is null) break;
+                beforeRevision = page.Revisions[^1].RevisionNumber;
+            }
+            // The cursor excludes new appends, but retention can remove unread revisions.
+            if (revisions.Count == expectedCount) return revisions;
         }
+        throw new InvalidOperationException("The document revision history changed while it was being read.");
     }
 
     public ValueTask<DocumentRevisionRecord> GetRevisionAsync(Guid resourceId, ulong revisionNumber, CellBridgeActor actor,
@@ -48,9 +56,19 @@ public sealed partial class CellBridgeDocumentService
         actor = await AuthorizeActorAsync(actor, head, DocumentAccess.Write, cancellationToken);
         Demand(actor, head, DocumentAccess.Write);
         if (await RestoreReplayAsync(cancellationToken) is { } existingReplay) return existingReplay;
-        var selected = await GetRevisionAsync(resourceId, revisionNumber, actor, cancellationToken);
+        DocumentRevisionRecord selected;
+        try
+        {
+            selected = await GetRevisionAsync(resourceId, revisionNumber, actor, cancellationToken);
+        }
+        catch (KeyNotFoundException)
+        {
+            // A concurrent restore can publish and prune the source after the initial receipt lookup.
+            if (await RestoreReplayAsync(cancellationToken) is { } racedReplay) return racedReplay;
+            throw;
+        }
         // Verify the selected canonical file before any publication. The stream is temporary.
-        await using (var verified = await provider.Packages.OpenReadAsync(selected.Package, cancellationToken)) { }
+        await using (var verified = await provider.OpenSelectedPackageAsync(head, selected.Package, cancellationToken)) { }
         CoordinationState? originalAuthority = null;
         for (var attempt = 0; attempt < 4; attempt++)
         {

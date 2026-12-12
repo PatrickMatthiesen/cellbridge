@@ -241,9 +241,14 @@ public static class NormalizedDocumentRecovery
                 throw new StorageCorruptionException("Current partition logical mapping root is absent.");
         }
         Unique(snapshot.ApplicationRevisions, revision => revision.RevisionNumber);
+        var applicationRevisions = snapshot.ApplicationRevisions.ToDictionary(revision => revision.RevisionNumber);
+        if (head.PrunedThroughRevision >= head.LatestRevisionNumber || applicationRevisions.ContainsKey(head.PrunedThroughRevision))
+            throw new StorageCorruptionException("Invalid application revision retention marker.");
         foreach (var revision in snapshot.ApplicationRevisions)
         {
-            if (revision.ResourceId != head.ResourceId || revision.LifecycleGeneration != head.LifecycleGeneration || revision.RevisionNumber == 0)
+            if (revision.ResourceId != head.ResourceId || revision.LifecycleGeneration != head.LifecycleGeneration ||
+                revision.RevisionNumber == 0 || revision.RevisionNumber > head.LatestRevisionNumber ||
+                revision.Package.RevisionNumber != revision.RevisionNumber || revision.ContentVersion == 0 || revision.ContentVersion > head.ContentVersion)
                 throw new StorageCorruptionException("An application revision crosses its recovery identity.");
             Package(revision.Package);
         }
@@ -269,18 +274,30 @@ public static class NormalizedDocumentRecovery
                 throw new StorageCorruptionException("A package descriptor disagrees with its selected immutable cell, revision or file root.");
         }
         Package(head.Package);
-        if (!snapshot.ApplicationRevisions.Any(revision => revision.RevisionNumber == head.LatestRevisionNumber && revision.Package == head.Package && revision.ContentVersion == head.ContentVersion))
+        if (!applicationRevisions.TryGetValue(head.LatestRevisionNumber, out var latest) || latest.Package != head.Package || latest.ContentVersion != head.ContentVersion)
             throw new StorageCorruptionException("The current package disagrees with the latest application revision.");
         Unique(snapshot.Receipts, receipt => receipt.Operation);
         foreach (var receipt in snapshot.Receipts)
         {
             if (receipt.Operation.LifecycleGeneration != head.LifecycleGeneration || receipt.OwnerSubject is not null && string.IsNullOrWhiteSpace(receipt.OwnerSubject) ||
-                string.IsNullOrWhiteSpace(receipt.Digest) || !Enum.IsDefined(receipt.Operation.Family)) throw new StorageCorruptionException("Invalid recovery receipt identity.");
+                string.IsNullOrWhiteSpace(receipt.Digest) || !Enum.IsDefined(receipt.Operation.Family) ||
+                string.IsNullOrWhiteSpace(receipt.Operation.OperationKey) || receipt.Operation.PartitionKind is < 0 or > 2 ||
+                receipt.RevisionNumber == 0 || receipt.ContentVersion == 0 || receipt.ContentVersion > head.ContentVersion)
+                throw new StorageCorruptionException("Invalid recovery receipt identity.");
+            if (applicationRevisions.TryGetValue(receipt.RevisionNumber, out var revision)
+                ? revision.ContentVersion != receipt.ContentVersion
+                : receipt.Operation.Family != SaveOperationFamily.Protocol || receipt.RevisionNumber > head.PrunedThroughRevision)
+                throw new StorageCorruptionException("A retained receipt has no matching application revision.");
             if (receipt.Response is { } response) Reference(response);
         }
         Unique(snapshot.Deliveries, delivery => delivery.OperationId); Unique(snapshot.Deliveries, delivery => delivery.Sequence);
         foreach (var delivery in snapshot.Deliveries)
-        { if (delivery.ResourceId != head.ResourceId || delivery.LifecycleGeneration != head.LifecycleGeneration) throw new StorageCorruptionException("Invalid recovery delivery identity."); Package(delivery.Package); }
+        {
+            if (delivery.ResourceId != head.ResourceId || delivery.LifecycleGeneration != head.LifecycleGeneration ||
+                !applicationRevisions.TryGetValue(delivery.Package.RevisionNumber, out var revision) ||
+                revision.Package != delivery.Package || revision.ContentVersion != delivery.ContentVersion)
+                throw new StorageCorruptionException("A delivery has no matching immutable application revision.");
+        }
         if (snapshot.PathClaims.Distinct(StringComparer.Ordinal).Count() != snapshot.PathClaims.Length || snapshot.PathClaims.Any(path => path != StorageIds.PathKey(path)))
             throw new StorageCorruptionException("Duplicate or non-canonical recovery filename claims.");
         var counters = head.Counters;

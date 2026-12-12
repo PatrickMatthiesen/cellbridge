@@ -101,7 +101,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             revisions.Select(Decode<DocumentRevisionRecord>).ToImmutableArray(), receipts.Select(Decode<DocumentOperationReceipt>).ToImmutableArray(),
             deliveries.Select(Decode<DocumentDelivery>).ToImmutableArray(), paths.ToImmutableArray(), references.Select(row => new NormalizedContentReference(new(row.ObjectKey, row.Length, row.Sha256), row.ReferenceCount)
                 { IsPending = row.IsPending, AdmissionBytes = row.AdmissionBytes }).ToImmutableArray());
-        NormalizedDocumentRecovery.Validate(snapshot, limits, checkpointPolicy);
+        NormalizedDocumentRecovery.Validate(snapshot, limits.AllowExistingHistory(head.Counters.Revisions), checkpointPolicy);
         var actualMappings = await db.Set<RepositoryMappingRow>().AsNoTracking().Where(row => row.ResourceId == id).ToArrayAsync(ct);
         var expectedMappings = intervals.Where(interval => interval.EndSequence is null).ToDictionary(interval => (interval.Lifecycle, interval.Partition, interval.MappingKey));
         if (actualMappings.Length != expectedMappings.Count || actualMappings.Any(row => !expectedMappings.TryGetValue((row.Lifecycle, row.Partition, row.MappingKey), out var interval) ||

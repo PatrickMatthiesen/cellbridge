@@ -130,9 +130,10 @@ when client knowledge is complete. Reducing those reads is performance work #33.
 
 Native tests cover Microsoft 365 Word, Excel and PowerPoint 16.0.20527 on
 Windows x64 and ARM64 with distinct CellBridge accounts and a PostgreSQL-backed
-HTTPS host. Both editors exchanged saved changes with AutoSave; independent
-server downloads retained their changes. Word cursor indicators and Excel
-remote selections appeared. Participant names remained unresolved.
+HTTPS host. The tests verified two-desktop AutoSave coauthoring in all three apps.
+Independent server downloads retained both editors' changes. Word cursor indicators
+and Excel remote selections appeared. Participant names remained unresolved in
+the distinct-account tests.
 
 Version History tests used one Windows desktop and one account. Each app listed
 persisted revisions, opened older content and restored it as a new revision.
@@ -141,8 +142,7 @@ restart. Fresh Office processes repeated listing and historical open.
 
 Word outage tests preserved separate paragraph additions from both editors;
 one client needed manual Save to recover. An iPhone edit reached both open
-Windows clients and a server download. These checks establish saved-change
-propagation, not character-by-character delivery or measured latency.
+Windows clients and a server download.
 
 Native Word requested replacement RTC tickets before expiry in a short-lifetime
 test. Native Excel continued saving after more than one normal ticket lifetime.
@@ -257,9 +257,9 @@ test coverage. It is not an exhaustive Office conformance audit.
 | Multiple RTC hosts | Redis coordinates rooms and presence across hosts. Native Office behavior across multiple hosts remains unqualified; see [multi-host RTC](multi-host-rtc.md). |
 | Ticket renewal and reconnect | RTC tickets last 20 minutes. Native Word proactively renewed tickets in a short-lifetime test. Recovery after missed renewal, disconnect and presence loss needs coverage. |
 | Startup | Bounded admission queues absorb opening bursts. Reliable cold startup across all three apps needs broader coverage. |
-| Typing and latency | Test gap: saved edits and selection changes propagated, but character-by-character delivery and measured end-to-end latency are not established for CellBridge. |
+| Typing and latency | Desktop tests verified saved edits and selection changes. Attempts to reproduce character-by-character delivery before a save have been unsuccessful. The [paired capture procedure](capture-kit.md#compare-typing-before-commit) compares the same Office build on both hosts. End-to-end latency remains unmeasured. |
 | Conflicting/offline edits | Test gap: separate Word paragraph additions survived one outage/reconnect trial. Same-text, same-cell and same-object conflicts, undo and longer outages need coverage. |
-| Native sharing | Owner-only service APIs now read, grant and revoke stored access with lifecycle and authority checks. Native Share endpoints and host recipient resolution are not implemented. OneDrive traffic exposed CSOM sharing reads and `/_vti_bin/DocumentSharing.svc`; see [protocol profiles](office-protocol-profiles.md#native-sharing). Email invitations and anonymous links are not supported. |
+| Native sharing | CellBridge implements read-only `GetSharingInformation` and a Word Share dialog for copying the document URL and viewing existing access. Hosts can supply recipient names for existing grants. Native Office grant changes, email invitations and anonymous links are unimplemented. See [protocol profiles](office-protocol-profiles.md#native-sharing). |
 | WOPI integration | A host adapter must use indexed APIs, supply a production conditional revision destination and qualify OOS framing. CSPP Plus coauthor locks, chunk operations and sequence operations are not implemented by the RTC hub. |
 
 Reference traffic includes server-originated channel-4 `updateNotification` envelopes

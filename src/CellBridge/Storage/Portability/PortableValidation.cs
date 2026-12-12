@@ -58,9 +58,8 @@ public sealed partial class PortableArchive
                 }
                 foreach (var revision in snapshot.ApplicationRevisions)
                 {
-                    if (revision.RevisionNumber == 0 || revision.ContentVersion == 0 || revision.Author is null ||
-                        string.IsNullOrWhiteSpace(revision.Author.Subject) || revision.CreatedUtc.Kind != DateTimeKind.Utc ||
-                        revision.Package.RevisionNumber != revision.RevisionNumber || revision.Partitions.Length != 2 ||
+                    if (revision.Author is null || string.IsNullOrWhiteSpace(revision.Author.Subject) ||
+                        revision.CreatedUtc.Kind != DateTimeKind.Utc || revision.Partitions.Length != 2 ||
                         !revision.Partitions.Select(partition => partition.Kind).Order().SequenceEqual(new[] { 0, 1 }))
                         throw new StorageCorruptionException("Invalid immutable application revision.");
                     foreach (var partition in revision.Partitions)
@@ -75,9 +74,6 @@ public sealed partial class PortableArchive
                 }
                 foreach (var receipt in snapshot.Receipts)
                 {
-                    if (string.IsNullOrWhiteSpace(receipt.Operation.OperationKey) || receipt.Operation.PartitionKind is < 0 or > 2 ||
-                        !snapshot.ApplicationRevisions.Any(revision => revision.RevisionNumber == receipt.RevisionNumber && revision.ContentVersion == receipt.ContentVersion))
-                        throw new StorageCorruptionException("A retained receipt has no matching application revision.");
                     if (receipt.Response is null) continue;
                     var reader = new BinaryReaderEx(await content.ReadVerifiedAsync(receipt.Response, _storage.MaxObjectBytes, ct));
                     var response = FsshttpbResponse.Deserialize(reader);
@@ -90,9 +86,8 @@ public sealed partial class PortableArchive
                     string.IsNullOrWhiteSpace(binding.ExpectedRevision) || binding.NextSequence <= 0))
                     throw new StorageCorruptionException("Invalid external delivery binding.");
                 foreach (var delivery in snapshot.Deliveries)
-                    if (binding is null || delivery.OperationId == Guid.Empty || delivery.Sequence <= 0 || delivery.Sequence >= binding.NextSequence ||
-                        !snapshot.ApplicationRevisions.Any(revision => revision.Package == delivery.Package && revision.ContentVersion == delivery.ContentVersion))
-                        throw new StorageCorruptionException("A delivery has no matching immutable application revision or binding.");
+                    if (binding is null || delivery.OperationId == Guid.Empty || delivery.Sequence <= 0 || delivery.Sequence >= binding.NextSequence)
+                        throw new StorageCorruptionException("A delivery has no matching binding or valid identity.");
             }
             CheckNamespace(manifest.State);
         }

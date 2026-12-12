@@ -17,6 +17,8 @@ public sealed record StorageLimits
     public long MaxPendingExternalBytes { get; init; } = 1024L * 1024 * 1024;
     public int MaxRetainedStateSnapshots { get; init; } = 64;
     public int MaxHistoryRevisions { get; init; } = 1_000;
+    /// <summary>Newest application revisions to retain on publication. Save results and pending deliveries can retain older revisions.</summary>
+    public int? RetainLatestRevisions { get; init; }
     public int MaxRestoreReceipts { get; init; } = 1_000;
     public int MaxWholeFileSaveReceipts { get; init; } = 10_000;
     public int MaxRetiredPathKeys { get; init; } = 128;
@@ -25,6 +27,12 @@ public sealed record StorageLimits
     // use that admission bound, not the stand-alone parser's default depth cap.
     internal GenericGraphLimits GraphTraversalLimits() => new(MaxElements: MaxGraphElements,
         MaxPayloadBytes: MaxGraphBytes, MaxRevisionDepth: MaxGraphElements);
+
+    /// <summary>Allows a mutation that preserves history to use the existing revision count when retention is enabled.</summary>
+    public StorageLimits AllowExistingHistory(int currentRevisionCount) =>
+        RetainLatestRevisions is not null && currentRevisionCount > MaxHistoryRevisions
+            ? this with { MaxHistoryRevisions = currentRevisionCount }
+            : this;
 
     public void Validate()
     {
@@ -39,6 +47,11 @@ public sealed record StorageLimits
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxPendingExternalRevisions);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxPendingExternalBytes);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxHistoryRevisions);
+        if (RetainLatestRevisions is { } retain)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(retain, nameof(RetainLatestRevisions));
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(retain, MaxHistoryRevisions, nameof(RetainLatestRevisions));
+        }
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxRestoreReceipts);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxWholeFileSaveReceipts);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxRetiredPathKeys);

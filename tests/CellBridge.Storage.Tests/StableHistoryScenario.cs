@@ -106,7 +106,7 @@ internal static class StableHistoryScenario
             { RevisionNumber = numbers[i], Package = r.Package with { RevisionNumber = numbers[i] } }).ToImmutableArray();
         snapshot = snapshot with { ApplicationRevisions = revisions,
             Current = snapshot.Current with { Head = snapshot.Current.Head with { LatestRevisionNumber = ulong.MaxValue, Package = revisions[^1].Package } },
-            Receipts = snapshot.Receipts.Select(r => r with { RevisionNumber = ulong.MaxValue }).ToImmutableArray() };
+            Receipts = snapshot.Receipts.Select(r => r with { RevisionNumber = numbers[checked((int)r.RevisionNumber - 1)] }).ToImmutableArray() };
         snapshot = snapshot with { Current = snapshot.Current with { Head = snapshot.Current.Head with { Counters = snapshot.Current.Head.Counters with
             { StoredBytes = NormalizedDocumentRecovery.StoredBytes(snapshot) } } } };
         await provider.Documents.ImportRecoveryAsync(new([snapshot], []), new(Guid.NewGuid(), new string('a', 64), 1, 1));

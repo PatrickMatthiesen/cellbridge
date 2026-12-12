@@ -9,6 +9,7 @@ using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
 using CellBridge.Storage.PostgreSql;
 using CellBridge.TestFixtures;
+using CellBridge.Tests;
 
 namespace CellBridge.Storage.Tests;
 
@@ -121,6 +122,52 @@ public sealed class PortabilityProviderTests
         Assert.Equal(original.Package.Sha256, state.Package.Sha256);
         Assert.Equal(await StorageTestDocuments.PackageAsync(source, original.Package), await StorageTestDocuments.PackageAsync(destination, state.Package));
         Assert.Equal(JsonSerializer.Serialize((await source.Documents.ReadControlAsync(original.ResourceId))!.Partitions.Select(p => p.Identity)), JsonSerializer.Serialize((await destination.Documents.ReadControlAsync(state.ResourceId))!.Partitions.Select(p => p.Identity)));
+    }
+
+    [Fact]
+    public async Task PortableRoundTripPreservesPrunedHistoryAndReplaysExpiredProtocolReceipt()
+    {
+        using var files = new PortabilityTests.TemporaryFiles();
+        var limits = new StorageLimits { RetainLatestRevisions = 1, MaxHistoryRevisions = 2 };
+        var source = StorageTestDocuments.Memory(limits: limits);
+        var service = new CellBridgeDocumentService(source);
+        var initial = (await service.CreateAsync("/retained.docx", MinimalDocx.Create("initial"), TestActor.Value))!;
+        var id = initial.ResourceId;
+        var attributes = ImmutableDictionary<string, string>.Empty;
+        var metadataRequest = StorageTestDocuments.MetadataRequest(new GraphFixture([8, 7, 6], blob: true));
+        var accepted = await service.ExecuteAsync(id, DocumentPartitionKind.Metadata, metadataRequest, attributes, TestActor.Value);
+        Assert.False(Assert.Single(accepted.Response.SubResponses).Status);
+        Assert.Equal(2UL, accepted.State.LatestRevisionNumber);
+        var latest = await RevisionHistoryTests.Save(service, accepted.State, "latest file revision");
+        Assert.Equal(3UL, latest.LatestRevisionNumber);
+
+        var portable = new PortableArchive(limits);
+        var path = files.Path("retained.zip");
+        var exported = await portable.ExportAsync(source, path, PortabilityTests.Context);
+        Assert.Equal(exported, await portable.ValidateAsync(path, PortabilityTests.Context));
+        var destination = StorageTestDocuments.Memory(limits: limits);
+        await portable.ImportAsync(destination, path, PortabilityTests.Context);
+
+        var imported = new CellBridgeDocumentService(destination);
+        var revision = Assert.Single(await imported.ListRevisionsAsync(id, TestActor.Value));
+        Assert.Equal(3UL, revision.RevisionNumber);
+        Assert.Equal(latest.Package.Sha256, revision.Package.Sha256);
+        await Assert.ThrowsAsync<KeyNotFoundException>(() => imported.GetRevisionAsync(id, 2, TestActor.Value).AsTask());
+
+        var snapshot = (await destination.Documents.ExportDocumentAsync(id))!;
+        var head = snapshot.Current.Head;
+        Assert.Equal(2UL, head.PrunedThroughRevision);
+        Assert.Equal(latest.Counters, head.Counters);
+        Assert.Equal(1, head.Counters.Revisions);
+        Assert.Equal(2, head.Counters.SaveReceipts);
+        Assert.Equal(NormalizedDocumentRecovery.StoredBytes(snapshot), head.Counters.StoredBytes);
+        var receipt = Assert.Single(snapshot.Receipts, r => r.RevisionNumber == 2);
+        Assert.Equal(SaveOperationFamily.Protocol, receipt.Operation.Family);
+        Assert.Equal(accepted.State.ContentVersion, receipt.ContentVersion);
+
+        var replay = await imported.ExecuteAsync(id, DocumentPartitionKind.Metadata, metadataRequest, attributes, TestActor.Value);
+        Assert.Equal(accepted.Response.ToByteArray(), replay.Response.ToByteArray());
+        Assert.Equal(head.StateVersion, replay.State.StateVersion);
     }
 
     [Fact]

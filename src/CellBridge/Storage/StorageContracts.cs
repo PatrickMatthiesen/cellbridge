@@ -102,27 +102,63 @@ public sealed class StorageCorruptionException(string message, Exception? inner 
 public sealed class StorageProvider(IDocumentRepository documents, IContentStore content, StorageLimits? limits = null)
 {
     public IDocumentRepository Documents { get; } = documents;
-    public IDocumentPackageReader Packages => new GraphDocumentPackageReader(async (package, ct) =>
+    public IDocumentPackageReader Packages => PackageReader(async (package, ct) =>
     {
         var selected = await Documents.ReadRevisionAsync(package.ResourceId, package.RevisionNumber, ct)
             ?? throw new StorageCorruptionException("The package document does not exist.");
+        if (IsPrunedRevision(selected, package)) throw new KeyNotFoundException("The requested version does not exist.");
         if (selected.Revision?.Package != package) throw new StorageCorruptionException("The package does not match its immutable revision.");
-        var partition = await Documents.ReadPartitionAsync(package.ResourceId,
-            new PartitionReadRequest(0) { RevisionNumber = package.RevisionNumber, IncludeBindings = true }, ct)
-            ?? throw new StorageCorruptionException("The package bindings do not exist.");
-        return partition.Bindings;
-    }, async (scope, id, ct) =>
-    {
-        var elements = await Documents.ReadElementsAsync(scope, [id], ct);
-        var element = elements.SingleOrDefault() ?? throw new StorageCorruptionException("The package element does not exist.");
-        return new CellBridge.FssHttpB.DataElement((CellBridge.FssHttpB.DataElementType)element.Type,
-            new CellBridge.FssHttpB.ExGuid(element.Id.Value, element.Id.Guid), new(element.Serial.Guid, element.Serial.Value))
-        { Data = await Content.ReadVerifiedAsync(element.Payload, Limits.MaxObjectBytes, ct) };
-    }, Limits.MaxDocumentBytes);
+        return await ReadSelectedPackageBindingsAsync(package, ct);
+    });
     public StorageLimits Limits { get; } = limits ?? new StorageLimits();
     public IContentStore Content { get; } = content;
     public StorageCapabilities Capabilities { get; } = new(documents.Durable && content.Durable,
         documents.Shared, content.Shared);
+
+    // The caller already selected this exact descriptor from a head, revision or delivery record.
+    internal ValueTask<Stream> OpenSelectedPackageAsync(DocumentHead owner, DocumentPackage package, CancellationToken ct)
+    {
+        if (package.ResourceId != owner.ResourceId || package.LifecycleGeneration != owner.LifecycleGeneration)
+            throw new StorageCorruptionException("The selected package belongs to another document incarnation.");
+        return PackageReader(ReadSelectedPackageBindingsAsync).OpenReadAsync(package, ct);
+    }
+
+    private static bool IsPrunedRevision(DocumentRevisionSelection selected, DocumentPackage package) =>
+        selected.Revision is null && selected.Current.LifecycleGeneration == package.LifecycleGeneration &&
+        package.RevisionNumber <= selected.Current.PrunedThroughRevision;
+
+    private async ValueTask<IReadOnlyList<IndexedObjectBinding>> ReadSelectedPackageBindingsAsync(DocumentPackage package, CancellationToken ct)
+    {
+        // Retention can remove the application row after selection. The logical graph root remains addressable.
+        var request = new PartitionReadRequest(0) { StorageIndex = package.Root.StorageIndex, IncludeBindings = true };
+        var partition = await Documents.ReadPartitionAsync(package.ResourceId, request, ct);
+        if (partition is null)
+        {
+            // Providers require a retained revision number to select a partition on a deleted document.
+            var selected = await Documents.ReadRevisionAsync(package.ResourceId, package.RevisionNumber, ct);
+            if (selected is { Current.IsDeleted: true })
+            {
+                if (IsPrunedRevision(selected, package)) throw new KeyNotFoundException("The requested version does not exist.");
+                if (selected.Revision?.Package == package)
+                    partition = await Documents.ReadPartitionAsync(package.ResourceId, request with { RevisionNumber = package.RevisionNumber }, ct);
+            }
+        }
+        if (partition is null) throw new StorageCorruptionException("The package bindings do not exist.");
+        if (partition.Current.ResourceId != package.ResourceId || partition.Current.LifecycleGeneration != package.LifecycleGeneration ||
+            partition.Partition.Kind != 0 || partition.Partition.StorageIndex != package.Root.StorageIndex)
+            throw new StorageCorruptionException("The package bindings do not match its immutable graph root.");
+        return partition.Bindings;
+    }
+
+    private IDocumentPackageReader PackageReader(Func<DocumentPackage, CancellationToken, ValueTask<IReadOnlyList<IndexedObjectBinding>>> readBindings) =>
+        new GraphDocumentPackageReader(readBindings, async (scope, id, ct) =>
+        {
+            var elements = await Documents.ReadElementsAsync(scope, [id], ct);
+            var element = elements.SingleOrDefault() ?? throw new StorageCorruptionException("The package element does not exist.");
+            return new CellBridge.FssHttpB.DataElement((CellBridge.FssHttpB.DataElementType)element.Type,
+                new CellBridge.FssHttpB.ExGuid(element.Id.Value, element.Id.Guid), new(element.Serial.Guid, element.Serial.Value))
+            { Data = await Content.ReadVerifiedAsync(element.Payload, Limits.MaxObjectBytes, ct) };
+        }, Limits.MaxDocumentBytes);
 
     public void Require(bool durable, bool multipleInstances)
     {
