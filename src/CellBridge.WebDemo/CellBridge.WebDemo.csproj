@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../CellBridge.AspNetCore/CellBridge.AspNetCore.csproj" />
+    <ProjectReference Include="../CellBridge.Editors.AspNetCore/CellBridge.Editors.AspNetCore.csproj" />
     <ProjectReference Include="../CellBridge.Storage.InMemory/CellBridge.Storage.InMemory.csproj" />
     <ProjectReference Include="../CellBridge.Storage.PostgreSql/CellBridge.Storage.PostgreSql.csproj" />
     <ProjectReference Include="../CellBridge.Storage.FileSystem/CellBridge.Storage.FileSystem.csproj" />

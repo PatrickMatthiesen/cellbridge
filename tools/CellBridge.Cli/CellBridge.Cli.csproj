@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PackAsTool>true</PackAsTool>
+    <PackageId>CellBridge.Cli</PackageId>
+    <ToolCommandName>cellbridge</ToolCommandName>
+    <PackageDescription>Command-line client for CellBridge and Office document sessions.</PackageDescription>
+    <IncludeSymbols>false</IncludeSymbols>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Remove="$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', '..', '..', 'docs', 'package-readme.md'))" />
+    <None Update="README.md" Pack="true" PackagePath="README.md" />
+    <ProjectReference Include="../../src/CellBridge.Client/CellBridge.Client.csproj" />
+    <ProjectReference Include="../CellBridge.Cli.Windows/CellBridge.Cli.Windows.csproj"
+                      ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" PrivateAssets="all"
+                      GlobalPropertiesToRemove="TargetFramework;RuntimeIdentifier;RuntimeIdentifiers;SelfContained;PublishSelfContained"
+                      IncludesWindowsBroker="true" />
+  </ItemGroup>
+
+  <!-- Copy the Windows dependencies as tool content, outside the CLI runtime graph. -->
+  <Target Name="IncludeWindowsBrokerContent" BeforeTargets="AssignTargetPaths" DependsOnTargets="ResolveProjectReferences">
+    <MSBuild Projects="@(_MSBuildProjectReferenceExistent)"
+             Targets="GetWindowsBrokerFiles"
+             Condition="'%(_MSBuildProjectReferenceExistent.IncludesWindowsBroker)' == 'true'"
+             Properties="%(_MSBuildProjectReferenceExistent.SetConfiguration);%(_MSBuildProjectReferenceExistent.SetPlatform)"
+             RemoveProperties="%(_MSBuildProjectReferenceExistent.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)">
+      <Output TaskParameter="TargetOutputs" ItemName="_WindowsBrokerFile" />
+    </MSBuild>
+    <ItemGroup>
+      <Content Include="@(_WindowsBrokerFile)">
+        <Link>WindowsBroker/%(_WindowsBrokerFile.DestinationSubDirectory)%(_WindowsBrokerFile.Filename)%(_WindowsBrokerFile.Extension)</Link>
+        <Pack>false</Pack>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      </Content>
+    </ItemGroup>
+  </Target>
+</Project>

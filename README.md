@@ -48,7 +48,7 @@ provide their own customer lifecycle and user interface.
 | Incremental transfers | Reuse stored file parts and send parts the client does not already have. |
 | Coauthoring | Two Windows desktops exchanged saved Word, Excel and PowerPoint changes under distinct accounts with AutoSave. Independent downloads retained both editors' changes. See [client coverage](docs/interoperability.md#client-coverage). |
 | Real-time collaboration | RTC is enabled by default. Multiple hosts require [Redis coordination](docs/multi-host-rtc.md). Set `CellBridgeOptions.EnableOfficeRealTime = false` to disable it, or `Protocol:EnableOfficeRealTime=false` in WebDemo. Tests observed remote Excel selections and Word cursor indicators on a single host. Desktop trials have not reproduced [live typing before a save](docs/capture-kit.md#compare-typing-before-commit). Reliable startup across all three apps remains unverified. OCS is unimplemented. |
-| Programmatic Office editing | The .NET client, emulator and opt-in bearer-authenticated MCP endpoint support targeted edits to existing `.xlsx`, `.docx` and `.pptx` files. See the [demo guide](docs/demo-library.md#edit-word-and-powerpoint-files-with-the-emulator) and [MCP Office tools](docs/mcp-workbooks.md). |
+| Programmatic Office editing | The .NET client, CellBridge CLI and opt-in MCP endpoint support targeted edits to existing `.xlsx`, `.docx` and `.pptx` files. See the [demo guide](docs/demo-library.md), [MCP Office tools](docs/mcp-workbooks.md) and [migration plan](docs/document-client-migration.md). |
 
 Direct personal Microsoft accounts are currently unsupported in CellBridge's
 native Office integration. Got a personal account through the maze? Send us a
@@ -83,6 +83,53 @@ then starts WebDemo.
 [Provision an account](docs/authentication.md#first-setup), then open
 the HTTPS endpoint shown for `webdemo`, followed by `/library`. Sign in, create
 a document and use its Office open link to edit and save it.
+
+Choose **Edit in browser** on a Word document, Excel workbook or PowerPoint
+presentation. Browser editors and desktop Office use the same files, permissions
+and revision history. The editors autosave after a 1.5-second pause. Choose
+**Save** to save immediately. **Back** saves pending changes before returning
+to the opening page or the library. If a save fails, the editor keeps your
+changes on the page and **Back** stays in the editor. A compatible coauthor
+can stay connected. If another application holds an incompatible lock, wait
+for it to release the lock and retry.
+
+If another writer saves first, the browser checks whether it can combine
+your edits with theirs. For example, two people can change different cells
+in the same workbook. If both change the same cell, the browser keeps your
+draft and reports a conflict. Copy your draft and reopen the document to
+compare the two versions. If the browser loses the save response, check what
+was saved before reapplying any edits.
+
+* **Word.** Create a `.docx`, type a heading and choose Heading 1. Use the
+  outline to navigate. Select text to format it, then choose **Save**.
+  You can also open a document that Word created. Change a word in a formatted
+  paragraph and save. Reopen the same file in Word to check the result.
+  The browser displays a continuous document with Aptos at 12 pt as the
+  fallback for body text.
+  Use the list buttons for bullets or numbering. Choose **Find** to replace
+  text. Choose **Suggesting** and select a paragraph to propose new wording.
+  Submit the proposal to save it as tracked changes. Use **Review** to accept
+  or reject individual changes, edit a proposed insertion or discuss a comment.
+  Select text in an ordinary paragraph to add a comment. You can reply, resolve,
+  reopen or delete a thread. Choose **Viewing** to read without editing.
+  Use desktop Word for tables, fields and unsupported revision structures.
+* **Excel.** Enter numbers in A1 and A2 and type `=SUM(A1:A2)` in A3.
+  The editor calculates the result when it saves. It supports basic formulas and
+  rectangular selections within `A1:AZ500` on visible sheets. Select all
+  columns of a data range before sorting. Exclude the header row. Enter a
+  range such as `A1:C10` in the address box to select it. Fill down and
+  fill right adjust relative formula references. Use `=VLOOKUP(A2,D2:E20,2,FALSE)`
+  for an exact match.
+* **Slides.** Use thumbnails to navigate a `.pptx`, edit supported text boxes
+  or add a slide at the end. Choose **Present** to preview the deck. Use desktop
+  PowerPoint for content the browser marks as read-only or omits from the preview.
+
+The editors accept files up to 16 MiB. Word accepts up to 2 MiB per save.
+Excel accepts up to 1,000 cell changes within 256 KiB. Slides accepts up to
+1,000 paragraph changes within 2 MiB. Complex files have further limits.
+The editor package embeds the built Word engine.
+To rebuild it, run `npm ci` and `npm run build` in
+`tools/word-editor`. Run `npm test` there to check editing and saving.
 
 For native Version History, configure one stable catalog GUID through
 `Parameters__DocumentLibraryId`. To opt in to revision retention in WebDemo, set

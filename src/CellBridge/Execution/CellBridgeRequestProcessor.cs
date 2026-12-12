@@ -32,6 +32,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(actor);
+        var expectedPackage = request.ExpectedPackage;
         if (!Uri.TryCreate(publicOrigin, UriKind.Absolute, out var origin) ||
             origin.Scheme is not ("http" or "https") || origin.UserInfo.Length != 0 ||
             origin.Query.Length != 0 || origin.Fragment.Length != 0 || origin.AbsolutePath != "/" ||
@@ -135,7 +136,8 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                         }
                         else if (subRequest.Type == SubRequestType.Cell)
                         {
-                            var cell = await HandleCellSubRequest(service, doc.ResourceId, subRequest, subResponse, log, operationActor, accepted, cancellationToken);
+                            var cell = await HandleCellSubRequest(service, doc.ResourceId, subRequest, subResponse, log,
+                                operationActor, accepted, expectedPackage, cancellationToken);
                             hasAcceptedSave |= cell?.HasAcceptedSave ?? false;
                             if (cell?.IsCancelled == true)
                             {
@@ -286,7 +288,8 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
         Guid resourceId,
         FssHttpSubRequest subRequest,
         FssHttpSubResponse subResponse,
-        ILogger log, CellBridgeActor actor, ImmutableArray<AcceptedSave>.Builder accepted, CancellationToken cancellationToken)
+        ILogger log, CellBridgeActor actor, ImmutableArray<AcceptedSave>.Builder accepted,
+        DocumentPackage? expectedPackage, CancellationToken cancellationToken)
     {
 
         if (!TryResolvePartition(subRequest, out var partitionKind))
@@ -355,7 +358,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
             return null;
         }
         var execution = await service.ExecuteAsync(resourceId, partitionKind, fsshttpbRequest,
-            subRequest.SubRequestDataAttributes, actor, cancellationToken);
+            subRequest.SubRequestDataAttributes, actor, expectedPackage, cancellationToken);
         accepted.AddRange(execution.AcceptedSaves);
         if (execution.IsCancelled)
         {

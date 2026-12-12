@@ -13,7 +13,10 @@ internal sealed class McpWorkbookTransport(CellBridgeInProcessHost host, Guid re
     int leaseTimeoutSeconds, TimeProvider clock)
     : ICellBridgeClientTransport
 {
+    public bool SupportsConditionalReview => true;
+
     public McpWorkbookInvocation? Invocation { private get; set; }
+    public CellBridgeActor Actor => (Invocation ?? throw new CellBridgeProtocolException("FileUnauthorizedAccess")).Actor;
     private Guid _clientId;
     private long? _lastLeaseRequest;
 
@@ -89,9 +92,17 @@ internal sealed record McpWorkbookInvocation(
 
     public McpWorkbookInvocation Bind(McpWorkbookEntry entry)
     {
+        var access = DocumentAccess.Read | DocumentAccess.Write;
+        if (Actor.AccessLimit is { } limit)
+        {
+            if (limit.ResourceId != entry.Key.ResourceId ||
+                limit.LifecycleGeneration is { } generation && generation != entry.LifecycleGeneration)
+                throw new CellBridgeProtocolException("FileUnauthorizedAccess");
+            access &= limit.Access;
+        }
         var actor = Actor with
         {
-            AccessLimit = new DocumentAccessLimit(entry.Key.ResourceId, DocumentAccess.Read | DocumentAccess.Write)
+            AccessLimit = new DocumentAccessLimit(entry.Key.ResourceId, access)
             {
                 LifecycleGeneration = entry.LifecycleGeneration,
             },

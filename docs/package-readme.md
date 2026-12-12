@@ -56,6 +56,50 @@ and require the base revision for each edit. They rewrite affected Open XML
 package parts through the raw ZIP layer and report conflicts when changes
 overlap or a target cannot be matched safely.
 
+`CellBridge.Editors.AspNetCore` is an optional browser editor package for an
+existing authenticated CellBridge app. The app supplies authentication,
+`CellBridgeDocumentService` and document permissions. The package embeds its
+HTML, JavaScript and CSS and runs without Razor or WebDemo.
+
+```csharp
+using CellBridge.Editors.AspNetCore;
+
+// Before building the app.
+services.AddCellBridgeEditors();
+
+// After building the app.
+app.MapGroup("/edit").MapCellBridgeEditors(options => options.LibraryPath = "/files");
+```
+
+Link to `/edit/word/{id}`, `/edit/workbooks/{id}` or `/edit/slides/{id}` with
+the document's resource GUID. `EnableWord`, `EnableWorkbook` and `EnableSlides`
+default to `true`. Set a switch to `false` to omit that editor. Include the
+app's path base in links. The package includes it in generated URLs and the
+`LibraryPath` fallback for Back. Pass a URL-encoded local `returnUrl` query
+value to choose a Back destination. Include the path base in that value too.
+
+Word stores suggestions and comments in the DOCX. The editor autosaves ordinary
+edits. A user must submit a suggestion or comment before the editor saves it.
+When Track Changes is on, the editor opens in Suggesting mode for writers.
+The host supplies the author's display name through the authenticated CellBridge
+actor. Each review action checks the document version and write permission.
+
+The native Word review route is `/api/word/{id}/revisions` under the editor
+route group. GET returns the current version, revisions, review permission
+and antiforgery token. POST takes `version`, `source`, `id` and a `decision`
+of `accept` or `reject`. Send the same session cookies and the token in
+`X-CellBridge-CSRF`. Copy the source and ID from the same response. Source
+is a body block index that counts tables. A stale base requires a fresh read.
+
+Use `CellBridge.Client.Word.IWordReviewSession` to review the same document
+through either provider. For native access, sign in with
+`NativeWordReviewClient.SignInAsync` and call `ForDocument(resourceId)`.
+For Office, pass a caller-owned `CellBridgeDocumentSession` to
+`new OfficeWordReviewSession(document)`. Open it in `LazyWriter` mode for
+decisions. Use `ListAsync` and pass the returned version, source and ID to
+`DecideAsync`. Versions belong to one provider. After an uncertain outcome,
+reopen the document and check the remaining revisions before deciding again.
+
 `CellBridge.Mcp.AspNetCore` adds opt-in Model Context Protocol tools for
 existing `.xlsx`, `.docx` and `.pptx` files. Register them with `AddCellBridgeMcp`
 and expose the Streamable HTTP endpoint with `MapCellBridgeMcp("/mcp")`. Configure a

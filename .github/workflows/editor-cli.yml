@@ -1,0 +1,61 @@
+name: Editor and CLI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  editor:
+    name: Editor JavaScript
+    runs-on: ubuntu-latest
+    container: node:24-bookworm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run editor tests
+        working-directory: tools/word-editor
+        run: |
+          npm ci
+          npm test
+      - name: Run workbook summary tests
+        run: node --test tests/CellBridge.WebDemo.Tests/workbook-summary.test.mjs
+      - name: Verify the committed editor bundle and license notice
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git ls-files --error-unmatch src/CellBridge.Editors.AspNetCore/Assets/word-engine.js src/CellBridge.Editors.AspNetCore/Assets/word-engine.LICENSE.txt
+          npm --prefix tools/word-editor run build
+          git diff --exit-code HEAD -- src/CellBridge.Editors.AspNetCore/Assets/word-engine.js src/CellBridge.Editors.AspNetCore/Assets/word-engine.LICENSE.txt
+
+  cli:
+    name: Installed CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Pack and test the installed CLI
+        shell: pwsh
+        run: |
+          $packages = Join-Path $env:RUNNER_TEMP cellbridge-cli-packages
+          dotnet pack tools/CellBridge.Cli/CellBridge.Cli.csproj --configuration Release --output $packages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $package = @(Get-ChildItem -LiteralPath $packages -Filter 'CellBridge.Cli.*.nupkg')
+          if ($package.Count -ne 1) { throw 'Expected exactly one CLI package.' }
+          python tests/CellBridge.Cli.Tests/smoke.py $package[0].FullName

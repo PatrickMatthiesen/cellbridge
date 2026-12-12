@@ -430,6 +430,7 @@ static async Task<IResult> HandleAdmittedCellStoragePost(HttpContext ctx, CellBr
     var actor = CellBridgeActor.FromPrincipal(ctx.User);
     if (actor is null) return Results.Unauthorized();
     if (!ProtocolRequestAllowed(ctx)) return Results.StatusCode(415);
+    ctx.Response.Headers["X-CellBridge-Review"] = "conditional-v1";
     ctx.Response.Headers.CacheControl = "private, no-store";
     var log = ctx.RequestServices.GetRequiredService<ILogger<CellBridgeDocumentService>>();
     var options = ctx.RequestServices.GetRequiredService<CellBridgeOptions>();

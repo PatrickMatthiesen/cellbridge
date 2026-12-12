@@ -42,7 +42,23 @@ endpoint. Word may require approval of its forms-sign-in host; see
 [Office sign-in](authentication.md#desktop-validation).
 [Client coverage](interoperability.md#client-coverage) lists tested scenarios.
 
-## Edit an Excel workbook with the emulator
+## Build and install the document CLI
+
+Pack the `CellBridge.Cli` .NET tool and install its `cellbridge` command in a
+local directory. Run these commands from the repository root.
+
+```sh
+dotnet pack tools/CellBridge.Cli -o artifacts/cli-packages
+dotnet tool install CellBridge.Cli --prerelease --source "$PWD/artifacts/cli-packages" --tool-path artifacts/cli-tools
+./artifacts/cli-tools/cellbridge --help
+```
+
+The examples below assume `cellbridge` is on your `PATH`. The tool runs on
+Windows and Linux. On Windows, the same package includes
+[personal OneDrive sign-in](#sign-in-to-personal-onedrive-on-windows) through
+Windows Web Account Manager.
+
+## Edit an Excel workbook with the CLI
 
 Copy the workbook URL from **Copy link / access**. Set `CELLBRIDGE_LOGIN` and
 `CELLBRIDGE_PASSWORD` for a WebDemo account or set `CELLBRIDGE_BEARER_TOKEN`
@@ -51,30 +67,30 @@ before attempting a save. Start the interactive client and use `sheets` to find
 the sheet ID.
 
 ```sh
-dotnet run --project tools/CellBridge.Emulator -- interactive "$WORKBOOK_URL"
+cellbridge interactive "$WORKBOOK_URL"
 ```
 
 For a desktop Excel capture, use a disposable workbook and distinct accounts
-for desktop Excel and the emulator. Start the capture, open the workbook in
-desktop Excel, then save one cell with the emulator. Enable server capture
-with `Protocol:CaptureDirectory` to record the emulator request alongside
+for desktop Excel and the CLI. Start the capture, open the workbook in
+desktop Excel, then save one cell with the CLI. Enable server capture
+with `Protocol:CaptureDirectory` to record the CLI request alongside
 Excel's traffic when using Windows process-local capture. In this example the
 sheet ID is `1` and the new value in `B2` is the number `42`. Start with a
-different value in `B2` so the emulator sends a `PutChanges` request.
+different value in `B2` so the CLI sends a `PutChanges` request.
 
 ```sh
-dotnet run --project tools/CellBridge.Emulator -- save "$WORKBOOK_URL" 1 B2 42
+cellbridge --backend office save "$WORKBOOK_URL" 1 B2 42
 ```
 
 Before reopening, record whether Excel shows the new value, prompts to reload,
 or reports repair. Save a disjoint edit from desktop Excel and reopen the
 workbook to check that both values survived. Close Excel and let the RTC
 connection close before stopping and validating the capture.
-Confirm the emulator sent `PutChanges` and record any channel 3 notifications
+Confirm the CLI sent `PutChanges` and record any channel 3 notifications
 and their `FullSaveId` or `SavRev` fields. Record if no matching notification
 appeared. [Capture workflow](capture-kit.md)
 
-Emulator and MCP saves publish a replacement workbook and send an RTC
+CLI and MCP saves publish a replacement workbook and send an RTC
 persisted-content hint when connected. They omit Excel's prior runtime revision
 pointer because neither writer produces Excel's separate revision stream.
 Open desktop Excel can show **Refresh Recommended** after a peer save. Reopen
@@ -102,21 +118,38 @@ runtime pointer. CellBridge keeps the refresh behavior above until it can
 verify a native live merge across consecutive peer saves.
 [MS-XLSX revision pointer definition](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/5082e3cf-b020-4599-b656-3b4207f0470d)
 
-## Test the emulator against SharePoint
+## Run protocol simulations and watch a session
+
+`simulate` runs the coauthor or conflict scenario directly over the Office
+protocol. Use a disposable workbook. The scenarios save changes and use
+numbered credentials such as `CELLBRIDGE_LOGIN_1` and `CELLBRIDGE_PASSWORD_1`.
+Use `diagnostics watch` to observe a separate session. Pass `--editor` to
+join it as an editor.
+
+```sh
+cellbridge simulate "$WORKBOOK_URL" coauthor 2 1
+cellbridge simulate "$WORKBOOK_URL" conflict 1 B2
+cellbridge diagnostics watch "$WORKBOOK_URL"
+```
+
+These commands and the existing Office editing commands default to the
+Office backend. You can also select it with `--backend office`.
+
+## Test the CLI against SharePoint
 
 Use a disposable `.xlsx` file and its direct document URL. The test account
 needs read access for the first open and edit access for the save. Live
-emulator compatibility with SharePoint Server and SharePoint Online still
+CLI compatibility with SharePoint Server and SharePoint Online still
 needs verification.
 
 For a SharePoint Server farm that uses Integrated Windows Authentication,
-run the emulator on a machine that can reach the farm while signed in as the
+run the CLI on a machine that can reach the farm while signed in as the
 test user. Use PowerShell to set the environment variables and start the client.
 
 ```powershell
 $env:CELLBRIDGE_SHAREPOINT = '1'
 $env:CELLBRIDGE_USE_DEFAULT_CREDENTIALS = '1'
-dotnet run --project tools/CellBridge.Emulator -- interactive $env:WORKBOOK_URL
+cellbridge interactive $env:WORKBOOK_URL
 ```
 
 Set `WORKBOOK_URL` to the direct document URL first. If you know the web's
@@ -138,10 +171,10 @@ POST separately tests whether that endpoint accepts the token.
 2. Run `set <sheet-id> B2 42` with a value that differs from the original, then
    run `quit`. Download the file independently through SharePoint and verify
    the saved value.
-3. Open a fresh emulator session and check the same cell. Test two users and
+3. Open a fresh CLI session and check the same cell. Test two users and
    lock renewal after the single-user save and reopen pass.
 
-## Edit Word and PowerPoint files with the emulator
+## Edit Word and PowerPoint files with the CLI
 
 Copy the document URL from **Copy link / access** and use the same login or
 bearer environment variables as for Excel. The account needs write access to
@@ -149,8 +182,8 @@ save. Each command opens a session that joins Coauth on its first write by
 default. Pass `--editor` to join when the session opens.
 
 ```sh
-dotnet run --project tools/CellBridge.Emulator -- word "$DOCUMENT_URL"
-dotnet run --project tools/CellBridge.Emulator -- powerpoint "$PRESENTATION_URL"
+cellbridge word "$DOCUMENT_URL"
+cellbridge powerpoint "$PRESENTATION_URL"
 ```
 
 In Word, use `summary`, `headings` and `read [start-index [max-paragraphs]]`
@@ -180,23 +213,61 @@ Use `--script <file>` for a command file or `--script -` for standard input.
 Scripts expect `Success` for each edit unless `expect <status> <edit-or-retry>`
 specifies another status.
 
+## Review tracked Word changes
+
+Select a backend for `word revisions`. Office uses the direct document URL and
+the Office session credentials. Native uses a document GUID, an explicit HTTPS
+server and WebDemo login credentials. Set `--prefix` if the host mounts its
+editor routes at a separate path.
+
+```sh
+cellbridge --backend office word revisions list "$DOCUMENT_URL" --json
+cellbridge --backend native word revisions list "$DOCUMENT_ID" --server "$SERVER_ORIGIN" --json
+```
+
+`accept` and `reject` require `--version`, `--source` and `--id` from a list
+result for the same document and backend. List again after a conflict or an
+unknown outcome. Changes require a server that supports conditional review.
+
+For example, after selecting one insertion in the native list, use its
+`source` and `id` and the response's `version`. The source counts tables as
+well as paragraphs. Accepting an inserted break keeps it. Rejecting that
+break joins the paragraphs.
+
+```sh
+cellbridge --backend native word revisions accept "$DOCUMENT_ID" \
+  --server "$SERVER_ORIGIN" --version "$VERSION" --source "$SOURCE" --id "$CHANGE_ID" --json
+```
+
+For review commands, read the JSON result on standard output and diagnostics
+on standard error. Exit code 0 means success, 2 means invalid arguments and
+130 means cancellation. Other failures return 1. If the result reports
+`outcomeUnknown`, reopen the document and check whether the change is still
+pending before attempting a new decision.
+
+Each one-shot Office invocation opens a new protocol participant. For
+repeated edits alongside a long-running desktop session, use a persistent
+SDK session. A server can count departed participants toward its session
+limit until the last coauthor leaves.
+
 ## Sign in to personal OneDrive on Windows
 
 Use the direct document URL at `https://d.docs.live.net` with `--wam`.
-Windows Web Account Manager must be able to sign in silently with your
-personal Microsoft account. The emulator selects SharePoint transport
+This option requires Windows 10 version 2004 or later. Windows Web Account
+Manager must be able to sign in silently with your
+personal Microsoft account. The CLI selects SharePoint transport
 automatically and keeps the sign-in ticket in memory for the session.
 
 ```powershell
-'summary', 'quit' | dotnet run --project tools/CellBridge.Emulator -- word $env:DOCUMENT_URL --wam --script -
+'summary', 'quit' | cellbridge word $env:DOCUMENT_URL --wam --script -
 ```
 
 Set `DOCUMENT_URL` to the direct Word document URL before running the example.
-`--wam` also works with `powerpoint`, `watch`, `interactive` and `save`.
+`--wam` also works with `powerpoint`, `diagnostics watch`, `interactive` and `save`.
 Leave login, password, password stdin, default credentials, bearer token and
 manual WLID ticket settings unset. Use numbered credentials for scenarios or
 `--account`. WAM supports personal OneDrive on the default HTTPS port.
-The emulator reports an error if Windows requires interaction. It acquires
+The CLI reports an error if Windows requires interaction. It acquires
 one ticket per run. Start a new run if the ticket expires.
 
 ## Import existing files

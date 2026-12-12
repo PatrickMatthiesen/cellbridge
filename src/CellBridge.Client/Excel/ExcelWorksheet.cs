@@ -18,6 +18,10 @@ internal sealed class ExcelWorksheet
     private readonly (CellRange Range, string Type)[] _formulaRanges;
     private readonly bool _protected;
     private (CellRange Range, uint HeaderRows)[]? _tableHeaders;
+    private PlainEditingRestrictions? _plainEditing;
+
+    private sealed record PlainEditingRestrictions(bool ReadOnly, CellRange[] Links, CellRange[] Calculated,
+        bool[] FormattedColumns);
 
     internal ExcelWorksheet(ExcelPackage package, XElement root, string part)
     {
@@ -27,8 +31,8 @@ internal sealed class ExcelWorksheet
         _data = root.Element(S + "sheetData") ?? throw new InvalidDataException("The worksheet has no sheetData.");
         _columns = root.Elements(S + "cols").SelectMany(cols => cols.Elements(S + "col")).Select(col =>
             ((int?)col.Attribute("min") ?? 0, (int?)col.Attribute("max") ?? 0, (uint?)col.Attribute("style") ?? 0)).ToArray();
-        _merged = root.Element(S + "mergeCells")?.Elements(S + "mergeCell")
-            .Select(merge => CellRange.Parse(Required(merge, "ref"))).ToArray() ?? [];
+        _merged = root.Elements(S + "mergeCells").Elements(S + "mergeCell")
+            .Select(merge => CellRange.Parse(Required(merge, "ref"))).ToArray();
         _protected = IsTrue(root.Element(S + "sheetProtection")?.Attribute("sheet"));
         var ranges = new List<(CellRange Range, string Type)>();
         var rowIndex = 0;
@@ -67,20 +71,220 @@ internal sealed class ExcelWorksheet
     {
         var cell = Find(address);
         var style = Style(address, cell);
-        var value = Value(cell, address);
-        var cached = value.Type == ExcelCellType.Formula && cell!.Element(S + "v") is { } result &&
-            (result.Value.Length > 0 || (string?)cell.Attribute("t") == "str") ? Scalar(cell) : null;
+        var (value, cached) = ReadValues(cell, address, includeFormulaCache: true);
         return new ExcelCell(address.ToString(), value, cached, cached is not null,
             style, AsDate(cached ?? value, style));
     }
 
+    internal (ExcelCellValue Value, ExcelCellValue? Cached) ReadValues(CellAddress address, bool includeFormulaCache) =>
+        ReadValues(Find(address), address, includeFormulaCache);
+
+    private (ExcelCellValue Value, ExcelCellValue? Cached) ReadValues(XElement? cell, CellAddress address,
+        bool includeFormulaCache)
+    {
+        var value = Value(cell, address);
+        var cached = includeFormulaCache && value.Type == ExcelCellType.Formula && cell!.Element(S + "v") is { } result &&
+            (result.Value.Length > 0 || (string?)cell.Attribute("t") == "str") ? Scalar(cell) : null;
+        return (value, cached);
+    }
+
     internal ExcelCellValue Value(CellAddress address) => Value(Find(address), address);
 
-    internal IEnumerable<CellAddress> Addresses()
+    internal IEnumerable<CellAddress> Addresses(CellRange? bounds = null)
     {
         foreach (var (row, contents) in _rows)
+        {
+            if (bounds is { } range && row > range.End.Row)
+                yield break;
+            if (bounds is { } start && row < start.Start.Row)
+                continue;
             foreach (var column in contents.Cells.Keys)
-                yield return new CellAddress(row, column);
+            {
+                if (bounds is { } limit && column > limit.End.Column)
+                    break;
+                if (bounds is null || column >= bounds.Value.Start.Column)
+                    yield return new CellAddress(row, column);
+            }
+        }
+    }
+
+    internal void ValidatePlainEditing(int maxColumns, int maxRanges)
+    {
+        if (_plainEditing is not null)
+            return;
+
+        XName alternate = XName.Get("AlternateContent", "http://schemas.openxmlformats.org/markup-compatibility/2006");
+        var readOnly = _root.Elements().Any(element => element.Name == alternate ||
+            element.Name.Namespace == S && element.Name.LocalName is
+                "sheetProtection" or "protectedRanges" or "dataValidations" or "tableParts" or
+                "pivotTableParts" or "extLst" or "conditionalFormatting");
+        readOnly |= _package.HasStructuredDataRelationships(_part);
+        var links = _root.Elements(S + "hyperlinks").Elements(S + "hyperlink")
+            .Select(link => CellRange.Parse(Required(link, "ref"))).ToArray();
+        var calculated = _formulaRanges.Where(formula => formula.Type is "array" or "dataTable")
+            .Select(formula => formula.Range).ToArray();
+        if (links.Length + _merged.Length > maxRanges || calculated.Length > maxRanges)
+            throw new InvalidDataException("The worksheet has too many protected or calculated cell ranges for the browser.");
+        if (_root.Elements(S + "sheetData").Count() != 1 || _data.Elements().Any(row => row.Name != S + "row"))
+            throw new InvalidDataException("Open this workbook in Excel to work with its worksheet structure.");
+        foreach (var (row, contents) in _rows)
+        {
+            if (contents.Element.Elements().Any(element => element.Name != S + "c" && element.Name != S + "extLst"))
+                throw new InvalidDataException("Open this workbook in Excel to work with its worksheet structure.");
+            foreach (var (column, cell) in contents.Cells)
+            {
+                var formula = cell.Elements(S + "f").SingleOrDefault();
+                var type = (string?)formula?.Attribute("t");
+                if (type is not (null or "normal" or "shared" or "array" or "dataTable"))
+                    throw new InvalidDataException("Open this workbook in Excel to work with its formula type.");
+                if (type is "array" or "dataTable" &&
+                    !CellRange.Parse(Required(formula!, "ref")).Contains(new CellAddress(row, column)))
+                    throw new InvalidDataException("A calculated range does not include its formula cell.");
+            }
+        }
+
+        var formattedColumns = new bool[maxColumns + 1];
+        foreach (var (min, max, style) in _columns)
+        {
+            if (min < 1 || max < min || max > CellAddress.LastColumn)
+                throw new InvalidDataException("The worksheet has an invalid column range.");
+            if (min <= maxColumns && !_package.Styles.IsGeneral(style))
+                Array.Fill(formattedColumns, true, min, Math.Min(max, maxColumns) - min + 1);
+        }
+        _plainEditing = new PlainEditingRestrictions(readOnly, links, calculated, formattedColumns);
+    }
+
+    internal bool PlainEditingReadOnly => _plainEditing!.ReadOnly;
+
+    internal IEnumerable<CellRange> PlainReadOnlyRanges(CellRange bounds)
+    {
+        var restrictions = _plainEditing!;
+        foreach (var range in _merged.Concat(restrictions.Links).Concat(restrictions.Calculated))
+        {
+            var start = new CellAddress(Math.Max(bounds.Start.Row, range.Start.Row),
+                Math.Max(bounds.Start.Column, range.Start.Column));
+            var end = new CellAddress(Math.Min(bounds.End.Row, range.End.Row),
+                Math.Min(bounds.End.Column, range.End.Column));
+            if (start.Row <= end.Row && start.Column <= end.Column)
+                yield return new CellRange(start, end);
+        }
+
+        // These ranges describe missing cells. Physical cells have their own editability check.
+        var formattedRows = new bool[bounds.End.Row - bounds.Start.Row + 1];
+        var generalRowOverrides = new bool[formattedRows.Length];
+        foreach (var (index, row) in _rows)
+        {
+            if (index > bounds.End.Row)
+                break;
+            if (index < bounds.Start.Row || (uint?)row.Element.Attribute("s") is not { } style)
+                continue;
+            var offset = index - bounds.Start.Row;
+            formattedRows[offset] = !_package.Styles.IsGeneral(style);
+            generalRowOverrides[offset] = !formattedRows[offset] && CustomRowStyle(row) is not null;
+        }
+
+        foreach (var (first, last) in Runs(bounds.Start.Row, bounds.End.Row,
+            row => formattedRows[row - bounds.Start.Row]))
+            yield return new CellRange(new CellAddress(first, bounds.Start.Column), new CellAddress(last, bounds.End.Column));
+
+        var formattedDefault = !_package.Styles.IsGeneral(0);
+        var columnRuns = Runs(bounds.Start.Column, bounds.End.Column,
+            column => formattedDefault || restrictions.FormattedColumns[column]).ToArray();
+        if (columnRuns.Length == 0)
+            yield break;
+        foreach (var (firstRow, lastRow) in Runs(bounds.Start.Row, bounds.End.Row,
+            row => !generalRowOverrides[row - bounds.Start.Row]))
+            foreach (var (firstColumn, lastColumn) in columnRuns)
+                yield return new CellRange(new CellAddress(firstRow, firstColumn), new CellAddress(lastRow, lastColumn));
+    }
+
+    private static IEnumerable<(int First, int Last)> Runs(int first, int last, Func<int, bool> includes)
+    {
+        for (var index = first; index <= last; index++)
+        {
+            if (!includes(index))
+                continue;
+            var start = index;
+            while (index < last && includes(index + 1))
+                index++;
+            yield return (start, index);
+        }
+    }
+
+    internal bool IsPlainCellEditable(CellAddress address, bool allowOrdinaryFormula = false)
+    {
+        var restrictions = _plainEditing!;
+        if (restrictions.ReadOnly || _merged.Any(range => range.Contains(address)) ||
+            restrictions.Links.Any(range => range.Contains(address)) ||
+            restrictions.Calculated.Any(range => range.Contains(address)))
+            return false;
+
+        var cell = Find(address);
+        _rows.TryGetValue(address.Row, out var row);
+        var cellStyle = (uint?)cell?.Attribute("s");
+        var rowStyle = (uint?)row?.Element.Attribute("s");
+        if ((cellStyle ?? rowStyle) is { } style && !_package.Styles.IsGeneral(style))
+            return false;
+        if (cellStyle is null && (rowStyle is null || row is null || CustomRowStyle(row) is null) &&
+            (restrictions.FormattedColumns[address.Column] || !_package.Styles.IsGeneral(0)))
+            return false;
+        if (cell is null)
+            return true;
+
+        if (cell.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration && attribute.Name != "r" &&
+            attribute.Name != "s" && attribute.Name != "t"))
+            return false;
+
+        var type = (string?)cell.Attribute("t");
+        if (allowOrdinaryFormula && IsOrdinaryFormula(cell))
+            return type is null or "n" or "str" or "b" or "e" &&
+                cell.Elements().All(element => element.Name == S + "f" || element.Name == S + "v") &&
+                !_formulaRanges.Any(formula => formula.Range.Contains(address));
+
+        if (type is not (null or "n" or "s" or "inlineStr" or "str") ||
+            cell.Elements().Any(element => element.Name != S + "v" && element.Name != S + "is"))
+            return false;
+
+        return type switch
+        {
+            "s" => !_package.SharedString(RequiredValue(cell)).Markup.Elements().Any(item => item.Name != S + "t"),
+            "inlineStr" => cell.Element(S + "is") is { } inline && !inline.Elements().Any(item => item.Name != S + "t"),
+            _ => true
+        };
+    }
+
+    internal bool IsOrdinaryFormula(CellAddress address) => IsOrdinaryFormula(Find(address));
+
+    private static bool IsOrdinaryFormula(XElement? cell) =>
+        cell?.Element(S + "f") is { HasElements: false } formula &&
+        cell.Attribute("cm") is null && cell.Attribute("vm") is null &&
+        formula.Attributes().All(attribute => attribute.IsNamespaceDeclaration ||
+            attribute.Name == "t" && attribute.Value == "normal");
+
+    private static string RequiredValue(XElement cell) => cell.Element(S + "v")?.Value
+        ?? throw new InvalidDataException("A cell references a missing shared string index.");
+
+    internal bool IsCalculatedCell(CellAddress address) =>
+        _plainEditing!.Calculated.Any(range => range.Contains(address));
+
+    internal bool InvalidateFormulaCaches()
+    {
+        var changed = false;
+        foreach (var (row, contents) in _rows)
+        {
+            foreach (var (column, cell) in contents.Cells)
+            {
+                if (cell.Element(S + "f") is null && !IsCalculatedCell(new CellAddress(row, column)))
+                    continue;
+                if (cell.Element(S + "v") is null && cell.Element(S + "is") is null && cell.Attribute("t") is null)
+                    continue;
+                cell.Element(S + "v")?.Remove();
+                cell.Element(S + "is")?.Remove();
+                cell.Attribute("t")?.Remove();
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     internal string EffectiveStyle(CellAddress address) => _package.Styles.Signature(Style(address, Find(address)));

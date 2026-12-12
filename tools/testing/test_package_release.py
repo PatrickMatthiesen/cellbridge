@@ -5,26 +5,50 @@ import zipfile
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from package_manifest import PROJECTS, build_manifest, validate_release
+from package_manifest import LIBRARY_PROJECTS, PROJECTS, TOOL_PROJECT, build_manifest, validate_release
 
 VERSION = "0.1.0-beta.1"
 COMMIT = "a" * 40
+TOOL_LAYOUT = "tools/net11.0/any/"
+TOOL_FILES = (
+    "CellBridge.Cli.dll", "CellBridge.Cli.deps.json", "CellBridge.Cli.runtimeconfig.json",
+    "CellBridge.Client.dll", "CellBridge.dll", "CellBridge.FssHttpB.dll",
+    "WindowsBroker/CellBridge.Cli.Windows.dll", "WindowsBroker/CellBridge.Cli.Windows.deps.json",
+    "WindowsBroker/Microsoft.Windows.SDK.NET.dll", "WindowsBroker/WinRT.Runtime.dll",
+)
+
+
+def tool_package(path):
+    return path / f"CellBridge.Cli.{VERSION}.nupkg"
 
 
 def artifacts(path):
     for package_id in PROJECTS:
+        tool = package_id == TOOL_PROJECT
+        package_metadata = ('<packageTypes><packageType name="DotnetTool"/></packageTypes>' if tool else
+                            f'<dependencies><group targetFramework="net11.0">'
+                            f'<dependency id="CellBridge" version="{VERSION}"/></group></dependencies>')
         metadata = f'''<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
           <metadata><id>{package_id}</id><version>{VERSION}</version>
           <license type="expression">MIT</license><readme>README.md</readme>
           <repository type="git" url="https://github.com/PatrickMatthiesen/cellbridge" commit="{COMMIT}"/>
-          <dependencies><group targetFramework="net11.0"><dependency id="CellBridge" version="{VERSION}"/></group></dependencies>
+          {package_metadata}
           </metadata></package>'''
-        for extension, binary in (("nupkg", "dll"), ("snupkg", "pdb")):
-            with zipfile.ZipFile(path / f"{package_id}.{VERSION}.{extension}", "w") as z:
+        with zipfile.ZipFile(path / f"{package_id}.{VERSION}.nupkg", "w") as z:
+            z.writestr(package_id + ".nuspec", metadata)
+            z.writestr("README.md", "fixture package")
+            if tool:
+                for name in TOOL_FILES:
+                    z.writestr(TOOL_LAYOUT + name, b"fixture")
+                z.writestr(TOOL_LAYOUT + "DotnetToolSettings.xml",
+                           '<DotNetCliTool Version="1"><Commands><Command Name="cellbridge" '
+                           'EntryPoint="CellBridge.Cli.dll" Runner="dotnet"/></Commands></DotNetCliTool>')
+            else:
+                z.writestr(f"lib/net11.0/{package_id}.dll", b"fixture")
+        if not tool:
+            with zipfile.ZipFile(path / f"{package_id}.{VERSION}.snupkg", "w") as z:
                 z.writestr(package_id + ".nuspec", metadata)
-                z.writestr(f"lib/net11.0/{package_id}.{binary}", b"fixture")
-                if extension == "nupkg":
-                    z.writestr("README.md", "fixture package")
+                z.writestr(f"lib/net11.0/{package_id}.pdb", b"fixture")
     (path / "manifest.json").write_text(json.dumps(build_manifest(path, VERSION, COMMIT, False)))
 
 
@@ -39,7 +63,65 @@ def change_archive(path, transform):
 
 def test_exact_release_artifacts_pass(tmp_path):
     artifacts(tmp_path)
-    assert len(validate_release(tmp_path, VERSION, COMMIT)["packages"]) == len(PROJECTS)
+    packages = validate_release(tmp_path, VERSION, COMMIT)["packages"]
+    assert len(packages) == 15
+    assert sum("symbols" in package for package in packages) == 14
+    cli = next(package for package in packages if package["id"] == "CellBridge.Cli")
+    assert cli["file"] == tool_package(tmp_path).name
+    assert "symbols" not in cli and "symbolsSha256" not in cli
+    assert cli["repositoryCommit"] == COMMIT
+
+
+def test_missing_tool_fails(tmp_path):
+    artifacts(tmp_path)
+    tool_package(tmp_path).unlink()
+    with pytest.raises(RuntimeError, match="expected package set"):
+        validate_release(tmp_path, VERSION, COMMIT)
+
+
+def test_unexpected_tool_symbols_fail(tmp_path):
+    artifacts(tmp_path)
+    tool_package(tmp_path).with_suffix(".snupkg").write_bytes(b"unexpected")
+    with pytest.raises(RuntimeError, match="Symbol packages must match"):
+        validate_release(tmp_path, VERSION, COMMIT)
+
+
+@pytest.mark.parametrize("filename", (*TOOL_FILES, "DotnetToolSettings.xml"))
+def test_missing_tool_payload_fails(tmp_path, filename):
+    artifacts(tmp_path)
+    change_archive(tool_package(tmp_path), lambda files: files.pop(TOOL_LAYOUT + filename))
+    with pytest.raises(RuntimeError, match="Missing CellBridge.Cli tool files"):
+        build_manifest(tmp_path, VERSION, COMMIT, False)
+
+
+@pytest.mark.parametrize("old,new,expected", [
+    (b'DotnetTool"', b'Dependency"', "DotnetTool package type"),
+    (COMMIT.encode(), b"b" * 40, "Repository commit mismatch"),
+    (VERSION.encode(), b"0.1.0-beta.2", "Incorrect version or license"),
+])
+def test_invalid_tool_metadata_fails(tmp_path, old, new, expected):
+    artifacts(tmp_path)
+    nuspec = "CellBridge.Cli.nuspec"
+    change_archive(tool_package(tmp_path), lambda files: files.update({nuspec: files[nuspec].replace(old, new)}))
+    with pytest.raises(RuntimeError, match=expected):
+        build_manifest(tmp_path, VERSION, COMMIT, False)
+
+
+def test_invalid_tool_command_fails(tmp_path):
+    artifacts(tmp_path)
+    settings = TOOL_LAYOUT + "DotnetToolSettings.xml"
+    change_archive(tool_package(tmp_path), lambda files: files.update({
+        settings: files[settings].replace(b'Name="cellbridge"', b'Name="other"')}))
+    with pytest.raises(RuntimeError, match="must install the cellbridge command"):
+        build_manifest(tmp_path, VERSION, COMMIT, False)
+
+
+def test_changed_tool_payload_fails_hash_validation(tmp_path):
+    artifacts(tmp_path)
+    change_archive(tool_package(tmp_path), lambda files: files.update({
+        TOOL_LAYOUT + "WindowsBroker/CellBridge.Cli.Windows.dll": b"changed"}))
+    with pytest.raises(RuntimeError, match="hashes"):
+        validate_release(tmp_path, VERSION, COMMIT)
 
 
 @pytest.mark.parametrize("field,value", [("sourceDirty", True), ("sourceCommit", "b" * 40), ("version", "0.1.0-beta.2")])
@@ -98,9 +180,9 @@ def test_uploads_primaries_before_symbols_and_discovers_symbol_endpoint():
     calls = []
     push_packages("packages", VERSION, "temporary-fixture-key",
         lambda command: (calls.append(command), SimpleNamespace(returncode=0))[1])
-    assert len(calls) == 2 * len(PROJECTS)
+    assert len(calls) == 29
     assert [Path(c[3]).name for c in calls[:len(PROJECTS)]] == [f"{n}.{VERSION}.nupkg" for n in PROJECTS]
-    assert [Path(c[3]).name for c in calls[len(PROJECTS):]] == [f"{n}.{VERSION}.snupkg" for n in PROJECTS]
+    assert [Path(c[3]).name for c in calls[len(PROJECTS):]] == [f"{n}.{VERSION}.snupkg" for n in LIBRARY_PROJECTS]
     assert all("--no-symbols" in c for c in calls[:len(PROJECTS)])
     assert all("--no-symbols" not in c for c in calls[len(PROJECTS):])
     assert all("--skip-duplicate" not in c for c in calls)
@@ -174,20 +256,22 @@ def signed_payload(path):
     return buffer.getvalue()
 
 
-def test_resume_skips_only_identical_primary_and_retries_all_symbols(tmp_path):
+@pytest.mark.parametrize("existing", [LIBRARY_PROJECTS[0], TOOL_PROJECT])
+def test_resume_skips_only_identical_primary_and_retries_all_symbols(tmp_path, existing):
     from types import SimpleNamespace
     from publish_packages import push_packages
     artifacts(tmp_path)
-    first = PROJECTS[0]
-    public = signed_payload(tmp_path / f"{first}.{VERSION}.nupkg")
+    public = signed_payload(tmp_path / f"{existing}.{VERSION}.nupkg")
     calls = []
     push_packages(tmp_path, VERSION, "fixture", lambda c: (calls.append(c), SimpleNamespace(returncode=0))[1],
-                  resume=True, fetch=lambda name, version: public if name == first else None)
-    assert len(calls) == 2 * len(PROJECTS) - 1
-    assert [Path(c[3]).name for c in calls[:len(PROJECTS)-1]] == [f"{n}.{VERSION}.nupkg" for n in PROJECTS[1:]]
-    assert all("--skip-duplicate" not in c for c in calls[:len(PROJECTS)-1])
-    assert [Path(c[3]).name for c in calls[len(PROJECTS)-1:]] == [f"{n}.{VERSION}.snupkg" for n in PROJECTS]
-    assert all("--skip-duplicate" in c for c in calls[len(PROJECTS)-1:])
+                  resume=True, fetch=lambda name, version: public if name == existing else None)
+    primary_count = len(PROJECTS) - 1
+    assert len(calls) == 28
+    assert [Path(c[3]).name for c in calls[:primary_count]] == [
+        f"{n}.{VERSION}.nupkg" for n in PROJECTS if n != existing]
+    assert all("--skip-duplicate" not in c for c in calls[:primary_count])
+    assert [Path(c[3]).name for c in calls[primary_count:]] == [f"{n}.{VERSION}.snupkg" for n in LIBRARY_PROJECTS]
+    assert all("--skip-duplicate" in c for c in calls[primary_count:])
 
 
 @pytest.mark.parametrize("changed", ["dll", "nuspec", "extra"])

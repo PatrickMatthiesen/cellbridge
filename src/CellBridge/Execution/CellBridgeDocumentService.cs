@@ -108,9 +108,14 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
         return result.Created ? result.Current : null;
     }
 
-    public async ValueTask<CellExecution> ExecuteAsync(Guid id, DocumentPartitionKind kind,
+    public ValueTask<CellExecution> ExecuteAsync(Guid id, DocumentPartitionKind kind,
         FsshttpbCellRequest request, IReadOnlyDictionary<string, string> attributes,
-        CellBridgeActor actor, CancellationToken cancellationToken = default)
+        CellBridgeActor actor, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(id, kind, request, attributes, actor, null, cancellationToken);
+
+    internal async ValueTask<CellExecution> ExecuteAsync(Guid id, DocumentPartitionKind kind,
+        FsshttpbCellRequest request, IReadOnlyDictionary<string, string> attributes,
+        CellBridgeActor actor, DocumentPackage? expectedPackage, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(actor);
         var response = new FsshttpbResponse();
@@ -155,7 +160,12 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                 if (operation.RequestType == RequestTypes.PutChanges)
                 {
                     CellExecution saved;
-                    try { saved = await SaveAsync(state, selectedKind, operation, request.DataElementPackage, attributes, operationActor, queries.CanAppend, cancellationToken); }
+                    try
+                    {
+                        saved = await SaveAsync(state, selectedKind, operation, request.DataElementPackage, attributes,
+                            operationActor, queries.CanAppend,
+                            selectedKind == DocumentPartitionKind.FileContents ? expectedPackage : null, cancellationToken);
+                    }
                     catch (StorageQuotaExceededException ex)
                     {
                         var rejected = new FsshttpbResponse();

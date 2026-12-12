@@ -11,7 +11,8 @@ public sealed partial class CellBridgeDocumentService
 {
     private async ValueTask<CellExecution> SaveAsync(DocumentHead initial, DocumentPartitionKind kind,
         FsshttpbCellSubRequest operation, DataElementPackage? package, IReadOnlyDictionary<string, string> attributes,
-        CellBridgeActor actor, Func<DataElementPackage?, bool> canAppend, CancellationToken cancellationToken)
+        CellBridgeActor actor, Func<DataElementPackage?, bool> canAppend, DocumentPackage? expectedPackage,
+        CancellationToken cancellationToken)
     {
         using var timing = CellBridgeMetrics.Measure(CellBridgePhase.SaveTotal);
         var id = initial.ResourceId;
@@ -61,6 +62,11 @@ public sealed partial class CellBridgeDocumentService
             if (!Access(actor, head).HasFlag(DocumentAccess.Write)) return Wrap(CellBridgeAuthorization.Denied(operation), head);
             if (head.LifecycleGeneration != initial.LifecycleGeneration)
                 return Wrap(Failure(operation.RequestId, CellErrorCode.CoherencyFailure, "The document lifecycle changed."), head);
+            if (expectedPackage is not null && (expectedPackage.ResourceId != head.ResourceId ||
+                expectedPackage.LifecycleGeneration != head.LifecycleGeneration ||
+                expectedPackage.RevisionNumber != head.LatestRevisionNumber ||
+                expectedPackage.Root.StorageIndex != head.Package.Root.StorageIndex))
+                return Wrap(Failure(operation.RequestId, CellErrorCode.CoherencyFailure, "The selected file version changed."), head);
             if (preparation.Receipt is not null)
                 return await RepeatSaveAsync(id, identity, digest, operation.RequestId, actor, canAppend, cancellationToken);
             if (!MatchesEtag(attributes, head)) return new(new(), head, "CellRequestFail");
@@ -99,7 +105,14 @@ public sealed partial class CellBridgeDocumentService
             catch (StagingAdmissionChangedException) { continue; }
             if (prepared.ErrorCode is { } preparationError) return new(prepared.Response, head, preparationError);
             if (prepared.Publication is not { } publication) return new(prepared.Response, head);
-            publication = publication with { Fence = publication.Fence with { PreparedCoordination = originalCoordination } };
+            publication = publication with
+            {
+                Fence = publication.Fence with
+                {
+                    PreparedCoordination = originalCoordination,
+                    ExpectedRevisionNumber = expectedPackage?.RevisionNumber,
+                },
+            };
             if (!canAppend(prepared.Response.DataElementPackage))
                 return Wrap(Failure(operation.RequestId, CellErrorCode.RequestNotSupported, "The save response exceeds the combined response budget."), head);
             PublicationResult result;

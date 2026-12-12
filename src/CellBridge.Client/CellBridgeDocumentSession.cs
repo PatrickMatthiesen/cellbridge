@@ -52,12 +52,15 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         _transport = transport;
         _options = options;
         DocumentUri = documentUri;
+        ClientId = options.HostManagedCommit?.ParticipantId ?? Guid.NewGuid();
     }
 
     public Uri DocumentUri { get; private set; }
     public string? ResourceId { get; private set; }
-    public Guid ClientId { get; } = Guid.NewGuid();
+    public Guid ClientId { get; }
     public string? UserLogin { get; private set; }
+    public bool SupportsConditionalReview => _transport.SupportsConditionalReview;
+    internal bool IsReader => _options.Mode == CellBridgeDocumentSessionMode.Reader;
 
     public static async Task<CellBridgeDocumentSession> OpenAsync(ICellBridgeClientTransport transport, Uri documentUri,
         CellBridgeDocumentSessionOptions? options = null, CancellationToken cancellationToken = default)
@@ -244,7 +247,9 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 var status = await SendCoauthAsync("GetCoauthoringStatus", cancellationToken);
                 upload.SubRequestDataAttributes["CoauthVersioning"] =
                     status.SubResponseDataAttributes.GetValueOrDefault("CoauthStatus") == "Coauthoring" ? "true" : "false";
-                _pending = pending = new(expectedRevision, bytes, binary, CreateRequest(upload));
+                var request = CreateRequest(upload);
+                request.ExpectedPackage = _options.HostManagedCommit?.ExpectedPackage;
+                _pending = pending = new(expectedRevision, bytes, binary, request);
             }
             else if (!_joinedAsWriter)
             {
@@ -308,9 +313,11 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                     throw new InvalidDataException("Save response did not include PutChanges data.");
                 break;
             }
-            catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.RequestEntityTooLarge)
+            catch (HttpRequestException error) when (error.StatusCode is HttpStatusCode.RequestEntityTooLarge
+                or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             {
-                // CellStorage rejects the request body before executing its subrequests.
+                // CellStorage checks authorization and body size before executing subrequests.
+                // A rejection on retry cannot tell us whether the original upload committed.
                 if (pending.HadAmbiguousResponse)
                     throw UnknownSaveOutcome(error);
                 _pending = null;
@@ -332,7 +339,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 if (error is OutOfMemoryException ||
                     error is OperationCanceledException && cancellationToken.IsCancellationRequested)
                     throw;
-                if (attempt != 0 || cancellationToken.IsCancellationRequested)
+                if (attempt != 0 || _options.HostManagedCommit.HasValue || cancellationToken.IsCancellationRequested)
                     throw UnknownSaveOutcome(error);
                 // Resubmit the original request object, including its proposal ID and binary payload.
             }
@@ -845,7 +852,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             }
             _notifications.Writer.TryComplete();
 
-            if (_writerMayExist)
+            if (!_options.HostManagedCommit.HasValue && _writerMayExist)
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 try { await SendCoauthAsync("ExitCoauthoring", timeout.Token); }
@@ -853,7 +860,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                     CleanupDenied(error)) { }
                 catch (Exception error) { failures.Add(error); }
             }
-            if (_readerMayExist || _writerMayExist)
+            if (!_options.HostManagedCommit.HasValue && (_readerMayExist || _writerMayExist))
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 try { await SendEditorsAsync("LeaveEditingSession", timeout.Token); }

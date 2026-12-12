@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using CellBridge.FssHttpB;
+using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.FssHttp;
 
@@ -59,6 +60,11 @@ public sealed class CellStorageRequest
 
     /// <summary>The per-file requests.</summary>
     public List<FssHttpRequest> Requests { get; set; } = new();
+
+    /// <summary>The expected file package for a trusted in-process PutChanges request.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    [System.Xml.Serialization.XmlIgnore]
+    public DocumentPackage? ExpectedPackage { get; set; }
 
     /// <summary>The SOAP envelope namespace used by the request.</summary>
     public string SoapNamespace { get; set; } = Soap11Namespace;

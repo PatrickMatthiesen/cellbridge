@@ -13,6 +13,10 @@ public sealed record ExcelWorkbookLimits
     public int MaxCommitAttempts { get; init; } = 4;
     public bool TrackSyncChanges { get; init; }
 
+    internal int MaxEntries { get; init; } = ushort.MaxValue - 1;
+    internal long MaxPartBytes { get; init; } = long.MaxValue;
+    internal int MaxXmlDepth { get; init; } = 128;
+
     internal void Validate()
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxPackageBytes);

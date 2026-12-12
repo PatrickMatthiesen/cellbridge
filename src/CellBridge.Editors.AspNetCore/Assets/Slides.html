@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+    <title>Presentation · CellBridge</title>
+    <link rel="icon" href="{{assets}}/cellbridge-icon.png" type="image/png">
+    <link rel="stylesheet" href="{{assets}}/slides.css">
+    <script src="{{assets}}/editor-session.js"></script>
+    <script src="{{assets}}/slides.js" defer></script>
+</head>
+<body data-document-id="{{documentId}}" data-api-url="{{apiUrl}}">
+    <header class="masthead">
+        <a class="library-link" href="{{libraryUrl}}" aria-label="Back" title="Back">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 5-7 7 7 7M3 12h18"/></svg>
+            <span>Back</span>
+        </a>
+        <div class="document-title">
+            <svg class="slides-icon" aria-hidden="true" viewBox="0 0 24 24">
+                <rect x="1" y="1" width="22" height="22" rx="4" fill="currentColor" stroke="none"/>
+                <path d="M5 6h14M6 6v9h12V6m-6 9v2m-3 2 3-2 3 2" stroke="white" stroke-width="1.5"/>
+            </svg>
+            <h1 id="document-name">Presentation</h1>
+            <span id="save-status" role="status" data-state="loading">Loading…</span>
+        </div>
+        <button id="present" type="button" aria-label="Present" title="Present from this slide" disabled>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 4h20M4 4v13h16V4m-8 13v4m-4 0h8M10 8l5 2.5-5 2.5z"/></svg>
+            <span>Present</span>
+        </button>
+        <button id="save" type="button" title="Save (Ctrl or Cmd + S)" aria-keyshortcuts="Control+s Meta+s" disabled>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 3v6h7V3M7 21v-7h10v7"/></svg>
+            Save
+        </button>
+    </header>
+    <div class="tools" role="group" aria-label="Slide tools">
+        <div class="tool-group" role="group" aria-label="History">
+            <button type="button" id="undo" aria-label="Undo" title="Undo (Ctrl or Cmd + Z)" aria-keyshortcuts="Control+z Meta+z" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 4 3.5 9.5 9 15M4 9.5h10a6 6 0 0 1 6 6V19"/></svg>
+            </button>
+            <button type="button" id="redo" aria-label="Redo" title="Redo (Ctrl or Cmd + Shift + Z)" aria-keyshortcuts="Control+Shift+z Meta+Shift+z Control+y" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 4 5.5 5.5L15 15m5-5.5H10a6 6 0 0 0-6 6V19"/></svg>
+            </button>
+        </div>
+        <button type="button" id="new-slide" title="Add a slide at the end" disabled>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 5H3v14h18v-8M19 2v6m-3-3h6"/></svg>
+            New slide
+        </button>
+        <div class="tool-group navigation" role="group" aria-label="Slide navigation">
+            <button type="button" id="previous" title="Previous slide" aria-label="Previous slide" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg>
+            </button>
+            <output id="position" aria-live="polite"></output>
+            <button type="button" id="next" title="Next slide" aria-label="Next slide" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+            </button>
+            <button type="button" id="exit" title="Exit presentation (Esc)">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg>
+                Exit
+            </button>
+        </div>
+        <select id="zoom" aria-label="Zoom" title="Zoom" disabled>
+            <option value="1">Fit</option>
+            <option value="1.25">125%</option>
+            <option value="1.5">150%</option>
+            <option value="2">200%</option>
+            <option value="3">300%</option>
+        </select>
+    </div>
+    <div id="notice" role="alert" hidden>
+        <span id="message"></span>
+        <button type="button" id="retry">Retry</button>
+    </div>
+    <main>
+        <nav id="thumbnails" aria-label="Slides"></nav>
+        <section class="workspace" aria-label="Slide editor">
+            <p id="unsupported" hidden>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></svg>
+                Some content on this slide is read-only or hidden. Open it in PowerPoint for the full slide.
+            </p>
+            <div class="stage">
+                <div id="canvas" class="slide" tabindex="-1" hidden></div>
+                <p id="empty" hidden>This presentation has no slides.</p>
+            </div>
+        </section>
+    </main>
+</body>
+</html>

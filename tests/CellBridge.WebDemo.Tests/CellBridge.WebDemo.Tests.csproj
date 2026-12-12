@@ -13,6 +13,7 @@
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
+    <ProjectReference Include="../../src/CellBridge.Editors.AspNetCore/CellBridge.Editors.AspNetCore.csproj" />
     <ProjectReference Include="../../src/CellBridge.WebDemo/CellBridge.WebDemo.csproj" />
   </ItemGroup>
 </Project>

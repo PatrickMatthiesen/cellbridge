@@ -81,7 +81,7 @@ The thirteen shipping packages are `CellBridge`, `CellBridge.FssHttpB`,
 | `CellBridge.WebDemo` | Non-packable development host, Razor Pages, package generation and catalog APIs |
 | `CellBridge.Authentication` | Development Identity account store and key protection |
 | `tools/CellBridge.Admin` | Operator account provisioning, explicit file imports and document permission updates |
-| `tools/CellBridge.Emulator` | Command-line client for Excel, Word and PowerPoint document sessions |
+| `tools/CellBridge.Cli` | Packable `cellbridge` user tool for Excel, Word and PowerPoint sessions, protocol simulations and diagnostics |
 | `tools/CellBridge.Storage.Setup` | Current-schema initialization and quiescent object maintenance |
 | `src/CellBridge.AppHost/CellBridge.AppHost.csproj` | PostgreSQL, schema initialization, WebDemo and optional capture proxy |
 

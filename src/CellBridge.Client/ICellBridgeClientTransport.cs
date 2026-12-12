@@ -5,6 +5,9 @@ namespace CellBridge.Client;
 
 public interface ICellBridgeClientTransport
 {
+    /// <summary>True only when the endpoint enforces conditional writes to the selected document graph.</summary>
+    bool SupportsConditionalReview => false;
+
     Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request, CancellationToken cancellationToken = default);
     Task<ICellBridgeRealTimeChannel?> TryConnectRealTimeAsync(RealTimeConnectionTarget target,
         CancellationToken cancellationToken = default);

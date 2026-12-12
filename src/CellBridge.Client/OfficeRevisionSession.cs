@@ -64,19 +64,31 @@ internal sealed class OfficeRevisionSession
     }
 
     internal async Task<OfficeWriteResult> ApplyAsync(string baseRevision, Func<byte[], byte[], MergeResult> merge,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool requireExactRevision = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(baseRevision);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         try
         {
             ThrowIfPending();
+            if (requireExactRevision)
+                ThrowIfConditionalReviewUnsupported();
             var original = Find(baseRevision);
             if (original is null)
                 return new(OfficeWriteStatus.BaseRevisionUnavailable, _current.Revision, []);
+            if (requireExactRevision && _current.Revision != baseRevision)
+                return ExactRevisionConflict();
 
-            await SyncForEditAsync(cancellationToken, original).ConfigureAwait(false);
-            for (var attempt = 0; attempt < MaxCommitAttempts; attempt++)
+            await SyncForEditAsync(cancellationToken, requireExactRevision ? null : original).ConfigureAwait(false);
+            if (requireExactRevision)
+            {
+                if (_current.Revision != baseRevision)
+                    return ExactRevisionConflict();
+                ThrowIfConditionalReviewUnsupported();
+            }
+
+            var maxAttempts = requireExactRevision ? 1 : MaxCommitAttempts;
+            for (var attempt = 0; attempt < maxAttempts; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var result = merge(original.Package, _current.Package);
@@ -86,19 +98,19 @@ internal sealed class OfficeRevisionSession
                 CheckSize(package.LongLength + _current.Package.LongLength +
                     (original == _current ? 0 : original.Package.LongLength));
                 TrimHistory(package.LongLength, original);
-                var proposal = new Proposal(_current.Revision, package, result.AddedSlideId);
+                var proposal = new Proposal(_current.Revision, package, result.AddedSlideId, requireExactRevision);
                 if (await SendAsync(proposal, cancellationToken).ConfigureAwait(false) is { } outcome)
                     return outcome;
 
-                if (attempt + 1 < MaxCommitAttempts)
+                if (attempt + 1 < maxAttempts)
                 {
                     var ceiling = 20 << attempt;
                     await Task.Delay(Random.Shared.Next(ceiling / 2, ceiling + 1), cancellationToken).ConfigureAwait(false);
                 }
-                await SyncForEditAsync(cancellationToken, original).ConfigureAwait(false);
+                await SyncForEditAsync(cancellationToken, requireExactRevision ? null : original).ConfigureAwait(false);
             }
 
-            return new(OfficeWriteStatus.RetryExhausted, _current.Revision, []);
+            return requireExactRevision ? ExactRevisionConflict() : new(OfficeWriteStatus.RetryExhausted, _current.Revision, []);
         }
         finally { _gate.Release(); }
     }
@@ -113,13 +125,24 @@ internal sealed class OfficeRevisionSession
                 return outcome;
 
             await SyncForEditAsync(cancellationToken).ConfigureAwait(false);
+            if (pending.RequireExactRevision)
+                return ExactRevisionConflict();
             return new(OfficeWriteStatus.RetryExhausted, _current.Revision, [],
                 Detail: "The recovered proposal had a confirmed revision conflict. Resubmit the edit to rebase.");
         }
         finally { _gate.Release(); }
     }
 
-    // A null result permits rebasing because the raw session confirmed a coherency conflict.
+    private OfficeWriteResult ExactRevisionConflict() =>
+        new(OfficeWriteStatus.Conflict, _current.Revision, ["The document revision has changed. List tracked changes again."]);
+
+    private void ThrowIfConditionalReviewUnsupported()
+    {
+        if (!_document.SupportsConditionalReview)
+            throw new NotSupportedException("The Office provider does not support conditional Word review writes.");
+    }
+
+    // A null result means the raw session confirmed a coherency conflict.
     private async Task<OfficeWriteResult?> SendAsync(Proposal proposal, CancellationToken cancellationToken)
     {
         CellBridgeCommitResult result;
@@ -217,5 +240,5 @@ internal sealed class OfficeRevisionSession
     }
 
     internal sealed record MergeResult(byte[]? Package, IReadOnlyList<string> Conflicts, uint? AddedSlideId = null);
-    private sealed record Proposal(string Revision, byte[] Package, uint? AddedSlideId);
+    private sealed record Proposal(string Revision, byte[] Package, uint? AddedSlideId, bool RequireExactRevision);
 }

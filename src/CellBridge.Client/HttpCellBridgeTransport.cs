@@ -24,6 +24,10 @@ public sealed class HttpCellBridgeTransport : ICellBridgeClientTransport
     private readonly ConcurrentDictionary<Uri, Uri>? _sharePointEndpoints;
     private readonly string _sharePointServicePath = ServicePath;
     private readonly long _maxResponseBytes;
+    private volatile bool _supportsConditionalReview;
+
+    /// <summary>Whether the current CellBridge endpoint advertised conditional review writes.</summary>
+    public bool SupportsConditionalReview => _supportsConditionalReview;
 
     public HttpCellBridgeTransport(HttpClient client, Uri publicOrigin, string applicationPathBase = "",
         long maxResponseBytes = DefaultMaxResponseBytes)
@@ -110,6 +114,10 @@ public sealed class HttpCellBridgeTransport : ICellBridgeClientTransport
         {
             using var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct)
                 .ConfigureAwait(false);
+            _supportsConditionalReview = documents is null && response.IsSuccessStatusCode &&
+                response.RequestMessage?.RequestUri == message.RequestUri &&
+                response.Headers.TryGetValues("X-CellBridge-Review", out var capabilities) &&
+                capabilities.SequenceEqual(["conditional-v1"]);
             if (documents is not null)
             {
                 if (response.RequestMessage?.RequestUri is { } finalUri && !IsSameOriginUrl(finalUri))

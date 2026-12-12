@@ -222,9 +222,9 @@ finish.
 
 Call `open_word_document` with a `resourceId` or `path`. Keep the opaque
 `documentHandle` and `revision`. Use `get_word_summary`, `list_word_headings`
-and `read_word_paragraphs` to inspect the local revision. Word tools operate
-on direct paragraphs in the main body. Paragraphs inside tables, content
-controls, headers and footers fall outside this scope. Use `get_word_editors`
+and `read_word_paragraphs` to inspect the local revision. Paragraph tools
+operate on direct paragraphs in the main body. Paragraphs inside tables,
+content controls, headers and footers fall outside this scope. Use `get_word_editors`
 to list readers and editors and `sync_word_document` to fetch the current
 revision. `diff_word_document` takes `beforeRevision` and `afterRevision`
 tokens for two retained revisions on the handle.
@@ -234,9 +234,21 @@ Use `insert_word_paragraph`, `replace_word_paragraph`, `delete_word_paragraph`,
 pass the `reference` object returned for that paragraph at the base revision.
 It contains a zero-based `index` and optional `id`. `insert_word_paragraph`
 inserts after its anchor by default. `add_word_comment` adds a classic
-paragraph comment. When the main body changes, edit targets and paragraphs
+paragraph comment with the authenticated actor's display name as its author.
+When the main body changes, edit targets and paragraphs
 bordering an insertion point need matching IDs that are unique in both
 revisions. Appending needs no paragraph ID.
+
+Use `list_word_revisions` to read tracked changes at the local revision. Set
+`maxRevisions` to cap the number of items and pass `nextIndex` as `startIndex`
+to continue. If the returned revision changes while paging, restart the list.
+Each item has an `id` and `source`. The zero-based `source` counts body blocks,
+including tables. Use an item with `canReview` set to `true` and pass its `source`
+and `id` to `accept_word_revision` or `reject_word_revision`. Both tools require
+write access, the listed revision as `baseRevision` and an `operationId`. If the
+document changes before the review commits, sync and list the changes again
+before choosing a target.
+
 Call `close_word_document` when you finish.
 
 ## PowerPoint presentation tools
@@ -264,11 +276,13 @@ Coauth on its first write. Each edit requires document write access and the
 returned document text as data. The client can reapply edits to a newer package
 when it can match the target safely. Changed targets and ambiguous matches can
 return `Conflict`. Read the latest revision before retrying a conflicting edit.
-If a write response is lost and the outcome is unresolved, retry the same tool
-call with the same arguments.
+If the tool reports an unresolved write and asks for a retry, send the same
+tool call with the same arguments on the same handle. If the tool asks you to
+sync and inspect the document, check the current content before editing again.
 
 Supply a unique `operationId` per handle for `insert_word_paragraph`,
-`append_word_paragraph`, `add_word_comment` and `add_slide`. To retry one of
+`append_word_paragraph`, `add_word_comment`, `accept_word_revision`,
+`reject_word_revision` and `add_slide`. To retry one of
 these operations, send the same ID, base revision and arguments. The handle
 retains the confirmed result and returns it without repeating the edit.
 

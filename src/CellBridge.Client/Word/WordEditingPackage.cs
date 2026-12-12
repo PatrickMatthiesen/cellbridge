@@ -1,0 +1,945 @@
+using System.Globalization;
+using System.Text;
+using System.Xml;
+using System.Xml.Linq;
+using CellBridge.Client.Excel;
+using DocumentFormat.OpenXml;
+using DocumentFormat.OpenXml.Packaging;
+
+namespace CellBridge.Client.Word;
+
+internal sealed record WordParagraphProjection(int? Source, string Style, string Align, WordRunProjection[] Runs, bool ReadOnly = false,
+    string? List = null, WordProjectionRestriction? Restriction = null);
+internal sealed record WordRunProjection(string Text, bool Bold = false, bool Italic = false, bool Underline = false, bool Strike = false,
+    string? Font = null, double? Size = null, string? Color = null, int? SourceRun = null);
+internal enum WordProjectionRestriction { Table, UnsupportedRevisions, UnsupportedContent, TrackedChanges, Comments }
+
+internal static partial class WordEditingPackage
+{
+    private const string Transitional = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    private const string Strict = "http://purl.oclc.org/ooxml/wordprocessingml/main";
+    private const string ContentTypesPath = "[Content_Types].xml";
+    private const string RootRelationshipsPath = "_rels/.rels";
+    private const string StylesContentType = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
+    private const int MaxParagraphs = 10_000;
+    private const int MaxRuns = 50_000;
+    private const int MaxText = 2 * 1024 * 1024;
+    private static readonly XNamespace Relationships = "http://schemas.openxmlformats.org/package/2006/relationships";
+    private static readonly XNamespace ContentTypes = "http://schemas.openxmlformats.org/package/2006/content-types";
+    private static readonly XNamespace MarkupCompatibility = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+    private const string ProjectionPackageError = "Open a valid, unencrypted .docx within the browser's package limits.";
+    private const string ReviewPackageError = "Open a valid, unencrypted .docx within the Word review package limits.";
+    private static readonly ExcelWorkbookLimits ProjectionLimits = new()
+    {
+        MaxPackageBytes = 32 * 1024 * 1024,
+        MaxExpandedBytes = 64 * 1024 * 1024,
+        MaxPartBytes = 8 * 1024 * 1024,
+        MaxEntries = 2_048,
+        MaxXmlDepth = 64
+    };
+    private static readonly ExcelWorkbookLimits ReviewLimits = new()
+    {
+        MaxPartBytes = 32 * 1024 * 1024,
+        MaxEntries = 8_192
+    };
+
+    private static readonly HashSet<string> ParagraphProperties = new(StringComparer.Ordinal)
+    {
+        "pStyle", "keepNext", "keepLines", "pageBreakBefore", "widowControl", "numPr", "pBdr", "shd", "tabs",
+        "suppressLineNumbers", "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct", "topLinePunct",
+        "autoSpaceDE", "autoSpaceDN", "bidi", "adjustRightInd", "snapToGrid", "spacing", "ind", "contextualSpacing",
+        "mirrorIndents", "suppressOverlap", "jc", "textDirection", "textAlignment", "textboxTightWrap", "outlineLvl", "rPr"
+    };
+
+    private static readonly HashSet<string> RangeStarts = new(StringComparer.Ordinal)
+    {
+        "bookmark", "commentRange", "moveFromRange", "moveToRange", "customXmlInsRange", "customXmlDelRange",
+        "customXmlMoveFromRange", "customXmlMoveToRange"
+    };
+
+    internal static WordParagraphProjection[] Read(Stream input) =>
+        WithProjectionDocument(input, static (_, document) => document.Read());
+
+    internal static MemoryStream Apply(Stream input, WordParagraphProjection[] paragraphs) =>
+        WithProjectionDocument(input, (bytes, document) => new MemoryStream(document.Apply(paragraphs) ?? bytes));
+
+    private static T WithProjectionDocument<T>(Stream input, Func<byte[], Document, T> action)
+    {
+        using var buffer = new MemoryStream();
+        Span<byte> chunk = stackalloc byte[8192];
+        int read;
+        while ((read = input.Read(chunk)) != 0)
+        {
+            if (buffer.Length + read > ProjectionLimits.MaxPackageBytes)
+                throw new InvalidDataException("The Word document exceeds the browser's file size limit.");
+            buffer.Write(chunk[..read]);
+        }
+
+        var bytes = buffer.ToArray();
+        return WithDocument(bytes, ProjectionLimits, MaxParagraphs, ProjectionPackageError,
+            document => action(bytes, document), buffer.Capacity);
+    }
+
+    private static T WithDocument<T>(byte[] bytes, ExcelWorkbookLimits limits, int maxBlocks, string packageError,
+        Func<Document, T> action, int inputBufferCapacity = 0)
+    {
+        if (bytes.LongLength > limits.MaxPackageBytes)
+            throw new InvalidDataException(packageError);
+        var budget = new ExcelMemoryBudget(limits.MaxSessionBytes);
+        budget.Charge(bytes.LongLength + inputBufferCapacity);
+        using var zip = PackageOperation(() => new RawExcelZip(bytes, limits.MaxExpandedBytes, budget,
+            limits.MaxPartBytes, limits.MaxEntries), packageError);
+        var document = PackageOperation(() => new Document(bytes, zip, budget, limits, maxBlocks, packageError), packageError);
+        return action(document);
+    }
+
+    private static T PackageOperation<T>(Func<T> action, string message)
+    {
+        try
+        {
+            return action();
+        }
+        catch (Exception error) when (error is InvalidDataException or IOException or XmlException or ArgumentException or
+            InvalidOperationException or FormatException or OverflowException or NotSupportedException or OpenXmlPackageException)
+        {
+            throw new InvalidDataException(message);
+        }
+    }
+
+    private static bool IsStyle(string? value) => value is "normal" or "heading1" or "heading2" or "heading3" or "quote";
+
+    private static string? KnownStyle(string? value) => value?.ToLowerInvariant() switch
+    {
+        "normal" => "normal",
+        "heading1" or "heading 1" => "heading1",
+        "heading2" or "heading 2" => "heading2",
+        "heading3" or "heading 3" => "heading3",
+        "quote" => "quote",
+        _ => null
+    };
+
+    private static string? ProjectionAlignment(string? value) => value switch
+    {
+        "left" or "start" => "left",
+        "center" => "center",
+        "right" or "end" => "right",
+        "both" => "justify",
+        _ => null
+    };
+
+    private static bool IsOn(string? value) => value is null or "1" or "true" or "on";
+
+    private static bool IsOff(string? value) => value is "0" or "false" or "off";
+
+    private static string NormalizeLineBreaks(string text) =>
+        text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+
+    private static void CountRun(WordRunProjection run, ref int remainingRuns, ref int remainingText)
+    {
+        remainingText -= run.Text.Length;
+        if (--remainingRuns < 0 || remainingText < 0)
+            throw new InvalidDataException("The document exceeds the browser's text or formatting limit.");
+    }
+
+    private sealed partial class Document
+    {
+        private readonly RawExcelZip _zip;
+        private readonly ExcelMemoryBudget _budget;
+        private readonly ExcelWorkbookLimits _limits;
+        private readonly string _packageError;
+        private readonly XDocument _types;
+        private readonly string _documentPath;
+        private readonly XDocument _document;
+        private readonly XElement _body;
+        private readonly XElement? _section;
+        private readonly XElement[] _blocks;
+        private readonly XNamespace _word;
+        private readonly bool _locked;
+        private readonly bool _trackChanges;
+        private string? _stylesPath;
+        private XDocument? _styles;
+        private readonly Dictionary<string, XElement> _stylesById = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _idsByStyle = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _stylesWithHiddenFormatting = new(StringComparer.Ordinal);
+        private readonly Dictionary<(string Id, string Type), bool> _displayableStyles = new();
+        private readonly Dictionary<string, XDocument> _changes = new(StringComparer.OrdinalIgnoreCase);
+        private string? _defaultStyleId;
+        private string? _defaultCharacterStyleId;
+        private string? _defaultTableStyleId;
+        private bool _displayableDefaults = true;
+
+        internal Document(byte[] bytes, RawExcelZip zip, ExcelMemoryBudget budget, ExcelWorkbookLimits limits,
+            int maxBlocks, string packageError)
+        {
+            _zip = zip;
+            _budget = budget;
+            _limits = limits;
+            _packageError = packageError;
+            _types = ReadXml(ContentTypesPath, ContentTypes + "Types");
+            var rootRelationships = ReadXml(RootRelationshipsPath, Relationships + "Relationships");
+            using var stream = new MemoryStream(bytes, writable: false);
+            using var package = WordprocessingDocument.Open(stream, false, new OpenSettings
+            {
+                MaxCharactersInPart = limits.MaxPartBytes,
+                MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013)
+            });
+            if (package.DocumentType != WordprocessingDocumentType.Document || package.MainDocumentPart is not { } main)
+                throw new InvalidDataException();
+
+            _documentPath = PartPath(main);
+            _document = _zip.ReadXml(_documentPath, budget, limits.MaxXmlDepth);
+            _word = _document.Root?.Name.Namespace ?? XNamespace.None;
+            if (_word.NamespaceName is not (Transitional or Strict) || _document.Root?.Name != W("document") ||
+                _document.Root.Elements(W("body")).SingleOrDefault() is not { } body)
+                throw new InvalidDataException();
+            _body = body;
+            _section = body.Elements(W("sectPr")).SingleOrDefault();
+            if (_section?.ElementsAfterSelf().Any() == true)
+                throw new InvalidDataException();
+            _blocks = body.Elements().Where(block => block != _section).Take(maxBlocks + 1).ToArray();
+            if (_blocks.Length > maxBlocks)
+                throw new InvalidDataException();
+            LoadNumbering(main.NumberingDefinitionsPart);
+
+            _locked = _zip.ContainsPathPrefix("_xmlsignatures/") || rootRelationships.Root!.Elements().Any(relationship =>
+                ((string?)relationship.Attribute("Type"))?.StartsWith(Relationships.NamespaceName + "/digital-signature/",
+                    StringComparison.Ordinal) == true) || _types.Root!.Elements().Any(type =>
+                ((string?)type.Attribute("ContentType"))?.Contains("digital-signature", StringComparison.OrdinalIgnoreCase) == true);
+            if (main.DocumentSettingsPart is { } settingsPart)
+            {
+                var settings = ReadXml(PartPath(settingsPart), W("settings"));
+                _locked |= settings.Root!.Descendants().Any(setting => setting.Name == W("writeProtection") ||
+                    setting.Name == W("documentProtection") && !IsOff((string?)setting.Attribute(W("enforcement"))));
+                _trackChanges = settings.Root!.Descendants().Any(setting =>
+                    setting.Name == W("trackRevisions") && !IsOff(AttributeValue(setting)));
+            }
+            if (main.StyleDefinitionsPart is { } stylesPart)
+            {
+                _stylesPath = PartPath(stylesPart);
+                _styles = ReadXml(_stylesPath, W("styles"));
+                _displayableDefaults = !HasHiddenFormatting(_styles.Root!.Element(W("docDefaults")));
+                IndexStyles();
+            }
+            LoadComments(main);
+        }
+
+        private XName W(string name) => _word + name;
+
+        private static string PartPath(OpenXmlPart part) => part.Uri.OriginalString.TrimStart('/');
+
+        private string? AttributeValue(XElement? element) => (string?)element?.Attribute(W("val"));
+
+        private XDocument ReadXml(string path, XName root)
+        {
+            var xml = _zip.ReadXml(path, _budget, _limits.MaxXmlDepth);
+            return xml.Root?.Name == root ? xml : throw new InvalidDataException();
+        }
+
+        internal WordParagraphProjection[] Read() => Project();
+
+        private WordParagraphProjection[] Project(bool[]? restrictedGaps = null)
+        {
+            var paragraphs = new WordParagraphProjection[_blocks.Length];
+            var remainingRuns = MaxRuns;
+            var remainingText = MaxText;
+            int fieldDepth = 0;
+            int deletionRanges = 0;
+            var ranges = new HashSet<(string Kind, string Id)>();
+            for (var index = 0; index < _blocks.Length; index++)
+            {
+                var block = _blocks[index];
+                var inRange = fieldDepth != 0 || ranges.Count != 0;
+                var uncertainDisplay = fieldDepth != 0 || deletionRanges != 0;
+                UpdateRanges(block, ref fieldDepth, ref deletionRanges, ranges);
+                var continuesRange = fieldDepth != 0 || ranges.Count != 0;
+                if (restrictedGaps is not null)
+                    restrictedGaps[index + 1] = continuesRange;
+                var paragraph = !inRange && !continuesRange && block.Name == W("p")
+                    ? ReadParagraph(index, block) ?? ReviewParagraph(index, block) : null;
+                paragraphs[index] = paragraph ?? ReadOnlyBlock(index, block,
+                    uncertainDisplay || fieldDepth != 0 || deletionRanges != 0);
+                foreach (var run in paragraphs[index].Runs)
+                    CountRun(run, ref remainingRuns, ref remainingText);
+            }
+            return paragraphs;
+        }
+
+        private static bool IsDeletionRange(string kind) =>
+            kind is "moveFromRange" or "customXmlDelRange" or "customXmlMoveFromRange";
+
+        private WordParagraphProjection ReadOnlyBlock(int index, XElement block, bool uncertainDisplay)
+        {
+            var display = uncertainDisplay ? null : ReadDisplayText(block);
+            var restriction = block.Name == W("tbl")
+                ? WordProjectionRestriction.Table
+                : block.Descendants().Any(node => node.Name.Namespace == _word &&
+                    node.Name.LocalName is "ins" or "del" or "moveFrom" or "moveTo")
+                    ? WordProjectionRestriction.UnsupportedRevisions
+                    : WordProjectionRestriction.UnsupportedContent;
+            return new WordParagraphProjection(index, "normal", "left",
+                [new WordRunProjection(display ?? (block.Name == W("tbl") ? "Table" : "Word content"))],
+                ReadOnly: true, Restriction: restriction);
+        }
+
+        private string? ReadDisplayText(XElement block)
+        {
+            if (!_displayableDefaults || !StyleAllowsDisplay(_defaultCharacterStyleId, "character") ||
+                block.Name != W("p") && block.Name != W("tbl") ||
+                block.Descendants().Any(IsDeletionRangeStart))
+                return null;
+
+            var text = new StringBuilder();
+            var fields = new Stack<bool>();
+            // An unsupported container may carry field markers that affect adjacent runs.
+            var remainingFieldMarkers = block.Descendants(W("fldChar")).Count(marker =>
+                !marker.Ancestors().Any(IsExcludedDisplayContent));
+            if (!AppendDisplayBlock(block, text, fields, ref remainingFieldMarkers, showText: true) ||
+                fields.Count != 0 || remainingFieldMarkers != 0)
+                return null;
+            var display = text.ToString();
+            return string.IsNullOrWhiteSpace(display) ? null : display;
+        }
+
+        private bool IsDeletionRangeStart(XElement element) => element.Name.Namespace == _word &&
+            element.Name.LocalName.EndsWith("Start", StringComparison.Ordinal) &&
+            IsDeletionRange(element.Name.LocalName[..^5]) &&
+            !element.Ancestors().Any(IsExcludedDisplayContent);
+
+        private bool IsExcludedDisplayContent(XElement element) => element.Name.Namespace == _word &&
+            (element.Name.LocalName is "del" or "moveFrom" or "drawing" or "pict" or "object" or "txbxContent" or "sdtPr" ||
+             element.Name == W("tr") && element.Element(W("trPr"))?.Element(W("del")) is not null ||
+             element.Name == W("tc") && element.Element(W("tcPr"))?.Element(W("cellDel")) is not null);
+
+        private bool AppendDisplayBlock(XElement block, StringBuilder text, Stack<bool> fields,
+            ref int remainingFieldMarkers, bool showText)
+        {
+            if (block.Name == W("p"))
+                return AppendDisplayParagraph(block, text, fields, ref remainingFieldMarkers,
+                    showText && ParagraphAllowsDisplay(block));
+
+            showText &= PropertiesAllowDisplay(block, "tblPr", "tblStyle", _defaultTableStyleId, "table");
+            var firstRow = true;
+            foreach (var row in block.Elements(W("tr")).Where(row => !IsExcludedDisplayContent(row)))
+            {
+                if (showText && !firstRow)
+                    text.Append('\n');
+                firstRow = false;
+                var firstCell = true;
+                foreach (var cell in row.Elements(W("tc")).Where(cell => !IsExcludedDisplayContent(cell)))
+                {
+                    if (showText && !firstCell)
+                        text.Append('\t');
+                    firstCell = false;
+                    var firstBlock = true;
+                    foreach (var child in cell.Elements().Where(child => child.Name == W("p") || child.Name == W("tbl")))
+                    {
+                        if (showText && !firstBlock)
+                            text.Append('\n');
+                        firstBlock = false;
+                        if (!AppendDisplayBlock(child, text, fields, ref remainingFieldMarkers, showText))
+                            return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        private bool AppendDisplayParagraph(XElement paragraph, StringBuilder text, Stack<bool> fields,
+            ref int remainingFieldMarkers, bool showText)
+        {
+            foreach (var run in DisplayRuns(paragraph))
+            {
+                var showRun = showText && PropertiesAllowDisplay(run, "rPr", "rStyle", null, "character");
+                foreach (var element in run.Elements())
+                {
+                    if (element.Name == W("fldChar"))
+                    {
+                        remainingFieldMarkers--;
+                        if (!UpdateDisplayField(element, fields))
+                            return false;
+                    }
+                    else if (showRun && !fields.Contains(false))
+                    {
+                        if (element.Name == W("t") && element.Nodes().All(node => node is XText))
+                            text.Append(element.Value);
+                        else if (element.Name == W("tab") || element.Name == W("ptab"))
+                            text.Append('\t');
+                        else if (element.Name == W("br") || element.Name == W("cr"))
+                            text.Append('\n');
+                    }
+                }
+            }
+            return true;
+        }
+
+        private IEnumerable<XElement> DisplayRuns(XElement container)
+        {
+            // Only descend into inline containers that belong to the paragraph's text.
+            foreach (var child in container.Elements())
+            {
+                if (child.Name.Namespace != _word)
+                    continue;
+                if (child.Name == W("r"))
+                    yield return child;
+                else if (child.Name.LocalName is "hyperlink" or "ins" or "moveTo" or "smartTag" or "customXml" or "fldSimple")
+                {
+                    foreach (var run in DisplayRuns(child))
+                        yield return run;
+                }
+                else if (child.Name == W("sdt") && child.Element(W("sdtContent")) is { } content)
+                {
+                    foreach (var run in DisplayRuns(content))
+                        yield return run;
+                }
+            }
+        }
+
+        private bool UpdateDisplayField(XElement marker, Stack<bool> fields)
+        {
+            switch ((string?)marker.Attribute(W("fldCharType")))
+            {
+                case "begin" when fields.Count < _limits.MaxXmlDepth:
+                    fields.Push(false);
+                    return true;
+                case "separate" when fields.TryPeek(out var inResult) && !inResult:
+                    fields.Pop();
+                    fields.Push(true);
+                    return true;
+                case "end":
+                    return fields.TryPop(out _);
+                default:
+                    return false;
+            }
+        }
+
+        private bool ParagraphAllowsDisplay(XElement paragraph) =>
+            PropertiesAllowDisplay(paragraph, "pPr", "pStyle", _defaultStyleId, "paragraph");
+
+        private bool PropertiesAllowDisplay(XElement element, string propertiesName, string styleName,
+            string? defaultStyleId, string styleType)
+        {
+            var properties = element.Element(W(propertiesName));
+            if (properties is null)
+                return StyleAllowsDisplay(defaultStyleId, styleType);
+            if (element.Elements(W(propertiesName)).Skip(1).Any() || HasHiddenFormatting(properties) ||
+                properties.Elements(W(styleName)).Skip(1).Any())
+                return false;
+            var style = properties.Element(W(styleName));
+            return style is null ? StyleAllowsDisplay(defaultStyleId, styleType)
+                : AttributeValue(style) is { Length: > 0 } id && StyleAllowsDisplay(id, styleType);
+        }
+
+        private bool HasHiddenFormatting(XElement? properties) => properties?.Descendants().Any(element =>
+            element.Name == MarkupCompatibility + "AlternateContent" ||
+            element.Name.Namespace == _word && element.Name.LocalName is "vanish" or "webHidden" or "specVanish" &&
+            !IsOff(AttributeValue(element))) == true;
+
+        private bool StyleAllowsDisplay(string? id, string type)
+        {
+            if (id is null)
+                return true;
+            if (_displayableStyles.TryGetValue((id, type), out var displayable))
+                return displayable;
+
+            var current = id;
+            for (var depth = 0; ; depth++)
+            {
+                if (depth == 32 || !_stylesById.TryGetValue(current, out var style) ||
+                    (string?)style.Attribute(W("type")) != type || _stylesWithHiddenFormatting.Contains(current) ||
+                    style.Elements(W("basedOn")).Skip(1).Any())
+                    return _displayableStyles[(id, type)] = false;
+                var parent = style.Element(W("basedOn"));
+                if (parent is null)
+                    break;
+                if (AttributeValue(parent) is not { Length: > 0 } parentId)
+                    return _displayableStyles[(id, type)] = false;
+                current = parentId;
+            }
+            return _displayableStyles[(id, type)] = true;
+        }
+
+        private void UpdateRanges(XElement block, ref int fieldDepth, ref int deletionRanges,
+            HashSet<(string Kind, string Id)> ranges)
+        {
+            // Fields and annotation ranges can start in one body block and end in another.
+            foreach (var node in block.DescendantsAndSelf())
+            {
+                if (node.Name.Namespace != _word)
+                    continue;
+                if (node.Name == W("fldChar"))
+                {
+                    switch ((string?)node.Attribute(W("fldCharType")))
+                    {
+                        case "begin": fieldDepth++; break;
+                        case "end" when fieldDepth > 0: fieldDepth--; break;
+                    }
+                }
+
+                var name = node.Name.LocalName;
+                if ((string?)node.Attribute(W("id")) is not { } id)
+                    continue;
+                if (name == "permStart")
+                    ranges.Add(("perm", id));
+                else if (name == "permEnd")
+                    ranges.Remove(("perm", id));
+                else if (name.EndsWith("Start", StringComparison.Ordinal) && RangeStarts.Contains(name[..^5]))
+                {
+                    if (ranges.Add((name[..^5], id)) && IsDeletionRange(name[..^5]))
+                        deletionRanges++;
+                }
+                else if (name.EndsWith("End", StringComparison.Ordinal) && RangeStarts.Contains(name[..^3]))
+                {
+                    if (ranges.Remove((name[..^3], id)) && IsDeletionRange(name[..^3]))
+                        deletionRanges--;
+                }
+            }
+        }
+
+        private WordParagraphProjection? ReadParagraph(int index, XElement block)
+        {
+            var properties = block.Element(W("pPr"));
+            if (!_displayableDefaults || !StyleAllowsDisplay(_defaultCharacterStyleId, "character") ||
+                !ParagraphAllowsDisplay(block) || HasOtherNodes(block) ||
+                properties?.Elements().Any(property => property.Name.Namespace != _word ||
+                    !ParagraphProperties.Contains(property.Name.LocalName)) == true ||
+                properties?.Elements().GroupBy(property => property.Name).Any(group => group.Count() > 1) == true ||
+                properties?.Descendants().Any(node => node.Name == MarkupCompatibility + "AlternateContent" ||
+                    node.Name.Namespace == _word && node.Name.LocalName is "rPrChange" or "ins" or "del" or "moveFrom" or "moveTo") == true ||
+                !IsSimpleValue(properties?.Element(W("pStyle"))) || !IsSimpleValue(properties?.Element(W("jc"))))
+                return null;
+
+            var hasNumbering = properties?.Element(W("numPr")) is not null;
+            var list = hasNumbering ? ReadList(properties!) : null;
+            if (list is null && (hasNumbering ? !IsNumberingDisabled(properties) : HasInheritedNumbering(properties)))
+                return null;
+
+            var id = AttributeValue(properties?.Element(W("pStyle")));
+            var align = ReadAlignment(properties, id ?? _defaultStyleId);
+            if (align is null || !TryReadParagraphMarkers(block))
+                return null;
+
+            var runs = new List<WordRunProjection>();
+            foreach (var element in block.Elements(W("r")))
+            {
+                if (ReadRun(element, runs.Count) is not { } run)
+                    return null;
+                runs.Add(run);
+                if (runs.Count > MaxRuns)
+                    throw new InvalidDataException("The document exceeds the browser's formatting limit.");
+            }
+            return new WordParagraphProjection(index, ReadStyleKind(id ?? _defaultStyleId), align, runs.ToArray(), _locked, list);
+        }
+
+        private WordRunProjection? ReadRun(XElement element, int index)
+        {
+            if (HasOtherNodes(element) || element.Elements(W("rPr")).Skip(1).Any() ||
+                element.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration &&
+                    (attribute.Name.Namespace != _word || attribute.Name.LocalName is not ("rsidR" or "rsidRPr"))))
+                return null;
+            var properties = element.Element(W("rPr"));
+            if (!PropertiesAllowDisplay(element, "rPr", "rStyle", null, "character") ||
+                properties is not null && (HasOtherNodes(properties) || properties.HasAttributes ||
+                properties.Elements().GroupBy(property => property.Name).Any(group => group.Count() > 1) ||
+                properties.Elements().Any(property => !IsSupportedRunProperty(property))))
+                return null;
+
+            var text = new StringBuilder();
+            foreach (var child in element.Elements())
+            {
+                if (child == properties)
+                    continue;
+                if (IsRenderedPageBreak(child))
+                    continue;
+                if (child.Name == W("t") && child.Nodes().All(node => node is XText) &&
+                    child.Attributes().All(attribute => attribute.Name == XNamespace.Xml + "space"))
+                    text.Append(child.Value);
+                else if (child.Name == W("tab") && !child.HasAttributes && !child.Nodes().Any())
+                    text.Append('\t');
+                else if ((child.Name == W("cr") || child.Name == W("br")) && !child.Nodes().Any() &&
+                    child.Attributes().All(attribute => child.Name == W("br") &&
+                        (attribute.Name == W("type") && attribute.Value == "textWrapping" ||
+                         attribute.Name == W("clear") && attribute.Value == "none")))
+                    text.Append('\n');
+                else
+                    return null;
+            }
+            var underline = AttributeValue(properties?.Element(W("u")));
+            return new WordRunProjection(NormalizeLineBreaks(text.ToString()), RunToggle("b"), RunToggle("i"),
+                underline is not null and not "none", RunToggle("strike") || RunToggle("dstrike"),
+                ReadFont(properties), ReadSize(properties), ReadColor(properties), index);
+
+            bool RunToggle(string name) => properties?.Element(W(name)) is { } property && IsOn(AttributeValue(property));
+        }
+
+        private bool IsSimpleValue(XElement? element) => element is null || !element.Nodes().Any() &&
+            element.Attribute(W("val")) is not null && element.Attributes().All(attribute => attribute.Name == W("val"));
+
+        private static bool HasOtherNodes(XElement element) => element.Nodes().Any(node =>
+            node is not XElement && (node is not XText text || !string.IsNullOrWhiteSpace(text.Value)));
+
+        private void IndexStyles()
+        {
+            foreach (var style in _styles!.Root!.Elements(W("style")))
+            {
+                if ((string?)style.Attribute(W("styleId")) is not { Length: > 0 } id || !_stylesById.TryAdd(id, style))
+                    throw new InvalidDataException();
+                if (HasHiddenFormatting(style))
+                    _stylesWithHiddenFormatting.Add(id);
+                var type = (string?)style.Attribute(W("type"));
+                if ((string?)style.Attribute(W("default")) is not ("1" or "true" or "on"))
+                    continue;
+                switch (type)
+                {
+                    case "paragraph": _defaultStyleId = id; break;
+                    case "character": _defaultCharacterStyleId = id; break;
+                    case "table": _defaultTableStyleId = id; break;
+                }
+            }
+            foreach (var id in _stylesById.Keys)
+                if (StyleKind(id) is { } kind && StyleAllowsDisplay(id, "paragraph"))
+                    _idsByStyle.TryAdd(kind, id);
+        }
+
+        private string? StyleKind(string id) => _stylesById.TryGetValue(id, out var style)
+            ? (string?)style.Attribute(W("type")) == "paragraph"
+                ? KnownStyle(id) ?? KnownStyle(AttributeValue(style.Element(W("name"))))
+                : null
+            : KnownStyle(id);
+
+        private string ReadStyleKind(string? id)
+        {
+            for (var depth = 0; id is not null && depth < 32; depth++)
+            {
+                if (StyleKind(id) is { } kind)
+                    return kind;
+                id = _stylesById.TryGetValue(id, out var style) ? AttributeValue(style.Element(W("basedOn"))) : null;
+            }
+            return "normal";
+        }
+
+        private string DefaultStyleKind => ReadStyleKind(_defaultStyleId);
+
+        private string? ReadAlignment(XElement? properties, string? id)
+        {
+            if (properties?.Element(W("jc")) is { } direct)
+                return ProjectionAlignment(AttributeValue(direct));
+            for (var depth = 0; id is not null && _stylesById.TryGetValue(id, out var style); depth++)
+            {
+                if (depth == 32)
+                    return null;
+                if (style.Element(W("pPr"))?.Element(W("jc")) is { } inherited)
+                    return ProjectionAlignment(AttributeValue(inherited));
+                id = AttributeValue(style.Element(W("basedOn")));
+            }
+            var defaults = _styles?.Root?.Element(W("docDefaults"))?.Element(W("pPrDefault"))?.Element(W("pPr"));
+            return defaults?.Element(W("jc")) is { } alignment ? ProjectionAlignment(AttributeValue(alignment)) : "left";
+        }
+
+        internal byte[]? Apply(WordParagraphProjection[] paragraphs)
+        {
+            if (_locked)
+                throw new InvalidDataException("Open this protected or signed document in Word to edit it.");
+            if (_trackChanges)
+                throw new InvalidDataException("Use suggestions when Word Track Changes is on.");
+            var restrictedGaps = new bool[_blocks.Length + 1];
+            var original = Project(restrictedGaps);
+            ValidateEdits(paragraphs, original, restrictedGaps);
+            var changed = false;
+            var next = _body.Elements().FirstOrDefault();
+            foreach (var paragraph in paragraphs)
+            {
+                var before = paragraph.Source is int index ? original[index] : null;
+                var element = paragraph.Source is int source ? _blocks[source] : new XElement(W("p"));
+                if (before?.ReadOnly == true)
+                {
+                    changed |= RemoveUntil(ref next, element);
+                }
+                else
+                {
+                    changed |= EditParagraph(element, paragraph, before);
+                    if (element != next)
+                    {
+                        if (element.Parent is not null)
+                            element.Remove();
+                        if (next is null)
+                            _body.Add(element);
+                        else
+                            next.AddBeforeSelf(element);
+                        changed = true;
+                        continue;
+                    }
+                }
+                next = element.ElementsAfterSelf().FirstOrDefault();
+            }
+            changed |= RemoveUntil(ref next, _section);
+            if (!changed)
+                return null;
+            SaveNumbering();
+            return SaveDocument();
+        }
+
+        private static bool RemoveUntil(ref XElement? next, XElement? boundary)
+        {
+            var changed = next != boundary;
+            while (next != boundary)
+            {
+                var removed = next!;
+                next = removed.ElementsAfterSelf().FirstOrDefault();
+                removed.Remove();
+            }
+            return changed;
+        }
+
+        private static void ValidateEdits(WordParagraphProjection[] paragraphs, WordParagraphProjection[] original, bool[] restrictedGaps)
+        {
+            if (paragraphs is null || paragraphs.Length > MaxParagraphs)
+                throw new InvalidDataException("The edit exceeds the browser's paragraph limit.");
+
+            var regions = new int[original.Length];
+            var regionCount = 0;
+            for (var index = 0; index < original.Length; index++)
+            {
+                regions[index] = regionCount;
+                if (original[index].ReadOnly)
+                    regionCount++;
+            }
+
+            var region = 0;
+            var canInsert = true;
+            var used = new HashSet<int>();
+            var remainingRuns = MaxRuns;
+            var remainingText = MaxText;
+            foreach (var paragraph in paragraphs)
+            {
+                if (paragraph?.Runs is null || !IsStyle(paragraph.Style) || paragraph.List is not (null or "bullet" or "ordered") ||
+                    paragraph.Align is not ("left" or "center" or "right" or "justify"))
+                    throw new InvalidDataException("Choose a supported paragraph style and alignment.");
+                foreach (var run in paragraph.Runs)
+                {
+                    if (run?.Text is null)
+                        throw new InvalidDataException("Each formatted run must contain text.");
+                    ValidateRunFormatting(run);
+                    CountRun(run, ref remainingRuns, ref remainingText);
+                    try
+                    {
+                        XmlConvert.VerifyXmlChars(run.Text);
+                    }
+                    catch (XmlException)
+                    {
+                        throw new InvalidDataException("Remove unsupported control characters from the edited text.");
+                    }
+                }
+
+                if (paragraph.Source is not int source)
+                {
+                    if (paragraph.ReadOnly || !canInsert || paragraph.Runs.Any(run => run.SourceRun is not null))
+                        throw new InvalidDataException("Insert new paragraphs outside read-only Word content.");
+                    continue;
+                }
+                if ((uint)source >= (uint)original.Length || !used.Add(source) || regions[source] != region)
+                    throw new InvalidDataException("Keep original paragraphs in their sections and use each source once.");
+
+                var before = original[source];
+                if (paragraph.Runs.Any(run => run.SourceRun is int index && (uint)index >= (uint)before.Runs.Length))
+                    throw new InvalidDataException("Keep the original run indices within their source paragraph.");
+                if (before.ReadOnly != paragraph.ReadOnly || before.ReadOnly &&
+                    (before.Style != paragraph.Style || before.Align != paragraph.Align || before.List != paragraph.List ||
+                     !before.Runs.SequenceEqual(paragraph.Runs)))
+                    throw new InvalidDataException("Keep read-only Word content unchanged.");
+                if (before.ReadOnly)
+                {
+                    region++;
+                    canInsert = !restrictedGaps[source + 1];
+                }
+            }
+            if (region != regionCount)
+                throw new InvalidDataException("Keep all read-only Word content in its original order.");
+        }
+
+        private bool EditParagraph(XElement element, WordParagraphProjection paragraph, WordParagraphProjection? before)
+        {
+            var changed = false;
+            var properties = element.Element(W("pPr"));
+            if (paragraph.Style != (before?.Style ?? DefaultStyleKind))
+            {
+                properties ??= AddParagraphProperties(element);
+                properties.Element(W("pStyle"))?.Remove();
+                if (paragraph.Style != DefaultStyleKind || _defaultStyleId is null && _idsByStyle.ContainsKey("normal"))
+                    properties.AddFirst(ValueElement("pStyle", EnsureStyle(paragraph.Style)));
+                changed = true;
+            }
+
+            var styleId = AttributeValue(properties?.Element(W("pStyle"))) ?? _defaultStyleId;
+            if (paragraph.Align != (changed || before is null ? ReadAlignment(properties, styleId) : before.Align))
+            {
+                properties ??= AddParagraphProperties(element);
+                var alignment = ValueElement("jc", paragraph.Align switch
+                {
+                    "justify" => "both",
+                    "left" when _word.NamespaceName == Strict => "start",
+                    "right" when _word.NamespaceName == Strict => "end",
+                    _ => paragraph.Align
+                });
+                if (properties.Element(W("jc")) is { } previous)
+                    previous.ReplaceWith(alignment);
+                else if (properties.Elements().FirstOrDefault(property => property.Name.Namespace == _word &&
+                    property.Name.LocalName is "textDirection" or "textAlignment" or "textboxTightWrap" or "outlineLvl" or "rPr") is { } later)
+                    later.AddBeforeSelf(alignment);
+                else
+                    properties.Add(alignment);
+                changed = true;
+            }
+
+            if (paragraph.List != before?.List ||
+                paragraph.List is null && (before is null || paragraph.Style != before.Style) && HasInheritedNumbering(properties))
+            {
+                WriteList(element, paragraph.List);
+                changed = true;
+            }
+
+            var afterRuns = paragraph.Runs.Select(run => run with
+            {
+                Text = NormalizeLineBreaks(run.Text),
+                Color = run.Color?.ToLowerInvariant()
+            }).Where(run => run.Text.Length != 0).ToArray();
+            return EditRuns(element, before?.Runs ?? [], afterRuns) || changed;
+        }
+
+        private static IEnumerable<WordRunProjection> MergeRuns(WordRunProjection[] runs, bool ignoreSource)
+        {
+            WordRunProjection? format = null;
+            var text = new StringBuilder();
+            foreach (var run in runs)
+            {
+                if (run.Text.Length == 0)
+                    continue;
+                var next = run with { Text = "", SourceRun = ignoreSource ? null : run.SourceRun };
+                if (format is not null && format != next)
+                {
+                    yield return format with { Text = text.ToString() };
+                    text.Clear();
+                }
+                format = next;
+                text.Append(run.Text);
+            }
+            if (format is not null)
+                yield return format with { Text = text.ToString() };
+        }
+
+        private XElement AddParagraphProperties(XElement element)
+        {
+            var properties = new XElement(W("pPr"));
+            element.AddFirst(properties);
+            return properties;
+        }
+
+        private IEnumerable<XElement> TextElements(string text)
+        {
+            var start = 0;
+            for (var i = 0; i < text.Length; i++)
+            {
+                if (text[i] is not ('\n' or '\t'))
+                    continue;
+                if (i > start)
+                    yield return TextElement(text[start..i]);
+                yield return new XElement(W(text[i] == '\n' ? "br" : "tab"));
+                start = i + 1;
+            }
+            if (start < text.Length)
+                yield return TextElement(text[start..]);
+        }
+
+        private XElement TextElement(string text) => new(W("t"), new XAttribute(XNamespace.Xml + "space", "preserve"), text);
+
+        private XElement ValueElement(string element, string value) => new(W(element), new XAttribute(W("val"), value));
+
+        private string EnsureStyle(string kind)
+        {
+            if (_idsByStyle.TryGetValue(kind, out var existing))
+                return existing;
+
+            var name = kind switch
+            {
+                "normal" => "Normal",
+                "quote" => "Quote",
+                _ => "heading " + kind[^1]
+            };
+            var preferredId = kind is "normal" or "quote" ? name : "Heading" + kind[^1];
+            var id = preferredId;
+            for (var suffix = 1; _stylesById.ContainsKey(id); suffix++)
+                id = "CellBridge" + preferredId + suffix.ToString(CultureInfo.InvariantCulture);
+
+            var style = new XElement(W("style"), new XAttribute(W("type"), "paragraph"), new XAttribute(W("styleId"), id),
+                ValueElement("name", name));
+            if (kind == "normal" && _defaultStyleId is null)
+            {
+                style.SetAttributeValue(W("default"), "1");
+                _defaultStyleId = id;
+            }
+            if (kind != "normal")
+            {
+                var normal = DefaultStyleKind == "normal" && _defaultStyleId is { } defaultId ? defaultId : EnsureStyle("normal");
+                style.Add(ValueElement("basedOn", normal), ValueElement("next", normal), new XElement(W("qFormat")));
+                if (kind == "quote")
+                {
+                    style.Add(new XElement(W("pPr"), new XElement(W("ind"),
+                            new XAttribute(W(_word.NamespaceName == Strict ? "start" : "left"), "360"),
+                            new XAttribute(W(_word.NamespaceName == Strict ? "end" : "right"), "360"))),
+                        new XElement(W("rPr"), new XElement(W("i"))));
+                }
+                else
+                {
+                    var level = kind[^1] - '1';
+                    style.Add(new XElement(W("pPr"), new XElement(W("keepNext")), new XElement(W("keepLines")),
+                            new XElement(W("spacing"), new XAttribute(W("before"), "240"), new XAttribute(W("after"), "80")),
+                            ValueElement("outlineLvl", level.ToString(CultureInfo.InvariantCulture))),
+                        new XElement(W("rPr"), new XElement(W("b")), ValueElement("sz", level switch
+                        {
+                            0 => "36",
+                            1 => "30",
+                            _ => "26"
+                        })));
+                }
+            }
+
+            if (_styles is null)
+                CreateStylesPart();
+            _styles!.Root!.Add(style);
+            _stylesById.Add(id, style);
+            _idsByStyle.Add(kind, id);
+            _changes[_stylesPath!] = _styles;
+            return id;
+        }
+
+        private void CreateStylesPart()
+        {
+            var slash = _documentPath.LastIndexOf('/');
+            var directory = _documentPath[..(slash + 1)];
+            var relationshipsPath = directory + "_rels/" + _documentPath[(slash + 1)..] + ".rels";
+            var relationships = _zip.Contains(relationshipsPath)
+                ? PackageOperation(() => ReadXml(relationshipsPath, Relationships + "Relationships"), _packageError)
+                : new XDocument(new XElement(Relationships + "Relationships"));
+            var partNames = _types.Root!.Elements(ContentTypes + "Override").Select(type => (string?)type.Attribute("PartName"))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var target = "styles.xml";
+            for (var suffix = 1; _zip.Contains(directory + target) || partNames.Contains("/" + directory + target); suffix++)
+                target = "styles" + suffix.ToString(CultureInfo.InvariantCulture) + ".xml";
+            _stylesPath = directory + target;
+
+            var ids = relationships.Root!.Elements(Relationships + "Relationship").Select(item => (string?)item.Attribute("Id"))
+                .ToHashSet(StringComparer.Ordinal);
+            var relationshipId = "rIdBrowserStyles";
+            for (var suffix = 1; ids.Contains(relationshipId); suffix++)
+                relationshipId = "rIdBrowserStyles" + suffix.ToString(CultureInfo.InvariantCulture);
+            var type = _word.NamespaceName == Strict ? "http://purl.oclc.org/ooxml/officeDocument/relationships/styles"
+                : "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
+            relationships.Root.Add(new XElement(Relationships + "Relationship", new XAttribute("Id", relationshipId),
+                new XAttribute("Type", type), new XAttribute("Target", target)));
+            _types.Root.Add(new XElement(ContentTypes + "Override", new XAttribute("PartName", "/" + _stylesPath),
+                new XAttribute("ContentType", StylesContentType)));
+            _changes[relationshipsPath] = relationships;
+            _changes[ContentTypesPath] = _types;
+            _styles = new XDocument(new XElement(W("styles"), new XAttribute(XNamespace.Xmlns + "w", _word.NamespaceName)));
+        }
+    }
+}

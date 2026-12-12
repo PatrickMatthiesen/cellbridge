@@ -7,7 +7,7 @@ import zipfile
 import os
 from pathlib import Path
 import subprocess
-from package_manifest import PROJECTS, validate_release
+from package_manifest import LIBRARY_PROJECTS, PROJECTS, validate_release
 
 
 def public_package(package_id, version):
@@ -48,8 +48,8 @@ def resume_primaries(output, version, fetch=public_package):
 
 def push_packages(output, version, api_key, run=subprocess.run, *, resume=False, fetch=public_package):
     identical = resume_primaries(output, version, fetch) if resume else set()
-    for extension in ("nupkg", "snupkg"):
-        for name in PROJECTS:
+    for extension, projects in (("nupkg", PROJECTS), ("snupkg", LIBRARY_PROJECTS)):
+        for name in projects:
             if extension == "nupkg" and name in identical:
                 continue
             package = Path(output) / f"{name}.{version}.{extension}"

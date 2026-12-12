@@ -8,6 +8,8 @@ public sealed class InProcessCellBridgeTransport(CellBridgeRequestProcessor proc
     CellBridgeActor actor, string applicationPathBase = "", ICellBridgeRealTimeConnector? connector = null)
     : ICellBridgeClientTransport
 {
+    public bool SupportsConditionalReview => true;
+
     public Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request, CancellationToken cancellationToken = default) =>
         processor.ExecuteAsync(request, publicOrigin, actor, cancellationToken, applicationPathBase);
 

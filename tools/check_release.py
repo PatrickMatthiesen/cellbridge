@@ -16,7 +16,9 @@ def main():
     if args.version != version:
         parser.error("Requested release version must match the version committed in Directory.Build.props.")
     manifest = validate_release(args.directory, args.version, args.commit)
-    print(f"Validated {len(manifest['packages'])} package/symbol pairs at {args.version} from {args.commit}.")
+    packages = manifest["packages"]
+    symbols = sum("symbols" in package for package in packages)
+    print(f"Validated {len(packages)} packages and {symbols} symbol archives at {args.version} from {args.commit}.")
 
 
 if __name__ == "__main__":
