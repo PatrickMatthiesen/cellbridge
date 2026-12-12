@@ -68,8 +68,12 @@ public sealed class RealTimeRenewalTests
         using var key = RSA.Create(2048);
         var certificateRequest = new CertificateRequest("CN=CellBridge Test", key, HashAlgorithmName.SHA256,
             RSASignaturePadding.Pkcs1);
-        using var certificate = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddHours(-1),
+        using var generatedCertificate = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddHours(-1),
             DateTimeOffset.UtcNow.AddHours(1));
+        // Schannel requires a non-ephemeral server key. The default PKCS#12 import
+        // uses a temporary key container on Windows and releases it on disposal.
+        using var certificate = X509CertificateLoader.LoadPkcs12(
+            generatedCertificate.Export(X509ContentType.Pkcs12), null);
 
         var builder = CreateBuilder();
         builder.WebHost.ConfigureKestrel(options =>

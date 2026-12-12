@@ -97,7 +97,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                 if (currentIdentity is not null) doc = currentIdentity;
                 fileResponse.Url = canRead ? DocumentRequestResolver.CanonicalUrl(doc, publicBase) : fileRequest.Url;
                 fileResponse.IntervalOverride = 0;
-                fileResponse.ResourceId = canRead ? doc.ResourceId : null;
+                fileResponse.ResourceId = canRead ? doc.ResourceId.ToString("N") : null;
                 // Ordinary ACL failures belong to the operation responses below.
                 // MS-FSSHTTP 2.2.3.5 reserves Response.ErrorCode for its listed
                 // request-level conditions and unhandled subrequest exceptions.

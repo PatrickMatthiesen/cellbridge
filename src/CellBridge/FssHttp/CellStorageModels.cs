@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using CellBridge.FssHttpB;
 
@@ -78,11 +79,14 @@ public sealed class CellStorageRequest
     }
 
     /// <summary>Prepares a streaming MTOM request. The binary buffers are borrowed until writing completes.</summary>
-    public MtomResponseMessage PrepareMtomMessage()
+    public MtomResponseMessage PrepareMtomMessage() => PrepareMtomMessage(SoapNamespace);
+
+    internal MtomResponseMessage PrepareMtomMessage(string soapNamespace,
+        Func<ReadOnlyMemory<byte>, bool>? attachBinary = null)
     {
         var parts = new List<ReadOnlyMemory<byte>>();
         return MtomResponseMessage.Create(
-            CellStorageRequestSerializer.Serialize(this, parts), SoapNamespace, parts);
+            CellStorageRequestSerializer.Serialize(this, parts, soapNamespace, attachBinary), soapNamespace, parts);
     }
 }
 
@@ -136,6 +140,7 @@ public sealed class FssHttpSubRequest
 
     private ReadOnlyMemory<byte>? _binary;
     private byte[]? _binaryArray;
+    internal bool? IsCellUpload { get; set; }
     /// <summary>The raw Cell payload to encode inline or as an XOP attachment.</summary>
     public ReadOnlyMemory<byte>? SubRequestDataBinaryMemory
     {
@@ -244,9 +249,9 @@ public sealed class CellStorageResponse
             {
                 sb.Append(" IntervalOverride=\"").Append(response.IntervalOverride.Value).Append('"');
             }
-            if (response.ResourceId is not null)
+            if (!string.IsNullOrEmpty(response.ResourceId))
             {
-                sb.Append(" ResourceID=\"").Append(response.ResourceId.Value.ToString("N")).Append('"');
+                sb.Append(" ResourceID=\"").Append(XmlEscape(response.ResourceId)).Append('"');
             }
             if (response.ErrorCode is not null)
             {
@@ -388,8 +393,8 @@ public sealed class FssHttpResponse
     /// <summary>The server override interval in seconds.</summary>
     public uint? IntervalOverride { get; set; }
 
-    /// <summary>The stable document resource identifier, formatted without braces.</summary>
-    public Guid? ResourceId { get; set; }
+    /// <summary>The opaque server-defined document resource identifier.</summary>
+    public string? ResourceId { get; set; }
 
     /// <summary>The subresponses.</summary>
     public List<FssHttpSubResponse> SubResponses { get; set; } = new();
@@ -451,6 +456,17 @@ public sealed class FssHttpSubResponse
 
     /// <summary>SubResponseData attributes (e.g. CoauthID, LockType, LockScope).</summary>
     public Dictionary<string, string> SubResponseDataAttributes { get; } = new(StringComparer.Ordinal);
+
+    internal string? FailedCoalesceHResult =>
+        SubResponseDataAttributes.TryGetValue("CoalesceHResult", out var hresult) &&
+        (!int.TryParse(hresult, NumberStyles.Integer, CultureInfo.InvariantCulture, out int code) || code != 0)
+            ? hresult
+            : null;
+
+    internal bool MayContainHotboxData =>
+        SubResponseDataAttributes.TryGetValue("ContainsHotboxData", out var text) &&
+        (!(bool.TryParse(text, out bool containsHotboxData) ||
+            CellSubRequestDataValidation.TryParseXmlBoolean(text, out containsHotboxData)) || containsHotboxData);
 }
 
 /// <summary>A SOAP fault with the complete fault element, including any detail.</summary>

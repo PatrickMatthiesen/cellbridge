@@ -2,7 +2,7 @@ namespace CellBridge.FssHttpB;
 
 public sealed record SerialRange(Guid Guid, ulong From, ulong To);
 
-/// <summary>Supported client serial knowledge. Waterlines never imply element possession.</summary>
+/// <summary>Preserves the encoded client knowledge and interprets supported serial ranges.</summary>
 public sealed class ClientKnowledge
 {
     private static readonly Guid CellGuid = new("327A35F6-0761-4414-9686-51E900667A4D");
@@ -12,6 +12,7 @@ public sealed class ClientKnowledge
     private readonly Dictionary<Guid, SerialRange[]> _byGuid;
     public bool HasUnsupportedSpecialization { get; }
     public bool RangeLimitExceeded { get; }
+    /// <summary>Whether a server using this decoder must ignore the knowledge for payload filtering.</summary>
     public bool RequiresFullResponse => RangeLimitExceeded || HasUnsupportedSpecialization;
     public IReadOnlyList<SerialRange> Ranges => Array.AsReadOnly(_ranges);
 
@@ -56,6 +57,9 @@ public sealed class ClientKnowledge
     }
 
     public void Serialize(BinaryWriterEx writer) => writer.WriteBytes(_wire);
+
+    /// <summary>Compares the complete encoded knowledge, including opaque specializations.</summary>
+    public bool HasSameWireEncoding(ClientKnowledge other) => _wire.AsSpan().SequenceEqual(other._wire);
 
     public static ClientKnowledge FromElements(IEnumerable<DataElement> elements) =>
         Deserialize(new BinaryReaderEx(BinaryKnowledgeBuilder.FromElements(elements, ExGuid.Null, 0)));

@@ -191,8 +191,8 @@ internal sealed class DocumentSessionGraph
                 throw new InvalidDataException("Save returned a duplicate or invalid applied storage index element.");
             delta = element;
         }
-        if (delta is null)
-            throw new InvalidDataException("Save omitted its applied storage index element.");
+        if (delta is null || delta.SerialNumber.IsNull)
+            throw new InvalidDataException("Save omitted its applied storage index element or serial.");
 
         var mappings = StorageIndexPatch.Read(Index).ToDictionary(MappingKey);
         foreach (var mapping in StorageIndexPatch.Read(delta))

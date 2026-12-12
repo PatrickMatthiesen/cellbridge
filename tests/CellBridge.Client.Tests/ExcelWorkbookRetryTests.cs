@@ -30,7 +30,7 @@ public sealed class ExcelWorkbookRetryTests
         Assert.False(summary.Date1904);
         var before = workbook.ReadRangeAtRevision(sheet, "A1");
         Assert.Equal(summary.Revision, before.Revision);
-        var initial = await host.Storage.Documents.ReadControlAsync(document.ResourceId);
+        var initial = await host.Storage.Documents.ReadControlAsync(Guid.Parse(document.ResourceId!));
 
         var error = await Assert.ThrowsAsync<IOException>(() =>
             workbook.SetCellsAsync(sheet, [new("A1", ExcelCellValue.Number(42))], before.Revision));
@@ -43,7 +43,7 @@ public sealed class ExcelWorkbookRetryTests
         Assert.Equal(3, interceptor.Payloads.Count);
         Assert.All(interceptor.Payloads, payload => Assert.Equal(interceptor.Payloads[0], payload));
         Assert.Equal(ExcelCellValue.Number(42), Assert.Single(workbook.ReadRange(sheet, "A1")).Value);
-        var head = await host.Storage.Documents.ReadControlAsync(document.ResourceId);
+        var head = await host.Storage.Documents.ReadControlAsync(Guid.Parse(document.ResourceId!));
         Assert.Equal(initial!.Head.ContentVersion + 1, head!.Head.ContentVersion);
     }
 

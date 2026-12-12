@@ -386,7 +386,7 @@ public class CellStorageResponseTests
                     Url = "https://example.com/shared/test.docx",
                     RequestToken = 1,
                     IntervalOverride = 0,
-                    ResourceId = resourceId,
+                    ResourceId = resourceId.ToString("N"),
                     SubResponses =
                     {
                         new FssHttpSubResponse

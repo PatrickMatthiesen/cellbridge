@@ -133,16 +133,12 @@ public static class CellStorageResponseParser
                 ErrorCode = (string?)element.Attribute("ErrorCode"),
                 ErrorMessage = (string?)element.Attribute("ErrorMessage"),
             };
-            if ((string?)element.Attribute("ResourceID") is { } resourceId)
-            {
-                if (!Guid.TryParse(resourceId, out var id))
-                    throw new InvalidDataException("Response.ResourceID must be a GUID.");
-                file.ResourceId = id;
-            }
+            if ((string?)element.Attribute("ResourceID") is { Length: > 0 } resourceId)
+                file.ResourceId = resourceId;
 
             var fileRequest = file.RequestToken is { } token ? requestsByToken?.GetValueOrDefault(token) : null;
             var subRequests = fileRequest?.SubRequests.Where(s => s.SubRequestToken.HasValue)
-                .ToDictionary(s => s.SubRequestToken!.Value, s => s.Type);
+                .ToDictionary(s => s.SubRequestToken!.Value);
             foreach (var sub in element.Elements(Protocol + "SubResponse"))
                 file.SubResponses.Add(ParseSubResponse(sub, subRequests, attachments));
             response.Responses.Add(file);
@@ -151,7 +147,7 @@ public static class CellStorageResponseParser
     }
 
     private static FssHttpSubResponse ParseSubResponse(XElement element,
-        Dictionary<ulong, SubRequestType>? subRequests, Dictionary<string, MtomPart>? attachments)
+        Dictionary<ulong, FssHttpSubRequest>? subRequests, Dictionary<string, MtomPart>? attachments)
     {
         var response = new FssHttpSubResponse
         {
@@ -161,9 +157,8 @@ public static class CellStorageResponseParser
             ErrorMessage = (string?)element.Attribute("ErrorMessage"),
             ServerCorrelationId = (string?)element.Attribute("ServerCorrelationId"),
         };
-        if (response.SubRequestToken is { } token && subRequests is not null &&
-            subRequests.TryGetValue(token, out var type))
-            response.Type = type;
+        var subRequest = response.SubRequestToken is { } token ? subRequests?.GetValueOrDefault(token) : null;
+        response.Type = subRequest?.Type;
 
         var data = SingleElement(element, Protocol + "SubResponseData");
         var invalid = SingleElement(element, Protocol + "SubResponseStreamInvalid");
@@ -181,6 +176,10 @@ public static class CellStorageResponseParser
 
         foreach (var attr in data.Attributes().Where(a => a.Name.Namespace == XNamespace.None && !a.IsNamespaceDeclaration))
             response.SubResponseDataAttributes.Add(attr.Name.LocalName, attr.Value);
+
+        // A matched upload's coalescing failure takes precedence over any binary receipt.
+        if (subRequest is { Type: SubRequestType.Cell, IsCellUpload: true } && response.FailedCoalesceHResult is not null)
+            return response;
 
         if (SingleElement(data, IncludeName) is { } include)
         {

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using CellBridge.AspNetCore;
+using CellBridge.Client.Excel;
 using CellBridge.Client.PowerPoint;
 using CellBridge.Client.Word;
 using CellBridge.FssHttp;
@@ -63,6 +64,86 @@ public sealed class OfficeRevisionSessionTests
         Assert.Single(overlap.Conflicts);
         Assert.Equal(saved.Revision, peer.Revision);
         Assert.Equal(head.ContentVersion + 2, (await host.ReadControlAsync(head.ResourceId)).Head.ContentVersion);
+    }
+
+    [Fact]
+    public async Task WordRequiresExplicitSyncBeforeRepeatingAnUnverifiedAppend()
+    {
+        await using var host = await DocumentSessionScenarioTests.ScenarioHost.StartAsync(overHttp: false,
+            documentPath: "/shared/unverified.docx");
+        var head = await host.CreateAsync(WordDocumentTests.CreateBlankParagraphWithId());
+        var transport = new FailFirstSaveVerification(host.Transport);
+        await using var document = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, Writer);
+        var session = new WordDocumentSession(document);
+        var original = session.Revision;
+        var append = new WordAppendParagraph("First paragraph");
+
+        var unknown = await session.ApplyAsync(append, original);
+
+        Assert.Equal(OfficeWriteStatus.OutcomeUnknown, unknown.Status);
+        Assert.Contains("its file could not be verified", unknown.Detail);
+        Assert.False(session.HasPendingCommit);
+        Assert.Equal(original, session.Revision);
+        var fileQueries = transport.FileQueryCount;
+        var blocked = await Assert.ThrowsAsync<InvalidOperationException>(() => session.ApplyAsync(append, original));
+        Assert.Contains("Call SyncAsync", blocked.Message);
+        Assert.Equal(fileQueries, transport.FileQueryCount);
+        Assert.Equal(1, transport.SaveCount);
+
+        var synced = await session.SyncAsync();
+        Assert.NotEqual(original, synced);
+        Assert.Single(session.ReadParagraphs(), paragraph => paragraph.Text == append.Text);
+        Assert.Equal(head.ContentVersion + 1, (await host.ReadControlAsync(head.ResourceId)).Head.ContentVersion);
+
+        var saved = await session.ApplyAsync(new WordAppendParagraph("Second paragraph"), synced);
+        Assert.Equal(OfficeWriteStatus.Success, saved.Status);
+        Assert.Equal(2, transport.SaveCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExcelRequiresExplicitSyncBeforeEditingAfterAnUnverifiedSave(bool trackChanges)
+    {
+        await using var host = await DocumentSessionScenarioTests.ScenarioHost.StartAsync(overHttp: false);
+        var head = await host.CreateAsync(OfficeDocumentTemplates.CreateExcelWorkbook());
+        var transport = new FailFirstSaveVerification(host.Transport);
+        await using var document = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, Writer);
+        var workbook = new ExcelWorkbookSession(document, new() { TrackSyncChanges = trackChanges });
+        var summary = workbook.GetWorkbookSummary();
+        var sheetId = Assert.Single(summary.Sheets).SheetId;
+        var value = ExcelCellValue.Number(42);
+        Task<ExcelWriteResult> EditAsync() => workbook.SetCellsAsync(sheetId, [new("A1", value)], summary.Revision);
+
+        var unknown = await EditAsync();
+
+        Assert.Equal(ExcelWriteStatus.OutcomeUnknown, unknown.Status);
+        Assert.Contains("its file could not be verified", unknown.Detail);
+        Assert.False(workbook.HasPendingCommit);
+        var fileQueries = transport.FileQueryCount;
+        var blocked = await Assert.ThrowsAsync<InvalidOperationException>(EditAsync);
+        Assert.Contains("Call SyncAsync", blocked.Message);
+        Assert.Equal(fileQueries, transport.FileQueryCount);
+        Assert.Equal(1, transport.SaveCount);
+
+        string synced;
+        if (trackChanges)
+        {
+            var result = await workbook.SyncWithChangesAsync(maxChanges: 1);
+            Assert.Equal(value, Assert.Single(result.Changes).After);
+            synced = result.Revision;
+        }
+        else
+        {
+            synced = await workbook.SyncAsync();
+        }
+        Assert.NotEqual(summary.Revision, synced);
+        Assert.Equal(value, Assert.Single(workbook.ReadRange(sheetId, "A1")).Value);
+        Assert.Equal(head.ContentVersion + 1, (await host.ReadControlAsync(head.ResourceId)).Head.ContentVersion);
+
+        var saved = await workbook.SetCellsAsync(sheetId, [new("B1", ExcelCellValue.Number(43))], synced);
+        Assert.Equal(ExcelWriteStatus.Success, saved.Status);
+        Assert.Equal(2, transport.SaveCount);
     }
 
     [Theory]
@@ -238,6 +319,50 @@ public sealed class OfficeRevisionSessionTests
             return;
         }
         Assert.Fail("The peer RTC connection closed before receiving the save notification.");
+    }
+
+    private sealed class FailFirstSaveVerification(ICellBridgeClientTransport inner) : ICellBridgeClientTransport
+    {
+        private bool _failNextFileQuery;
+
+        public int FileQueryCount { get; private set; }
+        public int SaveCount { get; private set; }
+
+        public async Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            var cell = request.Requests.SelectMany(file => file.SubRequests).SingleOrDefault(sub =>
+                sub.Type == SubRequestType.Cell && Guid.Parse(sub.SubRequestDataAttributes["PartitionID"]) == Guid.Empty);
+            if (cell is null)
+                return await inner.ExecuteAsync(request, cancellationToken);
+
+            var binary = FsshttpbCellRequest.Deserialize(new BinaryReaderEx(Assert.IsType<byte[]>(cell.SubRequestDataBinary)));
+            var operation = Assert.Single(binary.SubRequests).Data;
+            if (operation is QueryChangesSubRequestData)
+            {
+                FileQueryCount++;
+                if (_failNextFileQuery)
+                {
+                    _failNextFileQuery = false;
+                    throw new HttpRequestException("The verification query was interrupted.");
+                }
+            }
+
+            var execution = await inner.ExecuteAsync(request, cancellationToken);
+            if (operation is PutChangesSubRequestData && ++SaveCount == 1)
+            {
+                var outer = Assert.Single(Assert.Single(execution.Response.Responses).SubResponses);
+                var response = FsshttpbResponse.FromBytes(Assert.IsType<byte[]>(outer.SubResponseDataBase64));
+                var save = Assert.IsType<PutChangesSubResponseData>(Assert.Single(response.SubResponses).Data);
+                save.PutChangesResponse = null;
+                outer.SubResponseDataBase64 = response.ToByteArray(FsshttpbSerializationProfile.SharePoint13_11);
+                _failNextFileQuery = true;
+            }
+            return execution;
+        }
+
+        public Task<ICellBridgeRealTimeChannel?> TryConnectRealTimeAsync(RealTimeConnectionTarget target,
+            CancellationToken cancellationToken = default) => inner.TryConnectRealTimeAsync(target, cancellationToken);
     }
 
     private sealed class InterceptSaves(ICellBridgeClientTransport inner,

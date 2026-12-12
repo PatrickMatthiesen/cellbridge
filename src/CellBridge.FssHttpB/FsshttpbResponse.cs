@@ -520,13 +520,17 @@ public sealed class QueryChangesSubResponseData : ISubResponseData
             throw new InvalidDataException($"Expected QueryChangesResponse header, got {header.Type}.");
         }
 
-        int payloadStart = reader.Position;
-        data.StorageIndexExtendedGuid = ExGuid.Deserialize(reader);
-        data.PartialResult = (reader.ReadByte() & 1) != 0;
-        int payloadLength = reader.Position - payloadStart;
-        if (header.Length != payloadLength)
+        var payload = new BinaryReaderEx(reader.ReadMemory(header.Length));
+        data.StorageIndexExtendedGuid = ExGuid.Deserialize(payload);
+        data.PartialResult = (payload.ReadByte() & 1) != 0;
+        if (payload.Remaining != 0)
         {
-            throw new InvalidDataException($"QueryChangesResponse length {header.Length} does not match encoded payload length {payloadLength}.");
+            _ = BinaryItem.Deserialize(payload);
+            if (payload.Remaining != 0)
+            {
+                throw new InvalidDataException(
+                    $"QueryChangesResponse length {header.Length} does not match encoded payload length {header.Length - payload.Remaining}.");
+            }
         }
 
         int knowledgeStart = reader.Position;

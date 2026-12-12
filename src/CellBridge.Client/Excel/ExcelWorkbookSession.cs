@@ -131,8 +131,8 @@ public sealed class ExcelWorkbookSession
             if (result.Succeeded)
                 return new ExcelWriteResult(ExcelWriteStatus.Success, result.Revision, []) { AddedSheetId = pending.AddedSheetId };
             if (result.Status == CellBridgeCommitStatus.OutcomeUnknown)
-                return UnknownOutcome(result.Revision);
-            var latest = Remember(await _document.SyncAsync(cancellationToken));
+                return UnknownOutcome(result);
+            var latest = Remember(await _document.SyncForEditAsync(cancellationToken));
             return new ExcelWriteResult(ExcelWriteStatus.RetryExhausted, latest.Revision, [],
                 "The recovered proposal had a confirmed revision conflict. Resubmit the original edits to rebase.");
         }
@@ -153,7 +153,7 @@ public sealed class ExcelWorkbookSession
                 return new ExcelWriteResult(ExcelWriteStatus.BaseRevisionUnavailable, current.Revision, []);
 
             var apply = createEdit(original, Budget());
-            current = Remember(await _document.SyncAsync(cancellationToken), original.Revision);
+            current = Remember(await _document.SyncForEditAsync(cancellationToken), original.Revision);
             for (var attempt = 0; attempt < _limits.MaxCommitAttempts; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -166,13 +166,13 @@ public sealed class ExcelWorkbookSession
                 if (result.Succeeded)
                     return new ExcelWriteResult(ExcelWriteStatus.Success, result.Revision, []) { AddedSheetId = proposal.AddedSheetId };
                 if (result.Status == CellBridgeCommitStatus.OutcomeUnknown)
-                    return UnknownOutcome(result.Revision);
+                    return UnknownOutcome(result);
                 if (attempt + 1 < _limits.MaxCommitAttempts)
                 {
                     var ceiling = 20 * (1 << Math.Min(attempt, 5));
                     await Task.Delay(Random.Shared.Next(ceiling / 2, ceiling + 1), cancellationToken);
                 }
-                current = Remember(await _document.SyncAsync(cancellationToken), original.Revision);
+                current = Remember(await _document.SyncForEditAsync(cancellationToken), original.Revision);
             }
 
             return new ExcelWriteResult(ExcelWriteStatus.RetryExhausted, current.Revision, []);
@@ -257,9 +257,9 @@ public sealed class ExcelWorkbookSession
         edits.Values.Sum(value => 200L + (value.RawValue?.Length ?? 0) * 8L) +
         (expected?.Values.Sum(value => 200L + (value.RawValue?.Length ?? 0) * 8L) ?? 0L);
 
-    private static ExcelWriteResult UnknownOutcome(string revision) =>
-        new(ExcelWriteStatus.OutcomeUnknown, revision, [],
-            "The replay conflicted after a lost response. Sync and inspect the workbook before editing.");
+    private static ExcelWriteResult UnknownOutcome(CellBridgeCommitResult result) =>
+        new(ExcelWriteStatus.OutcomeUnknown, result.Revision, [],
+            (result.Detail ?? "The replay conflicted after a lost response.") + " Sync and inspect the workbook before editing.");
 
     private void ThrowIfUnresolved()
     {
