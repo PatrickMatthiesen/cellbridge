@@ -102,6 +102,45 @@ runtime pointer. CellBridge keeps the refresh behavior above until it can
 verify a native live merge across consecutive peer saves.
 [MS-XLSX revision pointer definition](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/5082e3cf-b020-4599-b656-3b4207f0470d)
 
+## Test the emulator against SharePoint
+
+Use a disposable `.xlsx` file and its direct document URL. The test account
+needs read access for the first open and edit access for the save. Live
+emulator compatibility with SharePoint Server and SharePoint Online still
+needs verification.
+
+For a SharePoint Server farm that uses Integrated Windows Authentication,
+run the emulator on a machine that can reach the farm while signed in as the
+test user. Use PowerShell to set the environment variables and start the client.
+
+```powershell
+$env:CELLBRIDGE_SHAREPOINT = '1'
+$env:CELLBRIDGE_USE_DEFAULT_CREDENTIALS = '1'
+dotnet run --project tools/CellBridge.Emulator -- interactive $env:WORKBOOK_URL
+```
+
+Set `WORKBOOK_URL` to the direct document URL first. If you know the web's
+CellStorage URL, set `CELLBRIDGE_CELLSTORAGE_ENDPOINT` to that full URL on the
+same origin. The reference farm accepted `/_vti_bin/cellstorage.svc/CellStorageService`.
+Leave the WebDemo login variables unset.
+
+For SharePoint Online, use an approved Microsoft Entra application and sign in
+as the test user. Supply a short-lived access token for the tenant's SharePoint
+resource through `CELLBRIDGE_BEARER_TOKEN` with `CELLBRIDGE_SHAREPOINT=1`. Leave
+`CELLBRIDGE_USE_DEFAULT_CREDENTIALS` unset. A successful authenticated request
+to the site's `/_api/web` verifies SharePoint REST access. The CellStorage
+POST separately tests whether that endpoint accepts the token.
+[SharePoint REST authentication](https://learn.microsoft.com/en-us/sharepoint/dev/sp-add-ins/get-to-know-the-sharepoint-rest-service)
+
+1. Run `sheets` and `read <sheet-id> B2` in the interactive session. Record
+   the original value and the observed endpoint, HTTP status, and SOAP error
+   code if the open fails.
+2. Run `set <sheet-id> B2 42` with a value that differs from the original, then
+   run `quit`. Download the file independently through SharePoint and verify
+   the saved value.
+3. Open a fresh emulator session and check the same cell. Test two users and
+   lock renewal after the single-user save and reopen pass.
+
 ## Edit Word and PowerPoint files with the emulator
 
 Copy the document URL from **Copy link / access** and use the same login or
@@ -140,6 +179,25 @@ default. Changed targets and ambiguous matches can return `Conflict`.
 Use `--script <file>` for a command file or `--script -` for standard input.
 Scripts expect `Success` for each edit unless `expect <status> <edit-or-retry>`
 specifies another status.
+
+## Sign in to personal OneDrive on Windows
+
+Use the direct document URL at `https://d.docs.live.net` with `--wam`.
+Windows Web Account Manager must be able to sign in silently with your
+personal Microsoft account. The emulator selects SharePoint transport
+automatically and keeps the sign-in ticket in memory for the session.
+
+```powershell
+'summary', 'quit' | dotnet run --project tools/CellBridge.Emulator -- word $env:DOCUMENT_URL --wam --script -
+```
+
+Set `DOCUMENT_URL` to the direct Word document URL before running the example.
+`--wam` also works with `powerpoint`, `watch`, `interactive` and `save`.
+Leave login, password, password stdin, default credentials, bearer token and
+manual WLID ticket settings unset. Use numbered credentials for scenarios or
+`--account`. WAM supports personal OneDrive on the default HTTPS port.
+The emulator reports an error if Windows requires interaction. It acquires
+one ticket per run. Start a new run if the ticket expires.
 
 ## Import existing files
 

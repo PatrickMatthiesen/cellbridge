@@ -441,6 +441,50 @@ public class FsshttpbResponseTests
         Assert.Equal(5, decoded.DataElementPackage!.DataElements.Count);
     }
 
+    [Theory]
+    [InlineData(0x00, new byte[0])]
+    [InlineData(0x04, new byte[] { 0x2A, 0x09, 0xE1, 0x66, 0x7B })]
+    public void QueryChangesResponse_AcceptsOptionalTrailingBinaryItem(byte flags, byte[] trailing)
+    {
+        var storageIndex = new ExGuid(1, Guid.NewGuid());
+        var payload = new BinaryWriterEx();
+        storageIndex.Serialize(payload);
+        payload.WriteByte(flags);
+        new BinaryItem(trailing).Serialize(payload);
+        byte[] payloadBytes = payload.ToArray();
+
+        var response = new BinaryWriterEx();
+        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.QueryChangesResponse, payloadBytes.Length).Serialize(response);
+        response.WriteBytes(payloadBytes);
+        new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.Knowledge, 0).Serialize(response);
+        new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.Knowledge).Serialize(response);
+
+        var decoded = QueryChangesSubResponseData.Deserialize(new BinaryReaderEx(response.ToArray()));
+        Assert.Equal(storageIndex, decoded.StorageIndexExtendedGuid);
+        Assert.Equal((flags & 1) != 0, decoded.PartialResult);
+    }
+
+    [Fact]
+    public void QueryChangesResponse_RejectsTrailingBytesAfterBinaryItem()
+    {
+        var storageIndex = new ExGuid(1, Guid.NewGuid());
+        var payload = new BinaryWriterEx();
+        storageIndex.Serialize(payload);
+        payload.WriteByte(0x00);
+        new BinaryItem([0x01, 0x02]).Serialize(payload);
+        payload.WriteByte(0xFF);
+        byte[] payloadBytes = payload.ToArray();
+
+        var response = new BinaryWriterEx();
+        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.QueryChangesResponse, payloadBytes.Length).Serialize(response);
+        response.WriteBytes(payloadBytes);
+        new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.Knowledge, 0).Serialize(response);
+        new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.Knowledge).Serialize(response);
+
+        Assert.Throws<InvalidDataException>(() =>
+            QueryChangesSubResponseData.Deserialize(new BinaryReaderEx(response.ToArray())));
+    }
+
     [Fact]
     public void QueryAccessResponse_RoundTrips()
     {

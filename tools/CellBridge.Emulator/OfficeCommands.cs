@@ -11,6 +11,7 @@ static class OfficeCommands
         string[] options, CancellationToken ct)
     {
         bool editor = false;
+        bool wam = false;
         int? account = null;
         string? script = null;
         for (int index = 0; index < options.Length; index++)
@@ -19,6 +20,9 @@ static class OfficeCommands
             {
                 case "--editor" when !editor:
                     editor = true;
+                    break;
+                case "--wam" when !wam:
+                    wam = true;
                     break;
                 case "--account" when account is null && index + 1 < options.Length:
                     account = ParseInt(options[++index], "account number", 1);
@@ -31,8 +35,11 @@ static class OfficeCommands
             }
         }
 
+        if (wam && account is not null)
+            throw new ArgumentException("--wam cannot be combined with --account.");
+
         using var scriptFile = script is not (null or "-") ? File.OpenText(script) : null;
-        using var connection = await EmulatorConnection.ConnectAsync(origin, mount, ct, account);
+        using var connection = await EmulatorConnection.ConnectAsync(origin, mount, ct, account, wam);
         await using var documentSession = await CellBridgeDocumentSession.OpenAsync(connection.Transport, document,
             new() { Mode = editor ? CellBridgeDocumentSessionMode.EagerWriter : CellBridgeDocumentSessionMode.LazyWriter }, ct);
         var input = scriptFile ?? Console.In;

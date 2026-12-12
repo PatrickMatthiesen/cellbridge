@@ -151,7 +151,7 @@ public sealed class CellStorageCodecTests
         {
             Url = "https://example.test/shared/Book%20one.xlsx",
             RequestToken = 12,
-            ResourceId = Guid.NewGuid(),
+            ResourceId = Guid.NewGuid().ToString("N"),
             HealthScore = 2,
             IntervalOverride = 30,
             SubResponses =

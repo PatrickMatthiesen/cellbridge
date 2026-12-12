@@ -51,7 +51,7 @@ public sealed class HostIntegrationTests
         var processor = new CellBridgeRequestProcessor(restarted, options: new() { DocumentLibraryId = DocumentLibraryId });
         var result = await processor.ExecuteAsync(new() { Requests = { request } }, "https://host.test", TestActor.Value);
         var response = Assert.Single(result.Response.Responses);
-        Assert.Equal(id, response.ResourceId);
+        Assert.Equal(id.ToString("N"), response.ResourceId);
         Assert.Equal("https://host.test" + path, response.Url);
         Assert.All(response.SubResponses, sub => Assert.Equal("Success", sub.ErrorCode));
         var versions = XElement.Parse(response.SubResponses[1].SubResponseXml!);

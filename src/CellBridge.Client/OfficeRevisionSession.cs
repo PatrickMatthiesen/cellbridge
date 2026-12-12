@@ -56,7 +56,8 @@ internal sealed class OfficeRevisionSession
         try
         {
             ThrowIfPending();
-            await SyncCoreAsync(cancellationToken).ConfigureAwait(false);
+            var snapshot = await _document.SyncAsync(cancellationToken).ConfigureAwait(false);
+            RememberSyncedSnapshot(snapshot);
             return _current.Revision;
         }
         finally { _gate.Release(); }
@@ -74,7 +75,7 @@ internal sealed class OfficeRevisionSession
             if (original is null)
                 return new(OfficeWriteStatus.BaseRevisionUnavailable, _current.Revision, []);
 
-            await SyncCoreAsync(cancellationToken, original).ConfigureAwait(false);
+            await SyncForEditAsync(cancellationToken, original).ConfigureAwait(false);
             for (var attempt = 0; attempt < MaxCommitAttempts; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -94,7 +95,7 @@ internal sealed class OfficeRevisionSession
                     var ceiling = 20 << attempt;
                     await Task.Delay(Random.Shared.Next(ceiling / 2, ceiling + 1), cancellationToken).ConfigureAwait(false);
                 }
-                await SyncCoreAsync(cancellationToken, original).ConfigureAwait(false);
+                await SyncForEditAsync(cancellationToken, original).ConfigureAwait(false);
             }
 
             return new(OfficeWriteStatus.RetryExhausted, _current.Revision, []);
@@ -111,7 +112,7 @@ internal sealed class OfficeRevisionSession
             if (await SendAsync(pending, cancellationToken).ConfigureAwait(false) is { } outcome)
                 return outcome;
 
-            await SyncCoreAsync(cancellationToken).ConfigureAwait(false);
+            await SyncForEditAsync(cancellationToken).ConfigureAwait(false);
             return new(OfficeWriteStatus.RetryExhausted, _current.Revision, [],
                 Detail: "The recovered proposal had a confirmed revision conflict. Resubmit the edit to rebase.");
         }
@@ -147,7 +148,8 @@ internal sealed class OfficeRevisionSession
 
         return result.Status == CellBridgeCommitStatus.OutcomeUnknown
             ? new(OfficeWriteStatus.OutcomeUnknown, result.Revision, [],
-                Detail: "The replay conflicted after a lost response. Sync and inspect the document before editing.")
+                Detail: (result.Detail ?? "The replay conflicted after a lost response.") +
+                    " Sync and inspect the document before editing.")
             : null;
     }
 
@@ -158,9 +160,14 @@ internal sealed class OfficeRevisionSession
         return pending;
     }
 
-    private async Task SyncCoreAsync(CancellationToken cancellationToken, CellBridgeDocumentSnapshot? keep = null)
+    private async Task SyncForEditAsync(CancellationToken cancellationToken, CellBridgeDocumentSnapshot? keep = null)
     {
-        var snapshot = await _document.SyncAsync(cancellationToken).ConfigureAwait(false);
+        var snapshot = await _document.SyncForEditAsync(cancellationToken).ConfigureAwait(false);
+        RememberSyncedSnapshot(snapshot, keep);
+    }
+
+    private void RememberSyncedSnapshot(CellBridgeDocumentSnapshot snapshot, CellBridgeDocumentSnapshot? keep = null)
+    {
         if (Find(snapshot.Revision) is null)
         {
             CheckSize(snapshot.Package.LongLength + (keep?.Package.LongLength ?? 0));

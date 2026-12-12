@@ -17,6 +17,10 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     private const string EndpointProperty = "RealtimeTypingEndpointUrl";
     private const string TokenProperty = "DocumentAccessToken";
     private const string TokenTtlProperty = "DocumentAccessTokenTtl";
+    private const string UserAgentClient = "CellBridge";
+    private static readonly string UserAgentPlatform = OperatingSystem.IsWindows() ? "win" :
+        OperatingSystem.IsMacOS() ? "mac" : OperatingSystem.IsLinux() ? "linux" : Environment.OSVersion.Platform.ToString();
+    private static readonly Version UserAgentBuild = typeof(CellBridgeDocumentSession).Assembly.GetName().Version!;
 
     private readonly ICellBridgeClientTransport _transport;
     private readonly CellBridgeDocumentSessionOptions _options;
@@ -37,6 +41,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     private bool _readerMayExist;
     private bool _writerMayExist;
     private bool _joinedAsWriter;
+    private bool _fileNeedsRefresh;
     private int _closing;
     private SessionState? _state;
     private PendingSave? _pending;
@@ -50,7 +55,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     }
 
     public Uri DocumentUri { get; private set; }
-    public Guid ResourceId { get; private set; }
+    public string? ResourceId { get; private set; }
     public Guid ClientId { get; } = Guid.NewGuid();
     public string? UserLogin { get; private set; }
 
@@ -178,7 +183,13 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     }
 
     /// <summary>Queries current partition graphs and publishes their state together.</summary>
-    public async Task<CellBridgeDocumentSnapshot> SyncAsync(CancellationToken cancellationToken = default)
+    public Task<CellBridgeDocumentSnapshot> SyncAsync(CancellationToken cancellationToken = default) =>
+        SyncAsync(explicitSync: true, cancellationToken);
+
+    internal Task<CellBridgeDocumentSnapshot> SyncForEditAsync(CancellationToken cancellationToken) =>
+        SyncAsync(explicitSync: false, cancellationToken);
+
+    private async Task<CellBridgeDocumentSnapshot> SyncAsync(bool explicitSync, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);
         try
@@ -186,13 +197,15 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             ThrowIfClosing();
             if (_pending is not null)
                 throw new InvalidOperationException("Retry the unresolved save with its original revision and package before syncing.");
+            if (!explicitSync && _fileNeedsRefresh)
+                throw new InvalidOperationException("Call SyncAsync and inspect the document before editing after an unverified save.");
             return CopySnapshot(await SyncCoreAsync(cancellationToken));
         }
         finally { _gate.Release(); }
     }
 
     /// <summary>Attempts to commit one package against the supplied revision.</summary>
-    /// <remarks>If the response is lost, retry with the same revision and package. If the replay returns
+    /// <remarks>If the response is lost, retry with the same revision and package. If the result is
     /// <see cref="CellBridgeCommitStatus.OutcomeUnknown"/>, sync and inspect the current document before editing.</remarks>
     public async Task<CellBridgeCommitResult> TryCommitAsync(string expectedRevision, ReadOnlyMemory<byte> package,
         CancellationToken cancellationToken = default)
@@ -207,6 +220,8 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             ThrowIfClosing();
             if (_options.Mode == CellBridgeDocumentSessionMode.Reader)
                 throw new InvalidOperationException("A reader session cannot commit changes.");
+            if (_fileNeedsRefresh)
+                throw new InvalidOperationException("Sync and inspect the document before attempting another save.");
 
             var current = State;
             if (_pending is { } existing && (existing.Revision != expectedRevision ||
@@ -221,7 +236,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 var bytes = package.ToArray();
                 var binary = current.File.CreateSave(current.FileCell, bytes,
                     _options.MaxGraphBytes - current.Metadata.Size - current.Editors.Size);
-                var upload = CreateCellRequest(Guid.Empty, binary, writing: true);
+                var upload = CreateCellRequest(Guid.Empty, binary);
                 if (!_joinedAsWriter)
                     await JoinWriterAsync(cancellationToken);
 
@@ -260,12 +275,26 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     private async Task<CellBridgeCommitResult> ExecuteSaveAsync(SessionState current, PendingSave pending,
         CancellationToken cancellationToken)
     {
+        FssHttpSubResponse outer;
+        FsshttpbResponse response;
+        PutChangesSubResponseData save;
         for (int attempt = 0; ; attempt++)
         {
             try
             {
-                var outer = await SendSingleAsync(pending.Request, cancellationToken);
-                var (response, operation) = ReadCell(outer, RequestTypes.PutChanges);
+                outer = await SendSingleAsync(pending.Request, cancellationToken);
+                if (outer.FailedCoalesceHResult is { } hresult)
+                {
+                    _pending = null;
+                    _fileNeedsRefresh = true;
+                    var message = outer.SubResponseDataAttributes.GetValueOrDefault("CoalesceErrorMessage");
+                    var detail = $"The server acknowledged the upload and reported CoalesceHResult {hresult}.";
+                    if (!string.IsNullOrWhiteSpace(message))
+                        detail += $" {message}";
+                    return new(CellBridgeCommitStatus.OutcomeUnknown, current.Revision) { Detail = detail };
+                }
+
+                (response, var operation) = ReadCell(outer, RequestTypes.PutChanges);
                 if (operation is { Status: true, Error: { Type: ErrorType.Cell, ErrorCode: (ulong)CellErrorCode.CoherencyFailure } })
                 {
                     // A newer save can supersede an accepted receipt before we receive its response.
@@ -275,19 +304,9 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 }
 
                 CheckCellError(operation.Status, operation.Error);
-                var save = operation.Data as PutChangesSubResponseData ??
+                save = operation.Data as PutChangesSubResponseData ??
                     throw new InvalidDataException("Save response did not include PutChanges data.");
-                var updated = current.File.ApplySave(pending.Binary, response, save,
-                    _options.MaxGraphBytes - current.Metadata.Size - current.Editors.Size);
-                var graph = updated.ReadFile();
-                var materialized = graph.Materialize(_options.MaxPackageBytes);
-                if (!materialized.AsSpan().SequenceEqual(pending.Package))
-                    throw new InvalidDataException("The applied graph does not reproduce the proposed package.");
-
-                var next = current with { File = updated, FileCell = graph.FileCell, Package = pending.Package };
-                Volatile.Write(ref _state, next);
-                _pending = null;
-                return new(CellBridgeCommitStatus.Committed, next.Revision);
+                break;
             }
             catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.RequestEntityTooLarge)
             {
@@ -318,6 +337,63 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 // Resubmit the original request object, including its proposal ID and binary payload.
             }
         }
+
+        // PutChanges acknowledged the proposal. Verification can query the file, but must never replay it.
+        _pending = null;
+        _fileNeedsRefresh = true;
+
+        return await VerifyAcknowledgedSaveAsync(current, pending, response, save, outer.MayContainHotboxData,
+            cancellationToken);
+    }
+
+    private async Task<CellBridgeCommitResult> VerifyAcknowledgedSaveAsync(SessionState current, PendingSave pending,
+        FsshttpbResponse response, PutChangesSubResponseData save, bool receiptMayContainHotboxData,
+        CancellationToken cancellationToken)
+    {
+        long maxGraphBytes = _options.MaxGraphBytes - current.Metadata.Size - current.Editors.Size;
+        SessionState? next = null;
+        if (!receiptMayContainHotboxData)
+        {
+            try
+            {
+                var file = current.File.ApplySave(pending.Binary, response, save, maxGraphBytes);
+                next = VerifySavedFile(current, file, pending.Package);
+            }
+            catch (Exception error) when (error is InvalidDataException or IOException or ArgumentException or OverflowException)
+            {
+                // The receipt could not reconstruct the proposed file. Verify against a full query.
+            }
+        }
+        if (next is null)
+        {
+            try
+            {
+                // Query without retained elements or knowledge so the server supplies its own serials and mappings.
+                var file = await QueryPartitionAsync(Guid.Empty, null, maxGraphBytes, cancellationToken,
+                    receiptMayContainHotboxData ? QueryPurpose.VerifyCachedSave : QueryPurpose.VerifySave);
+                next = VerifySavedFile(current, file, pending.Package);
+            }
+            catch (Exception refreshError) when (IsAmbiguous(refreshError) ||
+                refreshError is CellBridgeProtocolException or ArgumentException or OverflowException)
+            {
+                return new(CellBridgeCommitStatus.OutcomeUnknown, current.Revision)
+                {
+                    Detail = $"The server acknowledged the upload, but its file could not be verified. {refreshError.Message}",
+                };
+            }
+        }
+
+        Volatile.Write(ref _state, next);
+        _fileNeedsRefresh = false;
+        return new(CellBridgeCommitStatus.Committed, next.Revision);
+    }
+
+    private SessionState VerifySavedFile(SessionState current, DocumentSessionGraph file, byte[] expectedPackage)
+    {
+        var (cell, package) = ReadFileSnapshot(file, current);
+        if (!package.AsSpan().SequenceEqual(expectedPackage))
+            throw new InvalidDataException("The file graph does not reproduce the proposed package.");
+        return current with { File = file, FileCell = cell, Package = expectedPackage };
     }
 
     private async Task NotifySavedAsync()
@@ -338,18 +414,15 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
 
     private async Task DiscoverAsync(CancellationToken cancellationToken)
     {
-        var request = CreateRequest(
-            new FssHttpSubRequest { Type = SubRequestType.WhoAmI },
-            new FssHttpSubRequest { Type = SubRequestType.GetDocMetaInfo });
+        var request = CreateRequest(new FssHttpSubRequest { Type = SubRequestType.WhoAmI });
+        request.Requests[0].UseResourceId = true;
         var response = await SendAsync(request, cancellationToken);
         var identity = FindResponse(response, request.Requests[0].SubRequests[0]);
-        FindResponse(response, request.Requests[0].SubRequests[1]);
-        if (response.ResourceId is not { } resource || resource == Guid.Empty ||
-            !Uri.TryCreate(DocumentUri, response.Url, out var canonicalUri) ||
-            canonicalUri.Scheme is not ("http" or "https") || string.IsNullOrWhiteSpace(response.Url))
-            throw new InvalidDataException("Document discovery omitted its canonical URL or resource ID.");
+        if (!HttpCellBridgeTransport.TryParseProtocolUri(DocumentUri, response.Url, response.UrlIsEncoded, out var canonicalUri) ||
+            canonicalUri.Scheme is not ("http" or "https"))
+            throw new InvalidDataException("Document discovery did not return a valid canonical URL.");
 
-        ResourceId = resource;
+        ResourceId = string.IsNullOrWhiteSpace(response.ResourceId) ? null : response.ResourceId;
         DocumentUri = canonicalUri;
         UserLogin = identity.SubResponseDataAttributes.GetValueOrDefault("UserLogin");
     }
@@ -446,7 +519,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     private async Task<SessionState> SyncCoreAsync(CancellationToken cancellationToken)
     {
         var current = Volatile.Read(ref _state);
-        var file = await QueryPartitionAsync(Guid.Empty, current?.File, _options.MaxGraphBytes -
+        var file = await QueryPartitionAsync(Guid.Empty, _fileNeedsRefresh ? null : current?.File, _options.MaxGraphBytes -
             (current?.Metadata.Size ?? 0) - (current?.Editors.Size ?? 0), cancellationToken);
         var metadata = await QueryPartitionAsync(StoredDocument.MetadataPartitionId, current?.Metadata,
             _options.MaxGraphBytes - file.Size - (current?.Editors.Size ?? 0), cancellationToken);
@@ -461,19 +534,28 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         }
         else
         {
-            var graph = file.ReadFile();
-            var package = graph.Materialize(_options.MaxPackageBytes);
-            if (current is not null && current.File.Index.DataElementExtendedGuid.Equals(file.Index.DataElementExtendedGuid) &&
-                !package.AsSpan().SequenceEqual(current.Package))
-                throw new InvalidDataException("Query returned different package bytes under the applied storage index.");
-            next = new(file, metadata, editors, graph.FileCell, package);
+            var (cell, package) = ReadFileSnapshot(file, current);
+            next = new(file, metadata, editors, cell, package);
         }
         Volatile.Write(ref _state, next);
+        _fileNeedsRefresh = false;
         return next;
     }
 
+    private (CellId Cell, byte[] Package) ReadFileSnapshot(DocumentSessionGraph file, SessionState? current)
+    {
+        var graph = file.ReadFile();
+        var package = graph.Materialize(_options.MaxPackageBytes);
+        if (current is not null && current.File.Index.DataElementExtendedGuid.Equals(file.Index.DataElementExtendedGuid) &&
+            !package.AsSpan().SequenceEqual(current.Package))
+            throw new InvalidDataException("The file graph returned different package bytes under the same storage index.");
+        return (graph.FileCell, package);
+    }
+
+    private enum QueryPurpose { Sync, VerifySave, VerifyCachedSave }
+
     private async Task<DocumentSessionGraph> QueryPartitionAsync(Guid partition, DocumentSessionGraph? current,
-        long maxGraphBytes, CancellationToken cancellationToken)
+        long maxGraphBytes, CancellationToken cancellationToken, QueryPurpose purpose = QueryPurpose.Sync)
     {
         var pages = new DocumentSessionGraph.QueryPages(current, maxGraphBytes);
         var knowledge = current?.Knowledge;
@@ -496,18 +578,34 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                     },
                 },
             };
-            var outer = await SendSingleAsync(CreateRequest(CreateCellRequest(partition, binary, writing: false)), cancellationToken);
+            var outer = await SendSingleAsync(CreateRequest(CreateCellRequest(partition, binary)), cancellationToken);
+            if (purpose != QueryPurpose.Sync)
+            {
+                if (outer.FailedCoalesceHResult is { } hresult)
+                    throw new InvalidDataException($"The file query reported CoalesceHResult {hresult}.");
+                if (outer.MayContainHotboxData || (purpose == QueryPurpose.VerifyCachedSave &&
+                    !outer.SubResponseDataAttributes.ContainsKey("ContainsHotboxData")))
+                    throw new InvalidDataException("The file query did not establish that its data was persisted.");
+            }
             var (response, operation) = ReadCell(outer, RequestTypes.QueryChanges);
             CheckCellError(operation.Status, operation.Error);
             var query = operation.Data as QueryChangesSubResponseData ??
                 throw new InvalidDataException("Query response did not include QueryChanges data.");
 
-            bool progress = pages.Stage(response.DataElementPackage?.DataElements ?? []);
+            var elements = response.DataElementPackage?.DataElements ?? [];
+            // A server can omit storage-index mappings already covered by client knowledge.
+            // Recover a complete file index before preparing a save that depends on it.
+            if (partition == Guid.Empty && current is not null && elements.Any(element =>
+                element.DataElementType == DataElementType.StorageIndexDataElementData &&
+                element.Data is not { Length: > 0 }))
+                return await QueryPartitionAsync(partition, null, maxGraphBytes, cancellationToken, purpose);
+
+            bool progress = pages.Stage(elements);
             var nextKnowledge = DocumentSessionGraph.ReadKnowledge(query.KnowledgeBytes);
             if (!query.PartialResult)
                 return pages.Complete(query.StorageIndexExtendedGuid, nextKnowledge);
-            if (nextKnowledge.RequiresFullResponse ||
-                !progress && knowledge is not null && nextKnowledge.Ranges.SequenceEqual(knowledge.Ranges))
+            // Opaque knowledge can advance the server's query even when the decoded ranges match.
+            if (!progress && knowledge is not null && nextKnowledge.HasSameWireEncoding(knowledge))
                 throw new InvalidDataException("A partial query cannot advance its data element knowledge.");
             knowledge = nextKnowledge;
         }
@@ -777,13 +875,17 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             throw new AggregateException("Document session cleanup failed.", failures);
     }
 
-    private FssHttpSubRequest CreateCellRequest(Guid partition, FsshttpbCellRequest binary, bool writing)
+    private FssHttpSubRequest CreateCellRequest(Guid partition, FsshttpbCellRequest binary)
     {
+        bool writing = binary.SubRequests.Any(operation => operation.RequestType == RequestTypes.PutChanges);
+        binary.UserAgentClientAndPlatform = new(UserAgentClient, UserAgentPlatform);
+        binary.UserAgentVersionValue = ((uint)UserAgentBuild.Major << 16) | (uint)UserAgentBuild.Minor;
         var payload = binary.ToByteArray();
         var request = new FssHttpSubRequest
         {
             Type = SubRequestType.Cell,
             SubRequestDataBinary = payload,
+            IsCellUpload = writing,
             SubRequestDataAttributes =
             {
                 ["PartitionID"] = partition.ToString("B"),
@@ -793,7 +895,9 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         if (writing)
         {
             request.SubRequestDataAttributes["SchemaLockID"] = ExcelSchemaLockId;
+            request.SubRequestDataAttributes["BypassLockID"] = ExcelSchemaLockId;
             request.SubRequestDataAttributes["ClientID"] = ClientId.ToString("B");
+            request.SubRequestDataAttributes["Coalesce"] = "true";
         }
         return request;
     }
@@ -812,8 +916,14 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 {
                     RequestToken = 1,
                     Url = DocumentUri.AbsoluteUri,
-                    ResourceId = ResourceId == Guid.Empty ? null : ResourceId.ToString("D"),
-                    UseResourceId = ResourceId != Guid.Empty,
+                    ResourceId = ResourceId,
+                    UseResourceId = !string.IsNullOrEmpty(ResourceId),
+                    RequestAttributes =
+                    {
+                        ["UserAgentClient"] = UserAgentClient,
+                        ["UserAgentPlatform"] = UserAgentPlatform,
+                        ["Build"] = UserAgentBuild.ToString(),
+                    },
                     SubRequests = [.. subrequests],
                 },
             },
@@ -841,7 +951,9 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     {
         var operation = MatchResponse(response.SubResponses.Where(operation =>
             operation.Type == request.Type && operation.SubRequestToken == request.SubRequestToken), "subresponse token and type");
-        CheckError(operation.ErrorCode, operation.ErrorMessage);
+        // Let the save handle a reported store failure before considering a retry.
+        if (request.IsCellUpload != true || operation.FailedCoalesceHResult is null)
+            CheckError(operation.ErrorCode, operation.ErrorMessage);
         return operation;
     }
 

@@ -8,16 +8,19 @@ internal static class CellStorageRequestSerializer
     private static readonly XName DataName = Protocol + "SubRequestData";
     private static readonly XName IncludeName = CellStorageRequestParser.XopIncludeNs + "Include";
 
-    public static string Serialize(CellStorageRequest request, List<ReadOnlyMemory<byte>>? parts)
+    public static string Serialize(CellStorageRequest request, List<ReadOnlyMemory<byte>>? parts,
+        string? soapNamespace = null,
+        Func<ReadOnlyMemory<byte>, bool>? attachBinary = null)
     {
-        if (request.SoapNamespace is not (CellStorageRequest.Soap11Namespace or CellStorageRequest.Soap12Namespace))
+        soapNamespace ??= request.SoapNamespace;
+        if (soapNamespace is not (CellStorageRequest.Soap11Namespace or CellStorageRequest.Soap12Namespace))
             throw new InvalidDataException("SOAP envelope namespace is not supported.");
         if (request.Version > ushort.MaxValue || request.MinorVersion > ushort.MaxValue)
             throw new InvalidDataException("RequestVersion fields must be unsigned 16-bit integers.");
         if (request.Requests.Count == 0)
             throw new InvalidDataException("RequestCollection must contain at least one Request element.");
 
-        XNamespace soap = request.SoapNamespace;
+        XNamespace soap = soapNamespace;
         var collection = new XElement(Protocol + "RequestCollection",
             new XAttribute("CorrelationId", request.CorrelationId.ToString("B")));
         var requestTokens = new HashSet<ulong>();
@@ -55,7 +58,7 @@ internal static class CellStorageRequestSerializer
                     new XAttribute("Type", sub.Type.ToString()), new XAttribute("SubRequestToken", token));
                 subElement.SetAttributeValue("DependsOn", sub.DependsOn);
                 subElement.SetAttributeValue("DependencyType", sub.DependencyType);
-                subElement.Add(SerializeData(sub, parts));
+                subElement.Add(SerializeData(sub, parts, attachBinary));
                 element.Add(subElement);
             }
 
@@ -73,7 +76,8 @@ internal static class CellStorageRequestSerializer
         return envelope.ToString(SaveOptions.DisableFormatting);
     }
 
-    private static XElement? SerializeData(FssHttpSubRequest sub, List<ReadOnlyMemory<byte>>? parts)
+    private static XElement? SerializeData(FssHttpSubRequest sub, List<ReadOnlyMemory<byte>>? parts,
+        Func<ReadOnlyMemory<byte>, bool>? attachBinary)
     {
         var binary = sub.SubRequestDataBinaryMemory;
         bool hasData = sub.SubRequestDataXml is not null || binary is not null ||
@@ -126,7 +130,7 @@ internal static class CellStorageRequestSerializer
         if (!CellSubRequestDataValidation.TryValidate(attributes, requireBinaryDataSize: true, out string message))
             throw new InvalidDataException(message);
 
-        if (parts is null)
+        if (parts is null || attachBinary is not null && !(sub.IsCellUpload ?? attachBinary(binary.Value)))
         {
             data.Value = Convert.ToBase64String(binary.Value.Span);
         }

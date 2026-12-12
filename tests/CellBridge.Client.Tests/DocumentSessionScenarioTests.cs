@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Security.Claims;
 using System.Text;
+using System.Xml.Linq;
 using CellBridge.AspNetCore;
 using CellBridge.Client.Excel;
 using CellBridge.FssHttp;
@@ -20,6 +21,147 @@ namespace CellBridge.Client.Tests;
 
 public sealed class DocumentSessionScenarioTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DiscoveryUsesTheCanonicalUrlWhenResourceIdIsOmitted(bool overHttp)
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp);
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        var document = await host.CreateAsync(original);
+        var initialUrl = new UriBuilder(host.DocumentUrl) { Query = "source=alias" }.Uri;
+        var requests = new List<FssHttpRequest>();
+        var transport = new InterceptRequests(host.Transport, async (request, send) =>
+        {
+            requests.Add(Assert.Single(CellStorageRequestParser.Parse(request.ToSoapEnvelope()).Requests));
+            var execution = await send();
+            if (requests.Count == 1)
+            {
+                var response = Assert.Single(execution.Response.Responses);
+                Assert.Equal(document.ResourceId.ToString("N"), response.ResourceId);
+                response.ResourceId = null;
+            }
+            return execution;
+        });
+
+        await using (var session = await CellBridgeDocumentSession.OpenAsync(transport, initialUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter, EnableRealTime = false }))
+        {
+            Assert.Equal(host.DocumentUrl, session.DocumentUri);
+            Assert.Null(session.ResourceId);
+            Assert.Equal(original, session.GetSnapshot().Package);
+            var changed = AddEntry(original, "custom/url.txt", "saved by URL"u8);
+            Assert.True((await session.TryCommitAsync(session.GetSnapshot().Revision, changed)).Succeeded);
+        }
+
+        Assert.Equal(initialUrl.AbsoluteUri, requests[0].Url);
+        Assert.True(requests[0].UseResourceId);
+        Assert.Equal(SubRequestType.WhoAmI, Assert.Single(requests[0].SubRequests).Type);
+        Assert.Equal("CellBridge", requests[0].RequestAttributes["UserAgentClient"]);
+        Assert.All(requests, request => Assert.Null(request.ResourceId));
+        Assert.NotEmpty(requests.Skip(1));
+        Assert.All(requests.Skip(1), request =>
+        {
+            Assert.Equal(host.DocumentUrl.AbsoluteUri, request.Url);
+            Assert.False(request.UseResourceId);
+        });
+    }
+
+    [Fact]
+    public async Task DiscoveryPreservesOpaqueNonGuidResourceId()
+    {
+        const string opaqueId = "0123456789ABCDEF!s00112233445566778899aabbccddeeff";
+        var requests = new List<FssHttpRequest>();
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        var document = await host.CreateAsync(OfficeDocumentTemplates.CreateExcelWorkbook());
+        var transport = new InterceptRequests(host.Transport, async (request, send) =>
+        {
+            var parsed = Assert.Single(CellStorageRequestParser.Parse(request.ToSoapEnvelope()).Requests);
+            requests.Add(parsed);
+            if (parsed.ResourceId == opaqueId)
+            {
+                request.Requests[0].ResourceId = document.ResourceId.ToString("N");
+            }
+            var execution = await send();
+            var response = Assert.Single(execution.Response.Responses);
+            response.ResourceId = opaqueId;
+            var roundTripped = CellStorageResponseParser.Parse(
+                Encoding.UTF8.GetBytes(execution.Response.ToSoapEnvelope()),
+                execution.Response.SoapContentType,
+                request);
+            return new(roundTripped, []);
+        });
+
+        await using (var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.Reader, EnableRealTime = false }))
+        {
+            Assert.Equal(opaqueId, session.ResourceId);
+        }
+
+        Assert.NotEmpty(requests.Skip(1));
+        Assert.All(requests.Skip(1), request =>
+        {
+            Assert.True(request.UseResourceId);
+            Assert.Equal(opaqueId, request.ResourceId);
+        });
+    }
+
+    [Fact]
+    public async Task DiscoveryHonorsUrlIsEncodedForHashAndPercent()
+    {
+        var requests = new List<FssHttpRequest>();
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        await host.CreateAsync(OfficeDocumentTemplates.CreateExcelWorkbook());
+        var origin = new Uri(host.DocumentUrl.GetLeftPart(UriPartial.Authority));
+        var unencodedCanonical = origin.AbsoluteUri + "Docs/Q#1 50%.docx";
+        var expectedEncoded = new Uri(origin, "/Docs/Q%231%2050%25.docx");
+        var transport = new InterceptRequests(host.Transport, async (request, send) =>
+        {
+            var parsed = Assert.Single(CellStorageRequestParser.Parse(request.ToSoapEnvelope()).Requests);
+            requests.Add(parsed);
+            if (parsed.Url == expectedEncoded.AbsoluteUri)
+                request.Requests[0].Url = host.DocumentUrl.AbsoluteUri;
+            var execution = await send();
+            var response = Assert.Single(execution.Response.Responses);
+            response.Url = unencodedCanonical;
+            response.UrlIsEncoded = false;
+            return execution;
+        });
+
+        await using var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.Reader, EnableRealTime = false });
+
+        Assert.Equal(expectedEncoded, session.DocumentUri);
+        Assert.Empty(session.DocumentUri.Fragment);
+        Assert.NotEmpty(requests.Skip(1));
+        Assert.All(requests.Skip(1), request => Assert.Equal(expectedEncoded.AbsoluteUri, request.Url));
+    }
+
+    [Fact]
+    public async Task AnUnknownResourceIdDoesNotRetryDiscoveryOrUseTheUrl()
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: true);
+        await host.CreateAsync(OfficeDocumentTemplates.CreateExcelWorkbook());
+        var unknown = Guid.NewGuid();
+        var requests = new List<FssHttpRequest>();
+        var transport = new InterceptRequests(host.Transport, async (request, send) =>
+        {
+            requests.Add(Assert.Single(request.Requests));
+            var execution = await send();
+            if (requests.Count == 1)
+                Assert.Single(execution.Response.Responses).ResourceId = unknown.ToString("D");
+            return execution;
+        });
+
+        var error = await Assert.ThrowsAsync<CellBridgeProtocolException>(() => CellBridgeDocumentSession.OpenAsync(
+            transport, host.DocumentUrl, new() { Mode = CellBridgeDocumentSessionMode.EagerWriter }));
+
+        Assert.Equal("FileNotExistsOrCannotBeCreated", error.ErrorCode);
+        Assert.Equal(2, requests.Count);
+        Assert.Equal(unknown.ToString("D"), requests[1].ResourceId);
+        Assert.True(requests[1].UseResourceId);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -178,20 +320,34 @@ public sealed class DocumentSessionScenarioTests
         Assert.Equal(document.ContentVersion + 3, (await host.ReadControlAsync(document.ResourceId)).Head.ContentVersion);
 
         var uploads = capture.Cells.Where(cell => cell.Operation == RequestTypes.PutChanges).ToArray();
-        Assert.Equal(new[] { "false", "true", "true", "true", "false" }, uploads.Select(upload =>
-            ReadVersioning(upload.Envelope)));
+        var attributes = uploads.Select(upload => ReadAttributes(upload.Envelope)).ToArray();
+        Assert.Equal(new[] { "false", "true", "true", "true", "false" },
+            attributes.Select(upload => upload.GetValueOrDefault("CoauthVersioning")));
+        Assert.All(attributes, upload =>
+        {
+            Assert.Equal(CellBridgeDocumentSession.ExcelSchemaLockId, upload["SchemaLockID"]);
+            Assert.Equal(upload["SchemaLockID"], upload["BypassLockID"]);
+            Assert.Equal("true", upload["Coalesce"]);
+        });
+        Assert.All(uploads, upload => Assert.Null(Assert.IsType<PutChangesSubRequestData>(Assert.Single(
+            FsshttpbCellRequest.Deserialize(new BinaryReaderEx(upload.Payload)).SubRequests).Data).LockId));
         Assert.All(uploads[2..4], replay =>
         {
             Assert.Equal(uploads[1].Envelope, replay.Envelope);
             Assert.Equal(uploads[1].Payload, replay.Payload);
         });
         Assert.All(capture.Cells.Where(cell => cell.Operation == RequestTypes.QueryChanges), cell =>
-            Assert.Null(ReadVersioning(cell.Envelope)));
+        {
+            var query = ReadAttributes(cell.Envelope);
+            Assert.DoesNotContain("CoauthVersioning", query.Keys);
+            Assert.DoesNotContain("Coalesce", query.Keys);
+            Assert.DoesNotContain("BypassLockID", query.Keys);
+        });
 
-        static string? ReadVersioning(string envelope)
+        static Dictionary<string, string> ReadAttributes(string envelope)
         {
             var file = Assert.Single(CellStorageRequestParser.Parse(envelope).Requests);
-            return Assert.Single(file.SubRequests).SubRequestDataAttributes.GetValueOrDefault("CoauthVersioning");
+            return Assert.Single(file.SubRequests).SubRequestDataAttributes;
         }
     }
 
@@ -266,10 +422,457 @@ public sealed class DocumentSessionScenarioTests
     }
 
     [Theory]
+    [InlineData(false, 3, null)]
+    [InlineData(true, 3, "A partial query cannot advance its data element knowledge.")]
+    [InlineData(false, 2, "Query exceeded the configured page limit.")]
+    public async Task QueryPagesEchoOpaqueKnowledgeWithinThePageLimit(bool repeatKnowledge, int maxPages, string? error)
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        await host.CreateAsync(original);
+        const ulong pageBytes = 64 * 1024;
+        var serialGuid = Guid.NewGuid();
+        var firstKnowledge = BinaryKnowledgeBuilder.FromRanges([(serialGuid, 1, 3)], ExGuid.Null, 0,
+            versionToken: [1, 2]);
+        var secondKnowledge = repeatKnowledge ? firstKnowledge :
+            BinaryKnowledgeBuilder.FromRanges([(serialGuid, 1, 3)], ExGuid.Null, 0, versionToken: [1, 3]);
+        int filePages = 0;
+        var transport = new InterceptRequests(host.Transport, async (request, send) =>
+        {
+            var execution = await send();
+            if (ReadFileOperation(request) is not QueryChangesSubRequestData query)
+                return execution;
+
+            Assert.Equal(pageBytes, query.MaxDataElements);
+            int page = ++filePages;
+            if (page == 1)
+            {
+                Assert.Null(query.Knowledge);
+            }
+            else
+            {
+                var knowledge = Assert.IsType<ClientKnowledge>(query.Knowledge);
+                Assert.True(knowledge.RequiresFullResponse);
+                var wire = new BinaryWriterEx();
+                knowledge.Serialize(wire);
+                Assert.Equal(page == 2 ? firstKnowledge : secondKnowledge, wire.ToArray());
+            }
+
+            var outer = Assert.Single(Assert.Single(execution.Response.Responses).SubResponses);
+            var binary = outer.BinaryResponse ?? FsshttpbResponse.FromBytes(Assert.IsType<byte[]>(outer.SubResponseDataBase64));
+            var data = Assert.IsType<QueryChangesSubResponseData>(Assert.Single(binary.SubResponses).Data);
+            var elements = binary.DataElementPackage!.DataElements;
+            var index = Assert.Single(elements, element => element.DataElementExtendedGuid.Equals(data.StorageIndexExtendedGuid));
+            if (page < 3)
+            {
+                data.PartialResult = true;
+                data.StorageIndexExtendedGuid = ExGuid.Null;
+                data.KnowledgeBytes = page == 1 ? firstKnowledge : secondKnowledge;
+                elements.Clear();
+                if (page == 1)
+                    elements.Add(index);
+            }
+            else
+            {
+                elements.Remove(index);
+            }
+            outer.SubResponseDataBase64 = binary.ToByteArray();
+            return execution with { Response = CellStorageResponseParser.Parse(execution.Response.ToSoapEnvelope(), request) };
+        });
+        var options = new CellBridgeDocumentSessionOptions
+        {
+            EnableRealTime = false,
+            QueryPageBytes = pageBytes,
+            MaxQueryPages = maxPages,
+        };
+
+        if (error is null)
+        {
+            await using var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, options);
+            Assert.Equal(original, session.GetSnapshot().Package);
+            Assert.Equal(3, filePages);
+        }
+        else
+        {
+            var failure = await Assert.ThrowsAsync<InvalidDataException>(() =>
+                CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, options));
+            Assert.Equal(error, failure.Message);
+            Assert.Equal(2, filePages);
+        }
+    }
+
+    [Fact]
+    public async Task SaveRefreshesTheFileWhenIncrementalQueryReturnsAnEmptyStorageIndex()
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: true);
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        await host.CreateAsync(original);
+        var fileQueries = new List<bool>();
+        int uploads = 0;
+        bool injected = false;
+        var transport = new InterceptRequests(host.Transport, async (request, send) =>
+        {
+            var execution = await send();
+            var operation = ReadFileOperation(request);
+            if (operation is PutChangesSubRequestData)
+                uploads++;
+            if (operation is not QueryChangesSubRequestData query)
+                return execution;
+
+            fileQueries.Add(query.Knowledge is not null);
+            if (query.Knowledge is null || injected)
+                return execution;
+
+            injected = true;
+            var outer = Assert.Single(Assert.Single(execution.Response.Responses).SubResponses);
+            var binary = Assert.IsType<FsshttpbResponse>(outer.BinaryResponse);
+            var data = Assert.IsType<QueryChangesSubResponseData>(Assert.Single(binary.SubResponses).Data);
+            var emptyIndex = new ExGuid(1, Guid.NewGuid());
+            data.StorageIndexExtendedGuid = emptyIndex;
+            data.PartialResult = false;
+            binary.DataElementPackage = new DataElementPackage
+            {
+                DataElements = { new(DataElementType.StorageIndexDataElementData, emptyIndex, SerialNumber.Null) },
+            };
+            outer.SubResponseDataBase64 = binary.ToByteArray();
+            return execution with { Response = CellStorageResponseParser.Parse(execution.Response.ToSoapEnvelope(), request) };
+        });
+
+        await using (var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter, EnableRealTime = false }))
+        {
+            var workbook = new ExcelWorkbookSession(session);
+            var sheet = Assert.Single(workbook.ListSheets()).SheetId;
+            var result = await workbook.SetCellsAsync(sheet, [new("B2", ExcelCellValue.Number(42))],
+                session.GetSnapshot().Revision);
+            Assert.Equal(ExcelWriteStatus.Success, result.Status);
+        }
+
+        Assert.True(injected);
+        Assert.Equal(new[] { false, true, false }, fileQueries);
+        Assert.Equal(1, uploads);
+        await using var reopened = await CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl,
+            new() { EnableRealTime = false });
+        var reopenedWorkbook = new ExcelWorkbookSession(reopened);
+        Assert.Equal("42", Assert.Single(reopenedWorkbook.ReadRange(Assert.Single(reopenedWorkbook.ListSheets()).SheetId, "B2")).Value.RawValue);
+    }
+
+    [Theory]
+    [InlineData("missing index response")]
+    [InlineData("missing index element")]
+    [InlineData("shared serial assignment")]
+    [InlineData("duplicate index element")]
+    [InlineData("cached receipt")]
+    [InlineData("complete receipt")]
+    public async Task AcknowledgedSaveUsesAFullFileQueryWhenTheReceiptIsInsufficient(string receipt)
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: true);
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        var firstEdit = AddEntry(original, "custom/first.txt", "first"u8);
+        var secondEdit = AddEntry(firstEdit, "custom/second.txt", "second"u8);
+        var document = await host.CreateAsync(original);
+        var fileQueries = new List<QueryChangesSubRequestData>();
+        int uploads = 0;
+        var transport = new InterceptRequests(host.Transport, async (request, send) =>
+        {
+            var execution = await send();
+            var operation = ReadFileOperation(request);
+            if (operation is QueryChangesSubRequestData query)
+            {
+                fileQueries.Add(query);
+                if (receipt == "cached receipt" && uploads == 1)
+                    Assert.Single(Assert.Single(execution.Response.Responses).SubResponses)
+                        .SubResponseDataAttributes["ContainsHotboxData"] = "False";
+            }
+            if (operation is not PutChangesSubRequestData || ++uploads != 1)
+                return execution;
+
+            var outer = Assert.Single(Assert.Single(execution.Response.Responses).SubResponses);
+            var binary = Assert.IsType<FsshttpbResponse>(outer.BinaryResponse);
+            var put = Assert.IsType<PutChangesSubResponseData>(Assert.Single(binary.SubResponses).Data);
+            switch (receipt)
+            {
+                case "missing index response":
+                    put.PutChangesResponse = null;
+                    put.SerialNumberReassignAllBytes = null;
+                    binary.DataElementPackage = null;
+                    break;
+                case "missing index element":
+                    binary.DataElementPackage = null;
+                    break;
+                case "shared serial assignment":
+                    var serial = new BinaryWriterEx();
+                    new SerialNumber(Guid.NewGuid(), 7).Serialize(serial);
+                    var assignments = new BinaryWriterEx();
+                    new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.PutChangesResponseSerialNumberReassignAll,
+                        serial.Length).Serialize(assignments);
+                    assignments.WriteBytes(serial.ToArray());
+                    put.SerialNumberReassignAllBytes = assignments.ToArray();
+                    break;
+                case "duplicate index element":
+                    var elements = binary.DataElementPackage!.DataElements;
+                    elements.Add(Assert.Single(elements, element =>
+                        element.DataElementExtendedGuid.Equals(put.PutChangesResponse!.AppliedStorageIndexID)));
+                    break;
+                case "cached receipt":
+                    outer.SubResponseDataAttributes["ContainsHotboxData"] = "True";
+                    break;
+                case "complete receipt":
+                    outer.SubResponseDataAttributes["ContainsHotboxData"] = "False";
+                    break;
+            }
+            outer.SubResponseDataBase64 = binary.ToByteArray();
+            return execution with { Response = CellStorageResponseParser.Parse(execution.Response.ToSoapEnvelope(), request) };
+        });
+        await using var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter, EnableRealTime = false });
+        fileQueries.Clear();
+        var initial = session.GetSnapshot();
+
+        var result = await session.TryCommitAsync(initial.Revision, firstEdit);
+
+        Assert.True(result.Succeeded);
+        Assert.NotEqual(initial.Revision, result.Revision);
+        Assert.Equal(result.Revision, session.GetSnapshot().Revision);
+        Assert.Equal(firstEdit, session.GetSnapshot().Package);
+        Assert.Equal(1, uploads);
+        if (receipt == "complete receipt")
+            Assert.Empty(fileQueries);
+        else
+            Assert.Null(Assert.Single(fileQueries).Knowledge);
+
+        Assert.True((await session.TryCommitAsync(result.Revision, secondEdit)).Succeeded);
+        Assert.Equal(secondEdit, session.GetSnapshot().Package);
+        Assert.Equal(2, uploads);
+        Assert.Equal(document.ContentVersion + 2, (await host.ReadControlAsync(document.ResourceId)).Head.ContentVersion);
+    }
+
+    [Theory]
+    [InlineData(0, null, 2, null)]
+    [InlineData(1, null, 2, "its data was persisted")]
+    [InlineData(2, null, 2, "its data was persisted")]
+    [InlineData(2, null, 2, "its data was persisted", true)]
+    [InlineData(0, "-2147467259", 2, "CoalesceHResult -2147467259")]
+    [InlineData(0, null, 1, "configured page limit")]
+    public async Task CachedSaveRequiresPersistedVerificationOnEveryPage(int cachedPage, string? hresult, int maxPages,
+        string? failure, bool omitFlag = false)
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: true);
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        var changed = AddEntry(original, "custom/changed.txt", "first"u8);
+        await host.CreateAsync(original);
+        int uploads = 0;
+        int verificationPages = 0;
+        var transport = new InterceptRequests(host.Transport, async (request, send) =>
+        {
+            var execution = await send();
+            var operation = ReadFileOperation(request);
+            var outer = Assert.Single(Assert.Single(execution.Response.Responses).SubResponses);
+            if (operation is PutChangesSubRequestData)
+            {
+                uploads++;
+                outer.SubResponseDataAttributes["ContainsHotboxData"] = "True";
+            }
+            else if (operation is QueryChangesSubRequestData query && uploads != 0)
+            {
+                var binary = Assert.IsType<FsshttpbResponse>(outer.BinaryResponse);
+                var data = Assert.IsType<QueryChangesSubResponseData>(Assert.Single(binary.SubResponses).Data);
+                int page = ++verificationPages;
+                if (page == 1)
+                {
+                    Assert.Null(query.Knowledge);
+                    data.PartialResult = true;
+                    data.StorageIndexExtendedGuid = ExGuid.Null;
+                    data.KnowledgeBytes = BinaryKnowledgeBuilder.FromRanges([(Guid.NewGuid(), 1, 1)], ExGuid.Null, 0);
+                    binary.DataElementPackage = null;
+                }
+                else
+                {
+                    Assert.NotNull(query.Knowledge);
+                    if (hresult is not null)
+                        outer.SubResponseDataAttributes["CoalesceHResult"] = hresult;
+                }
+                outer.SubResponseDataBase64 = binary.ToByteArray();
+                if (!omitFlag || page != cachedPage)
+                    outer.SubResponseDataAttributes["ContainsHotboxData"] = page == cachedPage ? "true" : "false";
+            }
+            return execution with { Response = CellStorageResponseParser.Parse(execution.Response.ToSoapEnvelope(), request) };
+        });
+        await using var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter, EnableRealTime = false, MaxQueryPages = maxPages });
+        var initial = session.GetSnapshot();
+
+        var result = await session.TryCommitAsync(initial.Revision, changed);
+
+        Assert.Equal(1, uploads);
+        Assert.Equal(cachedPage == 1 ? 1 : maxPages, verificationPages);
+        if (failure is null)
+        {
+            Assert.Equal(CellBridgeCommitStatus.Committed, result.Status);
+            Assert.Equal(changed, session.GetSnapshot().Package);
+        }
+        else
+        {
+            Assert.Equal(CellBridgeCommitStatus.OutcomeUnknown, result.Status);
+            Assert.Contains(failure, result.Detail);
+            Assert.Equal(initial.Revision, result.Revision);
+            Assert.Equal(original, session.GetSnapshot().Package);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => session.TryCommitAsync(initial.Revision, changed));
+            Assert.Equal(1, uploads);
+        }
+    }
+
+    [Theory]
+    [InlineData("-2147467259", null)]
+    [InlineData("-2147467259", "invalid base64!")]
+    [InlineData("-2147467259", "AAA=")]
+    [InlineData("-2147467259", "AAA=", "CellRequestFail")]
+    [InlineData("malformed", "invalid base64!")]
+    public async Task FailedUploadCoalescingIsReportedEvenWithAnUnreadableHttpReceipt(string hresult, string? payload,
+        string? errorCode = null)
+    {
+        const string message = "The underlying store rejected the upload.";
+        var capture = new CaptureHttpCellRequests(data =>
+        {
+            if (errorCode is not null)
+                data.Parent!.SetAttributeValue("ErrorCode", errorCode);
+            data.SetAttributeValue("CoalesceHResult", hresult);
+            data.SetAttributeValue("CoalesceErrorMessage", message);
+            data.Value = payload ?? string.Empty;
+        });
+        await using var host = await ScenarioHost.StartAsync(overHttp: true, ownerHttpHandler: capture);
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        var changed = AddEntry(original, "custom/changed.txt", "first"u8);
+        await host.CreateAsync(original);
+        await using var session = await CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter, EnableRealTime = false });
+        var initial = session.GetSnapshot();
+        capture.Cells.Clear();
+
+        var result = await session.TryCommitAsync(initial.Revision, changed);
+
+        Assert.Equal(CellBridgeCommitStatus.OutcomeUnknown, result.Status);
+        Assert.Contains($"CoalesceHResult {hresult}", result.Detail);
+        Assert.Contains(message, result.Detail);
+        Assert.Equal(initial.Revision, result.Revision);
+        Assert.Equal(original, session.GetSnapshot().Package);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => session.TryCommitAsync(initial.Revision, changed));
+        Assert.Equal(RequestTypes.PutChanges, Assert.Single(capture.Cells).Operation);
+    }
+
+    [Fact]
+    public void FailedCoalescingDoesNotSuppressInvalidBinaryForARead()
+    {
+        var request = new CellStorageRequest
+        {
+            Requests = { new() { RequestToken = 1, SubRequests = { new() { SubRequestToken = 1, Type = SubRequestType.Cell } } } },
+        };
+        var response = new CellStorageResponse
+        {
+            Responses =
+            {
+                new()
+                {
+                    RequestToken = 1,
+                    SubResponses =
+                    {
+                        new()
+                        {
+                            SubRequestToken = 1,
+                            SubResponseDataAttributes = { ["CoalesceHResult"] = "-2147467259" },
+                            SubResponseDataXml = "invalid base64!",
+                        },
+                    },
+                },
+            },
+        };
+
+        var error = Assert.Throws<InvalidDataException>(() => CellStorageResponseParser.Parse(response.ToSoapEnvelope(), request));
+        Assert.Equal("Invalid Cell response base64.", error.Message);
+    }
+
+    [Theory]
+    [InlineData("file query failed")]
+    [InlineData("file changed again")]
+    [InlineData("coalesce failed")]
+    public async Task AnUnverifiedAcknowledgementRequiresSyncAndDoesNotReplay(string failure)
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: true);
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        var changed = AddEntry(original, "custom/changed.txt", "first"u8);
+        var document = await host.CreateAsync(original);
+        await host.SetPeerAccessAsync(document.ResourceId, DocumentAccess.Read | DocumentAccess.Write);
+        var options = new CellBridgeDocumentSessionOptions
+        {
+            Mode = CellBridgeDocumentSessionMode.EagerWriter,
+            EnableRealTime = false,
+        };
+        await using var peer = await CellBridgeDocumentSession.OpenAsync(host.PeerTransport, host.DocumentUrl, options);
+        int fileQueries = 0;
+        int uploads = 0;
+        var transport = new InterceptRequests(host.Transport, async (request, send) =>
+        {
+            var operation = ReadFileOperation(request);
+            if (operation is QueryChangesSubRequestData && uploads != 0 && ++fileQueries == 1 &&
+                failure == "file query failed")
+                throw new HttpRequestException("The file query was interrupted.");
+            var execution = await send();
+            if (operation is not PutChangesSubRequestData)
+                return execution;
+
+            uploads++;
+            var outer = Assert.Single(Assert.Single(execution.Response.Responses).SubResponses);
+            var binary = Assert.IsType<FsshttpbResponse>(outer.BinaryResponse);
+            if (failure == "coalesce failed")
+            {
+                outer.SubResponseDataAttributes["CoalesceHResult"] = "-2147467259";
+                outer.SubResponseDataAttributes["CoalesceErrorMessage"] = "The underlying store rejected the save.";
+            }
+            else
+            {
+                Assert.IsType<PutChangesSubResponseData>(Assert.Single(binary.SubResponses).Data).PutChangesResponse = null;
+            }
+            if (failure == "file changed again")
+            {
+                var accepted = await peer.SyncAsync();
+                Assert.Equal(changed, accepted.Package);
+                Assert.True((await peer.TryCommitAsync(accepted.Revision, original)).Succeeded);
+            }
+            return execution;
+        });
+        await using var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, options);
+        var initial = session.GetSnapshot();
+
+        var result = await session.TryCommitAsync(initial.Revision, changed);
+
+        Assert.Equal(CellBridgeCommitStatus.OutcomeUnknown, result.Status);
+        Assert.Equal(initial.Revision, result.Revision);
+        Assert.Equal(1, uploads);
+        Assert.Equal(original, session.GetSnapshot().Package);
+        if (failure == "coalesce failed")
+        {
+            Assert.Equal(0, fileQueries);
+            Assert.Contains("CoalesceHResult -2147467259", result.Detail);
+            Assert.Contains("The underlying store rejected the save.", result.Detail);
+        }
+        else
+        {
+            Assert.Equal(1, fileQueries);
+            Assert.Contains("its file could not be verified", result.Detail);
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => session.TryCommitAsync(initial.Revision, changed));
+        var synced = await session.SyncAsync();
+        Assert.NotEqual(initial.Revision, synced.Revision);
+        Assert.Equal(failure == "file changed again" ? original : changed, synced.Package);
+        Assert.Equal(CellBridgeCommitStatus.Conflict, (await session.TryCommitAsync(initial.Revision, changed)).Status);
+        Assert.Equal(1, uploads);
+    }
+
+    [Theory]
     [InlineData(false, 1, "lost")]
     [InlineData(true, 2, "lost")]
     [InlineData(true, 1, "duplicate reply")]
-    [InlineData(true, 1, "duplicate index")]
     [InlineData(true, 1, "overflow")]
     [InlineData(true, 1, "SOAP fault")]
     public async Task SupersededSaveWithAnAmbiguousResponseDoesNotRebase(bool overHttp, int lostReplies,
@@ -296,16 +899,6 @@ public sealed class DocumentSessionScenarioTests
             {
                 var subresponses = Assert.Single(response.Response.Responses).SubResponses;
                 subresponses.Add(Assert.Single(subresponses));
-                return response;
-            }
-            if (failure == "duplicate index")
-            {
-                var subresponse = Assert.Single(Assert.Single(response.Response.Responses).SubResponses);
-                var binary = Assert.IsType<FsshttpbResponse>(subresponse.BinaryResponse);
-                var put = Assert.IsType<PutChangesSubResponseData>(Assert.Single(binary.SubResponses).Data);
-                var elements = binary.DataElementPackage!.DataElements;
-                elements.Add(Assert.Single(elements, element =>
-                    element.DataElementExtendedGuid.Equals(put.PutChangesResponse!.AppliedStorageIndexID)));
                 return response;
             }
             if (failure == "overflow")
@@ -531,6 +1124,25 @@ public sealed class DocumentSessionScenarioTests
         return stream.ToArray();
     }
 
+    private static ISubRequestData? ReadFileOperation(CellStorageRequest request)
+    {
+        var sub = Assert.Single(request.Requests).SubRequests.SingleOrDefault(sub => sub.Type == SubRequestType.Cell);
+        if (sub is null || Guid.Parse(sub.SubRequestDataAttributes["PartitionID"]) != Guid.Empty)
+            return null;
+        var binary = FsshttpbCellRequest.Deserialize(new BinaryReaderEx(Assert.IsType<byte[]>(sub.SubRequestDataBinary)));
+        return Assert.Single(binary.SubRequests).Data;
+    }
+
+    private sealed class InterceptRequests(ICellBridgeClientTransport inner,
+        Func<CellStorageRequest, Func<Task<CellStorageExecution>>, Task<CellStorageExecution>> intercept) : ICellBridgeClientTransport
+    {
+        public Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request, CancellationToken cancellationToken = default) =>
+            intercept(request, () => inner.ExecuteAsync(request, cancellationToken));
+
+        public Task<ICellBridgeRealTimeChannel?> TryConnectRealTimeAsync(RealTimeConnectionTarget target,
+            CancellationToken cancellationToken = default) => inner.TryConnectRealTimeAsync(target, cancellationToken);
+    }
+
     private sealed class InvalidateFirstSaveResponse(ICellBridgeClientTransport inner) : ICellBridgeClientTransport
     {
         public List<SaveExchange> Saves { get; } = [];
@@ -584,24 +1196,40 @@ public sealed class DocumentSessionScenarioTests
 
     private sealed record SaveExchange(byte[] Bytes, PutChangesSubRequestData Proposal, ExGuid AppliedIndex);
 
-    private sealed class CaptureHttpCellRequests() : DelegatingHandler(new HttpClientHandler())
+    private sealed class CaptureHttpCellRequests(Action<XElement>? rewriteUploadReceipt = null)
+        : DelegatingHandler(new HttpClientHandler())
     {
         public List<(RequestTypes Operation, string Envelope, byte[] Payload)> Cells { get; } = [];
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
+            RequestTypes? operation = null;
             if (request.Content is { Headers.ContentType.MediaType: "multipart/related" } content)
             {
                 var bytes = await content.ReadAsByteArrayAsync(cancellationToken);
                 var parts = MtomMessageParser.ParseViews(bytes, content.Headers.ContentType!.ToString());
                 Assert.Equal(2, parts.Count);
                 var payload = parts[1].Content;
-                var operation = Assert.Single(FsshttpbCellRequest.Deserialize(new BinaryReaderEx(payload)).SubRequests);
-                Cells.Add((operation.RequestType, Encoding.UTF8.GetString(parts[0].ContentMemory.Span), payload));
+                operation = Assert.Single(FsshttpbCellRequest.Deserialize(new BinaryReaderEx(payload)).SubRequests).RequestType;
+                Cells.Add((operation.Value, Encoding.UTF8.GetString(parts[0].ContentMemory.Span), payload));
             }
 
-            return await base.SendAsync(request, cancellationToken);
+            var response = await base.SendAsync(request, cancellationToken);
+            if (operation == RequestTypes.PutChanges && rewriteUploadReceipt is not null)
+            {
+                using var original = response.Content;
+                var contentType = original.Headers.ContentType!;
+                var bytes = await original.ReadAsByteArrayAsync(cancellationToken);
+                var xml = contentType.MediaType == "multipart/related"
+                    ? MtomMessageParser.ParseViews(bytes, contentType.ToString())[0].ContentMemory
+                    : bytes.AsMemory();
+                var envelope = XDocument.Parse(Encoding.UTF8.GetString(xml.Span));
+                XNamespace protocol = CellStorageRequest.Namespace;
+                rewriteUploadReceipt(Assert.Single(envelope.Descendants(protocol + "SubResponseData")));
+                response.Content = new StringContent(envelope.ToString(SaveOptions.DisableFormatting), Encoding.UTF8, "text/xml");
+            }
+            return response;
         }
     }
 

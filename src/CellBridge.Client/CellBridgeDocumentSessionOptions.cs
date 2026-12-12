@@ -28,13 +28,15 @@ public enum CellBridgeCommitStatus
 {
     Committed,
     Conflict,
-    /// <summary>The replay reported a conflict after an earlier attempt lost its response.</summary>
+    /// <summary>A replay conflicted after a lost response, or an acknowledged save could not be verified.</summary>
     OutcomeUnknown,
 }
 
 public sealed record CellBridgeCommitResult(CellBridgeCommitStatus Status, string Revision)
 {
     public bool Succeeded => Status == CellBridgeCommitStatus.Committed;
+    /// <summary>Further information about an indeterminate save, when available.</summary>
+    public string? Detail { get; init; }
 }
 
 public sealed class CellBridgeProtocolException(string errorCode, string? detail = null)
