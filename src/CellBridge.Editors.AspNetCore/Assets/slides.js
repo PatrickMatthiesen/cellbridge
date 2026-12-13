@@ -3,6 +3,7 @@
 
     const byId = id => document.getElementById(id);
     const canvas = byId('canvas');
+    const stage = canvas.parentElement;
     const rail = byId('thumbnails');
     const status = byId('save-status');
     const history = [];
@@ -14,6 +15,8 @@
     let version;
     let csrfToken;
     let mergeScope;
+    let presenceScope;
+    let canWrite;
     let canEdit = false;
     let index = 0;
     let savedCount = 0;
@@ -118,7 +121,7 @@
     function blankSlide() {
         const { width, height } = deck;
         const shape = (id, y, h, fontSize) => ({
-            id, x: width * .075, y: height * y, width: width * .85, height: height * h,
+            id, role: id, x: width * .075, y: height * y, width: width * .85, height: height * h,
             fontSize, bold: id === -1, paragraphs: [{ text: '', saved: '', readOnly: false }],
         });
         return { shapes: [shape(-1, .1, .18, 40), shape(-2, .31, .55, 24)], hasUnsupportedContent: false };
@@ -216,14 +219,14 @@
         rail.append(button);
     }
 
-    function selectSlide(number) {
+    function selectSlide(number, reveal = true) {
         const count = deck.slides.length;
         index = Math.max(0, Math.min(number, count - 1));
         const slide = deck.slides[index];
         rail.querySelector('[aria-current]')?.removeAttribute('aria-current');
         const selected = rail.children[index];
         selected?.setAttribute('aria-current', 'true');
-        if (!presenting && selected) {
+        if (reveal && !presenting && selected) {
             if (rail.contains(document.activeElement)) selected.focus({ preventScroll: true });
             selected.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
         }
@@ -259,6 +262,8 @@
             || !Number.isFinite(data.deck.width) || data.deck.width <= 0
             || !Number.isFinite(data.deck.height) || data.deck.height <= 0
             || !data.deck.slides.every(slide => Array.isArray(slide?.shapes) && slide.shapes.every(validShape))
+            || (data.presenceScope != null && typeof data.presenceScope !== 'string')
+            || (data.canWrite !== undefined && typeof data.canWrite !== 'boolean')
             || typeof data.csrfToken !== 'string' || typeof data.version !== 'string' || typeof data.canEdit !== 'boolean') {
             throw Object.assign(new Error(data?.error || 'The server did not return a presentation.'), { status: response.status });
         }
@@ -269,6 +274,8 @@
         version = data.version;
         csrfToken = data.csrfToken;
         mergeScope = data.mergeScope;
+        presenceScope = data.presenceScope;
+        canWrite = data.canWrite;
         canEdit = data.canEdit && !data.deck.readOnly;
         savedCount = data.deck.slides.length;
         byId('document-name').textContent = byId('document-name').title = data.name;
@@ -281,22 +288,93 @@
         byId('notice').hidden = false;
     }
 
+    function busy() {
+        if (savingCount || failure?.conflict || session.recoveryMessage || composingField) return true;
+        for (const [paragraph, field] of fields) {
+            // Textareas normalize carriage returns to line feeds.
+            if (field.value !== paragraph.text.replace(/\r\n?/g, '\n')) return true;
+        }
+        return false;
+    }
+
+    function refreshedIndex(previousSlide, previousIndex, slides) {
+        const slideId = previousSlide?.slideId;
+        return slideId == null ? previousIndex : slides.findIndex(slide => slide.slideId === slideId);
+    }
+
+    function refreshedShape(previousSlide, nextSlide, shape) {
+        if (!nextSlide) return;
+        if (shape.id > 0) return nextSlide.shapes.find(next => next.id === shape.id);
+        if (shape.role == null || previousSlide.slideId == null || nextSlide.slideId !== previousSlide.slideId) return;
+
+        const matches = nextSlide.shapes.filter(next => next.role === shape.role);
+        if (matches.length === 1) return matches[0];
+    }
+
+    function install(data) {
+        const previousIndex = index;
+        const previousSlides = deck?.slides;
+        const previousSlide = previousSlides?.[previousIndex];
+        const active = document.activeElement;
+        const thumbnail = [...rail.children].indexOf(active);
+        const shape = canvas.contains(active) ? previousSlide?.shapes.find(shape =>
+            shape.paragraphs.some(paragraph => fields.get(paragraph) === active)) : undefined;
+        const scroll = [rail, stage].map(element => [element, element.scrollLeft, element.scrollTop]);
+        const paragraphIndex = shape?.paragraphs.findIndex(paragraph => fields.get(paragraph) === active);
+        const selection = shape && [active.selectionStart, active.selectionEnd, active.selectionDirection];
+        const fieldScroll = shape && { scrollLeft: active.scrollLeft, scrollTop: active.scrollTop };
+        const box = shape && active.closest('.shape');
+        const boxScroll = box && { scrollLeft: box.scrollLeft, scrollTop: box.scrollTop };
+
+        deck = data.deck;
+        useRevision(data);
+        changed.clear();
+        history.length = future.length = 0;
+        failure = null;
+        autosaved = false;
+        document.body.style.setProperty('--ratio', deck.width / deck.height);
+        rail.replaceChildren();
+        deck.slides.forEach((slide, i) => {
+            for (const shape of slide.shapes) {
+                for (const paragraph of shape.paragraphs) paragraph.saved = paragraph.text;
+            }
+            addThumbnail(slide, i);
+        });
+        const nextIndex = refreshedIndex(previousSlide, previousIndex, deck.slides);
+        selectSlide(nextIndex < 0 ? previousIndex : nextIndex, false);
+        updateControls();
+        byId('notice').hidden = true;
+
+        if (shape) {
+            const nextShape = refreshedShape(previousSlide, deck.slides[nextIndex], shape);
+            const field = fields.get(nextShape?.paragraphs[paragraphIndex]);
+            if (field) {
+                field.focus({ preventScroll: true });
+                field.setSelectionRange(...selection);
+                Object.assign(field, fieldScroll);
+                Object.assign(field.closest('.shape'), boxScroll);
+            } else if (!canvas.hidden) canvas.focus({ preventScroll: true });
+        } else if (thumbnail >= 0) {
+            const nextThumbnail = refreshedIndex(previousSlides?.[thumbnail], thumbnail, deck.slides);
+            (rail.children[nextThumbnail] ?? rail.children[index])?.focus({ preventScroll: true });
+        }
+        for (const [element, left, top] of scroll) {
+            element.scrollLeft = left;
+            element.scrollTop = top;
+        }
+    }
+
     async function load() {
         byId('notice').hidden = true;
         setStatus('loading', 'Loading…');
         try {
-            const data = await request();
-            deck = data.deck;
-            useRevision(data);
-            document.body.style.setProperty('--ratio', deck.width / deck.height);
-            deck.slides.forEach((slide, i) => {
-                for (const shape of slide.shapes) {
-                    for (const paragraph of shape.paragraphs) paragraph.saved = paragraph.text;
-                }
-                addThumbnail(slide, i);
+            install(await request());
+            if (presenceScope) session.collaborate({
+                snapshot: () => ({ version, presenceScope, csrfToken, canWrite, canEdit }),
+                busy,
+                load: signal => request({ signal }),
+                install,
             });
-            selectSlide(0);
-            updateControls();
         } catch (error) {
             deck = null;
             canEdit = false;
@@ -417,25 +495,28 @@
             if (paragraph.text === change.text) changed.delete(paragraph);
             else changed.add(paragraph);
         }
+        saved.slides.forEach(({ slideId }, i) => {
+            if (slideId != null) deck.slides[i].slideId = slideId;
+        });
         // The API can append but cannot delete a slide once committed.
         for (let i = history.length - 1; i >= 0; i--) {
             if (history[i].append && history[i].slide < savingCount) history.splice(i, 1);
         }
     }
 
-    function postChanges(changes) {
+    function postChanges(attempt, changes) {
         const body = JSON.stringify({ version, changes });
         if (changes.length > 1000 || new TextEncoder().encode(body).length > 2 * 1024 * 1024) {
             throw new Error('A save can include up to 1,000 changes and 2 MiB. Undo some edits and try again.');
         }
-        return session.post(() => request({
+        return attempt.post(() => request({
             method: 'POST',
             headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CellBridge-CSRF': csrfToken },
             body,
         }));
     }
 
-    async function save(automatic) {
+    async function save(automatic, attempt) {
         if (!canEdit || failure?.conflict) return false;
         let changes = pendingChanges();
         savingCount = deck.slides.length;
@@ -445,16 +526,19 @@
         try {
             let data;
             try {
-                data = await postChanges(changes);
+                data = await postChanges(attempt, changes);
             } catch (error) {
-                if (error.status !== 409 || session.recoveryMessage || typeof mergeScope !== 'string' || !mergeScope) throw error;
+                if (error.status !== 409) throw error;
+                attempt.checkSavePermission();
+                if (typeof mergeScope !== 'string' || !mergeScope) throw error;
                 const fresh = await request().catch(() => null);
+                attempt.checkSavePermission();
                 if (!fresh || fresh.mergeScope !== mergeScope || !fresh.canEdit || fresh.deck.readOnly ||
                     !mergeRemote(fresh.deck, changes)) throw error;
                 useRevision(fresh);
                 changes = pendingChanges();
                 updateControls();
-                if (changes.length) data = await postChanges(changes);
+                if (changes.length) data = await postChanges(attempt, changes);
             }
             if (data) {
                 rebase(data.deck, changes);
@@ -465,6 +549,7 @@
             if (dirty()) session.changed();
             return true;
         } catch (error) {
+            if (session.isSaveUnavailable(error)) return false;
             const conflict = error.status === 409;
             failure = { conflict };
             const message = session.recoveryMessage || error.message + (conflict ? ' Copy your edits before reloading.' : '');
@@ -510,7 +595,7 @@
     byId('new-slide').addEventListener('click', append);
     byId('undo').addEventListener('click', () => moveHistory(false));
     byId('redo').addEventListener('click', () => moveHistory(true));
-    byId('save').addEventListener('click', () => session.flush());
+    byId('save').addEventListener('click', () => session.flush({ explicit: true }));
     byId('retry').addEventListener('click', () => deck ? session.flush() : load());
     byId('previous').addEventListener('click', () => selectSlide(index - 1));
     byId('next').addEventListener('click', () => selectSlide(index + 1));
@@ -519,7 +604,7 @@
         if (!deck || event.isComposing || event.altKey || event.defaultPrevented) return;
         const key = event.key.toLowerCase();
         if (event.ctrlKey || event.metaKey) {
-            if (key === 's') session.flush();
+            if (key === 's') session.flush({ explicit: true });
             else if (!presenting && (key === 'z' || key === 'y')) moveHistory(key === 'y' || event.shiftKey);
             else return;
         } else if (event.target instanceof HTMLTextAreaElement) {

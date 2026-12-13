@@ -7,9 +7,9 @@ using DocumentFormat.OpenXml.Packaging;
 namespace CellBridge.Editors.AspNetCore;
 
 internal sealed record BrowserDeck(double Width, double Height, BrowserSlide[] Slides, bool ReadOnly = false);
-internal sealed record BrowserSlide(BrowserShape[] Shapes, bool HasUnsupportedContent);
+internal sealed record BrowserSlide(uint SlideId, BrowserShape[] Shapes, bool HasUnsupportedContent);
 internal sealed record BrowserShape(int Id, double X, double Y, double Width, double Height, double FontSize,
-    bool Bold, string? Color, BrowserSlideParagraph[] Paragraphs);
+    bool Bold, string? Color, BrowserSlideParagraph[] Paragraphs, int? Role);
 internal sealed record BrowserSlideParagraph(string Text, bool ReadOnly);
 internal sealed record BrowserSlideChange(int Slide, int Shape, int Paragraph, string Text);
 
@@ -117,7 +117,7 @@ internal static partial class BrowserSlides
                     shapes.Insert(0, VirtualShape(Title));
                 if (HasVirtualShape(slide, Body))
                     shapes.Add(VirtualShape(Body));
-                result[index] = new BrowserSlide(shapes.ToArray(), unsupported);
+                result[index] = new BrowserSlide(slide.Id, shapes.ToArray(), unsupported);
             }
             return new BrowserDeck(_width, _height, result, _locked);
         }
@@ -201,7 +201,7 @@ internal static partial class BrowserSlides
         {
             var bounds = PlaceholderBounds(id == Title);
             return new BrowserShape(id, bounds.X, bounds.Y, bounds.Width, bounds.Height, id == Title ? 40 : 24,
-                id == Title, null, [new("", _locked)]);
+                id == Title, null, [new("", _locked)], id);
         }
 
         private void Materialize(Slide slide, int id, string text)

@@ -21,20 +21,24 @@ internal static partial class BrowserDocumentEndpoints
     internal static void MapBrowserDocuments(this IEndpointRouteBuilder app, bool word, bool workbook, bool slides)
     {
         var routes = app.MapGroup("").RequireAuthorization();
+        var mount = Guid.NewGuid();
         if (workbook)
         {
             const string workbookPath = "/api/workbooks/{id:guid}";
             var format = new DocumentFormat("workbook", ".xlsx", "Excel", 256 * 1024, "256 KiB",
                 "Send a workbook version and 1 to 1000 valid cell changes.");
             MapWorkbookOperations(routes, workbookPath + "/operations", format);
-            MapDocument<WorkbookSaveRequest, BrowserSheet[]>(routes, workbookPath, format,
+            MapPresence(routes, workbookPath, format, mount);
+            MapDocument<WorkbookSaveRequest, BrowserSheet[]>(routes, workbookPath, format, mount,
                 BrowserWorkbook.Read, ValidWorkbookChanges, (stream, edit, _) => ApplyWorkbook(stream, edit),
                 (view, sheets) => Results.Json(new
                 {
                     name = view.Name,
                     version = view.Version,
                     mergeScope = view.MergeScope,
-                    canEdit = view.CanEdit,
+                    presenceScope = view.PresenceScope,
+                    canWrite = view.CanWrite,
+                    canEdit = view.CanWrite,
                     sheets,
                     csrfToken = view.CsrfToken,
                 }, JsonSerializerOptions.Web));
@@ -45,16 +49,19 @@ internal static partial class BrowserDocumentEndpoints
             const string wordPath = "/api/word/{id:guid}";
             var format = new DocumentFormat("document", ".docx", "Word", 2 * 1024 * 1024, "2 MiB",
                 "Send a document version with either an array of paragraphs or one review action.");
-            MapDocument<WordSaveRequest, BrowserWordView>(routes, wordPath, format,
+            MapPresence(routes, wordPath, format, mount);
+            MapDocument<WordSaveRequest, BrowserWordView>(routes, wordPath, format, mount,
                 BrowserWord.ReadView, ValidWordSave, ApplyWord,
                 (view, document) => Results.Json(new
                 {
                     name = view.Name,
                     version = view.Version,
                     mergeScope = view.MergeScope,
-                    canEdit = view.CanEdit && !document.ReadOnly && !document.TrackChanges &&
+                    presenceScope = view.PresenceScope,
+                    canWrite = view.CanWrite,
+                    canEdit = view.CanWrite && !document.ReadOnly && !document.TrackChanges &&
                         (document.Paragraphs.Length == 0 || document.Paragraphs.Any(p => !p.ReadOnly)),
-                    canReview = view.CanEdit && !document.ReadOnly,
+                    canReview = view.CanWrite && !document.ReadOnly,
                     paragraphs = document.Paragraphs,
                     revisions = document.Revisions,
                     comments = document.Comments,
@@ -63,7 +70,7 @@ internal static partial class BrowserDocumentEndpoints
                 }, JsonSerializerOptions.Web));
             MapDocument<WordRevisionRequest, BrowserWordView>(routes, wordPath + "/revisions",
                 format with { InvalidEditMessage = "Send a document version, source, revision ID and decision to accept or reject." },
-                BrowserWord.ReadView, ValidWordRevision, ApplyWordRevision, WordRevisions, includeMergeScope: false);
+                null, BrowserWord.ReadView, ValidWordRevision, ApplyWordRevision, WordRevisions);
         }
 
         if (slides)
@@ -72,37 +79,40 @@ internal static partial class BrowserDocumentEndpoints
             var format = new DocumentFormat("presentation", ".pptx", "PowerPoint", 2 * 1024 * 1024, "2 MiB",
                 "Send a presentation version and 1 to 1000 valid paragraph changes.");
             MapSlideOperations(routes, slidesPath + "/operations", format);
-            MapDocument<SlidesSaveRequest, BrowserDeck>(routes, slidesPath, format,
+            MapPresence(routes, slidesPath, format, mount);
+            MapDocument<SlidesSaveRequest, BrowserDeck>(routes, slidesPath, format, mount,
                 BrowserSlides.Read, ValidSlideChanges, (stream, edit, _) => BrowserSlides.Apply(stream, edit.Changes!),
                 (view, deck) => Results.Json(new
                 {
                     name = view.Name,
                     version = view.Version,
                     mergeScope = view.MergeScope,
-                    canEdit = view.CanEdit && !deck.ReadOnly,
+                    presenceScope = view.PresenceScope,
+                    canWrite = view.CanWrite,
+                    canEdit = view.CanWrite && !deck.ReadOnly,
                     deck,
                     csrfToken = view.CsrfToken,
                 }, JsonSerializerOptions.Web));
         }
     }
 
-    private static void MapDocument<TRequest, TContent>(RouteGroupBuilder routes, string pattern, DocumentFormat format,
+    private static void MapDocument<TRequest, TContent>(RouteGroupBuilder routes, string pattern, DocumentFormat format, Guid? mount,
         Func<Stream, BrowserMergeScope?, TContent> read, Func<TRequest, bool> validate,
-        Func<Stream, TRequest, CellBridgeActor, MemoryStream> apply, Func<DocumentView, TContent, IResult> respond,
-        bool includeMergeScope = true) where TRequest : class, ISaveRequest
+        Func<Stream, TRequest, CellBridgeActor, MemoryStream> apply, Func<DocumentView, TContent, IResult> respond)
+        where TRequest : class, ISaveRequest
     {
         routes.MapGet(pattern, (Guid id, HttpContext context, CellBridgeDocumentService documents,
             IAntiforgery antiforgery) => RunAsync(context, id, format,
-                actor => ReadAsync(context, id, actor, documents, antiforgery, format, read, respond, includeMergeScope)));
+                actor => ReadAsync(context, id, actor, documents, antiforgery, format, read, respond, mount)));
         routes.MapPost(pattern, (Guid id, HttpContext context, CellBridgeDocumentService documents,
             IAntiforgery antiforgery) => RunAsync(context, id, format,
                 actor => SaveAsync(context, id, actor, documents, antiforgery, format, read, validate, apply, respond,
-                    includeMergeScope)));
+                    mount)));
     }
 
     private static async Task<IResult> ReadAsync<TContent>(HttpContext context, Guid id, CellBridgeActor actor,
         CellBridgeDocumentService documents, IAntiforgery antiforgery, DocumentFormat format,
-        Func<Stream, BrowserMergeScope?, TContent> read, Func<DocumentView, TContent, IResult> respond, bool includeMergeScope)
+        Func<Stream, BrowserMergeScope?, TContent> read, Func<DocumentView, TContent, IResult> respond, Guid? mount)
     {
         var cancellationToken = context.RequestAborted;
         var head = await documents.GetDocumentMetadataAsync(id, actor, cancellationToken);
@@ -111,17 +121,17 @@ internal static partial class BrowserDocumentEndpoints
         if (CheckDocument(opened.Current, format) is { } changed) return changed;
         var access = await documents.GetAccessAsync(actor, opened.Current, cancellationToken);
         if (!access.HasFlag(DocumentAccess.Read)) throw new UnauthorizedAccessException();
-        using var scope = includeMergeScope ? new BrowserMergeScope(opened.Package, format.Extension) : null;
+        using var scope = mount.HasValue ? new BrowserMergeScope(opened.Package, format.Extension) : null;
         var content = read(opened.Content, scope);
-        return respond(View(context, antiforgery, opened.Current.Path, opened.Package,
-            access.HasFlag(DocumentAccess.Write), scope?.Finish()), content);
+        return respond(View(context, antiforgery, opened.Current.Path, opened.Package, actor,
+            access.HasFlag(DocumentAccess.Write), scope?.Finish(), mount), content);
     }
 
     private static async Task<IResult> SaveAsync<TRequest, TContent>(HttpContext context, Guid id, CellBridgeActor actor,
         CellBridgeDocumentService documents, IAntiforgery antiforgery, DocumentFormat format,
         Func<Stream, BrowserMergeScope?, TContent> read,
         Func<TRequest, bool> validate, Func<Stream, TRequest, CellBridgeActor, MemoryStream> apply,
-        Func<DocumentView, TContent, IResult> respond, bool includeMergeScope) where TRequest : class, ISaveRequest
+        Func<DocumentView, TContent, IResult> respond, Guid? mount) where TRequest : class, ISaveRequest
     {
         var request = context.Request;
         var cancellationToken = context.RequestAborted;
@@ -147,11 +157,11 @@ internal static partial class BrowserDocumentEndpoints
         using var updated = apply(opened.Content, edit, actor);
         if (updated.Length > MaxPackageBytes) return PackageTooLarge(format);
         updated.Position = 0;
-        using var scope = includeMergeScope ? new BrowserMergeScope(opened.Package, format.Extension) : null;
+        using var scope = mount.HasValue ? new BrowserMergeScope(opened.Package, format.Extension) : null;
         var content = read(updated, scope);
         var mergeScope = scope?.Finish();
         var saved = await BrowserCoauthor.CommitAsync(context, actor, opened.Package, updated.ToArray(), cancellationToken);
-        return respond(View(context, antiforgery, opened.Current.Path, saved, true, mergeScope), content);
+        return respond(View(context, antiforgery, opened.Current.Path, saved, actor, true, mergeScope, mount), content);
     }
 
     private static async Task<(TCommand? Command, IResult? Error)> ReadCommandAsync<TCommand>(HttpRequest request,
@@ -245,7 +255,7 @@ internal static partial class BrowserDocumentEndpoints
 
     private static IResult WordRevisions(DocumentView view, BrowserWordView document)
     {
-        var canReview = view.CanEdit && !document.ReadOnly;
+        var canReview = view.CanWrite && !document.ReadOnly;
         return Results.Json(new
         {
             version = view.Version,
@@ -352,8 +362,16 @@ internal static partial class BrowserDocumentEndpoints
     }
 
     private static DocumentView View(HttpContext context, IAntiforgery antiforgery, string path,
-        DocumentPackage package, bool canEdit, string? mergeScope) =>
-        new(Path.GetFileName(path), Version(package), canEdit, antiforgery.GetAndStoreTokens(context).RequestToken!, mergeScope);
+        DocumentPackage package, CellBridgeActor actor, bool canWrite, string? mergeScope, Guid? mount)
+    {
+        var presenceScope = mount is { } mapping
+            ? context.RequestServices.GetRequiredService<BrowserPresenceRegistry>().Scope(
+                new(BrowserPresenceRegistry.Mount(context.Request, mapping, trailingSegments: 3), package.ResourceId,
+                    package.LifecycleGeneration), actor.Identity.Subject)
+            : null;
+        return new(Path.GetFileName(path), Version(package), canWrite, antiforgery.GetAndStoreTokens(context).RequestToken!,
+            mergeScope, presenceScope);
+    }
 
     private static string Version(DocumentPackage package) =>
         WebEncoders.Base64UrlEncode(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(package)));
@@ -386,7 +404,8 @@ internal static partial class BrowserDocumentEndpoints
 
     private sealed record DocumentFormat(string Kind, string Extension, string DesktopApp, int MaxRequestBytes,
         string RequestLimit, string InvalidEditMessage);
-    private sealed record DocumentView(string Name, string Version, bool CanEdit, string CsrfToken, string? MergeScope);
+    private sealed record DocumentView(string Name, string Version, bool CanWrite, string CsrfToken, string? MergeScope,
+        string? PresenceScope);
 
     private interface ISaveRequest
     {

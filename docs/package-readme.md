@@ -78,6 +78,30 @@ app's path base in links. The package includes it in generated URLs and the
 `LibraryPath` fallback for Back. Pass a URL-encoded local `returnUrl` query
 value to choose a Back destination. Include the path base in that value too.
 
+Visible browser editors check the stored document version about every five
+seconds. They refresh automatically after a save when there is no local draft
+or pending editor action. If the editor is busy, the update waits. The checks
+report saved versions only. Unsaved keystrokes stay in the local editor.
+
+**Also here** shows other browser users with read access to that document,
+including readers. Set a display name on the authenticated CellBridge actor
+to make that user visible. The list shows one entry per other account and
+omits missing names and names that match the account's subject ID. Desktop
+Office users do not join browser presence.
+
+Browser presence lives in each host process. The host tracks up to 2,048 tabs,
+32 per document generation under an editor route and 8 per account in that
+group. At capacity, new tabs can still check for saved versions.
+With a load balancer, keep an open editor's document and presence requests on
+the same process. Route collaborators on the same document there if they
+need to see each other. Desktop Office Redis coordination is separate.
+
+Hidden or closing tabs try to leave. Entries expire 20 seconds after their
+last check-in, or sooner when the authentication ticket expires. Visible tabs
+resume checks on reconnect and retry temporary failures with increasing delays.
+If the host restarts or the editor reaches another process, copy any unsaved
+edits and reopen the document. If sign-in expired, sign in again before reopening.
+
 Word stores suggestions and comments in the DOCX. The editor autosaves ordinary
 edits. A user must submit a suggestion or comment before the editor saves it.
 When Track Changes is on, the editor opens in Suggesting mode for writers.

@@ -45,7 +45,7 @@ const imported = {
 
 const conflictResponse = () => Response.json({ error: 'The document has changed.' }, { status: 409 });
 
-async function openWord(t, { conflict = false, data = imported, beforeSave, reviewResponse, referrer, fresh } = {}) {
+async function openWord(t, { conflict = false, data = imported, beforeSave, reviewResponse, referrer, fresh, peerCanWrite } = {}) {
     const { window } = new JSDOM(markup, {
         url: `https://cellbridge.test/custom/edit/${documentId}`,
         referrer,
@@ -55,13 +55,27 @@ async function openWord(t, { conflict = false, data = imported, beforeSave, revi
     const { document } = window;
     const saves = [];
     const reads = [];
+    const presence = [];
     let current = data;
+    let peerVersion;
+    let online = true;
+    Object.defineProperty(window.navigator, 'onLine', { get: () => online });
+    if (data.presenceScope) {
+        t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+        Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    }
     window.matchMedia = () => ({ matches: false });
     window.ResizeObserver = class { observe() {} };
     window.TextEncoder = TextEncoder;
     window.Range.prototype.getBoundingClientRect = () => new window.DOMRect();
     window.Range.prototype.getClientRects = () => [];
     window.fetch = async (url, options) => {
+        if (url === new URL(`${apiUrl}/presence`, window.location.href).href) {
+            presence.push(options);
+            return Response.json({
+                version: peerVersion ?? current.version, canWrite: peerCanWrite ?? current.canEdit, collaborators: [],
+            });
+        }
         assert.equal(url, apiUrl);
         if (options.method === undefined) {
             reads.push(options);
@@ -103,7 +117,19 @@ async function openWord(t, { conflict = false, data = imported, beforeSave, revi
     if (data.canEdit) assert.equal(status(), 'saved', byId('notice-text').textContent);
     const editor = document.querySelector('#editor [role="textbox"]');
     assert.ok(editor);
-    return { window, document, byId, editor, reads, saves, status };
+    return {
+        window, document, byId, editor, reads, saves, status, presence,
+        connection(connected, version = peerVersion) {
+            online = connected;
+            peerVersion = version;
+            window.dispatchEvent(new window.Event(online ? 'online' : 'offline'));
+        },
+        async advance(ms, version = peerVersion) {
+            peerVersion = version;
+            t.mock.timers.tick(ms);
+            await setImmediate();
+        },
+    };
 }
 
 function textNode({ document, window }, block, text) {
@@ -171,6 +197,197 @@ const remote = {
     csrfToken: 'remote-token',
     paragraphs: [mergeable.paragraphs[0], paragraph(1, [run('Remote second', 0, { bold: true })])],
 };
+const collaborative = { ...reviewable, presenceScope: 'word-document-generation' };
+const peerRevision = {
+    ...collaborative,
+    name: 'Updated.docx',
+    version: 'peer-revision',
+    csrfToken: 'peer-token',
+    paragraphs: [
+        paragraph(0, [run('Remote first paragraph', 0)]),
+        paragraph(1, [run('Inserted paragraph', 0)]),
+        paragraph(2, collaborative.paragraphs[1].runs),
+    ],
+};
+
+test('a clean peer refresh preserves Word selection, focus and scroll and resets undo history', async t => {
+    const fixture = await openWord(t, { data: collaborative, fresh: peerRevision });
+    const { editor, document, byId, reads, saves, status, presence } = fixture;
+    await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+    await saveShortcut(fixture);
+    assert.equal(byId('undo').disabled, false);
+
+    const second = textNode(fixture, editor, 'Second');
+    select(fixture, second, 5, second, 1);
+    document.documentElement.scrollTop = 100;
+    byId('review-content').scrollTop = 32;
+    await fixture.advance(5000, peerRevision.version);
+
+    assert.equal(presence.at(-1)?.method, 'POST');
+    assert.equal(presence.at(-1)?.headers['X-CellBridge-CSRF'], 'token-2');
+    assert.equal(reads.length, 2);
+    assert.equal(reads[1].cache, 'no-store');
+    assert.ok(reads[1].signal instanceof fixture.window.AbortSignal);
+    assert.equal(editor.textContent, 'Remote first paragraphInserted paragraphSecond');
+    assert.equal(byId('document-name').textContent, peerRevision.name);
+    assert.equal(byId('review-mode').value, 'editing');
+    assert.equal(status(), 'saved');
+    assert.equal(byId('undo').disabled, true);
+    assert.equal(byId('redo').disabled, true);
+    assert.equal(document.activeElement, editor);
+    const selection = document.getSelection();
+    const refreshedSecond = textNode(fixture, editor, 'Second');
+    assert.equal(selection.anchorNode, refreshedSecond);
+    assert.equal(selection.anchorOffset, 5);
+    assert.equal(selection.focusNode, refreshedSecond);
+    assert.equal(selection.focusOffset, 1);
+    assert.equal(document.documentElement.scrollTop, 100);
+    assert.equal(byId('review-content').scrollTop, 32);
+    assert.equal(saves.length, 1);
+
+    await typeText(fixture, refreshedSecond, 6, '!');
+    await saveShortcut(fixture);
+    assert.equal(saves[1].body.version, peerRevision.version);
+    assert.equal(saves[1].token, peerRevision.csrfToken);
+});
+
+test('a peer refresh restores a backward native selection inside a moved protected table preview', async t => {
+    const data = { ...imported, presenceScope: collaborative.presenceScope };
+    const table = data.paragraphs[1];
+    const fresh = {
+        ...data,
+        version: peerRevision.version,
+        paragraphs: [
+            peerRevision.paragraphs[0], peerRevision.paragraphs[1],
+            { ...table, source: 2, runs: [run('Preserved ', null, { bold: true }), run('table cell', null)] },
+            { ...data.paragraphs[2], source: 3 },
+        ],
+    };
+    const fixture = await openWord(t, { data, fresh });
+    const { editor, document, window, reads } = fixture;
+    const editable = textNode(fixture, editor, 'Alpha');
+    select(fixture, editable, 0, editable, 5);
+    const originalPreview = editor.children[1];
+    originalPreview.focus();
+    const original = textNode(fixture, originalPreview, 'Preserved table cell');
+    document.getSelection().setBaseAndExtent(original, 15, original, 2);
+    document.dispatchEvent(new window.Event('selectionchange'));
+    assert.equal(document.getSelection().toString(), 'eserved table');
+    const copy = () => new window.Event('copy', { cancelable: true, bubbles: true });
+    assert.equal(originalPreview.dispatchEvent(copy()), true);
+
+    await fixture.advance(5000, fresh.version);
+    document.dispatchEvent(new window.Event('selectionchange'));
+
+    assert.equal(reads.length, 2);
+    assert.equal(original.isConnected, false);
+    const preview = editor.children[2];
+    assert.equal(document.activeElement, preview);
+    const selection = document.getSelection();
+    assert.equal(selection.toString(), 'eserved table');
+    assert.equal(selection.anchorNode, textNode(fixture, preview, 'table cell'));
+    assert.equal(selection.anchorOffset, 5);
+    assert.equal(selection.focusNode, textNode(fixture, preview, 'Preserved '));
+    assert.equal(selection.focusOffset, 2);
+    assert.equal(preview.dispatchEvent(copy()), true);
+});
+
+test('a peer refresh clears a protected preview selection when its match is missing or ambiguous', async t => {
+    const data = { ...imported, presenceScope: collaborative.presenceScope };
+    const table = data.paragraphs[1];
+    for (const [kind, paragraphs] of [
+        ['changed text', [data.paragraphs[0], { ...table, runs: [run('Changed table cell', null)] }]],
+        ['duplicate preview', [data.paragraphs[0], table, { ...table, source: 2 }]],
+        ['editable replacement', [data.paragraphs[0], paragraph(1, [run('Preserved table cell', 0)])]],
+        ['only unrelated protected text remains', [{ ...table, runs: [run('Other table', null)] }]],
+    ]) {
+        await t.test(kind, async t => {
+            const fresh = { ...data, version: peerRevision.version, paragraphs };
+            const fixture = await openWord(t, { data, fresh });
+            const { editor, document, reads } = fixture;
+            const editable = textNode(fixture, editor, 'Alpha');
+            select(fixture, editable, 0, editable, 5);
+            const preview = editor.children[1];
+            preview.focus();
+            const original = textNode(fixture, preview, 'Preserved table cell');
+            document.getSelection().setBaseAndExtent(original, 2, original, 15);
+
+            await fixture.advance(5000, fresh.version);
+
+            assert.equal(reads.length, 2);
+            assert.equal(original.isConnected, false);
+            assert.equal(document.getSelection().toString(), '');
+        });
+    }
+});
+
+test('the first heartbeat refreshes a Word write grant at the same version', async t => {
+    const data = { ...collaborative, canWrite: false, canEdit: false, canReview: false };
+    const fresh = { ...collaborative, canWrite: true };
+    const fixture = await openWord(t, { data, fresh, peerCanWrite: true });
+    const { byId, editor, reads } = fixture;
+
+    assert.equal(reads.length, 2);
+    const mode = byId('review-mode');
+    assert.equal(mode.options[0].disabled, false);
+    change(fixture, mode, 'editing');
+    assert.equal(editor.getAttribute('contenteditable'), 'true');
+    await fixture.advance(5000);
+    assert.equal(reads.length, 2);
+});
+
+test('a peer version change leaves dirty Word text unsaved and visible', async t => {
+    const fixture = await openWord(t, { data: collaborative, fresh: peerRevision });
+    await fixture.advance(4500);
+    const { editor, reads, saves, status, presence } = fixture;
+    await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+    await fixture.advance(500, peerRevision.version);
+
+    assert.ok(presence.length > 0);
+    assert.equal(reads.length, 1);
+    assert.equal(saves.length, 0);
+    assert.equal(editor.textContent, 'First!Second');
+    assert.equal(status(), 'dirty');
+});
+
+test('a peer refresh in flight preserves a Word edit or review draft', async t => {
+    for (const kind of ['typing', 'review']) {
+        await t.test(kind, async t => {
+            const reading = Promise.withResolvers();
+            const fixture = await openWord(t, { data: collaborative, fresh: () => reading.promise });
+            const { editor, byId, reads, saves, status, document, window } = fixture;
+            if (kind === 'review') change(fixture, byId('review-mode'), 'suggesting');
+            await fixture.advance(5000, peerRevision.version);
+            assert.equal(reads.length, 2);
+            if (kind === 'typing') {
+                await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+            } else {
+                editor.firstElementChild.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+                draftText(fixture, 'First suggestion');
+            }
+            reading.resolve(peerRevision);
+            await setImmediate();
+
+            assert.equal(saves.length, 0);
+            assert.equal(status(), 'dirty');
+            if (kind === 'typing') {
+                assert.equal(editor.textContent, 'First!Second');
+            } else {
+                assert.equal(byId('review-mode').value, 'suggesting');
+                assert.equal(byId('review-text').value, 'First suggestion');
+                assert.equal(document.activeElement, byId('review-text'));
+                assert.equal(editor.firstElementChild.textContent, 'First');
+
+                byId('review-cancel').click();
+                await fixture.advance(5000);
+                assert.equal(reads.length, 3);
+                assert.equal(editor.firstElementChild.textContent, 'Remote first paragraph');
+                assert.equal(byId('review-mode').value, 'suggesting');
+                assert.equal(saves.length, 0);
+            }
+        });
+    }
+});
 
 function revision(id, source, kind, text, start, length = text.length) {
     return { id: `${kind}:${id}`, source, kind, text, author: 'Avery', date: null, start, length, canReview: true };
@@ -214,6 +431,114 @@ function assertReviewSave({ saves }, number, review) {
     assert.deepEqual(saves[number - 1], {
         token: `token-${number}`,
         body: { version: `revision-${number}`, review },
+    });
+}
+
+test('switching modes and submitting a comment leave a held offline edit for Save', async t => {
+    const presenceScope = collaborative.presenceScope;
+    const fixture = await openWord(t, {
+        data: { ...mergeable, presenceScope },
+        fresh: { ...remote, presenceScope },
+        beforeSave: number => number === 1 ? conflictResponse() : undefined,
+    });
+    const { editor, byId, saves, status, document } = fixture;
+    fixture.connection(false);
+    await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+    fixture.connection(true, remote.version);
+    await setImmediate();
+    assert.match(document.querySelector('.editor-sync-status').textContent, /Use Save to reconcile your edits/);
+
+    const mode = byId('review-mode');
+    assert.equal(mode.disabled, false);
+    change(fixture, mode, 'viewing');
+    await setImmediate();
+    assert.equal(mode.value, 'editing');
+    assert.deepEqual(saves, []);
+
+    byId('add-comment').click();
+    draftText(fixture, 'Check this paragraph');
+    await submitReview(fixture);
+    assert.deepEqual(saves, []);
+    assert.equal(byId('review-text').value, 'Check this paragraph');
+    assert.equal(byId('review-form').hidden, false);
+    assert.equal(editor.firstElementChild.textContent, 'First!');
+
+    byId('review-cancel').click();
+    const save = byId('save');
+    assert.equal(save.disabled, false);
+    save.click();
+    await setImmediate();
+    assert.deepEqual(saves.map(({ body }) => body.version), [mergeable.version, remote.version]);
+    assert.equal(editor.firstElementChild.textContent, 'First!');
+    assert.equal(editor.lastElementChild.textContent, 'Remote second');
+    assert.equal(status(), 'saved');
+});
+
+for (const delay of ['409 response', 'reconciliation GET']) {
+    test(`Word holds an offline draft after a delayed autosave ${delay}`, async t => {
+        const pending = Promise.withResolvers();
+        const delayedRead = delay === 'reconciliation GET';
+        const third = paragraph(2, [run('Third', 0)]);
+        const data = { ...mergeable, presenceScope: collaborative.presenceScope, paragraphs: [...mergeable.paragraphs, third] };
+        const fresh = { ...data, version: remote.version, csrfToken: remote.csrfToken,
+            paragraphs: [...data.paragraphs.slice(0, 2), paragraph(2, [run('Peer third', 0)])] };
+        const fixture = await openWord(t, {
+            data,
+            fresh: delayedRead ? () => pending.promise : fresh,
+            beforeSave: number => {
+                if (number === 1 && !delayedRead) return pending.promise;
+                if (number <= 2) return conflictResponse();
+            },
+        });
+        const { editor, byId, document, reads, saves, status } = fixture;
+        const readCount = delayedRead ? 2 : 1;
+        const save = byId('save');
+        const syncStatus = document.querySelector('.editor-sync-status');
+        const localParagraphs = [paragraph(0, [run('First!', 0)]), paragraph(1, [run('Second?', 0)])];
+
+        await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+        await fixture.advance(1500);
+        const autosave = {
+            token: data.csrfToken,
+            body: { version: data.version, paragraphs: [localParagraphs[0], data.paragraphs[1], third] },
+        };
+        assert.deepEqual(saves, [autosave]);
+        assert.equal(reads.length, readCount);
+        assert.equal(status(), 'saving');
+
+        fixture.connection(false);
+        await typeText(fixture, textNode(fixture, editor, 'Second'), 6, '?');
+        fixture.connection(true, fresh.version);
+        await setImmediate();
+        assert.match(syncStatus.textContent, /Use Save to reconcile your edits/);
+        assert.equal(reads.length, readCount);
+        assert.deepEqual(saves, [autosave]);
+
+        pending.resolve(delayedRead ? fresh : conflictResponse());
+        await setImmediate();
+        await fixture.advance(1500);
+
+        assert.deepEqual(saves, [autosave]);
+        assert.equal(reads.length, readCount);
+        assert.equal(editor.textContent, 'First!Second?Third');
+        assert.equal(status(), 'dirty');
+        assert.match(syncStatus.textContent, /Use Save to reconcile your edits/);
+        assert.equal(save.disabled, false);
+
+        save.click();
+        await setImmediate();
+
+        assert.deepEqual(saves, [autosave, {
+            token: data.csrfToken,
+            body: { version: data.version, paragraphs: [...localParagraphs, third] },
+        }, {
+            token: fresh.csrfToken,
+            body: { version: fresh.version, paragraphs: [...localParagraphs, fresh.paragraphs[2]] },
+        }]);
+        assert.equal(reads.length, readCount + 1);
+        assert.equal(editor.textContent, 'First!Second?Peer third');
+        assert.equal(status(), 'saved');
+        assert.doesNotMatch(syncStatus.textContent, /Use Save to reconcile your edits/);
     });
 }
 

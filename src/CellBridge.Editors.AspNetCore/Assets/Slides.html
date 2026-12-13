@@ -6,6 +6,7 @@
     <title>Presentation · CellBridge</title>
     <link rel="icon" href="{{assets}}/cellbridge-icon.png" type="image/png">
     <link rel="stylesheet" href="{{assets}}/slides.css">
+    <link rel="stylesheet" href="{{assets}}/editor-presence.css">
     <script src="{{assets}}/editor-session.js"></script>
     <script src="{{assets}}/slides.js" defer></script>
 </head>
@@ -23,6 +24,13 @@
             <h1 id="document-name">Presentation</h1>
             <span id="save-status" role="status" data-state="loading">Loading…</span>
         </div>
+        <details class="editor-presence" hidden>
+            <summary aria-label="Also here"><span class="editor-presence-avatars" aria-hidden="true"></span></summary>
+            <div class="editor-presence-list" tabindex="0">
+                <h2>Also here</h2>
+                <ul></ul>
+            </div>
+        </details>
         <button id="present" type="button" aria-label="Present" title="Present from this slide" disabled>
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 4h20M4 4v13h16V4m-8 13v4m-4 0h8M10 8l5 2.5-5 2.5z"/></svg>
             <span>Present</span>
@@ -32,6 +40,7 @@
             Save
         </button>
     </header>
+    <p class="editor-sync-status" role="status"></p>
     <div class="tools" role="group" aria-label="Slide tools">
         <div class="tool-group" role="group" aria-label="History">
             <button type="button" id="undo" aria-label="Undo" title="Undo (Ctrl or Cmd + Z)" aria-keyshortcuts="Control+z Meta+z" disabled>

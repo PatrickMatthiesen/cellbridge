@@ -40,8 +40,9 @@
             this.#endpoint = endpoint.href;
         }
 
-        async read() {
-            return this.#request();
+        /** @param {AbortSignal} [signal] */
+        async read(signal) {
+            return this.#request(undefined, signal);
         }
 
         /** @param {string} version @param {readonly WorkbookChange[]} changes @param {string} csrfToken */
@@ -51,9 +52,10 @@
 
         /**
          * @param {{ version: string, changes: readonly WorkbookChange[], csrfToken: string }} [edit]
+         * @param {AbortSignal} [signal]
          * @returns {Promise<WorkbookView>}
          */
-        async #request(edit) {
+        async #request(edit, signal) {
             let response;
             try {
                 const headers = new Headers({ Accept: 'application/json' });
@@ -71,7 +73,8 @@
                     cache: 'no-store',
                     redirect: 'manual',
                     headers,
-                    body
+                    body,
+                    signal
                 });
             } catch {
                 throw workbookError(0, 'Could not complete the workbook request.');
@@ -94,7 +97,8 @@
             }
 
             if (typeof data?.name !== 'string' || typeof data.version !== 'string' ||
-                typeof data.canEdit !== 'boolean' || typeof data.csrfToken !== 'string' ||
+                typeof data.canWrite !== 'boolean' || typeof data.canEdit !== 'boolean' || typeof data.csrfToken !== 'string' ||
+                (data.presenceScope != null && typeof data.presenceScope !== 'string') ||
                 !Array.isArray(data.sheets) || !data.sheets.every(sheet =>
                     typeof sheet?.name === 'string' && Array.isArray(sheet.cells) && sheet.cells.every(cell =>
                         typeof cell?.address === 'string' && typeof cell.value === 'string' &&

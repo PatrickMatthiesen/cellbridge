@@ -248,6 +248,7 @@ function validRun(run) {
 function parseResponse(data) {
     if (!data || typeof data.name !== 'string' || typeof data.canEdit !== 'boolean' ||
         typeof data.csrfToken !== 'string' || (typeof data.version !== 'string' && !Number.isSafeInteger(data.version)) ||
+        (data.presenceScope != null && typeof data.presenceScope !== 'string') ||
         !Array.isArray(data.paragraphs)) {
         throw new Error('The server returned an invalid document.');
     }
@@ -1022,12 +1023,12 @@ function mapSavedSources(snapshot, paragraphs) {
     return { blocks, runs };
 }
 
-async function post(change, revision = savedRevision) {
+async function post(writer, change, revision = savedRevision) {
     const body = JSON.stringify({ version: revision.version, ...change });
     if (new TextEncoder().encode(body).length > MAX_REQUEST_BYTES) {
         throw new Error('This document exceeds the 2 MiB browser save limit.');
     }
-    return session.post(() => request({
+    return writer.post(() => request({
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CellBridge-CSRF': revision.csrfToken },
         body,
@@ -1108,10 +1109,12 @@ function canReconcileSave(snapshot) {
     return view.state.doc === snapshot && !view.composing && !draft && !reviewing && mode === 'editing';
 }
 
-async function reconcileSave(snapshot, paragraphs) {
+async function reconcileSave(attempt, snapshot, paragraphs) {
+    attempt.checkSavePermission();
     const base = savedRevision;
     if (typeof base.mergeScope !== 'string' || !base.mergeScope.trim() || !canReconcileSave(snapshot)) return null;
-    const fresh = await request();
+    const fresh = await request().catch(() => null);
+    attempt.checkSavePermission();
     if (!canReconcileSave(snapshot) || !sameMergeAuthority(base, fresh) || fresh.version === base.version ||
         fresh.version === '') return null;
     const merged = mergeParagraphs(snapshot, paragraphs, base, fresh);
@@ -1121,7 +1124,7 @@ async function reconcileSave(snapshot, paragraphs) {
     // the editor state without discarding a newer edit or composition.
     reconciling = true;
     updateReviewControls();
-    const saved = await post({ paragraphs: merged }, fresh);
+    const saved = await post(attempt, { paragraphs: merged }, fresh);
     if (!canReconcileSave(snapshot) || !sameMergeAuthority(fresh, saved) ||
         saved.paragraphs.length !== merged.length ||
         merged.some((paragraph, index) => !sameParagraphShape(paragraph, saved.paragraphs[index]) ||
@@ -1129,17 +1132,138 @@ async function reconcileSave(snapshot, paragraphs) {
     return saved;
 }
 
-function replaceSavedDocument(paragraphs) {
+function replaceSavedDocument(paragraphs, select) {
     const query = searchKey.getState(view.state).query;
     sourceByKey.clear();
     sourceRuns.clear();
     baseline = makeDocument(paragraphs);
     // Undo must not restore paragraphs from before a server-side change.
-    view.updateState(EditorState.create({ doc: baseline, plugins: view.state.plugins }));
+    view.updateState(EditorState.create({ doc: baseline, plugins: view.state.plugins, selection: select?.(baseline) }));
     if (query) dispatchSearch({ query }, false);
 }
 
-async function save(automatic) {
+function refreshPosition(doc, $pos) {
+    let index = Math.min($pos.index(0), doc.childCount);
+    if ($pos.parent.isTextblock) {
+        const text = $pos.parent.textContent;
+        const block = doc.maybeChild(index);
+        if (!block?.isTextblock || block.textContent !== text) {
+            // An unchanged paragraph can move when a peer inserts or removes an earlier block.
+            const matches = doc.children.filter(block => block.isTextblock && block.textContent === text);
+            if (matches.length === 1 &&
+                $pos.doc.children.filter(block => block.isTextblock && block.textContent === text).length === 1) {
+                index = doc.children.indexOf(matches[0]);
+            }
+        }
+    }
+    const start = doc.resolve(0).posAtIndex(index);
+    const block = doc.maybeChild(index);
+    const offset = $pos.depth && block?.isTextblock ? 1 + Math.min($pos.parentOffset, block.content.size) : 0;
+    return doc.resolve(start + offset);
+}
+
+function nativeProtectedSelection() {
+    const selection = document.getSelection();
+    if (selection?.rangeCount !== 1 || selection.isCollapsed) return null;
+    const { anchorNode, focusNode } = selection;
+    const element = anchorNode.nodeType === Node.ELEMENT_NODE ? anchorNode : anchorNode.parentElement;
+    const dom = element?.closest('[contenteditable="false"]');
+    if (dom?.parentNode !== view.dom || !dom.contains(focusNode)) return null;
+    const pos = view.posAtDOM(dom, 0);
+    const block = view.state.doc.nodeAt(pos);
+    return block?.type === schema.nodes.protected ? { selection, dom, block } : null;
+}
+
+function uniqueProtectedPosition(doc, original) {
+    // Source indexes can shift when a peer inserts or removes a paragraph.
+    const text = blockText(original);
+    let position = null;
+    let matches = 0;
+    doc.forEach((block, pos) => {
+        if (block.type === schema.nodes.protected && block.attrs.reason === original.attrs.reason &&
+            blockText(block) === text) {
+            position = pos;
+            matches++;
+        }
+    });
+    return matches === 1 ? position : null;
+}
+
+function captureProtectedSelection() {
+    const native = nativeProtectedSelection();
+    if (!native) return null;
+    const { selection, dom, block } = native;
+    const range = document.createRange();
+    range.selectNodeContents(dom);
+    range.setEnd(selection.anchorNode, selection.anchorOffset);
+    const anchor = range.toString().length;
+    range.setEnd(selection.focusNode, selection.focusOffset);
+    return {
+        block, dom, text: dom.textContent, anchor, focus: range.toString().length,
+        unique: uniqueProtectedPosition(view.state.doc, block) !== null,
+    };
+}
+
+function previewTextPosition(dom, offset) {
+    const walker = document.createTreeWalker(dom, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (offset <= node.length) return [node, offset];
+        offset -= node.length;
+    }
+    return null;
+}
+
+function refreshedProtectedPreview(saved) {
+    if (!saved?.unique) return null;
+    const pos = uniqueProtectedPosition(view.state.doc, saved.block);
+    const dom = pos === null ? null : view.nodeDOM(pos);
+    return dom?.textContent === saved.text ? dom : null;
+}
+
+function installPeerRevision(data) {
+    const { selection } = view.state;
+    const protectedSelection = captureProtectedSelection();
+    const focused = document.activeElement;
+    const scroll = [document.scrollingElement ?? document.documentElement, controls.outline, byId('review-content')]
+        .map(element => ({ element, top: element.scrollTop, left: element.scrollLeft }));
+    const focusFallback = review.items.contains(focused) ? byId('review-heading')
+        : controls.outlineItems.contains(focused) ? controls.outline.querySelector('summary')
+        : view.dom.contains(focused) || controls.tools.contains(focused) ? view.dom : null;
+
+    useRevision(data);
+    replaceSavedDocument(data.paragraphs, doc => {
+        const head = refreshPosition(doc, selection.$head);
+        if (protectedSelection) return Selection.near(head);
+        if (selection instanceof TextSelection) {
+            return TextSelection.between(selection.empty ? head : refreshPosition(doc, selection.$anchor), head);
+        }
+        const saved = selection.toJSON();
+        return saved.type === 'all' ? Selection.fromJSON(doc, saved) : Selection.near(head);
+    });
+    autosaved = false;
+    saveFailure = null;
+    showNotice();
+    updateDocumentDetails();
+    updateReviewControls();
+    const preview = refreshedProtectedPreview(protectedSelection);
+    if (preview?.tabIndex >= 0 && (focused === protectedSelection.dom || focused === view.dom)) {
+        preview.focus({ preventScroll: true });
+    } else if (document.activeElement !== focused) focusFallback?.focus({ preventScroll: true });
+    if (preview) {
+        const anchor = previewTextPosition(preview, protectedSelection.anchor);
+        const focus = previewTextPosition(preview, protectedSelection.focus);
+        if (anchor && focus) document.getSelection().setBaseAndExtent(...anchor, ...focus);
+    } else if (protectedSelection && !view.state.selection.empty) {
+        // A document with only protected blocks has no editable caret position.
+        document.getSelection().removeAllRanges();
+    }
+    for (const { element, top, left } of scroll) {
+        if (element.scrollTop !== top) element.scrollTop = top;
+        if (element.scrollLeft !== left) element.scrollLeft = left;
+    }
+}
+
+async function save(automatic, attempt) {
     // A review command freezes input while the session saves outstanding edits.
     if (!allowEditing || !dirty() || saving || writeBlocked() || (automatic && saveFailure)) return false;
     const snapshot = view.state.doc;
@@ -1149,10 +1273,12 @@ async function save(automatic) {
     updateSaveStatus();
     try {
         const paragraphs = serialize(snapshot);
-        const data = await post({ paragraphs }).catch(async error => {
+        const data = await post(attempt, { paragraphs }).catch(async error => {
             if (error.status !== 409) throw error;
-            // Any failed reconciliation leaves the original stale draft blocked.
-            const reconciled = await reconcileSave(snapshot, paragraphs).catch(() => null);
+            const reconciled = await reconcileSave(attempt, snapshot, paragraphs).catch(reconcileError => {
+                if (session.isSaveUnavailable(reconcileError)) throw reconcileError;
+                return null;
+            });
             if (!reconciled) throw error;
             return reconciled;
         });
@@ -1173,6 +1299,7 @@ async function save(automatic) {
         if (dirty()) session.changed();
         return true;
     } catch (error) {
+        if (session.isSaveUnavailable(error)) return false;
         const conflict = error.status === 409;
         saveFailure = { conflict };
         let message = error.status === 423 ? 'The document is locked. Close any active Word session and try saving again.' : error.message;
@@ -1467,7 +1594,7 @@ async function submitReview(key, change) {
         if (dirty() || source == null || !reviewBlock(key) || !canReview) {
             throw new Error('The paragraph changed. Check your edits before submitting.');
         }
-        const data = await post({ review: { ...change, source } });
+        const data = await post(session, { review: { ...change, source } });
         if (draft) clearDraft();
         useRevision(data);
         replaceSavedDocument(data.paragraphs);
@@ -1604,6 +1731,8 @@ function mountEditor(doc) {
         },
         handlePaste: pasteContent,
         handleDOMEvents: {
+            // ProseMirror cannot represent text positions inside a protected block.
+            copy: () => Boolean(nativeProtectedSelection()),
             drop: (_, event) => { event.preventDefault(); return true; },
             beforeinput(editor, event) {
                 if (!canEdit || !event.cancelable || event.isComposing || editor.composing) return false;
@@ -1633,7 +1762,7 @@ function mountEditor(doc) {
 }
 
 async function load() {
-    if (loading) return;
+    if (loading || view) return;
     loading = true;
     setStatus('loading', 'Loading…');
     showNotice();
@@ -1650,6 +1779,15 @@ async function load() {
         updateToolbar();
         updateFindControls();
         updateSaveStatus();
+        if (data.presenceScope) {
+            session.collaborate({
+                snapshot: () => savedRevision,
+                busy: () => Boolean(draft || saving || reviewing || reconciling || writeBlocked() ||
+                    view.composing || view.dragging || (canEdit && view.state.storedMarks) || !styleList.hidden),
+                load: signal => request({ signal }),
+                install: installPeerRevision,
+            });
+        }
     } catch (error) {
         controls.workspace.hidden = true;
         setStatus('error', 'Could not open');
@@ -1797,7 +1935,7 @@ controls.editor.addEventListener('mousedown', event => {
     view.dispatch(view.state.tr.setSelection(selection));
     view.focus();
 }, { capture: true });
-controls.save.addEventListener('click', () => { view.focus(); void session.flush(); });
+controls.save.addEventListener('click', () => { view.focus(); void session.flush({ explicit: true }); });
 controls.retry.addEventListener('click', load);
 controls.copy.addEventListener('click', async () => {
     const lines = [];
@@ -1822,7 +1960,7 @@ document.addEventListener('keydown', event => {
     } else if (shortcut && key === 's') {
         event.preventDefault();
         if (draft) focusDraft();
-        else if (canEdit) void session.flush();
+        else if (canEdit) void session.flush({ explicit: true });
     } else if (key === 'escape' && review.panel.contains(event.target) && !draft) {
         event.preventDefault();
         review.close.click();

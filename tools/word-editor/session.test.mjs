@@ -34,7 +34,7 @@ function openSession(t, {
     href = '/library',
     referrer = '',
     previous,
-    onSave = attempt => attempt.commit(),
+    onSave = ({ post, commit }) => post(commit),
 } = {}) {
     t.mock.timers.enable({ apis: ['setTimeout'] });
 
@@ -53,6 +53,7 @@ function openSession(t, {
                 return { committed: Promise.resolve() };
             },
         } : undefined,
+        navigator: { onLine: true },
         setTimeout,
         clearTimeout,
     });
@@ -60,6 +61,7 @@ function openSession(t, {
         baseURI: url,
         referrer,
         querySelector(selector) {
+            if (selector === '.editor-sync-status') return null;
             assert.equal(selector, 'a.library-link');
             return link;
         },
@@ -71,17 +73,23 @@ function openSession(t, {
     let persisted = value;
     const session = window.CellBridgeSession({
         dirty: () => value !== persisted,
-        async save(automatic) {
+        async save(automatic, attempt) {
             const snapshot = value;
             saved.push({ automatic, value: snapshot });
-            return onSave({ automatic, post: session.post, commit: () => { persisted = snapshot; } });
+            return onSave({ automatic, post: attempt.post, commit: () => { persisted = snapshot; } });
         },
     });
 
     return {
         document, link, window, saved, navigated,
         flush: session.flush,
+        post: session.post,
+        isSaveUnavailable: session.isSaveUnavailable,
         get recoveryMessage() { return session.recoveryMessage; },
+        connection(connected) {
+            window.navigator.onLine = connected;
+            window.dispatchEvent(new Event(connected ? 'online' : 'offline'));
+        },
         edit(text, notify = true) {
             value = text;
             if (notify) session.changed();
@@ -130,13 +138,42 @@ test('autosave debounces edits and cancels when undo restores the saved version'
     assert.equal(session.warnsBeforeUnload(), false);
 });
 
+test('going offline before dispatch defers autosave and stops Save and Back until reconnect', async t => {
+    const session = openSession(t);
+    session.edit('before disconnect');
+    session.hide();
+    session.connection(false);
+    await session.advance(1500);
+    assert.deepEqual(session.saved, []);
+
+    session.edit('offline draft');
+    await session.advance(15000);
+    assert.equal(await session.flush(), false);
+    session.click();
+    await assert.rejects(session.post(() => assert.fail('Unexpected POST')), /offline/i);
+    assert.deepEqual(session.navigated, []);
+    assert.deepEqual(session.saved, []);
+    assert.equal(session.recoveryMessage, '');
+    assert.equal(session.warnsBeforeUnload(), true);
+
+    session.connection(true);
+    await session.advance(1499);
+    assert.deepEqual(session.saved, []);
+    await session.advance(1);
+    assert.deepEqual(session.saved, [{ automatic: true, value: 'offline draft' }]);
+    assert.equal(session.warnsBeforeUnload(), false);
+    session.click();
+    await setImmediate();
+    assert.deepEqual(session.navigated, ['https://cellbridge.test/library']);
+});
+
 test('changes during an autosave keep their debounce and save serially', async t => {
     const first = deferred();
     const second = deferred();
     const requests = [first, second];
     const session = openSession(t, {
-        async onSave({ commit }) {
-            await requests.shift().promise;
+        async onSave({ post, commit }) {
+            await post(() => requests.shift().promise);
             commit();
         },
     });
@@ -167,8 +204,8 @@ test('changes during an autosave keep their debounce and save serially', async t
 test('manual flush shares requests and saves changes that arrived during autosave', async t => {
     const first = deferred();
     const session = openSession(t, {
-        async onSave({ automatic, commit }) {
-            if (automatic) await first.promise;
+        async onSave({ automatic, post, commit }) {
+            await post(() => automatic ? first.promise : undefined);
             commit();
         },
     });
@@ -190,10 +227,42 @@ test('manual flush shares requests and saves changes that arrived during autosav
     assert.equal(session.saved.length, 2);
 });
 
+test('a settled save attempt cannot POST while idle or during the next attempt', async t => {
+    const proceed = deferred();
+    const posts = [];
+    const writes = [];
+    const session = openSession(t, {
+        async onSave({ post, commit }) {
+            const number = posts.push(post);
+            if (number === 2) await proceed.promise;
+            await post(() => writes.push(number));
+            commit();
+        },
+    });
+    session.edit('first draft');
+    assert.equal(await session.flush({ explicit: true }), true);
+    const [expiredPost] = posts;
+    await assert.rejects(expiredPost(() => writes.push('Idle write')), session.isSaveUnavailable);
+    assert.deepEqual(writes, [1]);
+    assert.equal(session.recoveryMessage, '');
+
+    session.edit('second draft');
+    const saving = session.flush({ explicit: true });
+    await setImmediate();
+    assert.equal(posts.length, 2);
+    await assert.rejects(expiredPost(() => writes.push('Overlapping write')), session.isSaveUnavailable);
+    assert.deepEqual(writes, [1]);
+    assert.equal(session.recoveryMessage, '');
+
+    proceed.resolve();
+    assert.equal(await saving, true);
+    assert.deepEqual(writes, [1, 2]);
+});
+
 test('a void save that leaves edits dirty requires a new edit or a manual retry', async t => {
     const session = openSession(t, {
-        onSave({ automatic, commit }) {
-            if (!automatic) commit();
+        onSave({ automatic, post, commit }) {
+            if (!automatic) return post(commit);
         },
     });
     session.edit('unsaved');
@@ -209,8 +278,8 @@ test('a void save that leaves edits dirty requires a new edit or a manual retry'
 test('hiding the page attempts an early save and leaves the unload guard until it completes', async t => {
     const pending = deferred();
     const session = openSession(t, {
-        async onSave({ commit }) {
-            await pending.promise;
+        async onSave({ post, commit }) {
+            await post(() => pending.promise);
             commit();
         },
     });
@@ -245,8 +314,8 @@ test('Back checks the active draft and traverses proven opener history after it 
     const session = openSession(t, {
         referrer: openerUrl,
         previous: openerUrl + '#selected-file',
-        async onSave({ commit }) {
-            await pending.promise;
+        async onSave({ post, commit }) {
+            await post(() => pending.promise);
             commit();
         },
     });
@@ -274,9 +343,8 @@ test('Back saves an edit committed by a later click handler', async t => {
 test('Back stays on the page after the in-flight save fails and can be retried', async t => {
     const pending = deferred();
     const session = openSession(t, {
-        async onSave({ automatic, commit }) {
-            if (automatic) return pending.promise;
-            commit();
+        onSave({ automatic, post, commit }) {
+            return post(() => automatic ? pending.promise : commit());
         },
     });
     session.edit('autosave');
@@ -331,11 +399,13 @@ test('uncertain POST outcomes block queued autosaves, manual saves, and Back', a
             await session.advance(1500);
             session.edit('newer local edit');
             await session.advance(1500);
+            session.connection(false);
             pending.resolve();
             await setImmediate();
             assert.match(session.recoveryMessage, /Copy your edits, then reopen/);
             assert.equal(session.warnsBeforeUnload(), true);
 
+            session.connection(true);
             session.edit('another local edit');
             session.hide();
             await session.advance(1500);

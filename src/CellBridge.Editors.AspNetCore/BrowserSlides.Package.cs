@@ -143,6 +143,19 @@ internal static partial class BrowserSlides
 
         private XElement? ShapeProperties(XElement element) => element.Element(P + "nvSpPr")?.Element(P + "cNvPr");
 
+        private int? BrowserPlaceholderRole(XElement shape)
+        {
+            if (!IsOn((string?)shape.Element(P + "nvSpPr")?.Element(P + "cNvSpPr")?.Attribute("txBox")))
+                return null;
+
+            return (string?)ShapeProperties(shape)?.Attribute("name") switch
+            {
+                TitleName => Title,
+                BodyName => Body,
+                _ => null
+            };
+        }
+
         private Slide IndexSlide(uint slideId, string path, XElement tree, LayoutReference? layout)
         {
             var slide = new Slide(slideId, path, tree, layout);
@@ -154,18 +167,12 @@ internal static partial class BrowserSlides
             }
             foreach (var shape in tree.Elements(P + "sp"))
             {
-                var properties = ShapeProperties(shape);
-                var id = Id(properties);
+                var id = Id(ShapeProperties(shape));
                 if (id is 0 or > int.MaxValue || slide.AmbiguousIds.Contains(id))
                     continue;
                 slide.Shapes.Add(id, shape);
-                if (IsOn((string?)shape.Element(P + "nvSpPr")?.Element(P + "cNvSpPr")?.Attribute("txBox")))
-                {
-                    if ((string?)properties?.Attribute("name") == TitleName)
-                        slide.BrowserPlaceholders.Add(Title);
-                    if ((string?)properties?.Attribute("name") == BodyName)
-                        slide.BrowserPlaceholders.Add(Body);
-                }
+                if (BrowserPlaceholderRole(shape) is { } role)
+                    slide.BrowserPlaceholders.Add(role);
             }
             return slide;
         }
