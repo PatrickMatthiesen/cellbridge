@@ -144,6 +144,24 @@
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5.5 17 6-14h1l6 14m-10.8-5h8.6"/></svg>
                     <input type="color" id="text-color" aria-label="Text color" value="#000000" disabled>
                 </label>
+                <button id="text-highlight" type="button" role="combobox" aria-label="Text highlight color" title="Text highlight color"
+                        aria-expanded="false" aria-haspopup="listbox" aria-controls="highlight-options" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24">
+                        <path d="m9 13 8-10 4 3-8 10-4-3Zm0 0-3 2-1 4 4-1 4-2"/>
+                        <path class="highlight-stripe" d="M3 22h18"/>
+                    </svg>
+                </button>
+                <div id="highlight-options" class="toolbar-popup" role="listbox" aria-label="Text highlight color" hidden>
+                    <div id="highlight-yellow" class="highlight-swatch" role="option" data-highlight="yellow" aria-label="Yellow" title="Yellow" aria-selected="false"></div>
+                    <div id="highlight-green" class="highlight-swatch" role="option" data-highlight="green" aria-label="Green" title="Green" aria-selected="false"></div>
+                    <div id="highlight-cyan" class="highlight-swatch" role="option" data-highlight="cyan" aria-label="Cyan" title="Cyan" aria-selected="false"></div>
+                    <div id="highlight-magenta" class="highlight-swatch" role="option" data-highlight="magenta" aria-label="Magenta" title="Magenta" aria-selected="false"></div>
+                    <div id="highlight-red" class="highlight-swatch" role="option" data-highlight="red" aria-label="Red" title="Red" aria-selected="false"></div>
+                    <div id="highlight-blue" class="highlight-swatch" role="option" data-highlight="blue" aria-label="Blue" title="Blue" aria-selected="false"></div>
+                    <div id="highlight-dark-yellow" class="highlight-swatch" role="option" data-highlight="darkYellow" aria-label="Dark yellow" title="Dark yellow" aria-selected="false"></div>
+                    <div id="highlight-light-gray" class="highlight-swatch" role="option" data-highlight="lightGray" aria-label="Light gray" title="Light gray" aria-selected="false"></div>
+                    <div id="highlight-none" role="option" data-highlight="none" aria-selected="true">No color</div>
+                </div>
                 <button type="button" id="clear-format" title="Clear formatting" aria-label="Clear formatting" disabled>
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4h15m-7.5 0L7 20m-3 0h6m4-6 6 6m0-6-6 6"/></svg>
                 </button>
@@ -156,7 +174,7 @@
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 5h11M10 12h11M10 19h11"/><path stroke-width="1.5" d="M2.5 4 5 2.5v6M3 8.5h4M2.5 15a2.1 2.1 0 0 1 4.2 0c0 1.9-2.8 3.1-4.2 5.5H7"/></svg>
                 </button>
             </div>
-            <div class="tool-group" role="group" aria-label="Paragraph alignment">
+            <div class="tool-group" role="group" aria-label="Paragraph alignment and spacing">
                 <button data-align="left" type="button" aria-label="Align left" aria-pressed="false" title="Align left" disabled>
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 10h11M3 15h18M3 20h11"/></svg>
                 </button>
@@ -169,6 +187,17 @@
                 <button data-align="justify" type="button" aria-label="Justify" aria-pressed="false" title="Justify" disabled>
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 10h18M3 15h18M3 20h18"/></svg>
                 </button>
+                <button id="line-spacing" type="button" role="combobox" aria-label="Line spacing" title="Line spacing"
+                        aria-expanded="false" aria-haspopup="listbox" aria-controls="spacing-options" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16M3 7l3-3 3 3m-6 10 3 3 3-3M12 5h9m-9 7h9m-9 7h9"/></svg>
+                    <span id="spacing-value">Style</span>
+                </button>
+                <div id="spacing-options" class="toolbar-popup" role="listbox" aria-label="Line spacing" hidden>
+                    <div id="spacing-single" role="option" data-spacing="1" aria-selected="false">1</div>
+                    <div id="spacing-1-15" role="option" data-spacing="1.15" aria-selected="false">1.15</div>
+                    <div id="spacing-one-and-a-half" role="option" data-spacing="1.5" aria-selected="false">1.5</div>
+                    <div id="spacing-double" role="option" data-spacing="2" aria-selected="false">2</div>
+                </div>
             </div>
             <div class="tool-group">
                 <select id="zoom" aria-label="Document zoom" title="Document zoom">

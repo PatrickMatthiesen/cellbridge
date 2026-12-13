@@ -54,6 +54,44 @@
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 5 5 5-5 5m5-5H10a5 5 0 0 0 0 10"/></svg>
                     </button>
                 </div>
+                <div class="tool-group" id="formatting" role="group" aria-label="Cell formatting">
+                    <button class="icon-button" id="bold" type="button" aria-label="Bold" aria-pressed="false" aria-keyshortcuts="Control+b Meta+b" title="Bold (Ctrl or Cmd + B)" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="2.4" d="M7 12h7a4 4 0 0 1 0 8H7V4h6a4 4 0 0 1 0 8"/></svg>
+                    </button>
+                    <button class="icon-button" id="italic" type="button" aria-label="Italic" aria-pressed="false" aria-keyshortcuts="Control+i Meta+i" title="Italic (Ctrl or Cmd + I)" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="2.2" d="M10 4h9m-4.5 0-5 16M5 20h9"/></svg>
+                    </button>
+                    <div class="color-tool" id="font-color-tool">
+                        <button class="icon-button" id="apply-font-color" type="button" aria-label="Apply font color" title="Apply font color" disabled>
+                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 16 6-13 6 13M8 12h8"/><rect class="color-stripe" x="3" y="19" width="18" height="3" rx="1"/></svg>
+                        </button>
+                        <label class="color-picker" title="Choose font color">
+                            <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
+                            <input type="color" id="font-color" aria-label="Choose font color" value="#000000" disabled>
+                        </label>
+                    </div>
+                    <div class="color-tool" id="fill-color-tool">
+                        <button class="icon-button" id="apply-fill-color" type="button" aria-label="Apply fill color" title="Apply fill color" disabled>
+                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m4 10 6-6 7 7-6 6a2 2 0 0 1-3 0L4 13a2 2 0 0 1 0-3Zm0 2h12M9 3l3 3m7 6s2 2 2 3.5a2 2 0 0 1-4 0c0-1.5 2-3.5 2-3.5Z"/><rect class="color-stripe" x="3" y="19" width="18" height="3" rx="1"/></svg>
+                        </button>
+                        <label class="color-picker" title="Choose fill color">
+                            <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
+                            <input type="color" id="fill-color" aria-label="Choose fill color" value="#ffff00" disabled>
+                        </label>
+                    </div>
+                    <button class="icon-button" id="no-fill" type="button" aria-label="No fill" aria-pressed="false" title="No fill" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="m6 18 12-12"/></svg>
+                    </button>
+                    <select id="number-format" aria-label="Number format" title="Number format" disabled>
+                        <option value="general">General</option>
+                        <option value="number">Number</option>
+                        <option value="percent">Percent</option>
+                        <option value="currency">Currency</option>
+                        <option value="date">Date</option>
+                        <option value="mixed" disabled>Mixed</option>
+                        <option value="custom" disabled>Custom</option>
+                    </select>
+                </div>
                 <div class="tool-group" role="group" aria-label="Selection and formulas">
                     <button id="extend" type="button" aria-pressed="false" aria-label="Extend range selection" title="Extend the selection to the next cell you tap" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1" stroke-dasharray="3 3"/><path d="M4 5h6v5H4zM14 14h6v5h-6z"/></svg>Range
@@ -154,6 +192,8 @@
             <p>To select a range, hold Shift and use the arrow keys, or tap Range and then the last cell. Enter an address such as B2:D8 in the name box and press Enter to jump there.</p>
             <p>Fill down copies the top row. Fill right copies the left column. Use $ to keep a row or column fixed in a formula.</p>
             <p>Find searches values and formulas on this sheet. Press Ctrl + H to replace text in editable values.</p>
+            <p>Use Ctrl or Cmd + B or I to toggle bold or italic. Number, Percent and Currency use two decimal places. Currency uses USD. Date uses yyyy-mm-dd.</p>
+            <p>Custom number formats are preserved. The grid shows their raw values. Use Excel to change a custom number format.</p>
             <p class="keyboard-help">Start a formula with =. Use arithmetic, comparisons, SUM, COUNT, AVERAGE, MIN, MAX, IF, ROUND or exact-match VLOOKUP within A1:AZ500. Formulas recalculate on save.</p>
             <code>=VLOOKUP(A2,D2:E20,2,FALSE)</code>
         </aside>

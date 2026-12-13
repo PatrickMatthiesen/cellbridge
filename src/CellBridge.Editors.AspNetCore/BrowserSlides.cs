@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
 using System.Xml;
 using System.Xml.Linq;
 using CellBridge.Client.Excel;
@@ -10,8 +11,20 @@ internal sealed record BrowserDeck(double Width, double Height, BrowserSlide[] S
 internal sealed record BrowserSlide(uint SlideId, BrowserShape[] Shapes, bool HasUnsupportedContent);
 internal sealed record BrowserShape(int Id, double X, double Y, double Width, double Height, double FontSize,
     bool Bold, string? Color, BrowserSlideParagraph[] Paragraphs, int? Role);
-internal sealed record BrowserSlideParagraph(string Text, bool ReadOnly);
-internal sealed record BrowserSlideChange(int Slide, int Shape, int Paragraph, string Text);
+internal sealed record BrowserSlideParagraph(string Text, bool ReadOnly,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideFormat? Format = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Mixed = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FormatFingerprint = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? MixedProperties = null);
+internal sealed record BrowserSlideChange(int Slide, int Shape, int Paragraph, string Text,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideFormat? Format = null);
+internal sealed record BrowserSlideFormat(
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Bold = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Italic = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [property: JsonNumberHandling(JsonNumberHandling.Strict)] double? FontSize = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Color = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Align = null);
 
 internal static partial class BrowserSlides
 {
@@ -140,7 +153,9 @@ internal static partial class BrowserSlides
                     !addresses.Add((change.Slide, change.Shape, change.Paragraph)))
                     throw new InvalidDataException("Send distinct paragraph changes within the browser's text limit.");
 
-                if (change.Shape == 0 && change.Slide == _slides.Count && change.Paragraph == 0 && change.Text.Length == 0)
+                ValidateFormat(change.Format);
+                if (change.Shape == 0 && change.Slide == _slides.Count && change.Paragraph == 0 &&
+                    change.Text.Length == 0 && change.Format is null)
                 {
                     AppendSlide();
                     continue;
@@ -152,7 +167,7 @@ internal static partial class BrowserSlides
                 var slide = _slides[change.Slide];
                 if (change.Shape is Title or Body && change.Paragraph == 0 && HasVirtualShape(slide, change.Shape))
                 {
-                    Materialize(slide, change.Shape, text);
+                    Materialize(slide, change.Shape, text, change.Format);
                     continue;
                 }
 
@@ -163,7 +178,8 @@ internal static partial class BrowserSlides
                     !CanEditBody(shape, body) || !CanEditParagraph(paragraph))
                     throw new InvalidDataException("Choose a slide and an editable paragraph.");
 
-                if (ReplaceText(paragraph, text))
+                var changed = ReplaceText(paragraph, text);
+                if (ApplyFormat(paragraph, change.Format) || changed)
                     MarkChanged(slide.Path);
             }
 
@@ -200,16 +216,23 @@ internal static partial class BrowserSlides
         private BrowserShape VirtualShape(int id)
         {
             var bounds = PlaceholderBounds(id == Title);
-            return new BrowserShape(id, bounds.X, bounds.Y, bounds.Width, bounds.Height, id == Title ? 40 : 24,
-                id == Title, null, [new("", _locked)], id);
+            var size = id == Title ? 40 : 24;
+            var bold = id == Title;
+            return new BrowserShape(id, bounds.X, bounds.Y, bounds.Width, bounds.Height, size,
+                bold, null, [new("", _locked, new(Bold: bold, Italic: false, FontSize: size, Align: "left"))], id);
         }
 
-        private void Materialize(Slide slide, int id, string text)
+        private void Materialize(Slide slide, int id, string text, BrowserSlideFormat? format)
         {
             uint realId = 2;
             while (slide.Ids.Contains(realId))
                 realId++;
             var placeholder = VirtualShape(id);
+            var paragraph = new XElement(A + "p", new XElement(A + "r",
+                new XElement(A + "rPr", new XAttribute("sz", (int)(placeholder.FontSize * 100)),
+                    new XAttribute("b", placeholder.Bold ? "1" : "0")),
+                new XElement(A + "t", text)));
+            ApplyFormat(paragraph, format);
             var shape = new XElement(P + "sp",
                 new XElement(P + "nvSpPr",
                     new XElement(P + "cNvPr", new XAttribute("id", realId), new XAttribute("name", PlaceholderName(id))),
@@ -223,11 +246,7 @@ internal static partial class BrowserSlides
                 new XElement(P + "txBody",
                     new XElement(A + "bodyPr", new XAttribute("lIns", "0"), new XAttribute("tIns", "0"),
                         new XAttribute("rIns", "0"), new XAttribute("bIns", "0")),
-                    new XElement(A + "lstStyle"),
-                    new XElement(A + "p", new XElement(A + "r",
-                        new XElement(A + "rPr", new XAttribute("sz", (int)(placeholder.FontSize * 100)),
-                            new XAttribute("b", placeholder.Bold ? "1" : "0")),
-                        new XElement(A + "t", text)))));
+                    new XElement(A + "lstStyle"), paragraph));
             if (slide.Tree.Element(P + "extLst") is { } extension)
                 extension.AddBeforeSelf(shape);
             else

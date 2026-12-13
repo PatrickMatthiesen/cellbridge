@@ -6,6 +6,7 @@ namespace CellBridge.Client.Word;
 
 internal static partial class WordEditingPackage
 {
+    private const double LineSpacingUnitsPerLine = 240;
     private static readonly string[] RunPropertyOrder =
     [
         "rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline", "shadow",
@@ -21,10 +22,32 @@ internal static partial class WordEditingPackage
             run.Size is double size && !IsFontSize(size) ||
             run.Color is { } color && (color.Length != 7 || color[0] != '#' || !IsRgb(color.AsSpan(1))))
             throw new InvalidDataException("Choose a valid font name, point size, and RGB color.");
+        if (run.Highlight is { } highlight && highlight != "inherit" && !IsHighlight(highlight))
+            throw new InvalidDataException("Choose a supported Word highlight color or clear direct highlighting.");
     }
 
     private static bool IsFontName(string font) => font.Length <= 255 && !string.IsNullOrWhiteSpace(font);
     private static bool IsFontSize(double size) => size is >= 0.5 and <= 1638;
+    private static bool IsHighlight(string? highlight) => highlight is
+        "black" or "blue" or "cyan" or "green" or "magenta" or "red" or "yellow" or "white" or
+        "darkBlue" or "darkCyan" or "darkGreen" or "darkMagenta" or "darkRed" or "darkYellow" or "darkGray" or "lightGray" or "none";
+
+    private static double ToLineSpacingUnits(double multiple) =>
+        Math.Round(multiple * LineSpacingUnitsPerLine, MidpointRounding.AwayFromZero);
+
+    private static void ValidateLineSpacing(WordParagraphProjection paragraph)
+    {
+        var valid = paragraph.LineRule switch
+        {
+            null => paragraph.LineTwips is null && (paragraph.LineSpacing is not double multiple ||
+                ToLineSpacingUnits(multiple) is >= 1 and <= int.MaxValue),
+            "inherit" => paragraph.LineSpacing is null && paragraph.LineTwips is null,
+            "exact" or "atLeast" => paragraph.LineSpacing is null && paragraph.LineTwips is > 0,
+            _ => false
+        };
+        if (!valid)
+            throw new InvalidDataException("Choose inherited line spacing, a positive multiple, or a positive exact or minimum spacing in twips.");
+    }
 
     private static bool IsRgb(ReadOnlySpan<char> value) =>
         value.Length == 6 && uint.TryParse(value, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out _);
@@ -115,6 +138,60 @@ internal static partial class WordEditingPackage
         private string? ReadColor(XElement? properties) =>
             AttributeValue(properties?.Element(W("color"))) is { } color && IsRgb(color) ? "#" + color.ToLowerInvariant() : null;
 
+        private string? ReadHighlight(XElement? properties)
+        {
+            var value = AttributeValue(properties?.Element(W("highlight")));
+            return IsHighlight(value) ? value : null;
+        }
+
+        private (double? Multiple, string? Rule, int? Twips) ReadLineSpacing(XElement? properties)
+        {
+            var spacing = properties?.Element(W("spacing"));
+            if (!int.TryParse((string?)spacing?.Attribute(W("line")), NumberStyles.Integer, CultureInfo.InvariantCulture, out var line) ||
+                line <= 0)
+                return default;
+            return (string?)spacing?.Attribute(W("lineRule")) switch
+            {
+                null or "auto" => (line / LineSpacingUnitsPerLine, null, null),
+                "exact" => (null, "exact", line),
+                "atLeast" => (null, "atLeast", line),
+                _ => default
+            };
+        }
+
+        private bool ClearLineSpacing(XElement? properties)
+        {
+            if (properties?.Element(W("spacing")) is not { } spacing)
+                return false;
+            var line = spacing.Attribute(W("line"));
+            var rule = spacing.Attribute(W("lineRule"));
+            line?.Remove();
+            rule?.Remove();
+            if (!spacing.HasElements && !HasOtherNodes(spacing) && spacing.Attributes().All(attribute => attribute.IsNamespaceDeclaration))
+            {
+                spacing.Remove();
+                return true;
+            }
+            return line is not null || rule is not null;
+        }
+
+        private void WriteLineSpacing(XElement properties, int line, string rule)
+        {
+            if (properties.Element(W("spacing")) is not { } spacing)
+            {
+                spacing = new XElement(W("spacing"));
+                var later = properties.Elements().FirstOrDefault(property => property.Name.Namespace == _word &&
+                    property.Name.LocalName is "ind" or "contextualSpacing" or "mirrorIndents" or "suppressOverlap" or "jc" or
+                        "textDirection" or "textAlignment" or "textboxTightWrap" or "outlineLvl" or "rPr");
+                if (later is null)
+                    properties.Add(spacing);
+                else
+                    later.AddBeforeSelf(spacing);
+            }
+            spacing.SetAttributeValue(W("line"), line.ToString(CultureInfo.InvariantCulture));
+            spacing.SetAttributeValue(W("lineRule"), rule);
+        }
+
         private bool EditRuns(XElement paragraph, WordRunProjection[] original, WordRunProjection[] after)
         {
             var ignoreSource = after.All(run => run.SourceRun is null);
@@ -194,6 +271,8 @@ internal static partial class WordEditingPackage
                     ? ValueElement("sz", Math.Round(points * 2, MidpointRounding.AwayFromZero).ToString(CultureInfo.InvariantCulture)) : null);
             if (run.Color != original?.Color)
                 SetRunProperty(properties, "color", run.Color is { } color ? ValueElement("color", color[1..].ToUpperInvariant()) : null);
+            if (run.Highlight is { } highlight && highlight != original?.Highlight)
+                SetRunProperty(properties, "highlight", highlight == "inherit" ? null : ValueElement("highlight", highlight));
 
             if (properties.Parent is null && properties.HasElements)
                 result.AddFirst(properties);

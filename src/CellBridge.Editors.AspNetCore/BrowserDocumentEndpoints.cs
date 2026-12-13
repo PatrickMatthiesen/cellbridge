@@ -204,7 +204,7 @@ internal static partial class BrowserDocumentEndpoints
         }
         catch (InvalidDataException)
         {
-            var invalid = request.Changes!.FirstOrDefault(change => change.Formula &&
+            var invalid = request.Changes!.FirstOrDefault(change => !change.FormatOnly && change.Formula &&
                 (!change.Value.StartsWith('=') || !BrowserFormula.IsSupported(change.Value)));
             if (invalid is null) throw;
             throw new UnsupportedFormulaException(invalid);

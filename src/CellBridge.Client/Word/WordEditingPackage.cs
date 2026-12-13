@@ -9,9 +9,10 @@ using DocumentFormat.OpenXml.Packaging;
 namespace CellBridge.Client.Word;
 
 internal sealed record WordParagraphProjection(int? Source, string Style, string Align, WordRunProjection[] Runs, bool ReadOnly = false,
-    string? List = null, WordProjectionRestriction? Restriction = null);
+    string? List = null, WordProjectionRestriction? Restriction = null, double? LineSpacing = null,
+    string? LineRule = null, int? LineTwips = null);
 internal sealed record WordRunProjection(string Text, bool Bold = false, bool Italic = false, bool Underline = false, bool Strike = false,
-    string? Font = null, double? Size = null, string? Color = null, int? SourceRun = null);
+    string? Font = null, double? Size = null, string? Color = null, int? SourceRun = null, string? Highlight = null);
 internal enum WordProjectionRestriction { Table, UnsupportedRevisions, UnsupportedContent, TrackedChanges, Comments }
 
 internal static partial class WordEditingPackage
@@ -527,7 +528,9 @@ internal static partial class WordEditingPackage
                 if (runs.Count > MaxRuns)
                     throw new InvalidDataException("The document exceeds the browser's formatting limit.");
             }
-            return new WordParagraphProjection(index, ReadStyleKind(id ?? _defaultStyleId), align, runs.ToArray(), _locked, list);
+            var spacing = ReadLineSpacing(properties);
+            return new WordParagraphProjection(index, ReadStyleKind(id ?? _defaultStyleId), align, runs.ToArray(), _locked, list,
+                LineSpacing: spacing.Multiple, LineRule: spacing.Rule, LineTwips: spacing.Twips);
         }
 
         private WordRunProjection? ReadRun(XElement element, int index)
@@ -566,7 +569,7 @@ internal static partial class WordEditingPackage
             var underline = AttributeValue(properties?.Element(W("u")));
             return new WordRunProjection(NormalizeLineBreaks(text.ToString()), RunToggle("b"), RunToggle("i"),
                 underline is not null and not "none", RunToggle("strike") || RunToggle("dstrike"),
-                ReadFont(properties), ReadSize(properties), ReadColor(properties), index);
+                ReadFont(properties), ReadSize(properties), ReadColor(properties), index, ReadHighlight(properties));
 
             bool RunToggle(string name) => properties?.Element(W(name)) is { } property && IsOn(AttributeValue(property));
         }
@@ -714,6 +717,7 @@ internal static partial class WordEditingPackage
                 if (paragraph?.Runs is null || !IsStyle(paragraph.Style) || paragraph.List is not (null or "bullet" or "ordered") ||
                     paragraph.Align is not ("left" or "center" or "right" or "justify"))
                     throw new InvalidDataException("Choose a supported paragraph style and alignment.");
+                ValidateLineSpacing(paragraph);
                 foreach (var run in paragraph.Runs)
                 {
                     if (run?.Text is null)
@@ -744,7 +748,12 @@ internal static partial class WordEditingPackage
                     throw new InvalidDataException("Keep the original run indices within their source paragraph.");
                 if (before.ReadOnly != paragraph.ReadOnly || before.ReadOnly &&
                     (before.Style != paragraph.Style || before.Align != paragraph.Align || before.List != paragraph.List ||
-                     !before.Runs.SequenceEqual(paragraph.Runs)))
+                     (paragraph.LineSpacing ?? before.LineSpacing) != before.LineSpacing ||
+                     (paragraph.LineRule ?? before.LineRule) != before.LineRule ||
+                     (paragraph.LineTwips ?? before.LineTwips) != before.LineTwips ||
+                     before.Runs.Length != paragraph.Runs.Length ||
+                     !paragraph.Runs.Select((run, index) => run with { Highlight = run.Highlight ?? before.Runs[index].Highlight })
+                         .SequenceEqual(before.Runs)))
                     throw new InvalidDataException("Keep read-only Word content unchanged.");
                 if (before.ReadOnly)
                 {
@@ -797,10 +806,31 @@ internal static partial class WordEditingPackage
                 changed = true;
             }
 
+            if (paragraph.LineRule == "inherit")
+            {
+                changed |= ClearLineSpacing(properties);
+            }
+            else if (paragraph.LineRule is { } rule && paragraph.LineTwips is int twips &&
+                (rule != before?.LineRule || twips != before?.LineTwips))
+            {
+                WriteLineSpacing(properties ?? AddParagraphProperties(element), twips, rule);
+                changed = true;
+            }
+            else if (paragraph.LineSpacing is double multiple)
+            {
+                var line = (int)ToLineSpacingUnits(multiple);
+                if (line / LineSpacingUnitsPerLine != before?.LineSpacing)
+                {
+                    WriteLineSpacing(properties ?? AddParagraphProperties(element), line, "auto");
+                    changed = true;
+                }
+            }
+
             var afterRuns = paragraph.Runs.Select(run => run with
             {
                 Text = NormalizeLineBreaks(run.Text),
-                Color = run.Color?.ToLowerInvariant()
+                Color = run.Color?.ToLowerInvariant(),
+                Highlight = run.Highlight ?? (run.SourceRun is int source ? before?.Runs[source].Highlight : null)
             }).Where(run => run.Text.Length != 0).ToArray();
             return EditRuns(element, before?.Runs ?? [], afterRuns) || changed;
         }

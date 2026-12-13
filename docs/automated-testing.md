@@ -254,6 +254,48 @@ environment variables override the file. These inputs do not select resources.
 Never stop another worktree's AppHost. Finish an active capture with
 `tools/capture/stop.py` before stopping its AppHost.
 
+### Manual browser formatting checks
+
+Start the development AppHost as above and sign in to WebDemo at `/library`.
+Use **New document** to create a blank Word document, Excel workbook and
+PowerPoint presentation with fresh names. Open each with **Edit in browser**.
+
+1. In Word, repeat `This paragraph wraps across several lines.` six times in
+   the first paragraph. Type `Spacing control` in the second paragraph.
+   Select one word with Shift and the arrow keys. Tab to **Text highlight color**,
+   open it with Enter and choose a swatch with the arrow keys and Enter. Confirm
+   focus returns to the editor and only the selected word changes. Reopen the
+   picker and press Escape to check dismissal. Try **No color**, then restore
+   the highlight. Set the first paragraph's **Line spacing** to 2 with the
+   keyboard. Compare its wrapped lines and the unchanged second paragraph.
+2. In Excel, enter `0.25` in A1, `45292` in A2 and `=A1*2` in A3. Save the
+   values. Select A1:A2 with Shift+Down from A1. Use Ctrl+B or Cmd+B and set a
+   contrasting font color and solid fill. Apply **Percent** to A1 and **Date**
+   to A2. Check for `25.00%` and `2024-01-01` in the grid and raw inputs in the
+   formula bar. Check that bold, font color and fill apply to A1:A2 and that
+   A3 still shows `0.5` with `=A1*2` in the formula bar.
+3. In Slides, type `Formatting check` in the title box and `Body text` in the
+   body box. With the cursor in the title, use Ctrl+I or Cmd+I. Set the font
+   size to 48 with Enter, choose a text color and select **Align right**. Check
+   that only the title changes in the editor and **Present**. Press Escape to
+   return.
+4. Repeat a formatting action in each editor at a viewport 390 CSS pixels wide.
+   Check for visible keyboard focus and reachable controls. Scroll the toolbar
+   if needed. Check both Word pickers for clipping and verify that Excel and
+   Slides keep the selection or active paragraph when using the toolbar.
+5. In each editor, choose **Save** and wait for confirmation. Use **Back** and
+   reopen from the library. Check the same formatting and the original text,
+   inputs and formula. To check desktop rendering, open the saved files with
+   the library's Office open buttons on Windows.
+
+For a preservation check, use desktop Office to make a Word file with exact
+line spacing, an Excel file with a custom number format such as `0.0000` and
+a PowerPoint file with a picture and a text paragraph with mixed font sizes.
+[Import the files](demo-library.md#import-existing-files). In the browser, edit
+the Word text, bold the Excel cell and change only the slide paragraph's
+alignment. Save and reopen in desktop Office. Check that the exact spacing,
+custom number format, picture and mixed font sizes remain.
+
 ## Performance measurements
 
 Performance projects live under `benchmark/`. Correctness assertions live under

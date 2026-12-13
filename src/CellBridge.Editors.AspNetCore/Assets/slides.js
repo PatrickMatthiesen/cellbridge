@@ -6,6 +6,20 @@
     const stage = canvas.parentElement;
     const rail = byId('thumbnails');
     const status = byId('save-status');
+    const formatTools = byId('paragraph-tools');
+    const sizeInput = byId('font-size');
+    const colorInput = byId('text-color');
+    const mixedHint = byId('format-mixed');
+    mixedHint.title = 'Formatting applies to the whole paragraph. After a mixed property is changed and saved, Undo cannot restore its original values.';
+    const marks = ['bold', 'italic'].map(byId);
+    const alignments = [...formatTools.querySelectorAll('[data-align]')];
+    const characterFormatKeys = ['bold', 'italic', 'fontSize', 'color'];
+    const formatKeys = [...characterFormatKeys, 'align'];
+    const distributedAlignments = ['dist', 'thaiDist'];
+    const justifiedAlignments = ['just', 'justLow', ...distributedAlignments];
+    const supportedAlignments = ['left', 'center', 'right', ...justifiedAlignments];
+    const defaultColor = '#1D2736';
+    const editableSize = value => value >= 1 && value <= 400;
     const history = [];
     const future = [];
     const changed = new Set();
@@ -21,12 +35,15 @@
     let index = 0;
     let savedCount = 0;
     let savingCount = 0;
+    let savingMixedFormatBarrier;
     let autosaved = false;
     let failure;
     let presenting = false;
     let hideControls;
     let typing;
     let composingField;
+    let activeParagraph;
+    let displayedSize = '';
 
     const dirty = () => changed.size > 0 || (deck?.slides.length ?? 0) > savedCount;
     const session = window.CellBridgeSession({ dirty, save });
@@ -38,7 +55,9 @@
 
     function updateControls() {
         const last = history.at(-1);
-        byId('undo').disabled = !canEdit || !last || (last.append && last.slide < savingCount);
+        const committing = savingCount && (last?.append && last.slide < savingCount ||
+            last?.key === 'fontSize' && !editableSize(last.before) || last === savingMixedFormatBarrier);
+        byId('undo').disabled = !canEdit || !last || Boolean(committing);
         byId('redo').disabled = !canEdit || !future.length;
         byId('new-slide').disabled = !canEdit || deck.slides.length >= 256;
         byId('save').disabled = !canEdit || !dirty() || !!savingCount || !!failure?.conflict || Boolean(session.recoveryMessage);
@@ -61,11 +80,111 @@
 
     function setText(paragraph, text) {
         paragraph.text = text;
-        if (text === paragraph.saved) changed.delete(paragraph);
-        else changed.add(paragraph);
+        trackChange(paragraph);
         previews.get(paragraph).textContent = text;
         const field = fields.get(paragraph);
         if (field) field.parentElement.dataset.text = text;
+    }
+
+    function trackChange(paragraph) {
+        if (paragraph.text !== paragraph.saved || formatKeys.some(key => formatChanged(paragraph, key))) changed.add(paragraph);
+        else changed.delete(paragraph);
+    }
+
+    function formatChanged(paragraph, key) {
+        return paragraph.format[key] !== paragraph.savedFormat[key] || paragraph.forceFormat.has(key);
+    }
+
+    function isMixedProperty(paragraph, key) {
+        return paragraph.mixedProperties?.includes(key) ?? false;
+    }
+
+    function effectiveFormat(shape, format) {
+        return {
+            bold: format?.bold ?? Boolean(shape.bold),
+            italic: format?.italic ?? false,
+            fontSize: format?.fontSize ?? shape.fontSize,
+            color: (format?.color ?? shape.color ?? defaultColor).toUpperCase(),
+            align: format?.align ?? 'left',
+        };
+    }
+
+    function prepareParagraphs(slide) {
+        for (const shape of slide.shapes) {
+            for (const paragraph of shape.paragraphs) {
+                paragraph.saved = paragraph.text;
+                paragraph.savedFormat = effectiveFormat(shape, paragraph.format);
+                paragraph.format = { ...paragraph.savedFormat };
+                paragraph.forceFormat = new Set();
+            }
+        }
+        return slide;
+    }
+
+    function sizeDraft() {
+        return document.activeElement === sizeInput && (sizeInput.validity.badInput || sizeInput.value !== displayedSize);
+    }
+
+    function showSize() {
+        const size = activeParagraph?.format.fontSize;
+        const editable = editableSize(size);
+        sizeInput.value = editable ? size : '';
+        if (size != null && !editable) sizeInput.title = `${size} pt is outside the editable range of 1 to 400 pt.`;
+        else sizeInput.removeAttribute('title');
+        displayedSize = sizeInput.value;
+    }
+
+    function updateFormatControls(resetSize = false) {
+        const format = activeParagraph?.format;
+        sizeInput.disabled = colorInput.disabled = !format;
+        if (resetSize || !sizeDraft()) showSize();
+        colorInput.value = format?.color ?? defaultColor;
+        colorInput.parentElement.style.setProperty('--text-color', colorInput.value);
+        const hint = activeParagraph?.mixed ? 'Mixed formatting' : '';
+        if (mixedHint.textContent !== hint) mixedHint.textContent = hint;
+        for (const button of [...marks, ...alignments]) {
+            button.disabled = !format;
+            button.setAttribute('aria-pressed', button.dataset.align ? format?.align === button.dataset.align :
+                Boolean(format?.[button.id]));
+        }
+    }
+
+    function selectParagraph(paragraph) {
+        if (paragraph === activeParagraph) return;
+        fields.get(activeParagraph)?.parentElement.removeAttribute('data-active');
+        activeParagraph = paragraph;
+        fields.get(paragraph)?.parentElement.setAttribute('data-active', '');
+        updateFormatControls(true);
+    }
+
+    function updateParagraphStyle(paragraph) {
+        const field = fields.get(paragraph);
+        if (field) layoutText(field.parentElement, paragraph.format);
+        layoutText(previews.get(paragraph), paragraph.format);
+    }
+
+    function setFormat(paragraph, key, value, force) {
+        paragraph.format[key] = value;
+        if (force && isMixedProperty(paragraph, key)) paragraph.forceFormat.add(key);
+        else paragraph.forceFormat.delete(key);
+        trackChange(paragraph);
+        updateParagraphStyle(paragraph);
+        if (paragraph === activeParagraph) updateFormatControls();
+    }
+
+    function applyFormat(key, after, restoreFocus = true) {
+        const paragraph = activeParagraph;
+        if (!canEdit || presenting || !paragraph) return;
+        const before = paragraph.format[key];
+        const wasForced = paragraph.forceFormat.has(key);
+        const force = isMixedProperty(paragraph, key);
+        if (before !== after || force && !wasForced) {
+            typing = null;
+            record({ slide: index, paragraph, key, before, after, wasForced, force });
+            setFormat(paragraph, key, after, force);
+            notifyChange();
+        }
+        if (restoreFocus) fields.get(paragraph).focus({ preventScroll: true });
     }
 
     function record(action) {
@@ -111,9 +230,14 @@
         } else {
             if (index !== action.slide) selectSlide(action.slide);
             const field = fields.get(action.paragraph);
-            field.value = redo ? action.after : action.before;
-            setText(action.paragraph, field.value);
-            field.focus();
+            const value = redo ? action.after : action.before;
+            if (action.key) {
+                setFormat(action.paragraph, action.key, value, redo ? action.force : action.wasForced);
+            } else {
+                field.value = value;
+                setText(action.paragraph, value);
+            }
+            field.focus({ preventScroll: true });
         }
         notifyChange();
     }
@@ -122,9 +246,9 @@
         const { width, height } = deck;
         const shape = (id, y, h, fontSize) => ({
             id, role: id, x: width * .075, y: height * y, width: width * .85, height: height * h,
-            fontSize, bold: id === -1, paragraphs: [{ text: '', saved: '', readOnly: false }],
+            fontSize, bold: id === -1, paragraphs: [{ text: '', readOnly: false }],
         });
-        return { shapes: [shape(-1, .1, .18, 40), shape(-2, .31, .55, 24)], hasUnsupportedContent: false };
+        return prepareParagraphs({ shapes: [shape(-1, .1, .18, 40), shape(-2, .31, .55, 24)], hasUnsupportedContent: false });
     }
 
     function addSlide(slide) {
@@ -152,6 +276,7 @@
         field.placeholder = label === 'Title' ? 'Click to add title' : 'Click to add text';
         field.setAttribute('aria-label', label);
         field.addEventListener('input', event => edit(event, paragraph));
+        field.addEventListener('focus', () => selectParagraph(paragraph));
         field.addEventListener('blur', () => { typing = null; });
         field.addEventListener('compositionstart', () => { composingField = field; });
         field.addEventListener('compositionend', () => { if (composingField === field) composingField = null; });
@@ -163,6 +288,7 @@
         });
         fields.set(paragraph, field);
         wrapper.append(field);
+        layoutText(wrapper, paragraph.format);
         return wrapper;
     }
 
@@ -171,8 +297,16 @@
         Object.assign(element.style, {
             left: percent(shape.x / deck.width), top: percent(shape.y / deck.height),
             width: percent(shape.width / deck.width), height: percent(shape.height / deck.height),
-            fontSize: String(100 * shape.fontSize / deck.width) + 'cqw',
-            fontWeight: shape.bold ? '700' : '400', color: shape.color ?? '',
+        });
+    }
+
+    function layoutText(element, format) {
+        Object.assign(element.style, {
+            fontSize: String(100 * format.fontSize / deck.width) + 'cqw',
+            fontWeight: format.bold ? '700' : '400', fontStyle: format.italic ? 'italic' : 'normal',
+            color: format.color,
+            textAlign: justifiedAlignments.includes(format.align) ? 'justify' : format.align,
+            textAlignLast: distributedAlignments.includes(format.align) ? 'justify' : '',
         });
     }
 
@@ -192,6 +326,7 @@
                 } else {
                     const line = document.createElement('p');
                     line.textContent = paragraph.text;
+                    layoutText(line, paragraph.format);
                     if (miniature) previews.set(paragraph, line);
                     if (editing) line.title = 'Read-only paragraph';
                     box.append(line);
@@ -239,6 +374,7 @@
         byId('empty').hidden = !!count;
         canvas.hidden = !count;
         canvas.setAttribute('aria-label', 'Slide ' + (index + 1));
+        selectParagraph(undefined);
         fields.clear();
         typing = null;
         if (slide) render(canvas, slide, false);
@@ -249,7 +385,21 @@
         return Number.isInteger(shape?.id) &&
             [shape.x, shape.y, shape.width, shape.height, shape.fontSize].every(Number.isFinite) &&
             Array.isArray(shape.paragraphs) && shape.paragraphs.every(paragraph =>
-                typeof paragraph?.text === 'string' && typeof paragraph.readOnly === 'boolean');
+                typeof paragraph?.text === 'string' && typeof paragraph.readOnly === 'boolean' &&
+                (paragraph.mixed == null || typeof paragraph.mixed === 'boolean') &&
+                (paragraph.formatFingerprint == null || typeof paragraph.formatFingerprint === 'string') &&
+                (paragraph.mixedProperties == null || Array.isArray(paragraph.mixedProperties) &&
+                    paragraph.mixedProperties.every(key => characterFormatKeys.includes(key))) &&
+                validFormat(paragraph.format));
+    }
+
+    function validFormat(format) {
+        return format == null || typeof format === 'object' && !Array.isArray(format) &&
+            (format.bold == null || typeof format.bold === 'boolean') &&
+            (format.italic == null || typeof format.italic === 'boolean') &&
+            (format.fontSize == null || Number.isFinite(format.fontSize) && format.fontSize > 0) &&
+            (format.color == null || typeof format.color === 'string' && /^#[0-9a-f]{6}$/i.test(format.color)) &&
+            (format.align == null || supportedAlignments.includes(format.align));
     }
 
     async function request(options) {
@@ -290,6 +440,7 @@
 
     function busy() {
         if (savingCount || failure?.conflict || session.recoveryMessage || composingField) return true;
+        if (sizeDraft()) return true;
         for (const [paragraph, field] of fields) {
             // Textareas normalize carriage returns to line feeds.
             if (field.value !== paragraph.text.replace(/\r\n?/g, '\n')) return true;
@@ -317,13 +468,13 @@
         const previousSlide = previousSlides?.[previousIndex];
         const active = document.activeElement;
         const thumbnail = [...rail.children].indexOf(active);
-        const shape = canvas.contains(active) ? previousSlide?.shapes.find(shape =>
-            shape.paragraphs.some(paragraph => fields.get(paragraph) === active)) : undefined;
+        const previousField = fields.get(activeParagraph);
+        const shape = previousField && previousSlide?.shapes.find(shape => shape.paragraphs.includes(activeParagraph));
         const scroll = [rail, stage].map(element => [element, element.scrollLeft, element.scrollTop]);
-        const paragraphIndex = shape?.paragraphs.findIndex(paragraph => fields.get(paragraph) === active);
-        const selection = shape && [active.selectionStart, active.selectionEnd, active.selectionDirection];
-        const fieldScroll = shape && { scrollLeft: active.scrollLeft, scrollTop: active.scrollTop };
-        const box = shape && active.closest('.shape');
+        const paragraphIndex = shape?.paragraphs.indexOf(activeParagraph);
+        const selection = shape && [previousField.selectionStart, previousField.selectionEnd, previousField.selectionDirection];
+        const fieldScroll = shape && { scrollLeft: previousField.scrollLeft, scrollTop: previousField.scrollTop };
+        const box = shape && previousField.closest('.shape');
         const boxScroll = box && { scrollLeft: box.scrollLeft, scrollTop: box.scrollTop };
 
         deck = data.deck;
@@ -334,12 +485,7 @@
         autosaved = false;
         document.body.style.setProperty('--ratio', deck.width / deck.height);
         rail.replaceChildren();
-        deck.slides.forEach((slide, i) => {
-            for (const shape of slide.shapes) {
-                for (const paragraph of shape.paragraphs) paragraph.saved = paragraph.text;
-            }
-            addThumbnail(slide, i);
-        });
+        deck.slides.forEach((slide, i) => addThumbnail(prepareParagraphs(slide), i));
         const nextIndex = refreshedIndex(previousSlide, previousIndex, deck.slides);
         selectSlide(nextIndex < 0 ? previousIndex : nextIndex, false);
         updateControls();
@@ -347,14 +493,19 @@
 
         if (shape) {
             const nextShape = refreshedShape(previousSlide, deck.slides[nextIndex], shape);
-            const field = fields.get(nextShape?.paragraphs[paragraphIndex]);
+            const paragraph = nextShape?.paragraphs[paragraphIndex];
+            const field = fields.get(paragraph);
+            const focusedTool = formatTools.contains(active);
             if (field) {
-                field.focus({ preventScroll: true });
+                selectParagraph(paragraph);
+                if (active === previousField) field.focus({ preventScroll: true });
+                else if (focusedTool) active.focus({ preventScroll: true });
                 field.setSelectionRange(...selection);
                 Object.assign(field, fieldScroll);
                 Object.assign(field.closest('.shape'), boxScroll);
-            } else if (!canvas.hidden) canvas.focus({ preventScroll: true });
-        } else if (thumbnail >= 0) {
+            } else if (!canvas.hidden && (active === previousField || focusedTool)) canvas.focus({ preventScroll: true });
+        }
+        if (thumbnail >= 0) {
             const nextThumbnail = refreshedIndex(previousSlides?.[thumbnail], thumbnail, deck.slides);
             (rail.children[nextThumbnail] ?? rail.children[index])?.focus({ preventScroll: true });
         }
@@ -390,7 +541,11 @@
             if (slide >= savedCount) changes.push({ slide, shape: 0, paragraph: 0, text: '' });
             for (const shape of shapes) {
                 shape.paragraphs.forEach((p, paragraph) => {
-                    if (changed.has(p)) changes.push({ slide, shape: shape.id, paragraph, text: p.text });
+                    if (!changed.has(p)) return;
+                    const change = { slide, shape: shape.id, paragraph, text: p.text };
+                    const keys = formatKeys.filter(key => formatChanged(p, key));
+                    if (keys.length) change.format = Object.fromEntries(keys.map(key => [key, p.format[key]]));
+                    changes.push(change);
                 });
             }
         });
@@ -399,8 +554,7 @@
 
     function sameShape(local, remote) {
         return remote && local.id === remote.id && local.x === remote.x && local.y === remote.y &&
-            local.width === remote.width && local.height === remote.height && local.fontSize === remote.fontSize &&
-            local.bold === remote.bold && local.color === remote.color &&
+            local.width === remote.width && local.height === remote.height && local.role === remote.role &&
             local.paragraphs.length === remote.paragraphs.length &&
             local.paragraphs.every((p, i) => p.readOnly === remote.paragraphs[i].readOnly);
     }
@@ -437,29 +591,41 @@
                         if (shape.id <= 0 || savedTextCounts.get(paragraph.saved) > 1) return false;
                         hasLocalTarget = true;
                     }
-                    const text = next.paragraphs[p].text;
-                    if (text === paragraph.saved) continue;
+                    const remoteParagraph = next.paragraphs[p];
+                    const { text, mixed, formatFingerprint } = remoteParagraph;
+                    const nextFormat = effectiveFormat(next, remoteParagraph.format);
+                    if (text === paragraph.saved && Boolean(mixed) === Boolean(paragraph.mixed) &&
+                        (formatFingerprint ?? null) === (paragraph.formatFingerprint ?? null) &&
+                        formatKeys.every(key => nextFormat[key] === paragraph.savedFormat[key])) continue;
                     if (localTarget) return false;
-                    if (savedTextCounts.has(text)) hasPossibleMove = true;
-                    updates.set(paragraph, text);
+                    if (text !== paragraph.saved && savedTextCounts.has(text)) hasPossibleMove = true;
+                    updates.set(paragraph, { ...remoteParagraph, format: nextFormat });
                 }
                 if (hasLocalTarget && hasPossibleMove) return false;
             }
         }
 
-        // Drop history that could restore text from before the remote edit.
+        // Drop history that could overwrite remote edits.
         for (const stack of [history, future]) {
             for (let i = stack.length - 1; i >= 0; i--) {
                 if (updates.has(stack[i].paragraph)) stack.splice(i, 1);
             }
         }
         typing = null;
-        for (const [paragraph, text] of updates) {
+        for (const [paragraph, { text, format, mixed, mixedProperties, formatFingerprint }] of updates) {
+            const textChanged = text !== paragraph.text;
             paragraph.saved = text;
+            paragraph.savedFormat = format;
+            paragraph.format = { ...format };
+            paragraph.mixed = mixed;
+            paragraph.mixedProperties = mixedProperties;
+            paragraph.formatFingerprint = formatFingerprint;
             setText(paragraph, text);
+            updateParagraphStyle(paragraph);
             const field = fields.get(paragraph);
-            if (field) field.value = text;
+            if (field && textChanged) field.value = text;
         }
+        updateFormatControls();
         if (presenting && updates.size) render(canvas, deck.slides[index], false);
         return true;
     }
@@ -469,38 +635,73 @@
     function rebase(saved, changes) {
         const mismatch = () => Object.assign(new Error('The saved slide layout changed.'), { status: 409 });
         if (saved.slides.length !== savingCount) throw mismatch();
-        const updates = [];
+        const updates = new Map();
         for (const change of changes) {
             if (!change.shape) continue;
             const local = deck.slides[change.slide].shapes;
             const number = local.findIndex(s => s.id === change.shape);
             const shape = local[number];
-            const shapes = saved.slides[change.slide].shapes;
-            let result = shapes.find(s => s.id === change.shape);
-            if (change.shape < 0) {
-                // Both placeholders can have identical text. The title is above the body.
-                const created = shapes.filter(s => s.id > 0 && !local.some(old => old.id === s.id));
-                created.sort((a, b) => a.y - b.y);
-                result = change.shape === -1 ? created[0] : created.at(-1);
+            if (!updates.has(shape)) {
+                const shapes = saved.slides[change.slide].shapes;
+                let result = shapes.find(s => s.id === change.shape);
+                if (change.shape < 0) {
+                    // Materialized placeholders receive real shape IDs.
+                    const created = shapes.filter(s => s.id > 0 && !local.some(old => old.id === s.id));
+                    created.sort((a, b) => a.y - b.y);
+                    result = created.find(s => s.role === change.shape) ??
+                        (change.shape === -1 ? created[0] : created.at(-1));
+                }
+                if (!result || result.paragraphs.length !== shape.paragraphs.length) throw mismatch();
+                updates.set(shape, { number, result, slide: change.slide, sent: new Map() });
             }
-            if (result?.paragraphs[change.paragraph]?.text !== change.text) throw mismatch();
-            updates.push({ shape, number, result, change });
+            const { result, sent } = updates.get(shape);
+            const paragraph = result.paragraphs[change.paragraph];
+            if (paragraph?.text !== change.text) throw mismatch();
+            const format = effectiveFormat(result, paragraph.format);
+            if (Object.entries(change.format ?? {}).some(([key, value]) => format[key] !== value)) {
+                throw Object.assign(new Error('The saved paragraph formatting changed.'), { status: 409 });
+            }
+            sent.set(change.paragraph, change);
         }
-        for (const { shape, number, result, change } of updates) {
+        for (const [shape, { number, result, slide, sent }] of updates) {
             Object.assign(shape, result, { paragraphs: shape.paragraphs });
-            layout(rail.children[change.slide].querySelector('.slide').children[number], shape);
-            if (change.slide === index) layout(canvas.children[number], shape);
-            const paragraph = shape.paragraphs[change.paragraph];
-            paragraph.saved = change.text;
-            if (paragraph.text === change.text) changed.delete(paragraph);
-            else changed.add(paragraph);
+            layout(rail.children[slide].querySelector('.slide').children[number], shape);
+            if (slide === index) layout(canvas.children[number], shape);
+            shape.paragraphs.forEach((paragraph, p) => {
+                const change = sent.get(p);
+                const remote = result.paragraphs[p];
+                const format = effectiveFormat(shape, remote.format);
+                for (const key of formatKeys) {
+                    const posted = change?.format?.[key];
+                    if (paragraph.format[key] === (posted ?? paragraph.savedFormat[key]) &&
+                        (posted !== undefined || !paragraph.forceFormat.has(key))) {
+                        paragraph.format[key] = format[key];
+                        paragraph.forceFormat.delete(key);
+                    }
+                }
+                paragraph.saved = change?.text ?? paragraph.saved;
+                paragraph.savedFormat = format;
+                paragraph.mixed = remote.mixed;
+                paragraph.mixedProperties = remote.mixedProperties;
+                paragraph.formatFingerprint = remote.formatFingerprint;
+                for (const key of paragraph.forceFormat) {
+                    if (!isMixedProperty(paragraph, key)) paragraph.forceFormat.delete(key);
+                }
+                trackChange(paragraph);
+                updateParagraphStyle(paragraph);
+            });
         }
+        if (presenting && updates.size) render(canvas, deck.slides[index], false);
+        updateFormatControls();
         saved.slides.forEach(({ slideId }, i) => {
             if (slideId != null) deck.slides[i].slideId = slideId;
         });
-        // The API can append but cannot delete a slide once committed.
+        // The API cannot delete a committed slide or restore an imported size outside the edit range.
         for (let i = history.length - 1; i >= 0; i--) {
-            if (history[i].append && history[i].slide < savingCount) history.splice(i, 1);
+            const action = history[i];
+            if (action.append && action.slide < savingCount ||
+                action.key === 'fontSize' && !editableSize(action.before) &&
+                action.paragraph.savedFormat.fontSize !== action.before) history.splice(i, 1);
         }
     }
 
@@ -509,6 +710,10 @@
         if (changes.length > 1000 || new TextEncoder().encode(body).length > 2 * 1024 * 1024) {
             throw new Error('A save can include up to 1,000 changes and 2 MiB. Undo some edits and try again.');
         }
+        // The first edit to a character property can replace run values that the editor never received.
+        savingMixedFormatBarrier = history.findLast(action => action.force && !action.wasForced &&
+            action.paragraph.forceFormat.has(action.key));
+        updateControls();
         return attempt.post(() => request({
             method: 'POST',
             headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CellBridge-CSRF': csrfToken },
@@ -541,6 +746,8 @@
                 if (changes.length) data = await postChanges(attempt, changes);
             }
             if (data) {
+                const barrier = history.lastIndexOf(savingMixedFormatBarrier);
+                if (barrier >= 0) history.splice(0, barrier + 1);
                 rebase(data.deck, changes);
                 useRevision(data);
             }
@@ -557,6 +764,7 @@
             return false;
         } finally {
             savingCount = 0;
+            savingMixedFormatBarrier = undefined;
             updateControls();
         }
     }
@@ -590,6 +798,35 @@
     document.addEventListener('fullscreenchange', () => {
         if (presenting && !document.fullscreenElement) exitPresentation();
     });
+    canvas.addEventListener('focus', () => selectParagraph(undefined));
+    canvas.addEventListener('click', event => {
+        if (event.target === canvas || event.target.matches('p')) selectParagraph(undefined);
+    });
+    formatTools.addEventListener('mousedown', event => {
+        if (event.button === 0 && document.activeElement === fields.get(activeParagraph) &&
+            event.target.closest('button, #text-color')) event.preventDefault();
+    });
+    for (const button of marks) {
+        button.addEventListener('click', () => applyFormat(button.id, !activeParagraph?.format[button.id]));
+    }
+    for (const button of alignments) {
+        button.addEventListener('click', () => applyFormat('align', button.dataset.align));
+    }
+    colorInput.addEventListener('change', () => applyFormat('color', colorInput.value.toUpperCase()));
+    function commitSize(restoreFocus) {
+        const size = sizeInput.valueAsNumber;
+        if (editableSize(size)) applyFormat('fontSize', Math.round(size * 100) / 100, restoreFocus);
+        showSize();
+    }
+    sizeInput.addEventListener('change', () => commitSize(document.activeElement === sizeInput));
+    sizeInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter') commitSize(true);
+        else if (event.key === 'Escape') {
+            showSize();
+            fields.get(activeParagraph)?.focus({ preventScroll: true });
+        } else return;
+        event.preventDefault();
+    });
     byId('present').addEventListener('click', present);
     byId('exit').addEventListener('click', exitPresentation);
     byId('new-slide').addEventListener('click', append);
@@ -605,6 +842,11 @@
         const key = event.key.toLowerCase();
         if (event.ctrlKey || event.metaKey) {
             if (key === 's') session.flush({ explicit: true });
+            else if (!event.shiftKey && event.target === fields.get(activeParagraph) &&
+                (key === 'b' || key === 'i')) {
+                const mark = key === 'b' ? 'bold' : 'italic';
+                applyFormat(mark, !activeParagraph.format[mark]);
+            } else if (event.target instanceof HTMLInputElement) return;
             else if (!presenting && (key === 'z' || key === 'y')) moveHistory(key === 'y' || event.shiftKey);
             else return;
         } else if (event.target instanceof HTMLTextAreaElement) {
@@ -614,7 +856,7 @@
                 const next = inputs.indexOf(event.target) + (event.shiftKey ? -1 : 1);
                 (inputs[next] ?? canvas).focus();
             } else return;
-        } else if (event.target instanceof HTMLSelectElement) return;
+        } else if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement) return;
         else if (presenting && key === 'escape') exitPresentation();
         else if (['arrowleft', 'arrowup', 'pageup'].includes(key)) selectSlide(index - 1);
         else if (['arrowright', 'arrowdown', 'pagedown'].includes(key) ||

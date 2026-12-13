@@ -50,6 +50,47 @@
                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 4 5.5 5.5L15 15m5-5.5H10a6 6 0 0 0-6 6V19"/></svg>
             </button>
         </div>
+        <div id="paragraph-tools" class="tool-group" role="group" aria-labelledby="format-scope" aria-describedby="format-mixed">
+            <label class="point-size" title="Font size in points">
+                <input type="number" id="font-size" min="1" max="400" step="0.01" list="font-sizes"
+                       aria-label="Font size in points" disabled>
+                <span aria-hidden="true">pt</span>
+            </label>
+            <datalist id="font-sizes">
+                <option value="12"></option>
+                <option value="16"></option>
+                <option value="18"></option>
+                <option value="24"></option>
+                <option value="28"></option>
+                <option value="32"></option>
+                <option value="36"></option>
+                <option value="40"></option>
+                <option value="48"></option>
+                <option value="60"></option>
+                <option value="72"></option>
+            </datalist>
+            <button type="button" id="bold" aria-label="Bold" aria-pressed="false" aria-keyshortcuts="Control+b Meta+b" title="Bold (Ctrl or Cmd + B)" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="3" d="M7 12h6.5a4 4 0 0 0 0-8H7v16h7a4 4 0 0 0 0-8"/></svg>
+            </button>
+            <button type="button" id="italic" aria-label="Italic" aria-pressed="false" aria-keyshortcuts="Control+i Meta+i" title="Italic (Ctrl or Cmd + I)" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="2.2" d="M10 4h9m-4.5 0-5 16M5 20h9"/></svg>
+            </button>
+            <label class="color-picker" title="Text color">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5.5 16 6-13h1l6 13m-10.8-4h8.6"/><path class="color-stripe" d="M4 20h16" stroke-width="3"/></svg>
+                <input type="color" id="text-color" aria-label="Text color" value="#1d2736" disabled>
+            </label>
+            <button type="button" data-align="left" aria-label="Align left" aria-pressed="false" title="Align left" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 10h11M3 15h18M3 20h11"/></svg>
+            </button>
+            <button type="button" data-align="center" aria-label="Center" aria-pressed="false" title="Center" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M6.5 10h11M3 15h18M6.5 20h11"/></svg>
+            </button>
+            <button type="button" data-align="right" aria-label="Align right" aria-pressed="false" title="Align right" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18m-11 5h11M3 15h18m-11 5h11"/></svg>
+            </button>
+            <span id="format-scope">Active paragraph</span>
+            <span id="format-mixed" role="status"></span>
+        </div>
         <button type="button" id="new-slide" title="Add a slide at the end" disabled>
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 5H3v14h18v-8M19 2v6m-3-3h6"/></svg>
             New slide

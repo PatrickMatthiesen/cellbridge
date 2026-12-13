@@ -78,6 +78,28 @@ app's path base in links. The package includes it in generated URLs and the
 `LibraryPath` fallback for Back. Pass a URL-encoded local `returnUrl` query
 value to choose a Back destination. Include the path base in that value too.
 
+- **Word.** In **Editing** mode, apply text highlighting from the palette or
+  choose **No color**. Set paragraph line spacing to 1, 1.15, 1.5 or 2. Text
+  edits preserve imported exact and minimum line spacing and spacing before or
+  after paragraphs. The preview uses a fixed line height for both exact and
+  minimum spacing. Use desktop Word to adjust those settings and edit tables
+  and fields.
+- **Excel.** Apply bold, italic, font color and solid fill or remove fill on
+  editable cells. Number formats are General, Number, Percent, Currency in US
+  dollars and Date in `yyyy-mm-dd`. Number, Percent and Currency show two
+  decimal places. The grid shows raw values for unsupported number formats.
+  The file keeps those formats and styles you leave alone, such as borders
+  and patterned fills. Use desktop Excel to see and edit them.
+- **Slides.** Apply bold, italic, font size from 1 to 400 pt, text color and
+  left, center or right alignment to the active paragraph. The preview uses the
+  first nonempty text run's formatting for mixed paragraphs. Saves keep run
+  differences for properties you leave alone and preserve omitted content such
+  as pictures. If a paragraph has several text colors,
+  changing its alignment preserves the colors. Applying one color replaces
+  them. After saving, Undo cannot restore the original colors or a font size
+  above 400 pt that you replaced. Use desktop PowerPoint to edit individual
+  runs or see the full layout.
+
 Visible browser editors check the stored document version about every five
 seconds. They refresh automatically after a save when there is no local draft
 or pending editor action. If the editor is busy, the update waits. The checks

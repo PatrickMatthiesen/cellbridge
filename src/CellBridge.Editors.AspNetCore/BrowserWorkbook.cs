@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Xml;
 using CellBridge.Client.Excel;
@@ -7,11 +8,15 @@ using CellBridge.Client.Excel;
 namespace CellBridge.Editors.AspNetCore;
 
 internal sealed record BrowserSheet(string Name, BrowserCell[] Cells, bool ReadOnly,
-    BrowserReadOnlyRange[] ReadOnlyRanges);
+    BrowserReadOnlyRange[] ReadOnlyRanges, bool Date1904,
+    IReadOnlyDictionary<int, BrowserCellFormat> RowFormats, IReadOnlyDictionary<int, BrowserCellFormat> ColumnFormats);
 internal readonly record struct BrowserReadOnlyRange(int StartRow, int StartColumn, int EndRow, int EndColumn);
 internal sealed record BrowserCell(string Address, string Value, string? Formula, bool ReadOnly, bool Calculated = false,
-    string? RawType = null);
-internal sealed record BrowserChange(string Sheet, string Address, string Value, bool Formula = false);
+    string? RawType = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserCellFormat? Format = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ResultType = null);
+internal sealed record BrowserChange(string Sheet, string Address, string Value, bool Formula = false,
+    BrowserCellFormat? Format = null, bool FormatOnly = false);
 
 internal static class BrowserWorkbook
 {
@@ -20,6 +25,7 @@ internal static class BrowserWorkbook
     private const int MaxSheets = 128;
     private const int MaxRestrictedRanges = 512;
     internal static readonly CellRange Grid = new(new CellAddress(1, 1), new CellAddress(500, MaxColumns));
+    private static readonly BrowserCellFormat GeneralFormat = new();
     private static readonly ExcelWorkbookLimits Limits = new()
     {
         MaxPackageBytes = 32 * 1024 * 1024,
@@ -42,6 +48,7 @@ internal static class BrowserWorkbook
         var remainingCells = 100_000;
         var includeCache = !workbook.CalculationIncomplete;
         var formulaBudget = new BrowserFormula.CalculationBudget();
+        var formats = new BrowserWorkbookFormats(workbook);
         var visible = workbook.VisibleWorksheets(MaxSheets);
         var sheets = visible.Select(sheet =>
         {
@@ -71,20 +78,35 @@ internal static class BrowserWorkbook
                 if (--remainingCells < 0 || remainingCharacters < 0)
                     throw new InvalidDataException("This workbook has too much data for the browser grid.");
                 workbook.Charge(128L + characters * 2L);
+                var resultType = result?.Type switch
+                {
+                    null => null,
+                    ExcelCellType.String => "text",
+                    var type => RawTypes[(int)type]
+                };
                 return new BrowserCell(address.ToString(), value ?? "", formula,
                     readOnly || !worksheet.IsPlainCellEditable(address, allowOrdinaryFormula: supported), result is not null,
-                    scope is null ? null : RawTypes[(int)cell.Type]);
+                    scope is null ? null : RawTypes[(int)cell.Type], formats.Read(worksheet.StyleIndex(address)), resultType);
             }).ToArray();
             BrowserReadOnlyRange[] ranges = readOnly ? [] : worksheet.PlainReadOnlyRanges(Grid).Select(range =>
             {
                 workbook.Charge(128);
                 return new BrowserReadOnlyRange(range.Start.Row, range.Start.Column, range.End.Row, range.End.Column);
             }).ToArray();
-            return new BrowserSheet(sheet.Name, cells, readOnly, ranges);
+            var rowFormats = new Dictionary<int, BrowserCellFormat>();
+            foreach (var (index, style) in worksheet.PlainRowStyles(Grid.End.Row))
+                rowFormats.Add(index, formats.Read(style) ?? GeneralFormat);
+            var columnFormats = new Dictionary<int, BrowserCellFormat>();
+            for (var index = Grid.Start.Column; index <= Grid.End.Column; index++)
+                if (formats.Read(worksheet.PlainColumnStyle(index)) is { } format)
+                    columnFormats.Add(index, format);
+            workbook.Charge(64L * (rowFormats.Count + columnFormats.Count));
+            return new BrowserSheet(sheet.Name, cells, readOnly, ranges, workbook.Date1904, rowFormats, columnFormats);
         }).ToArray();
 
         if (scope is not null)
         {
+            scope.Append(workbook.Date1904 ? 1u : 0u);
             foreach (var sheet in workbook.ListSheets())
             {
                 var id = sheet.SheetId;
@@ -112,14 +134,16 @@ internal static class BrowserWorkbook
             if (workbook.BlocksPlainEdits())
                 throw new InvalidDataException("Open this protected, signed, or legacy shared workbook in Excel to edit it.");
 
-            var edits = new Dictionary<uint, Dictionary<CellAddress, ExcelCellValue>>();
+            var edits = new Dictionary<uint, Dictionary<CellAddress, (ExcelCellValue? Value, BrowserCellFormat? Format)>>();
+            var formats = new BrowserWorkbookFormats(workbook);
             foreach (var change in changes)
             {
                 if (change?.Sheet is null || !visible.TryGetValue(change.Sheet, out var sheet))
                     throw new InvalidDataException("Choose a visible worksheet before editing a cell.");
 
                 var address = ParseAddress(change.Address);
-                var value = ParseValue(change.Value, change.Formula);
+                var value = change.FormatOnly ? null : ParseValue(change.Value, change.Formula);
+                var format = formats.Validate(change.Format);
                 var worksheet = PlainWorksheet(workbook, sheet.SheetId);
                 var allowOrdinaryFormula = worksheet.IsOrdinaryFormula(address) &&
                     BrowserFormula.IsSupported(worksheet.Value(address).RawValue);
@@ -128,29 +152,54 @@ internal static class BrowserWorkbook
 
                 if (!edits.TryGetValue(sheet.SheetId, out var sheetEdits))
                     edits.Add(sheet.SheetId, sheetEdits = []);
-                if (!sheetEdits.TryAdd(address, value))
+                if (!sheetEdits.TryAdd(address, (value, format)))
                     throw new InvalidDataException("Send each cell address once per save.");
-                workbook.Charge(200L + change.Value.Length * 8L);
+                workbook.Charge(240L + (value?.RawValue?.Length ?? 0) * 8L);
             }
 
             var changed = false;
+            var valuesChanged = false;
             foreach (var (sheetId, sheetEdits) in edits)
             {
-                var changedCells = workbook.Sheet(sheetId).Apply(sheetEdits);
-                if (changedCells.Count == 0)
+                var worksheet = workbook.Sheet(sheetId);
+                var values = new Dictionary<CellAddress, ExcelCellValue>();
+                var styles = new Dictionary<CellAddress, uint>();
+                foreach (var (address, (value, format)) in sheetEdits)
+                {
+                    if (value is not null)
+                        values.Add(address, value);
+                    if (format is not null)
+                    {
+                        var original = worksheet.StyleIndex(address);
+                        var updated = formats.Patch(original, format);
+                        if (original != updated)
+                            styles.Add(address, updated);
+                    }
+                }
+
+                var changedCells = worksheet.Apply(values);
+                if (styles.Count > 0)
+                    worksheet.ApplyStyles(styles);
+                if (styles.Count == 0 && changedCells.Count == 0)
                     continue;
+
                 workbook.MarkSheetChanged(sheetId);
-                workbook.PruneCalculationChain(sheetId, changedCells);
+                if (changedCells.Count > 0)
+                    workbook.PruneCalculationChain(sheetId, changedCells);
+                valuesChanged |= changedCells.Count > 0;
                 changed = true;
             }
             if (!changed)
                 return new MemoryStream(bytes);
 
-            foreach (var sheet in workbook.ListSheets().Where(sheet => workbook.IsWorksheet(sheet.SheetId)))
-                if (PlainWorksheet(workbook, sheet.SheetId).InvalidateFormulaCaches())
-                    workbook.MarkSheetChanged(sheet.SheetId);
-
-            workbook.RequestRecalculation();
+            if (valuesChanged)
+            {
+                foreach (var sheet in workbook.ListSheets().Where(sheet => workbook.IsWorksheet(sheet.SheetId)))
+                    if (PlainWorksheet(workbook, sheet.SheetId).InvalidateFormulaCaches())
+                        workbook.MarkSheetChanged(sheet.SheetId);
+                workbook.RequestRecalculation();
+            }
+            formats.Save();
             return new MemoryStream(workbook.Save());
         });
 
