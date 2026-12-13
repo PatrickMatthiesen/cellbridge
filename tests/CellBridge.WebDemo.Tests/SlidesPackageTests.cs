@@ -42,6 +42,7 @@ public sealed class SlidesPackageTests
         using var source = new MemoryStream(OfficeDocumentTemplates.CreatePowerPointPresentation());
         var blank = Assert.Single(BrowserSlides.Read(source).Slides);
         Assert.Equal(new[] { -1, -2 }, blank.Shapes.Select(shape => shape.Id));
+        Assert.Equal(new int?[] { -1, -2 }, blank.Shapes.Select(shape => shape.Role));
         Assert.All(blank.Shapes, shape => Assert.Empty(Assert.Single(shape.Paragraphs).Text));
 
         source.Position = 0;
@@ -55,18 +56,55 @@ public sealed class SlidesPackageTests
         ]);
         var saved = BrowserSlides.Read(edited);
         Assert.Equal(2, saved.Slides.Length);
+        Assert.Equal(blank.SlideId, saved.Slides[0].SlideId);
         Assert.All(saved.Slides, slide =>
         {
-            Assert.Equal(2, slide.Shapes.Length);
+            Assert.Equal(new int?[] { -1, -2 }, slide.Shapes.Select(shape => shape.Role));
             Assert.All(slide.Shapes, shape => Assert.True(shape.Id > 0));
         });
 
         edited.Position = 0;
         using var document = PresentationDocument.Open(edited, isEditable: false);
         AssertValid(document);
+        var slideIds = Assert.IsType<P.SlideIdList>(document.PresentationPart?.Presentation?.SlideIdList);
+        Assert.Equal(slideIds.Elements<P.SlideId>().Select(slide => slide.Id!.Value),
+            saved.Slides.Select(slide => slide.SlideId));
         Assert.Collection(SlidesTestDeck.OrderedSlides(document),
             slide => Assert.Equal(new[] { "Opening", "Scope" }, SlidesTestDeck.TextOf(slide)),
             slide => Assert.Equal(new[] { "Closing", "Next steps" }, SlidesTestDeck.TextOf(slide)));
+    }
+
+    [Theory]
+    [InlineData("Unrelated text box", true)]
+    [InlineData("CellBridge Title", false)]
+    public void ProjectsPlaceholderRoleOnlyForNamedTextBoxes(string name, bool textBox)
+    {
+        using var source = new MemoryStream(OfficeDocumentTemplates.CreatePowerPointPresentation());
+        using var edited = BrowserSlides.Apply(source, [new(0, -1, 0, "Opening")]);
+        using var withOverlap = new MemoryStream();
+        edited.CopyTo(withOverlap);
+        withOverlap.Position = 0;
+        const uint otherId = 42;
+        using (var document = PresentationDocument.Open(withOverlap, isEditable: true))
+        {
+            var slide = Assert.IsType<P.Slide>(Assert.Single(SlidesTestDeck.OrderedSlides(document)).Slide);
+            var tree = Assert.IsType<P.ShapeTree>(slide.CommonSlideData?.ShapeTree);
+            var other = (P.Shape)Assert.Single(tree.Elements<P.Shape>()).CloneNode(deep: true);
+            var properties = other.NonVisualShapeProperties!;
+            properties.NonVisualDrawingProperties!.Id = otherId;
+            properties.NonVisualDrawingProperties.Name = name;
+            properties.NonVisualShapeDrawingProperties!.TextBox = textBox;
+            tree.Append(other);
+            slide.Save();
+        }
+
+        withOverlap.Position = 0;
+        var shapes = Assert.Single(BrowserSlides.Read(withOverlap).Slides).Shapes;
+        var title = Assert.Single(shapes, shape => shape.Role == -1);
+        var overlap = Assert.Single(shapes, shape => shape.Id == otherId);
+        Assert.True(title.Id > 0);
+        Assert.Equal((title.X, title.Y, title.Width, title.Height), (overlap.X, overlap.Y, overlap.Width, overlap.Height));
+        Assert.Null(overlap.Role);
     }
 
     private static void AssertValid(PresentationDocument document)

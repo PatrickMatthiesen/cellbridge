@@ -93,6 +93,18 @@ changes on the page and **Back** stays in the editor. A compatible coauthor
 can stay connected. If another application holds an incompatible lock, wait
 for it to release the lock and retry.
 
+A visible editor checks for saved changes about every five seconds and refreshes
+automatically when idle. Keystrokes stay in your tab until a save or autosave.
+If you have an unsaved draft or a save in progress, the editor keeps your work
+on the page and shows that an update is pending.
+
+Open **Also here** to see the display names of other people using the browser
+editor for the same file on the same host. Desktop Office users do not appear
+in this list. Hidden tabs stop checking and try to leave the list. An entry
+expires after 20 seconds without a check-in, or sooner if sign-in expires.
+Checks resume when the tab is visible and back online. After a host restart or
+sign-in expiry, copy any unsaved edits before reopening the file.
+
 If another writer saves first, the browser checks whether it can combine
 your edits with theirs. For example, two people can change different cells
 in the same workbook. If both change the same cell, the browser keeps your

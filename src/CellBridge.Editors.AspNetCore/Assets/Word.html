@@ -6,6 +6,7 @@
     <title>Word document · CellBridge</title>
     <link rel="icon" href="{{assets}}/cellbridge-icon.png" type="image/png">
     <link rel="stylesheet" href="{{assets}}/word.css">
+    <link rel="stylesheet" href="{{assets}}/editor-presence.css">
     <script src="{{assets}}/editor-session.js"></script>
     <script type="module" src="{{assets}}/word.js"></script>
     <script type="module" src="{{assets}}/word-workspace.js"></script>
@@ -23,6 +24,13 @@
                 <span class="save-status" id="save-status" role="status" data-state="loading">Loading…</span>
                 <output id="word-count" aria-label="Word count" aria-live="off"></output>
             </div>
+            <details class="editor-presence" hidden>
+                <summary aria-label="Also here"><span class="editor-presence-avatars" aria-hidden="true"></span></summary>
+                <div class="editor-presence-list" tabindex="0">
+                    <h2>Also here</h2>
+                    <ul></ul>
+                </div>
+            </details>
             <div class="review-tools" role="group" aria-label="Review tools" hidden>
                 <select id="review-mode" aria-label="Document mode">
                     <option value="editing">Editing</option>
@@ -54,6 +62,7 @@
                 Save
             </button>
         </header>
+        <p class="editor-sync-status" role="status"></p>
 
         <div class="tools" id="tools" role="group" aria-label="Document formatting">
             <div class="tool-group" role="group" aria-label="History">

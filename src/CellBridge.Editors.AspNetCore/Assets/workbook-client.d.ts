@@ -26,11 +26,15 @@ interface WorkbookSheet {
 interface WorkbookView {
     name: string;
     version: string;
+    /** The document write grant, independent of worksheet and cell protections. */
+    canWrite: boolean;
     canEdit: boolean;
     sheets: WorkbookSheet[];
     csrfToken: string;
     /** Identifies the workbook generation and worksheet structure for conflict recovery. */
     mergeScope?: string | null;
+    /** Identifies the workbook generation for editor presence. */
+    presenceScope?: string | null;
 }
 
 interface WorkbookChange {
@@ -47,7 +51,7 @@ interface WorkbookClientError extends Error {
 }
 
 interface WorkbookClient {
-    read(): Promise<WorkbookView>;
+    read(signal?: AbortSignal): Promise<WorkbookView>;
     save(version: string, changes: readonly WorkbookChange[], csrfToken: string): Promise<WorkbookView>;
 }
 

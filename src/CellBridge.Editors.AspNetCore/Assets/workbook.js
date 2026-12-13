@@ -1155,6 +1155,33 @@
         refreshSheet();
     }
 
+    function readWorkbook(signal) {
+        return client.read(signal).then(indexWorkbook);
+    }
+
+    function busyForPeerRefresh() {
+        const focused = document.activeElement;
+        return Boolean(edit || submittedChanges || conflictRequiresReload || session.recoveryMessage ||
+            dragging || extending || focused === nameBox || findBar.contains(focused));
+    }
+
+    function installPeerWorkbook(data) {
+        const focused = document.activeElement;
+        const focusedTab = tabs.contains(focused) ? focused.textContent : null;
+        if (currentSheet && !data.sheets.some(worksheet => worksheet.name === currentSheet.name)) {
+            active = { row: 0, column: 0 };
+            end = active;
+            grid.scrollTo(0, 0);
+        }
+        undo.length = redo.length = 0;
+        showWorkbook(data);
+        updateControls();
+        if (focusedTab && !focused.isConnected) {
+            const replacement = [...tabs.children].find(button => button.textContent === focusedTab);
+            (replacement ?? (currentSheet ? grid : null))?.focus({ preventScroll: true });
+        }
+    }
+
     async function load() {
         loadFailed = false;
         setNotice();
@@ -1163,7 +1190,17 @@
         try {
             if (!documentId || !apiUrl) throw new Error('Open a workbook from the library.');
             client = new WorkbookClient(documentId, apiUrl);
-            showWorkbook(indexWorkbook(await client.read()));
+            const data = await readWorkbook();
+            const firstLoad = !workbook;
+            showWorkbook(data);
+            if (firstLoad && data.presenceScope) {
+                session.collaborate({
+                    snapshot: () => workbook,
+                    busy: busyForPeerRefresh,
+                    load: readWorkbook,
+                    install: installPeerWorkbook
+                });
+            }
         } catch (error) {
             loadFailed = true;
             placeholder.textContent = 'Workbook unavailable';
@@ -1211,17 +1248,20 @@
         return true;
     }
 
-    function postChanges(base, changes) {
-        return session.post(async () => indexWorkbook(await client.save(base.version, changes, base.csrfToken)));
+    function postChanges(attempt, base, changes) {
+        return attempt.post(async () => indexWorkbook(await client.save(base.version, changes, base.csrfToken)));
     }
 
-    async function saveWithReconciliation() {
+    async function saveWithReconciliation(attempt) {
         try {
-            return await postChanges(workbook, cellChanges(submittedChanges));
+            return await postChanges(attempt, workbook, cellChanges(submittedChanges));
         } catch (error) {
-            if (error.status !== 409 || typeof workbook.mergeScope !== 'string' || !workbook.mergeScope.trim()) throw error;
+            if (error.status !== 409) throw error;
+            attempt.checkSavePermission();
+            if (typeof workbook.mergeScope !== 'string' || !workbook.mergeScope.trim()) throw error;
 
-            const fresh = await client.read().then(indexWorkbook).catch(() => null);
+            const fresh = await readWorkbook().catch(() => null);
+            attempt.checkSavePermission();
             if (!prepareMerge(fresh)) {
                 conflictRequiresReload = true;
                 throw error;
@@ -1234,14 +1274,14 @@
 
         if (!submittedChanges.size) return workbook;
         try {
-            return await postChanges(workbook, cellChanges(submittedChanges));
+            return await postChanges(attempt, workbook, cellChanges(submittedChanges));
         } catch (error) {
             if (error.status === 409) conflictRequiresReload = true;
             throw error;
         }
     }
 
-    async function save(automatic) {
+    async function save(automatic, attempt) {
         if (submittedChanges || conflictRequiresReload || !workbook?.canEdit || (automatic && (edit || saveError))) return false;
         if (!finishEdit()) return false;
         if (!pending.size) return;
@@ -1251,7 +1291,7 @@
         updateControls();
         try {
             const original = workbook;
-            const data = await saveWithReconciliation();
+            const data = await saveWithReconciliation(attempt);
             const reconciled = workbook !== original;
             pending = changesAfterSave(pending, data);
             lastSaveAutomatic = automatic;
@@ -1259,7 +1299,7 @@
             // End a manual flush without committing a draft that the user started during recovery.
             if (reconciled && editChanged()) return false;
         } catch (error) {
-            if (!session.recoveryMessage) {
+            if (!session.isSaveUnavailable(error) && !session.recoveryMessage) {
                 saveError = error.message + (error.status === 409 ? ' Copy your changes before reloading.' : ' Your changes are still here.');
             }
             return false;
@@ -1271,7 +1311,7 @@
         }
     }
 
-    saveButton.addEventListener('click', () => session.flush());
+    saveButton.addEventListener('click', () => session.flush({ explicit: true }));
     undoButton.addEventListener('click', () => applyHistory(true));
     redoButton.addEventListener('click', () => applyHistory(false));
     autoSumButton.addEventListener('click', autoSum);
@@ -1310,7 +1350,7 @@
         const key = event.key.toLowerCase();
         if (key === 's') {
             event.preventDefault();
-            session.flush();
+            session.flush({ explicit: true });
         } else if (key === 'f' && currentSheet) {
             event.preventDefault();
             openFind();

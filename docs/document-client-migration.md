@@ -15,9 +15,20 @@ session handling. Existing Excel and PowerPoint CLI commands use Office.
 The preview changes the save path for `/api/word/{id}`, its revisions
 route, `/api/workbooks/{id}` and `/api/slides/{id}`. These endpoints use
 the in-process coauthor adapter. The server rejects stale writes. The browser
-can reconcile independent edits after a confirmed conflict. Live cursor
-updates and automatic desktop refresh remain separate work. The storage
-schema stays unchanged.
+can reconcile independent edits after a confirmed conflict. Visible browser
+editors poll the stored version about every five seconds and refresh when the
+editor is idle. The browser reports a pending update while a local draft or
+save is in progress. This polling reports saved versions only. Desktop Office
+cursor updates and automatic refresh remain separate work. The storage schema
+stays unchanged.
+
+Browser presence lists other authorized browser users by their display names.
+Each host process tracks presence separately for each editor route and document
+generation. Keep an editor's requests on the same process. Collaborators must
+reach the same process to see each other. Hidden tabs try to leave, and
+entries expire after 20 seconds without a check-in or sooner at sign-in expiry.
+Visible tabs recheck the saved version on reconnect. A changed scope, such as
+after a host restart, requires reopening the document. Copy unsaved edits first.
 
 The local tool package runs on the portable .NET target. It loads a separate
 Windows component for personal OneDrive sign-in with `--wam`. See the

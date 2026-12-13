@@ -6,6 +6,7 @@
     <title>Workbook · CellBridge</title>
     <link rel="icon" href="{{assets}}/cellbridge-icon.png" type="image/png">
     <link rel="stylesheet" href="{{assets}}/workbook.css">
+    <link rel="stylesheet" href="{{assets}}/editor-presence.css">
     <script src="{{assets}}/workbook-client.js" defer></script>
     <script src="{{assets}}/workbook-summary.js" defer></script>
     <script src="{{assets}}/editor-session.js" defer></script>
@@ -26,6 +27,13 @@
             <h1 id="workbook-name">Workbook</h1>
             <span class="save-status" id="save-status" role="status" data-state="loading">Loading workbook…</span>
         </div>
+        <details class="editor-presence" hidden>
+            <summary aria-label="Also here"><span class="editor-presence-avatars" aria-hidden="true"></span></summary>
+            <div class="editor-presence-list" tabindex="0">
+                <h2>Also here</h2>
+                <ul></ul>
+            </div>
+        </details>
         <button id="find" type="button" aria-label="Find" aria-controls="find-bar" aria-expanded="false" title="Find and replace (Ctrl or Cmd + F)" aria-keyshortcuts="Control+f Meta+f" disabled>
             <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Find</span>
         </button>
@@ -33,6 +41,7 @@
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h13l3 3v13H4zM8 4v6h8V4M8 20v-6h8v6"/></svg>Save
         </button>
     </header>
+    <p class="editor-sync-status" role="status"></p>
 
     <main>
         <section class="workbook" aria-label="Workbook editor">

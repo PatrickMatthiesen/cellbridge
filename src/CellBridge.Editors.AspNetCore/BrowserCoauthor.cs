@@ -141,7 +141,7 @@ internal static class BrowserCoauthor
         }
     }
 
-    private static (string Subject, DateTimeOffset? ExpiresAt) GetRequestIdentity(HttpContext context, CellBridgeActor actor)
+    internal static (string Subject, DateTimeOffset? ExpiresAt) GetRequestIdentity(HttpContext context, CellBridgeActor actor)
     {
         var identity = context.User.Identities.FirstOrDefault(identity => identity.IsAuthenticated &&
             identity.HasClaim(claim => claim.Type == CellBridgeActor.SubjectClaim));

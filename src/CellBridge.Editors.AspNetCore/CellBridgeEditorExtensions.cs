@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace CellBridge.Editors.AspNetCore;
 
@@ -23,7 +24,11 @@ public static class CellBridgeEditorExtensions
     private const string Text = "text/plain; charset=utf-8";
     private static readonly string AssetVersion = typeof(CellBridgeEditorExtensions).Module.ModuleVersionId.ToString("N");
 
-    public static IServiceCollection AddCellBridgeEditors(this IServiceCollection services) => services.AddAntiforgery();
+    public static IServiceCollection AddCellBridgeEditors(this IServiceCollection services)
+    {
+        services.TryAddSingleton(services => new BrowserPresenceRegistry(services.GetService<TimeProvider>() ?? TimeProvider.System));
+        return services.AddAntiforgery();
+    }
 
     public static IEndpointRouteBuilder MapCellBridgeEditors(this IEndpointRouteBuilder app,
         Action<CellBridgeEditorOptions>? configure = null)
@@ -38,6 +43,7 @@ public static class CellBridgeEditorExtensions
         {
             ["cellbridge-icon.png"] = "image/png",
             ["editor-session.js"] = JavaScript,
+            ["editor-presence.css"] = Css,
         };
         if (options.EnableWord)
         {

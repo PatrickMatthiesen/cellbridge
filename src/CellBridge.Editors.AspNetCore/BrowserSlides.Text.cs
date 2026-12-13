@@ -49,7 +49,7 @@ internal static partial class BrowserSlides
                     element.Name == A + "prstGeom" && (string?)element.Attribute("prst") != "rect" ||
                     element.Name == A + "gradFill" || element.Name == A + "blipFill") == true;
             result = new BrowserShape((int)id, bounds.X, bounds.Y, bounds.Width, bounds.Height, style.Size, style.Bold,
-                style.Color, paragraphs.ToArray());
+                style.Color, paragraphs.ToArray(), BrowserPlaceholderRole(shape));
             return true;
         }
 

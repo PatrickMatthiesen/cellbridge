@@ -1,0 +1,119 @@
+.masthead:has(> .editor-presence) {
+    position: relative;
+}
+
+.editor-presence {
+    flex: none;
+    color: #233850;
+    font-size: 13px;
+}
+
+.editor-presence[hidden] {
+    display: none;
+}
+
+.editor-presence > summary {
+    display: grid;
+    place-items: center;
+    min-width: 40px;
+    min-height: 40px;
+    padding-inline: 3px;
+    border-radius: 6px;
+    list-style: none;
+    cursor: pointer;
+}
+
+.editor-presence > summary::-webkit-details-marker {
+    display: none;
+}
+
+.editor-presence > summary:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 1px;
+}
+
+.editor-presence > summary:hover,
+.editor-presence[open] > summary {
+    background: #eaf0f6;
+}
+
+.editor-presence-avatars {
+    display: flex;
+}
+
+.editor-presence-avatars > span {
+    display: grid;
+    place-items: center;
+    min-width: 25px;
+    min-height: 25px;
+    padding-inline: 2px;
+    border: 2px solid #fff;
+    border-radius: 999px;
+    background: #d3e6f9;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+}
+
+.editor-presence-avatars > span + span {
+    margin-inline-start: -6px;
+}
+
+.editor-presence-avatars > span:nth-child(2) { background: #e3dcf9; }
+.editor-presence-avatars > span:nth-child(3) { background: #d7eddf; }
+.editor-presence-avatars > span:nth-child(4) { background: #e4e9ef; }
+
+.editor-presence-list {
+    position: absolute;
+    z-index: 3;
+    inset-block-start: 100%;
+    inset-inline-end: var(--side, 8px);
+    width: min(220px, calc(100% - 24px));
+    max-height: 45vh;
+    overflow: auto;
+    padding: 10px 12px;
+    border: 1px solid #ccd7e4;
+    border-radius: 8px;
+    background: #fff;
+    box-shadow: 0 4px 14px #23385025;
+}
+
+.editor-presence-list h2 {
+    margin: 0 0 6px;
+    font-size: 13px;
+    font-weight: 650;
+}
+
+.editor-presence-list ul {
+    display: grid;
+    gap: 5px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    overflow-wrap: anywhere;
+}
+
+.editor-sync-status {
+    flex: none;
+    margin: 0;
+    color: #344f6f;
+    font-size: 12px;
+}
+
+.editor-sync-status:not(:empty) {
+    padding: 5px var(--side, 8px);
+    border-block-start: 1px solid #dbe5f1;
+    background: #f2f6fb;
+}
+
+@media (max-width: 420px) {
+    .masthead:has(> .editor-presence:not([hidden])) > #save {
+        flex: none;
+    }
+
+    .editor-presence-avatars > span {
+        min-width: 21px;
+        min-height: 21px;
+        font-size: 9px;
+    }
+}

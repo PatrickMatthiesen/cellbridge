@@ -18,7 +18,7 @@ const { outputFiles: [wordScript] } = await build({
 const id = '19e24826-d120-4747-9e4b-c67676760c17';
 const origin = 'https://cellbridge.test';
 const library = origin + '/library';
-const revision = { name: 'Test file', version: 'v1', csrfToken: 'token-1', canEdit: true };
+const revision = { name: 'Test file', version: 'v1', csrfToken: 'token-1', canEdit: true, canWrite: true };
 const word = {
     ...revision,
     paragraphs: [{
@@ -28,9 +28,10 @@ const word = {
 };
 const workbook = {
     ...revision,
+    canWrite: true,
     sheets: [{
         name: 'Sheet1',
-        cells: [{ address: 'A1', value: 'original', formula: null, readOnly: false }],
+        cells: [{ address: 'A1', value: 'original', formula: null, rawType: 'string', readOnly: false }],
         readOnly: false,
         readOnlyRanges: [],
     }],
@@ -46,7 +47,7 @@ const slides = {
     },
 };
 
-async function openEditor(t, name, data, post) {
+async function openEditor(t, name, data, post, { fakeTimers = false } = {}) {
     const markup = (await readAsset(name + '.html'))
         .replaceAll('{{documentId}}', id)
         .replaceAll('{{apiUrl}}', '/api/editor')
@@ -54,6 +55,14 @@ async function openEditor(t, name, data, post) {
     const { window } = new JSDOM(markup, { url: origin + '/edit/' + id, runScripts: 'outside-only' });
     t.after(() => window.close());
     const { document } = window;
+    let online = true;
+    let current = data;
+    Object.defineProperty(window.navigator, 'onLine', { get: () => online });
+    if (fakeTimers) {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        window.setTimeout = setTimeout;
+        window.clearTimeout = clearTimeout;
+    }
     const requests = [];
     const visited = [];
     window.navigation = {
@@ -71,8 +80,11 @@ async function openEditor(t, name, data, post) {
         window.Range.prototype.getBoundingClientRect = () => new window.DOMRect();
         window.Range.prototype.getClientRects = () => [];
     }
-    window.fetch = async (_url, options) => {
-        if (options.method !== 'POST') return Response.json(data);
+    window.fetch = async (url, options) => {
+        if (new URL(url, window.location.href).pathname === '/api/editor/presence') {
+            return Response.json({ version: current.version, canWrite: current.canWrite, collaborators: [] });
+        }
+        if (options.method !== 'POST') return Response.json(current);
         requests.push(options);
         return post(requests.length);
     };
@@ -92,11 +104,20 @@ async function openEditor(t, name, data, post) {
     const field = document.querySelector(fields[name]);
     const notice = document.getElementById(name === 'Slides' ? 'message' : 'notice-text');
     return {
-        notice, status, requests, visited,
+        document, window, notice, status, requests, visited,
         get text() { return name === 'Word' ? field.textContent : field.value; },
         save: document.getElementById('save'),
         retry: document.getElementById('retry'),
         back: document.querySelector('.library-link'),
+        connection(connected, latest = current) {
+            online = connected;
+            current = latest;
+            window.dispatchEvent(new window.Event(online ? 'online' : 'offline'));
+        },
+        async advance(ms) {
+            t.mock.timers.tick(ms);
+            await setImmediate();
+        },
         async edit(text) {
             field.focus();
             if (name === 'Word') {
@@ -124,11 +145,69 @@ async function openEditor(t, name, data, post) {
     };
 }
 
-for (const [name, data, malformed] of [
-    ['Word', word, { ...word, paragraphs: [null] }],
-    ['Workbook', workbook, { ...workbook, sheets: [{ ...workbook.sheets[0], readOnlyRanges: null }] }],
-    ['Slides', slides, { ...slides, deck: { ...slides.deck, slides: [{ shapes: null }] } }],
+const offlineDraft = 'offline draft';
+for (const [name, data, malformed, saved] of [
+    ['Word', word, { ...word, paragraphs: [null] },
+        { paragraphs: [{ ...word.paragraphs[0], runs: [{ text: offlineDraft, sourceRun: 0 }] }] }],
+    ['Workbook', workbook, { ...workbook, sheets: [{ ...workbook.sheets[0], readOnlyRanges: null }] },
+        { sheets: [{ ...workbook.sheets[0], cells: [{ ...workbook.sheets[0].cells[0], value: offlineDraft }] }] }],
+    ['Slides', slides, { ...slides, deck: { ...slides.deck, slides: [{ shapes: null }] } },
+        { deck: { ...slides.deck, slides: [{ shapes: [{ ...slides.deck.slides[0].shapes[0],
+            paragraphs: [{ text: offlineDraft, readOnly: false }],
+        }] }] } }],
 ]) {
+    test(name + ' retains an offline draft and autosaves it after reconnecting', async t => {
+        const editor = await openEditor(t, name, data, () =>
+            Response.json({ ...data, ...saved, version: 'v2' }), { fakeTimers: true });
+        editor.connection(false);
+        await editor.edit(offlineDraft);
+        await editor.advance(1500);
+        editor.saveShortcut();
+        editor.back.click();
+        editor.hide();
+        await setImmediate();
+        assert.equal(editor.text, offlineDraft);
+        assert.equal(editor.status.textContent, 'Unsaved changes');
+        assert.deepEqual(editor.requests, []);
+        assert.deepEqual(editor.visited, []);
+
+        editor.connection(true);
+        await editor.advance(1500);
+        assert.equal(editor.requests.length, 1);
+        assert.equal(editor.text, offlineDraft);
+        assert.equal(editor.status.textContent, 'Autosaved');
+    });
+
+    for (const [action, save] of [
+        ['the Save button', editor => editor.save.click()],
+        ['the Save shortcut', editor => editor.saveShortcut()],
+    ]) {
+        test(name + ' can reconcile a held offline draft with ' + action, async t => {
+            const initial = { ...data, presenceScope: 'same-file', mergeScope: 'same-file' };
+            const peer = { ...initial, name: 'Renamed file', version: 'v2', csrfToken: 'token-2' };
+            const editor = await openEditor(t, name, initial, attempt => attempt === 1
+                ? Response.json({ error: 'The file changed.' }, { status: 409 })
+                : Response.json({ ...peer, ...saved, version: 'v3' }), { fakeTimers: true });
+            editor.connection(false);
+            await editor.edit(offlineDraft);
+            editor.connection(true, peer);
+            await setImmediate();
+            await editor.advance(1500);
+
+            const sync = editor.document.querySelector('.editor-sync-status');
+            assert.match(sync.textContent, /Use Save to reconcile your edits/);
+            assert.equal(editor.text, offlineDraft);
+            assert.deepEqual(editor.requests, []);
+            assert.equal(editor.save.disabled, false);
+
+            save(editor);
+            await setImmediate();
+            assert.deepEqual(editor.requests.map(request => JSON.parse(request.body).version), ['v1', 'v2']);
+            assert.equal(editor.text, offlineDraft);
+            assert.equal(editor.status.textContent, 'Saved');
+        });
+    }
+
     test(name + ' retains local edits after an unusable save response', async t => {
         const editor = await openEditor(t, name, data, () => Response.json(malformed));
         await editor.edit('local draft');
@@ -163,6 +242,7 @@ for (const [name, data, malformed] of [
             editor.hide();
             await setImmediate();
             assert.equal(editor.requests.length, 1);
+            editor.connection(false);
             editor.back.click();
             pending.resolve(response());
             await setImmediate();
@@ -174,6 +254,7 @@ for (const [name, data, malformed] of [
             assert.equal(editor.text, 'local draft');
             assert.equal(editor.requests[0].redirect, 'manual');
 
+            editor.connection(true);
             await editor.edit('later local edit');
             editor.hide();
             editor.saveShortcut();
@@ -203,3 +284,30 @@ for (const [name, data, malformed] of [
         assert.equal(editor.save.disabled, name !== 'Workbook');
     });
 }
+
+test('Word preserves an offline review draft until the user submits it online', async t => {
+    const editor = await openEditor(t, 'Word', { ...word, canReview: true }, () =>
+        Response.json({ ...word, canReview: true, version: 'v2' }), { fakeTimers: true });
+    const { document, window } = editor;
+    editor.connection(false);
+    document.getElementById('add-comment').click();
+    const draft = document.getElementById('review-text');
+    draft.value = 'Offline comment';
+    draft.dispatchEvent(new window.Event('input', { bubbles: true }));
+    const submit = document.getElementById('review-submit');
+    assert.equal(submit.disabled, false);
+    submit.click();
+    await setImmediate();
+    assert.deepEqual(editor.requests, []);
+    assert.equal(draft.value, 'Offline comment');
+    assert.match(editor.notice.textContent, /offline/i);
+
+    editor.connection(true);
+    await editor.advance(1500);
+    assert.deepEqual(editor.requests, []);
+    submit.click();
+    await setImmediate();
+    assert.equal(editor.requests.length, 1);
+    assert.equal(JSON.parse(editor.requests[0].body).review.text, 'Offline comment');
+    assert.equal(document.getElementById('review-form').hidden, true);
+});

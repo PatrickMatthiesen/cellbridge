@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Claims;
@@ -19,7 +20,7 @@ internal sealed class BrowserEditorFixture(WebApplication app) : IAsyncDisposabl
 {
     public CellBridgeDocumentService Service => app.Services.GetRequiredService<CellBridgeDocumentService>();
 
-    public static async Task<BrowserEditorFixture> StartAsync()
+    public static async Task<BrowserEditorFixture> StartAsync(Action<IServiceCollection>? configureServices = null)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -33,6 +34,7 @@ internal sealed class BrowserEditorFixture(WebApplication app) : IAsyncDisposabl
         builder.Services.AddSingleton(new AuthenticationOrigin("https://localhost"));
         builder.Services.AddAuthentication("test-cookie").AddCookie("test-cookie");
         builder.Services.AddAntiforgery(options => options.HeaderName = AuthenticationServices.AntiforgeryHeader);
+        configureServices?.Invoke(builder.Services);
         builder.Services.AddWebDemo();
 
         var app = builder.Build();
@@ -42,10 +44,13 @@ internal sealed class BrowserEditorFixture(WebApplication app) : IAsyncDisposabl
         app.UseAntiforgery();
         app.MapCellBridge();
         app.MapWebDemo();
-        app.MapGet("/test-sign-in/{subject}", async (HttpContext context, string subject, bool canCreate) =>
+        app.MapGet("/test-sign-in/{subject}", async (HttpContext context, string subject, bool canCreate, string? displayName,
+            long? expiresAtUnixSeconds) =>
         {
             var claims = new List<Claim> { new(CellBridgeActor.SubjectClaim, subject), new(ClaimTypes.Name, subject) };
             if (canCreate) claims.Add(new(CellBridgeActor.CreateClaim, "true"));
+            if (displayName is not null) claims.Add(new(CellBridgeActor.DisplayNameClaim, displayName));
+            if (expiresAtUnixSeconds is { } expiry) claims.Add(new("exp", expiry.ToString(CultureInfo.InvariantCulture)));
             await context.SignInAsync("test-cookie", new ClaimsPrincipal(new ClaimsIdentity(claims, "test-cookie")));
             return Results.Ok();
         });
@@ -56,20 +61,22 @@ internal sealed class BrowserEditorFixture(WebApplication app) : IAsyncDisposabl
     public HttpClient CreateClient() =>
         new(new CookieHandler(app.GetTestServer().CreateHandler())) { BaseAddress = new("https://localhost") };
 
-    public async Task<HttpClient> SignInAsync(string subject, bool canCreate = true)
+    public async Task<HttpClient> SignInAsync(string subject, bool canCreate = true, string? displayName = null,
+        DateTimeOffset? expiresAt = null)
     {
         var client = CreateClient();
-        using var response = await client.GetAsync($"/test-sign-in/{subject}?canCreate={canCreate}");
+        var path = $"/test-sign-in/{subject}?canCreate={canCreate}";
+        if (displayName is not null) path += $"&displayName={Uri.EscapeDataString(displayName)}";
+        if (expiresAt is { } expiry)
+            path += $"&expiresAtUnixSeconds={expiry.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture)}";
+        using var response = await client.GetAsync(path);
         response.EnsureSuccessStatusCode();
         return client;
     }
 
     public static async Task<(Guid Id, string Download)> CreateDocumentAsync(HttpClient client, string name, string type)
     {
-        var library = await client.GetStringAsync("/library");
-        var token = WebUtility.HtmlDecode(Regex.Match(library,
-            "name=\"__RequestVerificationToken\"[^>]*value=\"([^\"]+)\"").Groups[1].Value);
-        Assert.False(string.IsNullOrWhiteSpace(token));
+        var token = await ReadLibraryCsrfTokenAsync(client);
         using var request = new HttpRequestMessage(HttpMethod.Post, "/api/documents")
         {
             Content = JsonContent.Create(new { name, type }),
@@ -83,6 +90,15 @@ internal sealed class BrowserEditorFixture(WebApplication app) : IAsyncDisposabl
         Assert.Equal(name, document.Name);
         Assert.NotEqual(Guid.Empty, document.ResourceId);
         return (document.ResourceId, $"{location}?download=true");
+    }
+
+    public static async Task<string> ReadLibraryCsrfTokenAsync(HttpClient client)
+    {
+        var library = await client.GetStringAsync("/library");
+        var token = WebUtility.HtmlDecode(Regex.Match(library,
+            "name=\"__RequestVerificationToken\"[^>]*value=\"([^\"]+)\"").Groups[1].Value);
+        Assert.False(string.IsNullOrWhiteSpace(token));
+        return token;
     }
 
     public ValueTask DisposeAsync() => app.DisposeAsync();
