@@ -45,10 +45,12 @@ jobs:
           path: ~/.nuget/packages
           key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'Directory.*', 'nuget.config', '**/*.csproj') }}
           restore-keys: ${{ runner.os }}-nuget-
-      - run: dotnet test tests/CellBridge.FssHttp.Tests --nologo --verbosity minimal
-      - run: dotnet test tests/CellBridge.FssHttpB.Tests --nologo --verbosity minimal
-      - run: dotnet test tests/OfficeInspectors.Adapter --nologo --verbosity minimal
-      - run: dotnet test tests/CellBridge.WebDemo.Tests --nologo --verbosity minimal
+      - name: Build protocol tests
+        run: |
+          dotnet new sln --name protocol --output artifacts/tmp
+          dotnet sln artifacts/tmp/protocol.slnx add tests/CellBridge.FssHttp.Tests tests/CellBridge.FssHttpB.Tests tests/OfficeInspectors.Adapter tests/CellBridge.WebDemo.Tests
+          dotnet build artifacts/tmp/protocol.slnx --nologo --verbosity minimal
+      - run: dotnet test artifacts/tmp/protocol.slnx --no-build --nologo --verbosity minimal
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
@@ -61,7 +63,105 @@ jobs:
             artifacts/packages/*.snupkg
             artifacts/packages/manifest.json
           if-no-files-found: error
-  storage:
+  storage-rtc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '11.0.101'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'Directory.*', 'nuget.config', '**/*.csproj') }}
+          restore-keys: ${{ runner.os }}-nuget-
+      - run: >-
+          dotnet test tests/CellBridge.Storage.Tests
+          --filter "FullyQualifiedName~OfficeRealTime"
+          --nologo --verbosity minimal --logger trx --results-directory artifacts/test-results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: storage-rtc-evidence
+          path: artifacts/test-results/*.trx
+  storage-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CELLBRIDGE_QUALIFICATION_DIRECTORY: ${{ github.workspace }}/artifacts/recovery
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '11.0.101'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'Directory.*', 'nuget.config', '**/*.csproj') }}
+          restore-keys: ${{ runner.os }}-nuget-
+      - run: >-
+          dotnet test tests/CellBridge.Storage.Tests
+          --filter "FullyQualifiedName~DatabaseRecoveryTests|FullyQualifiedName~ProcessTests|FullyQualifiedName~NormalizedPostgreSqlProviderTests"
+          --nologo --verbosity minimal --logger trx --results-directory artifacts/test-results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: storage-recovery-evidence
+          path: artifacts/test-results/*.trx
+  storage-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CELLBRIDGE_QUALIFICATION_DIRECTORY: ${{ github.workspace }}/artifacts/recovery
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '11.0.101'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'Directory.*', 'nuget.config', '**/*.csproj') }}
+          restore-keys: ${{ runner.os }}-nuget-
+      - run: >-
+          dotnet test tests/CellBridge.Storage.Tests
+          --filter "FullyQualifiedName!~OfficeRealTime&FullyQualifiedName!~DatabaseRecoveryTests&FullyQualifiedName!~ProcessTests&FullyQualifiedName!~NormalizedPostgreSqlProviderTests"
+          --nologo --verbosity minimal --logger trx --results-directory artifacts/test-results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: storage-core-evidence
+          path: |
+            artifacts/recovery/environment.json
+            artifacts/test-results/*.trx
+  interop-benchmarks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '11.0.101'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'Directory.*', 'nuget.config', '**/*.csproj') }}
+          restore-keys: ${{ runner.os }}-nuget-
+      - name: Build interoperability and benchmark tests
+        run: |
+          dotnet new sln --name interop-benchmarks --output artifacts/tmp
+          dotnet sln artifacts/tmp/interop-benchmarks.slnx add tests/CellBridge.Interop.Tests tests/CellBridge.Benchmarks.Tests
+          dotnet build artifacts/tmp/interop-benchmarks.slnx --nologo --verbosity minimal
+      - run: >-
+          dotnet test artifacts/tmp/interop-benchmarks.slnx --no-build
+          --nologo --verbosity minimal --logger trx --results-directory artifacts/test-results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: interop-benchmarks-evidence
+          path: artifacts/test-results/*.trx
+  solution-other:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -82,7 +182,6 @@ jobs:
       ConnectionStrings__cellbridge: Host=localhost;Port=5432;Database=cellbridge;Username=cellbridge;Password=cellbridge-tests
       CELLBRIDGE_LISTS_TEST_CONNECTION_STRING: Host=localhost;Port=5432;Database=cellbridge;Username=cellbridge;Password=cellbridge-tests
       CELLBRIDGE_LISTS_REQUIRE_DATABASE: 'true'
-      CELLBRIDGE_QUALIFICATION_DIRECTORY: ${{ github.workspace }}/artifacts/recovery
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
@@ -93,16 +192,49 @@ jobs:
           path: ~/.nuget/packages
           key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'Directory.*', 'nuget.config', '**/*.csproj') }}
           restore-keys: ${{ runner.os }}-nuget-
-      - run: dotnet build tools/CellBridge.Storage.Setup --nologo
+      - name: Select the remaining solution projects
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          solution = Path('CellBridge.slnx').resolve()
+          projects = [project.attrib['Path'] for project in ET.parse(solution).iter('Project')]
+          separate = {
+              'tests/CellBridge.Storage.Tests/CellBridge.Storage.Tests.csproj',
+              'tests/CellBridge.SqlServer.Tests/CellBridge.SqlServer.Tests.csproj',
+              'tests/CellBridge.Interop.Tests/CellBridge.Interop.Tests.csproj',
+              'tests/CellBridge.Benchmarks.Tests/CellBridge.Benchmarks.Tests.csproj',
+          }
+          assert separate.issubset(projects)
+          output = Path('artifacts/tmp/solution-other.slnf')
+          output.parent.mkdir(parents=True, exist_ok=True)
+          output.write_text(json.dumps({'solution': {
+              'path': str(solution), 'projects': [project for project in projects if project not in separate]}}))
+          PY
+      - run: dotnet build artifacts/tmp/solution-other.slnf --nologo --verbosity minimal
       - run: dotnet tools/CellBridge.Storage.Setup/bin/Debug/net11.0/CellBridge.Storage.Setup.dll
-      - run: dotnet test CellBridge.slnx -m:1 --filter "FullyQualifiedName!~CellBridge.SqlServer.Tests" --nologo --verbosity minimal --logger trx --results-directory artifacts/test-results
+      - run: >-
+          dotnet test artifacts/tmp/solution-other.slnf --no-build -m:1
+          --nologo --verbosity minimal --logger trx --results-directory artifacts/test-results
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: storage-evidence
-          path: |
-            artifacts/recovery/environment.json
-            artifacts/test-results/*.trx
+          name: solution-other-evidence
+          path: artifacts/test-results/*.trx
+  storage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [storage-core, storage-recovery, storage-rtc, interop-benchmarks, solution-other]
+    if: always()
+    steps:
+      - name: Require all storage jobs to pass
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"
   sqlserver:
     runs-on: ubuntu-latest
     timeout-minutes: 15

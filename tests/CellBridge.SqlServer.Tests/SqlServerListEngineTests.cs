@@ -1,6 +1,5 @@
 using System.Data;
 using System.Data.Common;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using CellBridge.Lists;
@@ -11,8 +10,8 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace CellBridge.SqlServer.Tests;
 
-// Each test uses a separate logical database in the existing native Aspire fixture.
-// No extra engine/container, shared fixture edits or document-provider dependencies.
+// Each test uses a unique workspace. Row-level security also hides all records
+// from connections that have no workspace context.
 [Collection("SQL Server")]
 public sealed partial class SqlServerListEngineTests(SqlServerFixture fixture)
 {
@@ -398,31 +397,19 @@ public sealed partial class SqlServerListEngineTests(SqlServerFixture fixture)
         Assert.Throws<ArgumentException>(() => new SqlServerListEngine(mars));
     }
 
-    private async Task<Environment> SetupAsync(params IInterceptor[] interceptors)
+    private Task<Environment> SetupAsync(params IInterceptor[] interceptors) =>
+        SetupWorkspaceAsync(fixture.GetListEngineDatabaseAsync(), interceptors);
+
+    private Task<Environment> SetupIsolatedAsync() =>
+        SetupWorkspaceAsync(fixture.CreateListEngineDatabaseAsync());
+
+    private static async Task<Environment> SetupWorkspaceAsync(
+        Task<(DbContextOptions<SqlServerListDbContext> AdminOptions, string Runtime)> database,
+        params IInterceptor[] interceptors)
     {
-        var admin = await fixture.CreateDatabaseAsync();
-        var adminOptions = new DbContextOptionsBuilder<SqlServerListDbContext>().UseSqlServer(admin).Options;
-        await new SqlServerListMigrator(adminOptions).MigrateAsync();
+        var (adminOptions, runtime) = await database;
         var workspace = Guid.NewGuid();
         await SqlServerListSetup.RegisterWorkspaceAsync(adminOptions, workspace, "Runtime tests", Admin.Subject);
-        var user = "cb_lists_" + Guid.NewGuid().ToString("N");
-        var password = "Cb!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
-        await using (var connection = new SqlConnection(admin))
-        {
-            await connection.OpenAsync();
-            await using var setup = new SqlCommand($"""
-                CREATE LOGIN [{user}] WITH PASSWORD='{password}';
-                CREATE USER [{user}] FOR LOGIN [{user}];
-                GRANT VIEW DEFINITION ON SCHEMA::cellbridge_lists TO [{user}];
-                """, connection);
-            await setup.ExecuteNonQueryAsync();
-            foreach (var (table, permissions) in SqlServerListEngine.RuntimePermissions)
-            {
-                await using var grant = new SqlCommand($"GRANT {string.Join(',', permissions)} ON cellbridge_lists.[{table}] TO [{user}]", connection);
-                await grant.ExecuteNonQueryAsync();
-            }
-        }
-        var runtime = new SqlConnectionStringBuilder(admin) { UserID = user, Password = password, MaxPoolSize = 8 }.ConnectionString;
         var runtimeOptions = new DbContextOptionsBuilder<SqlServerListDbContext>().UseSqlServer(runtime).AddInterceptors(interceptors).Options;
         return new Environment(adminOptions, runtimeOptions, runtime, workspace);
     }

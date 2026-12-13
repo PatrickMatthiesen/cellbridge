@@ -19,7 +19,8 @@ public sealed partial class SqlServerListEngineTests
     [InlineData("key_compare", "TAKE OWNERSHIP")]
     public async Task QueryFunctionModificationPermissionsFailHealthAndOperations(string function, string permission)
     {
-        var env = await SetupAsync();
+        // A failed assertion before REVOKE must leave the shared login restricted.
+        var env = await SetupIsolatedAsync();
         var list = await env.CreateListAsync();
         await env.Engine.CheckHealthAsync();
         var user = new SqlConnectionStringBuilder(env.Runtime).UserID;
