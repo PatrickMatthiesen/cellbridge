@@ -213,6 +213,56 @@ Use `--script <file>` for a command file or `--script -` for standard input.
 Scripts expect `Success` for each edit unless `expect <status> <edit-or-retry>`
 specifies another status.
 
+## Execute typed Excel and PowerPoint commands
+
+Use `excel execute` or `powerpoint execute` with `--backend office` or
+`--backend native`. The CLI reads one JSON command from standard input and
+writes one JSON result to standard output. Close standard input after the
+command. The `operation` field uses a string such as `listSheets` or
+`listSlides`.
+
+Office uses the direct document URL and the Office session credentials.
+Native uses the WebDemo login and password. Pass the HTTPS browser editor URL
+or pass the document GUID with `--server <origin>`. Use `--prefix` when the
+host maps the editor routes under a separate route group. Set
+`CELLBRIDGE_PATH_BASE` if the application has a path base. Use
+`CELLBRIDGE_PASSWORD` for cookie sign-in because the command uses standard input.
+
+```sh
+printf '%s\n' '{"operation":"listSheets"}' |
+  cellbridge --backend office excel execute "$WORKBOOK_URL" --json
+printf '%s\n' '{"operation":"listSlides"}' |
+  cellbridge --backend native powerpoint execute "$PRESENTATION_ID" --server "$SERVER_ORIGIN" --json
+```
+
+Use the returned sheet, slide and shape IDs when addressing part of a document.
+Excel supports `listSheets`, `readRange`, `setCells`, `clearRange` and
+`addSheet`. Use the `sheets` array with `setCells` to submit edits across
+worksheets as one batch. PowerPoint supports `listSlides`, `readSlide`,
+`setShapeText`, `setSlideNotes`, `addSlide` and `deleteSlide`. Run
+`excel execute --help` or `powerpoint execute --help` for command examples.
+
+Writes require the exact `version` returned by a read on the same backend
+and document. For example, use the Office workbook version from
+`listSheets` and the target sheet ID to set `B2` to the number 42.
+
+```sh
+jq -nc --arg version "$VERSION" --argjson sheetId "$SHEET_ID" \
+  '{operation:"setCells",version:$version,sheets:[{sheetId:$sheetId,edits:[{address:"B2",value:{type:"number",rawValue:"42"}}]}]}' |
+  cellbridge --backend office excel execute "$WORKBOOK_URL" --json
+```
+
+The exit code is 0 for success, 2 for invalid input, 130 for cancellation
+and 1 for other failures. Diagnostics go to standard error. Read the
+document again after `conflict`, `baseRevisionUnavailable` or
+`outcomeUnknown`. If the result was `outcomeUnknown`, check whether the
+write took effect before submitting a new command.
+
+SDK callers can sign in once with `NativeDocumentClient.SignInAsync` and
+bind a document with `ForWorkbook` or `ForPresentation`. These methods
+return the same typed operation interfaces as `ExcelWorkbookSession` and
+`PowerPointPresentationSession` over an Office document session.
+
 ## Review tracked Word changes
 
 Select a backend for `word revisions`. Office uses the direct document URL and

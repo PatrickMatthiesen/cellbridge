@@ -17,6 +17,165 @@ public sealed class McpOfficeTests
     private const string PresentationPath = "/shared/briefing.pptx";
 
     [Fact]
+    public async Task TypedPowerPointCommandsEditNotesShapesAndSlidesWithoutRetargeting()
+    {
+        const string tool = "execute_powerpoint_command";
+        await using var host = await McpTestHost.StartAsync(configure: options => options.MaxReadCells = 1);
+        var document = await host.CreateOfficeDocumentAsync(PresentationPath, PresentationPackage());
+        using var http = host.CreateHttp("owner");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+        var opened = await SuccessAsync(mcp, "open_presentation", new { resourceId = document.ResourceId });
+        var presentationHandle = opened.GetProperty("presentationHandle").GetString();
+        var listed = await Execute(new { operation = "listSlides" });
+        AssertWriteStatus(listed, "success");
+        Assert.True(listed.GetProperty("canEdit").GetBoolean());
+        var slideId = Assert.Single(listed.GetProperty("slides").EnumerateArray()).GetProperty("id").GetUInt32();
+        var initial = Version(listed);
+        Assert.Matches("^[A-F0-9]{64}$", initial);
+        Assert.NotEqual(Revision(opened), initial);
+        Assert.DoesNotContain("pptx-office.", listed.GetRawText());
+        AssertWriteStatus(await Execute(new { operation = "deleteSlide", slideId, version = Revision(opened) }, "legacy"),
+            "baseRevisionUnavailable");
+
+        var slide = (await Execute(new { operation = "readSlide", slideId, version = initial })).GetProperty("slide");
+        var shapeId = Assert.Single(slide.GetProperty("shapes").EnumerateArray()).GetProperty("id").GetUInt32();
+        Assert.Contains("65536 UTF-8 bytes", await ErrorAsync(mcp, tool, new
+        {
+            presentationHandle, operationId = "oversized-notes",
+            command = new { operation = "setSlideNotes", slideId, text = new string('x', 65_537), version = initial },
+        }));
+        var notes = await Execute(new { operation = "setSlideNotes", slideId, text = "Speaker notes", version = initial }, "notes");
+        AssertWriteStatus(notes, "success");
+        var updatedShape = await Execute(new
+        {
+            operation = "setShapeText", slideId, shapeId, text = "Final", version = Version(notes),
+        }, "shape");
+        AssertWriteStatus(updatedShape, "success");
+        AssertWriteStatus(await Execute(new { operation = "addSlide", version = initial }, "stale"), "conflict");
+        var add = new { operation = "addSlide", layoutFromSlideId = slideId, version = Version(updatedShape) };
+        var added = await Execute(add, "add");
+        AssertWriteStatus(added, "success");
+        var addedId = added.GetProperty("addedSlideId").GetUInt32();
+
+        var firstPage = await Execute(new { operation = "listSlides" });
+        var firstSummary = Assert.Single(firstPage.GetProperty("slides").EnumerateArray());
+        Assert.Equal(slideId, firstSummary.GetProperty("id").GetUInt32());
+        Assert.Equal(0, firstSummary.GetProperty("position").GetInt32());
+        var secondPage = await SuccessAsync(mcp, tool, new
+        {
+            presentationHandle, command = new { operation = "listSlides", version = Version(firstPage) },
+            startIndex = firstPage.GetProperty("nextIndex").GetInt32(), maxSlides = 1,
+        });
+        var secondSummary = Assert.Single(secondPage.GetProperty("slides").EnumerateArray());
+        Assert.Equal(addedId, secondSummary.GetProperty("id").GetUInt32());
+        Assert.Equal(1, secondSummary.GetProperty("position").GetInt32());
+        Assert.Equal(Version(firstPage), Version(secondPage));
+        Assert.False(secondPage.TryGetProperty("nextIndex", out var nextIndex) && nextIndex.ValueKind == JsonValueKind.Number);
+        var deleted = await Execute(new { operation = "deleteSlide", slideId = addedId, version = Version(added) }, "delete");
+        AssertWriteStatus(deleted, "success");
+        Assert.True(JsonElement.DeepEquals(added, await Execute(add, "add")));
+        var final = await Execute(new { operation = "listSlides" });
+        Assert.Equal(slideId, Assert.Single(final.GetProperty("slides").EnumerateArray()).GetProperty("id").GetUInt32());
+        Assert.Equal(Version(deleted), Version(final));
+        slide = (await Execute(new { operation = "readSlide", slideId, version = Version(final) })).GetProperty("slide");
+        Assert.Equal("Speaker notes", slide.GetProperty("notes").GetString());
+        Assert.Equal("Final", Text(Assert.Single(slide.GetProperty("shapes").EnumerateArray())));
+
+        Task<JsonElement> Execute(object command, string? operationId = null) =>
+            SuccessAsync(mcp, tool, new { presentationHandle, command, operationId });
+    }
+
+    [Fact]
+    public async Task TypedPowerPointListSlidesReturnsSummaryForOversizedSlide()
+    {
+        const string tool = "execute_powerpoint_command";
+        await using var host = await McpTestHost.StartAsync();
+        var document = await host.CreateOfficeDocumentAsync(PresentationPath, PresentationPackage(new string('x', 300_000)));
+        using var http = host.CreateHttp("owner");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+        var opened = await SuccessAsync(mcp, "open_presentation", new { resourceId = document.ResourceId });
+        var presentationHandle = opened.GetProperty("presentationHandle").GetString();
+
+        var listed = await SuccessAsync(mcp, tool, new
+        {
+            presentationHandle, command = new { operation = "listSlides" }, maxSlides = 1,
+        });
+        AssertWriteStatus(listed, "success");
+        var summary = Assert.Single(listed.GetProperty("slides").EnumerateArray());
+        Assert.Equal(2, summary.GetPropertyCount());
+        var slideId = summary.GetProperty("id").GetUInt32();
+        Assert.Equal(0, summary.GetProperty("position").GetInt32());
+        Assert.Contains("response is too large", await ErrorAsync(mcp, tool, new
+        {
+            presentationHandle, command = new { operation = "readSlide", slideId, version = Version(listed) },
+        }));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TypedCommandsRetryOnlyTheRetainedProposalAfterLosingASaveResponse(bool powerpoint)
+    {
+        SaveFailureRepository? repository = null;
+        await using var host = await McpTestHost.StartAsync(wrapRepository: inner => repository = new(inner));
+        var document = powerpoint
+            ? await host.CreateOfficeDocumentAsync(PresentationPath, PresentationPackage())
+            : await host.CreateWorkbookAsync();
+        await host.SetPeerAccessAsync(document.ResourceId, DocumentAccess.Read | DocumentAccess.Write);
+        using var http = host.CreateHttp("peer");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+        var opened = await SuccessAsync(mcp, powerpoint ? "open_presentation" : "open_workbook",
+            new { resourceId = document.ResourceId });
+        var handleName = powerpoint ? "presentationHandle" : "workbookHandle";
+        var handle = opened.GetProperty(handleName).GetString();
+        var tool = powerpoint ? "execute_powerpoint_command" : "execute_excel_command";
+        var list = new { operation = powerpoint ? "listSlides" : "listSheets" };
+        var version = Version(await SuccessAsync(mcp, tool, Arguments(list)));
+        object command = powerpoint ? new { operation = "addSlide", version } :
+            new { operation = "addSheet", version, sheetName = "Budget" };
+        var request = Arguments(command, "write");
+        var contentVersion = (await host.ReadControlAsync(document.ResourceId)).Head.ContentVersion;
+
+        repository!.DropSaveResponses = true;
+        var unknown = await SuccessAsync(mcp, tool, request);
+        AssertWriteStatus(unknown, "outcomeUnknown");
+        Assert.DoesNotContain(SaveFailureRepository.Error, unknown.GetRawText());
+        Assert.Equal(contentVersion + 1, (await host.ReadControlAsync(document.ResourceId)).Head.ContentVersion);
+        repository.DropSaveResponses = false;
+
+        object modified = powerpoint ? new { operation = "addSlide", version, layoutFromSlideId = 256 } :
+            new { operation = "addSheet", version, sheetName = "Modified" };
+        Assert.Contains("different tool or arguments", await ErrorAsync(mcp, tool, Arguments(modified, "write")));
+        Assert.Contains("same arguments", await ErrorAsync(mcp, tool, Arguments(command, "another")));
+        Assert.Contains("same arguments", await ErrorAsync(mcp, tool, Arguments(list)));
+        object legacyArguments = powerpoint
+            ? new { presentationHandle = handle, baseRevision = Revision(opened), operationId = "legacy" }
+            : new { workbookHandle = handle, sheetName = "Legacy", operationId = "legacy" };
+        Assert.Contains("same arguments",
+            await ErrorAsync(mcp, powerpoint ? "add_slide" : "add_sheet", legacyArguments));
+
+        var confirmed = await SuccessAsync(mcp, tool, request);
+        AssertWriteStatus(confirmed, "success");
+        await host.SetPeerAccessAsync(document.ResourceId, DocumentAccess.Read);
+        await ErrorAsync(mcp, tool, request);
+        await host.SetPeerAccessAsync(document.ResourceId, DocumentAccess.Read | DocumentAccess.Write);
+        Assert.True(JsonElement.DeepEquals(confirmed, await SuccessAsync(mcp, tool, request)));
+        Assert.Equal(contentVersion + 1, (await host.ReadControlAsync(document.ResourceId)).Head.ContentVersion);
+        var listed = await SuccessAsync(mcp, tool, Arguments(list));
+        Assert.Equal(2, listed.GetProperty(powerpoint ? "slides" : "sheets").GetArrayLength());
+
+        object Arguments(object command, string? operationId = null) => new Dictionary<string, object?>
+        {
+            [handleName] = handle,
+            ["command"] = command,
+            ["operationId"] = operationId,
+        };
+    }
+
+    [Fact]
     public async Task WordToolsReadPageEditDiffAndCloseOverHttp()
     {
         await using var host = await McpTestHost.StartAsync(configure: options => options.MaxReadCells = 1);
@@ -618,7 +777,7 @@ public sealed class McpOfficeTests
         return stream.ToArray();
     }
 
-    private static byte[] PresentationPackage()
+    private static byte[] PresentationPackage(string text = "Draft")
     {
         using var stream = new MemoryStream();
         stream.Write(OfficeDocumentTemplates.CreatePowerPointPresentation());
@@ -630,7 +789,7 @@ public sealed class McpOfficeTests
                 new P.NonVisualShapeProperties(new P.NonVisualDrawingProperties { Id = 2, Name = "Title" },
                     new P.NonVisualShapeDrawingProperties(), new P.ApplicationNonVisualDrawingProperties()),
                 new P.ShapeProperties(),
-                new P.TextBody(new A.BodyProperties(), new A.ListStyle(), new A.Paragraph(new A.Run(new A.Text("Draft"))))));
+                new P.TextBody(new A.BodyProperties(), new A.ListStyle(), new A.Paragraph(new A.Run(new A.Text(text))))));
         }
         return stream.ToArray();
     }

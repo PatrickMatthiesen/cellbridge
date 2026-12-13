@@ -39,6 +39,12 @@ public sealed class PowerPointPresentation
         PowerPointPackage.CheckSize(package);
         var bytes = package.ToArray();
         using var raw = new PowerPointPackage(bytes);
+        ValidatePackage(bytes, raw);
+        return new(bytes);
+    }
+
+    internal static void ValidatePackage(byte[] bytes, PowerPointPackage raw)
+    {
         using var stream = new MemoryStream(bytes, writable: false);
         using var document = PresentationDocument.Open(stream, false, new OpenSettings
         {
@@ -48,7 +54,6 @@ public sealed class PowerPointPresentation
         if (document.DocumentType != PresentationDocumentType.Presentation ||
             document.PresentationPart?.Uri.OriginalString != "/" + raw.PresentationPart)
             throw new InvalidDataException("The package must be a .pptx presentation.");
-        return new(bytes);
     }
 
     public byte[] ToArray() => _bytes.ToArray();
@@ -190,7 +195,7 @@ public sealed class PowerPointPresentation
 
     private static PowerPointMergeResult Conflict(string detail) => new(null, null, detail);
 
-    private static string NormalizeText(string text)
+    internal static string NormalizeText(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
         if (text.Length > PowerPointPackage.MaxTextCharacters)

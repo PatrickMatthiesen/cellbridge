@@ -1,7 +1,7 @@
 namespace CellBridge.Client.PowerPoint;
 
 /// <summary>Reads PowerPoint revisions and applies edits through a caller-owned document session.</summary>
-public sealed class PowerPointPresentationSession
+public sealed partial class PowerPointPresentationSession : IPowerPointDocumentSession
 {
     private readonly OfficeRevisionSession _session;
 
@@ -10,13 +10,20 @@ public sealed class PowerPointPresentationSession
         long maxSessionBytes = OfficeRevisionSession.DefaultMaxSessionBytes)
     {
         _session = new(documentSession, maxSessionBytes, package => PowerPointPresentation.Open(package));
+        _document = documentSession;
+        _versionPrefix = MakeVersionPrefix(documentSession);
     }
 
     public string Revision => _session.Revision;
     public bool HasPendingCommit => _session.HasPendingCommit;
 
     public Task<string> SyncAsync(CancellationToken cancellationToken = default) =>
-        _session.SyncAsync(cancellationToken);
+        InSessionAsync(async () =>
+        {
+            var revision = await _session.SyncAsync(cancellationToken).ConfigureAwait(false);
+            _requiresRefresh = false;
+            return revision;
+        }, cancellationToken);
 
     public IReadOnlyList<PowerPointSlide> ListSlides() =>
         _session.Read(package => PowerPointPresentation.Open(package).ListSlides());
@@ -34,7 +41,7 @@ public sealed class PowerPointPresentationSession
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(edit);
-        return _session.ApplyAsync(baseRevision, (original, latest) =>
+        return InSessionAsync(() => _session.ApplyAsync(baseRevision, (original, latest) =>
         {
             var baseline = PowerPointPresentation.Open(original);
             var current = ReferenceEquals(original, latest) ? baseline : PowerPointPresentation.Open(latest);
@@ -42,10 +49,15 @@ public sealed class PowerPointPresentationSession
             return result.Succeeded
                 ? new(result.Presentation!.ToArray(), [], result.AddedSlideId)
                 : new(null, [result.Conflict!]);
-        }, cancellationToken);
+        }, cancellationToken), cancellationToken);
     }
 
     /// <summary>Replays the unresolved proposal with its original base revision and package.</summary>
     public Task<OfficeWriteResult> RetryPendingCommitAsync(CancellationToken cancellationToken = default) =>
-        _session.RetryPendingCommitAsync(cancellationToken);
+        InSessionAsync(() =>
+        {
+            if (_hasPendingOperation)
+                throw new InvalidOperationException("Retry the pending command using RetryPendingOperationAsync.");
+            return _session.RetryPendingCommitAsync(cancellationToken);
+        }, cancellationToken);
 }

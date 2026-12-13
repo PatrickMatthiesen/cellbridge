@@ -12,7 +12,7 @@ using Microsoft.Extensions.Options;
 
 namespace CellBridge.Editors.AspNetCore;
 
-internal static class BrowserDocumentEndpoints
+internal static partial class BrowserDocumentEndpoints
 {
     private const int MaxPackageBytes = 16 * 1024 * 1024;
     private const int MaxChanges = 1_000;
@@ -23,9 +23,11 @@ internal static class BrowserDocumentEndpoints
         var routes = app.MapGroup("").RequireAuthorization();
         if (workbook)
         {
-            MapDocument<WorkbookSaveRequest, BrowserSheet[]>(routes, "/api/workbooks/{id:guid}",
-                new("workbook", ".xlsx", "Excel", 256 * 1024, "256 KiB",
-                    "Send a workbook version and 1 to 1000 valid cell changes."),
+            const string workbookPath = "/api/workbooks/{id:guid}";
+            var format = new DocumentFormat("workbook", ".xlsx", "Excel", 256 * 1024, "256 KiB",
+                "Send a workbook version and 1 to 1000 valid cell changes.");
+            MapWorkbookOperations(routes, workbookPath + "/operations", format);
+            MapDocument<WorkbookSaveRequest, BrowserSheet[]>(routes, workbookPath, format,
                 BrowserWorkbook.Read, ValidWorkbookChanges, (stream, edit, _) => ApplyWorkbook(stream, edit),
                 (view, sheets) => Results.Json(new
                 {
@@ -66,9 +68,11 @@ internal static class BrowserDocumentEndpoints
 
         if (slides)
         {
-            MapDocument<SlidesSaveRequest, BrowserDeck>(routes, "/api/slides/{id:guid}",
-                new("presentation", ".pptx", "PowerPoint", 2 * 1024 * 1024, "2 MiB",
-                    "Send a presentation version and 1 to 1000 valid paragraph changes."),
+            const string slidesPath = "/api/slides/{id:guid}";
+            var format = new DocumentFormat("presentation", ".pptx", "PowerPoint", 2 * 1024 * 1024, "2 MiB",
+                "Send a presentation version and 1 to 1000 valid paragraph changes.");
+            MapSlideOperations(routes, slidesPath + "/operations", format);
+            MapDocument<SlidesSaveRequest, BrowserDeck>(routes, slidesPath, format,
                 BrowserSlides.Read, ValidSlideChanges, (stream, edit, _) => BrowserSlides.Apply(stream, edit.Changes!),
                 (view, deck) => Results.Json(new
                 {
@@ -126,22 +130,8 @@ internal static class BrowserDocumentEndpoints
         if (request.ContentLength > format.MaxRequestBytes) return RequestTooLarge(format);
         await ValidateAntiforgeryAsync(context, antiforgery);
 
-        TRequest? edit;
-        var capacity = (int)(request.ContentLength ?? format.MaxRequestBytes) + 1;
-        var buffer = ArrayPool<byte>.Shared.Rent(capacity);
-        try
-        {
-            var length = await request.Body.ReadAtLeastAsync(buffer.AsMemory(0, capacity),
-                capacity, throwOnEndOfStream: false, cancellationToken: cancellationToken);
-            if (length > format.MaxRequestBytes) return RequestTooLarge(format);
-            if (request.ContentLength is long expected && length != expected)
-                return Error(StatusCodes.Status400BadRequest, "The request length does not match the document data.");
-            edit = JsonSerializer.Deserialize<TRequest>(buffer.AsSpan(0, length), JsonSerializerOptions.Web);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
-        }
+        var (edit, requestError) = await ReadCommandAsync<TRequest>(request, format, JsonSerializerOptions.Web, cancellationToken);
+        if (requestError is not null) return requestError;
         if (edit?.Version is not { Length: > 0 and <= 48 } version || !validate(edit))
             return Error(StatusCodes.Status400BadRequest, format.InvalidEditMessage);
 
@@ -162,6 +152,38 @@ internal static class BrowserDocumentEndpoints
         var mergeScope = scope?.Finish();
         var saved = await BrowserCoauthor.CommitAsync(context, actor, opened.Package, updated.ToArray(), cancellationToken);
         return respond(View(context, antiforgery, opened.Current.Path, saved, true, mergeScope), content);
+    }
+
+    private static async Task<(TCommand? Command, IResult? Error)> ReadCommandAsync<TCommand>(HttpRequest request,
+        DocumentFormat format, JsonSerializerOptions options, CancellationToken cancellationToken) where TCommand : class
+    {
+        var capacity = (int)(request.ContentLength ?? format.MaxRequestBytes) + 1;
+        var buffer = ArrayPool<byte>.Shared.Rent(request.ContentLength.HasValue ? capacity : Math.Min(capacity, 8192));
+        try
+        {
+            var length = 0;
+            while (true)
+            {
+                var available = Math.Min(buffer.Length, capacity) - length;
+                var read = await request.Body.ReadAtLeastAsync(buffer.AsMemory(length, available),
+                    available, throwOnEndOfStream: false, cancellationToken: cancellationToken);
+                length += read;
+                if (read < available || length == capacity) break;
+
+                var expanded = ArrayPool<byte>.Shared.Rent(Math.Min(capacity, buffer.Length * 2));
+                buffer.AsSpan(0, length).CopyTo(expanded);
+                ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+                buffer = expanded;
+            }
+            if (length > format.MaxRequestBytes) return (null, RequestTooLarge(format));
+            if (request.ContentLength is long expected && length != expected)
+                return (null, Error(StatusCodes.Status400BadRequest, "The request length does not match the document data."));
+            return (JsonSerializer.Deserialize<TCommand>(buffer.AsSpan(0, length), options), null);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
     }
 
     private static MemoryStream ApplyWorkbook(Stream stream, WorkbookSaveRequest request)
@@ -336,12 +358,12 @@ internal static class BrowserDocumentEndpoints
     private static string Version(DocumentPackage package) =>
         WebEncoders.Base64UrlEncode(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(package)));
 
-    private static IResult? CheckDocument(DocumentHead head, DocumentFormat format)
-    {
-        if (!string.Equals(Path.GetExtension(head.Path), format.Extension, StringComparison.OrdinalIgnoreCase))
-            return Error(StatusCodes.Status415UnsupportedMediaType, $"The browser editor supports {format.Extension} {format.Kind}s.");
-        return head.Package.Length > MaxPackageBytes ? PackageTooLarge(format) : null;
-    }
+    private static IResult? CheckDocument(DocumentHead head, DocumentFormat format) =>
+        CheckFormat(head, format) ?? (head.Package.Length > MaxPackageBytes ? PackageTooLarge(format) : null);
+
+    private static IResult? CheckFormat(DocumentHead head, DocumentFormat format) =>
+        string.Equals(Path.GetExtension(head.Path), format.Extension, StringComparison.OrdinalIgnoreCase) ? null :
+            Error(StatusCodes.Status415UnsupportedMediaType, $"The browser editor supports {format.Extension} {format.Kind}s.");
 
     private static ILogger Logger(HttpContext context) =>
         context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(BrowserDocumentEndpoints));

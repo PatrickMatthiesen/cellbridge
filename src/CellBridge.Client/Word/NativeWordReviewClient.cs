@@ -23,74 +23,30 @@ public sealed class NativeWordReviewException : IOException
 /// <summary>Reviews Word revisions over the native editor API with WebDemo cookie authentication.</summary>
 public sealed class NativeWordReviewClient : IDisposable
 {
-    private const string CsrfHeader = "X-CellBridge-CSRF";
     private static readonly JsonSerializerOptions ReviewJson = new(JsonSerializerOptions.Web)
     {
         RespectRequiredConstructorParameters = true,
     };
-    private readonly HttpClient _http;
-    private readonly Uri _origin;
-    private readonly string _mount;
-    private readonly string _routeBase;
+    private readonly NativeEditorHttp _http;
 
     public NativeWordReviewClient(Uri server, string applicationPathBase = "", string editorPrefix = "")
-        : this(server, applicationPathBase, editorPrefix, CreateHandler()) { }
+        : this(server, applicationPathBase, editorPrefix, null) { }
 
-    internal NativeWordReviewClient(Uri server, string applicationPathBase, string editorPrefix, HttpMessageHandler handler)
-    {
-        _origin = ValidateOrigin(server);
-        _mount = applicationPathBase;
-        _routeBase = HttpCellBridgeTransport.EncodeMount(applicationPathBase) + HttpCellBridgeTransport.EncodeMount(editorPrefix);
-        _http = new HttpClient(handler);
-    }
-
-    private static Uri ValidateOrigin(Uri server)
-    {
-        ArgumentNullException.ThrowIfNull(server);
-        if (server.IsAbsoluteUri && server.IsWellFormedOriginalString() && server.Scheme == Uri.UriSchemeHttps &&
-            server.UserInfo.Length == 0 && server.Query.Length == 0 && server.Fragment.Length == 0)
-        {
-            int slash = server.OriginalString.IndexOf('/', "https://".Length);
-            if (slash < 0 || slash == server.OriginalString.Length - 1)
-                return server;
-        }
-
-        throw new ArgumentException("Supply a configured HTTPS server origin without a path, credentials, query or fragment.", nameof(server));
-    }
-
-    private static HttpClientHandler CreateHandler() => new()
-    {
-        AllowAutoRedirect = false,
-        CookieContainer = new CookieContainer(),
-        UseDefaultCredentials = false,
-    };
+    internal NativeWordReviewClient(Uri server, string applicationPathBase, string editorPrefix, HttpMessageHandler? handler) =>
+        _http = new(server, applicationPathBase, editorPrefix, handler);
 
     public Task SignInAsync(string login, string password, CancellationToken cancellationToken = default) =>
-        WebDemoLogin.SignInAsync(_http, _origin, login, password, cancellationToken, _mount);
+        _http.SignInAsync(login, password, cancellationToken);
 
     /// <summary>Binds the shared review API to a document. The session uses this client's sign-in and lifetime.</summary>
     public IWordReviewSession ForDocument(Guid document)
     {
-        ValidateDocumentId(document);
+        NativeEditorHttp.ValidateDocumentId(document);
         return new DocumentSession(this, document);
     }
 
     /// <summary>Accepts a GUID or a Word editor URL on this client's configured route.</summary>
-    public Guid GetDocumentId(string document)
-    {
-        if (Guid.TryParse(document, out var id) && id != Guid.Empty)
-            return id;
-
-        var pagePrefix = _routeBase + "/word/";
-        if (Uri.TryCreate(document, UriKind.Absolute, out var uri) && uri.IsWellFormedOriginalString() &&
-            uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 &&
-            uri.GetLeftPart(UriPartial.Authority).Equals(_origin.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase) &&
-            uri.AbsolutePath.StartsWith(pagePrefix, StringComparison.Ordinal) &&
-            Guid.TryParseExact(uri.AbsolutePath[pagePrefix.Length..], "D", out id) && id != Guid.Empty)
-            return id;
-
-        throw new ArgumentException("Supply a document GUID or a Word editor URL on the configured native server and route.", nameof(document));
-    }
+    public Guid GetDocumentId(string document) => _http.GetDocumentId(document, "word", "Word");
 
     public async Task<NativeWordReviewSnapshot> ListAsync(Guid document, CancellationToken cancellationToken = default) =>
         (await ReadAsync(GetReviewUri(document), cancellationToken).ConfigureAwait(false)).Snapshot;
@@ -119,14 +75,14 @@ public sealed class NativeWordReviewClient : IDisposable
             throw new NativeWordReviewException(WordReviewStatus.NotFound, "The requested Word revision was not found.");
         if (!current.Snapshot.CanReview || !change.CanReview)
             throw new NativeWordReviewException(WordReviewStatus.Unsupported, "The requested Word revision cannot be reviewed.");
-        if (string.IsNullOrWhiteSpace(current.CsrfToken) || current.CsrfToken.Any(char.IsControl))
+        if (!NativeEditorHttp.IsValidCsrfToken(current.CsrfToken))
             throw new NativeWordReviewException(WordReviewStatus.RequestFailed, "The native editor did not issue a valid CSRF token.");
 
         using var request = new HttpRequestMessage(HttpMethod.Post, uri)
         {
             Content = JsonContent.Create(new { version, source, id, decision = action }),
         };
-        request.Headers.Add(CsrfHeader, current.CsrfToken);
+        request.Headers.Add(NativeEditorHttp.CsrfHeader, current.CsrfToken);
         cancellationToken.ThrowIfCancellationRequested();
         var saved = await SendAsync(request, cancellationToken).ConfigureAwait(false);
         if (string.Equals(version, saved.Version, StringComparison.Ordinal))
@@ -134,17 +90,7 @@ public sealed class NativeWordReviewClient : IDisposable
         return saved.Snapshot;
     }
 
-    private Uri GetReviewUri(Guid document)
-    {
-        ValidateDocumentId(document);
-        return new Uri(_origin, $"{_routeBase}/api/word/{document:D}/revisions");
-    }
-
-    private static void ValidateDocumentId(Guid document)
-    {
-        if (document == Guid.Empty)
-            throw new ArgumentException("Supply a nonempty document GUID.", nameof(document));
-    }
+    private Uri GetReviewUri(Guid document) => _http.DocumentEndpoint("word", document, "revisions");
 
     private async Task<ReviewResponse> ReadAsync(Uri uri, CancellationToken cancellationToken)
     {
@@ -157,7 +103,6 @@ public sealed class NativeWordReviewClient : IDisposable
         bool write = request.Method == HttpMethod.Post;
         try
         {
-            request.Headers.Accept.ParseAdd("application/json");
             using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
                 throw HttpFailure(response.StatusCode, write);

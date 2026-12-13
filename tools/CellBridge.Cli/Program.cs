@@ -56,9 +56,12 @@ static async Task<int> RunAsync(string[] args, CancellationToken ct)
         return 2;
     }
 
+    if (args is ["excel" or "powerpoint", "execute", ..])
+        return await DocumentCommands.RunAsync(backend, args[0], args[2..], ct);
+
     if (backend == "native")
     {
-        Console.Error.WriteLine("The native backend supports word revisions.");
+        Console.Error.WriteLine("The native backend supports word revisions, excel execute and powerpoint execute.");
         return 2;
     }
 
@@ -124,8 +127,11 @@ static void PrintUsage() => Console.WriteLine("""
     cellbridge [--backend office] powerpoint <document-url> [--editor] [--account <number> | --wam] [--script <file|->]
     cellbridge --backend native|office word revisions list|accept|reject <document-url-or-guid>
         [--version V --source N --id ID] [--server URL] [--wam] [--json]
+    cellbridge --backend native|office excel|powerpoint execute <document-guid-or-url>
+        [--server URL] [--prefix PATH] --json
 
     Native Word review requires --server and accepts --prefix <path>.
+    Excel and PowerPoint execute read one JSON command from stdin. Run execute --help for examples.
 
     Set CELLBRIDGE_BEARER_TOKEN or CELLBRIDGE_LOGIN and CELLBRIDGE_PASSWORD.
     Set CELLBRIDGE_PASSWORD_STDIN=1 to read one password line instead.

@@ -389,6 +389,9 @@ internal sealed class ExcelWorksheet
 
     private static bool BooleanValue(string? value) => value is "1" or "true";
 
+    internal bool IsProtected => _root.Element(S + "sheetProtection") is not null ||
+        _root.Element(S + "protectedRanges") is not null;
+
     internal void CheckEditable(CellAddress address)
     {
         var cell = Find(address);

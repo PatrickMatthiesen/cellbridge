@@ -1,14 +1,206 @@
+using System.IO.Compression;
 using System.Text.Json;
 using CellBridge.Client;
 using CellBridge.Client.Excel;
 using CellBridge.Storage.Abstractions;
 using DocumentFormat.OpenXml.Packaging;
+using DocumentFormat.OpenXml.Spreadsheet;
 using DocumentFormat.OpenXml.Validation;
 
 namespace CellBridge.Mcp.AspNetCore.Tests;
 
 public sealed class McpWorkbookTests
 {
+    [Fact]
+    public async Task TypedExcelCommandsOpenAndEditARelocatedWorkbook()
+    {
+        const string tool = "execute_excel_command";
+        const string partDirectory = "office/spreadsheet/";
+        await using var host = await McpTestHost.StartAsync();
+        var workbook = await host.CreateOfficeDocumentAsync(McpTestHost.WorkbookPath, RelocatedWorkbook(partDirectory));
+        using var http = host.CreateHttp("owner");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+
+        var opened = await OpenAsync(mcp, new { resourceId = workbook.ResourceId });
+        var workbookHandle = Handle(opened);
+        var listed = await SuccessAsync(mcp, tool, new { workbookHandle, command = new { operation = "listSheets" } });
+        AssertWriteStatus(listed, "success");
+        var sheet = Assert.Single(listed.GetProperty("sheets").EnumerateArray());
+        Assert.Equal("Sheet1", sheet.GetProperty("name").GetString());
+        var sheetId = sheet.GetProperty("sheetId").GetUInt32();
+        var edits = new[] { new { address = "B2", value = new { type = "number", rawValue = "42" } } };
+
+        var written = await SuccessAsync(mcp, tool, new
+        {
+            workbookHandle, operationId = "edit-relocated",
+            command = new
+            {
+                operation = "setCells", version = Version(listed),
+                sheets = new[] { new { sheetId, edits } },
+            },
+        });
+        AssertWriteStatus(written, "success");
+        var reopened = await OpenAsync(mcp, new { path = McpTestHost.WorkbookPath });
+        Assert.Equal(workbookHandle, Handle(reopened));
+        Assert.NotEqual(Revision(opened), Revision(reopened));
+
+        var saved = await http.GetByteArrayAsync(McpTestHost.WorkbookPath);
+        using var package = SpreadsheetDocument.Open(new MemoryStream(saved), false);
+        Assert.Empty(new OpenXmlValidator().Validate(package));
+        var workbookPart = Assert.IsType<WorkbookPart>(package.WorkbookPart);
+        Assert.Equal($"/{partDirectory}workbook.xml", workbookPart.Uri.OriginalString);
+        var savedWorkbook = Assert.IsType<Workbook>(workbookPart.Workbook);
+        var savedSheet = Assert.Single(savedWorkbook.Sheets!.Elements<Sheet>());
+        var worksheetPart = Assert.IsType<WorksheetPart>(workbookPart.GetPartById(savedSheet.Id!.Value!));
+        var savedWorksheet = Assert.IsType<Worksheet>(worksheetPart.Worksheet);
+        var savedCell = Assert.Single(savedWorksheet.Descendants<Cell>());
+        Assert.Equal("B2", savedCell.CellReference!.Value);
+        Assert.Equal("42", savedCell.CellValue!.Text);
+    }
+
+    [Fact]
+    public async Task LegacyAndTypedReadsResolveAnEscapedWorksheetTarget()
+    {
+        const uint sheetId = 1;
+        const string address = "A1";
+        await using var host = await McpTestHost.StartAsync();
+        var workbook = await host.CreateOfficeDocumentAsync(McpTestHost.WorkbookPath, WorkbookWithEscapedWorksheetTarget());
+        using var http = host.CreateHttp("owner");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+
+        var workbookHandle = Handle(await OpenAsync(mcp, new { resourceId = workbook.ResourceId }));
+        Assert.Equal("42", CellValue(await ReadAsync(mcp, workbookHandle, sheetId, address), address));
+
+        var typed = await SuccessAsync(mcp, "execute_excel_command", new
+        {
+            workbookHandle, command = new { operation = "readRange", sheetId, range = address },
+        });
+        AssertWriteStatus(typed, "success");
+        Assert.Equal("42", CellValue(typed, address));
+    }
+
+    [Fact]
+    public async Task OpenWorkbookRejectsAWordPackageWithAnExcelPath()
+    {
+        await using var host = await McpTestHost.StartAsync();
+        var document = await host.CreateOfficeDocumentAsync(McpTestHost.WorkbookPath, OfficeDocumentTemplates.CreateWordDocument());
+        using var http = host.CreateHttp("owner");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+
+        await ErrorAsync(mcp, "open_workbook", new { resourceId = document.ResourceId });
+        await AssertReleasedAsync(host, document.ResourceId);
+    }
+
+    [Fact]
+    public async Task TypedExcelCommandsApplyMultiSheetBatchesAtAnExactHandleVersion()
+    {
+        const string tool = "execute_excel_command";
+        await using var host = await McpTestHost.StartAsync(configure: options => options.MaxReadCells = 2);
+        var workbook = await host.CreateWorkbookAsync();
+        await host.SetPeerAccessAsync(workbook.ResourceId, DocumentAccess.Read);
+        using var ownerHttp = host.CreateHttp("owner");
+        using var peerHttp = host.CreateHttp("peer");
+        var owner = new McpHttpSession(ownerHttp);
+        var peer = new McpHttpSession(peerHttp);
+        await owner.InitializeAsync();
+        await peer.InitializeAsync();
+        var opened = await OpenAsync(owner, new { resourceId = workbook.ResourceId });
+        var workbookHandle = Handle(opened);
+        var peerHandle = Handle(await OpenAsync(peer, new { resourceId = workbook.ResourceId }));
+        var listed = await Execute(new { operation = "listSheets" });
+        var firstSheet = Assert.Single(listed.GetProperty("sheets").EnumerateArray()).GetProperty("sheetId").GetUInt32();
+        var initial = Version(listed);
+        Assert.NotEqual(Revision(opened), initial);
+        Assert.True(listed.GetProperty("canEdit").GetBoolean());
+        var peerList = await SuccessAsync(peer, tool,
+            new { workbookHandle = peerHandle, command = new { operation = "listSheets" } });
+        Assert.False(peerList.GetProperty("canEdit").GetBoolean());
+        Assert.NotEqual(initial, Version(peerList));
+        await ErrorAsync(peer, tool, new { workbookHandle, command = new { operation = "listSheets" } });
+        await ErrorAsync(peer, tool, new
+        {
+            workbookHandle = peerHandle, operationId = "denied",
+            command = new { operation = "addSheet", version = Version(peerList), sheetName = "Denied" },
+        });
+
+        foreach (var (version, operationId) in new[] { (Version(peerList), "foreign"), (Revision(opened), "legacy") })
+        {
+            AssertWriteStatus(await Execute(new { operation = "addSheet", version, sheetName = "Rejected" }, operationId),
+                "baseRevisionUnavailable");
+        }
+
+        var added = await Execute(new { operation = "addSheet", version = initial, sheetName = "Forecast" }, "add");
+        AssertWriteStatus(added, "success");
+        var secondSheet = added.GetProperty("addedSheetId").GetUInt32();
+        var baseVersion = Version(added);
+        var contentVersion = (await host.ReadControlAsync(workbook.ResourceId)).Head.ContentVersion;
+        var rejected = await Execute(new
+        {
+            operation = "setCells", version = baseVersion, sheets = new[] { Sheet(firstSheet, "A1", "10"), Sheet(secondSheet, "A0", "20") },
+        }, "invalid");
+        AssertWriteStatus(rejected, "invalidCommand");
+        Assert.Equal(contentVersion, (await host.ReadControlAsync(workbook.ResourceId)).Head.ContentVersion);
+        Assert.Equal("blank", (await Execute(new { operation = "readRange", sheetId = firstSheet, range = "A1" }))
+            .GetProperty("cells")[0].GetProperty("value").GetProperty("type").GetString());
+
+        var batch = new
+        {
+            operation = "setCells", version = baseVersion, sheets = new[] { Sheet(firstSheet, "A1", "10"), Sheet(secondSheet, "A1", "20") },
+        };
+        var written = await Execute(batch, "batch");
+        AssertWriteStatus(written, "success");
+        Assert.Equal(contentVersion + 1, (await host.ReadControlAsync(workbook.ResourceId)).Head.ContentVersion);
+        Assert.Equal("10", CellValue(await Execute(new { operation = "readRange", sheetId = firstSheet, range = "A1" }), "A1"));
+        Assert.Equal("20", CellValue(await Execute(new { operation = "readRange", sheetId = secondSheet, range = "A1" }), "A1"));
+
+        foreach (var value in new object[] { new { }, new { rawValue = (string?)null } })
+        {
+            await ErrorAsync(owner, tool, new
+            {
+                workbookHandle, operationId = "missing-cell-type",
+                command = new
+                {
+                    operation = "setCells", version = Version(written),
+                    sheets = new[] { new { sheetId = secondSheet, edits = new[] { new { address = "A1", value } } } },
+                },
+            });
+        }
+        using var duplicate = JsonDocument.Parse("""{"operation":"listSheets","operation":"listSheets"}""");
+        await ErrorAsync(owner, tool, new { workbookHandle, command = duplicate.RootElement });
+        Assert.Equal("20", CellValue(await Execute(new { operation = "readRange", sheetId = secondSheet, range = "A1" }), "A1"));
+        Assert.Equal(contentVersion + 1, (await host.ReadControlAsync(workbook.ResourceId)).Head.ContentVersion);
+
+        AssertWriteStatus(await Execute(new { operation = "readRange", sheetId = firstSheet, range = "A1:C1" }),
+            "invalidCommand");
+        var stale = await Execute(new { operation = "clearRange", version = baseVersion, sheetId = secondSheet, range = "A1" }, "stale");
+        AssertWriteStatus(stale, "conflict");
+        var cleared = await Execute(new { operation = "clearRange", version = Version(written), sheetId = secondSheet, range = "A1" }, "clear");
+        AssertWriteStatus(cleared, "success");
+        Assert.True(JsonElement.DeepEquals(written, await Execute(batch, "batch")));
+        Assert.Equal(contentVersion + 2, (await host.ReadControlAsync(workbook.ResourceId)).Head.ContentVersion);
+        Assert.Equal("blank", (await Execute(new { operation = "readRange", sheetId = secondSheet, range = "A1" }))
+            .GetProperty("cells")[0].GetProperty("value").GetProperty("type").GetString());
+
+        await host.SetPeerAccessAsync(workbook.ResourceId, DocumentAccess.Read | DocumentAccess.Write);
+        var peerRevision = Revision(await SuccessAsync(peer, "sync_workbook", new { workbookHandle = peerHandle }));
+        AssertWriteStatus(await SetNumberAsync(peer, peerHandle, firstSheet, "A2", "30", peerRevision), "Success");
+        var externallyStale = await Execute(new
+        {
+            operation = "setCells", version = Version(cleared), sheets = new[] { Sheet(secondSheet, "A1", "40") },
+        }, "external-change");
+        AssertWriteStatus(externallyStale, "conflict");
+        Assert.Equal(contentVersion + 3, (await host.ReadControlAsync(workbook.ResourceId)).Head.ContentVersion);
+
+        Task<JsonElement> Execute(object command, string? operationId = null) =>
+            SuccessAsync(owner, tool, new { workbookHandle, command, operationId });
+
+        static object Sheet(uint sheetId, string address, string rawValue) =>
+            new { sheetId, edits = new[] { new { address, value = new { type = "number", rawValue } } } };
+    }
+
     [Fact]
     public async Task RecentBaseRevisionSurvivesRevisionTokenEviction()
     {
@@ -169,6 +361,64 @@ public sealed class McpWorkbookTests
             .Select(entry => entry.Value.RawValue));
     }
 
+    private static byte[] RelocatedWorkbook(string partDirectory)
+    {
+        using var original = new ZipArchive(new MemoryStream(OfficeDocumentTemplates.CreateExcelWorkbook()));
+        using var output = new MemoryStream();
+        using (var relocated = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var entry in original.Entries)
+            {
+                var name = entry.FullName.Replace("xl/", partDirectory, StringComparison.Ordinal);
+                using var input = entry.Open();
+                using var target = relocated.CreateEntry(name).Open();
+                if (name is "_rels/.rels" or "[Content_Types].xml")
+                {
+                    using var reader = new StreamReader(input);
+                    using var writer = new StreamWriter(target);
+                    writer.Write(reader.ReadToEnd().Replace("xl/", partDirectory, StringComparison.Ordinal));
+                }
+                else
+                {
+                    input.CopyTo(target);
+                }
+            }
+        }
+        return output.ToArray();
+    }
+
+    private static byte[] WorkbookWithEscapedWorksheetTarget()
+    {
+        const string originalTarget = "worksheets/sheet1.xml";
+        const string escapedTarget = "worksheets/Sheet%201.xml";
+        const string worksheet = "xl/" + originalTarget;
+        using var original = new ZipArchive(new MemoryStream(OfficeDocumentTemplates.CreateExcelWorkbook()));
+        using var output = new MemoryStream();
+        using (var workbook = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var entry in original.Entries)
+            {
+                var name = entry.FullName;
+                using var input = entry.Open();
+                using var target = workbook.CreateEntry(name == worksheet ? "xl/" + escapedTarget : name).Open();
+                if (name is worksheet or "[Content_Types].xml" or "xl/_rels/workbook.xml.rels")
+                {
+                    using var reader = new StreamReader(input);
+                    using var writer = new StreamWriter(target);
+                    var xml = reader.ReadToEnd();
+                    writer.Write(name == worksheet
+                        ? xml.Replace("<sheetData/>", """<sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData>""", StringComparison.Ordinal)
+                        : xml.Replace(originalTarget, escapedTarget, StringComparison.Ordinal));
+                }
+                else
+                {
+                    input.CopyTo(target);
+                }
+            }
+        }
+        return output.ToArray();
+    }
+
     internal static Task<JsonElement> OpenAsync(McpHttpSession mcp, object arguments) =>
         SuccessAsync(mcp, "open_workbook", arguments);
 
@@ -177,6 +427,9 @@ public sealed class McpWorkbookTests
 
     internal static string Revision(JsonElement result) =>
         Assert.IsType<string>(result.GetProperty("revision").GetString());
+
+    internal static string Version(JsonElement result) =>
+        Assert.IsType<string>(result.GetProperty("version").GetString());
 
     internal static Task<JsonElement> ReadAsync(McpHttpSession mcp, string workbookHandle, uint sheetId, string a1Range) =>
         SuccessAsync(mcp, "read_range", new { workbookHandle, sheetId, a1Range });

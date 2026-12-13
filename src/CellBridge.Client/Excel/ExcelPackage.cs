@@ -18,15 +18,14 @@ internal sealed class ExcelMemoryBudget(long limit)
 
 internal sealed class ExcelPackage : IDisposable
 {
-    internal static readonly XNamespace S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    internal static readonly XNamespace S = ExcelWorkbookPart.WorkbookNamespace;
     private static readonly XName RevisionUid = XName.Get("uid", "http://schemas.microsoft.com/office/spreadsheetml/2014/revision");
     private static readonly XName TableColumnUid = XName.Get("uid", "http://schemas.microsoft.com/office/spreadsheetml/2016/revision3");
     private static readonly XNamespace R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     private static readonly XNamespace P = "http://schemas.openxmlformats.org/package/2006/relationships";
     private static readonly XNamespace Ct = "http://schemas.openxmlformats.org/package/2006/content-types";
-    private const string RootRelationships = "_rels/.rels";
-    private const string ContentTypes = "[Content_Types].xml";
-    private const string WorkbookContentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+    private const string RootRelationships = ExcelWorkbookPart.RootRelationships;
+    private const string ContentTypes = ExcelWorkbookPart.ContentTypes;
     private readonly RawExcelZip _zip;
     private readonly ExcelMemoryBudget _budget;
     private readonly ExcelWorkbookLimits _limits;
@@ -59,7 +58,9 @@ internal sealed class ExcelPackage : IDisposable
         _zip = new RawExcelZip(bytes, limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries);
         try
         {
-            _workbookPart = requireStandardWorkbook ? FindStandardWorkbookPart() : "xl/workbook.xml";
+            _workbookPart = requireStandardWorkbook
+                ? ExcelWorkbookPart.Find(part => LoadPart(part).CreateReader())
+                : "xl/workbook.xml";
             _workbookRelationships = RelationshipsPath(_workbookPart);
             var workbook = Root(_workbookPart, S + "workbook");
             _relationships = Root(_workbookRelationships, P + "Relationships");
@@ -100,20 +101,26 @@ internal sealed class ExcelPackage : IDisposable
     {
         if (_sheets.Count == 0 || _sheets.Count > maxSheets)
             throw new InvalidDataException($"The workbook must contain between 1 and {maxSheets} sheets.");
+        var visible = Worksheets(visibleOnly: true);
+        if (visible.Count == 0)
+            throw new InvalidDataException("The workbook has no visible worksheets the browser can open.");
+        return visible;
+    }
+
+    internal IReadOnlyList<ExcelSheet> Worksheets(bool visibleOnly = false)
+    {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var visible = new List<ExcelSheet>();
+        var worksheets = new List<ExcelSheet>();
         foreach (var (sheet, path, isWorksheet, state) in _sheets.Values)
         {
             if (string.IsNullOrWhiteSpace(sheet.Name) || sheet.Name.Length > 31 || !names.Add(sheet.Name) ||
                 state is not (null or "visible" or "hidden" or "veryHidden") || isWorksheet && !paths.Add(path))
                 throw new InvalidDataException("The workbook contains an invalid worksheet entry.");
-            if (isWorksheet && (state is null or "visible"))
-                visible.Add(sheet);
+            if (isWorksheet && (!visibleOnly || state is null or "visible"))
+                worksheets.Add(sheet);
         }
-        if (visible.Count == 0)
-            throw new InvalidDataException("The workbook has no visible worksheets the browser can open.");
-        return visible;
+        return worksheets;
     }
 
     internal bool BlocksPlainEdits()
@@ -290,13 +297,14 @@ internal sealed class ExcelPackage : IDisposable
         var relationshipId = $"rIdSheet{id}";
         while (_relationships.Elements().Any(r => (string?)r.Attribute("Id") == relationshipId))
             relationshipId += "_";
-        var path = $"xl/worksheets/sheet{id}.xml";
+        var workbookDirectory = _workbookPart[..(_workbookPart.LastIndexOf('/') + 1)];
+        var path = $"{workbookDirectory}worksheets/sheet{id}.xml";
         while (_zip.Contains(path) || _changes.ContainsKey(path))
             path = path.Insert(path.Length - 4, "_");
         _sheetList.Add(new XElement(S + "sheet", new XAttribute("name", name), new XAttribute("sheetId", id),
             new XAttribute(R + "id", relationshipId)));
         _relationships.Add(new XElement(P + "Relationship", new XAttribute("Id", relationshipId),
-            new XAttribute("Type", R.NamespaceName + "/worksheet"), new XAttribute("Target", path[3..])));
+            new XAttribute("Type", R.NamespaceName + "/worksheet"), new XAttribute("Target", path[workbookDirectory.Length..])));
         var types = Root(ContentTypes, Ct + "Types");
         types.Add(new XElement(Ct + "Override", new XAttribute("PartName", "/" + path),
             new XAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml")));
@@ -512,14 +520,20 @@ internal sealed class ExcelPackage : IDisposable
 
     private XElement Root(string part, XName name)
     {
+        var root = LoadPart(part).Root;
+        if (root?.Name != name)
+            throw new InvalidDataException($"'{part}' is not an OOXML {name.LocalName} part.");
+        return root;
+    }
+
+    private XDocument LoadPart(string part)
+    {
         if (!_loaded.TryGetValue(part, out var document))
         {
             document = _zip.ReadXml(part, _budget, _limits.MaxXmlDepth);
             _loaded.Add(part, document);
         }
-        if (document.Root?.Name != name)
-            throw new InvalidDataException($"'{part}' is not an OOXML {name.LocalName} part.");
-        return document.Root;
+        return document;
     }
 
     private string? OptionalWorkbookPart(string type) =>
@@ -529,55 +543,13 @@ internal sealed class ExcelPackage : IDisposable
         _relationships.Elements(P + "Relationship").SingleOrDefault(r =>
             (string?)r.Attribute("Type") == R.NamespaceName + "/" + type);
 
-    private string FindStandardWorkbookPart()
-    {
-        var relationship = Root(RootRelationships, P + "Relationships").Elements(P + "Relationship")
-            .SingleOrDefault(item => (string?)item.Attribute("Type") == R.NamespaceName + "/officeDocument")
-            ?? throw new InvalidDataException("The workbook has no Office document relationship.");
-        var path = ResolvePart("", relationship);
-        var manifest = Root(ContentTypes, Ct + "Types");
-        var type = manifest.Elements(Ct + "Override")
-            .SingleOrDefault(item => (string?)item.Attribute("PartName") == "/" + path)
-            ?? manifest.Elements(Ct + "Default").SingleOrDefault(item =>
-                string.Equals((string?)item.Attribute("Extension"), Path.GetExtension(path).TrimStart('.'),
-                    StringComparison.OrdinalIgnoreCase));
-        if ((string?)type?.Attribute("ContentType") != WorkbookContentType)
-            throw new InvalidDataException("Save the file as a standard .xlsx workbook before opening it in the browser.");
-        return path;
-    }
-
     private static XElement Relationship(XElement relationships, string id) =>
         relationships.Elements(P + "Relationship").SingleOrDefault(r => (string?)r.Attribute("Id") == id)
         ?? throw new InvalidDataException($"The workbook relationship '{id}' is missing.");
 
-    private string ResolvePart(string source, XElement relationship)
-    {
-        var target = Required(relationship, "Target");
-        if (_requireStandardWorkbook)
-        {
-            if (target.Length == 0 || target.IndexOfAny(['\\', ':', '%', '?', '#']) >= 0 ||
-                target.Any(char.IsControl) || (string?)relationship.Attribute("TargetMode") is not (null or "Internal"))
-                throw new InvalidDataException("An Excel part relationship has an invalid package target.");
-
-            var absolute = target.StartsWith('/');
-            var depth = absolute ? 0 : source.Count(character => character == '/');
-            foreach (var segment in (absolute ? target[1..] : target).Split('/'))
-            {
-                if (segment is "" or "." || segment == ".." && depth == 0)
-                    throw new InvalidDataException("An Excel part relationship has an invalid package target.");
-                depth += segment == ".." ? -1 : 1;
-            }
-            if (depth == 0)
-                throw new InvalidDataException("An Excel part relationship has an invalid package target.");
-        }
-        var origin = new Uri("https://package.invalid/" + source);
-        if ((string?)relationship.Attribute("TargetMode") == "External" ||
-            !Uri.TryCreate(origin, target, out var uri) || uri.Host != origin.Host ||
-            uri.Scheme != origin.Scheme || uri.Query.Length > 0 || uri.Fragment.Length > 0)
-            throw new InvalidDataException("An Excel part relationship has an invalid package target.");
-        var path = uri.AbsolutePath.TrimStart('/');
-        return _requireStandardWorkbook ? Uri.UnescapeDataString(path) : path;
-    }
+    private string ResolvePart(string source, XElement relationship) =>
+        ExcelWorkbookPart.ResolvePart(source, Required(relationship, "Target"),
+            (string?)relationship.Attribute("TargetMode"), _requireStandardWorkbook);
 
     internal static string Required(XElement element, XName name) => (string?)element.Attribute(name)
         ?? throw new InvalidDataException($"The {element.Name.LocalName} element has no {name.LocalName} attribute.");

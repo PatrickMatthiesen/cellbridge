@@ -14,13 +14,15 @@ internal sealed class McpWorkbookEntry(
     DateTimeOffset? expiresAt, TimeSpan idleTimeout, DateTimeOffset openedAt, string handle, McpWorkbookTransport transport)
 {
     private const int MaxRevisionTokens = 32;
-    private const int MaxSheetOperations = 1024;
-    private const int MaxOfficeOperations = 1024;
+    private const int MaxOperations = 1024;
 
     private readonly byte[] _revisionKey = RandomNumberGenerator.GetBytes(32);
+    private readonly byte[] _versionKey = RandomNumberGenerator.GetBytes(32);
     private readonly OrderedDictionary<string, string> _revisions = new(StringComparer.Ordinal);
+    private readonly OrderedDictionary<string, string> _versions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SheetOperation> _sheetOperations = new(StringComparer.Ordinal);
     private readonly Dictionary<string, OfficeOperation> _officeOperations = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CommandOperation> _commandOperations = new(StringComparer.Ordinal);
     private string? _pendingWrite;
     private int _queuedRequests;
 
@@ -45,7 +47,7 @@ internal sealed class McpWorkbookEntry(
     public PowerPointPresentationSession? Presentation { get; private set; }
     public string Revision => Format switch
     {
-        McpDocumentFormat.Excel => Workbook!.GetWorkbookSummary().Revision,
+        McpDocumentFormat.Excel => Workbook!.Revision,
         McpDocumentFormat.Word => Word!.Revision,
         _ => Presentation!.Revision,
     };
@@ -111,17 +113,25 @@ internal sealed class McpWorkbookEntry(
         Word = null;
         Presentation = null;
         _revisions.Clear();
+        _versions.Clear();
         _sheetOperations.Clear();
         _officeOperations.Clear();
+        _commandOperations.Clear();
         _pendingWrite = null;
     }
 
-    public string TokenFor(string revision)
+    public string TokenFor(string revision) => RememberToken(revision, _revisionKey, _revisions);
+
+    public string? TokenForVersion(string? version) => version is null ? null : RememberToken(version, _versionKey, _versions);
+
+    public bool TryResolveVersion(string token, out string? version) => _versions.TryGetValue(token, out version);
+
+    private static string RememberToken(string value, byte[] key, OrderedDictionary<string, string> tokens)
     {
-        var token = Convert.ToHexString(HMACSHA256.HashData(_revisionKey, Encoding.UTF8.GetBytes(revision)));
-        if (_revisions.Count >= MaxRevisionTokens && !_revisions.ContainsKey(token))
-            _revisions.RemoveAt(0);
-        _revisions[token] = revision;
+        var token = Convert.ToHexString(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(value)));
+        if (tokens.Count >= MaxRevisionTokens && !tokens.ContainsKey(token))
+            tokens.RemoveAt(0);
+        tokens[token] = value;
         return token;
     }
 
@@ -136,13 +146,14 @@ internal sealed class McpWorkbookEntry(
         Func<string, CancellationToken, Task<ExcelWriteResult>> write, CancellationToken cancellationToken)
     {
         if (_pendingWrite != mutation && !_revisions.ContainsKey(baseRevision))
-            return Present(new ExcelWriteResult(ExcelWriteStatus.BaseRevisionUnavailable, Workbook!.GetWorkbookSummary().Revision, []));
+            return Present(new ExcelWriteResult(ExcelWriteStatus.BaseRevisionUnavailable, Revision, []));
         return await WriteWorkbookAsync(mutation, token => write(_revisions[baseRevision], token), cancellationToken);
     }
 
     public async Task<McpWriteResult> AddSheetAsync(string sheetName, string operationId,
         CancellationToken cancellationToken)
     {
+        EnsureCommandIdUnused(operationId);
         if (_sheetOperations.TryGetValue(operationId, out var operation))
         {
             if (operation.Name != sheetName)
@@ -152,7 +163,7 @@ internal sealed class McpWorkbookEntry(
         }
         else
         {
-            if (_sheetOperations.Count >= MaxSheetOperations)
+            if (_sheetOperations.Count + _commandOperations.Count >= MaxOperations)
                 throw new McpException("The add_sheet operation limit for this workbook handle was reached.");
             operation = new SheetOperation(sheetName);
             _sheetOperations.Add(operationId, operation);
@@ -171,6 +182,7 @@ internal sealed class McpWorkbookEntry(
         if (operationId is null)
             return await WriteOfficeProposalAsync(baseRevision, mutation, write, cancellationToken);
 
+        EnsureCommandIdUnused(operationId);
         // Bind unresolved proposals to the operation ID as well as the tool arguments.
         var proposal = mutation + ":" + operationId;
         if (_officeOperations.TryGetValue(operationId, out var operation))
@@ -183,7 +195,7 @@ internal sealed class McpWorkbookEntry(
         else
         {
             EnsurePendingWriteMatches(proposal);
-            if (_officeOperations.Count >= MaxOfficeOperations)
+            if (_officeOperations.Count + _commandOperations.Count >= MaxOperations)
                 throw new McpException("The Office operation limit for this handle was reached.");
             operation = new OfficeOperation(mutation);
             _officeOperations.Add(operationId, operation);
@@ -194,6 +206,42 @@ internal sealed class McpWorkbookEntry(
         if (!HasPendingCommit)
             operation.Result = result;
         return result;
+    }
+
+    public async Task<T> WriteCommandAsync<T>(string operationId, string mutation,
+        Func<CancellationToken, Task<T>> write, Func<CancellationToken, Task<T>> retry, Func<T> lostResponse,
+        CancellationToken cancellationToken) where T : class
+    {
+        var proposal = "command:" + mutation + ":" + operationId;
+        if (_commandOperations.TryGetValue(operationId, out var operation))
+        {
+            if (operation.Mutation != mutation)
+                throw new McpException("operationId has already been used with a different tool or arguments.");
+            if (operation.Result is T replay)
+                return replay;
+        }
+        else
+        {
+            if (_sheetOperations.ContainsKey(operationId) || _officeOperations.ContainsKey(operationId))
+                throw new McpException("operationId has already been used with a different tool or arguments.");
+            EnsurePendingWriteMatches(proposal);
+            if (_commandOperations.Count + _sheetOperations.Count + _officeOperations.Count >= MaxOperations)
+                throw new McpException("The Office operation limit for this handle was reached.");
+            operation = new CommandOperation(mutation);
+            _commandOperations.Add(operationId, operation);
+        }
+
+        var result = await WriteAsync(proposal, write, retry, lostResponse, cancellationToken);
+        // Record terminal outcomes before the registry checks cancellation or MCP sends the response.
+        if (!HasPendingCommit)
+            operation.Result = result;
+        return result;
+    }
+
+    private void EnsureCommandIdUnused(string operationId)
+    {
+        if (_commandOperations.ContainsKey(operationId))
+            throw new McpException("operationId has already been used with a different tool or arguments.");
     }
 
     private async Task<McpOfficeWriteResult> WriteOfficeProposalAsync(string baseRevision, string mutation,
@@ -264,6 +312,12 @@ internal sealed class McpWorkbookEntry(
     {
         public string Mutation { get; } = mutation;
         public McpOfficeWriteResult? Result { get; set; }
+    }
+
+    private sealed class CommandOperation(string mutation)
+    {
+        public string Mutation { get; } = mutation;
+        public object? Result { get; set; }
     }
 }
 

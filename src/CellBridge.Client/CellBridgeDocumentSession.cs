@@ -61,6 +61,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     public string? UserLogin { get; private set; }
     public bool SupportsConditionalReview => _transport.SupportsConditionalReview;
     internal bool IsReader => _options.Mode == CellBridgeDocumentSessionMode.Reader;
+    internal bool IsEagerWriter => _options.Mode == CellBridgeDocumentSessionMode.EagerWriter;
 
     public static async Task<CellBridgeDocumentSession> OpenAsync(ICellBridgeClientTransport transport, Uri documentUri,
         CellBridgeDocumentSessionOptions? options = null, CancellationToken cancellationToken = default)
@@ -304,6 +305,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 {
                     // A newer save can supersede an accepted receipt before we receive its response.
                     _pending = null;
+                    _fileNeedsRefresh = pending.HadAmbiguousResponse;
                     return new(pending.HadAmbiguousResponse ? CellBridgeCommitStatus.OutcomeUnknown :
                         CellBridgeCommitStatus.Conflict, current.Revision);
                 }

@@ -9,9 +9,9 @@ public sealed record ExcelWorkbookCellChange(uint SheetId, string Address, Excel
 public sealed record ExcelWorkbookSyncResult(string Revision, IReadOnlyList<ExcelWorkbookCellChange> Changes, bool Truncated);
 
 /// <summary>Applies revision-based Excel edits through a caller-owned document session.</summary>
-public sealed class ExcelWorkbookSession
+public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
 {
-    private sealed record Proposal(string Revision, byte[] Package, uint? AddedSheetId);
+    private sealed record Proposal(string Revision, byte[] Package, uint? AddedSheetId, bool IsTyped = false);
     private readonly CellBridgeDocumentSession _document;
     private readonly ExcelWorkbookLimits _limits;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -31,6 +31,17 @@ public sealed class ExcelWorkbookSession
     }
 
     public bool HasPendingCommit => Volatile.Read(ref _unresolved) is not null;
+
+    /// <summary>Returns the revision of the current workbook snapshot.</summary>
+    public string Revision => Read(snapshot => snapshot.Revision);
+
+    /// <summary>Validates the current snapshot as a standard .xlsx package and returns its revision.</summary>
+    public string GetValidatedRevision() => Read(snapshot =>
+    {
+        using var workbook = new ExcelPackage(snapshot.Package, _limits, Budget(), requireStandardWorkbook: true);
+        workbook.Worksheets();
+        return snapshot.Revision;
+    });
 
     public ExcelWorkbookSummary GetWorkbookSummary() => Read(snapshot =>
     {
@@ -126,7 +137,8 @@ public sealed class ExcelWorkbookSession
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         try
         {
-            var pending = _unresolved ?? throw new InvalidOperationException("There is no unresolved Excel proposal.");
+            var pending = _unresolved is { IsTyped: false } legacy ? legacy :
+                throw new InvalidOperationException("There is no unresolved proposal from the revision-based Excel methods.");
             var result = await SendProposalAsync(pending, cancellationToken);
             if (result.Succeeded)
                 return new ExcelWriteResult(ExcelWriteStatus.Success, result.Revision, []) { AddedSheetId = pending.AddedSheetId };
