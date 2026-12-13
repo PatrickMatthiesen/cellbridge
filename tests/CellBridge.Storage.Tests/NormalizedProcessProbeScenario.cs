@@ -16,9 +16,16 @@ public static class NormalizedProcessProbeScenario
     {
         Directory.CreateDirectory(temporaryDirectory);
         await using var source = NpgsqlDataSource.Create(connectionString);
+        var cases = from metadata in new[] { false, true }
+                    from phase in new[] { "before", "during", "after" }
+                    select (metadata, phase);
+        // Run database content first. The filesystem store can reserve the same
+        // content hash without writing the chunks expected by the database store.
         foreach (var filesystem in new[] { false, true })
-        foreach (var metadata in new[] { false, true })
-        foreach (var phase in new[] { "before", "during", "after" })
+            await Parallel.ForEachAsync(cases, new ParallelOptions { MaxDegreeOfParallelism = 4 },
+                (test, _) => RunCaseAsync(filesystem, test.metadata, test.phase));
+
+        async ValueTask RunCaseAsync(bool filesystem, bool metadata, string phase)
         {
             var root = Path.Combine(temporaryDirectory, Guid.NewGuid().ToString("N")); Directory.CreateDirectory(root);
             try

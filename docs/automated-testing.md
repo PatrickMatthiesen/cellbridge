@@ -154,11 +154,13 @@ tools/capture/.venv/bin/python -m pip install --require-hashes -r tools/capture/
 tools/capture/.venv/bin/python -m pytest tools/capture tools/testing -q
 ```
 
-CI runs the Linux solution checks, SQL Server tests and Linux package consumers
-in independent jobs. The solution job excludes the SQL Server test namespace;
-the SQL Server job runs that complete project. Windows protocol and package
-checks remain separate. NuGet caching covers ordinary restores; package
-verification still uses its isolated local feed and consumer cache.
+The build workflow runs the Office real-time, recovery and remaining storage
+tests in three parallel Linux jobs. Two more jobs run interoperability and
+benchmark tests, and the rest of the solution. The `storage` status check
+requires all five jobs to pass. The SQL Server job runs its complete test
+project. Windows runs the protocol tests and package verification, and a
+separate Linux job verifies packages with SQL Server. Package verification
+uses an isolated local feed and consumer cache.
 
 The build workflow uses path filters for .NET source, tests, examples, package
 tooling and build configuration. Capture and Python tooling checks use a

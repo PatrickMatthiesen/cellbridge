@@ -4,12 +4,14 @@ import hashlib
 import json
 import os
 import pathlib
-from package_manifest import PROJECTS, TOOL_PROJECT, build_manifest
 import shutil
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 import zipfile
+
+from package_manifest import PROJECTS, TOOL_PROJECT, build_manifest
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--sqlserver", action="store_true",
@@ -19,11 +21,18 @@ args = parser.parse_args()
 # or stop another worktree's compiler, application or database processes.
 environment = dict(os.environ, DOTNET_CLI_USE_MSBUILD_SERVER="0", MSBUILDDISABLENODEREUSE="1")
 environment.pop("CELLBRIDGE_PACKAGE_SQLSERVER_CONNECTION", None)
-build_options = ["-m:1", "-p:UseSharedCompilation=false", "-nr:false"]
+build_options = ["-nr:false"]
 
 
 def run(command, **kwargs):
     subprocess.run(command, check=True, env=environment, **kwargs)
+
+
+def write_solution(path, projects):
+    solution = ET.Element("Solution")
+    for project in projects:
+        ET.SubElement(solution, "Project", Path=project.as_posix())
+    ET.ElementTree(solution).write(path, encoding="utf-8")
 
 root = pathlib.Path(__file__).resolve().parents[1]
 output = root / "artifacts" / "packages"
@@ -35,10 +44,17 @@ if not version or "-beta." not in version:
     raise RuntimeError("Package verification expects an explicit beta version.")
 source_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
 source_status = subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)
-for name in PROJECTS:
-    project_directory = root / ("tools" if name == TOOL_PROJECT else "src") / name
-    run(["dotnet", "pack", str(project_directory),
-         "-c", "Release", "-o", str(output), "--nologo", "--verbosity", "quiet", *build_options])
+package_projects = [root / ("tools" if name == TOOL_PROJECT else "src") / name / f"{name}.csproj"
+                    for name in PROJECTS]
+with tempfile.TemporaryDirectory(dir=output) as temp:
+    solution = pathlib.Path(temp) / "packages.slnx"
+    # Include the CLI's non-packable broker so the solution builds it in Release too.
+    broker = root / "tools" / "CellBridge.Cli.Windows" / "CellBridge.Cli.Windows.csproj"
+    write_solution(solution, [*package_projects, broker])
+    run(["dotnet", "build", str(solution), "-c", "Release", "--nologo", *build_options])
+for project in package_projects:
+    run(["dotnet", "pack", str(project), "-c", "Release", "--no-build", "--no-restore",
+         "-o", str(output), "--nologo", "--verbosity", "quiet", *build_options])
 if source_commit != subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip() or \
         source_status != subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True):
     raise RuntimeError("Source changed while packing; rebuild from an unchanged checkout.")
@@ -79,13 +95,14 @@ for project in projects:
     # A previous build must not supply an unreferenced CellBridge assembly.
     for folder in ("bin", "obj"):
         shutil.rmtree(project.parent / folder, ignore_errors=True)
-for project in projects:
-    run(["dotnet", "restore", str(project), "--configfile", str(config),
+with tempfile.TemporaryDirectory(dir=output) as temp:
+    solution = pathlib.Path(temp) / "consumers.slnx"
+    write_solution(solution, projects)
+    run(["dotnet", "restore", str(solution), "--configfile", str(config),
          "--force", "--no-cache", "--packages", str(output / "consumer-cache"), *build_options])
-for project in (consumer, library, list_example, core_consumer, *sql_consumers):
-    run(["dotnet", "build", str(project), "-c", "Release", "--no-restore", "--nologo", *build_options])
+    run(["dotnet", "build", str(solution), "-c", "Release", "--no-restore", "--nologo", *build_options])
 for project, results in ((tests, "test-results"), (library_tests, "document-library-tests")):
-    run(["dotnet", "test", str(project), "-c", "Release", "--no-restore", "--nologo", *build_options,
+    run(["dotnet", "test", str(project), "-c", "Release", "--no-build", "--no-restore", "--nologo", *build_options,
          "--logger", "trx", "--results-directory", str(output / results)])
 
 core_assets = json.loads((core_consumer.parent / "obj" / "project.assets.json").read_text())

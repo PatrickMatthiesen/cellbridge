@@ -1,5 +1,8 @@
+using System.Security.Cryptography;
+using CellBridge.Lists.SqlServer;
 using CellBridge.TestInfrastructure;
 using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
 using Xunit.Abstractions;
 
 namespace CellBridge.SqlServer.Tests;
@@ -10,6 +13,10 @@ public sealed class SqlServerCollection : ICollectionFixture<SqlServerFixture>;
 public sealed class SqlServerFixture : IAsyncLifetime
 {
     private SqlServerEnvironment? environment;
+    private readonly Lazy<Task<(DbContextOptions<SqlServerListDbContext> AdminOptions, string Runtime)>> listEngineDatabase;
+
+    public SqlServerFixture() => listEngineDatabase = new(CreateListEngineDatabaseAsync);
+
     public string Documents => environment!.ConnectionString;
     public string Lists => environment!.ListsConnectionString;
     public Task InitializeAsync() => InitializeCoreAsync();
@@ -30,6 +37,33 @@ public sealed class SqlServerFixture : IAsyncLifetime
         await using var command = new SqlCommand($"CREATE DATABASE [{name}]", connection);
         await command.ExecuteNonQueryAsync();
         return new SqlConnectionStringBuilder(Documents) { InitialCatalog = name }.ConnectionString;
+    }
+
+    internal Task<(DbContextOptions<SqlServerListDbContext> AdminOptions, string Runtime)> GetListEngineDatabaseAsync() =>
+        listEngineDatabase.Value;
+
+    internal async Task<(DbContextOptions<SqlServerListDbContext> AdminOptions, string Runtime)> CreateListEngineDatabaseAsync()
+    {
+        var admin = await CreateDatabaseAsync();
+        var adminOptions = new DbContextOptionsBuilder<SqlServerListDbContext>().UseSqlServer(admin).Options;
+        await new SqlServerListMigrator(adminOptions).MigrateAsync();
+        var user = "cb_lists_" + Guid.NewGuid().ToString("N");
+        var password = "Cb!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+        await using var connection = new SqlConnection(admin);
+        await connection.OpenAsync();
+        await using var setup = new SqlCommand($"""
+            CREATE LOGIN [{user}] WITH PASSWORD='{password}';
+            CREATE USER [{user}] FOR LOGIN [{user}];
+            GRANT VIEW DEFINITION ON SCHEMA::cellbridge_lists TO [{user}];
+            """, connection);
+        await setup.ExecuteNonQueryAsync();
+        foreach (var (table, permissions) in SqlServerListEngine.RuntimePermissions)
+        {
+            await using var grant = new SqlCommand($"GRANT {string.Join(',', permissions)} ON cellbridge_lists.[{table}] TO [{user}]", connection);
+            await grant.ExecuteNonQueryAsync();
+        }
+        var runtime = new SqlConnectionStringBuilder(admin) { UserID = user, Password = password, MaxPoolSize = 8 }.ConnectionString;
+        return (adminOptions, runtime);
     }
 }
 
