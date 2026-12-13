@@ -2,6 +2,8 @@
   <PropertyGroup><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><IsPackable>false</IsPackable></PropertyGroup>
   <ItemGroup>
     <PackageReference Include="BenchmarkDotNet" Version="0.16.0-preview.2" />
+    <PackageReference Include="Microsoft.IdentityModel.Validators" Version="8.25.0" />
+    <PackageReference Include="StackExchange.Redis" Version="3.5.0" />
     <ProjectReference Include="../../src/CellBridge.AspNetCore/CellBridge.AspNetCore.csproj" />
     <ProjectReference Include="../../src/CellBridge.Storage.PostgreSql/CellBridge.Storage.PostgreSql.csproj" />
     <ProjectReference Include="../../tests/CellBridge.TestFixtures/CellBridge.TestFixtures.csproj" />
