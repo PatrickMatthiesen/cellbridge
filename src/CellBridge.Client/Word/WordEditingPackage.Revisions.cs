@@ -101,9 +101,11 @@ internal static partial class WordEditingPackage
             }
 
             var styleId = AttributeValue(properties?.Element(W("pStyle"))) ?? _defaultStyleId;
+            var spacing = ReadLineSpacing(properties);
             return new WordParagraphProjection(source, ReadStyleKind(styleId), ReadAlignment(properties, styleId) ?? "left",
                 runs.ToArray(), ReadOnly: true, List: properties is null ? null : ReadList(properties),
-                Restriction: hasRev ? WordProjectionRestriction.TrackedChanges : WordProjectionRestriction.Comments);
+                Restriction: hasRev ? WordProjectionRestriction.TrackedChanges : WordProjectionRestriction.Comments,
+                LineSpacing: spacing.Multiple, LineRule: spacing.Rule, LineTwips: spacing.Twips);
         }
 
         private bool IsTextRevision(XElement element) => element.Name == W("ins") || element.Name == W("del");

@@ -1,11 +1,13 @@
+using System.Text.Json.Serialization;
 using CellBridge.Client.Word;
 
 namespace CellBridge.Editors.AspNetCore;
 
 internal sealed record BrowserParagraph(int? Source, string Style, string Align, BrowserRun[] Runs, bool ReadOnly = false,
-    string? List = null, string? ReadOnlyReason = null);
+    string? List = null, string? ReadOnlyReason = null, double? LineSpacing = null, string? LineRule = null,
+    [property: JsonNumberHandling(JsonNumberHandling.Strict)] int? LineTwips = null);
 internal sealed record BrowserRun(string Text, bool Bold = false, bool Italic = false, bool Underline = false, bool Strike = false,
-    string? Font = null, double? Size = null, string? Color = null, int? SourceRun = null);
+    string? Font = null, double? Size = null, string? Color = null, int? SourceRun = null, string? Highlight = null);
 
 internal static partial class BrowserWord
 {
@@ -26,15 +28,16 @@ internal static partial class BrowserWord
                 WordProjectionRestriction.TrackedChanges => "Use the review controls to edit tracked changes in this paragraph.",
                 WordProjectionRestriction.Comments => "This paragraph contains comments.",
                 _ => null
-            });
+            }, paragraph.LineSpacing, paragraph.LineRule, paragraph.LineTwips);
 
     private static BrowserRun ToBrowser(WordRunProjection run) =>
-        new(run.Text, run.Bold, run.Italic, run.Underline, run.Strike, run.Font, run.Size, run.Color, run.SourceRun);
+        new(run.Text, run.Bold, run.Italic, run.Underline, run.Strike, run.Font, run.Size, run.Color, run.SourceRun, run.Highlight);
 
     private static WordParagraphProjection ToProjection(BrowserParagraph? paragraph) => paragraph is null ? null!
         : new(paragraph.Source, paragraph.Style, paragraph.Align,
-            paragraph.Runs is null ? null! : Array.ConvertAll(paragraph.Runs, ToProjection), paragraph.ReadOnly, paragraph.List);
+            paragraph.Runs is null ? null! : Array.ConvertAll(paragraph.Runs, ToProjection), paragraph.ReadOnly, paragraph.List,
+            LineSpacing: paragraph.LineSpacing, LineRule: paragraph.LineRule, LineTwips: paragraph.LineTwips);
 
     private static WordRunProjection ToProjection(BrowserRun? run) => run is null ? null!
-        : new(run.Text, run.Bold, run.Italic, run.Underline, run.Strike, run.Font, run.Size, run.Color, run.SourceRun);
+        : new(run.Text, run.Bold, run.Italic, run.Underline, run.Strike, run.Font, run.Size, run.Color, run.SourceRun, run.Highlight);
 }

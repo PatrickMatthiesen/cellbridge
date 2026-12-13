@@ -11,7 +11,7 @@ internal static partial class BrowserSlides
     {
         private sealed record PlaceholderIndex(Dictionary<uint, XElement> ByIndex, Dictionary<string, XElement> ByType);
         private sealed record ShapeFormatting(Bounds? Bounds, XElement? Transform, XElement? Layout, XElement? Master,
-            XElement? MasterStyle, bool IsTitle);
+            XElement? MasterStyle, bool IsTitle, XElement? FontReference);
         private readonly Dictionary<string, PlaceholderIndex> _placeholders = new(StringComparer.OrdinalIgnoreCase);
 
         private bool TryReadShape(Slide slide, XElement shape, ref int remainingText, ref int remainingParagraphs,
@@ -28,6 +28,7 @@ internal static partial class BrowserSlides
                 return false;
 
             var paragraphs = new List<BrowserSlideParagraph>();
+            BrowserSlideFormat? firstStyle = null;
             var editableBody = CanEditBody(shape, body);
             foreach (var paragraph in body.Elements(A + "p"))
             {
@@ -36,20 +37,22 @@ internal static partial class BrowserSlides
                 if (--remainingParagraphs < 0 || remainingText < 0 || text.Length > MaxParagraphText)
                     throw new InvalidDataException("The presentation exceeds the browser's text limit.");
                 var editable = editableBody && CanEditParagraph(paragraph);
-                paragraphs.Add(new BrowserSlideParagraph(text, _locked || !editable));
+                var (format, fingerprint, mixedProperties) = ReadParagraphFormat(slide, paragraph, body, formatting);
+                firstStyle ??= format;
+                paragraphs.Add(new BrowserSlideParagraph(text, _locked || !editable, format,
+                    mixedProperties is null ? null : true, fingerprint, mixedProperties));
                 incomplete |= !editable;
             }
-            if (paragraphs.Count == 0)
+            if (firstStyle is null)
                 return false;
 
-            var style = TextStyle(body.Element(A + "p")!, body, formatting);
             incomplete |= Number(formatting.Transform, "rot") is not (null or 0) ||
                 IsOn((string?)formatting.Transform?.Attribute("flipH")) || IsOn((string?)formatting.Transform?.Attribute("flipV")) ||
                 shape.Element(P + "spPr")?.Elements().Any(element => element.Name == A + "custGeom" ||
                     element.Name == A + "prstGeom" && (string?)element.Attribute("prst") != "rect" ||
                     element.Name == A + "gradFill" || element.Name == A + "blipFill") == true;
-            result = new BrowserShape((int)id, bounds.X, bounds.Y, bounds.Width, bounds.Height, style.Size, style.Bold,
-                style.Color, paragraphs.ToArray(), BrowserPlaceholderRole(shape));
+            result = new BrowserShape((int)id, bounds.X, bounds.Y, bounds.Width, bounds.Height, firstStyle.FontSize!.Value,
+                firstStyle.Bold!.Value, firstStyle.Color, paragraphs.ToArray(), BrowserPlaceholderRole(shape));
             return true;
         }
 
@@ -75,16 +78,17 @@ internal static partial class BrowserSlides
                 var layoutType = (string?)Placeholder(layoutShape ?? shape)?.Attribute("type") ?? type;
                 type = placeholder.Attribute("type") is null ? layoutType : type;
                 if (layout.MasterPath is { } master)
-                {
                     masterShape = Placeholders(master, P + "sldMaster").ByType.GetValueOrDefault(PlaceholderType(layoutType));
-                    var styles = Root(master, P + "sldMaster").Element(P + "txStyles");
-                    masterStyle = styles?.Element(P + (PlaceholderType(type) switch
-                    {
-                        "title" => "titleStyle",
-                        "body" => "bodyStyle",
-                        _ => "otherStyle"
-                    }));
-                }
+            }
+            if (slide.Layout?.MasterPath is { } masterPath)
+            {
+                var styles = Root(masterPath, P + "sldMaster").Element(P + "txStyles");
+                masterStyle = styles?.Element(P + (placeholder is null ? "otherStyle" : PlaceholderType(type) switch
+                {
+                    "title" => "titleStyle",
+                    "body" => "bodyStyle",
+                    _ => "otherStyle"
+                }));
             }
 
             var directTransform = Transform(shape);
@@ -94,7 +98,7 @@ internal static partial class BrowserSlides
             var bounds = ReadBounds(directTransform) ?? ReadBounds(layoutTransform) ?? ReadBounds(masterTransform) ??
                 (placeholder is null ? null : PlaceholderBounds(title));
             return new ShapeFormatting(bounds, directTransform ?? layoutTransform ?? masterTransform, layoutShape, masterShape,
-                masterStyle, title);
+                masterStyle, title, FontReference(shape) ?? FontReference(layoutShape) ?? FontReference(masterShape));
         }
 
         private PlaceholderIndex Placeholders(string path, XName root)
@@ -135,46 +139,6 @@ internal static partial class BrowserSlides
         private Bounds PlaceholderBounds(bool title) => title
             ? new Bounds(_width * 0.075, _height * 0.10, _width * 0.85, _height * 0.18)
             : new Bounds(_width * 0.075, _height * 0.31, _width * 0.85, _height * 0.55);
-
-        private (double Size, bool Bold, string? Color) TextStyle(XElement paragraph, XElement body,
-            ShapeFormatting formatting)
-        {
-            var paragraphProperties = paragraph.Element(A + "pPr");
-            var level = Math.Clamp(Number(paragraphProperties, "lvl") ?? 0, 0, 8);
-            var levelName = A + $"lvl{level + 1}pPr";
-            var run = paragraph.Elements().FirstOrDefault(element =>
-                (element.Name == A + "r" || element.Name == A + "fld") && element.Element(A + "t")?.Value.Length > 0);
-            XElement?[] candidates =
-            [
-                run?.Element(A + "rPr"),
-                run is null ? paragraph.Element(A + "endParaRPr") : null,
-                paragraphProperties?.Element(A + "defRPr"),
-                ListStyle(body.Element(A + "lstStyle"), levelName),
-                PlaceholderStyle(formatting.Layout, levelName),
-                PlaceholderStyle(formatting.Master, levelName),
-                ListStyle(formatting.MasterStyle, levelName),
-                ListStyle(_presentation.Element(P + "defaultTextStyle"), levelName)
-            ];
-            var size = candidates.Select(candidate => Number(candidate, "sz")).FirstOrDefault(value => value is >= 100 and <= 400_000);
-            var bold = candidates.Select(candidate => (string?)candidate?.Attribute("b")).FirstOrDefault(value => value is not null);
-            var fill = candidates.Select(candidate => candidate?.Elements().FirstOrDefault(element =>
-                element.Name.Namespace == A && element.Name.LocalName is
-                    "solidFill" or "noFill" or "gradFill" or "blipFill" or "pattFill" or "grpFill"))
-                .FirstOrDefault(element => element is not null);
-            var rgb = (string?)fill?.Element(A + "srgbClr")?.Attribute("val");
-            return (size / 100d ?? (formatting.IsTitle ? 36 : 24), IsOn(bold),
-                rgb?.Length == 6 && rgb.All(Uri.IsHexDigit) ? "#" + rgb.ToLowerInvariant() : null);
-        }
-
-        private XElement? PlaceholderStyle(XElement? shape, XName level)
-        {
-            var body = shape?.Element(P + "txBody");
-            return ListStyle(body?.Element(A + "lstStyle"), level) ??
-                body?.Element(A + "p")?.Element(A + "pPr")?.Element(A + "defRPr");
-        }
-
-        private XElement? ListStyle(XElement? style, XName level) =>
-            style?.Element(level)?.Element(A + "defRPr") ?? style?.Element(A + "defPPr")?.Element(A + "defRPr");
 
         private bool CanEditBody(XElement shape, XElement body) =>
             shape.Elements(P + "txBody").Count() == 1 &&

@@ -21,7 +21,7 @@ body, h1, p { margin: 0; }
 body, main, .workbook { display: flex; flex-direction: column; }
 body { height: 100dvh; }
 main, .workbook { flex: 1; min-height: 0; }
-button, input, textarea {
+button, input, textarea, select {
     min-width: 0;
     height: 32px;
     border: 1px solid transparent;
@@ -40,7 +40,7 @@ button, .library-link {
     white-space: nowrap;
     cursor: pointer;
 }
-button:disabled, input:disabled { cursor: default; opacity: .46; }
+button:disabled, input:disabled, select:disabled { cursor: default; opacity: .46; }
 button:enabled:hover { background: var(--hover); }
 button:is([aria-pressed="true"], [aria-expanded="true"]):enabled { background: var(--selected); color: #075d38; }
 svg {
@@ -53,7 +53,7 @@ svg {
     stroke-linecap: round;
     stroke-linejoin: round;
 }
-:is(a, button, input, textarea):focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
+:is(a, button, input, textarea, select):focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
 .masthead, .workbook-heading, .toolbar, .tool-group, .find-row, .notice, .workbook-footer, .status-bar, .zoom {
     display: flex;
     flex: none;
@@ -110,6 +110,32 @@ h1 {
     background: var(--line);
 }
 .icon-button { padding: 0; width: 32px; }
+.data-toolbar :is(button, select):focus-visible { outline-offset: -2px; }
+#formatting button[aria-pressed="mixed"]:enabled { background: var(--hover); box-shadow: inset 0 -2px var(--green); }
+#formatting button[aria-pressed="true"]:disabled { background: var(--selected); }
+#formatting button[aria-pressed="mixed"]:disabled { box-shadow: inset 0 -2px var(--green); }
+.color-tool { display: flex; align-items: center; }
+.color-tool .icon-button { border-start-end-radius: 0; border-end-end-radius: 0; }
+.color-stripe { fill: var(--swatch); stroke: var(--swatch); stroke-width: 1; }
+.color-tool[data-state="mixed"] .color-stripe { fill: none; stroke: currentColor; stroke-dasharray: 2 2; }
+.color-tool[data-state="none"] .color-stripe { fill: none; stroke: currentColor; }
+.color-picker {
+    display: grid;
+    position: relative;
+    width: 18px;
+    height: 32px;
+    place-items: center;
+    border-radius: 0 5px 5px 0;
+}
+.color-picker svg { width: 12px; height: 12px; pointer-events: none; }
+.color-picker:has(:disabled) { opacity: .46; }
+.color-picker:has(:enabled):hover { background: var(--hover); }
+.color-picker:has(:focus-visible) { outline: 2px solid var(--green); outline-offset: -2px; }
+.color-picker input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.color-picker input:disabled { cursor: default; }
+#number-format { width: 89px; padding-inline: 5px 2px; border-color: #d2d9e3; background: white; }
+#number-format:enabled { cursor: pointer; }
+#number-format option[disabled] { color: var(--muted); }
 #auto-sum svg { color: var(--green); stroke-width: 2.2; }
 #help { margin-left: auto; color: var(--muted); }
 
@@ -187,6 +213,7 @@ h1 {
     padding: 0 7px;
     border-right: 1px solid #e0e5eb;
     border-bottom: 1px solid #e0e5eb;
+    color: #000;
     font-size: var(--cell-font);
     line-height: calc(var(--row-height) - 1px);
     text-overflow: ellipsis;
@@ -200,6 +227,10 @@ h1 {
 .cell.active.read-only { background: #eff2f5; }
 .cell.match { background: #fff1b7; }
 .cell.active.match { background: #ffe295; }
+.cell.has-fill { background-color: var(--cell-fill); }
+.cell.has-fill.selected:not(.active) { background-image: linear-gradient(#10734924, #10734924); }
+.cell.has-fill.read-only { background-image: repeating-linear-gradient(135deg, transparent 0 4px, #46546924 4px 5px); }
+.cell.has-fill.match { box-shadow: inset 0 -3px #be8500; }
 #selection {
     position: absolute;
     z-index: 1;
@@ -299,6 +330,8 @@ h1 {
 }
 @media (pointer: coarse), (max-width: 680px) {
     button, .sheets button { min-height: 40px; }
+    .color-picker { width: 24px; height: 40px; }
+    #number-format { height: 40px; }
     .masthead button, .zoom button, .find-row button, #expand-formula { min-width: 36px; }
     input, textarea, .cell-editor { font-size: 16px; }
     .address { height: 38px; width: 120px; padding-inline: 5px; }
@@ -312,5 +345,6 @@ h1 {
 }
 @media (forced-colors: active) {
     #selection { border-color: Highlight; }
+    .color-stripe { stroke: currentColor; }
     .cell.selected, .column-header.selected, .row-header.selected { background: Highlight; color: HighlightText; }
 }

@@ -11,19 +11,51 @@ const alignments = new Set(['left', 'center', 'right', 'justify']);
 const lists = new Set(['bullet', 'ordered']);
 const markTags = { bold: 'strong', italic: 'em', underline: 'u', strike: 's' };
 const markNames = Object.keys(markTags);
-const typography = { font: 'font-family', size: 'font-size', color: 'color' };
-const formatting = [...markNames, ...Object.keys(typography)];
+const typography = ['font', 'size', 'color'];
+const highlightColors = {
+    black: '#000000', blue: '#0000ff', cyan: '#00ffff', green: '#00ff00',
+    magenta: '#ff00ff', red: '#ff0000', yellow: '#ffff00', white: '#ffffff',
+    darkBlue: '#000080', darkCyan: '#008080', darkGreen: '#008000', darkMagenta: '#800080',
+    darkRed: '#800000', darkYellow: '#808000', darkGray: '#808080', lightGray: '#c0c0c0',
+    none: null,
+};
+const valueMarks = [...typography, 'highlight'];
+const formatting = [...markNames, ...valueMarks];
 const isHeading = style => /^heading[1-3]$/.test(style);
 const colorPattern = /^#[0-9a-f]{6}$/i;
+const validSpacing = value => Number.isFinite(value) && value > 0;
+const pointSpacingRules = new Set(['exact', 'atLeast']);
 
-function typographyStyle(name, value) {
+function validLineSpacing({ lineSpacing, lineRule, lineTwips }) {
+    if (lineRule == null && lineTwips == null) return lineSpacing == null || validSpacing(lineSpacing);
+    return lineSpacing == null && pointSpacingRules.has(lineRule) &&
+        Number.isSafeInteger(lineTwips) && lineTwips > 0;
+}
+
+function sameSpacing(a, b) {
+    return (a.lineSpacing ?? null) === (b.lineSpacing ?? null) &&
+        (a.lineRule ?? null) === (b.lineRule ?? null) && (a.lineTwips ?? null) === (b.lineTwips ?? null);
+}
+
+function directSpacing({ lineSpacing, lineRule, lineTwips }) {
+    if (lineSpacing != null) return { lineSpacing };
+    if (pointSpacingRules.has(lineRule)) return { lineRule, lineTwips };
+    return {};
+}
+
+function runStyle(name, value) {
     if (name === 'font') return `font-family:${JSON.stringify(value)}`;
     if (name === 'size') return `font-size:${value}pt`;
+    if (name === 'highlight') return highlightColors[value] ? `background-color:${highlightColors[value]}` : null;
     return `color:${value}`;
 }
 
-function blockDOM({ style, align, list }) {
-    return [list ? 'p' : styleTags[style], { 'data-align': align, 'data-list': list }];
+function blockDOM({ style, align, list, lineSpacing, lineTwips }) {
+    const height = lineTwips === null ? lineSpacing : `${lineTwips / 20}pt`;
+    return [list ? 'p' : styleTags[style], {
+        'data-align': align, 'data-list': list,
+        style: height === null ? null : `line-height:${height}`,
+    }];
 }
 
 function protectedDOM(node, matches = []) {
@@ -75,8 +107,8 @@ function protectedDOM(node, matches = []) {
     }
     for (const run of node.attrs.runs) {
         const end = offset + run.text.length;
-        const css = Object.keys(typography).filter(name => run[name] != null)
-            .map(name => typographyStyle(name, run[name])).join(';');
+        const css = valueMarks.filter(name => run[name] != null)
+            .map(name => runStyle(name, run[name])).filter(Boolean).join(';');
         const base = offset;
         while (offset < end) {
             if (boundaries[index] === offset) boundary();
@@ -109,7 +141,11 @@ const schema = new Schema({
     nodes: {
         doc: { content: '(paragraph | protected)+' },
         paragraph: {
-            attrs: { key: { default: null }, style: { default: 'normal' }, align: { default: 'left' }, list: { default: null } },
+            attrs: {
+                key: { default: null }, style: { default: 'normal' }, align: { default: 'left' },
+                list: { default: null },
+                lineSpacing: { default: null }, lineRule: { default: null }, lineTwips: { default: null },
+            },
             whitespace: 'pre',
             content: 'text*',
             parseDOM: Object.entries(styleTags).map(([style, tag]) => ({
@@ -119,7 +155,11 @@ const schema = new Schema({
             toDOM: node => [...blockDOM(node.attrs), 0],
         },
         protected: {
-            attrs: { key: {}, style: {}, align: {}, runs: {}, list: { default: null }, reason: { default: null } },
+            attrs: {
+                key: {}, style: {}, align: {}, runs: {}, list: { default: null },
+                lineSpacing: { default: null }, lineRule: { default: null }, lineTwips: { default: null },
+                reason: { default: null },
+            },
             selectable: false,
             leafText: blockText,
             toDOM: node => protectedDOM(node),
@@ -139,9 +179,9 @@ const schema = new Schema({
             }[name] ?? [])],
             toDOM: () => [tag, 0],
         }])),
-        ...Object.fromEntries(Object.keys(typography).map(name => [name, {
+        ...Object.fromEntries(valueMarks.map(name => [name, {
             attrs: { value: {} },
-            toDOM: mark => ['span', { style: typographyStyle(name, mark.attrs.value) }, 0],
+            toDOM: mark => ['span', { style: runStyle(name, mark.attrs.value) }, 0],
         }])),
         origin: { attrs: { key: {}, id: {}, previous: { default: null } }, toDOM: () => ['span', 0] },
     },
@@ -152,6 +192,7 @@ const controls = {
     name: byId('document-name'), status: byId('save-status'), save: byId('save'), tools: byId('tools'),
     undo: byId('undo'), redo: byId('redo'), style: byId('paragraph-style'),
     font: byId('font-family'), size: byId('font-size'), color: byId('text-color'),
+    highlight: byId('text-highlight'), spacing: byId('line-spacing'),
     clear: byId('clear-format'), bullet: byId('bullet-list'), ordered: byId('ordered-list'),
     findToggle: byId('find-toggle'), findPanel: byId('find-panel'), findText: byId('find-text'),
     replaceText: byId('replace-text'), findPrev: byId('find-prev'), findNext: byId('find-next'),
@@ -194,6 +235,7 @@ let reconciling = false;
 let autosaved = false;
 let saveFailure;
 let headings = [];
+let nativeFormattingTargetProtected = false;
 const session = window.CellBridgeSession({ dirty, save });
 
 function validAlignment(value) {
@@ -205,7 +247,7 @@ function blockText(node) {
 }
 
 function nextParagraphAttrs(attrs, style = attrs.style) {
-    return { key: ++nextKey, style, align: attrs.align, list: attrs.list };
+    return { ...attrs, key: ++nextKey, style };
 }
 
 function originMark(key, previous = null) {
@@ -215,7 +257,7 @@ function originMark(key, previous = null) {
 function runMarks(run) {
     return [
         ...markNames.filter(name => run[name] === true).map(name => schema.marks[name].create()),
-        ...Object.keys(typography).filter(name => run[name] != null)
+        ...valueMarks.filter(name => run[name] != null)
             .map(name => schema.marks[name].create({ value: run[name] })),
     ];
 }
@@ -242,6 +284,7 @@ function validRun(run) {
         (run.font == null || typeof run.font === 'string') &&
         (run.size == null || (Number.isFinite(run.size) && run.size > 0)) &&
         (run.color == null || (typeof run.color === 'string' && colorPattern.test(run.color))) &&
+        (run.highlight == null || (typeof run.highlight === 'string' && Object.hasOwn(highlightColors, run.highlight))) &&
         (run.sourceRun == null || (Number.isSafeInteger(run.sourceRun) && run.sourceRun >= 0));
 }
 
@@ -258,6 +301,7 @@ function parseResponse(data) {
             typeof paragraph.readOnly !== 'boolean' || !Array.isArray(paragraph.runs) ||
             paragraph.runs.some(run => !validRun(run)) ||
             (paragraph.list != null && !lists.has(paragraph.list)) ||
+            !validLineSpacing(paragraph) ||
             (paragraph.readOnlyReason != null && typeof paragraph.readOnlyReason !== 'string') ||
             (paragraph.source !== null && (!Number.isSafeInteger(paragraph.source) || paragraph.source <= lastSource))) {
             throw new Error('The server returned an invalid document block.');
@@ -275,10 +319,12 @@ function parseResponse(data) {
 }
 
 function makeDocument(paragraphs) {
-    const nodes = paragraphs.map(({ source, style, align, runs, readOnly, list = null, readOnlyReason = null }) => {
+    const nodes = paragraphs.map(paragraph => {
+        const { source, style, align, runs, readOnly, list = null, readOnlyReason = null } = paragraph;
         const key = ++nextKey;
+        const attrs = { key, style, align, list, ...directSpacing(paragraph) };
         if (source !== null) sourceByKey.set(key, source);
-        if (readOnly) return schema.nodes.protected.create({ key, style, align, runs, list, reason: readOnlyReason });
+        if (readOnly) return schema.nodes.protected.create({ ...attrs, runs, reason: readOnlyReason });
         const content = runs.filter(run => run.text.length).map(run => {
             const origin = originMark(key);
             if (source !== null && run.sourceRun != null) {
@@ -286,7 +332,7 @@ function makeDocument(paragraphs) {
             }
             return schema.text(run.text, [...runMarks(run), origin]);
         });
-        return schema.nodes.paragraph.create({ key, style, align, list }, content);
+        return schema.nodes.paragraph.create(attrs, content);
     });
     if (!nodes.length) {
         nodes.push(schema.nodes.paragraph.create({ key: ++nextKey }));
@@ -295,18 +341,36 @@ function makeDocument(paragraphs) {
 }
 
 function serialize(doc) {
+    const savedBySource = new Map(savedRevision.paragraphs.map(paragraph => [paragraph.source, paragraph]));
     const paragraphs = [];
     doc.forEach(block => {
         const { key, style, align, list } = block.attrs;
-        const readOnly = block.type === schema.nodes.protected;
-        const runs = readOnly ? block.attrs.runs : [];
-        if (!readOnly) block.forEach(run => {
-            runs.push({ text: run.text, ...runFormat(run.marks), sourceRun: sourceRunFor(run.marks, key) });
+        const source = sourceByKey.get(key) ?? null;
+        const saved = source === null ? undefined : savedBySource.get(source);
+        const spacing = directSpacing(block.attrs);
+        if (block.type === schema.nodes.protected) {
+            paragraphs.push(saved ?? {
+                source, style, align, list, runs: block.attrs.runs, readOnly: true,
+                readOnlyReason: block.attrs.reason, ...spacing,
+            });
+            return;
+        }
+        const savedHighlights = new Map(saved?.runs.map(run => [run.sourceRun, run.highlight]));
+        const runs = [];
+        block.forEach(run => {
+            const sourceRun = sourceRunFor(run.marks, key);
+            const { highlight, ...format } = runFormat(run.marks);
+            const entry = { text: run.text, ...format, sourceRun };
+            const savedHighlight = savedHighlights.get(sourceRun);
+            // Undo can remove a direct highlight after it has already been saved.
+            if (highlight !== null) entry.highlight = highlight;
+            else if (sourceRun !== null && savedHighlight != null) entry.highlight = 'inherit';
+            runs.push(entry);
         });
-        paragraphs.push({
-            source: sourceByKey.get(key) ?? null, style, align, runs, readOnly, list,
-            readOnlyReason: readOnly ? block.attrs.reason : null,
-        });
+        // Omitting spacing preserves the saved value. Undo can restore style inheritance.
+        if (saved && !sameSpacing(block.attrs, saved) && block.attrs.lineSpacing === null &&
+            block.attrs.lineRule === null) spacing.lineRule = 'inherit';
+        paragraphs.push({ source, style, align, runs, readOnly: false, list, readOnlyReason: null, ...spacing });
     });
     return paragraphs;
 }
@@ -318,6 +382,23 @@ function touchesProtected(doc, from, to) {
         return false;
     });
     return protectedBlock;
+}
+
+function protectedPreview(node) {
+    const element = node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement;
+    const preview = element?.closest('[contenteditable="false"]');
+    return preview && preview.parentNode === view.dom ? preview : null;
+}
+
+function nativeFormattingTargetIsProtected() {
+    const native = document.getSelection();
+    return Boolean(protectedPreview(document.activeElement) ||
+        protectedPreview(native?.anchorNode) || protectedPreview(native?.focusNode));
+}
+
+function protectedFormattingTarget(state) {
+    return nativeFormattingTargetIsProtected() ||
+        touchesProtected(state.doc, state.selection.from, state.selection.to);
 }
 
 function documentGuard() {
@@ -467,7 +548,7 @@ function pasteContent(editor, event, slice) {
     }
     const plain = plainPastes.has(slice) || !event.clipboardData?.getData('text/html');
     const marks = withoutOrigin(state.storedMarks ?? $from.marks());
-    const destination = plain ? marks : marks.filter(mark => Object.hasOwn(typography, mark.type.name));
+    const destination = plain ? marks : marks.filter(mark => valueMarks.includes(mark.type.name));
     const pasted = [];
     slice.content.forEach(node => {
         const content = [];
@@ -522,10 +603,26 @@ function pasteContent(editor, event, slice) {
 function formatCommand(changes) {
     return (state, dispatch) => {
         const { from, to, $cursor } = state.selection;
-        if (!canEdit || touchesProtected(state.doc, from, to)) return true;
+        if (!canEdit || protectedFormattingTarget(state)) return true;
         const tr = state.tr;
         for (const [name, value] of Object.entries(changes)) {
             const type = schema.marks[name];
+            if (name === 'highlight') {
+                const mark = type.create({ value: value ?? 'none' });
+                const colored = marks => Boolean(highlightColors[type.isInSet(marks)?.attrs.value]);
+                if ($cursor) {
+                    if (value !== null || colored(state.storedMarks ?? $cursor.marks())) tr.addStoredMark(mark);
+                } else if (value !== null) {
+                    tr.addMark(from, to, mark);
+                } else {
+                    state.doc.nodesBetween(from, to, (run, pos) => {
+                        if (run.isText && colored(run.marks)) {
+                            tr.addMark(Math.max(from, pos), Math.min(to, pos + run.nodeSize), mark);
+                        }
+                    });
+                }
+                continue;
+            }
             const mark = value == null ? null : type.create({ value });
             if ($cursor) {
                 tr.removeStoredMark(type);
@@ -535,7 +632,9 @@ function formatCommand(changes) {
                 if (mark) tr.addMark(from, to, mark);
             }
         }
-        if (dispatch && (tr.docChanged || tr.storedMarksSet)) dispatch(tr);
+        if (dispatch && (tr.docChanged || tr.storedMarksSet)) {
+            dispatch(Object.hasOwn(changes, 'highlight') ? closeHistory(tr) : tr);
+        }
         return true;
     };
 }
@@ -563,13 +662,17 @@ function editableSelection(state) {
 
 function changeParagraph(attribute, value) {
     if (!canEdit || !view) return;
-    const tr = view.state.tr;
-    for (const { block, pos } of editableSelection(view.state)) {
-        if (block.attrs[attribute] !== value) tr.setNodeMarkup(pos, null, { ...block.attrs, [attribute]: value });
+    const spacing = attribute === 'lineSpacing';
+    const { state } = view;
+    if (spacing && protectedFormattingTarget(state)) return;
+    const tr = state.tr;
+    const changes = spacing ? { lineSpacing: value, lineRule: null, lineTwips: null } : { [attribute]: value };
+    for (const { block, pos } of editableSelection(state)) {
+        if (block.attrs[attribute] !== value) tr.setNodeMarkup(pos, null, { ...block.attrs, ...changes });
     }
     if (tr.docChanged) {
-        if (view.state.storedMarks) tr.ensureMarks(view.state.storedMarks);
-        view.dispatch(tr);
+        if (state.storedMarks) tr.ensureMarks(state.storedMarks);
+        view.dispatch(spacing ? closeHistory(tr) : tr);
     }
 }
 
@@ -606,9 +709,9 @@ function activeMark(state, mark) {
 }
 
 const mixedValue = Symbol('mixed');
-function activeTypography(state, mark) {
+function activeValue(state, mark, defaultValue = null) {
     const { empty, $from, from, to } = state.selection;
-    const valueOf = marks => mark.isInSet(marks)?.attrs.value ?? null;
+    const valueOf = marks => mark.isInSet(marks)?.attrs.value ?? defaultValue;
     if (empty) return valueOf(state.storedMarks ?? $from.marks());
     let value;
     let mixed = false;
@@ -618,7 +721,7 @@ function activeTypography(state, mark) {
         if (value === undefined) value = current;
         else if (current !== value) mixed = true;
     });
-    return mixed ? mixedValue : value ?? null;
+    return mixed ? mixedValue : value ?? defaultValue;
 }
 
 function updateSelect(select, value, inherited, unit = '') {
@@ -655,11 +758,44 @@ function inheritedSize(blocks) {
     return sizes.every(size => size === sizes[0]) ? sizes[0] ?? 12 : mixedValue;
 }
 
+function updateHighlight(state) {
+    const value = activeValue(state, schema.marks.highlight, 'none');
+    const chosen = highlightPicker.setSelected(option => option.dataset.highlight === value);
+    const name = value === mixedValue ? 'Mixed colors' : chosen?.getAttribute('aria-label') ??
+        (value === 'none' ? 'No color' : value.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase());
+    controls.highlight.setAttribute('aria-description', name);
+    controls.highlight.title = `Text highlight color: ${name}`;
+    controls.highlight.dataset.value = value === mixedValue ? 'mixed' : value;
+    controls.highlight.style.setProperty('--highlight-color', highlightColors[value] ?? '');
+}
+
+function updateSpacing(blocks) {
+    const first = blocks[0]?.block.attrs ?? {};
+    const mixed = blocks.some(({ block }) => !sameSpacing(block.attrs, first));
+    const selected = spacingPicker.setSelected(option => !mixed && Number(option.dataset.spacing) === first.lineSpacing);
+    let label = 'Inherited';
+    let description = 'Line spacing inherited from the paragraph style';
+    if (mixed) {
+        label = 'Mixed';
+        description = 'Mixed line spacing';
+    } else if (first.lineRule) {
+        label = first.lineRule === 'exact' ? 'Exact' : 'At least';
+        const rule = first.lineRule === 'exact' ? 'exactly' : 'at least';
+        description = `Imported line spacing, ${rule} ${first.lineTwips / 20} pt`;
+    } else if (first.lineSpacing != null) {
+        label = String(first.lineSpacing);
+        description = selected ? `${label} lines` : `Imported line spacing, ${label} lines`;
+    }
+    if (spacingValue.textContent !== label) spacingValue.textContent = label;
+    controls.spacing.setAttribute('aria-description', description);
+    controls.spacing.title = description;
+}
+
 function updateToolbar() {
     const { state } = view;
     const blocks = editableSelection(state);
     const enabled = canEdit && blocks.length > 0;
-    const marksEnabled = enabled && !touchesProtected(state.doc, state.selection.from, state.selection.to);
+    const marksEnabled = enabled && !protectedFormattingTarget(state);
     controls.undo.disabled = !canEdit || undoDepth(state) === 0;
     controls.redo.disabled = !canEdit || redoDepth(state) === 0;
     controls.style.disabled = !enabled;
@@ -673,13 +809,15 @@ function updateToolbar() {
         button.disabled = !enabled;
         button.setAttribute('aria-pressed', String(enabled && blocks.every(({ block }) => block.attrs.align === button.dataset.align)));
     }
-    for (const control of [controls.font, controls.size, controls.color, controls.clear]) {
+    for (const control of [controls.font, controls.size, controls.color, controls.clear, controls.highlight, controls.spacing]) {
         control.disabled = !marksEnabled;
     }
-    updateSelect(controls.font, activeTypography(state, schema.marks.font), 'Aptos');
-    updateSelect(controls.size, activeTypography(state, schema.marks.size), inheritedSize(blocks), ' pt');
-    const color = activeTypography(state, schema.marks.color);
+    updateSelect(controls.font, activeValue(state, schema.marks.font), 'Aptos');
+    updateSelect(controls.size, activeValue(state, schema.marks.size), inheritedSize(blocks), ' pt');
+    const color = activeValue(state, schema.marks.color);
     controls.color.value = color === mixedValue ? '#000000' : color ?? '#000000';
+    updateHighlight(state);
+    updateSpacing(blocks);
     for (const [list, button] of [['bullet', controls.bullet], ['ordered', controls.ordered]]) {
         button.disabled = !marksEnabled;
         button.setAttribute('aria-pressed', String(marksEnabled && blocks.every(({ block }) => block.attrs.list === list)));
@@ -1052,7 +1190,7 @@ function sameRuns(a, b) {
         const other = b[index];
         return run.text === other.text && (run.sourceRun ?? null) === (other.sourceRun ?? null) &&
             markNames.every(name => (run[name] === true) === (other[name] === true)) &&
-            Object.keys(typography).every(name => (run[name] ?? null) === (other[name] ?? null));
+            valueMarks.every(name => (run[name] ?? null) === (other[name] ?? null));
     });
 }
 
@@ -1092,8 +1230,8 @@ function mergeParagraphs(snapshot, local, base, fresh) {
         const originalBlock = baseline.child(index);
         if (block.attrs.key !== originalBlock.attrs.key || !sameParagraphShape(edited, before) ||
             !sameParagraphShape(edited, latest)) return null;
-        const changedLocally = !block.eq(originalBlock);
-        const changedRemotely = !sameRuns(before.runs, latest.runs);
+        const changedLocally = !block.eq(originalBlock) || !sameSpacing(directSpacing(edited), before);
+        const changedRemotely = !sameSpacing(before, latest) || !sameRuns(before.runs, latest.runs);
         const guarded = before.readOnly || reviewsBySource.has(before.source) ||
             ambiguousText.has(baseText[index]) || ambiguousText.has(localText[index]) || ambiguousText.has(freshText[index]);
         if ((changedLocally && changedRemotely) || (guarded && (changedLocally || changedRemotely))) return null;
@@ -1128,6 +1266,7 @@ async function reconcileSave(attempt, snapshot, paragraphs) {
     if (!canReconcileSave(snapshot) || !sameMergeAuthority(fresh, saved) ||
         saved.paragraphs.length !== merged.length ||
         merged.some((paragraph, index) => !sameParagraphShape(paragraph, saved.paragraphs[index]) ||
+            !sameSpacing(directSpacing(paragraph), saved.paragraphs[index]) ||
             paragraphText(paragraph) !== paragraphText(saved.paragraphs[index]))) return null;
     return saved;
 }
@@ -1166,9 +1305,8 @@ function nativeProtectedSelection() {
     const selection = document.getSelection();
     if (selection?.rangeCount !== 1 || selection.isCollapsed) return null;
     const { anchorNode, focusNode } = selection;
-    const element = anchorNode.nodeType === Node.ELEMENT_NODE ? anchorNode : anchorNode.parentElement;
-    const dom = element?.closest('[contenteditable="false"]');
-    if (dom?.parentNode !== view.dom || !dom.contains(focusNode)) return null;
+    const dom = protectedPreview(anchorNode);
+    if (!dom?.contains(focusNode)) return null;
     const pos = view.posAtDOM(dom, 0);
     const block = view.state.doc.nodeAt(pos);
     return block?.type === schema.nodes.protected ? { selection, dom, block } : null;
@@ -1783,7 +1921,8 @@ async function load() {
             session.collaborate({
                 snapshot: () => savedRevision,
                 busy: () => Boolean(draft || saving || reviewing || reconciling || writeBlocked() ||
-                    view.composing || view.dragging || (canEdit && view.state.storedMarks) || !styleList.hidden),
+                    view.composing || view.dragging || (canEdit && view.state.storedMarks) ||
+                    controls.tools.querySelector('[role="combobox"][aria-expanded="true"]')),
                 load: signal => request({ signal }),
                 install: installPeerRevision,
             });
@@ -1816,94 +1955,121 @@ bindCommand(controls.ordered, () => listCommand('ordered')(view.state, view.disp
 for (const button of controls.marks) bindCommand(button, () => markCommand(button.dataset.mark)(view.state, view.dispatch));
 for (const button of controls.alignments) bindCommand(button, () => changeParagraph('align', button.dataset.align));
 
-// Keep DOM focus on the combobox while ProseMirror holds the document selection.
-const styleList = byId('style-options');
-const styleOptions = [...styleList.children];
-let highlightedStyle;
+// Keep focus on the combobox while ProseMirror holds the document selection.
+function toolbarPicker(trigger, apply, columns = 1) {
+    const list = byId(trigger.getAttribute('aria-controls'));
+    const options = [...list.children];
+    let active;
+
+    function setSelected(matches) {
+        const selected = options.find(matches);
+        for (const option of options) option.setAttribute('aria-selected', String(option === selected));
+        if (trigger.disabled) close();
+        return selected;
+    }
+
+    function activate(option) {
+        active?.classList.remove('highlighted');
+        active = option;
+        option.classList.add('highlighted');
+        trigger.setAttribute('aria-activedescendant', option.id);
+        option.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+
+    function position() {
+        if (list.hidden) return;
+        // Fixed positioning keeps the popup outside the scrolling toolbar's clip.
+        const { left, bottom, top } = trigger.getBoundingClientRect();
+        const below = window.innerHeight - bottom - 13;
+        const above = top - 13;
+        const flip = list.scrollHeight > below && above > below;
+        list.style.left = `${Math.max(8, Math.min(left, window.innerWidth - list.offsetWidth - 8))}px`;
+        list.style.top = flip ? '' : `${bottom + 5}px`;
+        list.style.bottom = flip ? `${window.innerHeight - top + 5}px` : '';
+        list.style.maxHeight = `${Math.max(0, flip ? above : below)}px`;
+    }
+
+    function open() {
+        if (trigger.disabled) return;
+        trigger.focus();
+        list.hidden = false;
+        trigger.setAttribute('aria-expanded', 'true');
+        position();
+        activate(list.querySelector('[aria-selected="true"]') ?? options[0]);
+    }
+
+    function close() {
+        list.hidden = true;
+        trigger.setAttribute('aria-expanded', 'false');
+        trigger.removeAttribute('aria-activedescendant');
+    }
+
+    function choose(option) {
+        if (trigger.disabled) return;
+        close();
+        apply(option);
+        view.focus();
+    }
+
+    const steps = { ArrowDown: columns, ArrowUp: -columns };
+    if (columns > 1) Object.assign(steps, { ArrowRight: 1, ArrowLeft: -1 });
+    trigger.addEventListener('click', () => list.hidden ? open() : close());
+    trigger.addEventListener('keydown', event => {
+        if (event.isComposing || event.ctrlKey || event.metaKey || trigger.disabled) return;
+        const { key } = event;
+        if (key === 'Escape' && !list.hidden) {
+            close();
+            event.stopPropagation();
+        } else if (key === 'Enter' || key === ' ') {
+            if (list.hidden) open();
+            else choose(active);
+        } else if (key === 'Home' || key === 'End' || Object.hasOwn(steps, key)) {
+            const opening = list.hidden;
+            if (opening) open();
+            if (key === 'Home') activate(options[0]);
+            else if (key === 'End') activate(options.at(-1));
+            else if (!opening) {
+                const index = Math.max(0, Math.min(options.length - 1, options.indexOf(active) + steps[key]));
+                activate(options[index]);
+            }
+        } else {
+            return;
+        }
+        event.preventDefault();
+    });
+    list.addEventListener('mousedown', event => event.preventDefault());
+    list.addEventListener('click', event => {
+        const option = event.target.closest('[role="option"]');
+        if (option && !list.hidden) choose(option);
+    });
+    function dismiss(event) {
+        if (!list.hidden && !trigger.contains(event.target) && !list.contains(event.target)) close();
+    }
+    document.addEventListener('pointerdown', dismiss, true);
+    document.addEventListener('focusin', dismiss);
+    controls.tools.addEventListener('scroll', position);
+    window.addEventListener('resize', position);
+    return { setSelected };
+}
+
+const stylePicker = toolbarPicker(controls.style, option => changeParagraph('style', option.dataset.style));
+const highlightPicker = toolbarPicker(controls.highlight, option => {
+    formatCommand({ highlight: option.dataset.highlight })(view.state, view.dispatch);
+}, 4);
+const spacingPicker = toolbarPicker(controls.spacing, option => changeParagraph('lineSpacing', Number(option.dataset.spacing)));
+const styleName = byId('style-name');
+const spacingValue = byId('spacing-value');
+for (const swatch of byId('highlight-options').querySelectorAll('.highlight-swatch')) {
+    swatch.style.setProperty('--swatch-color', highlightColors[swatch.dataset.highlight]);
+}
 
 function updateStyle(style) {
-    const selected = styleOptions.find(option => option.dataset.style === style);
-    for (const option of styleOptions) option.setAttribute('aria-selected', String(option === selected));
+    const selected = stylePicker.setSelected(option => option.dataset.style === style);
     const name = selected?.textContent ?? 'Mixed styles';
-    if (byId('style-name').textContent !== name) byId('style-name').textContent = name;
-    if (controls.style.disabled) closeStyles();
+    if (styleName.textContent !== name) styleName.textContent = name;
 }
 
-function highlightStyle(option) {
-    highlightedStyle?.classList.remove('highlighted');
-    highlightedStyle = option;
-    option.classList.add('highlighted');
-    controls.style.setAttribute('aria-activedescendant', option.id);
-    option.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-}
-
-function positionStyles() {
-    if (styleList.hidden) return;
-    // The toolbar scrolls horizontally. Use viewport coordinates to escape its clip.
-    const { left, bottom } = controls.style.getBoundingClientRect();
-    styleList.style.left = `${Math.max(8, Math.min(left, window.innerWidth - styleList.offsetWidth - 8))}px`;
-    styleList.style.top = `${bottom + 5}px`;
-    styleList.style.maxHeight = `${Math.max(0, window.innerHeight - bottom - 13)}px`;
-}
-
-function openStyles() {
-    controls.style.focus();
-    styleList.hidden = false;
-    controls.style.setAttribute('aria-expanded', 'true');
-    positionStyles();
-    highlightStyle(styleList.querySelector('[aria-selected="true"]') ?? styleOptions[0]);
-}
-
-function closeStyles() {
-    styleList.hidden = true;
-    controls.style.setAttribute('aria-expanded', 'false');
-    controls.style.removeAttribute('aria-activedescendant');
-}
-
-function applyStyle(option) {
-    closeStyles();
-    changeParagraph('style', option.dataset.style);
-    view.focus();
-}
-
-controls.style.addEventListener('click', () => styleList.hidden ? openStyles() : closeStyles());
-controls.style.addEventListener('keydown', event => {
-    if (event.isComposing || event.ctrlKey || event.metaKey) return;
-    const { key } = event;
-    if (key === 'Escape' && !styleList.hidden) {
-        closeStyles();
-        event.stopPropagation();
-    } else if (key === 'Enter' || key === ' ') {
-        if (styleList.hidden) openStyles();
-        else applyStyle(highlightedStyle);
-    } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(key)) {
-        const opening = styleList.hidden;
-        if (opening) openStyles();
-        if (key === 'Home') highlightStyle(styleOptions[0]);
-        else if (key === 'End') highlightStyle(styleOptions.at(-1));
-        else if (!opening) {
-            const next = styleOptions.indexOf(highlightedStyle) + (key === 'ArrowDown' ? 1 : -1);
-            if (styleOptions[next]) highlightStyle(styleOptions[next]);
-        }
-    } else {
-        return;
-    }
-    event.preventDefault();
-});
-styleList.addEventListener('mousedown', event => event.preventDefault());
-styleList.addEventListener('click', event => {
-    const option = event.target.closest('[role="option"]');
-    if (option && !styleList.hidden) applyStyle(option);
-});
-function dismissStyles(event) {
-    if (!styleList.hidden && !controls.style.contains(event.target) && !styleList.contains(event.target)) closeStyles();
-}
-document.addEventListener('pointerdown', dismissStyles, true);
-document.addEventListener('focusin', dismissStyles);
-controls.tools.addEventListener('scroll', positionStyles);
-window.addEventListener('resize', positionStyles);
-
-for (const name of Object.keys(typography)) {
+for (const name of typography) {
     const control = controls[name];
     control.addEventListener('change', () => {
         const value = control.value ? (name === 'size' ? Number(control.value) : control.value) : null;
@@ -1913,6 +2079,15 @@ for (const name of Object.keys(typography)) {
         if (state === view.state) updateToolbar();
     });
 }
+function updateNativeFormattingTarget() {
+    if (!view) return;
+    const protectedTarget = nativeFormattingTargetIsProtected();
+    if (protectedTarget === nativeFormattingTargetProtected) return;
+    nativeFormattingTargetProtected = protectedTarget;
+    updateToolbar();
+}
+document.addEventListener('selectionchange', updateNativeFormattingTarget);
+document.addEventListener('focusin', updateNativeFormattingTarget);
 controls.findToggle.addEventListener('click', () => {
     if (controls.findPanel.hidden) openFind();
     else closeFind();

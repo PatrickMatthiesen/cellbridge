@@ -26,14 +26,19 @@ internal sealed class ExcelStyles(XElement? root, Func<string> themeSignature)
     private static uint Index(XElement? cell, string attribute) => (uint?)cell?.Attribute(attribute) ?? 0;
     private static bool Applied(XElement? cell, string attribute) => (string?)cell?.Attribute(attribute) is not ("0" or "false");
 
-    internal bool IsGeneral(uint index)
-    {
-        if (_cells.Length == 0)
-            return index == 0;
-        var cell = Cell(index);
-        return cell is not null && Index(cell, "numFmtId") == 0 &&
-            (cell.Attribute("xfId") is null || Base(cell) is { } parent && Index(parent, "numFmtId") == 0);
-    }
+    internal XElement? CellFormat(uint index) => Cell(index);
+
+    internal XElement? Font(uint index) => At(_fonts, Index(Effective(Cell(index), "applyFont", "fontId"), "fontId"));
+
+    internal XElement? Fill(uint index) => FillRecord(FillId(index));
+
+    internal uint FillId(uint index) => Index(Effective(Cell(index), "applyFill", "fillId"), "fillId");
+
+    internal XElement? FillRecord(uint id) => At(_fills, id);
+
+    internal uint NumberFormatId(uint index) => Index(Effective(Cell(index), "applyNumberFormat", "numFmtId"), "numFmtId");
+
+    internal string? NumberFormatCode(uint id) => _formats.GetValueOrDefault(id);
 
     internal bool IsLocked(uint index)
     {
@@ -45,8 +50,7 @@ internal sealed class ExcelStyles(XElement? root, Func<string> themeSignature)
 
     internal bool IsDate(uint index)
     {
-        var cell = Cell(index);
-        var id = Index(Effective(cell, "applyNumberFormat", "numFmtId"), "numFmtId");
+        var id = NumberFormatId(index);
         if (_formats.TryGetValue(id, out var format))
         {
             var tokens = Regex.Replace(format, "\"[^\"]*\"|\\\\.|_.|\\*.|\\[(?![hms]+\\])[^\\]]*\\]", "", RegexOptions.IgnoreCase);
@@ -60,13 +64,13 @@ internal sealed class ExcelStyles(XElement? root, Func<string> themeSignature)
         if (_signatures.TryGetValue(index, out var signature))
             return signature;
         var cell = Cell(index);
-        var format = Index(Effective(cell, "applyNumberFormat", "numFmtId"), "numFmtId");
+        var format = NumberFormatId(index);
         var builder = new StringBuilder();
         Append(builder, _formats.GetValueOrDefault(format) ?? $"builtin:{format}");
         var components = new[]
         {
-            At(_fonts, Index(Effective(cell, "applyFont", "fontId"), "fontId")),
-            At(_fills, Index(Effective(cell, "applyFill", "fillId"), "fillId")),
+            Font(index),
+            Fill(index),
             At(_borders, Index(Effective(cell, "applyBorder", "borderId"), "borderId")),
             Effective(cell, "applyAlignment", S + "alignment")?.Element(S + "alignment"),
             Effective(cell, "applyProtection", S + "protection")?.Element(S + "protection"),

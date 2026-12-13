@@ -65,15 +65,15 @@ public sealed class BrowserFormulaTests
     [InlineData("=AVERAGE(A1:A5)", "1.5")]
     [InlineData("=COUNT(A1:A5)", "2")]
     [InlineData("=COUNT(A1:A5,TRUE,\"2\")", "4")]
-    [InlineData("=A1<>A2", "TRUE")]
-    [InlineData("=A1<=A2", "FALSE")]
-    [InlineData("=A1>A2", "TRUE")]
-    [InlineData("=A1+A5>=A1", "TRUE")]
-    [InlineData("=a5=0", "TRUE")]
-    [InlineData("=IF(COUNT(A1:A5)=2,\"A \"\"quoted\"\" label\",1/0)", "A \"quoted\" label")]
-    [InlineData("=IF(0,1/0)", "FALSE")]
-    [InlineData("=A1/0", "#DIV/0!")]
-    [InlineData("=AVERAGE(A5:A6)", "#DIV/0!")]
+    [InlineData("=A1<>A2", "TRUE", "boolean")]
+    [InlineData("=A1<=A2", "FALSE", "boolean")]
+    [InlineData("=A1>A2", "TRUE", "boolean")]
+    [InlineData("=A1+A5>=A1", "TRUE", "boolean")]
+    [InlineData("=a5=0", "TRUE", "boolean")]
+    [InlineData("=IF(COUNT(A1:A5)=2,\"A \"\"quoted\"\" label\",1/0)", "A \"quoted\" label", "text")]
+    [InlineData("=IF(0,1/0)", "FALSE", "boolean")]
+    [InlineData("=A1/0", "#DIV/0!", "error")]
+    [InlineData("=AVERAGE(A5:A6)", "#DIV/0!", "error")]
     [InlineData("=COUNT(B1:B2)", "0")]
     [InlineData("=ROUND(2.15,1)", "2.2")]
     [InlineData("=ROUND(-1.475,2)", "-1.48")]
@@ -95,16 +95,17 @@ public sealed class BrowserFormulaTests
     [InlineData("=ROUND(9.9E307,-308)", "1E+308")]
     [InlineData("=ROUND(1.23,1E300)", "1.23")]
     [InlineData("=ROUND(1.23,-1E300)", "0")]
-    [InlineData("=ROUND(B1,0)", "#DIV/0!")]
-    [InlineData("=ROUND(1,B1)", "#DIV/0!")]
-    [InlineData("=ROUND(\"not a number\",B1)", "#VALUE!")]
-    [InlineData("=ROUND(1,\"\")", "#VALUE!")]
-    public void EvaluatesCommonFormulasAndIgnoresStoredResults(string formula, string expected)
+    [InlineData("=ROUND(B1,0)", "#DIV/0!", "error")]
+    [InlineData("=ROUND(1,B1)", "#DIV/0!", "error")]
+    [InlineData("=ROUND(\"not a number\",B1)", "#VALUE!", "error")]
+    [InlineData("=ROUND(1,\"\")", "#VALUE!", "error")]
+    public void EvaluatesCommonFormulasAndIgnoresStoredResults(string formula, string expected, string resultType = "number")
     {
         using var workbook = CreateWorkbook([
             Scalar("A1", "3"), Scalar("B1", "#DIV/0!", CellValues.Error), Formula("C1", formula[1..], "12345"),
             Scalar("A2", "0"), Scalar("A3", "7", CellValues.String), Scalar("A4", "1", CellValues.Boolean)]);
-        Assert.Equal(new BrowserCell("C1", expected, formula, ReadOnly: false, Calculated: true), ReadCell(workbook, "C1"));
+        Assert.Equal(new BrowserCell("C1", expected, formula, ReadOnly: false, Calculated: true, ResultType: resultType),
+            ReadCell(workbook, "C1"));
     }
 
     [Theory]
@@ -116,26 +117,26 @@ public sealed class BrowserFormulaTests
     [InlineData("VLOOKUP(0,A7:B9,2,FALSE)", "zero")]
     [InlineData("VLOOKUP(E1,A7:B9,2,FALSE)", "zero")]
     [InlineData("VLOOKUP(,A7:B9,2,FALSE)", "zero")]
-    [InlineData("VLOOKUP(0,A7:B8,2,FALSE)", "#N/A")]
+    [InlineData("VLOOKUP(0,A7:B8,2,FALSE)", "#N/A", "error")]
     [InlineData("VLOOKUP(\"\",A7:B9,2,FALSE)", "empty text")]
-    [InlineData("VLOOKUP(\"empty\",A1:B14,2,FALSE)", "0")]
-    [InlineData("VLOOKUP(\"empty\",A1:B14,2,FALSE)=\"\"", "TRUE")]
-    [InlineData("COUNT(VLOOKUP(\"empty\",A1:B14,2,FALSE))", "1")]
-    [InlineData("AVERAGE(VLOOKUP(\"empty\",A1:B14,2,FALSE),4)", "2")]
-    [InlineData("VLOOKUP(\"failure\",A1:B14,2,FALSE)", "#DIV/0!")]
-    [InlineData("VLOOKUP(A1,A1:B14,3,FALSE)", "#DIV/0!")]
-    [InlineData("VLOOKUP(\"Widget\",A1:B14,1/0,FALSE)", "#DIV/0!")]
-    [InlineData("VLOOKUP(\"Widget\",A1:B14,0.9,FALSE)", "#VALUE!")]
-    [InlineData("VLOOKUP(\"Widget\",A1:B14,,FALSE)", "#VALUE!")]
-    [InlineData("VLOOKUP(\"Widget\",A1:B14,3,FALSE)", "#REF!")]
-    [InlineData("VLOOKUP(\"absent\",A1:B14,3,FALSE)", "#N/A")]
+    [InlineData("VLOOKUP(\"empty\",A1:B14,2,FALSE)", "0", "number")]
+    [InlineData("VLOOKUP(\"empty\",A1:B14,2,FALSE)=\"\"", "TRUE", "boolean")]
+    [InlineData("COUNT(VLOOKUP(\"empty\",A1:B14,2,FALSE))", "1", "number")]
+    [InlineData("AVERAGE(VLOOKUP(\"empty\",A1:B14,2,FALSE),4)", "2", "number")]
+    [InlineData("VLOOKUP(\"failure\",A1:B14,2,FALSE)", "#DIV/0!", "error")]
+    [InlineData("VLOOKUP(A1,A1:B14,3,FALSE)", "#DIV/0!", "error")]
+    [InlineData("VLOOKUP(\"Widget\",A1:B14,1/0,FALSE)", "#DIV/0!", "error")]
+    [InlineData("VLOOKUP(\"Widget\",A1:B14,0.9,FALSE)", "#VALUE!", "error")]
+    [InlineData("VLOOKUP(\"Widget\",A1:B14,,FALSE)", "#VALUE!", "error")]
+    [InlineData("VLOOKUP(\"Widget\",A1:B14,3,FALSE)", "#REF!", "error")]
+    [InlineData("VLOOKUP(\"absent\",A1:B14,3,FALSE)", "#N/A", "error")]
     [InlineData("VLOOKUP(\"Widget\",$A$2,1,FALSE)", "widget")]
     [InlineData("VLOOKUP(\"w*dge?\",A1:B14,2,FALSE)", "first")]
     [InlineData("VLOOKUP(\"x~*y\",A1:B14,2,FALSE)", "literal asterisk")]
     [InlineData("VLOOKUP(\"foo~\",A1:B14,2,FALSE)", "plain text")]
-    [InlineData("VLOOKUP(A15,A1:B14,2,FALSE)", "#VALUE!")]
+    [InlineData("VLOOKUP(A15,A1:B14,2,FALSE)", "#VALUE!", "error")]
     [InlineData("VLOOKUP(ROUND(0.1+0.2,1),A16:B16,2,FALSE)", "rounded")]
-    public void EvaluatesExactLookupsWithExcelMatchingAndErrorRules(string formula, string expected)
+    public void EvaluatesExactLookupsWithExcelMatchingAndErrorRules(string formula, string expected, string resultType = "text")
     {
         using var workbook = CreateWorkbook([
             Scalar("A1", "#DIV/0!", CellValues.Error),
@@ -156,7 +157,7 @@ public sealed class BrowserFormulaTests
             Scalar("A16", "0.3"), Scalar("B16", "rounded", CellValues.String),
             Formula("F1", formula, "99")]);
 
-        Assert.Equal(new BrowserCell("F1", expected, "=" + formula, false, true), ReadCell(workbook, "F1"));
+        Assert.Equal(new BrowserCell("F1", expected, "=" + formula, false, true, ResultType: resultType), ReadCell(workbook, "F1"));
     }
 
     [Fact]
@@ -167,7 +168,7 @@ public sealed class BrowserFormulaTests
             Scalar("A1", "120"), Scalar("B1", "2.15"),
             Scalar("A2", "130"), Scalar("B2", "3.25"), Scalar("D1", "120")]);
         using var revised = BrowserWorkbook.Apply(workbook, [new("Sheet1", "E1", formula, Formula: true)]);
-        Assert.Equal(new BrowserCell("E1", "2.2", formula, false, true), ReadCell(revised, "E1"));
+        Assert.Equal(new BrowserCell("E1", "2.2", formula, false, true, ResultType: "number"), ReadCell(revised, "E1"));
 
         revised.Position = 0;
         using (var document = SpreadsheetDocument.Open(revised, false))
@@ -180,7 +181,7 @@ public sealed class BrowserFormulaTests
 
         revised.Position = 0;
         using var updated = BrowserWorkbook.Apply(revised, [new("Sheet1", "D1", "130")]);
-        Assert.Equal(new BrowserCell("E1", "3.3", formula, false, true), ReadCell(updated, "E1"));
+        Assert.Equal(new BrowserCell("E1", "3.3", formula, false, true, ResultType: "number"), ReadCell(updated, "E1"));
     }
 
     [Fact]
@@ -233,8 +234,8 @@ public sealed class BrowserFormulaTests
             new("Sheet1", "D1", "=SUM(A1:B1)", Formula: true),
             new("Sheet1", "E1", "=WEBSERVICE(\"https://example.test/\")")]);
 
-        Assert.Equal(new BrowserCell("B1", "15", "=A1*3", false, true), ReadCell(revised, "B1"));
-        Assert.Equal(new BrowserCell("D1", "20", "=SUM(A1:B1)", false, true), ReadCell(revised, "D1"));
+        Assert.Equal(new BrowserCell("B1", "15", "=A1*3", false, true, ResultType: "number"), ReadCell(revised, "B1"));
+        Assert.Equal(new BrowserCell("D1", "20", "=SUM(A1:B1)", false, true, ResultType: "number"), ReadCell(revised, "D1"));
         revised.Position = 0;
         using (var document = SpreadsheetDocument.Open(revised, false))
         {
@@ -314,7 +315,7 @@ public sealed class BrowserFormulaTests
             Formula("A1", expensive, "99"), Formula("A2", "SUM(B1:AZ500)", "99"), Scalar("AZ500", "17")]);
 
         Assert.Equal(new BrowserCell("A1", "", "=" + expensive, false), ReadCell(workbook, "A1"));
-        Assert.Equal(new BrowserCell("A2", "17", "=SUM(B1:AZ500)", false, true), ReadCell(workbook, "A2"));
+        Assert.Equal(new BrowserCell("A2", "17", "=SUM(B1:AZ500)", false, true, ResultType: "number"), ReadCell(workbook, "A2"));
     }
 
     [Fact]

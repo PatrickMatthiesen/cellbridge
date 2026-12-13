@@ -21,7 +21,7 @@ internal sealed class ExcelWorksheet
     private PlainEditingRestrictions? _plainEditing;
 
     private sealed record PlainEditingRestrictions(bool ReadOnly, CellRange[] Links, CellRange[] Calculated,
-        bool[] FormattedColumns);
+        uint[] ColumnStyles);
 
     internal ExcelWorksheet(ExcelPackage package, XElement root, string part)
     {
@@ -143,15 +143,15 @@ internal sealed class ExcelWorksheet
             }
         }
 
-        var formattedColumns = new bool[maxColumns + 1];
+        var columnStyles = new uint[maxColumns + 1];
         foreach (var (min, max, style) in _columns)
         {
             if (min < 1 || max < min || max > CellAddress.LastColumn)
                 throw new InvalidDataException("The worksheet has an invalid column range.");
-            if (min <= maxColumns && !_package.Styles.IsGeneral(style))
-                Array.Fill(formattedColumns, true, min, Math.Min(max, maxColumns) - min + 1);
+            if (min <= maxColumns)
+                Array.Fill(columnStyles, style, min, Math.Min(max, maxColumns) - min + 1);
         }
-        _plainEditing = new PlainEditingRestrictions(readOnly, links, calculated, formattedColumns);
+        _plainEditing = new PlainEditingRestrictions(readOnly, links, calculated, columnStyles);
     }
 
     internal bool PlainEditingReadOnly => _plainEditing!.ReadOnly;
@@ -169,46 +169,6 @@ internal sealed class ExcelWorksheet
                 yield return new CellRange(start, end);
         }
 
-        // These ranges describe missing cells. Physical cells have their own editability check.
-        var formattedRows = new bool[bounds.End.Row - bounds.Start.Row + 1];
-        var generalRowOverrides = new bool[formattedRows.Length];
-        foreach (var (index, row) in _rows)
-        {
-            if (index > bounds.End.Row)
-                break;
-            if (index < bounds.Start.Row || (uint?)row.Element.Attribute("s") is not { } style)
-                continue;
-            var offset = index - bounds.Start.Row;
-            formattedRows[offset] = !_package.Styles.IsGeneral(style);
-            generalRowOverrides[offset] = !formattedRows[offset] && CustomRowStyle(row) is not null;
-        }
-
-        foreach (var (first, last) in Runs(bounds.Start.Row, bounds.End.Row,
-            row => formattedRows[row - bounds.Start.Row]))
-            yield return new CellRange(new CellAddress(first, bounds.Start.Column), new CellAddress(last, bounds.End.Column));
-
-        var formattedDefault = !_package.Styles.IsGeneral(0);
-        var columnRuns = Runs(bounds.Start.Column, bounds.End.Column,
-            column => formattedDefault || restrictions.FormattedColumns[column]).ToArray();
-        if (columnRuns.Length == 0)
-            yield break;
-        foreach (var (firstRow, lastRow) in Runs(bounds.Start.Row, bounds.End.Row,
-            row => !generalRowOverrides[row - bounds.Start.Row]))
-            foreach (var (firstColumn, lastColumn) in columnRuns)
-                yield return new CellRange(new CellAddress(firstRow, firstColumn), new CellAddress(lastRow, lastColumn));
-    }
-
-    private static IEnumerable<(int First, int Last)> Runs(int first, int last, Func<int, bool> includes)
-    {
-        for (var index = first; index <= last; index++)
-        {
-            if (!includes(index))
-                continue;
-            var start = index;
-            while (index < last && includes(index + 1))
-                index++;
-            yield return (start, index);
-        }
     }
 
     internal bool IsPlainCellEditable(CellAddress address, bool allowOrdinaryFormula = false)
@@ -220,13 +180,8 @@ internal sealed class ExcelWorksheet
             return false;
 
         var cell = Find(address);
-        _rows.TryGetValue(address.Row, out var row);
-        var cellStyle = (uint?)cell?.Attribute("s");
-        var rowStyle = (uint?)row?.Element.Attribute("s");
-        if ((cellStyle ?? rowStyle) is { } style && !_package.Styles.IsGeneral(style))
-            return false;
-        if (cellStyle is null && (rowStyle is null || row is null || CustomRowStyle(row) is null) &&
-            (restrictions.FormattedColumns[address.Column] || !_package.Styles.IsGeneral(0)))
+        var style = Style(address, cell);
+        if (style != 0 && _package.Styles.CellFormat(style) is null)
             return false;
         if (cell is null)
             return true;
@@ -289,6 +244,21 @@ internal sealed class ExcelWorksheet
 
     internal string EffectiveStyle(CellAddress address) => _package.Styles.Signature(Style(address, Find(address)));
 
+    internal uint StyleIndex(CellAddress address) => Style(address, Find(address));
+
+    internal IEnumerable<(int Index, uint Style)> PlainRowStyles(int maxRow)
+    {
+        foreach (var (index, row) in _rows)
+        {
+            if (index > maxRow)
+                yield break;
+            if (CustomRowStyle(row) is { } style)
+                yield return (index, style);
+        }
+    }
+
+    internal uint PlainColumnStyle(int column) => _plainEditing!.ColumnStyles[column];
+
     internal IEnumerable<(int Offset, string? Properties)> StringFormatting(CellAddress address)
     {
         var cell = Find(address);
@@ -310,6 +280,8 @@ internal sealed class ExcelWorksheet
             return explicitStyle;
         if (_rows.TryGetValue(address.Row, out var row) && CustomRowStyle(row) is { } rowStyle)
             return rowStyle;
+        if (_plainEditing is { } plain && address.Column < plain.ColumnStyles.Length)
+            return plain.ColumnStyles[address.Column];
         return _columns.LastOrDefault(column => address.Column >= column.Min && address.Column <= column.Max).Style;
     }
 
@@ -441,18 +413,37 @@ internal sealed class ExcelWorksheet
         return changed;
     }
 
-    private void Write(CellAddress address, ExcelCellValue value)
+    internal void ApplyStyles(IReadOnlyDictionary<CellAddress, uint> edits)
     {
-        if (!_rows.TryGetValue(address.Row, out var row))
+        var inserted = false;
+        foreach (var (address, style) in edits.OrderBy(pair => pair.Key))
+        {
+            var cell = Find(address);
+            if (cell is null)
+            {
+                cell = GetOrCreateCell(address, out var row);
+                row.Element.SetAttributeValue("spans", $"{row.Cells.Keys[0]}:{row.Cells.Keys[^1]}");
+                inserted = true;
+            }
+            cell.SetAttributeValue("s", style);
+        }
+        if (inserted)
+            UpdateDimension();
+    }
+
+    private XElement GetOrCreateCell(CellAddress address, out Row row)
+    {
+        if (!_rows.TryGetValue(address.Row, out var existingRow))
         {
             var element = new XElement(S + "row", new XAttribute("r", address.Row));
-            _rows.Add(address.Row, row = new Row(element, []));
+            _rows.Add(address.Row, existingRow = new Row(element, []));
             var index = _rows.IndexOfKey(address.Row);
             if (index + 1 < _rows.Count)
                 _rows.Values[index + 1].Element.AddBeforeSelf(element);
             else
                 _data.Add(element);
         }
+        row = existingRow;
         if (!row.Cells.TryGetValue(address.Column, out var cell))
         {
             cell = new XElement(S + "c", new XAttribute("r", address.ToString()));
@@ -468,6 +459,12 @@ internal sealed class ExcelWorksheet
             else
                 row.Element.Add(cell);
         }
+        return cell;
+    }
+
+    private void Write(CellAddress address, ExcelCellValue value)
+    {
+        var cell = GetOrCreateCell(address, out var row);
         cell.Elements().Where(element => element.Name == S + "v" || element.Name == S + "f" || element.Name == S + "is").Remove();
         cell.SetAttributeValue("t", null);
         switch (value.Type)
@@ -924,7 +921,7 @@ internal sealed class ExcelWorksheet
     }
 
     private static uint? CustomRowStyle(Row row) => IsTrue(row.Element.Attribute("customFormat"))
-        ? (uint?)row.Element.Attribute("s") : null;
+        ? (uint?)row.Element.Attribute("s") ?? 0 : null;
 
     private bool ColumnLayoutMoved(ExcelWorksheet remote)
     {

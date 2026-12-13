@@ -113,11 +113,15 @@ compare the two versions. If the browser loses the save response, check what
 was saved before reapplying any edits.
 
 * **Word.** Create a `.docx`, type a heading and choose Heading 1. Use the
-  outline to navigate. Select text to format it, then choose **Save**.
-  You can also open a document that Word created. Change a word in a formatted
-  paragraph and save. Reopen the same file in Word to check the result.
-  The browser displays a continuous document with Aptos at 12 pt as the
-  fallback for body text.
+  outline to navigate. Use **Text highlight color** on selected text or set it
+  before typing in **Editing** mode. Choose **No color** to remove highlighting.
+  **Line spacing** sets selected paragraphs to 1, 1.15, 1.5 or 2 lines. The
+  browser shows a continuous document with Aptos at 12 pt as the fallback for
+  body text.
+  The spacing control identifies inherited, exact and minimum spacing. The
+  preview uses a fixed line height for both exact and minimum spacing. Text
+  edits preserve spacing before and after paragraphs. Use desktop Word to
+  adjust those settings.
   Use the list buttons for bullets or numbering. Choose **Find** to replace
   text. Choose **Suggesting** and select a paragraph to propose new wording.
   Submit the proposal to save it as tracked changes. Use **Review** to accept
@@ -132,9 +136,22 @@ was saved before reapplying any edits.
   range such as `A1:C10` in the address box to select it. Fill down and
   fill right adjust relative formula references. Use `=VLOOKUP(A2,D2:E20,2,FALSE)`
   for an exact match.
+  Format editable cells with bold, italic, font color, solid fill or **No fill**.
+  **Number format** offers General, Number, Percent, Currency in US dollars
+  and Date in `yyyy-mm-dd`. Number, Percent and Currency show two decimal
+  places. The grid shows raw values for unsupported number formats. The file
+  keeps those formats and styles you leave alone, such as borders and patterned
+  fills. Use desktop Excel to see and edit those styles and number formats.
 * **Slides.** Use thumbnails to navigate a `.pptx`, edit supported text boxes
-  or add a slide at the end. Choose **Present** to preview the deck. Use desktop
-  PowerPoint for content the browser marks as read-only or omits from the preview.
+  or add a slide at the end. Set bold, italic, font size from 1 to 400 pt,
+  text color and left, center or right alignment for the active paragraph.
+  **Present** uses the same simplified preview. A mixed paragraph previews
+  the first nonempty text run's formatting and keeps run differences for
+  properties you leave alone. If a paragraph has several text colors,
+  changing its alignment preserves the colors. Applying one color replaces
+  them. After saving, Undo cannot restore the original colors or a font size
+  above 400 pt that you replaced. Use desktop PowerPoint to edit individual
+  runs or see the full layout.
 
 The editors accept files up to 16 MiB. Word accepts up to 2 MiB per save.
 Excel accepts up to 1,000 cell changes within 256 KiB. Slides accepts up to
@@ -142,6 +159,8 @@ Excel accepts up to 1,000 cell changes within 256 KiB. Slides accepts up to
 The editor package embeds the built Word engine.
 To rebuild it, run `npm ci` and `npm run build` in
 `tools/word-editor`. Run `npm test` there to check editing and saving.
+See [manual browser formatting checks](docs/automated-testing.md#manual-browser-formatting-checks)
+for steps to check formatting and reopen saved files.
 
 For native Version History, configure one stable catalog GUID through
 `Parameters__DocumentLibraryId`. To opt in to revision retention in WebDemo, set

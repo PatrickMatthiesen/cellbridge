@@ -15,7 +15,7 @@ internal static partial class BrowserSlides
     private static readonly XNamespace ContentTypes = "http://schemas.openxmlformats.org/package/2006/content-types";
     private static readonly XNamespace Relationships = "http://schemas.openxmlformats.org/package/2006/relationships";
 
-    private sealed record LayoutReference(string Path, string? MasterPath);
+    private sealed record LayoutReference(string Path, string? MasterPath, string? ThemePath);
 
     private sealed class Slide(uint id, string path, XElement tree, LayoutReference? layout)
     {
@@ -132,7 +132,9 @@ internal static partial class BrowserSlides
         private static string PartPath(OpenXmlPart part) => part.Uri.OriginalString.TrimStart('/');
 
         private static LayoutReference Layout(SlideLayoutPart part) =>
-            new(PartPath(part), part.SlideMasterPart is { } master ? PartPath(master) : null);
+            part.SlideMasterPart is { } master
+                ? new(PartPath(part), PartPath(master), master.ThemePart is { } theme ? PartPath(theme) : null)
+                : new(PartPath(part), null, null);
 
         private XElement ShapeTree(XElement root) =>
             root.Elements(P + "cSld").SingleOrDefault()?.Elements(P + "spTree").SingleOrDefault()
@@ -270,7 +272,7 @@ internal static partial class BrowserSlides
             layoutEntry.SetAttributeValue(R + "id", layoutRelationship);
             masterList.Add(new XElement(P + "sldMasterId", new XAttribute("id", masterId),
                 new XAttribute(R + "id", masterRelationship)));
-            return new LayoutReference(layoutPath, masterPath);
+            return new LayoutReference(layoutPath, masterPath, themePath);
         }
 
         private XElement TemplateRoot(RawExcelZip template, string path)

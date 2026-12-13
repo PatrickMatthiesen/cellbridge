@@ -95,8 +95,24 @@ async function openWord(t, { conflict = false, data = imported, beforeSave, revi
             update = await reviewResponse(body.review, current);
         } else {
             update = {
-                paragraphs: body.paragraphs.map((block, source) => block.readOnly ? block : {
-                    ...block, source, runs: block.runs.map((entry, sourceRun) => ({ ...entry, sourceRun })),
+                paragraphs: body.paragraphs.map((block, source) => {
+                    if (block.readOnly) return block;
+                    const before = current.paragraphs.find(paragraph => paragraph.source === block.source);
+                    const { lineSpacing, lineRule, lineTwips, ...paragraph } = block;
+                    const { lineSpacing: previousMultiple, lineRule: previousRule, lineTwips: previousTwips } = before ?? {};
+                    const spacing = lineSpacing != null ? { lineSpacing }
+                        : lineRule === 'inherit' ? {}
+                        : lineRule != null ? { lineRule, lineTwips }
+                        : { lineSpacing: previousMultiple, lineRule: previousRule, lineTwips: previousTwips };
+                    return {
+                        ...paragraph, ...spacing, source, runs: block.runs.map((entry, sourceRun) => {
+                            const original = before?.runs.find(run => run.sourceRun === entry.sourceRun);
+                            const run = { ...entry, sourceRun };
+                            if (entry.highlight === 'inherit') delete run.highlight;
+                            else if (entry.highlight == null && original?.highlight != null) run.highlight = original.highlight;
+                            return run;
+                        }),
+                    };
                 }),
             };
         }
@@ -152,8 +168,16 @@ async function typeText(fixture, node, offset, text) {
     select(fixture, node, offset);
     if (editor.dispatchEvent(new window.InputEvent('beforeinput', { ...input, cancelable: true }))) {
         // jsdom does not perform the browser's default contenteditable mutation.
-        node.insertData(offset, text);
-        document.getSelection().collapse(node, offset + text.length);
+        const range = document.getSelection().getRangeAt(0);
+        if (node.nodeType === window.Node.TEXT_NODE) {
+            node.insertData(offset, text);
+            range.setStart(node, offset + text.length);
+        } else {
+            const inserted = document.createTextNode(text);
+            range.insertNode(inserted);
+            range.setStart(inserted, text.length);
+        }
+        range.collapse(true);
         editor.dispatchEvent(new window.InputEvent('input', input));
     }
     await setImmediate();
@@ -970,6 +994,375 @@ test('the font controls distinguish custom values, inherited values and mixed se
     }
 });
 
+test('the highlight palette supports keyboard navigation without changing the backward selection', async t => {
+    const fixture = await openWord(t, { data: plain });
+    const { editor, document, byId, saves, status } = fixture;
+    const trigger = byId('text-highlight');
+    const options = byId('highlight-options');
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 4, first, 1);
+    trigger.focus();
+    press(fixture, trigger, ' ');
+    assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+    assert.deepEqual([...options.children].map(option => option.getAttribute('aria-label') ?? option.textContent), [
+        'Yellow', 'Green', 'Cyan', 'Magenta', 'Red', 'Blue', 'Dark yellow', 'Light gray', 'No color',
+    ]);
+    press(fixture, trigger, 'Home');
+    press(fixture, trigger, 'ArrowDown');
+    press(fixture, trigger, 'ArrowRight');
+    assert.equal(trigger.getAttribute('aria-activedescendant'), 'highlight-blue');
+    press(fixture, trigger, 'Escape');
+    assert.equal(options.hidden, true);
+    assert.equal(document.activeElement, trigger);
+    assert.equal(status(), 'saved');
+    press(fixture, trigger, 'Enter');
+    press(fixture, trigger, 'Home');
+    press(fixture, trigger, 'ArrowRight');
+    press(fixture, trigger, 'Enter');
+    assert.equal(document.activeElement, editor);
+    const selection = document.getSelection();
+    assert.equal(selection.toString(), 'irs');
+    const prefix = document.createRange();
+    prefix.setStart(editor.firstElementChild, 0);
+    prefix.setEnd(selection.anchorNode, selection.anchorOffset);
+    assert.equal(prefix.toString(), 'Firs');
+    prefix.setEnd(selection.focusNode, selection.focusOffset);
+    assert.equal(prefix.toString(), 'F');
+    assert.equal(trigger.style.getPropertyValue('--highlight-color'), '#00ff00');
+    assert.equal(options.querySelector('[aria-selected="true"]').id, 'highlight-green');
+    assert.equal(editor.querySelector('[style*="background-color"]').style.backgroundColor, 'rgb(0, 255, 0)');
+    assert.equal(status(), 'dirty');
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs, [
+        paragraph(0, [run('F', 0), run('irs', 0, { highlight: 'green' }), run('t', 0)]), plain.paragraphs[1],
+    ]);
+});
+
+test('clear formatting clears mixed highlights and keeps imported line spacing and protected metadata', async t => {
+    const table = {
+        ...paragraph(1, [run('Protected', 0, { highlight: 'darkMagenta' })], 'Protected content'),
+        lineRule: 'atLeast',
+        lineTwips: 485,
+        serverMetadata: { table: true },
+    };
+    const fixture = await openWord(t, { data: {
+        ...plain,
+        paragraphs: [{ ...paragraph(0, [
+            run('Red', 0, { highlight: 'red', bold: true }), run(' plain', 1),
+        ]), lineSpacing: 1.25 }, table, paragraph(2, [run('Next', 0)])],
+    } });
+    const { editor, byId, document, saves, window } = fixture;
+    const [first, protectedBlock] = editor.children;
+    assert.equal(protectedBlock.style.lineHeight, '24.25pt');
+    assert.equal(protectedBlock.querySelector('span').style.backgroundColor, 'rgb(128, 0, 128)');
+    const red = textNode(fixture, first, 'Red');
+    const plainText = textNode(fixture, first, ' plain');
+    select(fixture, red, 0, plainText, 6);
+    assert.equal(byId('text-highlight').dataset.value, 'mixed');
+    assert.equal(byId('highlight-options').querySelector('[aria-selected="true"]'), null);
+    assert.equal(byId('spacing-value').textContent, '1.25');
+    byId('clear-format').click();
+    assert.equal(first.querySelector('[style*="background-color"], strong'), null);
+    assert.equal(byId('text-highlight').dataset.value, 'none');
+    assert.equal(first.style.lineHeight, '1.25');
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs, [
+        { ...paragraph(0, [run('Red', 0, { highlight: 'none' }), run(' plain', 1)]), lineSpacing: 1.25 },
+        table,
+        paragraph(2, [run('Next', 0)]),
+    ]);
+    select(fixture, textNode(fixture, first, 'Red'), 0, textNode(fixture, editor, 'Next'), 3);
+    assert.equal(byId('text-highlight').disabled, true);
+    assert.equal(byId('line-spacing').disabled, true);
+    select(fixture, textNode(fixture, first, 'Red'), 1);
+    assert.equal(byId('text-highlight').disabled, false);
+    protectedBlock.focus();
+    const protectedText = textNode(fixture, protectedBlock, 'Protected');
+    document.getSelection().setBaseAndExtent(protectedText, 0, protectedText, 3);
+    document.dispatchEvent(new window.Event('selectionchange'));
+    assert.equal(byId('text-highlight').disabled, true);
+    assert.equal(byId('line-spacing').disabled, true);
+    select(fixture, textNode(fixture, editor, 'Next'), 2);
+    assert.equal(byId('text-highlight').disabled, false);
+    assert.equal(byId('line-spacing').disabled, false);
+});
+
+test('Word renders every named highlight, including colors outside the palette', async t => {
+    const colors = [
+        'black', 'blue', 'cyan', 'green', 'magenta', 'red', 'yellow', 'white', 'darkBlue', 'darkCyan',
+        'darkGreen', 'darkMagenta', 'darkRed', 'darkYellow', 'darkGray', 'lightGray', 'none',
+    ];
+    const fixture = await openWord(t, { data: {
+        ...plain, paragraphs: [paragraph(0, colors.map((highlight, index) => run(highlight, index, { highlight })))],
+    } });
+    const { editor, byId } = fixture;
+    assert.deepEqual([...editor.querySelectorAll('[style*="background-color"]')].map(span => span.textContent), colors.slice(0, -1));
+    const darkBlue = textNode(fixture, editor, 'darkBlue');
+    select(fixture, darkBlue, 1);
+    assert.equal(byId('text-highlight').style.getPropertyValue('--highlight-color'), '#000080');
+    assert.equal(byId('text-highlight').getAttribute('aria-description'), 'dark blue');
+    assert.equal(byId('highlight-options').querySelector('[aria-selected="true"]'), null);
+});
+
+test('undo after saving a direct highlight removes the property and redo restores the color', async t => {
+    const fixture = await openWord(t, { data: plain });
+    const { editor, byId, saves, status } = fixture;
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 0, first, 3);
+    byId('text-highlight').click();
+    byId('highlight-green').click();
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs[0].runs, [
+        run('Fir', 0, { highlight: 'green' }), run('st', 0),
+    ]);
+    press(fixture, editor, 'z', { ctrlKey: true });
+    assert.equal(status(), 'dirty');
+    assert.equal(byId('text-highlight').dataset.value, 'none');
+    assert.equal(editor.querySelector('[style*="background-color"]'), null);
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[1].body.paragraphs[0].runs, [run('First', 0, { highlight: 'inherit' })]);
+    press(fixture, editor, 'z', { ctrlKey: true, shiftKey: true });
+    assert.equal(status(), 'dirty');
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[2].body.paragraphs[0].runs, [
+        run('Fir', 0, { highlight: 'green' }), run('st', 0),
+    ]);
+});
+
+test('undo after saving a direct highlight restores an explicit No color', async t => {
+    const original = paragraph(0, [run('First', 0, { highlight: 'none' })]);
+    const fixture = await openWord(t, { data: {
+        ...plain, paragraphs: [original, plain.paragraphs[1]],
+    } });
+    const { editor, byId, saves } = fixture;
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 0, first, 5);
+    byId('text-highlight').click();
+    byId('highlight-green').click();
+    await saveShortcut(fixture);
+    assert.equal(saves[0].body.paragraphs[0].runs[0].highlight, 'green');
+
+    press(fixture, editor, 'z', { ctrlKey: true });
+    assert.equal(byId('text-highlight').dataset.value, 'none');
+    assert.equal(editor.querySelector('[style*="background-color"]'), null);
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[1].body.paragraphs[0], original);
+});
+
+test('typing after Enter in unhighlighted text stays unhighlighted and the new text can be highlighted and cleared', async t => {
+    const original = paragraph(0, [run('First', 0, { highlight: 'yellow' }), run(' plain', 1)]);
+    const fixture = await openWord(t, { data: { ...plain, paragraphs: [original, plain.paragraphs[1]] } });
+    const { editor, document, byId, saves, status } = fixture;
+    select(fixture, textNode(fixture, editor, ' plain'), 6);
+    press(fixture, editor, 'Enter');
+    assert.equal(byId('text-highlight').dataset.value, 'none');
+    const newBlock = editor.children[1];
+    assert.ok(newBlock.contains(document.getSelection().anchorNode));
+    await typeText(fixture, newBlock, 0, 'New text');
+    await saveShortcut(fixture);
+    assert.equal(status(), 'saved');
+    assert.deepEqual(saves[0].body.paragraphs, [
+        original, paragraph(null, [run('New text', null)]), plain.paragraphs[1],
+    ]);
+    assert.equal(newBlock.querySelector('[style*="background-color"]'), null);
+
+    const added = textNode(fixture, newBlock, 'New text');
+    select(fixture, added, 0, added, added.length);
+    byId('text-highlight').click();
+    byId('highlight-green').click();
+    await saveShortcut(fixture);
+    assert.equal(status(), 'saved');
+    assert.deepEqual(saves[1].body.paragraphs[1], paragraph(1, [run('New text', 0, { highlight: 'green' })]));
+    assert.equal(newBlock.querySelector('[style*="background-color"]').style.backgroundColor, 'rgb(0, 255, 0)');
+
+    byId('text-highlight').click();
+    byId('highlight-none').click();
+    await saveShortcut(fixture);
+    assert.equal(status(), 'saved');
+    assert.deepEqual(saves[2].body.paragraphs[1], paragraph(1, [run('New text', 0, { highlight: 'none' })]));
+    assert.equal(newBlock.querySelector('[style*="background-color"]'), null);
+});
+
+test('a highlight chosen at the caret is saved only when new text uses it', async t => {
+    const fixture = await openWord(t, { data: plain });
+    const { editor, byId, saves, status } = fixture;
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 2);
+    byId('text-highlight').click();
+    byId('highlight-dark-yellow').click();
+    assert.equal(status(), 'saved');
+    assert.equal(byId('text-highlight').dataset.value, 'darkYellow');
+    await typeText(fixture, first, 2, '!');
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs[0], paragraph(0, [
+        run('Fi', 0), run('!', 0, { highlight: 'darkYellow' }), run('rst', 0),
+    ]));
+});
+
+test('line spacing applies across a mixed selection and splits preserve the new multiple and highlight', async t => {
+    const second = { ...plain.paragraphs[1], lineSpacing: 2 };
+    const fixture = await openWord(t, { data: {
+        ...plain, paragraphs: [paragraph(0, [run('First', 0, { highlight: 'darkYellow' })]), second],
+    } });
+    const { byId, document, editor, saves, status } = fixture;
+    const trigger = byId('line-spacing');
+    const first = textNode(fixture, editor, 'First');
+    const next = textNode(fixture, editor, 'Second');
+    select(fixture, first, 2, next, 3);
+    assert.equal(byId('spacing-value').textContent, 'Mixed');
+    trigger.focus();
+    press(fixture, trigger, 'ArrowDown');
+    assert.equal(trigger.getAttribute('aria-activedescendant'), 'spacing-single');
+    assert.equal(byId('spacing-options').querySelector('[aria-selected="true"]'), null);
+    press(fixture, trigger, 'End');
+    press(fixture, trigger, 'Escape');
+    assert.equal(status(), 'saved');
+    press(fixture, trigger, 'Home');
+    press(fixture, trigger, 'ArrowDown');
+    press(fixture, trigger, 'Enter');
+    assert.equal(document.activeElement, editor);
+    assert.equal(document.getSelection().toString().replaceAll('\n', ''), 'rstSec');
+    assert.equal(byId('spacing-value').textContent, '1.15');
+    assert.deepEqual([...editor.children].map(block => block.style.lineHeight), ['1.15', '1.15']);
+    press(fixture, editor, 'z', { ctrlKey: true });
+    assert.equal(status(), 'saved');
+    assert.deepEqual([...editor.children].map(block => block.style.lineHeight), ['', '2']);
+    press(fixture, editor, 'z', { ctrlKey: true, shiftKey: true });
+    select(fixture, textNode(fixture, editor, 'First'), 2);
+    press(fixture, editor, 'Enter');
+    assert.deepEqual([...editor.children].map(block => block.style.lineHeight), ['1.15', '1.15', '1.15']);
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs, [
+        { ...paragraph(0, [run('Fi', 0, { highlight: 'darkYellow' })]), lineSpacing: 1.15 },
+        { ...paragraph(null, [run('rst', null, { highlight: 'darkYellow' })]), lineSpacing: 1.15 },
+        { ...second, lineSpacing: 1.15 },
+    ]);
+});
+
+test('Word preserves inherited, imported automatic, exact, and minimum spacing across save, undo and redo', async t => {
+    const data = {
+        ...plain,
+        paragraphs: [
+            { ...plain.paragraphs[0], lineSpacing: null, lineRule: null, lineTwips: null },
+            { ...plain.paragraphs[1], lineSpacing: 1.75 },
+            { ...paragraph(2, [run('Exact', 0)]), lineRule: 'exact', lineTwips: 485 },
+            { ...paragraph(3, [run('Minimum', 0)]), lineRule: 'atLeast', lineTwips: 485 },
+        ],
+    };
+    const fixture = await openWord(t, { data });
+    const { byId, editor, saves, status } = fixture;
+    const trigger = byId('line-spacing');
+    const spacingValue = byId('spacing-value');
+    const first = textNode(fixture, editor, 'First');
+    const second = textNode(fixture, editor, 'Second');
+    const exact = textNode(fixture, editor, 'Exact');
+    const minimum = textNode(fixture, editor, 'Minimum');
+    for (const [node, label, description] of [
+        [first, 'Inherited', 'Line spacing inherited from the paragraph style'],
+        [second, '1.75', 'Imported line spacing, 1.75 lines'],
+        [exact, 'Exact', 'Imported line spacing, exactly 24.25 pt'],
+        [minimum, 'At least', 'Imported line spacing, at least 24.25 pt'],
+    ]) {
+        select(fixture, node, 1);
+        assert.equal(spacingValue.textContent, label);
+        assert.equal(trigger.getAttribute('aria-description'), description);
+        assert.equal(trigger.title, description);
+        assert.equal(byId('spacing-options').querySelector('[aria-selected="true"]'), null);
+    }
+    select(fixture, exact, 0, minimum, 7);
+    assert.equal(spacingValue.textContent, 'Mixed');
+    const heights = () => [...editor.children].map(block => block.style.lineHeight);
+    assert.deepEqual(heights(), ['', '1.75', '24.25pt', '24.25pt']);
+
+    await typeText(fixture, first, 5, '!');
+    await saveShortcut(fixture);
+    const spacing = save => save.body.paragraphs.map(({ lineSpacing, lineRule, lineTwips }) =>
+        [lineSpacing, lineRule, lineTwips]);
+    const direct = [
+        [undefined, undefined, undefined], [1.75, undefined, undefined],
+        [undefined, 'exact', 485], [undefined, 'atLeast', 485],
+    ];
+    assert.deepEqual(spacing(saves[0]), direct);
+
+    select(fixture, textNode(fixture, editor, 'First!'), 0, textNode(fixture, editor, 'Minimum'), 7);
+    trigger.click();
+    byId('spacing-double').click();
+    await saveShortcut(fixture);
+    const double = Array.from({ length: 4 }, () => [2, undefined, undefined]);
+    assert.deepEqual(spacing(saves[1]), double);
+    assert.deepEqual(heights(), ['2', '2', '2', '2']);
+
+    press(fixture, editor, 'z', { ctrlKey: true });
+    assert.equal(status(), 'dirty');
+    assert.deepEqual(heights(), ['', '1.75', '24.25pt', '24.25pt']);
+    await saveShortcut(fixture);
+    assert.equal(status(), 'saved');
+    assert.deepEqual(spacing(saves[2]), [[undefined, 'inherit', undefined], ...direct.slice(1)]);
+
+    press(fixture, editor, 'z', { ctrlKey: true, shiftKey: true });
+    await saveShortcut(fixture);
+    assert.equal(status(), 'saved');
+    assert.deepEqual(spacing(saves[3]), double);
+});
+
+test('splitting a paragraph preserves its imported spacing in both paragraphs', async t => {
+    const first = { ...plain.paragraphs[0], lineRule: 'exact', lineTwips: 485 };
+    const fixture = await openWord(t, { data: { ...plain, paragraphs: [first, plain.paragraphs[1]] } });
+    const { editor, saves } = fixture;
+    select(fixture, textNode(fixture, editor, 'First'), 2);
+    press(fixture, editor, 'Enter');
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs, [
+        { ...first, runs: [run('Fi', 0)] },
+        { ...paragraph(null, [run('rst', null)]), lineRule: 'exact', lineTwips: 485 },
+        plain.paragraphs[1],
+    ]);
+});
+
+test('undo uses the server spacing response when deciding whether to clear direct spacing', async t => {
+    const fixture = await openWord(t, {
+        data: plain,
+        beforeSave: number => number === 1 ? Response.json({ ...plain, version: 'server-inherited' }) : undefined,
+    });
+    const { byId, editor, saves, status } = fixture;
+    select(fixture, textNode(fixture, editor, 'First'), 1);
+    byId('line-spacing').click();
+    byId('spacing-double').click();
+    await saveShortcut(fixture);
+    assert.equal(saves[0].body.paragraphs[0].lineSpacing, 2);
+
+    press(fixture, editor, 'z', { ctrlKey: true });
+    await saveShortcut(fixture);
+    assert.equal(status(), 'saved');
+    assert.equal(saves[1].body.version, 'server-inherited');
+    assert.deepEqual(saves[1].body.paragraphs, plain.paragraphs);
+});
+
+test('a toolbar popup defers peer refresh and the refreshed selection reports the new formatting', async t => {
+    const fresh = {
+        ...collaborative, version: 'peer-formatting',
+        paragraphs: [{ ...paragraph(0, [run('First', 0, { highlight: 'cyan' })]), lineSpacing: 1.5 }, plain.paragraphs[1]],
+    };
+    const fixture = await openWord(t, { data: collaborative, fresh });
+    const { editor, byId, document, reads, status } = fixture;
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 1, first, 4);
+    const trigger = byId('text-highlight');
+    trigger.click();
+    await fixture.advance(5000, fresh.version);
+    assert.equal(reads.length, 1);
+    assert.equal(byId('highlight-options').hidden, false);
+    press(fixture, trigger, 'Escape');
+    press(fixture, trigger, 'Escape');
+    assert.equal(document.activeElement, editor);
+    await fixture.advance(5000, fresh.version);
+    assert.equal(reads.length, 2);
+    assert.equal(status(), 'saved');
+    assert.equal(document.getSelection().toString(), 'irs');
+    assert.equal(trigger.dataset.value, 'cyan');
+    assert.equal(byId('spacing-value').textContent, '1.5');
+});
+
 test('idle autosave pauses during composition and reports Autosaved', { timeout: 5000 }, async t => {
     const started = Promise.withResolvers();
     const fixture = await openWord(t, { data: plain, beforeSave: started.resolve });
@@ -1173,6 +1566,97 @@ test('a stale Word save merges disjoint paragraphs once and replaces stale undo 
     assert.deepEqual(saves[2].body.paragraphs[1], remote.paragraphs[1]);
 });
 
+test('a stale Word save merges disjoint highlight and spacing edits', async t => {
+    const second = {
+        ...paragraph(1, [run('Second', 0, { highlight: 'darkGreen' })]), lineRule: 'atLeast', lineTwips: 480,
+    };
+    const fixture = await openWord(t, {
+        data: mergeable, fresh: { ...remote, paragraphs: [plain.paragraphs[0], second] },
+        beforeSave: number => number === 1 ? conflictResponse() : undefined,
+    });
+    const { byId, editor, saves, status } = fixture;
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 0, first, 5);
+    byId('line-spacing').click();
+    byId('spacing-double').click();
+    byId('text-highlight').click();
+    byId('highlight-green').click();
+    await saveShortcut(fixture);
+    assert.equal(status(), 'saved');
+    assert.deepEqual(saves[1].body.paragraphs, [
+        { ...paragraph(0, [run('First', 0, { highlight: 'green' })]), lineSpacing: 2 },
+        second,
+    ]);
+    assert.equal(editor.lastElementChild.style.lineHeight, '24pt');
+    assert.equal(editor.lastElementChild.querySelector('[style*="background-color"]').style.backgroundColor, 'rgb(0, 128, 0)');
+});
+
+test('a stale Word save rejects overlapping changes to imported spacing', async t => {
+    const first = { ...mergeable.paragraphs[0], lineRule: 'exact', lineTwips: 485 };
+    for (const [name, updated] of [
+        ['rule', { ...first, lineRule: 'atLeast' }],
+        ['twips', { ...first, lineTwips: 500 }],
+        ['inheritance', mergeable.paragraphs[0]],
+    ]) {
+        await t.test(name, async t => {
+            const fixture = await openWord(t, {
+                data: { ...mergeable, paragraphs: [first, mergeable.paragraphs[1]] },
+                fresh: { ...remote, paragraphs: [updated, remote.paragraphs[1]] },
+                conflict: true,
+            });
+            const { editor, reads, saves, status } = fixture;
+            await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+            await saveShortcut(fixture);
+            assert.equal(status(), 'error');
+            assert.equal(reads.length, 2);
+            assert.equal(saves.length, 1);
+            assert.equal(editor.firstElementChild.textContent, 'First!');
+            assert.equal(editor.firstElementChild.style.lineHeight, '24.25pt');
+        });
+    }
+});
+
+test('Word reconciles undo of saved spacing when a peer changes another paragraph', async t => {
+    const direct = { ...mergeable.paragraphs[0], lineSpacing: 2 };
+    const fixture = await openWord(t, {
+        data: mergeable, fresh: { ...remote, paragraphs: [direct, remote.paragraphs[1]] },
+        beforeSave: number => number === 2 ? conflictResponse() : undefined,
+    });
+    const { byId, editor, saves, status } = fixture;
+    select(fixture, textNode(fixture, editor, 'First'), 1);
+    byId('line-spacing').click();
+    byId('spacing-double').click();
+    await saveShortcut(fixture);
+    press(fixture, editor, 'z', { ctrlKey: true });
+    await saveShortcut(fixture);
+    assert.equal(status(), 'saved');
+    assert.equal(saves.length, 3);
+    assert.deepEqual(saves[2].body.paragraphs, [
+        { ...mergeable.paragraphs[0], lineRule: 'inherit' },
+        remote.paragraphs[1],
+    ]);
+    assert.equal(editor.firstElementChild.style.lineHeight, '');
+    assert.equal(editor.lastElementChild.textContent, 'Remote second');
+});
+
+test('Word rejects a reconciliation response that drops imported spacing', async t => {
+    const first = { ...mergeable.paragraphs[0], lineRule: 'exact', lineTwips: 485 };
+    const fixture = await openWord(t, {
+        data: { ...mergeable, paragraphs: [first, mergeable.paragraphs[1]] },
+        fresh: { ...remote, paragraphs: [first, remote.paragraphs[1]] },
+        beforeSave: number => number === 1 ? conflictResponse() : Response.json({
+            ...remote, version: 'lost-spacing',
+            paragraphs: [paragraph(0, [run('First!', 0)]), remote.paragraphs[1]],
+        }),
+    });
+    const { editor, saves, status } = fixture;
+    await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+    await saveShortcut(fixture);
+    assert.equal(status(), 'error');
+    assert.deepEqual(saves[1].body.paragraphs[0], { ...first, runs: [run('First!', 0)] });
+    assert.equal(editor.firstElementChild.style.lineHeight, '24.25pt');
+});
+
 test('a stale Word save merges disjoint edits around untouched blank paragraphs', async t => {
     const blanks = [paragraph(1, []), paragraph(3, [])];
     const data = {
@@ -1219,6 +1703,8 @@ test('a stale Word save rejects an unsafe fresh document', async t => {
     const cases = [
         ['overlapping text edit', { paragraphs: [paragraph(0, [run('Remote first', 0)]), remote.paragraphs[1]] }],
         ['overlapping formatting edit', { paragraphs: [paragraph(0, [run('First', 0, { bold: true })]), remote.paragraphs[1]] }],
+        ['overlapping highlight edit', { paragraphs: [paragraph(0, [run('First', 0, { highlight: 'yellow' })]), remote.paragraphs[1]] }],
+        ['overlapping spacing edit', { paragraphs: [{ ...plain.paragraphs[0], lineSpacing: 2 }, remote.paragraphs[1]] }],
         ['inserted paragraph', { paragraphs: [...remote.paragraphs, paragraph(2, [run('Inserted', 0)])] }],
         ['moved paragraph', { paragraphs: [paragraph(0, [run('Second', 0)]), paragraph(1, [run('First', 0)])] }],
         ['ambiguous duplicate', { paragraphs: [remote.paragraphs[0], paragraph(1, [run('First', 0)])] }],

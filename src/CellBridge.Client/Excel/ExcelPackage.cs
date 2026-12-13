@@ -166,12 +166,46 @@ internal sealed class ExcelPackage : IDisposable
         return uid;
     }
 
-    internal ExcelStyles Styles => _styles ??= new ExcelStyles(OptionalWorkbookPart("styles") is { } part
-        ? Root(part, S + "styleSheet") : null, ThemeSignature);
+    internal XElement? StylesRoot => OptionalWorkbookPart("styles") is { } part
+        ? Root(part, S + "styleSheet") : null;
 
-    private string ThemeSignature() => _themeSignature ??= OptionalWorkbookPart("theme") is { } part
-        ? ExcelStyles.Signature(Root(part, XName.Get("theme", "http://schemas.openxmlformats.org/drawingml/2006/main")))
-        : "";
+    internal XElement? ThemeRoot => OptionalWorkbookPart("theme") is { } part
+        ? Root(part, XName.Get("theme", "http://schemas.openxmlformats.org/drawingml/2006/main")) : null;
+
+    internal ExcelStyles Styles => _styles ??= new ExcelStyles(StylesRoot, ThemeSignature);
+
+    private string ThemeSignature() => _themeSignature ??= ThemeRoot is { } theme ? ExcelStyles.Signature(theme) : "";
+
+    internal void SaveStyles(XElement styles)
+    {
+        if (OptionalWorkbookPart("styles") is { } existingPart)
+        {
+            MarkChanged(existingPart);
+            return;
+        }
+
+        var workbookDirectory = _workbookPart[..(_workbookPart.LastIndexOf('/') + 1)];
+        var types = Root(ContentTypes, Ct + "Types");
+        var registered = types.Elements(Ct + "Override").Select(entry => (string?)entry.Attribute("PartName"))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var path = workbookDirectory + "styles.xml";
+        for (var index = 2; _zip.Contains(path) || _changes.ContainsKey(path) || registered.Contains("/" + path); index++)
+            path = $"{workbookDirectory}styles{index}.xml";
+
+        var ids = _relationships.Elements(P + "Relationship").Select(entry => (string?)entry.Attribute("Id"))
+            .ToHashSet(StringComparer.Ordinal);
+        var id = "rIdStyles";
+        for (var index = 2; ids.Contains(id); index++)
+            id = $"rIdStyles{index}";
+
+        _relationships.Add(new XElement(P + "Relationship", new XAttribute("Id", id),
+            new XAttribute("Type", R.NamespaceName + "/styles"), new XAttribute("Target", path[workbookDirectory.Length..])));
+        types.Add(new XElement(Ct + "Override", new XAttribute("PartName", "/" + path),
+            new XAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml")));
+        _changes.Add(path, new XDocument(styles));
+        MarkChanged(_workbookRelationships);
+        MarkChanged(ContentTypes);
+    }
 
     internal ExcelWorksheet Sheet(uint id)
     {

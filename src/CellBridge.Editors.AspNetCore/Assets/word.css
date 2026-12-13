@@ -189,10 +189,19 @@ body:not(.focused) .exit-label, .focused :is(.focus-label, .outline, .tools) { d
 #text-color::-webkit-color-swatch { border: none; border-radius: 1px; }
 #text-color::-moz-color-swatch { border: none; border-radius: 1px; }
 
-#style-options {
+.highlight-stripe {
+    stroke: var(--highlight-color, currentColor);
+    stroke-width: 3px;
+    filter: drop-shadow(0 0 .5px #0009);
+}
+#text-highlight[data-value="none"] .highlight-stripe { opacity: .35; filter: none; }
+#text-highlight[data-value="mixed"] .highlight-stripe { stroke-dasharray: 2 4; filter: none; }
+.tools #line-spacing { width: 68px; gap: 4px; font-variant-numeric: tabular-nums; }
+#spacing-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+#style-options, .toolbar-popup {
     position: fixed;
     z-index: 1;
-    width: min(250px, 100vw - 16px);
     padding: 5px;
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -202,17 +211,22 @@ body:not(.focused) .exit-label, .focused :is(.focus-label, .outline, .tools) { d
     box-shadow: 0 3px 8px #192e4e0d, 0 12px 30px #192e4e21;
     user-select: none;
 }
-#style-options [role="option"] {
+#style-options { width: min(250px, 100vw - 16px); }
+.toolbar-popup [role="option"], #style-options [role="option"] {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    min-height: 48px;
-    padding: 6px 12px;
     border-radius: 5px;
     cursor: pointer;
 }
-#style-options [aria-selected="true"] { background: var(--selected); }
-#style-options [aria-selected="true"]::after {
+#style-options [role="option"] { justify-content: space-between; min-height: 48px; padding: 6px 12px; }
+.tools [role="option"][aria-selected="true"] { background: var(--selected); }
+.tools [role="option"][aria-selected="false"]:hover { background: var(--hover); }
+.tools [role="combobox"]:focus-visible + [role="listbox"] .highlighted {
+    outline: 2px solid var(--blue);
+    outline-offset: -2px;
+}
+#style-options [aria-selected="true"]::after,
+.toolbar-popup [aria-selected="true"]:not(.highlight-swatch)::after {
     content: "";
     width: 7px;
     height: 13px;
@@ -221,11 +235,22 @@ body:not(.focused) .exit-label, .focused :is(.focus-label, .outline, .tools) { d
     border-width: 0 2px 2px 0;
     transform: rotate(45deg);
 }
-#style-options [aria-selected="false"]:hover { background: var(--hover); }
-#paragraph-style:focus-visible + #style-options .highlighted {
-    outline: 2px solid var(--blue);
-    outline-offset: -2px;
+#highlight-options { display: grid; grid-template-columns: repeat(4, 30px); gap: 2px; }
+#highlight-options [role="option"] { min-height: 30px; }
+.highlight-swatch { justify-content: center; }
+.highlight-swatch::before {
+    content: "";
+    width: 20px;
+    height: 20px;
+    border: 1px solid #0006;
+    border-radius: 3px;
+    background: var(--swatch-color);
 }
+.highlight-swatch[aria-selected="true"]::before { outline: 2px solid var(--blue); outline-offset: 1px; }
+#highlight-none { grid-column: 1 / -1; }
+#highlight-none, #spacing-options [role="option"] { justify-content: space-between; padding: 0 9px; }
+#spacing-options { min-width: 80px; font-variant-numeric: tabular-nums; }
+#spacing-options [role="option"] { min-height: 28px; }
 
 /* Search and messages stay in the area measured by the editor's scroll handler. */
 #find-panel, .notice {
@@ -610,6 +635,8 @@ body[data-mode="viewing"] .ProseMirror > [data-deleted-break] + *::before { cont
     button, select, input, .outline summary { height: 42px; }
     .tools button, .color-picker { width: 42px; height: 42px; }
     #text-color { padding: 28px 12px 10px; }
+    #highlight-options { grid-template-columns: repeat(4, 42px); }
+    #highlight-options [role="option"], #spacing-options [role="option"] { min-height: 42px; }
     .outline button { min-height: 40px; }
     .find-row input { font-size: 16px; }
     .masthead button, .find-row button { min-width: 40px; }
@@ -648,7 +675,9 @@ body[data-mode="viewing"] .ProseMirror > [data-deleted-break] + *::before { cont
     .editor-chrome { max-height: 50dvh; overflow-y: auto; }
 }
 @media (forced-colors: active) {
-    #style-options [aria-selected="true"]::after { border-color: Highlight; }
+    .tools [aria-selected="true"]::after { border-color: Highlight; }
+    .highlight-swatch::before, .highlight-stripe { forced-color-adjust: none; }
+    .highlight-swatch[aria-selected="true"]::before { outline-color: Highlight; }
     button[aria-pressed="true"], .outline button[aria-current] { border-color: Highlight; }
     .ProseMirror .find-match { outline: 1px dotted Highlight; }
     .ProseMirror .find-active { outline: 2px solid Highlight; }
