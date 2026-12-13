@@ -62,7 +62,9 @@ internal sealed partial class McpOfficeTools(McpWorkbookRegistry registry, McpRe
             return CheckResponse(result);
         }, cancellationToken));
 
-    private async Task<T> RunAsync<T>(McpDocumentFormat format, Func<Task<T>> run)
+    private Task<T> RunAsync<T>(McpDocumentFormat format, Func<Task<T>> run) => RunAsync(format, run, logger);
+
+    internal static async Task<T> RunAsync<T>(McpDocumentFormat format, Func<Task<T>> run, ILogger logger)
     {
         try { return await run(); }
         catch (HttpRequestException error) when (error.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound)
@@ -100,13 +102,13 @@ internal sealed partial class McpOfficeTools(McpWorkbookRegistry registry, McpRe
         return limit;
     }
 
-    private static void CheckText(string? text)
+    internal static void CheckText(string? text)
     {
         if (text is null || Encoding.UTF8.GetByteCount(text) > MaxTextBytes)
             throw new McpException($"text must contain at most {MaxTextBytes} UTF-8 bytes.");
     }
 
-    private static string RequireOperationId(string? operationId)
+    internal static string RequireOperationId(string? operationId)
     {
         if (string.IsNullOrWhiteSpace(operationId) || operationId.Length > 128)
             throw new McpException("operationId must contain 1 to 128 characters.");
@@ -116,15 +118,23 @@ internal sealed partial class McpOfficeTools(McpWorkbookRegistry registry, McpRe
     private static int? NextIndex(int startIndex, int limit, int count) =>
         count > limit ? startIndex + limit : null;
 
-    private static T CheckResponse<T>(T result)
+    private static T CheckResponse<T>(T result) => CheckResponse(result, JsonSerializerOptions.Web);
+
+    internal static T CheckResponse<T>(T result, JsonSerializerOptions serializerOptions)
     {
         // Bound the structured JSON before the transport encodes it into the tool response.
-        using var writer = new Utf8JsonWriter(new ResponseBuffer());
-        JsonSerializer.Serialize(writer, result, JsonSerializerOptions.Web);
+        CheckJsonSize(result, serializerOptions, MaxResponseBytes,
+            "The Office tool response is too large. Request less document content.");
         return result;
     }
 
-    private sealed class ResponseBuffer : IBufferWriter<byte>
+    internal static void CheckJsonSize<T>(T value, JsonSerializerOptions serializerOptions, int maxBytes, string error)
+    {
+        using var writer = new Utf8JsonWriter(new BoundedBuffer(maxBytes, error));
+        JsonSerializer.Serialize(writer, value, serializerOptions);
+    }
+
+    private sealed class BoundedBuffer(int maxBytes, string error) : IBufferWriter<byte>
     {
         private readonly ArrayBufferWriter<byte> _buffer = new();
 
@@ -132,9 +142,9 @@ internal sealed partial class McpOfficeTools(McpWorkbookRegistry registry, McpRe
 
         public Memory<byte> GetMemory(int sizeHint = 0)
         {
-            var remaining = MaxResponseBytes - _buffer.WrittenCount;
+            var remaining = maxBytes - _buffer.WrittenCount;
             if (Math.Max(sizeHint, 1) > remaining)
-                throw new McpException("The Office tool response is too large. Request less document content.");
+                throw new McpException(error);
             return _buffer.GetMemory(sizeHint)[..Math.Min(remaining, _buffer.FreeCapacity)];
         }
 

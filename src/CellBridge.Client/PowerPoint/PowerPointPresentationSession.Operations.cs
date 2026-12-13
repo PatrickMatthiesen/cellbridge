@@ -1,0 +1,190 @@
+using System.Buffers.Text;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using CellBridge.AspNetCore;
+
+namespace CellBridge.Client.PowerPoint;
+
+public sealed partial class PowerPointPresentationSession
+{
+    private readonly CellBridgeDocumentSession _document;
+    private readonly string _versionPrefix;
+    private readonly SemaphoreSlim _commandGate = new(1, 1);
+    private bool _hasPendingOperation;
+    private bool _requiresRefresh;
+
+    private bool CanEdit => !_document.IsReader && _document.SupportsConditionalReview &&
+        Guid.TryParse(_document.ResourceId, out _);
+    private bool? KnownEditPermission => CanEdit ? _document.IsEagerWriter ? true : null : false;
+
+    public Task<PowerPointDocumentResult> ExecuteAsync(PowerPointDocumentCommand command,
+        CancellationToken cancellationToken = default) => InSessionAsync(async () =>
+    {
+        if (PowerPointDocumentPackage.Validate(command) is { } message)
+            return new PowerPointDocumentResult(PowerPointDocumentStatus.InvalidCommand, message);
+        if (_session.HasPendingCommit)
+            return UnknownOutcome();
+
+        if (PowerPointDocumentPackage.IsRead(command.Operation))
+        {
+            try
+            {
+                var revision = await _session.SyncAsync(cancellationToken).ConfigureAwait(false);
+                var result = _session.Read(package => PowerPointDocumentPackage.ExecuteBytes(package, command,
+                    GetVersion(revision), CanEdit, cancellationToken).Result);
+                if (result.Status == PowerPointDocumentStatus.Success)
+                    _requiresRefresh = false;
+                return WithKnownEditPermission(result);
+            }
+            catch (Exception error) when (IsOperationError(error, cancellationToken))
+            {
+                return MapError(error);
+            }
+        }
+
+        if (_requiresRefresh)
+            return UnknownOutcome();
+        if (_document.IsReader)
+            return new(PowerPointDocumentStatus.AccessDenied, "The presentation is read-only.", CanEdit: false);
+        if (!CanEdit)
+            return UnsupportedProvider();
+        if (GetRevision(command.Version!) is not { } baseRevision)
+            return BaseUnavailable(_session.Revision);
+
+        return await WriteOperationAsync(async () =>
+        {
+            PowerPointDocumentResult? resultWithoutProposal = null;
+            var result = await _session.ApplyAsync(baseRevision, (_, current) =>
+            {
+                var (result, updatedPackage) = PowerPointDocumentPackage.ExecuteBytes(current, command,
+                    GetVersion(baseRevision), canEdit: true, cancellationToken);
+                if (updatedPackage is null)
+                    resultWithoutProposal = result;
+                return new(updatedPackage, [], result.AddedSlideId);
+            }, cancellationToken, requireExactRevision: true).ConfigureAwait(false);
+
+            return resultWithoutProposal is { } prepared ? WithKnownEditPermission(prepared) : MapWriteResult(result);
+        }, cancellationToken).ConfigureAwait(false);
+    }, cancellationToken);
+
+    /// <summary>Retries an unresolved command with its original base revision and package.</summary>
+    public Task<PowerPointDocumentResult> RetryPendingOperationAsync(CancellationToken cancellationToken = default) =>
+        InSessionAsync(() =>
+        {
+            if (!_hasPendingOperation)
+                return Task.FromResult(_requiresRefresh ? UnknownOutcome() :
+                    new PowerPointDocumentResult(PowerPointDocumentStatus.InvalidCommand,
+                        "There is no unresolved PowerPoint command to retry."));
+            if (!CanEdit)
+                return Task.FromResult(UnknownOutcome());
+
+            return WriteOperationAsync(async () => MapWriteResult(
+                await _session.RetryPendingCommitAsync(cancellationToken).ConfigureAwait(false)), cancellationToken);
+        }, cancellationToken);
+
+    private async Task<PowerPointDocumentResult> WriteOperationAsync(Func<Task<PowerPointDocumentResult>> write,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await write().ConfigureAwait(false);
+        }
+        catch (Exception error) when (IsOperationError(error, cancellationToken))
+        {
+            return _session.HasPendingCommit ? UnknownOutcome() : MapError(error);
+        }
+        finally
+        {
+            _hasPendingOperation = _session.HasPendingCommit;
+        }
+    }
+
+    private async Task<TResult> InSessionAsync<TResult>(Func<Task<TResult>> action,
+        CancellationToken cancellationToken)
+    {
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try { return await action().ConfigureAwait(false); }
+        finally { _commandGate.Release(); }
+    }
+
+    private PowerPointDocumentResult MapWriteResult(OfficeWriteResult result) => result.Status switch
+    {
+        OfficeWriteStatus.Success => new(PowerPointDocumentStatus.Success, Version: GetVersion(result.Revision),
+            CanEdit: true, AddedSlideId: result.AddedSlideId),
+        OfficeWriteStatus.Conflict => new(PowerPointDocumentStatus.Conflict,
+            "The presentation has changed. Read the current version.", GetVersion(result.Revision), KnownEditPermission),
+        OfficeWriteStatus.BaseRevisionUnavailable => BaseUnavailable(result.Revision),
+        OfficeWriteStatus.RetryExhausted => new(PowerPointDocumentStatus.RetryExhausted,
+            "The PowerPoint command could not commit.", GetVersion(result.Revision), KnownEditPermission),
+        OfficeWriteStatus.OutcomeUnknown => RecordUnknownOutcome(),
+        _ => new(PowerPointDocumentStatus.RequestFailed, "The Office provider returned an unrecognized write status."),
+    };
+
+    private PowerPointDocumentResult RecordUnknownOutcome()
+    {
+        _requiresRefresh = !_session.HasPendingCommit;
+        return UnknownOutcome();
+    }
+
+    private PowerPointDocumentResult MapError(Exception error) => error switch
+    {
+        _ when IsAccessDenied(error) =>
+            new(PowerPointDocumentStatus.AccessDenied, "The server denied access to the PowerPoint presentation.",
+                CanEdit: false),
+        HttpRequestException { StatusCode: HttpStatusCode.NotFound } or CellBridgeProtocolException
+            { IsSoapFault: false, ErrorCode: "FileNotExistsOrCannotBeCreated" } =>
+            new(PowerPointDocumentStatus.NotFound, "The PowerPoint presentation was not found."),
+        NotSupportedException when !_document.SupportsConditionalReview => UnsupportedProvider(),
+        _ when PowerPointDocumentPackage.IsPackageError(error) =>
+            new(PowerPointDocumentStatus.Unsupported, "The command cannot process this PowerPoint presentation."),
+        _ => new(PowerPointDocumentStatus.RequestFailed, "The PowerPoint request failed."),
+    };
+
+    private static bool IsAccessDenied(Exception error) => error is
+        HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden } ||
+        error is CellBridgeProtocolException { IsSoapFault: false } protocol &&
+        (protocol.ErrorCode is "FileUnauthorizedAccess" or "AccessDenied" ||
+            protocol.ErrorCode == $"HResult {CellBridgeAuthorization.AccessDeniedHResult}");
+
+    private static bool IsOperationError(Exception error, CancellationToken cancellationToken) =>
+        error is OperationCanceledException ? !cancellationToken.IsCancellationRequested :
+            error is HttpRequestException or IOException or TimeoutException or InvalidOperationException ||
+            PowerPointDocumentPackage.IsPackageError(error);
+
+    private PowerPointDocumentResult BaseUnavailable(string revision) => new(PowerPointDocumentStatus.BaseRevisionUnavailable,
+        "The supplied PowerPoint version is unavailable. Read the current version.", GetVersion(revision), KnownEditPermission);
+
+    private PowerPointDocumentResult WithKnownEditPermission(PowerPointDocumentResult result) =>
+        result.CanEdit == true ? result with { CanEdit = KnownEditPermission } : result;
+
+    private static PowerPointDocumentResult UnsupportedProvider() => new(PowerPointDocumentStatus.Unsupported,
+        "PowerPoint writes require an Office provider with conditional writes and stable resource identity.", CanEdit: false);
+
+    private static PowerPointDocumentResult UnknownOutcome() => new(PowerPointDocumentStatus.OutcomeUnknown,
+        "The save outcome is unknown. Resolve any pending proposal and read the presentation before editing.");
+
+    private string GetVersion(string revision) => _versionPrefix + Base64Url.EncodeToString(Encoding.UTF8.GetBytes(revision));
+
+    private string? GetRevision(string version)
+    {
+        if (!version.StartsWith(_versionPrefix, StringComparison.Ordinal))
+            return null;
+
+        Span<byte> bytes = stackalloc byte[64];
+        if (!Base64Url.TryDecodeFromChars(version.AsSpan(_versionPrefix.Length), bytes, out int length) || length == 0)
+            return null;
+
+        var revision = Encoding.UTF8.GetString(bytes[..length]);
+        return string.Equals(version, GetVersion(revision), StringComparison.Ordinal) ? revision : null;
+    }
+
+    private static string MakeVersionPrefix(CellBridgeDocumentSession document)
+    {
+        var uri = document.DocumentUri;
+        var identity = Guid.TryParse(document.ResourceId, out var resourceId)
+            ? $"resource:{uri.GetLeftPart(UriPartial.Authority)}/{resourceId:D}"
+            : $"uri:{uri.GetLeftPart(UriPartial.Query)}";
+        return "pptx-office." + Base64Url.EncodeToString(SHA256.HashData(Encoding.UTF8.GetBytes(identity))) + ".";
+    }
+}

@@ -65,12 +65,31 @@ internal sealed partial class PowerPointPackage : IDisposable
     }
 
     internal string PresentationPart { get; }
+    internal bool HasChanges => _changed.Count != 0 || _removed.Count != 0;
 
-    internal static void CheckSize(byte[] bytes)
+    internal static void CheckSize(byte[] bytes) => CheckSize(bytes.LongLength);
+
+    internal static void CheckSize(long length)
     {
-        if (bytes.LongLength > Limits.MaxPackageBytes)
+        if (length > Limits.MaxPackageBytes)
             throw new InvalidDataException("The presentation exceeds the package size limit.");
     }
+
+    internal bool IsReadOnly()
+    {
+        if (_zip.ContainsPathPrefix("_xmlsignatures/") || Relationships("").Any(relationship =>
+                ((string?)relationship.Attribute("Type"))?.Contains("/digital-signature/", StringComparison.OrdinalIgnoreCase) == true) ||
+            Root(ContentTypes, Ct + "Types").Elements().Any(element =>
+                ((string?)element.Attribute("ContentType"))?.Contains("digital-signature", StringComparison.OrdinalIgnoreCase) == true) ||
+            HasProtection(_presentation))
+            return true;
+
+        return FindRelatedPart(PresentationPart, "presProps") is { } properties &&
+            HasProtection(Root(properties, P + "presentationPr"));
+    }
+
+    private static bool HasProtection(XElement root) => root.DescendantsAndSelf().Any(element =>
+        element.Name.LocalName is "modifyVerifier" or "writeProtection" or "presentationProtection");
 
     internal IReadOnlyList<PowerPointSlide> ListSlides() =>
         Array.AsReadOnly(_slides.Values.Select(ReadSlide).ToArray());

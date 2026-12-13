@@ -23,6 +23,56 @@ public sealed class PowerPointPresentationTests
     private const string Theme = "ppt/theme/theme1.xml";
 
     [Fact]
+    public void DocumentCommandsPreserveUnchangedPackagePartsAndReportNoOp()
+    {
+        var original = Deck();
+        using var input = new MemoryStream(original, writable: false);
+        var command = new PowerPointDocumentCommand(PowerPointDocumentOperation.SetShapeText, "v1", 256, 2,
+            "A new title\r\nSecond line");
+        var (result, updatedPackage) = PowerPointDocumentPackage.Execute(input, command, "v1", canEdit: true);
+        using var updated = Assert.IsType<MemoryStream>(updatedPackage);
+        Assert.Equal(PowerPointDocumentStatus.Success, result.Status);
+        Assert.Equal("v1", result.Version);
+        Assert.Equal(0L, updated.Position);
+        var bytes = updated.ToArray();
+        Validate(bytes);
+        AssertSameZipRecord(original, bytes, Layout);
+        AssertSameZipRecord(original, bytes, Presentation);
+        var slide = PowerPointPresentation.Open(bytes).ReadSlide(256);
+        Assert.Equal("A new title\nSecond line", slide.Shapes[0].Text);
+        Assert.Equal("Original content", slide.Shapes[1].Text);
+
+        var (unchanged, unusedPackage) = PowerPointDocumentPackage.Execute(updated, command with { Version = "v2" },
+            "v2", canEdit: true);
+        Assert.Equal(PowerPointDocumentStatus.Success, unchanged.Status);
+        Assert.Null(unusedPackage);
+    }
+
+    [Fact]
+    public void DocumentPackageReadsSignedPresentationsAndDeclinesEdits()
+    {
+        using var input = new MemoryStream();
+        input.Write(Deck());
+        using (var zip = new ZipArchive(input, ZipArchiveMode.Update, leaveOpen: true))
+            zip.CreateEntry("_xmlsignatures/origin.sigs");
+        input.Position = 0;
+
+        var (read, readPackage) = PowerPointDocumentPackage.Execute(input,
+            new(PowerPointDocumentOperation.ListSlides), "v1", canEdit: true);
+        Assert.Equal(PowerPointDocumentStatus.Success, read.Status);
+        Assert.False(read.CanEdit);
+        Assert.Single(read.Slides!);
+        Assert.Null(readPackage);
+
+        input.Position = 0;
+        var (write, writePackage) = PowerPointDocumentPackage.Execute(input,
+            new(PowerPointDocumentOperation.SetSlideNotes, "v1", 256, Text: "Notes"), "v1", canEdit: true);
+        Assert.Equal(PowerPointDocumentStatus.Unsupported, write.Status);
+        Assert.False(write.CanEdit);
+        Assert.Null(writePackage);
+    }
+
+    [Fact]
     public void OpenAndUnchangedSerializationPreserveTheEntirePackage()
     {
         var bytes = Deck();

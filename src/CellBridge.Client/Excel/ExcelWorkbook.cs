@@ -29,10 +29,16 @@ public static class ExcelWorkbook
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxCells);
         var (settings, budget) = Prepare(limits, package.LongLength);
         using var workbook = new ExcelPackage(package, settings, budget);
-        var sheet = workbook.Sheet(sheetId);
+        return ReadRange(workbook.Sheet(sheetId), a1Range, Math.Min(maxCells, settings.MaxCellsPerOperation), budget);
+    }
+
+    internal static IReadOnlyList<ExcelCell> ReadRange(ExcelWorksheet sheet, string a1Range, int maxCells,
+        ExcelMemoryBudget budget, CancellationToken cancellationToken = default)
+    {
         var result = new List<ExcelCell>();
-        foreach (var address in CellRange.Parse(a1Range).Enumerate(Math.Min(maxCells, settings.MaxCellsPerOperation)))
+        foreach (var address in CellRange.Parse(a1Range).Enumerate(maxCells))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var cell = sheet.Read(address);
             budget.Charge(200L + (cell.Value.RawValue?.Length ?? 0) * 2L + (cell.CachedValue?.RawValue?.Length ?? 0) * 2L);
             result.Add(cell);
@@ -175,16 +181,24 @@ public static class ExcelWorkbook
         if (FormulaBindingConflict(original, current, sheetId, pending) is { } detail)
             return new ExcelMergeResult(ExcelWriteStatus.StructuralConflict, null, [], detail);
 
-        var changed = remote.Apply(pending);
-        if (changed.Count == 0)
+        if (!ApplyChangedCells(current, sheetId, remote, pending))
             return new ExcelMergeResult(ExcelWriteStatus.Success, null, []);
-        current.MarkSheetChanged(sheetId);
-        current.PruneCalculationChain(sheetId, changed);
         current.RequestRecalculation();
         return new ExcelMergeResult(ExcelWriteStatus.Success, current.Save(), []);
     }
 
-    private static string? FormulaBindingConflict(ExcelPackage? original, ExcelPackage current, uint editedSheetId,
+    internal static bool ApplyChangedCells(ExcelPackage workbook, uint sheetId, ExcelWorksheet sheet,
+        Dictionary<CellAddress, ExcelCellValue> edits)
+    {
+        var changed = sheet.Apply(edits);
+        if (changed.Count == 0)
+            return false;
+        workbook.MarkSheetChanged(sheetId);
+        workbook.PruneCalculationChain(sheetId, changed);
+        return true;
+    }
+
+    internal static string? FormulaBindingConflict(ExcelPackage? original, ExcelPackage current, uint editedSheetId,
         Dictionary<CellAddress, ExcelCellValue> pending)
     {
         IReadOnlyList<ExcelSheet>? originalSheets = null;
@@ -293,6 +307,7 @@ public static class ExcelWorkbook
         {
             if (result.Count == maxCells)
                 throw new ArgumentException($"The operation exceeds the {maxCells} cell limit.", nameof(edits));
+            ArgumentNullException.ThrowIfNull(edit);
             ArgumentNullException.ThrowIfNull(edit.Value);
             var address = CellAddress.Parse(edit.Address);
             budget.Charge(200L + (edit.Value.RawValue?.Length ?? 0) * 8L);

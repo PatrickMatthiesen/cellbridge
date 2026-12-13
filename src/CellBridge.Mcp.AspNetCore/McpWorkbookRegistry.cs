@@ -26,6 +26,9 @@ internal sealed class McpWorkbookRegistry(
 
     public int MaxOfficeReadItems => Math.Min(options.MaxReadCells, 1000);
 
+    public Task<bool> CanWriteAsync(McpWorkbookEntry entry, CancellationToken cancellationToken) =>
+        HasAccessAsync(entry, entry.Transport.Invocation!, DocumentAccess.Write, cancellationToken);
+
     public async Task<McpOpenDocument> OpenAsync(McpRequestIdentity identity, DocumentIdentity target,
         McpDocumentFormat format, CancellationToken cancellationToken)
     {
@@ -110,7 +113,7 @@ internal sealed class McpWorkbookRegistry(
                     await entry.Document!.RenewParticipationAsync(token);
                 }
 
-                var revision = entry.Revision;
+                var revision = format == McpDocumentFormat.Excel ? entry.Workbook!.GetValidatedRevision() : entry.Revision;
                 token.ThrowIfCancellationRequested();
                 entry.LastUsed = clock.GetUtcNow();
                 return new(entry.Handle, key.ResourceId, entry.TokenFor(revision));
@@ -259,27 +262,29 @@ internal sealed class McpWorkbookRegistry(
     private async Task EnsureAccessAsync(McpWorkbookEntry entry, McpWorkbookInvocation invocation,
         DocumentAccess access, CancellationToken cancellationToken)
     {
-        var target = new DocumentIdentity.Resource(entry.Key.ResourceId);
-        if ((await ResolveAsync(access))?.LifecycleGeneration == entry.LifecycleGeneration)
+        if (await HasAccessAsync(entry, invocation, access, cancellationToken))
             return;
 
         // Losing only write access does not invalidate a workbook the actor can still read.
         if (access == DocumentAccess.Read ||
-            (await ResolveAsync(DocumentAccess.Read))?.LifecycleGeneration != entry.LifecycleGeneration)
+            !await HasAccessAsync(entry, invocation, DocumentAccess.Read, cancellationToken))
             await CloseEntryAsync(entry);
         throw Unavailable(entry.Format);
+    }
 
-        async Task<CellBridgeResolvedDocument?> ResolveAsync(DocumentAccess required)
+    private async Task<bool> HasAccessAsync(McpWorkbookEntry entry, McpWorkbookInvocation invocation,
+        DocumentAccess access, CancellationToken cancellationToken)
+    {
+        try
         {
-            try
-            {
-                return await host.ResolveDocumentAsync(target, invocation.Actor, invocation.PublicOrigin,
-                    invocation.PathBase, required, cancellationToken);
-            }
-            catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Forbidden)
-            {
-                return null;
-            }
+            var target = new DocumentIdentity.Resource(entry.Key.ResourceId);
+            var document = await host.ResolveDocumentAsync(target, invocation.Actor, invocation.PublicOrigin,
+                invocation.PathBase, access, cancellationToken);
+            return document?.LifecycleGeneration == entry.LifecycleGeneration;
+        }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Forbidden)
+        {
+            return false;
         }
     }
 

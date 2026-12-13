@@ -218,6 +218,34 @@ and supply an `operationId` to `add_sheet`. Retry a sheet addition with the same
 operation ID, sheet name and workbook handle. Call `close_workbook` when you
 finish.
 
+### Typed Excel commands
+
+Pass `workbookHandle` and a `command` object to `execute_excel_command`.
+Start with `{"operation":"listSheets"}` to get sheet IDs and a `version`.
+Use `readRange` with `sheetId` and `range` to read cells within the host's
+`MaxReadCells` limit. Use the same fields with `clearRange` to clear cells
+at an exact version. Use `addSheet` with `sheetName` to add a worksheet.
+
+Use `setCells` for one atomic write across several sheets. Each entry in
+`sheets` contains a `sheetId` and its `edits`. Supply `type` and `rawValue`
+for every cell value. Use `null` for the raw value of a blank cell. This
+example writes a number and a string to two worksheets in the same commit.
+
+```json
+{
+  "workbookHandle": "<workbookHandle>",
+  "operationId": "update-forecast",
+  "command": {
+    "operation": "setCells",
+    "version": "<version>",
+    "sheets": [
+      { "sheetId": 1, "edits": [{ "address": "A1", "value": { "type": "number", "rawValue": "12" } }] },
+      { "sheetId": 2, "edits": [{ "address": "B2", "value": { "type": "string", "rawValue": "Reviewed" } }] }
+    ]
+  }
+}
+```
+
 ## Word document tools
 
 Call `open_word_document` with a `resourceId` or `path`. Keep the opaque
@@ -267,6 +295,39 @@ contain soft line breaks.
 `layoutFromSlideId` to select the layout of another slide. By default, the tool
 uses a registered blank layout when available, or the first registered layout.
 Call `close_presentation` when you finish.
+
+### Typed PowerPoint commands
+
+Pass `presentationHandle` and a `command` object to
+`execute_powerpoint_command`. Use `listSlides` to get the current `version`
+and a page of slide summaries. Each summary contains only `id` and the
+zero-based `position` in the presentation. Set `maxSlides` on the tool call
+to limit the page size. Pass the returned `nextIndex` as `startIndex` and the
+page's `version` in the command to continue at that version. Restart paging
+if the version changes.
+Use `readSlide` with `slideId` to get shape IDs, shape text and speaker notes.
+
+Use `setShapeText` with `slideId`, `shapeId` and `text`, or
+`setSlideNotes` with `slideId` and `text`. Use `addSlide` to append a blank
+slide, with optional `layoutFromSlideId`. Use `deleteSlide` with `slideId`.
+
+## Typed command versions and retries
+
+Each typed write requires the `command.version` from the typed tool on the
+same handle and an `operationId` on the tool call. Use a unique operation ID
+for each write on that handle. The `revision` from the individual tools can
+still be used with those tools. Typed reads may also carry a `version` to
+require an exact snapshot. A handle retains up to 32 typed versions. Both
+typed command tools cap the command and structured response at 256 KiB of JSON.
+
+After a conflict, read the current document and choose new targets before
+sending another write with a fresh version and operation ID. If the response
+is lost or the tool asks you to retry an unresolved write, send the same
+operation ID, version and command on the same handle. The server can retry the
+original save proposal and returns a previously confirmed result without
+repeating the edit. The handle can track up to 1,024 operation IDs. If the
+result gives recovery instructions after an unknown outcome, follow them
+and check whether the write took effect before editing again.
 
 ## Word and PowerPoint revisions and edits
 

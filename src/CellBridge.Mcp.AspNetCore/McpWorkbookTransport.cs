@@ -15,7 +15,7 @@ internal sealed class McpWorkbookTransport(CellBridgeInProcessHost host, Guid re
 {
     public bool SupportsConditionalReview => true;
 
-    public McpWorkbookInvocation? Invocation { private get; set; }
+    public McpWorkbookInvocation? Invocation { get; set; }
     public CellBridgeActor Actor => (Invocation ?? throw new CellBridgeProtocolException("FileUnauthorizedAccess")).Actor;
     private Guid _clientId;
     private long? _lastLeaseRequest;

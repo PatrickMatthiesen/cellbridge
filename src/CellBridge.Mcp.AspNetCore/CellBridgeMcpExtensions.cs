@@ -47,7 +47,8 @@ public static class CellBridgeMcpExtensions
         services.AddMcpServer()
             .WithHttpTransport()
             .WithTools<McpWorkbookTools>()
-            .WithTools<McpOfficeTools>();
+            .WithTools<McpOfficeTools>()
+            .WithTools<McpDocumentCommandTools>(McpDocumentCommandTools.SerializerOptions);
         services.AddOptions<HttpServerTransportOptions>().Configure<McpTransportSessions, TimeProvider>(
             (transport, sessions, timeProvider) =>
             {

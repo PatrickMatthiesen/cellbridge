@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="OfficeReviewHost/**/*.cs" />
+    <Compile Remove="NativeOpsSmokeHost/**/*.cs" />
   </ItemGroup>
 </Project>

@@ -59,3 +59,9 @@ jobs:
           $package = @(Get-ChildItem -LiteralPath $packages -Filter 'CellBridge.Cli.*.nupkg')
           if ($package.Count -ne 1) { throw 'Expected exactly one CLI package.' }
           python tests/CellBridge.Cli.Tests/smoke.py $package[0].FullName
+      - name: Verify native and Office operations with the installed CLI
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          dotnet restore tests/CellBridge.Cli.Tests/NativeOpsSmokeHost/NativeOpsSmokeHost.csproj
+          python tests/CellBridge.Cli.Tests/native_ops_smoke.py --dotnet "$(command -v dotnet)" "$RUNNER_TEMP"/cellbridge-cli-packages/CellBridge.Cli.*.nupkg
