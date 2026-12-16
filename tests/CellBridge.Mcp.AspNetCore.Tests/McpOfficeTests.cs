@@ -296,7 +296,6 @@ public sealed class McpOfficeTests
         Assert.Equal(baseRevision, Revision(second));
         await ErrorAsync(mcp, "list_word_revisions", new { documentHandle, startIndex = -1 });
         await ErrorAsync(mcp, "list_word_revisions", new { documentHandle, maxRevisions = 2 });
-        await ErrorAsync(otherSession, "list_word_revisions", new { documentHandle });
 
         const string accept = "accept_word_revision";
         const string reject = "reject_word_revision";
@@ -509,7 +508,6 @@ public sealed class McpOfficeTests
         var otherOpened = await SuccessAsync(otherSession, "open_word_document", new { resourceId = word.ResourceId });
         Assert.NotEqual(documentHandle, otherOpened.GetProperty("documentHandle").GetString());
         Assert.NotEqual(baseRevision, Revision(otherOpened));
-        await ErrorAsync(otherSession, "get_word_summary", new { documentHandle });
         var foreignRevision = await SuccessAsync(mcp, "append_word_paragraph",
             new { documentHandle, text = "Ignored", baseRevision = Revision(otherOpened), operationId = "foreign-revision" });
         AssertWriteStatus(foreignRevision, "BaseRevisionUnavailable");
@@ -532,8 +530,53 @@ public sealed class McpOfficeTests
         await AssertLazyAsync(host, presentation.ResourceId);
         var foreignAdd = await SuccessAsync(mcp, "add_slide", new { presentationHandle, baseRevision, operationId = "foreign-revision" });
         AssertWriteStatus(foreignAdd, "BaseRevisionUnavailable");
-        await mcp.EndAsync();
+        await SuccessAsync(mcp, "close_presentation", new { presentationHandle });
         await AssertReleasedAsync(host, presentation.ResourceId);
+        await mcp.EndAsync();
+    }
+
+    [Fact]
+    public async Task SameSubjectCanUseDocumentHandleAcrossDifferentMcpSessions()
+    {
+        await using var host = await McpTestHost.StartAsync();
+        var word = await host.CreateOfficeDocumentAsync(WordPath, WordPackage());
+        await host.SetPeerAccessAsync(word.ResourceId, DocumentAccess.Read);
+        using var owner = host.CreateHttp("owner");
+        using var peer = host.CreateHttp("peer");
+
+        var openSession = new McpHttpSession(owner);
+        await openSession.InitializeAsync();
+        var opened = await SuccessAsync(openSession, "open_word_document", new { path = WordPath });
+        var documentHandle = opened.GetProperty("documentHandle").GetString();
+        var baseRevision = Revision(opened);
+
+        // Ending the opening transport session (DELETE /mcp) does not evict the document handle.
+        await openSession.EndAsync();
+
+        var readSession = new McpHttpSession(owner);
+        await readSession.InitializeAsync();
+        var paragraphs = await SuccessAsync(readSession, "read_word_paragraphs", new { documentHandle, maxParagraphs = 10 });
+        Assert.Equal(baseRevision, Revision(paragraphs));
+        Assert.NotEmpty(paragraphs.GetProperty("paragraphs").EnumerateArray());
+        await readSession.EndAsync();
+
+        var peerSession = new McpHttpSession(peer);
+        await peerSession.InitializeAsync();
+        Assert.Contains("Word document unavailable.",
+            await ErrorAsync(peerSession, "read_word_paragraphs", new { documentHandle, maxParagraphs = 10 }));
+
+        var writeSession = new McpHttpSession(owner);
+        await writeSession.InitializeAsync();
+        var appended = await SuccessAsync(writeSession, "append_word_paragraph",
+            new { documentHandle, text = "Added from new session", baseRevision, operationId = "cross-session-append" });
+        AssertWriteStatus(appended, "Success");
+        await writeSession.EndAsync();
+
+        var closeSession = new McpHttpSession(owner);
+        await closeSession.InitializeAsync();
+        Assert.True((await SuccessAsync(closeSession, "close_word_document", new { documentHandle }))
+            .GetProperty("closed").GetBoolean());
+        await AssertReleasedAsync(host, word.ResourceId);
     }
 
     [Fact]
