@@ -3,7 +3,7 @@ using ModelContextProtocol.Server;
 
 namespace CellBridge.Mcp.AspNetCore;
 
-internal sealed class McpTransportSessions(CellBridgeMcpOptions options, McpWorkbookRegistry workbooks)
+internal sealed class McpTransportSessions(CellBridgeMcpOptions options)
 {
     public const string Header = "Mcp-Session-Id";
     private readonly object _gate = new();
@@ -62,7 +62,6 @@ internal sealed class McpTransportSessions(CellBridgeMcpOptions options, McpWork
                 _owners.Remove(sessionId);
                 Release(subject);
             }
-            await workbooks.EvictMcpSessionAsync(sessionId);
         }
     }
 

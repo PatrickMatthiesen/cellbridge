@@ -233,7 +233,8 @@ public sealed class McpLifecycleTests
             Assert.Single(control.Editors);
             Assert.Single(control.Coordination.SchemaOwners);
 
-            Assert.Contains("Workbook unavailable.", await ErrorAsync(otherSession, "close_workbook", new { workbookHandle }));
+            Assert.Contains("Workbook participation release could not be confirmed.",
+                await ErrorAsync(otherSession, "close_workbook", new { workbookHandle }));
             Assert.Contains("Workbook unavailable.", await ErrorAsync(mcp, "list_sheets", new { workbookHandle }));
             Assert.Contains("Workbook unavailable.", await ErrorAsync(mcp, "open_workbook", new { resourceId = first.ResourceId }));
             Assert.Contains("session limit was reached", await ErrorAsync(mcp, "open_workbook", new { resourceId = third.ResourceId }));

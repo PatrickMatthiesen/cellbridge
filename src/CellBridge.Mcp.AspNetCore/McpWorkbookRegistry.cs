@@ -141,10 +141,27 @@ internal sealed class McpWorkbookRegistry(
         lock (_gate)
         {
             ThrowIfStopping();
-            if (handle is not { Length: HandleBytes * 2 } || !_handles.TryGetValue(handle, out entry!) ||
-                entry.Format != format || entry.Key.SessionId != invocation.SessionId ||
-                entry.Key.Subject != invocation.Actor.Identity.Subject)
+            if (handle is not { Length: HandleBytes * 2 } || !_handles.TryGetValue(handle, out entry!))
+            {
+                logger.LogDebug("MCP {Format} handle lookup failed: unknown handle.", format);
                 throw Unavailable(format);
+            }
+            if (entry.Format != format)
+            {
+                logger.LogDebug("MCP {Format} handle lookup failed: handle belongs to {EntryFormat}.", format, entry.Format);
+                throw Unavailable(format);
+            }
+            if (entry.Key.Subject != invocation.Actor.Identity.Subject)
+            {
+                logger.LogWarning("MCP {Format} handle lookup rejected: subject mismatch for resource {ResourceId}.",
+                    format, entry.Key.ResourceId);
+                throw Unavailable(format);
+            }
+            if (entry.Key.SessionId != invocation.SessionId)
+            {
+                logger.LogDebug("MCP {Format} handle for resource {ResourceId} accessed from a different MCP session.",
+                    format, entry.Key.ResourceId);
+            }
         }
 
         // An expired session can still be closed promptly and never reaches a tool callback.
@@ -152,9 +169,14 @@ internal sealed class McpWorkbookRegistry(
         try
         {
             if (entry.Closing || entry.Removed || (entry.Closed && !closing))
+            {
+                logger.LogDebug("MCP {Format} handle for resource {ResourceId} is unavailable because the entry is closing or closed.",
+                    format, entry.Key.ResourceId);
                 throw Unavailable(format);
+            }
             if (entry.IsExpired(clock.GetUtcNow()) || invocation.IsExpired)
             {
+                logger.LogDebug("MCP {Format} handle for resource {ResourceId} expired.", format, entry.Key.ResourceId);
                 await CloseEntryAsync(entry);
                 throw Unavailable(format);
             }
@@ -188,20 +210,6 @@ internal sealed class McpWorkbookRegistry(
             entry.Transport.Invocation = null;
             entry.Gate.Release();
         }
-    }
-
-    public async Task EvictMcpSessionAsync(string sessionId)
-    {
-        McpWorkbookEntry[] entries;
-        lock (_gate)
-        {
-            if (_stopping)
-                return;
-            entries = _workbooks.Values.Where(entry => entry.Key.SessionId == sessionId).ToArray();
-            foreach (var entry in entries)
-                entry.Closing = true;
-        }
-        await CloseEntriesWhenIdleAsync(entries);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -310,8 +318,18 @@ internal sealed class McpWorkbookRegistry(
         try
         {
             var now = clock.GetUtcNow();
-            if (entry.Closed ? entry.RetryReleaseAt <= now : entry.IsExpired(now))
+            if (entry.Closed)
+            {
+                if (entry.RetryReleaseAt <= now)
+                    await CloseEntryAsync(entry, cancellationToken);
+            }
+            else if (entry.IsExpired(now))
+            {
+                var reason = entry.ExpiresAt <= now ? "bearer expiry" : "idle timeout";
+                logger.LogDebug("Evicting expired MCP {Format} handle for resource {ResourceId} ({Reason}).",
+                    entry.Format, entry.Key.ResourceId, reason);
                 await CloseEntryAsync(entry, cancellationToken);
+            }
         }
         finally { entry.Gate.Release(); }
     }

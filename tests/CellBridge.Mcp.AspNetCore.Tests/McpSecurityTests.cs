@@ -88,7 +88,7 @@ public sealed class McpSecurityTests
         await ErrorAsync(peerMcp, "list_sheets", new { workbookHandle });
         var anotherOwnerSession = new McpHttpSession(owner);
         await anotherOwnerSession.InitializeAsync();
-        await ErrorAsync(anotherOwnerSession, "list_sheets", new { workbookHandle });
+        await SuccessAsync(anotherOwnerSession, "list_sheets", new { workbookHandle });
         await SuccessAsync(mcp, "list_sheets", new { workbookHandle });
     }
 
