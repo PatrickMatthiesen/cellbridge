@@ -708,8 +708,10 @@ for (const [range, layout, destination] of [
     ['A1:A2', { rowHeights: { 3: 0 } }, 'A3'],
     ['A1:B1', { columnWidths: { 3: 0 } }, 'C1'],
     ['A1:C2', { columnWidths: { 2: 0 } }, 'B3'],
+    ['A1:A2', { rowHeights: { 3: 0 }, merges: [{ startRow: 3, startColumn: 1, endRow: 4, endColumn: 1 }] }, 'A3'],
 ]) {
-    test(`AutoSum rejects the whole operation when ${destination} is hidden`, async t => {
+    const merged = layout.merges ? ' at a merge anchor' : '';
+    test(`AutoSum rejects the whole operation when ${destination} is hidden${merged}`, async t => {
         const editor = await openWorkbook(t, view(1, [sheet('Sheet1', [cell('A1', '1'), cell('A2', '2')], { layout })]));
         editor.select(range);
         editor.element('auto-sum').click();
@@ -791,7 +793,7 @@ test('paste skips a read-only merge inside the range and saves both editable cel
     assert.equal(editor.element('cell-B1').getAttribute('aria-colspan'), '2');
 });
 
-test('paste selects the merge anchor for a covered endpoint and Delete stays within the paste', async t => {
+test('paste keeps a covered endpoint in the name box and Delete stays within the paste', async t => {
     const merge = { startRow: 1, startColumn: 2, endRow: 1, endColumn: 3 };
     const options = { readOnlyRanges: [merge], layout: { merges: [merge] } };
     const label = cell('B1', 'merged label', { readOnly: true });
@@ -802,7 +804,7 @@ test('paste selects the merge anchor for a covered endpoint and Delete stays wit
     const grid = editor.element('grid');
     editor.select('D1:A1');
     clipboardEvent(grid, 'paste', new Map([['text/plain', 'one\ttwo\tthree']]));
-    assert.equal(editor.element('address').value, 'A1:B1');
+    assert.equal(editor.element('address').value, 'A1:C1');
     assert.equal(grid.getAttribute('aria-activedescendant'), 'cell-A1');
     assert.equal(editor.element('cell-A1').textContent, 'one');
     editor.shortcut('Delete', {});
@@ -811,23 +813,116 @@ test('paste selects the merge anchor for a covered endpoint and Delete stays wit
     assert.deepEqual(editor.requests[1].body.changes, [{ sheet: 'Sheet1', address: 'A1', value: '' }]);
 });
 
-test('paste rejects a covered endpoint whose anchor would extend Delete above the pasted range', async t => {
+test('a reverse paste keeps Delete on the pasted row when the endpoint anchor is above it', async t => {
     const merge = { startRow: 1, startColumn: 3, endRow: 2, endColumn: 3 };
     const options = { readOnlyRanges: [merge], layout: { merges: [merge] } };
-    const outside = [cell('A1', 'keep A1'), cell('B1', 'keep B1'), cell('C1', 'merged label', { readOnly: true })];
-    const original = view(1, [sheet('Sheet1', [...outside, cell('B2', 'keep B2')], options)]);
-    const editor = await openWorkbook(t, original, original);
-    editor.select('A2');
-    clipboardEvent(editor.element('grid'), 'paste', new Map([['text/plain', 'one\ttwo\tthree']]));
-    assert.match(editor.notice(), /merged cell extends above or left of the pasted range/i);
-    assert.equal(editor.element('address').value, 'A2');
+    const outside = [
+        cell('A1', 'keep A1'), cell('B1', 'keep B1'),
+        cell('C1', 'merged label', { readOnly: true }), cell('D2', 'keep D2'),
+    ];
+    const original = view(1, [sheet('Sheet1', [...outside, cell('A2', 'old A2'), cell('B2', 'old B2')], options)]);
+    const pasted = view(2, [sheet('Sheet1', [...outside, cell('A2', 'one'), cell('B2', 'two')], options)]);
+    const cleared = view(3, [sheet('Sheet1', outside, options)]);
+    const editor = await openWorkbook(t, original, pasted, cleared);
+    const grid = editor.element('grid');
+    editor.select('D2:A2');
+    clipboardEvent(grid, 'paste', new Map([['text/plain', 'one\ttwo\tthree']]));
+    assert.equal(editor.notice(), 'Skipped 1 read-only cell.');
+    assert.equal(editor.element('address').value, 'A2:C2');
+    assert.equal(grid.getAttribute('aria-activedescendant'), 'cell-A2');
+    assert.equal(editor.element('selection').style.height, editor.element('cell-A2').style.height);
+    assert.equal(editor.element('cell-C1').getAttribute('aria-selected'), 'false');
+    assert.equal(editor.element('cell-D2').getAttribute('aria-selected'), 'false');
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests[1].body.changes, [
+        { sheet: 'Sheet1', address: 'A2', value: 'one' },
+        { sheet: 'Sheet1', address: 'B2', value: 'two' },
+    ]);
+    assert.equal(editor.element('address').value, 'A2:C2');
     editor.shortcut('Delete', {});
     editor.save();
     await setImmediate();
+    assert.deepEqual(editor.requests[2].body.changes, [
+        { sheet: 'Sheet1', address: 'A2', value: '' },
+        { sheet: 'Sheet1', address: 'B2', value: '' },
+    ]);
+    for (const { address, value } of outside)
+        assert.equal(editor.element('cell-' + address).textContent, value);
+    editor.shortcut('ArrowRight', { shiftKey: true });
+    assert.equal(editor.element('address').value, 'A2:D2');
+});
+
+test('a two-row paste selects and clears the whole rectangle around a read-only vertical merge', async t => {
+    const merge = { startRow: 1, startColumn: 3, endRow: 2, endColumn: 3 };
+    const options = { readOnlyRanges: [merge], layout: { merges: [merge] } };
+    const outside = [cell('C1', 'merged label', { readOnly: true }), cell('D2', 'keep D2'), cell('A3', 'keep A3')];
+    const editable = ['A1', 'B1', 'A2', 'B2'];
+    const original = view(1, [sheet('Sheet1', [...editable.map(address => cell(address, 'old ' + address)), ...outside], options)]);
+    const cleared = view(2, [sheet('Sheet1', outside, options)]);
+    const editor = await openWorkbook(t, original, cleared);
+    const grid = editor.element('grid');
+    clipboardEvent(grid, 'paste', new Map([['text/plain', 'one\ttwo\tthree\nfour\tfive\tsix']]));
+    assert.equal(editor.notice(), 'Skipped 2 read-only cells.');
+    assert.equal(editor.element('address').value, 'A1:C2');
+    const outline = editor.element('selection');
+    assert.equal(outline.hidden, false);
+    assert.equal(outline.style.width, 3 * parseFloat(editor.element('cell-A1').style.width) + 'px');
+    assert.equal(outline.style.height, editor.element('cell-C1').style.height);
+    for (const address of [...editable, 'C1'])
+        assert.equal(editor.element('cell-' + address).getAttribute('aria-selected'), 'true');
+    for (const address of ['D2', 'A3'])
+        assert.equal(editor.element('cell-' + address).getAttribute('aria-selected'), 'false');
+    editor.shortcut('Delete', {});
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests[1].body.changes, editable.map(address => ({ sheet: 'Sheet1', address, value: '' })));
+    assert.equal(editor.element('address').value, 'A1:C2');
+    assert.equal(editor.element('cell-C1').textContent, 'merged label');
+});
+
+test('a one-row paste keeps the highlight within the row and skips protected destinations', async t => {
+    const merge = { startRow: 1, startColumn: 3, endRow: 2, endColumn: 3 };
+    const protectedCells = [cell('B1', 'protected', { readOnly: true }), cell('C1', 'merged label', { readOnly: true })];
+    const outside = [cell('A2', 'keep A2'), cell('B2', 'keep B2')];
+    const options = { readOnlyRanges: [merge], layout: { merges: [merge] } };
+    const original = view(1, [sheet('Sheet1', [cell('A1', 'old A1'), ...protectedCells, ...outside], options)]);
+    const cleared = view(2, [sheet('Sheet1', [...protectedCells, ...outside], options)]);
+    const editor = await openWorkbook(t, original, cleared);
+    editor.select('A1:C1');
+    assert.equal(editor.element('cell-C1').getAttribute('aria-selected'), 'true');
+    clipboardEvent(editor.element('grid'), 'paste', new Map([['text/plain', 'one\ttwo\tthree']]));
+    assert.equal(editor.notice(), 'Skipped 2 read-only cells.');
+    assert.equal(editor.element('address').value, 'A1:C1');
+    assert.equal(editor.element('selection').style.height, editor.element('cell-A1').style.height);
+    assert.equal(editor.element('cell-B1').getAttribute('aria-selected'), 'true');
+    assert.equal(editor.element('cell-C1').getAttribute('aria-selected'), 'false');
+    assert.equal(editor.element('cell-A2').getAttribute('aria-selected'), 'false');
+    editor.shortcut('Delete', {});
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests[1].body.changes, [{ sheet: 'Sheet1', address: 'A1', value: '' }]);
+    editor.select('C1');
+    assert.equal(editor.element('selection').style.height, editor.element('cell-C1').style.height);
+    assert.equal(editor.element('cell-C1').getAttribute('aria-selected'), 'true');
+});
+
+test('paste rejects a covered origin assembled from opposite selection corners', async t => {
+    const merge = { startRow: 1, startColumn: 1, endRow: 2, endColumn: 1 };
+    const options = { readOnlyRanges: [merge], layout: { merges: [merge] } };
+    const original = view(1, [sheet('Sheet1', [
+        cell('A1', 'merged label', { readOnly: true }), cell('B2', 'keep B2'), cell('C2', 'keep C2'),
+    ], options)]);
+    const editor = await openWorkbook(t, original);
+    editor.select('D2:A3');
+    clipboardEvent(editor.element('grid'), 'paste', new Map([['text/plain', 'one\ttwo\tthree']]));
+    assert.match(editor.notice(), /merged cell extends above or left of the pasted range/i);
+    editor.save();
+    await setImmediate();
     assert.deepEqual(editor.methods(), ['GET']);
-    assert.equal(editor.element('cell-A1').textContent, 'keep A1');
-    assert.equal(editor.element('cell-B1').textContent, 'keep B1');
+    assert.equal(editor.element('cell-A1').textContent, 'merged label');
     assert.equal(editor.element('cell-B2').textContent, 'keep B2');
+    assert.equal(editor.element('cell-C2').textContent, 'keep C2');
 });
 
 test('paste rejects a hidden column even when a read-only merge covers it', async t => {

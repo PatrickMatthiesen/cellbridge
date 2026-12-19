@@ -171,7 +171,9 @@
         position.row >= anchor.row && position.row <= bottom &&
         position.column >= anchor.column && position.column <= right);
     const anchorAt = position => mergeAt(position)?.anchor ?? position;
-    const hasVisibleSelection = () => Boolean(currentSheet && cellVisible(active) && cellVisible(end));
+    const positionVisible = ({ row, column }) => heightOf(row) > 0 && widthOf(column) > 0;
+    const selectionEndVisible = () => end.exact ? positionVisible(end) : cellVisible(end);
+    const hasVisibleSelection = () => Boolean(currentSheet && cellVisible(active) && selectionEndVisible());
     const bounds = () => ({
         top: Math.min(active.row, end.row),
         bottom: Math.max(active.row, end.row),
@@ -196,6 +198,10 @@
     }
 
     function reconcileSelection() {
+        if (end.exact) {
+            if (positionVisible(active) && hasVisibleSelection()) return;
+            end = active;
+        }
         active = anchorAt(active);
         end = anchorAt(end);
         if (hasVisibleSelection()) return;
@@ -517,12 +523,21 @@
         cell.setAttribute('aria-selected', selected);
     }
 
+    function cellInRange(cell, row, column, { top, bottom, left, right, exact }) {
+        if (row < top || row > bottom || column < left || column > right) return false;
+        if (!exact) return true;
+        const rowSpan = Number(cell.getAttribute('aria-rowspan')) || 1;
+        const columnSpan = Number(cell.getAttribute('aria-colspan')) || 1;
+        return row + rowSpan - 1 <= bottom && column + columnSpan - 1 <= right;
+    }
+
     function outsideSpan(first, last, otherFirst, otherLast, update) {
         for (let index = first; index <= Math.min(last, otherFirst - 1); index++) update(index);
         for (let index = Math.max(first, otherLast + 1); index <= last; index++) update(index);
     }
 
-    function paintRangeDifference({ top, bottom, left, right }, other, selected) {
+    function paintRangeDifference(range, other, selected) {
+        const { top, bottom, left, right } = range;
         const { top: otherTop, bottom: otherBottom, left: otherLeft, right: otherRight } =
             other ?? { top: Infinity, bottom: Infinity, left: Infinity, right: Infinity };
         outsideSpan(left, right, otherLeft, otherRight, column => columnHeaders[column].classList.toggle('selected', selected));
@@ -531,8 +546,7 @@
             const otherIncludesRow = row >= otherTop && row <= otherBottom;
             if (!otherIncludesRow) rendered.header?.classList.toggle('selected', selected);
             for (const [column, cell] of rendered.cells) {
-                if (column < left || column > right ||
-                    (otherIncludesRow && column >= otherLeft && column <= otherRight)) continue;
+                if (!cellInRange(cell, row, column, range) || (other && cellInRange(cell, row, column, other))) continue;
                 setCellSelected(cell, selected);
             }
         }
@@ -542,15 +556,18 @@
         selection.hidden = !hasVisibleSelection();
         let { top, bottom, left, right } = bounds();
         const activeMerge = mergeAt(active);
-        for (const merge of [activeMerge, mergeAt(end)]) {
-            if (!merge) continue;
-            bottom = Math.max(bottom, merge.bottom);
-            right = Math.max(right, merge.right);
+        const exact = end.exact === true;
+        if (!exact) {
+            for (const merge of [activeMerge, mergeAt(end)]) {
+                if (!merge) continue;
+                bottom = Math.max(bottom, merge.bottom);
+                right = Math.max(right, merge.right);
+            }
         }
         const changed = !paintedRange || paintedRange.top !== top || paintedRange.bottom !== bottom ||
-            paintedRange.left !== left || paintedRange.right !== right;
+            paintedRange.left !== left || paintedRange.right !== right || paintedRange.exact !== exact;
         if (changed) {
-            const range = { top, bottom, left, right };
+            const range = { top, bottom, left, right, exact };
             if (paintedRange) paintRangeDifference(paintedRange, range, false);
             paintRangeDifference(range, paintedRange, true);
             paintedRange = range;
@@ -705,8 +722,7 @@
         const bottomEdge = bottom !== row && appearanceAt(address({ row: bottom, column }), bottom, column)?.bottom;
         if (rightEdge) cell.style.borderRight = rightEdge;
         if (bottomEdge) cell.style.borderBottom = bottomEdge;
-        const range = paintedRange;
-        setCellSelected(cell, row >= range.top && row <= range.bottom && column >= range.left && column <= range.right);
+        setCellSelected(cell, cellInRange(cell, row, column, paintedRange));
         cell.classList.toggle('active', row === paintedActive.row && column === paintedActive.column);
         cell.classList.toggle('match', matches.has(row * columnCount + column));
         return cell;
@@ -1639,7 +1655,7 @@
             if (!finishEdit()) return;
             setNotice();
             // Keep explicitly entered hidden coordinates available for row and column sizing.
-            const namedPosition = position => heightOf(position.row) && widthOf(position.column) ? anchorAt(position) : position;
+            const namedPosition = position => positionVisible(position) ? anchorAt(position) : position;
             active = namedPosition(cells[0]);
             end = namedPosition(cells.at(-1));
             showSelection(active);
@@ -1811,7 +1827,7 @@
             return;
         }
         const extend = (shift || extending) && key !== 'Enter';
-        const endpoint = extend && cellVisible(end) ? end : active;
+        const endpoint = extend && selectionEndVisible() ? end : active;
         const from = endpoint === active ? start : nearestVisiblePosition(endpoint);
         if (key === 'Home' || key === 'End') {
             const last = key === 'End';
@@ -1830,8 +1846,8 @@
         }
         const [rowDelta, columnDelta] = key === 'Enter' ? [shift ? -1 : 1, 0] : arrows[key];
         const merge = mergeAt(from);
-        const row = rowDelta > 0 ? merge?.bottom ?? from.row : from.row;
-        const column = columnDelta > 0 ? merge?.right ?? from.column : from.column;
+        const row = merge && rowDelta ? (rowDelta > 0 ? merge.bottom : merge.anchor.row) : from.row;
+        const column = merge && columnDelta ? (columnDelta > 0 ? merge.right : merge.anchor.column) : from.column;
         select({
             row: axisStep(rowOffsets, row, rowDelta) ?? from.row,
             column: axisStep(columnOffsets, column, columnDelta) ?? from.column
@@ -1855,14 +1871,12 @@
             setNotice('The pasted range must fit within ' + gridRange + '.');
             return;
         }
-        if (!hasVisibleSelection() || !cellVisible(first, null) || !cellVisible(last, null)) {
+        if (!hasVisibleSelection() || !positionVisible(first) || !positionVisible(last)) {
             setNotice('Paste needs a visible destination range. Nothing was pasted.');
             return;
         }
-        const firstAnchor = anchorAt(first);
-        const lastAnchor = anchorAt(last);
-        // Keep Delete's selection bounds inside the pasted rectangle.
-        if (firstAnchor.row < top || firstAnchor.column < left || lastAnchor.row < top || lastAnchor.column < left) {
+        // The active cell must be rendered inside the pasted rectangle.
+        if (!cellVisible(first)) {
             setNotice('A merged cell extends above or left of the pasted range. Nothing was pasted.');
             return;
         }
@@ -1872,8 +1886,8 @@
         }
         const result = { skipped: 0 };
         if (!record(pasteChanges(top, left, matrix, width, copied, result))) return;
-        active = firstAnchor;
-        end = lastAnchor;
+        active = first;
+        end = { ...last, exact: true };
         showSelection();
         reportSkipped(result.skipped);
     }
@@ -1887,7 +1901,7 @@
             for (const [columnOffset, text] of row.entries()) {
                 const position = { row: top + rowOffset, column: left + columnOffset };
                 const cellAddress = address(position);
-                if (!cellVisible(position, null)) {
+                if (!positionVisible(position)) {
                     setNotice('Paste needs a visible destination range. Check ' + cellAddress + '. Nothing was pasted.');
                     yield null;
                     return;
@@ -2088,7 +2102,7 @@
                 return;
             }
             const cellAddress = address(target);
-            if (!cellVisible(target)) {
+            if (!positionVisible(target) || !cellVisible(target)) {
                 setNotice('AutoSum needs a visible destination. Check ' + cellAddress + '.');
                 return;
             }
