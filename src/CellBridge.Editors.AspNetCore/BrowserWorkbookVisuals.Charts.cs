@@ -101,9 +101,9 @@ internal static partial class BrowserWorkbookVisuals
             var cell = cells.GetValueOrDefault(address);
             if (cell?.CellFormula is { } formula)
             {
-                var (supported, result) = calculator.Value.Calculate(sheetId, address, formula.Text);
-                if (supported)
-                    return result?.Type switch
+                var (_, result) = calculator.Value.Calculate(sheetId, address, formula.Text);
+                if (result is not null)
+                    return result.Type switch
                     {
                         ExcelCellType.String => (result.RawValue, S.CellValues.String),
                         ExcelCellType.Number => (BrowserFormula.Display(result), S.CellValues.Number),
@@ -111,6 +111,8 @@ internal static partial class BrowserWorkbookVisuals
                         ExcelCellType.Error => (result.RawValue, S.CellValues.Error),
                         _ => (null, null)
                     };
+                if (workbook.CalculationIncomplete)
+                    return (null, null);
             }
             return ReadChartCell(cell, shared);
         }

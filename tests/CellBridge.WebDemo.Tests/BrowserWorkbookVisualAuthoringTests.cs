@@ -93,6 +93,41 @@ public sealed class BrowserWorkbookVisualAuthoringTests
         Assert.Equal(["Sales", "Jan"], chart.Descendants<C.StringPoint>().Select(point => point.NumericValue!.Text));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UsesSavedChartPointsForUnresolvedFormulasOnlyWhenCalculationIsComplete(bool calculationCompleted)
+    {
+        var data = new SheetData(
+            new Row(TextCell("E1", "Region"), TextCell("F1", "Double")) { RowIndex = 1 },
+            new Row(new Cell(new CellFormula("MEDIAN(10,12,14)"), new CellValue("12")) { CellReference = "D2" },
+                TextCell("E2", "North"),
+                new Cell(new CellFormula("D2*2"), new CellValue("24")) { CellReference = "F2" }) { RowIndex = 2 },
+            new Row(NumberCell("D3", "42"), TextCell("E3", "South"),
+                new Cell(new CellFormula("D3*2"), new CellValue("99")) { CellReference = "F3" }) { RowIndex = 3 });
+        using var source = CreateWorkbook(data: data, calculationCompleted: calculationCompleted);
+        using var saved = BrowserWorkbook.Author(source, new("addChart", SheetName, "E1:F3", Type: "column"));
+
+        using var native = SpreadsheetDocument.Open(saved, false);
+        var chart = Assert.Single(native.WorkbookPart!.WorksheetParts.Single().DrawingsPart!.ChartParts).ChartSpace!;
+        var points = chart.Descendants<C.NumericPoint>().Select(point => (point.Index!.Value, point.NumericValue!.Text));
+        Assert.Equal(calculationCompleted ? [(0u, "24"), (1u, "84")] : [(1u, "84")], points);
+    }
+
+    [Fact]
+    public void RejectsCalculatedChartErrorsWithSavedNumbers()
+    {
+        var data = new SheetData(
+            new Row(TextCell("A1", "Month"), TextCell("B1", "Sales")) { RowIndex = 1 },
+            new Row(TextCell("A2", "Jan"),
+                new Cell(new CellFormula("5/0"), new CellValue("5")) { CellReference = "B2" }) { RowIndex = 2 });
+        using var source = CreateWorkbook(data: data, calculationCompleted: true);
+
+        var error = Assert.Throws<InvalidDataException>(() =>
+            BrowserWorkbook.Author(source, new("addChart", SheetName, "A1:B2", Type: "column")));
+        Assert.Equal("Chart values must contain numbers or blanks.", error.Message);
+    }
+
     [Fact]
     public void DeletesOnlyTheNamedChartAndKeepsOtherChartRelationships()
     {
@@ -191,7 +226,7 @@ public sealed class BrowserWorkbookVisualAuthoringTests
     private static void AssertValid(SpreadsheetDocument document) =>
         Assert.Empty(new OpenXmlValidator().Validate(document).Select(error => $"{error.Path?.XPath}: {error.Description}"));
 
-    private static MemoryStream CreateWorkbook(bool withShape = false, SheetData? data = null)
+    private static MemoryStream CreateWorkbook(bool withShape = false, SheetData? data = null, bool? calculationCompleted = null)
     {
         var output = new MemoryStream();
         using (var document = SpreadsheetDocument.Create(output, SpreadsheetDocumentType.Workbook))
@@ -222,6 +257,8 @@ public sealed class BrowserWorkbookVisualAuthoringTests
                 sheet.Worksheet.Append(new Drawing { Id = sheet.GetIdOfPart(part) });
             }
             book.Workbook = new Workbook(new Sheets(new Sheet { Name = SheetName, SheetId = 1, Id = book.GetIdOfPart(sheet) }));
+            if (calculationCompleted is { } completed)
+                book.Workbook.CalculationProperties = new CalculationProperties { CalculationCompleted = completed };
         }
         output.Position = 0;
         return output;
