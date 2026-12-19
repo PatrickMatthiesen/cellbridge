@@ -171,12 +171,38 @@
         position.row >= anchor.row && position.row <= bottom &&
         position.column >= anchor.column && position.column <= right);
     const anchorAt = position => mergeAt(position)?.anchor ?? position;
+    const hasVisibleSelection = () => Boolean(currentSheet && cellVisible(active));
     const bounds = () => ({
         top: Math.min(active.row, end.row),
         bottom: Math.max(active.row, end.row),
         left: Math.min(active.column, end.column),
         right: Math.max(active.column, end.column)
     });
+
+    function cellVisible(position, merge = mergeAt(position)) {
+        const { row, column } = position;
+        if (merge && (row !== merge.anchor.row || column !== merge.anchor.column)) return false;
+        return topOf((merge?.bottom ?? row) + 1) > topOf(row) &&
+            leftOf((merge?.right ?? column) + 1) > leftOf(column);
+    }
+
+    function nearestVisiblePosition({ row, column }) {
+        const nearest = (offsets, index) => offsets[index + 1] > offsets[index] ? index
+            : axisStep(offsets, index, 1) ?? axisStep(offsets, index, -1);
+        const visibleRow = nearest(rowOffsets, row);
+        const visibleColumn = nearest(columnOffsets, column);
+        if (visibleRow === null || visibleColumn === null) return null;
+        return { row: visibleRow, column: visibleColumn };
+    }
+
+    function reconcileSelection() {
+        active = anchorAt(active);
+        end = anchorAt(end);
+        if (!hasVisibleSelection()) {
+            const position = nearestVisiblePosition(active);
+            active = end = position ? anchorAt(position) : active;
+        } else if (!cellVisible(end)) end = active;
+    }
 
     function offsets(count, start, dimensions, fallback, toPixels) {
         const values = [start];
@@ -241,8 +267,11 @@
         element('zoom-out').disabled = zoom <= 70;
         sizeSheet();
         if (currentSheet) {
+            reconcileSelection();
+            indexMatches();
             renderSelection(true);
             reveal(active, true);
+            updateValueBar();
         }
     }
 
@@ -511,6 +540,7 @@
     }
 
     function renderSelection(force = false) {
+        selection.hidden = !hasVisibleSelection();
         let { top, bottom, left, right } = bounds();
         const activeMerge = mergeAt(active);
         for (const merge of [activeMerge, mergeAt(end)]) {
@@ -574,7 +604,7 @@
             const { anchor, bottom, right } = merge;
             const { row, column } = anchor;
             if (row > lastRow || bottom < firstRow || column > lastColumn || right < firstColumn ||
-                topOf(bottom + 1) === topOf(row) || leftOf(right + 1) === leftOf(column)) continue;
+                !cellVisible(anchor, merge)) continue;
             if (!visibleRows.has(row)) visibleRows.set(row, []);
             visibleRows.get(row).push(merge);
         }
@@ -1003,13 +1033,15 @@
 
     function updateSummary(range) {
         const { top, bottom, left, right } = range;
-        element('summary').textContent = !currentSheet || (top === bottom && left === right) ? '' : workbookSummary(selectedValues(range));
+        element('summary').textContent = !hasVisibleSelection() || (top === bottom && left === right)
+            ? '' : workbookSummary(selectedValues(range));
     }
 
     function updateFormatControls() {
-        const format = currentSheet ? entryAt(currentSheet, address(active)).format : defaultFormat;
+        const visible = hasVisibleSelection();
+        const format = visible ? entryAt(currentSheet, address(active)).format : defaultFormat;
         const selection = { ...format };
-        let disabled = readOnlySheet(currentSheet);
+        let disabled = !visible || readOnlySheet(currentSheet);
         let custom = false;
         let hasFill = false;
         let hasNoFill = false;
@@ -1021,7 +1053,7 @@
                 if (selection[property] !== entry[property]) selection[property] = 'mixed';
             }
         }
-        if (currentSheet) {
+        if (visible) {
             const range = bounds();
             const { top, bottom, left, right } = range;
             const { cells, rowFormats, columnFormats } = currentSheet;
@@ -1096,16 +1128,17 @@
         const first = address({ row: top, column: left });
         const last = address({ row: bottom, column: right });
         const cellAddress = address(active);
-        const entry = entryAt(currentSheet, cellAddress);
-        const readOnly = readOnlyCell(currentSheet, cellAddress);
+        const visible = hasVisibleSelection();
+        const entry = visible ? entryAt(currentSheet, cellAddress) : { value: '', formula: false };
+        const readOnly = !visible || readOnlyCell(currentSheet, cellAddress);
         const validation = readOnly ? undefined : validationAt(currentSheet, cellAddress);
         if (document.activeElement !== nameBox) nameBox.value = first === last ? first : first + ':' + last;
         if (edit?.input !== valueBar) valueBar.value = edit?.input.value ?? entry.value;
-        valueBar.setAttribute('aria-label', 'Formula or value for ' + cellAddress);
+        valueBar.setAttribute('aria-label', visible ? 'Formula or value for ' + cellAddress : 'Formula or value');
         valueBar.readOnly = edit?.input === editor || readOnly;
         valueBar.inputMode = validation?.minimum >= 0 ? 'numeric' : 'text';
         const cellState = element('cell-state');
-        cellState.textContent = readOnly ? 'Read-only cell' : validation?.prompt ?? (validation?.choices
+        cellState.textContent = !visible ? 'No visible cell selected.' : readOnly ? 'Read-only cell' : validation?.prompt ?? (validation?.choices
             ? 'Choose a value from the list.'
             : validation ? 'Enter a whole number between ' + validation.minimum + ' and ' + validation.maximum + '.'
                 : (edit?.formula ?? entry.formula) ? 'Formula' : '');
@@ -1114,7 +1147,8 @@
             else input.removeAttribute('aria-describedby');
         }
         updateCellChoices(validation, cellAddress, entry.value);
-        autoSumButton.disabled = readOnlySheet(currentSheet) || currentSheet.layout?.validatedInputsOnly === true;
+        extendButton.disabled = !visible;
+        autoSumButton.disabled = !visible || readOnlySheet(currentSheet) || currentSheet.layout?.validatedInputsOnly === true;
         sortAscending.disabled = sortDescending.disabled = autoSumButton.disabled || top === bottom;
         fillDown.disabled = autoSumButton.disabled || top === bottom;
         fillRight.disabled = autoSumButton.disabled || left === right;
@@ -1186,11 +1220,16 @@
     }
 
     function select(position, extend = false, scroll = true) {
-        setExtending(false);
         position = anchorAt(position);
+        if (!cellVisible(position)) return;
         end = position;
-        if (!extend) active = position;
-        if (scroll) reveal(position);
+        if (!extend || !hasVisibleSelection()) active = position;
+        showSelection(scroll ? position : null);
+    }
+
+    function showSelection(position) {
+        setExtending(false);
+        if (position) reveal(position);
         renderSelection();
         updateActiveDescendant();
         updateValueBar();
@@ -1228,15 +1267,16 @@
             findBar.hidden = true;
             findButton.setAttribute('aria-expanded', 'false');
         }
-        indexMatches();
         grid.setAttribute('aria-label', currentSheet ? 'Worksheet ' + currentSheet.name : 'Worksheet');
         grid.setAttribute('aria-readonly', readOnlySheet(currentSheet));
         sizeSheet();
-        active = anchorAt(active);
-        end = anchorAt(end);
+        const previous = active;
+        if (currentSheet) reconcileSelection();
+        indexMatches();
         renderTabs();
         renderSelection(true);
-        renderGrid(true);
+        if (active !== previous && hasVisibleSelection()) reveal(active, true);
+        else renderGrid(true);
         updateValueBar();
     }
 
@@ -1442,7 +1482,7 @@
     }
 
     function record(values) {
-        if (structureDialog.open) return false;
+        if (structureDialog.open || (!edit && !hasVisibleSelection())) return false;
         const changes = [];
         for (const change of values) {
             if (!change) return false;
@@ -1513,7 +1553,7 @@
     }
 
     function beginEdit(input, replacement) {
-        if (structureDialog.open) return false;
+        if (structureDialog.open || !hasVisibleSelection()) return false;
         const cellAddress = address(active);
         if (readOnlyCell(currentSheet, cellAddress)) return false;
         const original = { ...entryAt(currentSheet, cellAddress) };
@@ -1599,9 +1639,11 @@
             }
             if (!finishEdit()) return;
             setNotice();
-            active = anchorAt(cells[0]);
-            select(cells.at(-1), true, false);
-            reveal(active);
+            // Keep explicitly entered hidden coordinates available for row and column sizing.
+            const namedPosition = position => heightOf(position.row) && widthOf(position.column) ? anchorAt(position) : position;
+            active = namedPosition(cells[0]);
+            end = namedPosition(cells.at(-1));
+            showSelection(active);
         }
         grid.focus({ preventScroll: true });
     });
@@ -1745,10 +1787,17 @@
     };
 
     function navigate(key, shift, wholeSheet = false) {
+        // A rendered merge can start in a hidden row or column. Move along its first visible row and column.
+        const start = nearestVisiblePosition(active);
+        if (!start) return;
+        if (!hasVisibleSelection()) {
+            select(start);
+            return;
+        }
         if (key === 'Tab') {
             const step = shift ? -1 : 1;
             const currentMerge = mergeAt(active);
-            for (let cell = positionIndex(active) + step; cell >= 0 && cell < rowCount * columnCount; cell += step) {
+            for (let cell = positionIndex(start) + step; cell >= 0 && cell < rowCount * columnCount; cell += step) {
                 const row = Math.floor(cell / columnCount);
                 const column = cell % columnCount;
                 if (!heightOf(row)) {
@@ -1763,7 +1812,8 @@
             return;
         }
         const extend = (shift || extending) && key !== 'Enter';
-        const from = extend ? end : active;
+        const endpoint = extend && cellVisible(end) ? end : active;
+        const from = endpoint === active ? start : nearestVisiblePosition(endpoint);
         if (key === 'Home' || key === 'End') {
             const last = key === 'End';
             select({
@@ -2128,7 +2178,7 @@
             if (pattern.test(entryAt(currentSheet, key).value) || pattern.test(display.raw) ||
                 pattern.test(formattedValue(display, currentSheet.date1904))) {
                 const position = parseAddress(key);
-                if (position) found.push(positionIndex(position));
+                if (position && cellVisible(position)) found.push(positionIndex(position));
             }
         }
         updateMatchHighlights(found.sort((a, b) => a - b));
@@ -2142,7 +2192,7 @@
             : ordinal ? ordinal + ' of ' + matches.size : matches.size + ' found';
         toggleReplace.disabled = readOnlySheet(currentSheet);
         if (toggleReplace.disabled) showReplace(false);
-        replaceAll.disabled = !matches.size || toggleReplace.disabled;
+        replaceAll.disabled = !matches.size || toggleReplace.disabled || !hasVisibleSelection();
         const key = address(active);
         replaceButton.disabled = replaceAll.disabled || !ordinal || readOnlyCell(currentSheet, key) || entryAt(currentSheet, key).formula;
     }
@@ -2238,7 +2288,7 @@
             }
             return;
         }
-        if (key === 'Enter' && !shiftKey && !extending && active.row === end.row && active.column === end.column) {
+        if (key === 'Enter' && !shiftKey && !extending && hasVisibleSelection() && active.row === end.row && active.column === end.column) {
             const link = currentSheet.internalLinks.get(address(active));
             if (link) {
                 event.preventDefault();
@@ -2246,7 +2296,7 @@
                 return;
             }
         }
-        if (key === 'Tab' && leaveGrid) {
+        if (key === 'Tab' && (leaveGrid || (!hasVisibleSelection() && !nearestVisiblePosition(active)))) {
             leaveGrid = false;
             return;
         }
@@ -2271,7 +2321,8 @@
     });
 
     function* clearChanges(result) {
-        for (const { key } of populatedPositions(bounds())) {
+        for (const { key, row, column } of populatedPositions(bounds())) {
+            if (!cellVisible({ row, column })) continue;
             if (readOnlyCell(currentSheet, key)) {
                 result.skipped++;
                 continue;
@@ -2348,8 +2399,10 @@
             (text === copiedRange.text || text.replaceAll('\r\n', '\n') === copiedRange.text.replaceAll('\r\n', '\n'));
         const copied = sameCopy ? copiedRange : undefined;
         if (applyRange(top, left, matrix, copied)) {
-            active = { row: top, column: left };
-            select({ row: top + matrix.length - 1, column: left + Math.max(...matrix.map(row => row.length)) - 1 }, true, false);
+            const first = anchorAt({ row: top, column: left });
+            if (cellVisible(first)) active = first;
+            end = anchorAt({ row: top + matrix.length - 1, column: left + Math.max(...matrix.map(row => row.length)) - 1 });
+            showSelection();
         }
     });
 
@@ -2869,6 +2922,7 @@
         structureHelp.textContent = descriptions[kind];
         structureApply.textContent = structureCommand.selectedOptions[0].textContent;
         structureApply.disabled = applyingStructure || structureStale || !canAuthorStructure() ||
+            (!hasVisibleSelection() && kind !== 'rowHeight' && kind !== 'columnWidth') ||
             (kind === 'resizeTable' && !tableRange) ||
             (kind === 'renameTableHeader' && (!singleTableCell || first.row !== tableRange.first.row)) ||
             (kind === 'toggleTableTotals' && !singleTableCell) ||

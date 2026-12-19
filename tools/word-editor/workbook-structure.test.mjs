@@ -60,6 +60,9 @@ async function openWorkbook(t, initial, ...responses) {
     };
     return {
         element, document, dialog, requests, change,
+        key(key, modifiers = {}) {
+            grid.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...modifiers }));
+        },
         select(range) {
             const name = element('address');
             name.focus();
@@ -85,6 +88,91 @@ async function openWorkbook(t, initial, ...responses) {
         submit() { element('structure-form').requestSubmit(element('structure-apply')); },
     };
 }
+
+for (const [command, dimensions, nextCell] of [
+    ['rowHeight', 'rowHeights', 'A2'],
+    ['columnWidth', 'columnWidths', 'B1'],
+]) {
+    test(`Delete and Save after hiding with ${command} clear only the visible cell`, async t => {
+        const initial = view();
+        initial.sheets[0].cells.push({ ...cells('Visible')[0], address: nextCell });
+        const hidden = view(2);
+        hidden.sheets[0].layout[dimensions] = { 1: 0 };
+        hidden.sheets[0].cells = initial.sheets[0].cells;
+        const saved = view(3);
+        saved.sheets[0].layout[dimensions] = { 1: 0 };
+        const workbook = await openWorkbook(t, initial, hidden, saved);
+        workbook.open(command);
+        workbook.input('size', '0');
+        workbook.submit();
+        await setImmediate();
+        const grid = workbook.element('grid');
+        assert.equal(workbook.document.activeElement, grid);
+        assert.equal(workbook.element('cell-A1'), null);
+        const selected = workbook.element('address').value;
+        const descendant = grid.getAttribute('aria-activedescendant');
+
+        workbook.key('Delete');
+        workbook.key('s', { ctrlKey: true });
+        await setImmediate();
+        assert.deepEqual(workbook.requests[2]?.body.changes, [{ sheet: sheetName, address: nextCell, value: '' }]);
+        assert.equal(selected, nextCell);
+        assert.equal(descendant, 'cell-' + nextCell);
+        assert.equal(workbook.element('cell-' + nextCell).textContent, '');
+    });
+
+    test(`initial load skips a hidden cell and its ${command} can still be restored`, async t => {
+        const hidden = view();
+        hidden.sheets[0].layout[dimensions] = { 1: 0 };
+        const workbook = await openWorkbook(t, hidden, view(2));
+        assert.equal(workbook.element('address').value, nextCell);
+        workbook.select('A1');
+        assert.equal(workbook.element('value').readOnly, true);
+        workbook.key('Delete');
+        workbook.key('s', { ctrlKey: true });
+        await setImmediate();
+        assert.equal(workbook.requests.length, 1);
+        workbook.open(command);
+        workbook.input('size', '15');
+        workbook.submit();
+        await setImmediate();
+        assert.deepEqual(workbook.requests[1].body.edit, { kind: command, sheet: sheetName, range: 'A1', size: 15 });
+        assert.equal(workbook.element('cell-A1').textContent, 'Original');
+        assert.equal(workbook.element('value').readOnly, false);
+    });
+}
+
+test('a worksheet with no visible cells blocks editing and keeps Go To available for unhiding', async t => {
+    const hidden = view();
+    hidden.sheets[0].layout.defaultRowHeight = 0;
+    const workbook = await openWorkbook(t, hidden);
+    const grid = workbook.element('grid');
+    assert.equal(grid.hasAttribute('aria-activedescendant'), false);
+    assert.equal(workbook.element('value').readOnly, true);
+    assert.equal(workbook.element('bold').disabled, true);
+    assert.equal(workbook.element('address').disabled, false);
+    workbook.key('F2');
+    assert.equal(workbook.element('cell-editor').hidden, true);
+    workbook.key('Delete');
+    workbook.key('s', { ctrlKey: true });
+    await setImmediate();
+    assert.equal(workbook.requests.length, 1);
+});
+
+test('keyboard navigation selects a visible merged cell with a hidden anchor row', async t => {
+    const hidden = view();
+    hidden.sheets[0].layout.rowHeights = { 1: 0 };
+    hidden.sheets[0].layout.merges = [{ startRow: 1, startColumn: 1, endRow: 2, endColumn: 1 }];
+    const workbook = await openWorkbook(t, hidden);
+    assert.equal(workbook.element('grid').getAttribute('aria-activedescendant'), 'cell-A1');
+    assert.equal(workbook.element('value').readOnly, false);
+    workbook.key('ArrowRight');
+    assert.equal(workbook.element('address').value, 'B2');
+    workbook.key('ArrowLeft');
+    assert.equal(workbook.element('address').value, 'A1');
+    workbook.key('ArrowDown');
+    assert.equal(workbook.element('address').value, 'A3');
+});
 
 for (const [command, options, expected, selection = 'B2:C4'] of [
     ['insertRow', {}, {}],
