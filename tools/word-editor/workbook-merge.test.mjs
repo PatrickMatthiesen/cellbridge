@@ -704,6 +704,73 @@ test('one out-of-bounds reference leaves the entire pasted range untouched', asy
     assert.equal(editor.status(), 'Saved');
 });
 
+for (const [range, layout, destination] of [
+    ['A1:A2', { rowHeights: { 3: 0 } }, 'A3'],
+    ['A1:B1', { columnWidths: { 3: 0 } }, 'C1'],
+    ['A1:C2', { columnWidths: { 2: 0 } }, 'B3'],
+]) {
+    test(`AutoSum rejects the whole operation when ${destination} is hidden`, async t => {
+        const editor = await openWorkbook(t, view(1, [sheet('Sheet1', [cell('A1', '1'), cell('A2', '2')], { layout })]));
+        editor.select(range);
+        editor.element('auto-sum').click();
+        editor.save();
+        await setImmediate();
+        assert.deepEqual(editor.methods(), ['GET']);
+        assert.match(editor.notice(), new RegExp('AutoSum needs a visible destination.*' + destination));
+        assert.equal(editor.element('address').value, range);
+    });
+}
+
+test('pasting into a reverse range with a hidden origin leaves every cell intact after Delete and Save', async t => {
+    const original = view(1, [sheet('Sheet1', [
+        cell('A1', 'hidden'), cell('A2', 'keep A2'), cell('A3', 'keep A3'),
+    ], { layout: { rowHeights: { 1: 0 } } })]);
+    const editor = await openWorkbook(t, original, original);
+    editor.select('A3:A1');
+    clipboardEvent(editor.element('grid'), 'paste', new Map([['text/plain', 'pasted']]));
+    const notice = editor.notice();
+    editor.shortcut('Delete', {});
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.methods(), ['GET']);
+    assert.match(notice, /Paste needs a visible destination range/);
+    assert.equal(editor.element('cell-A2').textContent, 'keep A2');
+    assert.equal(editor.element('cell-A3').textContent, 'keep A3');
+});
+
+for (const [rows, hiddenRow] of [['one\ntwo', 2], ['one\ntwo\nthree', 2]]) {
+    test(`paste rejects a hidden row ${hiddenRow} in a ${rows.split('\n').length}-row paste`, async t => {
+        const original = view(1, [sheet('Sheet1', [cell('A1', 'keep')], { layout: { rowHeights: { [hiddenRow]: 0 } } })]);
+        const editor = await openWorkbook(t, original, original);
+        clipboardEvent(editor.element('grid'), 'paste', new Map([['text/plain', rows]]));
+        editor.save();
+        await setImmediate();
+        assert.deepEqual(editor.methods(), ['GET']);
+        assert.match(editor.notice(), /Paste needs a visible destination range/);
+        assert.equal(editor.element('cell-A1').textContent, 'keep');
+    });
+}
+
+test('a successful paste selects only the pasted range for Delete and Save', async t => {
+    const original = view(1, [sheet('Sheet1', [
+        cell('A1', 'old A1'), cell('A2', 'old A2'), cell('A3', 'keep A3'),
+    ])]);
+    const saved = view(2, [sheet('Sheet1', [cell('A3', 'keep A3')])]);
+    const editor = await openWorkbook(t, original, saved);
+    editor.select('A3:A1');
+    clipboardEvent(editor.element('grid'), 'paste', new Map([['text/plain', 'one\ntwo']]));
+    assert.equal(editor.element('address').value, 'A1:A2');
+    assert.equal(editor.element('grid').getAttribute('aria-activedescendant'), 'cell-A1');
+    assert.equal(editor.element('cell-A2').textContent, 'two');
+    editor.shortcut('Delete', {});
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests[1].body.changes, [
+        { sheet: 'Sheet1', address: 'A1', value: '' },
+        { sheet: 'Sheet1', address: 'A2', value: '' },
+    ]);
+});
+
 test('fill leaves the entire range untouched for unsupported syntax or an out-of-bounds reference', async t => {
     const invalid = [
         "=SUM('Unclosed!A1)",

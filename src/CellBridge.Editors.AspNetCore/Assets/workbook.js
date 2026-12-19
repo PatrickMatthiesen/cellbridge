@@ -171,7 +171,7 @@
         position.row >= anchor.row && position.row <= bottom &&
         position.column >= anchor.column && position.column <= right);
     const anchorAt = position => mergeAt(position)?.anchor ?? position;
-    const hasVisibleSelection = () => Boolean(currentSheet && cellVisible(active));
+    const hasVisibleSelection = () => Boolean(currentSheet && cellVisible(active) && cellVisible(end));
     const bounds = () => ({
         top: Math.min(active.row, end.row),
         bottom: Math.max(active.row, end.row),
@@ -198,10 +198,9 @@
     function reconcileSelection() {
         active = anchorAt(active);
         end = anchorAt(end);
-        if (!hasVisibleSelection()) {
-            const position = nearestVisiblePosition(active);
-            active = end = position ? anchorAt(position) : active;
-        } else if (!cellVisible(end)) end = active;
+        if (hasVisibleSelection()) return;
+        const position = nearestVisiblePosition(active);
+        active = end = position ? anchorAt(position) : active;
     }
 
     function offsets(count, start, dimensions, fallback, toPixels) {
@@ -1848,20 +1847,28 @@
     }
 
     function applyRange(top, left, matrix, copied) {
-        if (readOnlySheet(currentSheet) || !finishEdit()) return false;
+        if (readOnlySheet(currentSheet) || !finishEdit()) return;
         const width = Math.max(...matrix.map(row => row.length));
-        if (top + matrix.length > rowCount || left + width > columnCount) {
+        const first = { row: top, column: left };
+        const last = { row: top + matrix.length - 1, column: left + width - 1 };
+        if (last.row >= rowCount || last.column >= columnCount) {
             setNotice('The pasted range must fit within ' + gridRange + '.');
-            return false;
+            return;
+        }
+        if (!hasVisibleSelection() || !cellVisible(first) || !cellVisible(last)) {
+            setNotice('Paste needs a visible destination range. Nothing was pasted.');
+            return;
         }
         if (matrix.some(row => row.some(value => value.length > cellLengthLimit))) {
             setNotice('A cell can contain up to 32,767 characters.');
-            return false;
+            return;
         }
         const result = { skipped: 0 };
-        if (!record(pasteChanges(top, left, matrix, width, copied, result))) return false;
+        if (!record(pasteChanges(top, left, matrix, width, copied, result))) return;
+        active = first;
+        end = last;
+        showSelection();
         reportSkipped(result.skipped);
-        return true;
     }
 
     function reportSkipped(skipped) {
@@ -1871,7 +1878,13 @@
     function* pasteChanges(top, left, matrix, width, copied, result) {
         for (const [rowOffset, row] of matrix.entries()) {
             for (const [columnOffset, text] of row.entries()) {
-                const cellAddress = address({ row: top + rowOffset, column: left + columnOffset });
+                const position = { row: top + rowOffset, column: left + columnOffset };
+                const cellAddress = address(position);
+                if (!cellVisible(position)) {
+                    setNotice('Paste needs a visible destination range. Check ' + cellAddress + '. Nothing was pasted.');
+                    yield null;
+                    return;
+                }
                 if (readOnlyCell(currentSheet, cellAddress)) {
                     result.skipped++;
                     continue;
@@ -2068,6 +2081,10 @@
                 return;
             }
             const cellAddress = address(target);
+            if (!cellVisible(target)) {
+                setNotice('AutoSum needs a visible destination. Check ' + cellAddress + '.');
+                return;
+            }
             if (readOnlyCell(currentSheet, cellAddress) || entryAt(currentSheet, cellAddress).value !== '') {
                 setNotice('AutoSum needs an empty, editable destination. Check ' + cellAddress + '.');
                 return;
@@ -2397,13 +2414,7 @@
         const { top, left } = bounds();
         const sameCopy = copiedRange && event.clipboardData.getData(workbookClipboardType) === copiedRange.token &&
             (text === copiedRange.text || text.replaceAll('\r\n', '\n') === copiedRange.text.replaceAll('\r\n', '\n'));
-        const copied = sameCopy ? copiedRange : undefined;
-        if (applyRange(top, left, matrix, copied)) {
-            const first = anchorAt({ row: top, column: left });
-            if (cellVisible(first)) active = first;
-            end = anchorAt({ row: top + matrix.length - 1, column: left + Math.max(...matrix.map(row => row.length)) - 1 });
-            showSelection();
-        }
+        applyRange(top, left, matrix, sameCopy ? copiedRange : undefined);
     });
 
     function validGridRange({ startRow, startColumn, endRow, endColumn }) {
