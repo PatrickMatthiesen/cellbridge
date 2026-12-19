@@ -1,15 +1,19 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Xml.Linq;
 using CellBridge.AspNetCore;
 using CellBridge.Authentication;
 using CellBridge.Client;
 using CellBridge.Client.Excel;
 using CellBridge.Client.Word;
 using CellBridge.FssHttp;
+using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
+using Microsoft.Extensions.Logging;
 
 namespace CellBridge.WebDemo.Tests;
 
@@ -128,6 +132,149 @@ public sealed class BrowserCoauthorTests
             using var file = PresentationDocument.Open(new MemoryStream(downloaded), isEditable: false);
             Assert.Contains(text, SlidesTestDeck.TextOf(Assert.Single(SlidesTestDeck.OrderedSlides(file))));
         }
+    }
+
+    [Fact]
+    public async Task BrowserRefreshHintWaitsForStatusFromTheSameOfficeLease()
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync(enableOfficeRealTime: false);
+        using var owner = await fixture.SignInAsync(Owner);
+        using var browser = await fixture.SignInAsync(Browser, canCreate: false);
+        using var office = await fixture.SignInAsync(Office, canCreate: false);
+        var (id, download) = await BrowserEditorFixture.CreateDocumentAsync(owner, DocumentName, "docx");
+        await SetAccessAsync(fixture, id, Browser, ReadWrite);
+        await SetAccessAsync(fixture, id, Office, ReadWrite);
+        await using var session = await OpenOfficeAsync(fixture, download);
+        var transport = OfficeTransport(fixture);
+        var view = await ReadWordAsync(browser, id);
+        var schema = CellBridgeDocumentSession.ExcelSchemaLockId;
+
+        Assert.True(await IsOnlyClientAsync(office, id));
+        using var save = await SaveAsync(browser, id, view, "Browser update");
+        await ReadWordAsync(save);
+        await AssertOnlyOfficeWriterAsync(fixture, id, session.ClientId);
+        Assert.False(await IsOnlyClientAsync(office, id));
+        Assert.True(await IsOnlyClientAsync(browser, id));
+
+        Assert.Equal("Success", (await SendCoauthAsync(transport, download, id, session.ClientId, schema,
+            "RefreshCoauthoring")).ErrorCode);
+        Assert.Equal("Success", (await SendCoauthAsync(transport, download, id, Guid.NewGuid(), schema)).ErrorCode);
+        Assert.Equal("Success", (await SendCoauthAsync(transport, download, id, session.ClientId,
+            Guid.NewGuid().ToString("B"))).ErrorCode);
+        var browserTransport = fixture.CreateTransport(Actor(Browser));
+        Assert.Equal("FileUnauthorizedAccess", (await SendCoauthAsync(browserTransport, download, id,
+            session.ClientId, schema)).ErrorCode);
+        Assert.False(await IsOnlyClientAsync(office, id));
+
+        var before = await ReadControlAsync(fixture, id);
+        var pendingLease = Assert.Single(before.Coordination.SchemaOwners);
+        var persistedLease = JsonSerializer.Deserialize<LeaseState>(JsonSerializer.Serialize(pendingLease));
+        Assert.Equal(pendingLease, persistedLease);
+        Assert.True(pendingLease.BrowserRefreshPending);
+        var status = await SendCoauthAsync(transport, download, id, session.ClientId, schema);
+        Assert.Equal("Success", status.ErrorCode);
+        Assert.Equal("Alone", status.SubResponseDataAttributes["CoauthStatus"]);
+        Assert.True(await IsOnlyClientAsync(office, id));
+        var after = await ReadControlAsync(fixture, id);
+        Assert.False(Assert.Single(after.Coordination.SchemaOwners).BrowserRefreshPending);
+        Assert.Equal(before.Coordination.Generation, after.Coordination.Generation);
+        Assert.Equal(before.Head.LatestRevisionNumber, after.Head.LatestRevisionNumber);
+
+        using var stale = await SaveAsync(browser, id, view, "Rejected stale update");
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.True(await IsOnlyClientAsync(office, id));
+    }
+
+    [Fact]
+    public async Task StatusFromAnOlderQueryDoesNotClearANewerBrowserSave()
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync(enableOfficeRealTime: false);
+        using var owner = await fixture.SignInAsync(Owner);
+        using var office = await fixture.SignInAsync(Office, canCreate: false);
+        var (id, download) = await BrowserEditorFixture.CreateDocumentAsync(owner, DocumentName, "docx");
+        await SetAccessAsync(fixture, id, Office, ReadWrite);
+        await using var session = await OpenOfficeAsync(fixture, download);
+        var view = await ReadWordAsync(owner, id);
+        using var firstSave = await SaveAsync(owner, id, view, "First browser update");
+        view = await ReadWordAsync(firstSave);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var gate = new CellQueryGate(timeout.Token);
+        var transport = new InProcessCellBridgeTransport(new CellBridgeRequestProcessor(fixture.Service, gate),
+            Origin, Actor(Office));
+        var query = new FsshttpbCellRequest
+        {
+            SubRequests =
+            {
+                new(RequestTypes.QueryChanges)
+                {
+                    RequestId = 1,
+                    Data = new QueryChangesSubRequestData { IncludeStorageManifest = true, IncludeCellChanges = true },
+                },
+            },
+        };
+        var binary = query.ToByteArray();
+        var schema = CellBridgeDocumentSession.ExcelSchemaLockId;
+        var batch = Task.Run(() => SendCoauthAsync(transport, download, id, session.ClientId, schema,
+            precedingQuery: new()
+            {
+                Type = SubRequestType.Cell,
+                SubRequestToken = 2,
+                SubRequestDataBinary = binary,
+                SubRequestDataAttributes =
+                {
+                    ["PartitionID"] = Guid.Empty.ToString("B"),
+                    ["BinaryDataSize"] = binary.Length.ToString(CultureInfo.InvariantCulture),
+                },
+            }));
+        try
+        {
+            if (await Task.WhenAny(gate.QueryCompleted.Task, batch).WaitAsync(timeout.Token) == batch)
+            {
+                await batch;
+                Assert.Fail("The status batch finished before its file query reached the test gate.");
+            }
+            using var secondSave = await SaveAsync(owner, id, view, "Second browser update");
+            await ReadWordAsync(secondSave);
+        }
+        finally
+        {
+            gate.Resume.TrySetResult();
+        }
+
+        Assert.Equal("Success", (await batch).ErrorCode);
+        Assert.False(await IsOnlyClientAsync(office, id));
+        Assert.Equal("Success", (await SendCoauthAsync(OfficeTransport(fixture), download, id, session.ClientId, schema)).ErrorCode);
+        Assert.True(await IsOnlyClientAsync(office, id));
+    }
+
+    [Fact]
+    public async Task BrowserSaveDuringAPendingNativeTransitionLeavesNativeAcknowledgmentInCharge()
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync(enableOfficeRealTime: false);
+        using var owner = await fixture.SignInAsync(Owner);
+        using var office = await fixture.SignInAsync(Office, canCreate: false);
+        var (id, download) = await BrowserEditorFixture.CreateDocumentAsync(owner, DocumentName, "docx");
+        await SetAccessAsync(fixture, id, Office, ReadWrite);
+        await using var writer = await OpenOfficeAsync(fixture, download);
+        await using (await OpenOfficeAsync(fixture, download))
+            Assert.False(await IsOnlyClientAsync(office, id));
+
+        var view = await ReadWordAsync(owner, id);
+        using var save = await SaveAsync(owner, id, view, "Browser update during native transition");
+        await ReadWordAsync(save);
+        var control = await ReadControlAsync(fixture, id);
+        Assert.True(control.Coordination.CoauthorTransitionPending);
+        Assert.False(Assert.Single(control.Coordination.SchemaOwners).BrowserRefreshPending);
+
+        var schema = CellBridgeDocumentSession.ExcelSchemaLockId;
+        var transport = OfficeTransport(fixture);
+        var status = await SendCoauthAsync(transport, download, id, writer.ClientId, schema);
+        Assert.Equal("Alone", status.SubResponseDataAttributes["CoauthStatus"]);
+        Assert.False(await IsOnlyClientAsync(office, id));
+        Assert.Equal("Success", (await SendCoauthAsync(transport, download, id, writer.ClientId, schema,
+            "MarkTransitionComplete")).ErrorCode);
+        Assert.True(await IsOnlyClientAsync(office, id));
     }
 
     [Fact]
@@ -296,6 +443,65 @@ public sealed class BrowserCoauthorTests
     private static async Task<DocumentControlRead> ReadControlAsync(BrowserEditorFixture fixture, Guid id) =>
         Assert.IsType<DocumentControlRead>(await fixture.Service.Provider.Documents.ReadControlAsync(id));
 
+    private static async Task<bool> IsOnlyClientAsync(HttpClient client, Guid id)
+    {
+        const string sharePoint = "http://schemas.microsoft.com/sharepoint/soap/";
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/_vti_bin/sharedaccess.asmx")
+        {
+            Content = new StringContent($"""
+                <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+                  <s:Body><IsOnlyClient xmlns="{sharePoint}"><id>{id:D}</id></IsOnlyClient></s:Body>
+                </s:Envelope>
+                """, System.Text.Encoding.UTF8, "text/xml"),
+        };
+        request.Headers.Add("SOAPAction", $"\"{sharePoint}IsOnlyClient\"");
+        using var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var xml = XDocument.Parse(await response.Content.ReadAsStringAsync());
+        return bool.Parse(Assert.Single(xml.Descendants(XName.Get("IsOnlyClientResult", sharePoint))).Value);
+    }
+
+    private static async Task<FssHttpSubResponse> SendCoauthAsync(ICellBridgeClientTransport transport, string download,
+        Guid resourceId, Guid clientId, string schemaId, string operation = "GetCoauthoringStatus",
+        FssHttpSubRequest? precedingQuery = null)
+    {
+        var request = new CellStorageRequest
+        {
+            Requests =
+            {
+                new FssHttpRequest
+                {
+                    RequestToken = 1,
+                    Url = DocumentUri(download).AbsoluteUri,
+                    UseResourceId = true,
+                    ResourceId = resourceId.ToString("D"),
+                    SubRequests =
+                    {
+                        new FssHttpSubRequest
+                        {
+                            Type = SubRequestType.Coauth,
+                            SubRequestToken = 1,
+                            SubRequestDataAttributes =
+                            {
+                                ["CoauthRequestType"] = operation,
+                                ["ClientID"] = clientId.ToString("B"),
+                                ["SchemaLockID"] = schemaId,
+                                ["Timeout"] = "3600",
+                            },
+                        },
+                    },
+                },
+            },
+        };
+        if (precedingQuery is not null)
+            request.Requests[0].SubRequests.Insert(0, precedingQuery);
+        var execution = await transport.ExecuteAsync(request);
+        var responses = Assert.Single(execution.Response.Responses).SubResponses;
+        if (precedingQuery is not null)
+            Assert.Equal("Success", Assert.Single(responses, response => response.Type == SubRequestType.Cell).ErrorCode);
+        return Assert.Single(responses, response => response.Type == SubRequestType.Coauth);
+    }
+
     private static async Task AssertOnlyOfficeWriterAsync(BrowserEditorFixture fixture, Guid id, Guid clientId)
     {
         var control = await ReadControlAsync(fixture, id);
@@ -377,6 +583,25 @@ public sealed class BrowserCoauthorTests
     }
 
     private static string ParagraphText(WordParagraph paragraph) => string.Concat(paragraph.Runs.Select(run => run.Text));
+
+    private sealed class CellQueryGate(CancellationToken cancellationToken) : ILogger<CellBridgeRequestProcessor>
+    {
+        internal TaskCompletionSource QueryCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Information;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Information && formatter(state, exception).StartsWith("Cell response token=", StringComparison.Ordinal))
+            {
+                QueryCompleted.TrySetResult();
+                Resume.Task.WaitAsync(cancellationToken).GetAwaiter().GetResult();
+            }
+        }
+    }
 
     private sealed record EditView(string Version, string CsrfToken);
     private sealed record WordView(string Version, bool CanEdit, string CsrfToken, WordParagraph[] Paragraphs);

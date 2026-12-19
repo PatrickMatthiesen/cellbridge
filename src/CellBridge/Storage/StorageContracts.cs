@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Text.Json.Serialization;
 
 namespace CellBridge.Storage.Abstractions;
 
@@ -24,6 +25,8 @@ public sealed record LeaseState(string Id, string? Client, DateTime ExpiresUtc, 
 {
     // Older persisted leases have only an expiry and deserialize with null.
     public int? TimeoutSeconds { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool BrowserRefreshPending { get; init; }
 }
 public sealed record LastDeletedCoauthorSessionState(string Client, string SchemaId, string OwnerSubject);
 public sealed record CoordinationState(string? SchemaId, ImmutableArray<LeaseState> SchemaOwners,

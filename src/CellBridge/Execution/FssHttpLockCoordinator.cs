@@ -68,9 +68,9 @@ public sealed class FssHttpLockCoordinator
     }
 
     private static Lease RestoreLease(LeaseState state) => new(state.Id, state.Client, state.ExpiresUtc, (LockKind)state.Kind, state.SchemaId, state.OwnerSubject)
-        { TimeoutSeconds = state.TimeoutSeconds };
+        { TimeoutSeconds = state.TimeoutSeconds, BrowserRefreshPending = state.BrowserRefreshPending };
     private static LeaseState CaptureLease(Lease state) => new(state.Id, state.Client, state.ExpiresUtc, (int)state.Kind, state.SchemaId, state.OwnerSubject)
-        { TimeoutSeconds = state.TimeoutSeconds };
+        { TimeoutSeconds = state.TimeoutSeconds, BrowserRefreshPending = state.BrowserRefreshPending };
 
     public static FssHttpLockCoordinator For(StoredDocument document, SubjectIdentity? actor = null)
     {
@@ -87,7 +87,11 @@ public sealed class FssHttpLockCoordinator
     }
 
     /// <summary>Processes SchemaLockRequestType (GetLock, ReleaseLock, RefreshLock, ConvertToExclusive, CheckLockAvailability).</summary>
-    public LockOperationResult ApplySchemaLock(FssHttpSubRequest request, FssHttpSubResponse response, DateTime? now = null)
+    public LockOperationResult ApplySchemaLock(FssHttpSubRequest request, FssHttpSubResponse response, DateTime? now = null) =>
+        ApplySchemaLock(request, response, signalBrowserSave: false, now);
+
+    internal LockOperationResult ApplySchemaLock(FssHttpSubRequest request, FssHttpSubResponse response,
+        bool signalBrowserSave, DateTime? now = null)
     {
         var attrs = request.SubRequestDataAttributes;
         if (!TryRead(attrs, "SchemaLockRequestType", out var operation))
@@ -123,9 +127,13 @@ public sealed class FssHttpLockCoordinator
                         _lastDeletedCoauthorSession = null;
                         _schemaLockId = schemaId;
                     }
-                    var refreshed = _schemaOwners.ContainsKey(client);
+                    var refreshed = _schemaOwners.TryGetValue(client, out var previous);
                     _schemaOwners[client] = new Lease(schemaId, client,
-                        instant.AddSeconds(timeout), LockKind.Schema, OwnerSubject: _actor.Subject) { TimeoutSeconds = timeout };
+                        instant.AddSeconds(timeout), LockKind.Schema, OwnerSubject: _actor.Subject)
+                    {
+                        TimeoutSeconds = timeout,
+                        BrowserRefreshPending = previous?.BrowserRefreshPending == true,
+                    };
                     response.SubResponseDataAttributes["LockType"] = "SchemaLock";
                     return refreshed ? LockOperationResult.Refreshed : LockOperationResult.Granted;
 
@@ -163,6 +171,11 @@ public sealed class FssHttpLockCoordinator
                         if (_schemaOwners.Count != 0)
                             return Fail(response, LockOperationResult.Conflict, "InvalidCoauthSession");
                         return LockOperationResult.Released;
+                    }
+                    if (signalBrowserSave && !_transitionPending && _coauthors.Count == 1 && !_coauthors.Contains(client))
+                    {
+                        var coauthor = _coauthors.Single();
+                        _schemaOwners[coauthor] = _schemaOwners[coauthor] with { BrowserRefreshPending = true };
                     }
                     _schemaOwners.Remove(client);
                     RemoveCoauthor(client);
@@ -437,6 +450,17 @@ public sealed class FssHttpLockCoordinator
                 default:
                     return Fail(response, LockOperationResult.InvalidArgument, $"Unsupported CoauthRequestType '{operation}'");
             }
+        }
+    }
+
+    internal void AcknowledgeBrowserRefresh(FssHttpSubRequest request)
+    {
+        lock (_gate)
+        {
+            if (ReadClient(request.SubRequestDataAttributes) is { } client && _coauthors.Contains(client) &&
+                _schemaOwners.TryGetValue(client, out var owner) && owner.BrowserRefreshPending &&
+                owner.OwnerSubject == _actor?.Subject && Same(owner.Id, request.SubRequestDataAttributes.GetValueOrDefault("SchemaLockID")))
+                _schemaOwners[client] = owner with { BrowserRefreshPending = false };
         }
     }
 
@@ -725,6 +749,7 @@ public sealed class FssHttpLockCoordinator
     private sealed record Lease(string Id, string? Client, DateTime ExpiresUtc, LockKind Kind, string? SchemaId = null, string? OwnerSubject = null)
     {
         public int? TimeoutSeconds { get; init; }
+        public bool BrowserRefreshPending { get; init; }
     }
     private enum LockKind { Schema, Exclusive }
 }

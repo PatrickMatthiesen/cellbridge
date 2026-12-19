@@ -150,7 +150,9 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                                 publicBase, operationActor, cancellationToken, options?.DocumentLibrary(publicBase), realTimeProperties);
                         else
                         {
-                            var result = await service.ExecuteControlAsync(doc.ResourceId, subRequest, operationActor, cancellationToken);
+                            // A status request in this batch must not acknowledge a newer browser save.
+                            var result = await service.ExecuteControlAsync(doc.ResourceId, subRequest, operationActor,
+                                cancellationToken, (doc.LifecycleGeneration, doc.LatestRevisionNumber));
                             if (result.Response is { } controlResponse) subResponse = controlResponse;
                             else if (result.ErrorCode is { } error)
                             {

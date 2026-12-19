@@ -30,7 +30,11 @@ public sealed partial class CellBridgeDocumentService
             // Use the repository's reducer so the projection follows the same clock
             // and expiry rules as publication without mutating control state here.
             var effective = DocumentControlReducer.ExpireForPublication(current).Current;
-            return !effective.Coordination.CoauthorTransitionPending;
+            var coordination = effective.Coordination;
+            if (coordination.CoauthorTransitionPending) return false;
+            return coordination.CoauthorClients.Length != 1 || !coordination.SchemaOwners.Any(lease =>
+                lease.BrowserRefreshPending && lease.OwnerSubject == admitted.Identity.Subject &&
+                StringComparer.OrdinalIgnoreCase.Equals(lease.Client, coordination.CoauthorClients[0]));
         }
 
         // A document that changes on every authorization retry is not safe to expose.

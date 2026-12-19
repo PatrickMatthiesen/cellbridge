@@ -198,9 +198,16 @@ owner into the new tracker. This is migration policy. It avoids silently treatin
 readers as coauthors. `AmIAlone` returns false while a transition remains pending;
 this is a compatibility interpretation of notification behavior, not a literal
 extra rule in the [AmIAlone operation][Oalone]. The separate MS-SHDACCWS
-`IsOnlyClient` operation returns false while the persisted transition is pending
-and true otherwise. It does not infer the result from the editor count.
-The HTTP endpoint checks current read access and hides unknown or denied IDs.
+`IsOnlyClient` returns false while the persisted native transition is pending.
+Releasing the schema lock after an accepted browser save also records a refresh
+hint on the sole active native coauthor lease if no native transition is pending.
+While that lease is the sole active coauthor, `IsOnlyClient` returns false for
+its owner. A matching `GetCoauthoringStatus` clears the hint for that client and
+schema ID. A status request whose batch saw an older file revision leaves the
+hint pending. The hint expires with the lease.
+Repeated browser saves coalesce into one hint. This does not guarantee when
+Office will query or display the new content. The HTTP endpoint checks current
+read access and hides unknown or denied IDs.
 
 ## Binary operations and request envelope
 

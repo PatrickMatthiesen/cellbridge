@@ -164,12 +164,19 @@ public static class DocumentControlReducer
         var coordinator = FssHttpLockCoordinator.Restore(document, current.Coordination, current.UtcNow, command.Actor.Actor);
         if (request.Type == SubRequestType.ServerTime)
             response.SubResponseDataAttributes["ServerTime"] = current.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture);
+        else if (command.SignalBrowserSave && request.Type == SubRequestType.SchemaLock &&
+            request.SubRequestDataAttributes.GetValueOrDefault("SchemaLockRequestType") == "ReleaseLock")
+            coordinator.ApplySchemaLock(request, response, signalBrowserSave: true);
         else
             CellBridgeRequestProcessor.ApplyMetadata(document, request, response, NullLogger.Instance, "",
                 new CellBridgeActor(command.Actor.Actor));
         if (response.ErrorCode == "FileUnauthorizedAccess" || response.ErrorCode == "InvalidArgument" &&
             request.Type is SubRequestType.SchemaLock or SubRequestType.ExclusiveLock or SubRequestType.Coauth)
             return new(current, false) { ErrorCode = response.ErrorCode, Response = response };
+        if (response.ErrorCode == "Success" && request.Type == SubRequestType.Coauth &&
+            request.SubRequestDataAttributes.GetValueOrDefault("CoauthRequestType") == "GetCoauthoringStatus" &&
+            command.ObservedRevision == (current.Head.LifecycleGeneration, current.Head.LatestRevisionNumber))
+            coordinator.AcknowledgeBrowserRefresh(request);
         var next = document.CaptureControl(current, coordinator.Capture());
         next = next with { Coordination = CoordinationFencing.Capture(current.Coordination, next.Coordination) };
         // Inline editor data is bounded independently of retained file history.

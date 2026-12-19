@@ -57,6 +57,7 @@ internal static class BrowserCoauthor
         try
         {
             await gate.WaitAsync(deadline.Token);
+            bool signalBrowserSave = false;
             try
             {
                 transport.CheckExpiry();
@@ -105,6 +106,7 @@ internal static class BrowserCoauthor
                     accepted.Package.RevisionNumber != expected.RevisionNumber + 1 ||
                     accepted.Package.Length != updated.Length || accepted.Package.Sha256 != digest)
                     throw Failure(HttpStatusCode.ServiceUnavailable, outcomeUnknown: true);
+                signalBrowserSave = !accepted.IsReplay;
                 return accepted.Package;
             }
             finally
@@ -112,7 +114,7 @@ internal static class BrowserCoauthor
                 try
                 {
                     if (transport.LeaseAttempted)
-                        await ReleaseAsync(context, host, expected, subject, clientId);
+                        await ReleaseAsync(context, host, expected, subject, clientId, signalBrowserSave);
                 }
                 finally { gate.Release(); }
             }
@@ -161,7 +163,7 @@ internal static class BrowserCoauthor
     }
 
     private static async Task ReleaseAsync(HttpContext context, CellBridgeInProcessHost host, DocumentPackage expected,
-        string subject, Guid clientId)
+        string subject, Guid clientId, bool signalBrowserSave)
     {
         using var timeout = new CancellationTokenSource(ReleaseTimeout);
         try
@@ -170,7 +172,8 @@ internal static class BrowserCoauthor
             {
                 try
                 {
-                    await host.ReleaseParticipationAsync(expected.ResourceId, expected.LifecycleGeneration, subject, clientId, timeout.Token);
+                    await host.ReleaseParticipationAsync(expected.ResourceId, expected.LifecycleGeneration, subject,
+                        clientId, signalBrowserSave, timeout.Token);
                     return;
                 }
                 catch (HttpRequestException error) when (!timeout.IsCancellationRequested &&
