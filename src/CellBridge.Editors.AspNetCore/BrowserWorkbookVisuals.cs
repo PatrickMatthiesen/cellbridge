@@ -6,13 +6,13 @@ namespace CellBridge.Editors.AspNetCore;
 
 internal static partial class BrowserWorkbookVisuals
 {
-    internal static void Apply(WorkbookPart book, WorksheetPart sheet, BrowserWorkbookEdit edit)
+    internal static void Apply(ExcelPackage workbook, uint sheetId, WorkbookPart book, WorksheetPart sheet, BrowserWorkbookEdit edit)
     {
         var worksheet = sheet.Worksheet ?? throw new InvalidDataException("The selected worksheet is missing.");
         switch (edit.Kind)
         {
             case "addChart":
-                AddChart(book, sheet, worksheet, ReadRange(edit.Range), edit);
+                AddChart(workbook, sheetId, book, sheet, worksheet, ReadRange(edit.Range), edit);
                 break;
             case "deleteChart":
                 DeleteChart(sheet, worksheet, ReadTitle(edit.Name));

@@ -14,7 +14,8 @@ internal static partial class BrowserWorkbookVisuals
     private static readonly XNamespace C = "http://schemas.openxmlformats.org/drawingml/2006/chart";
     private static readonly XNamespace R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
-    private static void AddChart(WorkbookPart book, WorksheetPart sheet, S.Worksheet worksheet, CellRange range, BrowserWorkbookEdit edit)
+    private static void AddChart(ExcelPackage workbook, uint sheetId, WorkbookPart book, WorksheetPart sheet,
+        S.Worksheet worksheet, CellRange range, BrowserWorkbookEdit edit)
     {
         var points = range.End.Row - range.Start.Row;
         var seriesCount = range.End.Column - range.Start.Column;
@@ -40,6 +41,7 @@ internal static partial class BrowserWorkbookVisuals
             throw new InvalidDataException("Choose a chart title that is unique on this worksheet.");
 
         var cells = ReadChartCells(worksheet, range);
+        var calculator = new Lazy<BrowserFormula.WorkbookCalculator>(() => new(workbook, new()));
         var shared = new Lazy<S.SharedStringItem[]>(() =>
             book.SharedStringTablePart?.SharedStringTable?.Elements<S.SharedStringItem>().ToArray() ?? []);
         var relationship = book.GetIdOfPart(sheet);
@@ -51,19 +53,19 @@ internal static partial class BrowserWorkbookVisuals
         var sheetReference = "'" + sheetName.Replace("'", "''", StringComparison.Ordinal) + "'!";
         var firstDataRow = range.Start.Row + 1;
         var labels = Enumerable.Range(firstDataRow, points)
-            .Select(row => ChartLabel(cells.GetValueOrDefault(new(row, range.Start.Column)), shared)).ToArray();
+            .Select(row => ChartLabel(ReadSource(new(row, range.Start.Column)))).ToArray();
         var series = new List<XElement>(seriesCount);
         var hasNumbers = false;
         for (var index = 0; index < seriesCount; index++)
         {
             var column = range.Start.Column + index + 1;
             var header = new CellAddress(range.Start.Row, column);
-            var values = Enumerable.Range(firstDataRow, points).Select(row =>
-                ChartNumber(cells.GetValueOrDefault(new(row, column)), shared)).ToArray();
+            var values = Enumerable.Range(firstDataRow, points)
+                .Select(row => ChartNumber(ReadSource(new(row, column)))).ToArray();
             hasNumbers |= values.Any(value => value is not null);
             series.Add(new XElement(C + "ser", Valued("idx", index), Valued("order", index),
                 new XElement(C + "tx", Reference("str", sheetReference + Absolute(header),
-                    [ChartLabel(cells.GetValueOrDefault(header), shared)])),
+                    [ChartLabel(ReadSource(header))])),
                 new XElement(C + "cat", Reference("str", RangeReference(range.Start.Column), labels)),
                 new XElement(C + "val", Reference("num", RangeReference(column), values))));
         }
@@ -93,6 +95,25 @@ internal static partial class BrowserWorkbookVisuals
 
         string RangeReference(int column) =>
             sheetReference + Absolute(new(firstDataRow, column)) + ":" + Absolute(new(range.End.Row, column));
+
+        (string? Value, S.CellValues? Type) ReadSource(CellAddress address)
+        {
+            var cell = cells.GetValueOrDefault(address);
+            if (cell?.CellFormula is { } formula)
+            {
+                var (supported, result) = calculator.Value.Calculate(sheetId, address, formula.Text);
+                if (supported)
+                    return result?.Type switch
+                    {
+                        ExcelCellType.String => (result.RawValue, S.CellValues.String),
+                        ExcelCellType.Number => (BrowserFormula.Display(result), S.CellValues.Number),
+                        ExcelCellType.Boolean => (result.RawValue, S.CellValues.Boolean),
+                        ExcelCellType.Error => (result.RawValue, S.CellValues.Error),
+                        _ => (null, null)
+                    };
+            }
+            return ReadChartCell(cell, shared);
+        }
     }
 
     private static void DeleteChart(WorksheetPart sheet, S.Worksheet worksheet, string title)
@@ -216,32 +237,36 @@ internal static partial class BrowserWorkbookVisuals
         return cells;
     }
 
-    private static string ChartLabel(S.Cell? cell, Lazy<S.SharedStringItem[]> shared)
+    private static (string? Value, S.CellValues? Type) ReadChartCell(S.Cell? cell, Lazy<S.SharedStringItem[]> shared)
     {
-        var label = cell?.CellValue?.InnerText ?? "";
+        var value = cell?.CellValue?.InnerText;
         var type = cell?.DataType?.Value;
         if (type == S.CellValues.SharedString)
         {
-            if (!int.TryParse(label, NumberStyles.None, CultureInfo.InvariantCulture, out var index) || index >= shared.Value.Length)
+            if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var index) || index >= shared.Value.Length)
                 throw new InvalidDataException("A chart label has an invalid shared string reference.");
-            label = BrowserWorkbook.ReadRichText(shared.Value[index]);
+            value = BrowserWorkbook.ReadRichText(shared.Value[index]);
         }
         else if (type == S.CellValues.InlineString)
-            label = BrowserWorkbook.ReadRichText(cell!.InlineString);
-        else if (type == S.CellValues.Boolean)
-            label = label == "1" ? "TRUE" : "FALSE";
+            value = BrowserWorkbook.ReadRichText(cell!.InlineString);
+        return (value, type);
+    }
+
+    private static string ChartLabel((string? Value, S.CellValues? Type) source)
+    {
+        var (value, type) = source;
+        var label = type == S.CellValues.Boolean ? (value == "1" ? "TRUE" : "FALSE") : value ?? "";
         if (type == S.CellValues.Error || label.Length > BrowserWorkbookCharts.MaxLabel)
             throw new InvalidDataException("Chart labels must contain up to 120 characters and cannot contain spreadsheet errors.");
         return label;
     }
 
-    private static string? ChartNumber(S.Cell? cell, Lazy<S.SharedStringItem[]> shared)
+    private static string? ChartNumber((string? Value, S.CellValues? Type) source)
     {
-        var raw = cell?.CellValue?.InnerText;
-        var type = cell?.DataType?.Value;
+        var (raw, type) = source;
         if (type == S.CellValues.SharedString || type == S.CellValues.InlineString || type == S.CellValues.String)
         {
-            if (ChartLabel(cell, shared).Length == 0)
+            if (ChartLabel(source).Length == 0)
                 return null;
         }
         else if (string.IsNullOrEmpty(raw) && (type is null || type == S.CellValues.Number))

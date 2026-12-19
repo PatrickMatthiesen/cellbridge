@@ -2,6 +2,7 @@ using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Spreadsheet;
 using DocumentFormat.OpenXml.Validation;
+using C = DocumentFormat.OpenXml.Drawing.Charts;
 using Xdr = DocumentFormat.OpenXml.Drawing.Spreadsheet;
 
 namespace CellBridge.WebDemo.Tests;
@@ -41,6 +42,55 @@ public sealed class BrowserWorkbookVisualAuthoringTests
             .Title!.Overlay!.Val!.Value);
         var formulas = part.ChartSpace!.Descendants<DocumentFormat.OpenXml.Drawing.Charts.Formula>().Select(formula => formula.Text);
         Assert.Equal(["'Data O''Brien'!$B$1", "'Data O''Brien'!$A$2:$A$4", "'Data O''Brien'!$B$2:$B$4"], formulas);
+    }
+
+    [Fact]
+    public void AddsNativeChartFromUncachedFormulasAfterBrowserSave()
+    {
+        using var source = CreateWorkbook();
+        using var saved = BrowserWorkbook.Apply(source,
+        [
+            new(SheetName, "D2", "12"),
+            new(SheetName, "D3", "42"),
+            new(SheetName, "E1", "Region"),
+            new(SheetName, "E2", "=\"North\"", Formula: true),
+            new(SheetName, "E3", "=\"South\"", Formula: true),
+            new(SheetName, "F1", "=\"Double\"", Formula: true),
+            new(SheetName, "F2", "=D2*2", Formula: true),
+            new(SheetName, "F3", "=D3*2", Formula: true)
+        ]);
+        using var chartWorkbook = BrowserWorkbook.Author(saved, new("addChart", SheetName, "E1:F3", Type: "column"));
+
+        using var native = SpreadsheetDocument.Open(chartWorkbook, false);
+        AssertValid(native);
+        var worksheet = Assert.Single(native.WorkbookPart!.WorksheetParts);
+        var formulaCells = worksheet.Worksheet!.Descendants<Cell>().Where(cell => cell.CellFormula is not null).ToArray();
+        Assert.Equal(5, formulaCells.Length);
+        Assert.All(formulaCells, cell => Assert.Null(cell.CellValue));
+        var chart = Assert.Single(worksheet.DrawingsPart!.ChartParts).ChartSpace!;
+        Assert.Equal(["24", "84"], chart.Descendants<C.NumberingCache>().Single()
+            .Elements<C.NumericPoint>().Select(point => point.NumericValue!.Text));
+        Assert.Equal(["Double", "North", "South"], chart.Descendants<C.StringCache>()
+            .SelectMany(cache => cache.Elements<C.StringPoint>()).Select(point => point.NumericValue!.Text));
+        Assert.Equal(["'Data O''Brien'!$F$1", "'Data O''Brien'!$E$2:$E$3", "'Data O''Brien'!$F$2:$F$3"],
+            chart.Descendants<C.Formula>().Select(formula => formula.Text));
+    }
+
+    [Fact]
+    public void AddsNativeChartUsingSavedResultsForUnsupportedFormulas()
+    {
+        var data = new SheetData(
+            new Row(TextCell("A1", "Month"), TextCell("B1", "Sales")) { RowIndex = 1 },
+            new Row(new Cell(new CellFormula("PROPER(\"jan\")"), new CellValue("Jan"))
+                { CellReference = "A2", DataType = CellValues.String },
+                new Cell(new CellFormula("MEDIAN(3,5,7)"), new CellValue("5")) { CellReference = "B2" }) { RowIndex = 2 });
+        using var source = CreateWorkbook(data: data);
+        using var saved = BrowserWorkbook.Author(source, new("addChart", SheetName, "A1:B2", Type: "column"));
+
+        using var native = SpreadsheetDocument.Open(saved, false);
+        var chart = Assert.Single(native.WorkbookPart!.WorksheetParts.Single().DrawingsPart!.ChartParts).ChartSpace!;
+        Assert.Equal("5", Assert.Single(chart.Descendants<C.NumericPoint>()).NumericValue!.Text);
+        Assert.Equal(["Sales", "Jan"], chart.Descendants<C.StringPoint>().Select(point => point.NumericValue!.Text));
     }
 
     [Fact]
@@ -141,14 +191,14 @@ public sealed class BrowserWorkbookVisualAuthoringTests
     private static void AssertValid(SpreadsheetDocument document) =>
         Assert.Empty(new OpenXmlValidator().Validate(document).Select(error => $"{error.Path?.XPath}: {error.Description}"));
 
-    private static MemoryStream CreateWorkbook(bool withShape = false)
+    private static MemoryStream CreateWorkbook(bool withShape = false, SheetData? data = null)
     {
         var output = new MemoryStream();
         using (var document = SpreadsheetDocument.Create(output, SpreadsheetDocumentType.Workbook))
         {
             var book = document.AddWorkbookPart();
             var sheet = book.AddNewPart<WorksheetPart>();
-            sheet.Worksheet = new Worksheet(new SheetData(
+            sheet.Worksheet = new Worksheet(data ?? new SheetData(
                 new Row(TextCell("A1", "Month"), TextCell("B1", "Sales"), TextCell("C1", "Cost")) { RowIndex = 1 },
                 new Row(TextCell("A2", "Jan"), NumberCell("B2", "5"), NumberCell("C2", "4")) { RowIndex = 2 },
                 new Row(TextCell("A3", "Feb"), NumberCell("C3", "6")) { RowIndex = 3 },

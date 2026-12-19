@@ -38,7 +38,7 @@ internal static partial class BrowserWorkbook
                         workbook.TypedWorksheet(book, target.SheetId) is not { } sheet)
                         throw new InvalidDataException("Choose a visible worksheet in an .xlsx workbook.");
 
-                    ApplyAuthoringEdit(book, sheet, edit);
+                    ApplyAuthoringEdit(workbook, target.SheetId, book, sheet, edit);
                 }
                 updated.Position = 0;
                 return updated;
@@ -55,7 +55,8 @@ internal static partial class BrowserWorkbook
             }
         });
 
-    private static void ApplyAuthoringEdit(WorkbookPart book, WorksheetPart sheet, BrowserWorkbookEdit edit)
+    private static void ApplyAuthoringEdit(ExcelPackage workbook, uint sheetId, WorkbookPart book, WorksheetPart sheet,
+        BrowserWorkbookEdit edit)
     {
         switch (edit.Kind)
         {
@@ -69,7 +70,7 @@ internal static partial class BrowserWorkbook
                 BrowserWorkbookTables.ApplyColumnEdit(book, sheet, edit);
                 break;
             case "addChart" or "deleteChart" or "addRule" or "clearRules":
-                BrowserWorkbookVisuals.Apply(book, sheet, edit);
+                BrowserWorkbookVisuals.Apply(workbook, sheetId, book, sheet, edit);
                 break;
             default:
                 throw new InvalidDataException("Choose a supported workbook edit.");

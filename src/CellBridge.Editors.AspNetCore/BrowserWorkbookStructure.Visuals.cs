@@ -226,7 +226,8 @@ internal static partial class BrowserWorkbookVisuals
                 // The structure edit invalidates cached formula values. Excel recalculates on open.
                 if (cell?.CellFormula is not null)
                     return null;
-                return reference.Type == "num" ? ChartNumber(cell, shared) : ChartLabel(cell, shared);
+                var source = ReadChartCell(cell, shared);
+                return reference.Type == "num" ? ChartNumber(source) : ChartLabel(source);
             }).ToArray();
             var updated = Reference(reference.Type, formula, points);
             if (!SameChartMarkup(reference.Element, updated))
