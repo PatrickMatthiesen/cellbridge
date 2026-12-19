@@ -244,10 +244,15 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 if (!_joinedAsWriter)
                     await JoinWriterAsync(cancellationToken);
 
-                // Membership can change between saves. Keep the observed status in this proposal for retries.
-                var status = await SendCoauthAsync("GetCoauthoringStatus", cancellationToken);
-                upload.SubRequestDataAttributes["CoauthVersioning"] =
-                    status.SubResponseDataAttributes.GetValueOrDefault("CoauthStatus") == "Coauthoring" ? "true" : "false";
+                // A host-managed save holds a shared schema lease without joining coauthoring.
+                bool coauthoring = false;
+                if (!_options.HostManagedCommit.HasValue)
+                {
+                    // Keep the observed status in this proposal for retries.
+                    var status = await SendCoauthAsync("GetCoauthoringStatus", cancellationToken);
+                    coauthoring = status.SubResponseDataAttributes.GetValueOrDefault("CoauthStatus") == "Coauthoring";
+                }
+                upload.SubRequestDataAttributes["CoauthVersioning"] = coauthoring ? "true" : "false";
                 var request = CreateRequest(upload);
                 request.ExpectedPackage = _options.HostManagedCommit?.ExpectedPackage;
                 _pending = pending = new(expectedRevision, bytes, binary, request);
@@ -259,7 +264,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
 
             var result = await ExecuteSaveAsync(current, pending, cancellationToken);
             if (result.Succeeded)
-                await NotifySavedAsync();
+                await NotifySavedAsync(_options.HostManagedCommit.HasValue ? cancellationToken : CancellationToken.None);
             return result;
         }
         finally { _gate.Release(); }
@@ -405,12 +410,12 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         return current with { File = file, FileCell = cell, Package = expectedPackage };
     }
 
-    private async Task NotifySavedAsync()
+    private async Task NotifySavedAsync(CancellationToken cancellationToken)
     {
         if (_realTime is not { } channel) return;
         try
         {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
             deadline.CancelAfter(TimeSpan.FromSeconds(2));
             await channel.SendUpdateNotificationAsync(14, """{"etts":["PersistedContentUpdate"],"osn":"Win32","cr":"CC"}""",
                 deadline.Token);
@@ -442,7 +447,25 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         _writerMayExist = true;
         try
         {
-            await SendCoauthAsync("JoinCoauthoring", cancellationToken);
+            if (_options.HostManagedCommit.HasValue)
+            {
+                var request = new FssHttpSubRequest
+                {
+                    Type = SubRequestType.SchemaLock,
+                    SubRequestDataAttributes =
+                    {
+                        ["SchemaLockRequestType"] = "GetLock",
+                        ["ClientID"] = ClientId.ToString("B"),
+                        ["SchemaLockID"] = ExcelSchemaLockId,
+                        ["Timeout"] = _options.LeaseTimeoutSeconds.ToString(CultureInfo.InvariantCulture),
+                    },
+                };
+                await SendSingleAsync(CreateRequest(request), cancellationToken);
+            }
+            else
+            {
+                await SendCoauthAsync("JoinCoauthoring", cancellationToken);
+            }
             _joinedAsWriter = true;
         }
         catch (CellBridgeProtocolException error) when (!error.IsSoapFault && !IsAmbiguous(error))

@@ -76,7 +76,6 @@ internal static class BrowserCoauthor
                     new()
                     {
                         Mode = CellBridgeDocumentSessionMode.EagerWriter,
-                        EnableRealTime = false,
                         AutomaticallyRenewParticipation = false,
                         LeaseTimeoutSeconds = 60,
                         MaxPackageBytes = MaxPackageBytes,
@@ -112,7 +111,7 @@ internal static class BrowserCoauthor
             {
                 try
                 {
-                    if (transport.JoinAttempted)
+                    if (transport.LeaseAttempted)
                         await ReleaseAsync(context, host, expected, subject, clientId);
                 }
                 finally { gate.Release(); }
@@ -219,7 +218,7 @@ internal static class BrowserCoauthor
             Span<byte> digest = stackalloc byte[32];
             HMACSHA256.HashData(_key, identity, digest);
             digest[8] = (byte)((digest[8] & 0x3f) | 0x80);
-            // Joins and exits change document coordination. Serialize browser writers on the same document.
+            // Serialize browser saves and lease cleanup on the same document.
             var gate = _gates[(uint)package.ResourceId.GetHashCode() % _gates.Length];
             return (new Guid(digest[..16]), gate);
         }
@@ -228,7 +227,7 @@ internal static class BrowserCoauthor
     private sealed class CommitTransport(CellBridgeInProcessHost host, CellBridgeActor actor, DocumentPackage expected,
         string origin, string pathBase, TimeProvider clock, DateTimeOffset? expiresAt) : ICellBridgeClientTransport
     {
-        internal bool JoinAttempted { get; private set; }
+        internal bool LeaseAttempted { get; private set; }
         internal bool UploadAttempted { get; private set; }
         internal AcceptedSave? Accepted { get; private set; }
         internal bool IsExpired => expiresAt <= clock.GetUtcNow();
@@ -246,9 +245,9 @@ internal static class BrowserCoauthor
             file.UseResourceId = true;
             file.ResourceId = expected.ResourceId.ToString("D");
             var operation = file.SubRequests.Single();
-            if (operation.Type == SubRequestType.Coauth &&
-                operation.SubRequestDataAttributes.GetValueOrDefault("CoauthRequestType") == "JoinCoauthoring")
-                JoinAttempted = true;
+            if (operation.Type == SubRequestType.SchemaLock &&
+                operation.SubRequestDataAttributes.GetValueOrDefault("SchemaLockRequestType") == "GetLock")
+                LeaseAttempted = true;
 
             if (request.ExpectedPackage is null)
                 return await host.ExecuteAsync(request, actor, origin, pathBase, cancellationToken);
@@ -269,6 +268,10 @@ internal static class BrowserCoauthor
         }
 
         public Task<ICellBridgeRealTimeChannel?> TryConnectRealTimeAsync(RealTimeConnectionTarget target,
-            CancellationToken cancellationToken = default) => Task.FromResult<ICellBridgeRealTimeChannel?>(null);
+            CancellationToken cancellationToken = default)
+        {
+            CheckExpiry();
+            return host.CreateRealTimeConnector(actor).TryConnectRealTimeAsync(target, cancellationToken);
+        }
     }
 }

@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using CellBridge.AspNetCore;
 using CellBridge.Authentication;
 using CellBridge.Client;
@@ -21,10 +22,12 @@ public sealed class BrowserCoauthorTests
     private const string Origin = "https://localhost";
     private const DocumentAccess ReadWrite = DocumentAccess.Read | DocumentAccess.Write;
 
-    [Fact]
-    public async Task BrowserSavesPastTheParticipantLimitWhileTheSameOfficeWriterStaysOpen()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RepeatedBrowserSavesPreserveTheOfficeWriterWithoutStartingATransition(bool enableOfficeRealTime)
     {
-        await using var fixture = await BrowserEditorFixture.StartAsync();
+        await using var fixture = await BrowserEditorFixture.StartAsync(enableOfficeRealTime: enableOfficeRealTime);
         using var owner = await fixture.SignInAsync(Owner);
         using var browser = await fixture.SignInAsync(Browser, canCreate: false);
         var (id, download) = await BrowserEditorFixture.CreateDocumentAsync(owner, DocumentName, "docx");
@@ -34,7 +37,7 @@ public sealed class BrowserCoauthorTests
         var saveCount = CoordinationState.MaxCoauthorSessionParticipants + 2;
         const string officeText = "Paragraph from Office";
 
-        await using (var session = await OpenOfficeAsync(fixture, download))
+        await using (var session = await OpenOfficeAsync(fixture, download, enableRealTime: true))
         {
             await AssertOnlyOfficeWriterAsync(fixture, id, session.ClientId);
             var word = new WordDocumentSession(session);
@@ -47,6 +50,9 @@ public sealed class BrowserCoauthorTests
                 Assert.NotEqual(view.Version, accepted.Version);
                 Assert.Equal($"Browser save {save}", ParagraphText(accepted.Paragraphs[0]));
                 view = accepted;
+                await AssertOnlyOfficeWriterAsync(fixture, id, session.ClientId);
+                if (enableOfficeRealTime)
+                    await AssertPersistedContentHintAsync(session);
 
                 if (save == saveCount / 2)
                 {
@@ -269,11 +275,12 @@ public sealed class BrowserCoauthorTests
     private static InProcessCellBridgeTransport OfficeTransport(BrowserEditorFixture fixture) =>
         new(new CellBridgeRequestProcessor(fixture.Service), Origin, Actor(Office));
 
-    private static Task<CellBridgeDocumentSession> OpenOfficeAsync(BrowserEditorFixture fixture, string download) =>
-        CellBridgeDocumentSession.OpenAsync(OfficeTransport(fixture), DocumentUri(download), new()
+    private static Task<CellBridgeDocumentSession> OpenOfficeAsync(BrowserEditorFixture fixture, string download,
+        bool enableRealTime = false) =>
+        CellBridgeDocumentSession.OpenAsync(fixture.CreateTransport(Actor(Office)), DocumentUri(download), new()
         {
             Mode = CellBridgeDocumentSessionMode.EagerWriter,
-            EnableRealTime = false,
+            EnableRealTime = enableRealTime,
             AutomaticallyRenewParticipation = false,
         });
 
@@ -296,8 +303,31 @@ public sealed class BrowserCoauthorTests
         Assert.Equal(Office, editor.Owner?.Subject);
         Assert.Equal(clientId, editor.ClientId);
         Assert.True(editor.AsEditor);
-        Assert.Equal(Office, Assert.Single(control.Coordination.SchemaOwners).OwnerSubject);
+        var schemaOwner = Assert.Single(control.Coordination.SchemaOwners);
+        Assert.Equal(Office, schemaOwner.OwnerSubject);
+        Assert.Equal(clientId, Guid.Parse(schemaOwner.Client!));
+        Assert.Equal(clientId, Guid.Parse(Assert.Single(control.Coordination.CoauthorClients)));
+        Assert.False(control.Coordination.CoauthorTransitionPending);
         Assert.Null(control.Coordination.HostLock);
+    }
+
+    private static async Task AssertPersistedContentHintAsync(CellBridgeDocumentSession session)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await foreach (var notification in session.ReadNotificationsAsync(deadline.Token))
+        {
+            using var message = JsonDocument.Parse(notification);
+            if (message.RootElement.GetProperty("M").GetString() != "updateNotification") continue;
+            var arguments = message.RootElement.GetProperty("A");
+            if (arguments[0].GetInt32() != 14) continue;
+
+            using var payload = JsonDocument.Parse(arguments[1].GetString()!);
+            Assert.Equal("PersistedContentUpdate",
+                Assert.Single(payload.RootElement.GetProperty("etts").EnumerateArray()).GetString());
+            return;
+        }
+
+        Assert.Fail("RTC closed before the persisted content hint arrived.");
     }
 
     private static async Task<WordView> ReadWordAsync(HttpClient client, Guid id)

@@ -5,6 +5,7 @@ using System.Security.Claims;
 using System.Text.RegularExpressions;
 using CellBridge.AspNetCore;
 using CellBridge.Authentication;
+using CellBridge.Client;
 using CellBridge.Storage.InMemory;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
@@ -19,6 +20,10 @@ namespace CellBridge.WebDemo.Tests;
 internal sealed class BrowserEditorFixture(WebApplication app) : IAsyncDisposable
 {
     public CellBridgeDocumentService Service => app.Services.GetRequiredService<CellBridgeDocumentService>();
+
+    public InProcessCellBridgeTransport CreateTransport(CellBridgeActor actor) =>
+        new(app.Services.GetRequiredService<CellBridgeRequestProcessor>(), "https://localhost", actor,
+            connector: app.Services.GetRequiredService<CellBridgeInProcessHost>().CreateRealTimeConnector(actor));
 
     public static async Task<BrowserEditorFixture> StartAsync(Action<IServiceCollection>? configureServices = null,
         bool enableOfficeRealTime = true)

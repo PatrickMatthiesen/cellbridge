@@ -93,6 +93,11 @@ changes on the page and **Back** stays in the editor. A compatible coauthor
 can stay connected. If another application holds an incompatible lock, wait
 for it to release the lock and retry.
 
+A browser save takes a shared lock for the duration of the write. When
+Office real-time notifications are available, the browser editor tells
+connected desktop clients that a new revision is available. If an open
+desktop file still shows the old content, use **Save** to sync changes.
+
 A visible editor checks for saved changes about every five seconds and refreshes
 automatically when idle. Keystrokes stay in your tab until a save or autosave.
 If you have an unsaved draft or a save in progress, the editor keeps your work
