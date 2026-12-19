@@ -172,7 +172,9 @@ public sealed class ExcelDocumentOperationsTests
         stream.Position = 0;
         var current = ExcelDocumentPackage.Execute(stream, batch, "native-base", canEdit: true);
         Assert.Equal(ExcelDocumentStatus.Success, current.Result.Status);
-        using var updated = Assert.IsType<MemoryStream>(current.UpdatedPackage);
+        using var updated = current.UpdatedPackage;
+        Assert.NotNull(updated);
+        Assert.False(updated.CanWrite);
         using var reopened = SpreadsheetDocument.Open(updated, false);
         Assert.Equal("42", FindCell(reopened.WorkbookPart!, "Sheet1", "A1")!.CellValue!.Text);
         Assert.Equal(CellValues.Boolean, FindCell(reopened.WorkbookPart!, "Operations", "B1")!.DataType!.Value);

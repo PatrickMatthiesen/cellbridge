@@ -1,0 +1,348 @@
+using System.Buffers.Binary;
+using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Xml.Linq;
+
+namespace CellBridge.Client.Tests;
+
+public sealed class RawOfficeZipTests
+{
+    private const string ArchiveComment = "package comment";
+    private static ReadOnlySpan<byte> Prefix => "package prefix"u8;
+    private static readonly OfficePackageLimits Limits = new();
+
+    [Theory]
+    [InlineData("ordinary")]
+    [InlineData("owned")]
+    [InlineData("slice")]
+    [InlineData("positioned")]
+    public void EditorProjectionVerifiesActualExpandedSizesOfExternalStreams(string streamKind)
+    {
+        var archive = CreateCompressedArchive(1);
+        UnderstateFirstEntrySize(archive);
+        var prefixed = new byte[archive.Length + 1];
+        archive.CopyTo(prefixed, 1);
+        using var stream = streamKind switch
+        {
+            "owned" => BrowserPackageInput.CreateOwnedStream(archive),
+            "slice" => new MemoryStream(prefixed, 1, archive.Length, writable: false, publiclyVisible: true),
+            "positioned" => new MemoryStream(prefixed, writable: false) { Position = 1 },
+            _ => new MemoryStream(archive, writable: false)
+        };
+        var input = ReadEditorInput(stream, projectSavedPackage: true);
+
+        Assert.False(input.VerifiedProjection);
+        Assert.Throws<InvalidDataException>(() => new RawOfficeZip(input, Limits, Budget()));
+    }
+
+    [Fact]
+    public void VerifiedProjectionCanOnlyUseTheWholeEditorStreamOnce()
+    {
+        var bytes = CreateCompressedArchive(1);
+        using var source = BrowserPackageInput.CreateOwnedStream(bytes);
+        var sourceInput = ReadEditorInput(source);
+        using var zip = new RawOfficeZip(sourceInput, Limits, Budget());
+        using var output = zip.UnchangedForEditor();
+        UnderstateFirstEntrySize(bytes);
+
+        output.Position = 1;
+        Assert.False(ReadEditorInput(output, projectSavedPackage: true).VerifiedProjection);
+        output.Position = 0;
+        Assert.False(ReadEditorInput(output).VerifiedProjection);
+        output.Position = 0;
+        var projection = ReadEditorInput(output, projectSavedPackage: true);
+        Assert.True(projection.VerifiedProjection);
+        Assert.NotSame(bytes, projection.Bytes);
+        Assert.Same(sourceInput.Bytes, projection.Bytes);
+        using var verified = new RawOfficeZip(projection, Limits, Budget());
+        Assert.Equal(1024, verified.ExpandedBytes);
+        output.Position = 0;
+        Assert.False(ReadEditorInput(output, projectSavedPackage: true).VerifiedProjection);
+    }
+
+    [Fact]
+    public void ArbitraryStreamCannotRetainTheEditorSnapshotThroughRead()
+    {
+        var archive = CreateCompressedArchive(1);
+        using var source = new RetainingReadStream(archive);
+        var input = ReadEditorInput(source);
+
+        Assert.NotEmpty(source.Buffers);
+        Assert.All(source.Buffers, buffer => Assert.NotSame(input.Bytes, buffer));
+        using var zip = new RawOfficeZip(input, Limits, Budget());
+        using var output = zip.UnchangedForEditor();
+        Assert.Equal(archive, output.ToArray());
+    }
+
+    [Fact]
+    public async Task EditorOutputDoesNotExposeItsBufferThroughStreamCopies()
+    {
+        var bytes = CreateCompressedArchive(1);
+        using var source = new MemoryStream(bytes);
+        using var zip = new RawOfficeZip(ReadEditorInput(source), Limits, Budget());
+        using var output = zip.UnchangedForEditor();
+        using var destination = new ClearingWriteStream();
+
+        Assert.False(output.CanWrite);
+        Assert.False(output.TryGetBuffer(out _));
+        output.WriteTo(destination);
+        output.CopyTo(destination);
+        output.Position = 0;
+        await output.CopyToAsync(destination);
+        Assert.Equal(bytes, output.ToArray());
+    }
+
+    [Fact]
+    public void ExposingCommitBytesRevokesProjectionProvenance()
+    {
+        using var source = new MemoryStream(CreateCompressedArchive(1));
+        using var zip = new RawOfficeZip(ReadEditorInput(source), Limits, Budget());
+        using var output = zip.UnchangedForEditor();
+        Assert.True(MemoryMarshal.TryGetArray(BrowserPackageInput.GetCommitBytes(output), out var committed));
+        UnderstateFirstEntrySize(committed.AsSpan());
+
+        var input = ReadEditorInput(output, projectSavedPackage: true);
+        Assert.False(input.VerifiedProjection);
+        Assert.Throws<InvalidDataException>(() => new RawOfficeZip(input, Limits, Budget()));
+    }
+
+    [Fact]
+    public void VerifiedRewriteSkipsInflationOnProjectionAndRechecksDeclaredLimits()
+    {
+        using var source = new MemoryStream(CreateCompressedArchive(512));
+        using var zip = new RawOfficeZip(ReadEditorInput(source), Limits, Budget());
+        var changes = new Dictionary<string, XDocument> { ["added.xml"] = new(new XElement("added")) };
+        using var output = zip.RewriteForEditor(changes, new HashSet<string>(), Limits, Budget());
+        Assert.Throws<InvalidDataException>(() => RawOfficeZip.EditorInput.Read(output, output.Length - 1, "Size limit",
+            projectSavedPackage: true));
+        var projection = ReadEditorInput(output, projectSavedPackage: true);
+        Assert.True(projection.VerifiedProjection);
+        using var regularStream = new MemoryStream(output.ToArray());
+        var regular = ReadEditorInput(regularStream, projectSavedPackage: true);
+        Assert.False(regular.VerifiedProjection);
+
+        using var warmProjection = new RawOfficeZip(projection, Limits, Budget());
+        using var warmRegular = new RawOfficeZip(regular, Limits, Budget());
+        var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        using var verified = new RawOfficeZip(projection, Limits, Budget());
+        var projectionBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+        allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        using var fullyValidated = new RawOfficeZip(regular, Limits, Budget());
+        var regularBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+
+        Assert.True(regularBytes - projectionBytes > 64 * 1024,
+            $"Expected allocations for full inflation, got {regularBytes:N0} vs. {projectionBytes:N0} bytes.");
+        Assert.Equal(fullyValidated.ExpandedBytes, verified.ExpandedBytes);
+        Assert.Equal("added", verified.ReadXml("added.xml", Budget()).Root!.Name.LocalName);
+        Assert.Throws<InvalidDataException>(() => new RawOfficeZip(projection, Limits with { MaxPartBytes = 1023 }, Budget()));
+        Assert.Throws<InvalidDataException>(() => new RawOfficeZip(projection,
+            Limits with { MaxExpandedBytes = verified.ExpandedBytes - 1 }, Budget()));
+        Assert.Throws<InvalidDataException>(() => new RawOfficeZip(projection, Limits with { MaxEntries = 512 }, Budget()));
+        Assert.True(MemoryMarshal.TryGetArray(BrowserPackageInput.GetCommitBytes(output), out var committed));
+        Assert.Same(projection.Bytes, committed.Array);
+        Assert.Equal(projection.Bytes.Length, committed.Count);
+    }
+
+    [Fact]
+    public void RewritePreservesPrefixCommentAndUntouchedRecordsWithReversedCentralDirectory()
+    {
+        using var buffer = new NonSeekableMemoryStream();
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            zip.Comment = ArchiveComment;
+            foreach (var name in new[] { "remove.xml", "keep.xml", "change.xml" })
+            {
+                var entry = zip.CreateEntry(name);
+                entry.Comment = $"Comment for {name}";
+                using var stream = entry.Open();
+                stream.Write("<original />"u8);
+            }
+        }
+
+        var original = ReverseCentralDirectoryAndAddPrefix(buffer.ToArray());
+        var before = ReadCentralDirectory(original);
+        Assert.Equal(new[] { "change.xml", "keep.xml", "remove.xml" }, before.Select(entry => entry.Name));
+        Assert.NotEqual(0, original[before[1].LocalOffset + 6] & 8);
+
+        var budget = new PackageMemoryBudget(Limits.MaxSessionBytes);
+        using var raw = new RawOfficeZip(original, Limits.MaxExpandedBytes, budget);
+        var changes = new Dictionary<string, XDocument>
+        {
+            ["add.xml"] = new(new XElement("added")),
+            ["CHANGE.xml"] = new(new XElement("changed"))
+        };
+        var edited = raw.Rewrite(changes, new HashSet<string> { "remove.xml" }, Limits, budget);
+
+        var after = ReadCentralDirectory(edited);
+        Assert.Equal(new[] { "change.xml", "keep.xml", "add.xml" }, after.Select(entry => entry.Name));
+        Assert.Equal(Prefix.ToArray(), edited[..Prefix.Length]);
+        Assert.Equal(Prefix.Length, after[1].LocalOffset);
+        Assert.Equal(original[before[1].LocalOffset..before[0].LocalOffset],
+            edited[after[1].LocalOffset..after[0].LocalOffset]);
+        var keptCentral = original.AsSpan(before[1].Offset, before[1].Length).ToArray();
+        BinaryPrimitives.WriteInt32LittleEndian(keptCentral.AsSpan(42), after[1].LocalOffset);
+        Assert.Equal(keptCentral, edited.AsSpan(after[1].Offset, after[1].Length).ToArray());
+
+        using var reopened = new ZipArchive(new MemoryStream(edited));
+        Assert.Equal(ArchiveComment, reopened.Comment);
+        Assert.Equal("original", ReadRoot(reopened, "keep.xml"));
+        Assert.Equal("changed", ReadRoot(reopened, "change.xml"));
+        Assert.Equal("added", ReadRoot(reopened, "add.xml"));
+    }
+
+    [Fact]
+    public void RewriteChecksExactPackageLimitBeforeAllocatingTheOutput()
+    {
+        using var buffer = new MemoryStream();
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+        using (var stream = zip.CreateEntry("keep.bin", CompressionLevel.NoCompression).Open())
+            stream.Write(new byte[2 * 1024 * 1024]);
+        var budget = new PackageMemoryBudget(Limits.MaxSessionBytes);
+        using var raw = new RawOfficeZip(buffer.ToArray(), Limits.MaxExpandedBytes, budget);
+        var changes = new Dictionary<string, XDocument> { ["add.xml"] = new(new XElement("added")) };
+        var removed = new HashSet<string>();
+        var packageLength = raw.Rewrite(changes, removed, Limits, budget).Length;
+
+        var exactLimit = Limits with { MaxPackageBytes = packageLength };
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var edited = raw.Rewrite(changes, removed, exactLimit, budget);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(packageLength, edited.Length);
+        Assert.InRange(allocated, packageLength, packageLength + 1024 * 1024L);
+
+        var tooSmall = Limits with { MaxPackageBytes = packageLength - 1 };
+        before = GC.GetAllocatedBytesForCurrentThread();
+        var error = Assert.Throws<InvalidDataException>(() => raw.Rewrite(changes, removed, tooSmall, budget));
+        allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Contains("package size limit", error.Message);
+        Assert.InRange(allocated, 0, 1024 * 1024L);
+    }
+
+    [Fact]
+    public void RewriteRetainsPrefixAndCommentWhenRemovingTheLastEntryAndAddingToTheEmptyPackage()
+    {
+        using var buffer = new MemoryStream();
+        buffer.Write(Prefix);
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            zip.Comment = ArchiveComment;
+            zip.CreateEntry("remove.xml");
+        }
+
+        var budget = new PackageMemoryBudget(Limits.MaxSessionBytes);
+        using var raw = new RawOfficeZip(buffer.ToArray(), Limits.MaxExpandedBytes, budget);
+        var empty = raw.Rewrite(new Dictionary<string, XDocument>(), new HashSet<string> { "remove.xml" }, Limits, budget);
+        Assert.Equal(Prefix.Length + 22 + ArchiveComment.Length, empty.Length);
+        Assert.Equal(Prefix.ToArray(), empty[..Prefix.Length]);
+        Assert.Empty(ReadCentralDirectory(empty));
+
+        using var emptyZip = new RawOfficeZip(empty, Limits.MaxExpandedBytes, budget);
+        var changes = new Dictionary<string, XDocument> { ["add.xml"] = new(new XElement("added")) };
+        var edited = emptyZip.Rewrite(changes, new HashSet<string>(), Limits, budget);
+        Assert.Equal(Prefix.ToArray(), edited[..Prefix.Length]);
+        Assert.Equal(Prefix.Length, Assert.Single(ReadCentralDirectory(edited)).LocalOffset);
+        using var reopened = new ZipArchive(new MemoryStream(edited));
+        Assert.Equal(ArchiveComment, reopened.Comment);
+        Assert.Equal("added", ReadRoot(reopened, "add.xml"));
+    }
+
+    private static byte[] ReverseCentralDirectoryAndAddPrefix(byte[] package)
+    {
+        var end = package.Length - 22 - ArchiveComment.Length;
+        var directory = ReadInt32(package, end + 16);
+        var result = new byte[Prefix.Length + package.Length];
+        Prefix.CopyTo(result);
+        package.AsSpan(0, directory).CopyTo(result.AsSpan(Prefix.Length));
+        var position = Prefix.Length + directory;
+        foreach (var entry in ReadCentralDirectory(package).AsEnumerable().Reverse())
+        {
+            package.AsSpan(entry.Offset, entry.Length).CopyTo(result.AsSpan(position));
+            BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(position + 42), Prefix.Length + entry.LocalOffset);
+            position += entry.Length;
+        }
+        package.AsSpan(end).CopyTo(result.AsSpan(position));
+        BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(position + 16), Prefix.Length + directory);
+        return result;
+    }
+
+    private static RawOfficeZip.EditorInput ReadEditorInput(Stream stream, bool projectSavedPackage = false) =>
+        RawOfficeZip.EditorInput.Read(stream, Limits.MaxPackageBytes, "Size limit", projectSavedPackage);
+
+    private static PackageMemoryBudget Budget() => new(Limits.MaxSessionBytes);
+
+    private static byte[] CreateCompressedArchive(int count)
+    {
+        using var output = new MemoryStream();
+        using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var bytes = new byte[1024];
+            for (var index = 0; index < count; index++)
+            {
+                using var entry = zip.CreateEntry($"part{index}.bin").Open();
+                entry.Write(bytes);
+            }
+        }
+        return output.ToArray();
+    }
+
+    private static void UnderstateFirstEntrySize(Span<byte> archive)
+    {
+        var directory = BinaryPrimitives.ReadInt32LittleEndian(archive[^6..]);
+        BinaryPrimitives.WriteUInt32LittleEndian(archive[(directory + 24)..], 1);
+    }
+
+    private static List<CentralRecord> ReadCentralDirectory(byte[] package)
+    {
+        var end = package.Length - 22 - ArchiveComment.Length;
+        var entries = new List<CentralRecord>();
+        for (var offset = ReadInt32(package, end + 16); offset < end;)
+        {
+            var nameLength = ReadUInt16(package, offset + 28);
+            var length = 46 + nameLength + ReadUInt16(package, offset + 30) + ReadUInt16(package, offset + 32);
+            var name = Encoding.UTF8.GetString(package, offset + 46, nameLength);
+            entries.Add(new(name, ReadInt32(package, offset + 42), offset, length));
+            offset += length;
+        }
+        return entries;
+    }
+
+    private static string ReadRoot(ZipArchive zip, string name)
+    {
+        using var stream = zip.GetEntry(name)!.Open();
+        return XDocument.Load(stream).Root!.Name.LocalName;
+    }
+
+    private static int ReadInt32(byte[] bytes, int offset) => BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset));
+    private static int ReadUInt16(byte[] bytes, int offset) => BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(offset));
+
+    private sealed record CentralRecord(string Name, int LocalOffset, int Offset, int Length);
+
+    private sealed class NonSeekableMemoryStream : MemoryStream
+    {
+        public override bool CanSeek => false;
+    }
+
+    private sealed class RetainingReadStream(byte[] bytes) : MemoryStream(bytes, writable: false)
+    {
+        internal List<byte[]> Buffers { get; } = [];
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            Buffers.Add(buffer);
+            return base.Read(buffer, offset, count);
+        }
+    }
+
+    private sealed class ClearingWriteStream : MemoryStream
+    {
+        public override void Write(byte[] buffer, int offset, int count) => buffer.AsSpan(offset, count).Clear();
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Assert.True(MemoryMarshal.TryGetArray(buffer, out var segment));
+            segment.AsSpan().Clear();
+            return ValueTask.CompletedTask;
+        }
+    }
+}

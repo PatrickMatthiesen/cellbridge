@@ -250,24 +250,24 @@ public sealed class WorkbookIntegrationTests
         var (path, download) = await CreateWorkbookAsync(owner);
         var blank = await ReadWorkbookAsync(owner, path);
 
-        using var saved = await SaveAsync(owner, path, blank, blank.CsrfToken, ("A1", "42.5"), ("AZ500", "000123"));
+        using var saved = await SaveAsync(owner, path, blank, blank.CsrfToken, ("A1", "42.5"), ("DX10000", "000123"));
         var workbook = await ReadResponseAsync(saved);
         AssertCell(workbook, "A1", "42.5");
-        AssertCell(workbook, "AZ500", "000123");
+        AssertCell(workbook, "DX10000", "000123");
 
         var cells = await DownloadCellsAsync(owner, download);
         var number = cells["A1"];
         Assert.Equal("42.5", number.Value);
         Assert.Equal(CellValues.Number, number.DataType ?? CellValues.Number);
-        var paddedId = cells["AZ500"];
+        var paddedId = cells["DX10000"];
         Assert.Equal("000123", paddedId.Value);
         Assert.Contains(paddedId.DataType, new CellValues?[] { CellValues.InlineString, CellValues.SharedString, CellValues.String });
     }
 
     [Theory]
-    [InlineData("AZ501")]
-    [InlineData("BA500")]
-    [InlineData("BA501")]
+    [InlineData("DX10001")]
+    [InlineData("DY10000")]
+    [InlineData("DY10001")]
     public async Task BrowserSaveRejectsTheEntireBatchWhenACellIsOutsideTheEditableBounds(string outOfBoundsAddress)
     {
         await using var fixture = await BrowserEditorFixture.StartAsync();

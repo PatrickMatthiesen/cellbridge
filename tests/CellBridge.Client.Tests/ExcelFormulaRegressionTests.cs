@@ -16,6 +16,8 @@ public sealed class ExcelFormulaRegressionTests
         "SUM(LOG10:ABC10!B2,XFE1:INDEX(D2:D11,2),LOG10(C2))")]
     [InlineData("C2", "SUM($1 : 2,$A : B,1:$1048576,A:$XFD)", "SUM($1 : 3,$A : C,2:$1048576,B:$XFD)")]
     [InlineData("C2", "SUM(#REF!:2,3:#REF!,#REF!:B,C:#REF!)", "SUM(#REF!:3,4:#REF!,#REF!:C,D:#REF!)")]
+    [InlineData("C2", "SUM('Scope'!XFD1:A1,1048576:1,XFD:A,#REF!,Prices[A1])",
+        "SUM('Scope'!#REF!:B2,#REF!:2,#REF!:B,#REF!,Prices[A1])")]
     public void SharedFormulaMovesRelativeReferences(string follower, string master, string expected)
     {
         var workbook = WithRows(
@@ -26,6 +28,18 @@ public sealed class ExcelFormulaRegressionTests
             FormulaRow(2, follower, new CellFormula { FormulaType = CellFormulaValues.Shared, SharedIndex = 0 }));
 
         Assert.Equal(ExcelCellValue.Formula(expected), ReadValue(workbook, follower));
+    }
+
+    [Fact]
+    public void SharedFormulaCopyRejectsAnOversizedTemplate()
+    {
+        var formula = "\"" + new string('a', 8190) + "\"";
+        var origin = new CellAddress(1, 1);
+        var destination = new CellAddress(1, 2);
+
+        Assert.Equal(formula, ExcelFormula.Translate(formula, origin, destination));
+        var error = Assert.Throws<InvalidDataException>(() => ExcelFormula.Translate(formula + " ", origin, destination));
+        Assert.Contains("formula length limit", error.Message);
     }
 
     [Theory]

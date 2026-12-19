@@ -284,6 +284,14 @@ public sealed class NativeDocumentOperationsTests
         using var oversizedWrite = await PostAsync(owner, oversizedPath, oversizedMetadata.CsrfToken,
             new { operation = "addSheet", oversizedMetadata.Version, sheetName = "Rejected" });
         Assert.Equal(HttpStatusCode.RequestEntityTooLarge, oversizedWrite.StatusCode);
+
+        using var staleOperation = await PostAsync(owner, oversizedPath, oversizedMetadata.CsrfToken,
+            new { operation = "addSheet", version = "stale", sheetName = "Rejected" });
+        Assert.Equal(HttpStatusCode.Conflict, staleOperation.StatusCode);
+        var editorPath = $"/api/workbooks/{oversized.ResourceId:D}";
+        using var staleEdit = await PostAsync(owner, editorPath, oversizedMetadata.CsrfToken,
+            new { version = "stale", changes = new[] { new { sheet = "Sheet1", address = "A1", value = "7" } } });
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, staleEdit.StatusCode);
     }
 
     private static string OperationsPath(string section, Guid id) => $"/api/{section}/{id:D}/operations";

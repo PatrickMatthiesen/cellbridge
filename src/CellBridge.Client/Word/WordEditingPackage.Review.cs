@@ -4,18 +4,20 @@ internal sealed record WordCommentProjection(string Id, int Source, string? Pare
     bool Resolved, int Start, int Length, bool CanReview);
 
 internal sealed record WordReviewAction(string Kind, int Source, string? Id = null,
-    string? Text = null, int? Start = null, int? Length = null);
+    string? Text = null, int? Start = null, int? Length = null, int? EndSource = null, int? End = null,
+    string[]? ReplacementParagraphs = null);
 
 internal sealed record WordEditingView(WordParagraphProjection[] Paragraphs, WordTrackedChange[] Revisions, WordCommentProjection[] Comments,
-    bool ReadOnly, bool TrackChanges);
+    bool ReadOnly, bool TrackChanges, WordLayout Layout);
 
 internal static partial class WordEditingPackage
 {
-    internal static WordEditingView ReadView(Stream input) =>
-        WithProjectionDocument(input, static (_, document) => document.ReadView());
+    internal static WordEditingView ReadView(Stream input, Action<string?>? appendStructure = null) =>
+        WithProjectionDocument(input, document => document.ReadView(appendStructure), LayoutMode.Display,
+            projectSavedPackage: true);
 
     internal static MemoryStream Review(Stream input, WordReviewAction action, string author) =>
-        WithProjectionDocument(input, (_, document) => new MemoryStream(document.Review(action, author)));
+        WithProjectionDocument(input, document => document.Review(action, author));
 
     private const int MaxReviewBlocks = 50_000;
     private const int MaxTrackedChanges = 50_000;
@@ -32,9 +34,29 @@ internal static partial class WordEditingPackage
 
     private sealed partial class Document
     {
-        internal WordEditingView ReadView() => new(Project(),
-            ReadRevisions(MaxRuns, MaxText, "The document exceeds the browser's revision limit."),
-            ReadComments(), _locked, _trackChanges);
+        internal WordEditingView ReadView(Action<string?>? appendStructure)
+        {
+            var blocks = new WordBlockLayout[_blocks.Length];
+            var view = new WordEditingView(Project(layouts: blocks),
+                ReadRevisions(MaxRuns, MaxText, "The document exceeds the browser's revision limit."),
+                ReadComments(), _locked, _trackChanges, new WordLayout(ReadPageLayout(), blocks));
+            if (appendStructure is not null)
+                AppendDocumentStructure(appendStructure);
+            return view;
+        }
+
+        private void AppendDocumentStructure(Action<string?> append)
+        {
+            append("/" + _documentPath);
+            var paragraphName = W("p");
+            var paragraphId = CommentParagraphs + "paraId";
+            foreach (var block in _blocks)
+            {
+                append(block.Name.NamespaceName);
+                append(block.Name.LocalName);
+                append(block.Name == paragraphName ? (string?)block.Attribute(paragraphId) : null);
+            }
+        }
 
         internal byte[]? TryReview(int source, string id, WordReviewDecision decision)
         {
@@ -45,7 +67,7 @@ internal static partial class WordEditingPackage
             return SaveDocument();
         }
 
-        internal byte[] Review(WordReviewAction action, string author)
+        internal MemoryStream Review(WordReviewAction action, string author)
         {
             if (_locked)
                 throw new InvalidDataException("Open this protected or signed document in Word to review it.");
@@ -55,6 +77,13 @@ internal static partial class WordEditingPackage
                 throw new InvalidDataException("Choose a review range within the document's text limit.");
             if (!IsXmlText(author) || action.Text is { } text && (text.Length > MaxText || !IsXmlText(text)))
                 throw new InvalidDataException("Remove unsupported characters from the review text.");
+            if (action.EndSource is not null || action.End is not null || action.ReplacementParagraphs is not null)
+            {
+                if (action.Kind != "suggest")
+                    throw new InvalidDataException("Only a text suggestion can replace a paragraph range.");
+                ApplyRangeSuggestion(action, author);
+                return SaveDocumentForEditor();
+            }
 
             switch (action.Kind)
             {
@@ -67,7 +96,13 @@ internal static partial class WordEditingPackage
                 default:
                     throw new InvalidDataException("Choose a supported Word review action.");
             }
-            return SaveDocument();
+            return SaveDocumentForEditor();
+        }
+
+        private MemoryStream SaveDocumentForEditor()
+        {
+            _changes[_documentPath] = _document;
+            return PackageOperation(() => _zip.RewriteForEditor(_changes, new HashSet<string>(), _limits, _budget), _packageError);
         }
 
         private byte[] SaveDocument()

@@ -6,6 +6,9 @@ namespace CellBridge.Client.Excel;
 
 internal sealed class ExcelWorksheet
 {
+    internal static readonly XName StructureRevisionAttribute =
+        XName.Get("structureRevision", "urn:cellbridge:spreadsheet:structure");
+
     private const long MaxFormulaComparisonCharacters = 16L * 1024 * 1024;
     private sealed record Row(XElement Element, SortedList<int, XElement> Cells);
     private readonly ExcelPackage _package;
@@ -17,11 +20,12 @@ internal sealed class ExcelWorksheet
     private readonly CellRange[] _merged;
     private readonly (CellRange Range, string Type)[] _formulaRanges;
     private readonly bool _protected;
+    private bool _hasImplicitCoordinates;
     private (CellRange Range, uint HeaderRows)[]? _tableHeaders;
     private PlainEditingRestrictions? _plainEditing;
 
-    private sealed record PlainEditingRestrictions(bool ReadOnly, CellRange[] Links, CellRange[] Calculated,
-        uint[] ColumnStyles);
+    private sealed record PlainEditingRestrictions(bool ReadOnly, CellRange[] Locked, CellRange[] Calculated,
+        CellRange[] Tables, uint[] ColumnStyles, ExcelPlainValidation[] Validations);
 
     internal ExcelWorksheet(ExcelPackage package, XElement root, string part)
     {
@@ -38,7 +42,9 @@ internal sealed class ExcelWorksheet
         var rowIndex = 0;
         foreach (var row in _data.Elements(S + "row"))
         {
-            var index = (int?)row.Attribute("r") ?? rowIndex + 1;
+            var explicitRow = (int?)row.Attribute("r");
+            _hasImplicitCoordinates |= explicitRow is null;
+            var index = explicitRow ?? rowIndex + 1;
             if (index <= rowIndex || index > CellAddress.LastRow)
                 throw new InvalidDataException("Worksheet rows are out of order or out of range.");
             rowIndex = index;
@@ -47,7 +53,9 @@ internal sealed class ExcelWorksheet
             var column = 0;
             foreach (var cell in row.Elements(S + "c"))
             {
-                var address = (string?)cell.Attribute("r") is { } reference
+                var reference = (string?)cell.Attribute("r");
+                _hasImplicitCoordinates |= reference is null;
+                var address = reference is not null
                     ? CellAddress.Parse(reference) : new CellAddress(index, column + 1);
                 if (address.Row != index || address.Column <= column || address.Column > CellAddress.LastColumn)
                     throw new InvalidDataException("Worksheet cells are out of order or out of range.");
@@ -83,27 +91,100 @@ internal sealed class ExcelWorksheet
         bool includeFormulaCache)
     {
         var value = Value(cell, address);
-        var cached = includeFormulaCache && value.Type == ExcelCellType.Formula && cell!.Element(S + "v") is { } result &&
-            (result.Value.Length > 0 || (string?)cell.Attribute("t") == "str") ? Scalar(cell) : null;
+        var cached = includeFormulaCache && value.Type == ExcelCellType.Formula ? FormulaCache(cell!) : null;
         return (value, cached);
     }
+
+    private ExcelCellValue? FormulaCache(XElement cell) => cell.Element(S + "v") is { } result &&
+        (result.Value.Length > 0 || (string?)cell.Attribute("t") == "str") ? Scalar(cell) : null;
 
     internal ExcelCellValue Value(CellAddress address) => Value(Find(address), address);
 
     internal IEnumerable<CellAddress> Addresses(CellRange? bounds = null)
     {
-        foreach (var (row, contents) in _rows)
+        var firstRow = bounds?.Start.Row ?? 1;
+        var lastRow = bounds?.End.Row ?? CellAddress.LastRow;
+        var firstColumn = bounds?.Start.Column ?? 1;
+        var lastColumn = bounds?.End.Column ?? CellAddress.LastColumn;
+        for (var index = LowerBound(_rows.Keys, firstRow); index < _rows.Count; index++)
         {
-            if (bounds is { } range && row > range.End.Row)
+            var row = _rows.Keys[index];
+            if (row > lastRow)
                 yield break;
-            if (bounds is { } start && row < start.Start.Row)
-                continue;
-            foreach (var column in contents.Cells.Keys)
+            var columns = _rows.Values[index].Cells.Keys;
+            for (var offset = LowerBound(columns, firstColumn); offset < columns.Count; offset++)
             {
-                if (bounds is { } limit && column > limit.End.Column)
+                var column = columns[offset];
+                if (column > lastColumn)
                     break;
-                if (bounds is null || column >= bounds.Value.Start.Column)
-                    yield return new CellAddress(row, column);
+                yield return new CellAddress(row, column);
+            }
+        }
+
+        static int LowerBound(IList<int> positions, int target)
+        {
+            if (target == 1)
+                return 0;
+            var low = 0;
+            var high = positions.Count;
+            while (low < high)
+            {
+                var middle = low + (high - low) / 2;
+                if (positions[middle] < target)
+                    low = middle + 1;
+                else
+                    high = middle;
+            }
+            return low;
+        }
+    }
+
+    internal readonly struct GridCell(ExcelWorksheet worksheet, CellAddress address, XElement element, uint? rowStyle)
+    {
+        internal CellAddress Address => address;
+        internal ExcelCellValue ReadValue(bool ignoreCalculatedResult) => worksheet.Value(element, address, ignoreCalculatedResult);
+        internal ExcelCellValue? FormulaCache => worksheet.FormulaCache(element);
+        internal uint Style => (uint?)element.Attribute("s") ?? rowStyle ?? worksheet.ColumnStyle(address.Column);
+        internal bool IsEditable(uint style, bool allowOrdinaryFormula) =>
+            worksheet.IsPlainCellEditable(address, element, style, allowOrdinaryFormula);
+
+        internal string Reference
+        {
+            get
+            {
+                var reference = (string?)element.Attribute("r");
+                if (reference is null)
+                    return address.ToString();
+
+                // The coordinates were parsed when the sheet was indexed. Reuse an uppercase A1 reference.
+                var index = 0;
+                while (index < reference.Length && reference[index] is >= 'A' and <= 'Z')
+                    index++;
+                if (index == 0 || index == reference.Length || reference[index] is < '1' or > '9')
+                    return address.ToString();
+                for (index++; index < reference.Length; index++)
+                    if (!char.IsAsciiDigit(reference[index]))
+                        return address.ToString();
+                return reference;
+            }
+        }
+    }
+
+    internal IEnumerable<GridCell> GridCells(CellRange bounds)
+    {
+        foreach (var (index, row) in _rows)
+        {
+            if (index > bounds.End.Row)
+                yield break;
+            if (index < bounds.Start.Row)
+                continue;
+            var style = CustomRowStyle(row);
+            foreach (var (column, cell) in row.Cells)
+            {
+                if (column > bounds.End.Column)
+                    break;
+                if (column >= bounds.Start.Column)
+                    yield return new GridCell(this, new CellAddress(index, column), cell, style);
             }
         }
     }
@@ -113,12 +194,11 @@ internal sealed class ExcelWorksheet
         if (_plainEditing is not null)
             return;
 
-        XName alternate = XName.Get("AlternateContent", "http://schemas.openxmlformats.org/markup-compatibility/2006");
-        var readOnly = _root.Elements().Any(element => element.Name == alternate ||
-            element.Name.Namespace == S && element.Name.LocalName is
-                "sheetProtection" or "protectedRanges" or "dataValidations" or "tableParts" or
-                "pivotTableParts" or "extLst" or "conditionalFormatting");
-        readOnly |= _package.HasStructuredDataRelationships(_part);
+        var readOnly = _root.Elements().Any(element => element.Name.Namespace != S || element.Name.LocalName is
+            "sheetProtection" or "protectedRanges" or "pivotTableParts" or "extLst" or "sortState" or "customSheetViews");
+        var filters = _root.Elements(S + "autoFilter").Take(2).ToArray();
+        readOnly |= !ExcelPlainTable.IsOff(_root.Element(S + "sheetPr")?.Attribute("filterMode")) ||
+            filters.Length > 1 || filters.Any(filter => !ExcelPlainTable.IsInactiveFilter(filter));
         var links = _root.Elements(S + "hyperlinks").Elements(S + "hyperlink")
             .Select(link => CellRange.Parse(Required(link, "ref"))).ToArray();
         var calculated = _formulaRanges.Where(formula => formula.Type is "array" or "dataTable")
@@ -133,7 +213,15 @@ internal sealed class ExcelWorksheet
                 throw new InvalidDataException("Open this workbook in Excel to work with its worksheet structure.");
             foreach (var (column, cell) in contents.Cells)
             {
-                var formula = cell.Elements(S + "f").SingleOrDefault();
+                XElement? formula = null;
+                for (var child = cell.FirstNode; child is not null; child = child.NextNode)
+                {
+                    if (child is not XElement element || element.Name != S + "f")
+                        continue;
+                    if (formula is not null)
+                        throw new InvalidOperationException("The cell contains more than one formula.");
+                    formula = element;
+                }
                 var type = (string?)formula?.Attribute("t");
                 if (type is not (null or "normal" or "shared" or "array" or "dataTable"))
                     throw new InvalidDataException("Open this workbook in Excel to work with its formula type.");
@@ -151,15 +239,308 @@ internal sealed class ExcelWorksheet
             if (min <= maxColumns)
                 Array.Fill(columnStyles, style, min, Math.Min(max, maxColumns) - min + 1);
         }
-        _plainEditing = new PlainEditingRestrictions(readOnly, links, calculated, columnStyles);
+        var locked = new List<CellRange>(links);
+        var tables = new List<CellRange>();
+        var maxLocked = maxRanges - _merged.Length;
+        var unlockedFormats = 0;
+        if (!readOnly)
+            readOnly = !ReadConditionalRanges(locked, maxLocked, out unlockedFormats) ||
+                !ReadPlainTables(tables, locked, maxLocked - unlockedFormats);
+        var validations = readOnly ? [] : ExcelPlainValidation.Read(_package, _root, _part);
+        _package.Charge(32L * (locked.Count + tables.Count + unlockedFormats));
+        _plainEditing = new PlainEditingRestrictions(readOnly || validations is null, locked.ToArray(), calculated,
+            tables.ToArray(), columnStyles, validations ?? []);
     }
 
+    private bool ReadPlainTables(List<CellRange> tables, List<CellRange> locked, int maxRanges)
+    {
+        const int maxTables = 128;
+        if (_package.PlainTableParts(_root, _part, maxTables) is not { } parts)
+            return false;
+        var ids = new HashSet<uint>();
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in parts)
+        {
+            if (ExcelPlainTable.Read(part, maxRanges - locked.Count) is not { } table ||
+                !ids.Add((uint)part.Attribute("id")!) ||
+                !names.Add(Required(part, "displayName")) ||
+                tables.Any(range => ExcelPlainTable.Intersects(range, table.Range)) ||
+                _merged.Any(range => ExcelPlainTable.Intersects(range, table.Range)))
+                return false;
+            tables.Add(table.Range);
+            // A calculated column can contain literal overrides. Lock them without treating them as formula caches.
+            locked.AddRange(table.LockedRanges);
+        }
+        return true;
+    }
+
+    private bool ReadConditionalRanges(List<CellRange> locked, int maxRanges, out int unlocked)
+    {
+        unlocked = 0;
+        int? differentialFormatCount = null;
+        foreach (var format in _root.Elements(S + "conditionalFormatting"))
+        {
+            if (!ExcelPlainTable.HasOnlyAttributes(format, "sqref", "pivot") ||
+                !ExcelPlainTable.IsOff(format.Attribute("pivot")) || !format.HasElements || ExcelPlainTable.HasText(format) ||
+                format.Elements().Any(rule => rule.Name != S + "cfRule") ||
+                format.Descendants().Any(element => element.Name.Namespace != S || element.Name == S + "extLst") ||
+                (string?)format.Attribute("sqref") is not { } references)
+                return false;
+
+            var remaining = maxRanges - locked.Count - unlocked;
+            var targets = references.Split([' ', '\t', '\r', '\n'], remaining + 1, StringSplitOptions.RemoveEmptyEntries);
+            if (targets.Length == 0 || targets.Length > remaining)
+                return false;
+            foreach (var target in targets)
+            {
+                if (!ExcelPlainTable.TryRange(target, out var range))
+                    return false;
+                if (targets.Length == 1 && format.Elements().All(rule => IsValueBasedConditionalRule(rule, ref differentialFormatCount)))
+                    unlocked++;
+                else
+                    locked.Add(range);
+            }
+        }
+        return true;
+    }
+
+    private bool IsValueBasedConditionalRule(XElement rule, ref int? differentialFormatCount)
+    {
+        if (!int.TryParse((string?)rule.Attribute("priority"), NumberStyles.None, CultureInfo.InvariantCulture, out var priority) ||
+            priority <= 0 || ExcelPlainTable.HasText(rule) || !IsConditionalBoolean(rule.Attribute("stopIfTrue")))
+            return false;
+
+        var children = rule.Elements().Take(3).ToArray();
+        if ((string?)rule.Attribute("type") == "cellIs")
+        {
+            if (!ExcelPlainTable.HasOnlyAttributes(rule, "type", "priority", "stopIfTrue", "operator", "dxfId"))
+                return false;
+            if (rule.Attribute("dxfId") is { } dxfId)
+            {
+                differentialFormatCount ??= _package.StylesRoot?.Element(S + "dxfs")?.Elements(S + "dxf").Count() ?? 0;
+                if (!uint.TryParse(dxfId.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var index) ||
+                    index >= differentialFormatCount.Value)
+                    return false;
+            }
+
+            var operation = (string?)rule.Attribute("operator");
+            var count = operation switch
+            {
+                "equal" or "notEqual" or "lessThan" or "lessThanOrEqual" or "greaterThan" or "greaterThanOrEqual" => 1,
+                "between" or "notBetween" => 2,
+                _ => 0
+            };
+            return count > 0 && children.Length == count &&
+                children.All(formula => IsConditionalLiteral(formula, allowText: operation == "equal"));
+        }
+
+        if (!ExcelPlainTable.HasOnlyAttributes(rule, "type", "priority", "stopIfTrue") || children.Length != 1)
+            return false;
+
+        return (string?)rule.Attribute("type") switch
+        {
+            "dataBar" => IsValueBasedDataBar(children[0]),
+            "colorScale" => IsValueBasedColorScale(children[0]),
+            _ => false
+        };
+    }
+
+    private static bool IsConditionalLiteral(XElement formula, bool allowText)
+    {
+        if (formula.Name != S + "formula" || !ExcelPlainTable.HasOnlyAttributes(formula) ||
+            formula.FirstNode is not XText text || text.NextNode is not null || text.Value.Length > 512)
+            return false;
+
+        var literal = text.Value.AsSpan().Trim();
+        if (literal.StartsWith("="))
+            literal = literal[1..].TrimStart();
+        if (TryConditionalNumber(literal, out _))
+            return true;
+        if (!allowText || literal.Length < 2 || literal[0] != '"' || literal[^1] != '"')
+            return false;
+
+        var content = literal[1..^1];
+        for (var quote = content.IndexOf('"'); quote >= 0; quote = content.IndexOf('"'))
+        {
+            if (quote + 1 == content.Length || content[quote + 1] != '"')
+                return false;
+            content = content[(quote + 2)..];
+        }
+        return true;
+    }
+
+    private static bool IsValueBasedDataBar(XElement bar)
+    {
+        if (bar.Name != S + "dataBar" || !ExcelPlainTable.HasOnlyAttributes(bar, "minLength", "maxLength", "showValue") ||
+            (string?)bar.Attribute("showValue") is not (null or "1" or "true") || ExcelPlainTable.HasText(bar))
+            return false;
+        var min = (string?)bar.Attribute("minLength") ?? "10";
+        var max = (string?)bar.Attribute("maxLength") ?? "90";
+        var children = bar.Elements().Take(4).ToArray();
+        return uint.TryParse(min, NumberStyles.None, CultureInfo.InvariantCulture, out var minimum) &&
+            uint.TryParse(max, NumberStyles.None, CultureInfo.InvariantCulture, out var maximum) &&
+            minimum <= maximum && maximum <= 100 && children.Length == 3 &&
+            IsConditionalThreshold(children[0], "min") && IsConditionalThreshold(children[1], "max") &&
+            IsConditionalColor(children[2]);
+    }
+
+    private static bool IsValueBasedColorScale(XElement scale)
+    {
+        if (scale.Name != S + "colorScale" || !ExcelPlainTable.HasOnlyAttributes(scale) || ExcelPlainTable.HasText(scale))
+            return false;
+        var children = scale.Elements().Take(7).ToArray();
+        var stops = children.Length / 2;
+        return children.Length is 4 or 6 &&
+            IsConditionalThreshold(children[0], "min", allowNumber: true) &&
+            IsConditionalThreshold(children[stops - 1], "max", allowNumber: true) &&
+            (stops == 2 || IsConditionalThreshold(children[1], "percentile", allowNumber: true)) &&
+            children.Skip(stops).All(IsConditionalColor);
+    }
+
+    private static bool IsConditionalThreshold(XElement threshold, string kind, bool allowNumber = false)
+    {
+        if (threshold.Name != S + "cfvo" || !ExcelPlainTable.HasOnlyAttributes(threshold, "type", "val", "gte") ||
+            threshold.HasElements || ExcelPlainTable.HasText(threshold) || !IsConditionalBoolean(threshold.Attribute("gte")))
+            return false;
+        var type = (string?)threshold.Attribute("type");
+        var value = (string?)threshold.Attribute("val");
+        var hasNumber = TryConditionalNumber(value.AsSpan(), out var number);
+        return type == kind && (kind == "percentile" ? hasNumber && number is >= 0 and <= 100 : value is null || hasNumber) ||
+            allowNumber && type == "num" && hasNumber;
+    }
+
+    private static bool IsConditionalColor(XElement color)
+    {
+        if (color.Name != S + "color" || !ExcelPlainTable.HasOnlyAttributes(color, "rgb", "theme", "indexed", "auto", "tint") ||
+            color.HasElements || ExcelPlainTable.HasText(color) || !ExcelPlainTable.IsOff(color.Attribute("auto")) ||
+            color.Attribute("tint") is { } tint && (!TryConditionalNumber(tint.Value, out var value) || value is < -1 or > 1))
+            return false;
+
+        return ((string?)color.Attribute("rgb"), (string?)color.Attribute("theme"), (string?)color.Attribute("indexed")) switch
+        {
+            ({ Length: 8 } rgb, null, null) => rgb.All(Uri.IsHexDigit),
+            (null, { } theme, null) => uint.TryParse(theme, NumberStyles.None, CultureInfo.InvariantCulture, out var index) && index < 12,
+            (null, null, { } indexed) => uint.TryParse(indexed, NumberStyles.None, CultureInfo.InvariantCulture, out var index) && index <= 65,
+            _ => false
+        };
+    }
+
+    private static bool IsConditionalBoolean(XAttribute? attribute) => attribute?.Value is null or "0" or "1" or "false" or "true";
+
+    private static bool TryConditionalNumber(ReadOnlySpan<char> text, out double value) =>
+        double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) && double.IsFinite(value);
+
     internal bool PlainEditingReadOnly => _plainEditing!.ReadOnly;
+
+    internal string? StructureRevision => (string?)_root.Attribute(StructureRevisionAttribute);
+
+    internal ExcelPlainValidation[] PlainValidations => _plainEditing!.Validations;
+
+    internal CellRange[] PlainTables => _plainEditing!.Tables;
+
+    internal ExcelPlainValidation? PlainValidation(CellAddress address)
+    {
+        foreach (var rule in PlainValidations)
+            foreach (var range in rule.Ranges)
+                if (range.Contains(address))
+                    return rule;
+        return null;
+    }
+
+    internal IEnumerable<CellRange> MergedRanges => _merged;
+
+    internal IEnumerable<(CellAddress Source, string TargetSheet, CellAddress Target)> InternalLinks(CellRange grid)
+    {
+        var links = _root.Elements(S + "hyperlinks").Elements(S + "hyperlink");
+        Dictionary<string, string>? visibleSheets = null;
+        foreach (var group in links.GroupBy(link => CellRange.Parse(Required(link, "ref"))))
+        {
+            var source = group.Key.Start;
+            if (source != group.Key.End || !grid.Contains(source) || group.Count() != 1)
+                continue;
+            var link = group.First();
+            // A relationship ID indicates a linked resource even if a location is also present.
+            if (link.Attributes().Any(attribute => attribute.Name.LocalName == "id") ||
+                !TryParseInternalLink((string?)link.Attribute("location"), out var name, out var target) ||
+                !grid.Contains(target))
+                continue;
+
+            visibleSheets ??= _package.Worksheets(visibleOnly: true)
+                .ToDictionary(sheet => sheet.Name, sheet => sheet.Name, StringComparer.OrdinalIgnoreCase);
+            if (visibleSheets.TryGetValue(name, out var sheetName))
+            {
+                _package.Charge(160L + sheetName.Length * 2L);
+                yield return (source, sheetName, target);
+            }
+        }
+    }
+
+    private static bool TryParseInternalLink(string? location, out string sheetName, out CellAddress target)
+    {
+        sheetName = "";
+        target = default;
+        // A 31-character sheet name can double every apostrophe. An absolute A1 address needs at most 12 characters.
+        if (location is not { Length: > 0 and <= 77 })
+            return false;
+        var separator = location.LastIndexOf('!');
+        if (separator <= 0 || separator == location.Length - 1)
+            return false;
+        var name = location[..separator];
+        if (name.Length >= 2 && name[0] == '\'' && name[^1] == '\'')
+        {
+            var quoted = name[1..^1];
+            if (quoted.Replace("''", "", StringComparison.Ordinal).Contains('\''))
+                return false;
+            name = quoted.Replace("''", "'", StringComparison.Ordinal);
+        }
+        else if (name.Any(character => !char.IsLetterOrDigit(character) && character is not ('_' or '.')))
+            return false;
+        if (name.Length is 0 or > 31 || name.IndexOfAny(['[', ']', ':', '\\', '/', '?', '*']) >= 0 || name.Any(char.IsControl))
+            return false;
+        try
+        {
+            target = CellAddress.Parse(location[(separator + 1)..]);
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        sheetName = name;
+        return true;
+    }
+
+    internal bool HasDrawing => _root.Element(S + "drawing") is not null;
+
+    internal bool ShowGridLines =>
+        (string?)_root.Element(S + "sheetViews")?.Element(S + "sheetView")?.Attribute("showGridLines")
+            is not ("0" or "false");
+
+    internal double? DefaultRowHeight => (double?)_root.Element(S + "sheetFormatPr")?.Attribute("defaultRowHeight");
+
+    internal double? DefaultColumnWidth => (double?)_root.Element(S + "sheetFormatPr")?.Attribute("defaultColWidth");
+
+    internal IEnumerable<(int Index, double? Height, bool Hidden)> RowDimensions(int maxRow)
+    {
+        foreach (var (index, row) in _rows)
+        {
+            if (index > maxRow)
+                yield break;
+            var hidden = IsTrue(row.Element.Attribute("hidden"));
+            if (hidden || row.Element.Attribute("ht") is not null)
+                yield return (index, (double?)row.Element.Attribute("ht"), hidden);
+        }
+    }
+
+    internal IEnumerable<(int Min, int Max, double? Width, bool Hidden)> ColumnDimensions() =>
+        _root.Elements(S + "cols").Elements(S + "col").Select(column =>
+            ((int?)column.Attribute("min") ?? 0, (int?)column.Attribute("max") ?? 0,
+                (double?)column.Attribute("width"), IsTrue(column.Attribute("hidden"))));
 
     internal IEnumerable<CellRange> PlainReadOnlyRanges(CellRange bounds)
     {
         var restrictions = _plainEditing!;
-        foreach (var range in _merged.Concat(restrictions.Links).Concat(restrictions.Calculated))
+        var merges = _merged.SelectMany(range => PlainValidation(range.Start) is null ? [range] : MergeInterior(range));
+        foreach (var range in merges.Concat(restrictions.Locked).Concat(restrictions.Calculated))
         {
             var start = new CellAddress(Math.Max(bounds.Start.Row, range.Start.Row),
                 Math.Max(bounds.Start.Column, range.Start.Column));
@@ -171,56 +552,117 @@ internal sealed class ExcelWorksheet
 
     }
 
+    private static IEnumerable<CellRange> MergeInterior(CellRange range)
+    {
+        if (range.Start.Column < range.End.Column)
+            yield return new CellRange(range.Start with { Column = range.Start.Column + 1 },
+                range.End with { Row = range.Start.Row });
+        if (range.Start.Row < range.End.Row)
+            yield return new CellRange(range.Start with { Row = range.Start.Row + 1 }, range.End);
+    }
+
     internal bool IsPlainCellEditable(CellAddress address, bool allowOrdinaryFormula = false)
     {
+        var cell = Find(address);
+        return IsPlainCellEditable(address, cell, style: null, allowOrdinaryFormula);
+    }
+
+    private bool IsPlainCellEditable(CellAddress address, XElement? cell, uint? style, bool allowOrdinaryFormula)
+    {
         var restrictions = _plainEditing!;
-        if (restrictions.ReadOnly || _merged.Any(range => range.Contains(address)) ||
-            restrictions.Links.Any(range => range.Contains(address)) ||
-            restrictions.Calculated.Any(range => range.Contains(address)))
+        if (restrictions.ReadOnly)
+            return false;
+        var validation = PlainValidation(address);
+        if (restrictions.Validations.Length > 0 && validation is null)
+            return false;
+        foreach (var range in _merged)
+            if (range.Contains(address) && (range.Start != address || validation is null))
+                return false;
+        if (Contains(restrictions.Locked, address) || Contains(restrictions.Calculated, address))
             return false;
 
-        var cell = Find(address);
-        var style = Style(address, cell);
-        if (style != 0 && _package.Styles.CellFormat(style) is null)
+        var index = style ?? Style(address, cell);
+        if (index != 0 && _package.Styles.CellFormat(index) is null)
             return false;
         if (cell is null)
             return true;
 
-        if (cell.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration && attribute.Name != "r" &&
-            attribute.Name != "s" && attribute.Name != "t"))
-            return false;
+        for (var attribute = cell.FirstAttribute; attribute is not null; attribute = attribute.NextAttribute)
+            if (!attribute.IsNamespaceDeclaration && attribute.Name != "r" && attribute.Name != "s" && attribute.Name != "t")
+                return false;
 
         var type = (string?)cell.Attribute("t");
-        if (allowOrdinaryFormula && IsOrdinaryFormula(cell))
-            return type is null or "n" or "str" or "b" or "e" &&
-                cell.Elements().All(element => element.Name == S + "f" || element.Name == S + "v") &&
-                !_formulaRanges.Any(formula => formula.Range.Contains(address));
+        if (validation is null && allowOrdinaryFormula && IsOrdinaryFormula(cell) && !Contains(restrictions.Tables, address))
+        {
+            if (type is not (null or "n" or "str" or "b" or "e"))
+                return false;
+            for (var child = cell.FirstNode; child is not null; child = child.NextNode)
+                if (child is XElement element && element.Name != S + "f" && element.Name != S + "v")
+                    return false;
+            foreach (var range in _formulaRanges)
+                if (range.Range.Contains(address))
+                    return false;
+            return true;
+        }
 
-        if (type is not (null or "n" or "s" or "inlineStr" or "str") ||
-            cell.Elements().Any(element => element.Name != S + "v" && element.Name != S + "is"))
+        if (type is not (null or "n" or "s" or "inlineStr" or "str"))
             return false;
+        for (var child = cell.FirstNode; child is not null; child = child.NextNode)
+            if (child is XElement element && element.Name != S + "v" && element.Name != S + "is")
+                return false;
 
         return type switch
         {
-            "s" => !_package.SharedString(RequiredValue(cell)).Markup.Elements().Any(item => item.Name != S + "t"),
-            "inlineStr" => cell.Element(S + "is") is { } inline && !inline.Elements().Any(item => item.Name != S + "t"),
+            "s" => IsPlainString(_package.SharedString(RequiredValue(cell)).Markup),
+            "inlineStr" => cell.Element(S + "is") is { } inline && IsPlainString(inline),
             _ => true
         };
     }
 
     internal bool IsOrdinaryFormula(CellAddress address) => IsOrdinaryFormula(Find(address));
 
-    private static bool IsOrdinaryFormula(XElement? cell) =>
-        cell?.Element(S + "f") is { HasElements: false } formula &&
-        cell.Attribute("cm") is null && cell.Attribute("vm") is null &&
-        formula.Attributes().All(attribute => attribute.IsNamespaceDeclaration ||
-            attribute.Name == "t" && attribute.Value == "normal");
+    private static bool IsOrdinaryFormula(XElement? cell)
+    {
+        if (cell?.Element(S + "f") is not { HasElements: false } formula ||
+            cell.Attribute("cm") is not null || cell.Attribute("vm") is not null)
+            return false;
+        for (var attribute = formula.FirstAttribute; attribute is not null; attribute = attribute.NextAttribute)
+            if (!attribute.IsNamespaceDeclaration && (attribute.Name != "t" || attribute.Value != "normal"))
+                return false;
+        return true;
+    }
+
+    private static bool IsPlainString(XElement text)
+    {
+        for (var child = text.FirstNode; child is not null; child = child.NextNode)
+            if (child is XElement element && element.Name != S + "t")
+                return false;
+        return true;
+    }
+
+    private static bool Contains(CellRange[] ranges, CellAddress address)
+    {
+        foreach (var range in ranges)
+            if (range.Contains(address))
+                return true;
+        return false;
+    }
 
     private static string RequiredValue(XElement cell) => cell.Element(S + "v")?.Value
         ?? throw new InvalidDataException("A cell references a missing shared string index.");
 
-    internal bool IsCalculatedCell(CellAddress address) =>
-        _plainEditing!.Calculated.Any(range => range.Contains(address));
+    internal bool IsCalculatedCell(CellAddress address)
+    {
+        if (_plainEditing is { } restrictions)
+            return Contains(restrictions.Calculated, address);
+        foreach (var (range, type) in _formulaRanges)
+            if (type is ("array" or "dataTable") && range.Contains(address))
+                return true;
+        return false;
+    }
+
+    internal bool IntersectsCalculatedRange(CellRange bounds) =>
+        _plainEditing!.Calculated.Any(range => ExcelPlainTable.Intersects(range, bounds));
 
     internal bool InvalidateFormulaCaches()
     {
@@ -231,11 +673,14 @@ internal sealed class ExcelWorksheet
             {
                 if (cell.Element(S + "f") is null && !IsCalculatedCell(new CellAddress(row, column)))
                     continue;
-                if (cell.Element(S + "v") is null && cell.Element(S + "is") is null && cell.Attribute("t") is null)
+                var value = cell.Element(S + "v");
+                var inline = cell.Element(S + "is");
+                var type = cell.Attribute("t");
+                if (value is null && inline is null && type is null)
                     continue;
-                cell.Element(S + "v")?.Remove();
-                cell.Element(S + "is")?.Remove();
-                cell.Attribute("t")?.Remove();
+                value?.Remove();
+                inline?.Remove();
+                type?.Remove();
                 changed = true;
             }
         }
@@ -280,12 +725,20 @@ internal sealed class ExcelWorksheet
             return explicitStyle;
         if (_rows.TryGetValue(address.Row, out var row) && CustomRowStyle(row) is { } rowStyle)
             return rowStyle;
-        if (_plainEditing is { } plain && address.Column < plain.ColumnStyles.Length)
-            return plain.ColumnStyles[address.Column];
-        return _columns.LastOrDefault(column => address.Column >= column.Min && address.Column <= column.Max).Style;
+        return ColumnStyle(address.Column);
     }
 
-    private ExcelCellValue Value(XElement? cell, CellAddress address)
+    private uint ColumnStyle(int column)
+    {
+        if (_plainEditing is { } plain && column < plain.ColumnStyles.Length)
+            return plain.ColumnStyles[column];
+        for (var index = _columns.Length - 1; index >= 0; index--)
+            if (column >= _columns[index].Min && column <= _columns[index].Max)
+                return _columns[index].Style;
+        return 0;
+    }
+
+    private ExcelCellValue Value(XElement? cell, CellAddress address, bool ignoreCalculatedResult = false)
     {
         if (cell is null)
             return ExcelCellValue.Blank;
@@ -301,7 +754,7 @@ internal sealed class ExcelWorksheet
             }
             return new ExcelCellValue(ExcelCellType.Formula, text);
         }
-        return Scalar(cell);
+        return ignoreCalculatedResult && IsCalculatedCell(address) ? ExcelCellValue.Blank : Scalar(cell);
     }
 
     private readonly Dictionary<string, (XElement Formula, CellAddress Address)> _sharedFormulaMasters = new(StringComparer.Ordinal);
@@ -381,8 +834,12 @@ internal sealed class ExcelWorksheet
             throw new InvalidOperationException($"Cell {address} belongs to a shared formula, array, data table, spill range, or cell metadata type.");
     }
 
-    internal HashSet<CellAddress> Apply(IReadOnlyDictionary<CellAddress, ExcelCellValue> edits)
+    internal HashSet<CellAddress> Apply(IReadOnlyDictionary<CellAddress, ExcelCellValue> edits, bool persist = true)
     {
+        if (_plainEditing is { Tables.Length: > 0 } restrictions &&
+            edits.Any(edit => edit.Value.Type == ExcelCellType.Formula && Contains(restrictions.Tables, edit.Key)))
+            throw new InvalidDataException("Enter a value in the table cell. Use Excel to add a table formula.");
+
         var changed = new HashSet<CellAddress>();
         var textCountDelta = 0L;
         foreach (var (address, value) in edits.OrderBy(pair => pair.Key))
@@ -390,10 +847,13 @@ internal sealed class ExcelWorksheet
             var previous = Value(address);
             if (Equivalent(previous, value))
                 continue;
-            textCountDelta += (value.Type == ExcelCellType.String ? 1 : 0) - (previous.Type == ExcelCellType.String ? 1 : 0);
+            if (persist)
+                textCountDelta += (value.Type == ExcelCellType.String ? 1 : 0) - (previous.Type == ExcelCellType.String ? 1 : 0);
             Write(address, value);
             changed.Add(address);
         }
+        if (!persist)
+            return changed;
         if (textCountDelta != 0)
             _package.AdjustTextStringCount(textCountDelta);
         foreach (var rowIndex in changed.Select(address => address.Row).Distinct())
@@ -496,24 +956,39 @@ internal sealed class ExcelWorksheet
 
     private string ActualDimension()
     {
-        var populated = _rows.Where(row => row.Value.Cells.Count > 0).ToArray();
-        if (populated.Length == 0)
+        var firstRow = 0;
+        var lastRow = 0;
+        var firstColumn = CellAddress.LastColumn;
+        var lastColumn = 0;
+        foreach (var (index, row) in _rows)
+        {
+            if (row.Cells.Count == 0)
+                continue;
+            if (firstRow == 0)
+                firstRow = index;
+            lastRow = index;
+            firstColumn = Math.Min(firstColumn, row.Cells.Keys[0]);
+            lastColumn = Math.Max(lastColumn, row.Cells.Keys[^1]);
+        }
+        if (firstRow == 0)
             return "A1";
-        var first = new CellAddress(populated[0].Key, populated.Min(row => row.Value.Cells.Keys[0]));
-        var last = new CellAddress(populated[^1].Key, populated.Max(row => row.Value.Cells.Keys[^1]));
-        return new CellRange(first, last).ToString();
+        return new CellRange(new CellAddress(firstRow, firstColumn), new CellAddress(lastRow, lastColumn)).ToString();
     }
 
     private void UpdateDimension()
     {
         // Make implicit coordinates explicit before a row or column insertion changes their interpretation.
-        foreach (var (rowIndex, row) in _rows)
+        if (_hasImplicitCoordinates)
         {
-            if (row.Element.Attribute("r") is null)
-                row.Element.SetAttributeValue("r", rowIndex);
-            foreach (var (column, cell) in row.Cells)
-                if (cell.Attribute("r") is null)
-                    cell.SetAttributeValue("r", new CellAddress(rowIndex, column).ToString());
+            foreach (var (rowIndex, row) in _rows)
+            {
+                if (row.Element.Attribute("r") is null)
+                    row.Element.SetAttributeValue("r", rowIndex);
+                foreach (var (column, cell) in row.Cells)
+                    if (cell.Attribute("r") is null)
+                        cell.SetAttributeValue("r", new CellAddress(rowIndex, column).ToString());
+            }
+            _hasImplicitCoordinates = false;
         }
         var dimension = _root.Element(S + "dimension");
         if (dimension is null)

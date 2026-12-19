@@ -10,9 +10,9 @@ internal static class PowerPointDocumentPackage
         PowerPointDocumentCommand command, string version, bool canEdit, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(input);
-        var (result, updated) = ExecuteCore(() => Read(input, cancellationToken), command, version, canEdit,
-            cancellationToken);
-        return (result, updated is null ? null : new MemoryStream(updated, writable: false));
+        var (result, updated) = ExecuteCore(() => PowerPointPackage.ReadBytes(input, cancellationToken),
+            command, version, canEdit, cancellationToken);
+        return (result, updated is null ? null : BrowserPackageInput.CreateOwnedStream(updated));
     }
 
     internal static (PowerPointDocumentResult Result, byte[]? UpdatedPackage) ExecuteBytes(byte[] input,
@@ -126,19 +126,4 @@ internal static class PowerPointDocumentPackage
 
     internal static bool IsPackageError(Exception error) => error is InvalidDataException or OpenXmlPackageException or
         XmlException or ArgumentException or FormatException or OverflowException or NotSupportedException;
-
-    private static byte[] Read(Stream input, CancellationToken cancellationToken)
-    {
-        using var buffer = new MemoryStream();
-        Span<byte> chunk = stackalloc byte[8192];
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            int count = input.Read(chunk);
-            if (count == 0)
-                return buffer.ToArray();
-            PowerPointPackage.CheckSize(buffer.Length + count);
-            buffer.Write(chunk[..count]);
-        }
-    }
 }

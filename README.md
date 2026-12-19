@@ -116,51 +116,131 @@ was saved before reapplying any edits.
   outline to navigate. Use **Text highlight color** on selected text or set it
   before typing in **Editing** mode. Choose **No color** to remove highlighting.
   **Line spacing** sets selected paragraphs to 1, 1.15, 1.5 or 2 lines. The
-  browser shows a continuous document with Aptos at 12 pt as the fallback for
-  body text.
+  browser starts new pages between paragraphs and between table rows. It
+  keeps headings with the next block and respects explicit page breaks.
+  Word repeats marked header rows when they fit with the body text.
+  A tall text row can continue on another page. Word keeps vertically
+  merged rows together when they fit. For taller groups, the browser
+  looks for a row boundary that leaves the merged text intact. Rows
+  marked to stay together and content without a safe break extend the
+  page. Page breaks can differ from desktop Word.
   The spacing control identifies inherited, exact and minimum spacing. The
   preview uses a fixed line height for both exact and minimum spacing. Text
   edits preserve spacing before and after paragraphs. Use desktop Word to
   adjust those settings.
   Use the list buttons for bullets or numbering. Choose **Find** to replace
-  text. Choose **Suggesting** and select a paragraph to propose new wording.
-  Submit the proposal to save it as tracked changes. Use **Review** to accept
-  or reject individual changes, edit a proposed insertion or discuss a comment.
+  text. Choose **Suggesting** to type, paste or delete text across consecutive
+  editable paragraphs. You can also split a paragraph or join two paragraphs.
+  Press Ctrl+Enter or Command+Enter to submit the tracked change. Press Escape
+  to cancel the draft. In **Review**, use **Previous change** and **Next change**
+  to move between tracked changes. You can accept or reject a change,
+  edit a proposed insertion or discuss a comment. Word records changes to
+  text and paragraph breaks separately. Review each change in turn.
   Select text in an ordinary paragraph to add a comment. You can reply, resolve,
   reopen or delete a thread. Choose **Viewing** to read without editing.
-  Use desktop Word for tables, fields and unsupported revision structures.
+  In **Editing**, use **Insert table** or **Insert picture** to add a table
+  or a PNG or JPEG after the selected block. Select a table paragraph to
+  edit its text. **Table layout** adds or removes rows and columns, changes
+  their sizes, merges or splits cells, and sets cell fills and borders.
+  Choose **Set table cell padding** to set all four margins in points for
+  the selected table. Row and cell overrides still apply. New tables use
+  3 points above and below the text and 7.2 points on each side.
+  Split a merged cell before adding or removing a row or column through it.
+  Splitting keeps the text in the first cell. Select an inline picture to
+  resize it or change its alternative text. Object edits save pending text
+  first and reset Undo. Choose **Insert nested table** in **Table layout**
+  to add a table inside the selected cell. Select a paragraph in the nested
+  table to edit that table. The editor supports up to six table levels,
+  including the outer table. Remove nested tables before deleting their
+  parent cells. Use desktop Word for fields and complex revisions.
 * **Excel.** Enter numbers in A1 and A2 and type `=SUM(A1:A2)` in A3.
-  The editor calculates the result when it saves. It supports basic formulas and
-  rectangular selections within `A1:AZ500` on visible sheets. Select all
+  The editor previews supported formulas and charts before saving. It labels
+  charts that still use saved values. Formulas can reference other visible
+  sheets, absolute named ranges and table columns. For example, use
+  `=SUM('Field log'!J10:J18)` to total nine cells on another sheet.
+  Use `=SUM(Sales[[#Data],[Amount]])` to exclude the header and totals.
+  For an exact lookup, use `=XLOOKUP(A2,Sales[Product],Sales[Amount],"Missing")`
+  or `=INDEX(Sales[Amount],MATCH(A2,Sales[Product],0))`.
+  To find the last matching sale, use
+  `=XLOOKUP(A2,Sales[Product],Sales[Amount],"Missing",0,-1)`.
+  XLOOKUP also supports wildcards and the next smaller or larger number.
+  For approximate MATCH, use numbers sorted in ascending order for mode
+  `1` or descending order for mode `-1`.
+  Select a range and choose **Structure** to insert or delete a row or
+  column, change row heights or column widths, merge or unmerge cells,
+  or apply borders. You can create a table with a header row, resize it,
+  change its style or convert it back to a range. Edit ordinary table
+  values in the grid. In a simple table, use **Structure** to rename
+  a header, add or remove a sum totals row, or fill a blank column with
+  a formula such as `=[@Price]*[@Quantity]`. Calculated columns support
+  arithmetic on input values in the same row.
+  On sheets with input validation, you can edit only
+  the supported input cells. Structural edits save pending changes and
+  clear cell Undo and Redo. Row and column edits support frozen panes,
+  structured table references and shared formulas. New table rows inherit
+  calculated column formulas. The editor expands
+  shared formulas into individual cell formulas. It can move a legacy
+  array formula as a unit. It rejects edits through the array and refuses
+  to delete a table column that a formula still references.
+  To insert a chart, select a header row, a column of category labels and
+  up to six numeric columns. Choose **Structure** and **Insert chart**.
+  Column and line charts support up to 128 data rows. Pie charts use one
+  numeric column.
+  The grid previews conditional colors and font styles for exact text
+  matches and numeric comparisons. It also shows color scales and data
+  bars. Use **Structure** to add numeric comparisons, color scales and
+  data bars or clear rules over a selected range.
+  The grid supports rectangular selections within
+  `A1:DX10000` on visible sheets. Click a worksheet link or press Enter on it
+  to go to another cell. Use a dropdown for a supported named list or
+  enter a whole number within the bounds set by the workbook. Select all
   columns of a data range before sorting. Exclude the header row. Enter a
-  range such as `A1:C10` in the address box to select it. Fill down and
-  fill right adjust relative formula references. Use `=VLOOKUP(A2,D2:E20,2,FALSE)`
+  range such as `A1:C10` in the address box to select it. Fill down, fill
+  right and copy and paste within the same editor adjust relative formula
+  references. Use `$` to fix a column or row. Use `=VLOOKUP(A2,D2:E20,2,FALSE)`
   for an exact match.
   Format editable cells with bold, italic, font color, solid fill or **No fill**.
   **Number format** offers General, Number, Percent, Currency in US dollars
   and Date in `yyyy-mm-dd`. Number, Percent and Currency show two decimal
   places. The grid shows raw values for unsupported number formats. The file
-  keeps those formats and styles you leave alone, such as borders and patterned
-  fills. Use desktop Excel to see and edit those styles and number formats.
-* **Slides.** Use thumbnails to navigate a `.pptx`, edit supported text boxes
-  or add a slide at the end. Set bold, italic, font size from 1 to 400 pt,
+  keeps those formats and styles you leave alone, such as patterned fills.
+* **Slides.** Use thumbnails to navigate a `.pptx`. **Slide actions** lets
+  you insert, duplicate, move or delete a slide. Keep at least one slide.
+  Use **Shape**, **Picture** or **Table** to insert an object. Select a
+  shape or picture to drag it, resize it with the handles or change its
+  stacking order with **Arrange**. Select a table cell to edit its text,
+  change fills and borders, insert or delete rows and columns, adjust
+  their sizes, and merge or split cells. You can edit tables inside
+  unlocked groups. Slide thumbnails show the section name. A duplicate
+  stays in the original slide's section. Moving a slide across a section
+  boundary puts it in the destination section. Use PowerPoint to delete
+  a grouped table or duplicate slides with embedded objects or comments.
+  Set bold, italic, font size from 1 to 400 pt,
   text color and left, center or right alignment for the active paragraph.
-  **Present** uses the same simplified preview. A mixed paragraph previews
-  the first nonempty text run's formatting and keeps run differences for
+  You can edit text inside supported groups without ungrouping the shapes.
+  The preview shows nested groups, linear gradients, arrows, bent and
+  curved connectors, flowchart symbols and custom shapes made of lines,
+  arcs and Bézier curves. The editor uses supported shape guides to
+  calculate the outline and position text inside the shape.
+  **Present** uses the same preview. A mixed paragraph previews the first
+  nonempty text run's formatting and keeps run differences for
   properties you leave alone. If a paragraph has several text colors,
   changing its alignment preserves the colors. Applying one color replaces
   them. After saving, Undo cannot restore the original colors or a font size
   above 400 pt that you replaced. Use desktop PowerPoint to edit individual
   runs or see the full layout.
 
-The editors accept files up to 16 MiB. Word accepts up to 2 MiB per save.
+The editors accept files up to 16 MiB. Word and Slides accept PNG and JPEG
+uploads up to 1.4 MiB each. Word accepts up to 2 MiB per save.
 Excel accepts up to 1,000 cell changes within 256 KiB. Slides accepts up to
 1,000 paragraph changes within 2 MiB. Complex files have further limits.
 The editor package embeds the built Word engine.
 To rebuild it, run `npm ci` and `npm run build` in
 `tools/word-editor`. Run `npm test` there to check editing and saving.
-See [manual browser formatting checks](docs/automated-testing.md#manual-browser-formatting-checks)
-for steps to check formatting and reopen saved files.
+The [Chromium authoring tests](docs/automated-testing.md#chromium-editor-authoring-tests)
+start a disposable WebDemo site, edit all three formats and validate
+the downloads. You can also use the site for
+[manual browser formatting checks](docs/automated-testing.md#manual-browser-formatting-checks).
 
 For native Version History, configure one stable catalog GUID through
 `Parameters__DocumentLibraryId`. To opt in to revision retention in WebDemo, set

@@ -19,9 +19,7 @@ internal static partial class WordEditingPackage
         {
             requestedParagraph = null;
             var result = new Dictionary<int, List<CommentMarker>>();
-            var ranges = new HashSet<(string Kind, string Id)>();
-            var fieldDepth = 0;
-            var deletionRanges = 0;
+            var ranges = BlockRanges;
             var markerCount = 0;
             for (var index = 0; index < _blocks.Length; index++)
             {
@@ -29,13 +27,11 @@ internal static partial class WordEditingPackage
                 var markers = block.Descendants().Where(IsCommentAnchorMarker).Take(MaxComments * 3 + 1).ToArray();
                 if (markers.Length > MaxComments * 3 - markerCount)
                     throw new InvalidDataException("The document exceeds the browser's comment anchor limit.");
-                var uncertain = fieldDepth != 0 || deletionRanges != 0;
-                UpdateRanges(block, ref fieldDepth, ref deletionRanges, ranges);
-                var paragraph = (markers.Length > 0 || index == requestedSource) && !uncertain && fieldDepth == 0 && deletionRanges == 0
+                var paragraph = (markers.Length > 0 || index == requestedSource) && ranges[index].CanDisplay
                     ? MapCommentParagraph(block) : null;
                 var suppressed = paragraph is { Length: 0 } &&
                     (paragraph.Hidden || block.Descendants().Any(IsExcludedDisplayContent));
-                if (index == requestedSource && !suppressed && !ranges.Any(range => range.Kind == "perm"))
+                if (index == requestedSource && !suppressed && !ranges[index].ContinuesPermission)
                     requestedParagraph = paragraph;
                 foreach (var marker in markers)
                 {

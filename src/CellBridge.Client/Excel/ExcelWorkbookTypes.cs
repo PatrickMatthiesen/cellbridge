@@ -5,9 +5,9 @@ namespace CellBridge.Client.Excel;
 public sealed record ExcelWorkbookLimits
 {
     // The server applies StorageLimits.MaxDocumentBytes to both package sizes.
-    public long MaxPackageBytes { get; init; } = 128L * 1024 * 1024;
-    public long MaxExpandedBytes { get; init; } = 128L * 1024 * 1024;
-    public long MaxSessionBytes { get; init; } = 512L * 1024 * 1024;
+    public long MaxPackageBytes { get; init; } = OfficePackageLimits.DefaultPackageBytes;
+    public long MaxExpandedBytes { get; init; } = OfficePackageLimits.DefaultPackageBytes;
+    public long MaxSessionBytes { get; init; } = OfficePackageLimits.DefaultSessionBytes;
     public int MaxCellsPerOperation { get; init; } = 10_000;
     public int MaxRetainedRevisions { get; init; } = 8;
     public int MaxCommitAttempts { get; init; } = 4;
@@ -16,6 +16,16 @@ public sealed record ExcelWorkbookLimits
     internal int MaxEntries { get; init; } = ushort.MaxValue - 1;
     internal long MaxPartBytes { get; init; } = long.MaxValue;
     internal int MaxXmlDepth { get; init; } = 128;
+
+    internal OfficePackageLimits PackageLimits => new()
+    {
+        MaxPackageBytes = MaxPackageBytes,
+        MaxExpandedBytes = MaxExpandedBytes,
+        MaxSessionBytes = MaxSessionBytes,
+        MaxEntries = MaxEntries,
+        MaxPartBytes = MaxPartBytes,
+        MaxXmlDepth = MaxXmlDepth
+    };
 
     internal void Validate()
     {

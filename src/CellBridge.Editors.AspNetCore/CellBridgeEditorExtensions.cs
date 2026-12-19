@@ -50,6 +50,9 @@ public static class CellBridgeEditorExtensions
             MapPage(app, "word", "Word.html", libraryPath);
             assets["word.css"] = Css;
             assets["word.js"] = JavaScript;
+            assets["word-layout.js"] = JavaScript;
+            assets["word-tables.js"] = JavaScript;
+            assets["word-charts.js"] = JavaScript;
             assets["word-engine.js"] = JavaScript;
             assets["word-engine.LICENSE.txt"] = Text;
             assets["word-workspace.js"] = JavaScript;
@@ -61,6 +64,7 @@ public static class CellBridgeEditorExtensions
             assets["workbook.js"] = JavaScript;
             assets["workbook-client.js"] = JavaScript;
             assets["workbook-summary.js"] = JavaScript;
+            assets["workbook-charts.js"] = JavaScript;
             assets["workbook-client.d.ts"] = Text;
         }
         if (options.EnableSlides)

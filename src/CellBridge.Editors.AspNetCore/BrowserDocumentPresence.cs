@@ -29,12 +29,8 @@ internal static partial class BrowserDocumentEndpoints
     {
         var request = context.Request;
         var ct = context.RequestAborted;
-        if (!request.HasJsonContentType())
-            return Error(StatusCodes.Status415UnsupportedMediaType, "Send browser presence as JSON.");
-        if (request.ContentLength > format.MaxRequestBytes) return RequestTooLarge(format);
-        await ValidateAntiforgeryAsync(context, antiforgery);
-
-        var (command, requestError) = await ReadCommandAsync<PresenceRequest>(request, format, PresenceJson, ct);
+        var (command, requestError) = await ReadJsonCommandAsync<PresenceRequest>(context, antiforgery, format,
+            PresenceJson, "Send browser presence as JSON.");
         if (requestError is not null) return requestError;
         if (command?.PresenceScope is not { Length: > 0 and <= 128 } scope || string.IsNullOrWhiteSpace(scope))
             return Error(StatusCodes.Status400BadRequest, "Send a presence scope and, optionally, a tab identifier.");
@@ -54,8 +50,7 @@ internal static partial class BrowserDocumentEndpoints
                 AccessLimit = new(id, DocumentAccess.Read | DocumentAccess.Write)
                     { LifecycleGeneration = head.LifecycleGeneration },
             };
-            access = await documents.GetAccessAsync(actor, head, ct);
-            if (!access.HasFlag(DocumentAccess.Read)) throw new UnauthorizedAccessException();
+            access = await RequireAccessAsync(documents, actor, head, DocumentAccess.Read, ct);
         }
         catch (Exception exception) when (exception is UnauthorizedAccessException or KeyNotFoundException or
             HttpRequestException { StatusCode: HttpStatusCode.Forbidden })

@@ -30,15 +30,10 @@ internal static partial class WordEditingPackage
 
         private IEnumerable<int> ReviewableBlocks(int count)
         {
-            var fieldDepth = 0;
-            var deletionRanges = 0;
-            var ranges = new HashSet<(string Kind, string Id)>();
+            var ranges = count == _blocks.Length ? BlockRanges : _blockRanges ?? ScanBlockRanges(count);
             for (var index = 0; index < count; index++)
             {
-                var block = _blocks[index];
-                var inRange = fieldDepth != 0 || ranges.Count != 0;
-                UpdateRanges(block, ref fieldDepth, ref deletionRanges, ranges);
-                if (!inRange && fieldDepth == 0 && ranges.Count == 0 && block.Name == W("p"))
+                if (ranges[index].Isolated && _blocks[index].Name == W("p"))
                     yield return index;
             }
         }
@@ -193,14 +188,10 @@ internal static partial class WordEditingPackage
             {
                 if (action.Text is null || ReadParagraph(source, block) is not { } paragraph)
                     throw new InvalidDataException("Only editable paragraphs can receive a text suggestion.");
-                var (deleteId, insertId) = NextRevisionIds();
-                var date = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
-                XElement Wrap(string kind, object content, int id) => new(W(kind), new XAttribute(W("id"), id),
-                    new XAttribute(W("author"), author), new XAttribute(W("date"), date), content);
-
+                var revision = CreateRevisionWriter(author);
                 RewriteRevisionText(block, paragraph.Runs, action.Text,
-                    runs => Wrap("del", runs, deleteId),
-                    run => Wrap("ins", run, insertId));
+                    runs => revision("del", runs),
+                    run => revision("ins", run));
                 return;
             }
 
@@ -292,20 +283,22 @@ internal static partial class WordEditingPackage
                 text.Name = W(after);
         }
 
-        private (int Delete, int Insert) NextRevisionIds()
+        private Func<string, object?, XElement> CreateRevisionWriter(string author)
         {
             var ids = new HashSet<int>();
             foreach (var element in _document.Descendants())
                 if (int.TryParse((string?)element.Attribute(W("id")), NumberStyles.AllowLeadingSign,
                         CultureInfo.InvariantCulture, out var id))
                     ids.Add(id);
-            var delete = 0;
-            while (ids.Contains(delete))
-                delete++;
-            var insert = delete + 1;
-            while (ids.Contains(insert))
-                insert++;
-            return (delete, insert);
+            var next = 0;
+            var date = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+            return (kind, content) =>
+            {
+                while (ids.Contains(next))
+                    next++;
+                return new XElement(W(kind), new XAttribute(W("id"), next++), new XAttribute(W("author"), author),
+                    new XAttribute(W("date"), date), content);
+            };
         }
 
         private void RewriteRevisionText(XElement container, WordRunProjection[] runs, string newText,

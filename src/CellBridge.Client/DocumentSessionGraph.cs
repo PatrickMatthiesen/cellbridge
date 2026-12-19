@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using CellBridge.Client.Excel;
 using CellBridge.FssHttpB;
 
 namespace CellBridge.Client;
@@ -165,7 +164,7 @@ internal sealed class DocumentSessionGraph
         // Keep the chunks of each large local ZIP record stable when an earlier
         // record changes size. Pack the small records together.
         int start = 0;
-        foreach (int end in RawExcelZip.LargeRecordBoundaries(package, FsshttpdChunker.DefaultChunkSize))
+        foreach (int end in RawOfficeZip.LargeRecordBoundaries(package, FsshttpdChunker.DefaultChunkSize))
         {
             foreach (var chunk in FsshttpdChunker.Chunk(package.AsSpan(start, end - start)))
                 yield return chunk with { Offset = (ulong)start + chunk.Offset };

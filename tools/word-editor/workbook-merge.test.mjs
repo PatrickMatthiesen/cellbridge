@@ -31,11 +31,107 @@ const base = view(1, [sheet('Sheet1', [cell('A1', 'original'), cell('B1', 'befor
 const fresh = view(2, [sheet('Sheet1', [cell('A1', 'original'), cell('B1', 'peer')])]);
 const saved = view(3, [sheet('Sheet1', [cell('A1', 'local'), cell('B1', 'peer')])]);
 
+const internalLink = (address, targetSheet, targetAddress) => ({ address, targetSheet, targetAddress });
+
+function mouse(element, type, options = {}) {
+    const { MouseEvent } = element.ownerDocument.defaultView;
+    element.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, detail: 1, ...options }));
+}
+
 function openWorkbook(t, initial, ...responses) {
     return openWorkbookWithResponder(t, initial, (_, index) => responses[index - 1]);
 }
 
-async function openWorkbookWithResponder(t, initial, respond) {
+test('clicking a merged hyperlink or pressing Enter selects and reveals its destination', async t => {
+    const original = view(1, [
+        sheet('Atlas', [cell('B2', 'Field log', { readOnly: true })], { layout: {
+            merges: [{ startRow: 2, startColumn: 2, endRow: 2, endColumn: 4 }],
+            internalLinks: [internalLink('B2', 'Field log', 'DX10000')],
+        } }),
+        sheet('Field log', [], { readOnly: true, layout: { internalLinks: [internalLink('DX10000', 'Field log', 'C4')] } }),
+    ], { canEdit: false, canWrite: false });
+    const editor = await openWorkbookWithResponder(t, original, () => undefined, { initialStatus: 'View only' });
+    const grid = editor.element('grid');
+    const source = editor.element('cell-B2');
+    assert.equal(source.getAttribute('aria-readonly'), 'true');
+    assert.equal(source.getAttribute('aria-keyshortcuts'), 'Enter');
+    assert.equal(source.title, 'Go to Field log!DX10000');
+    assert.equal(source.querySelector('[href]'), null);
+    mouse(source, 'mousedown');
+    mouse(source, 'mouseup');
+    mouse(source, 'click');
+    assert.equal(grid.getAttribute('aria-label'), 'Worksheet Field log');
+    assert.equal(grid.getAttribute('aria-activedescendant'), 'cell-DX10000');
+    assert.equal(grid.ownerDocument.activeElement, grid);
+    assert.ok(grid.scrollLeft > 0 && grid.scrollTop > 0);
+
+    assert.equal(editor.shortcut('Enter', {}), true);
+    assert.equal(editor.element('address').value, 'C4');
+    assert.deepEqual(editor.methods(), ['GET']);
+});
+
+test('link gestures preserve range selection and ignore unavailable destinations', async t => {
+    const original = view(1, [
+        sheet('Atlas', [cell('A1', 'Link', { readOnly: true })], { layout: { internalLinks: [
+            internalLink('A1', 'Field log', 'A1'), internalLink('A2', 'Hidden sheet', 'A1'),
+            internalLink('A3', 'Field log', 'A10001'), internalLink('A4', 'Field log', 'A2'),
+            internalLink('A5', 'https://untrusted.example', 'A1'),
+        ] } }),
+        sheet('Field log', [], { layout: { rowHeights: { 2: 0 } } }),
+    ]);
+    const editor = await openWorkbook(t, original);
+    const grid = editor.element('grid');
+    const source = editor.element('cell-A1');
+    for (const cellAddress of ['A2', 'A3', 'A4', 'A5'])
+        assert.equal(editor.element('cell-' + cellAddress).classList.contains('internal-link'), false);
+
+    mouse(source, 'mousedown', { shiftKey: true });
+    mouse(source, 'mouseup', { shiftKey: true });
+    mouse(source, 'click', { shiftKey: true });
+    assert.equal(grid.getAttribute('aria-label'), 'Worksheet Atlas');
+
+    mouse(source, 'mousedown');
+    mouse(editor.element('cell-B1'), 'mousemove', { buttons: 1 });
+    mouse(source, 'mouseup');
+    mouse(source, 'click');
+    assert.equal(grid.getAttribute('aria-label'), 'Worksheet Atlas');
+    assert.equal(editor.element('address').value, 'A1:B1');
+    editor.shortcut('Enter', {});
+    assert.equal(grid.getAttribute('aria-label'), 'Worksheet Atlas');
+});
+
+test('link activation keeps an invalid draft open and commits a valid draft before navigation', async t => {
+    const original = view(1, [
+        sheet('Atlas', [cell('A1', 'Link', { readOnly: true }), cell('B1', '2')], { layout: {
+            internalLinks: [internalLink('A1', 'Field log', 'A1')],
+            validatedInputsOnly: true,
+            validations: [{ ranges: [{ startRow: 1, startColumn: 2, endRow: 1, endColumn: 2 }],
+                minimum: 0, maximum: 3, allowBlank: false }],
+        } }),
+        sheet('Field log', []),
+    ]);
+    const editor = await openWorkbook(t, original);
+    const clickLink = () => {
+        const source = editor.element('cell-A1');
+        mouse(source, 'mousedown');
+        mouse(source, 'mouseup');
+        mouse(source, 'click');
+    };
+    editor.edit('B1', '9', { draft: true });
+    clickLink();
+    assert.equal(editor.element('grid').getAttribute('aria-label'), 'Worksheet Atlas');
+    assert.equal(editor.value.value, '9');
+    assert.match(editor.notice(), /Enter a whole number between 0 and 3/);
+
+    editor.edit('B1', '3', { draft: true });
+    clickLink();
+    assert.equal(editor.element('grid').getAttribute('aria-label'), 'Worksheet Field log');
+    assert.equal(editor.status(), 'Unsaved changes');
+    editor.switchSheet('Atlas');
+    assert.equal(editor.element('cell-B1').textContent, '3');
+});
+
+async function openWorkbookWithResponder(t, initial, respond, { initialStatus = 'Saved', configureWindow } = {}) {
     t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id)
         .replaceAll('{{apiUrl}}', '/api/workbooks/' + id), {
@@ -71,9 +167,10 @@ async function openWorkbookWithResponder(t, initial, respond) {
         const response = index === 0 ? initial : respond(request, index);
         return typeof response === 'function' ? response() : Response.json(response);
     };
+    configureWindow?.(window);
     for (const script of scripts) window.eval(script);
     await setImmediate();
-    assert.equal(element('save-status').textContent, 'Saved');
+    assert.equal(element('save-status').textContent, initialStatus, element('notice-text').textContent);
 
     const value = element('value');
     return {
@@ -125,6 +222,251 @@ async function openWorkbookWithResponder(t, initial, respond) {
     };
 }
 
+test('selects and searches the expanded grid while keeping cells in the viewport', async t => {
+    const editor = await openWorkbook(t, view(1, [sheet('Sheet1', [
+        cell('A1', 'near needle'), cell('BB5001', '5'), cell('DX10000', 'far needle'),
+    ], { readOnlyRanges: [{ startRow: 9999, endRow: 9999, startColumn: 128, endColumn: 128 }] })]));
+    const grid = editor.element('grid');
+    const { defaultView: window } = grid.ownerDocument;
+    const visibleCells = () => editor.element('rows').querySelectorAll('[role="gridcell"]').length;
+    assert.equal(grid.getAttribute('aria-rowcount'), '10001');
+    assert.equal(grid.getAttribute('aria-colcount'), '129');
+    editor.shortcut('End', { ctrlKey: true, shiftKey: true });
+    assert.equal(editor.element('address').value, 'A1:DX10000');
+    assert.equal(editor.element('summary').textContent, 'Count: 3 · Sum: 5 · Average: 5');
+    assert.equal(editor.element('cell-DX10000').getAttribute('aria-selected'), 'true');
+    assert.ok(visibleCells() < 200);
+    assert.equal(editor.element('cell-A1'), null);
+    assert.ok(grid.scrollLeft > 15000 && grid.scrollTop > 270000);
+
+    editor.select('DY10000');
+    assert.match(editor.notice(), /within A1:DX10000/);
+    editor.select('DX10001');
+    assert.match(editor.notice(), /within A1:DX10000/);
+    editor.select('$DX$9999');
+    assert.equal(editor.value.readOnly, true);
+    editor.select('DX10000');
+    assert.equal(editor.value.readOnly, false);
+    assert.equal(grid.getAttribute('aria-activedescendant'), 'cell-DX10000');
+    editor.element('find').click();
+    const find = editor.element('find-text');
+    find.value = 'needle';
+    find.dispatchEvent(new window.Event('input'));
+    assert.equal(editor.element('find-result').textContent, '2 of 2');
+    editor.element('find-next').click();
+    assert.equal(editor.element('address').value, 'A1');
+    editor.element('find-previous').click();
+    assert.equal(editor.element('address').value, 'DX10000');
+    assert.equal(editor.element('cell-DX10000').classList.contains('match'), true);
+    assert.ok(visibleCells() < 200);
+});
+
+test('retains the anchor of a sheet-sized merge at the far scroll position', async t => {
+    const editor = await openWorkbook(t, view(1, [sheet('Sheet1', [cell('A1', 'merged')], { layout: {
+        merges: [{ startRow: 1, startColumn: 1, endRow: 10000, endColumn: 128 }],
+    } })]));
+    const grid = editor.element('grid');
+    const { defaultView: window } = grid.ownerDocument;
+    const frames = [];
+    window.requestAnimationFrame = callback => frames.push(callback);
+    grid.scrollLeft = 7000;
+    grid.scrollTop = 100000;
+    grid.dispatchEvent(new window.Event('scroll'));
+    assert.equal(frames.length, 1);
+    frames[0]();
+    assert.equal(editor.element('rows').querySelectorAll('[role="gridcell"]').length, 1);
+    assert.equal(editor.element('cell-A1').getAttribute('aria-rowspan'), '10000');
+    assert.equal(editor.element('cell-A1').getAttribute('aria-colspan'), '128');
+    editor.select('DX10000');
+    assert.equal(editor.element('address').value, 'A1');
+});
+
+test('clearing the full grid saves only its populated editable cells', async t => {
+    const original = view(1, [sheet('Sheet1', [
+        cell('A1', 'near'), cell('BB5001', 'keep', { readOnly: true }), cell('DX10000', 'far'),
+    ])]);
+    const updated = view(2, [sheet('Sheet1', [cell('BB5001', 'keep', { readOnly: true })])]);
+    const editor = await openWorkbook(t, original, updated);
+    editor.select('A1:DX10000');
+    editor.shortcut('Delete', {});
+    assert.equal(editor.notice(), 'Skipped 1 read-only cell.');
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests[1].body.changes, [
+        { sheet: 'Sheet1', address: 'A1', value: '' },
+        { sheet: 'Sheet1', address: 'DX10000', value: '' },
+    ]);
+});
+
+test('arrow navigation writes selection only to the cells that change', async t => {
+    const editor = await openWorkbook(t, base);
+    const rows = editor.element('rows');
+    const grid = editor.element('grid');
+    const { MutationObserver } = grid.ownerDocument.defaultView;
+    const observer = new MutationObserver(() => {});
+    t.after(() => observer.disconnect());
+    observer.observe(rows, { subtree: true, attributes: true, attributeFilter: ['aria-selected'] });
+    const query = t.mock.method(rows, 'querySelectorAll');
+    const changed = () => observer.takeRecords().map(record => record.target.id).sort();
+
+    editor.shortcut('ArrowRight', {});
+    assert.deepEqual(changed(), ['cell-A1', 'cell-B1']);
+    assert.equal(grid.getAttribute('aria-activedescendant'), 'cell-B1');
+    assert.equal(editor.element('cell-A1').classList.contains('active'), false);
+    assert.equal(editor.element('cell-B1').classList.contains('active'), true);
+
+    editor.shortcut('ArrowRight', { shiftKey: true });
+    assert.deepEqual(changed(), ['cell-C1']);
+    assert.equal(editor.element('address').value, 'B1:C1');
+    assert.equal(editor.element('cell-C1').getAttribute('aria-selected'), 'true');
+    editor.shortcut('ArrowLeft', { shiftKey: true });
+    assert.deepEqual(changed(), ['cell-C1']);
+    assert.equal(editor.element('cell-C1').getAttribute('aria-selected'), 'false');
+    assert.equal(grid.getAttribute('aria-activedescendant'), 'cell-B1');
+    assert.equal(query.mock.callCount(), 0);
+});
+
+test('vertical scrolling retains rows, pending formatting, and merged anchors with find highlights', async t => {
+    const initial = view(1, [
+        sheet('Sheet1', [cell('A1', 'needle anchor'), cell('C8', 'needle retained'), cell('C19', 'needle incoming')], {
+            layout: {
+                rowHeights: { 2: 0 }, columnWidths: { 2: 0 },
+                merges: [{ startRow: 1, startColumn: 1, endRow: 8, endColumn: 2 }],
+            },
+        }),
+        sheet('Sheet2', [cell('C8', 'other sheet')]),
+    ]);
+    const editor = await openWorkbook(t, initial);
+    const grid = editor.element('grid');
+    const rows = editor.element('rows');
+    const { defaultView: window } = grid.ownerDocument;
+    const frames = [];
+    window.requestAnimationFrame = callback => frames.push(callback);
+    function scroll(top) {
+        grid.scrollTop = top;
+        grid.dispatchEvent(new window.Event('scroll'));
+        grid.dispatchEvent(new window.Event('scroll'));
+        assert.equal(frames.length, 1);
+        frames.shift()();
+    }
+
+    editor.shortcut('ArrowRight', {});
+    assert.equal(editor.element('address').value, 'C1');
+    editor.shortcut('ArrowDown', {});
+    assert.equal(editor.element('address').value, 'C3');
+    editor.select('C8');
+    editor.element('bold').click();
+    editor.select('A1');
+    editor.element('find').click();
+    const find = editor.element('find-text');
+    find.value = 'needle';
+    find.dispatchEvent(new window.Event('input'));
+
+    const anchor = editor.element('cell-A1');
+    const retained = editor.element('cell-C8');
+    const retainedRow = retained.parentElement;
+    assert.equal(anchor.getAttribute('aria-rowspan'), '8');
+    assert.equal(anchor.getAttribute('aria-colspan'), '2');
+    assert.equal(editor.element('cell-C19'), null);
+    assert.equal(editor.element('cell-C2'), null);
+    assert.equal(editor.element('cell-B9'), null);
+
+    scroll(100);
+    assert.equal(editor.element('cell-C1'), null);
+    assert.equal(editor.element('cell-A1'), anchor);
+    assert.equal(editor.element('cell-C8'), retained);
+    assert.equal(retained.parentElement, retainedRow);
+    assert.equal(retained.style.fontWeight, 'bold');
+    assert.equal(retained.classList.contains('match'), true);
+    assert.equal(editor.element('cell-C19').classList.contains('match'), true);
+    assert.equal(anchor.classList.contains('match'), true);
+    assert.equal(anchor.getAttribute('aria-selected'), 'true');
+    assert.equal(grid.getAttribute('aria-activedescendant'), 'cell-A1');
+    const rowIndices = [...rows.children].map(row => Number(row.getAttribute('aria-rowindex')));
+    assert.deepEqual(rowIndices, rowIndices.toSorted((first, second) => first - second));
+
+    scroll(260);
+    assert.equal(editor.element('cell-A1'), null);
+    assert.equal(grid.hasAttribute('aria-activedescendant'), false);
+    scroll(0);
+    assert.equal(editor.element('cell-A1').classList.contains('active'), true);
+    assert.equal(grid.getAttribute('aria-activedescendant'), 'cell-A1');
+    assert.equal(editor.element('cell-C8').style.fontWeight, 'bold');
+
+    editor.switchSheet('Sheet2');
+    assert.equal(editor.element('cell-C8').textContent, 'other sheet');
+    assert.equal(editor.element('cell-C8').classList.contains('match'), false);
+    editor.switchSheet('Sheet1');
+    assert.equal(editor.element('cell-C8').textContent, 'needle retained');
+    assert.equal(editor.element('cell-C8').style.fontWeight, 'bold');
+    assert.equal(editor.element('cell-C8').classList.contains('match'), true);
+    editor.element('find').click();
+    assert.equal(editor.element('cell-A1').classList.contains('match'), false);
+    assert.equal(editor.element('cell-C8').classList.contains('match'), false);
+    assert.equal(editor.element('cell-A1').classList.contains('active'), true);
+});
+
+test('drag updates selection immediately and computes range details once on mouseup outside the grid', async t => {
+    const editor = await openWorkbook(t, view(1, [sheet('Sheet1', [
+        cell('A1', '1', { format: { bold: true } }), cell('B1', '2'), cell('C2', '3'),
+    ])]));
+    const bold = editor.element('bold');
+    const writes = t.mock.method(bold, 'setAttribute');
+    const start = editor.element('cell-A1');
+    const last = editor.element('cell-C2');
+    mouse(start, 'mousedown');
+    mouse(editor.element('cell-B1'), 'mousemove', { buttons: 1 });
+    mouse(last, 'mousemove', { buttons: 1 });
+    assert.equal(editor.element('address').value, 'A1:C2');
+    assert.equal(last.getAttribute('aria-selected'), 'true');
+    assert.equal(editor.element('summary').textContent, '');
+    assert.equal(writes.mock.callCount(), 0);
+
+    mouse(start.ownerDocument.body, 'mouseup');
+    assert.equal(editor.element('summary').textContent, 'Count: 3 · Sum: 6 · Average: 2');
+    assert.equal(bold.getAttribute('aria-pressed'), 'mixed');
+    assert.equal(writes.mock.callCount(), 1);
+    mouse(editor.element('cell-D3'), 'mousemove', { buttons: 1 });
+    assert.equal(editor.element('address').value, 'A1:C2');
+});
+
+test('custom numeric formatting and font family strings are reused when rows are recreated', async t => {
+    const format = { numberFormat: 'custom' };
+    const initial = view(1, [sheet('Sheet1', [
+        cell('A1', '1234.5', { rawType: 'number', format }),
+        cell('A2', '42', { rawType: 'number', format }),
+        cell('B1', '0.125', { rawType: 'number', format, appearanceId: 1 }),
+    ], { layout: { appearances: [
+        { fontName: 'Cambria', numberCode: '#,##0.000" kg"' },
+        { fontName: 'Consolas', numberCode: '0.0%' },
+    ] } })]);
+    let numberFormatCount = 0;
+    const escapedFonts = [];
+    const editor = await openWorkbookWithResponder(t, initial, () => undefined, {
+        configureWindow(window) {
+            window.Intl.NumberFormat = class extends window.Intl.NumberFormat {
+                constructor(...args) {
+                    super(...args);
+                    numberFormatCount++;
+                }
+            };
+            window.CSS = { escape(name) { escapedFonts.push(name); return name; } };
+        },
+    });
+    const firstCell = editor.element('cell-A1');
+    editor.select('A500');
+    assert.equal(editor.element('cell-A1'), null);
+    editor.select('A1');
+    assert.notEqual(editor.element('cell-A1'), firstCell);
+    assert.equal(editor.element('cell-A1').textContent, '1,234.500 kg');
+    assert.equal(editor.element('cell-A2').textContent, '42.000 kg');
+    assert.equal(editor.element('cell-B1').textContent, '12.5%');
+    assert.equal(editor.element('cell-A1').style.fontFamily, 'Cambria, serif');
+    assert.equal(editor.element('cell-B1').style.fontFamily, 'Consolas, monospace');
+    assert.equal(numberFormatCount, 5);
+    assert.deepEqual(escapedFonts, ['Cambria', 'Consolas']);
+});
+
 test('a disjoint conflict retries one atomic multi-sheet batch and renders fresh server cells', async t => {
     const original = view(1, [
         sheet('Sheet1', [cell('A1', 'original'), cell('B1', 'before')]),
@@ -165,6 +507,237 @@ test('a disjoint conflict retries one atomic multi-sheet batch and renders fresh
 const target = options => view(2, [sheet('Sheet1', [cell('A1', 'original', options)])]);
 const range = { startRow: 1, startColumn: 1, endRow: 1, endColumn: 1 };
 const formulaCell = formula => cell('A1', '1', { formula, rawType: 'formula', calculated: true });
+
+function clipboardEvent(grid, type, data = new Map()) {
+    const event = new grid.ownerDocument.defaultView.Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', { value: {
+        types: [...data.keys()],
+        getData: format => data.get(format) ?? '',
+        setData: (format, value) => data.set(format, value),
+    } });
+    grid.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, true);
+    return data;
+}
+
+test('table inputs reject a formula draft and accept numbers and quoted clipboard text', async t => {
+    const tableInputs = [{ startRow: 2, startColumn: 2, endRow: 3, endColumn: 2 }];
+    const original = view(1, [sheet('Sheet1', [cell('B2', 'before')], { layout: { tableInputs } })]);
+    const editor = await openWorkbook(t, original, original);
+    editor.edit('B2', '=1+2');
+    assert.match(editor.notice(), /B2: Enter a value/);
+    assert.equal(editor.element('cell-B2').textContent, 'before');
+    await editor.advance(200);
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.methods(), ['GET']);
+
+    const { KeyboardEvent } = editor.value.ownerDocument.defaultView;
+    editor.value.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    assert.equal(editor.element('undo').disabled, true);
+    assert.equal(editor.status(), 'Saved');
+    editor.edit('B2', '7');
+    editor.select('B3');
+    clipboardEvent(editor.element('grid'), 'paste', new Map([['text/plain', '"=1+2"']]));
+    editor.edit('C2', '=1+2');
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests[1].body.changes, [
+        { sheet: 'Sheet1', address: 'B2', value: '7' },
+        { sheet: 'Sheet1', address: 'B3', value: '=1+2' },
+        { sheet: 'Sheet1', address: 'C2', value: '=1+2', formula: true },
+    ]);
+});
+
+test('table formula preflight leaves both fill and internal paste batches untouched', async t => {
+    const tableInputs = [{ startRow: 2, startColumn: 2, endRow: 3, endColumn: 2 }];
+    const original = view(1, [sheet('Sheet1', [
+        cell('A1', 'source'), { ...formulaCell('=A5'), address: 'B1' }, cell('A2', 'keep'), cell('B2', 'keep'),
+    ], { layout: { tableInputs } })]);
+    const editor = await openWorkbook(t, original);
+    const assertUntouched = () => {
+        assert.match(editor.notice(), /B2: Enter a value/);
+        assert.equal(editor.element('cell-A2').textContent, 'keep');
+        assert.equal(editor.element('cell-B2').textContent, 'keep');
+        assert.equal(editor.element('undo').disabled, true);
+        assert.equal(editor.status(), 'Saved');
+    };
+
+    editor.select('A1:B2');
+    editor.element('fill-down').click();
+    assertUntouched();
+
+    editor.select('A1:B1');
+    const grid = editor.element('grid');
+    const copied = clipboardEvent(grid, 'copy');
+    editor.select('A2');
+    clipboardEvent(grid, 'paste', copied);
+    assertUntouched();
+    await editor.advance(200);
+    assert.deepEqual(editor.methods(), ['GET']);
+});
+
+test('fill down and right shift qualified ranges and preserve anchors, names, strings and function tokens', async t => {
+    const original = view(1, [sheet('Sheet1', [])]);
+    const editor = await openWorkbook(t, original, original);
+    const formula = `=SUM('A1 O''Brien'!B$3:$C4,A1!$D5:E$6,a1:B2)+COUNTIF(Table1[A1],"A1 ""quoted""")+Limit.A1+XFE1+LOG10 (1E3)+DATE(2026,1,1)`;
+    editor.edit('B2', formula);
+    editor.select('B2:B3');
+    editor.element('fill-down').click();
+    editor.select('B2:C2');
+    editor.element('fill-right').click();
+    editor.save();
+    await setImmediate();
+    const changes = editor.requests[1].body.changes;
+    assert.deepEqual(changes, [
+        { sheet: 'Sheet1', address: 'B2', value: formula, formula: true },
+        { sheet: 'Sheet1', address: 'B3', formula: true,
+            value: `=SUM('A1 O''Brien'!B$3:$C5,A1!$D6:E$6,a2:B3)+COUNTIF(Table1[A1],"A1 ""quoted""")+Limit.A1+XFE1+LOG10 (1E3)+DATE(2026,1,1)` },
+        { sheet: 'Sheet1', address: 'C2', formula: true,
+            value: `=SUM('A1 O''Brien'!C$3:$C4,A1!$D5:F$6,B1:C2)+COUNTIF(Table1[A1],"A1 ""quoted""")+Limit.A1+XFE1+LOG10 (1E3)+DATE(2026,1,1)` },
+    ]);
+});
+
+test('fill down and right preserve table selectors in compound lookup and logical formulas', async t => {
+    const original = view(1, [sheet('Sheet1', [])]);
+    const editor = await openWorkbook(t, original, original);
+    const selectors = `+SUM(Sales[#Headers],Sales[[#Totals],[Amount]],Sales[[Qty]:[Amount]],Sales[@Amount],` +
+        `Sales[[#This Row],[Amount]],[@Amount],[[#This Row],[A1]],Sales[ [Sales Amount]:[Net Amount] ],` +
+        `Sales[[#Headers], [#Data], [A1]],Sales[[#Totals],[#Data]],Sales['[A1'] '# '@ O''Brien])`;
+    const formula = `=IF(AND(A1>0,NOT(B1=$C$3)),XLOOKUP(A1,Sales[[#Data], [A1]],Sales[[#All],[Amount]],"A1 ""quoted"""),` +
+        `INDEX(Sales[Sales Amount],MATCH(B1,$D1:D$4,0)))` + selectors;
+    editor.edit('B2', formula);
+    editor.select('B2:B3');
+    editor.element('fill-down').click();
+    editor.select('B2:C2');
+    editor.element('fill-right').click();
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests[1].body.changes, [
+        { sheet: 'Sheet1', address: 'B2', value: formula, formula: true },
+        { sheet: 'Sheet1', address: 'B3', formula: true,
+            value: `=IF(AND(A2>0,NOT(B2=$C$3)),XLOOKUP(A2,Sales[[#Data], [A1]],Sales[[#All],[Amount]],"A1 ""quoted"""),` +
+                `INDEX(Sales[Sales Amount],MATCH(B2,$D2:D$4,0)))` + selectors },
+        { sheet: 'Sheet1', address: 'C2', formula: true,
+            value: `=IF(AND(B1>0,NOT(C1=$C$3)),XLOOKUP(B1,Sales[[#Data], [A1]],Sales[[#All],[Amount]],"A1 ""quoted"""),` +
+                `INDEX(Sales[Sales Amount],MATCH(C1,$D1:E$4,0)))` + selectors },
+    ]);
+});
+
+test('copy and paste between sheets adjust both axes and preserve literal text beside formulas', async t => {
+    const formula = `=SUM('A1 O''Brien'!C3:$D$4,A1!D$3:$D4)+COUNTIF(Table1[A1],"A1")+Limit_A1`;
+    const original = view(1, [
+        sheet('Sheet1', [{ ...formulaCell(formula), address: 'B2' }, cell('C3', '=SUM(A1)')]),
+        sheet('Sheet2', []),
+    ]);
+    const editor = await openWorkbook(t, original, original);
+    const grid = editor.element('grid');
+    editor.select('B2:C3');
+    const copied = clipboardEvent(grid, 'copy');
+    assert.equal(copied.get('text/plain'), `"${formula.replaceAll('"', '""')}"\t\r\n\t=SUM(A1)`);
+    // Clipboards may normalize row separators on paste.
+    copied.set('text/plain', copied.get('text/plain').replaceAll('\r\n', '\n'));
+    editor.switchSheet('Sheet2');
+    editor.select('A1');
+    clipboardEvent(grid, 'paste', copied);
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests[1].body.changes, [
+        { sheet: 'Sheet2', address: 'A1', formula: true,
+            value: `=SUM('A1 O''Brien'!B2:$D$4,A1!C$3:$D3)+COUNTIF(Table1[A1],"A1")+Limit_A1` },
+        { sheet: 'Sheet2', address: 'B2', value: '=SUM(A1)' },
+    ]);
+});
+
+test('internal paste preserves table selectors and prefixed XLOOKUP while shifting both axes', async t => {
+    const formula = `=_xlfn.XLOOKUP(C3,Sales[[#data],[A1]],Sales[Net Amount],"Sales[[#Data],[A1]]")` +
+        `+OR(D$4>0,$B3=Sales[@[Sales Amount]],[[#This Row],[A1]]>0)`;
+    const original = view(1, [sheet('Sheet1', [{ ...formulaCell(formula), address: 'B2' }]), sheet('Sheet2', [])]);
+    const editor = await openWorkbook(t, original, original);
+    const grid = editor.element('grid');
+    editor.select('B2');
+    const copied = clipboardEvent(grid, 'copy');
+    editor.switchSheet('Sheet2');
+    editor.select('A1');
+    clipboardEvent(grid, 'paste', copied);
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests[1].body.changes, [
+        { sheet: 'Sheet2', address: 'A1', formula: true,
+            value: `=_xlfn.XLOOKUP(B2,Sales[[#data],[A1]],Sales[Net Amount],"Sales[[#Data],[A1]]")` +
+                `+OR(C$4>0,$B2=Sales[@[Sales Amount]],[[#This Row],[A1]]>0)` },
+    ]);
+});
+
+test('plain text and modified clipboard data paste literally even after copying a formula', async t => {
+    const original = view(1, [sheet('Sheet1', [formulaCell('=A5')])]);
+    const editor = await openWorkbook(t, original, original);
+    const grid = editor.element('grid');
+    const copied = clipboardEvent(grid, 'copy');
+    editor.select('B2');
+    clipboardEvent(grid, 'paste', new Map([['text/plain', copied.get('text/plain')]]));
+    editor.select('B3');
+    copied.set('text/plain', '=A6');
+    clipboardEvent(grid, 'paste', copied);
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests[1].body.changes, [
+        { sheet: 'Sheet1', address: 'B2', value: '=A5' },
+        { sheet: 'Sheet1', address: 'B3', value: '=A6' },
+    ]);
+});
+
+test('one out-of-bounds reference leaves the entire pasted range untouched', async t => {
+    const original = view(1, [sheet('Sheet1', [
+        cell('A1', 'original'), cell('B1', 'keep'), cell('B2', 'copied'),
+        { ...formulaCell('=A1'), address: 'C2' },
+    ])]);
+    const editor = await openWorkbook(t, original);
+    const grid = editor.element('grid');
+    editor.select('B2:C2');
+    const copied = clipboardEvent(grid, 'copy');
+    editor.select('A1');
+    clipboardEvent(grid, 'paste', copied);
+    assert.match(editor.notice(), /Cannot paste a formula into B1/);
+    assert.equal(editor.element('cell-A1').textContent, 'original');
+    assert.equal(editor.element('cell-B1').textContent, 'keep');
+    assert.equal(editor.status(), 'Saved');
+});
+
+test('fill leaves the entire range untouched for unsupported syntax or an out-of-bounds reference', async t => {
+    const invalid = [
+        "=SUM('Unclosed!A1)",
+        '=SUM(Sales[[#Unknown],[A1]])',
+        '=SUM(Sales[[#Headers],[#Totals],[A1]])',
+        '=SUM(Sales[[#Data],[#Data],[A1]])',
+        '=SUM(Sales[[#Data],[A1])',
+        "=SUM(Sales[A1'])",
+        '=SUM(A1:B2!C3)',
+        '=SUM(A:A)',
+        '=A1 B2',
+        '=R1C1+A1',
+        '=SUM([Book.xlsx]Sheet1!A1)',
+        "=SUM('[Book.xlsx]Sheet1'!A1)",
+        '=SUM([Book.xlsx]Sales[Amount])',
+        '=SUM([Book.xlsx]!Rate)',
+        '=A1#',
+        '=A10000',
+    ];
+    const original = view(1, [sheet('Sheet1', [
+        formulaCell('=A3'), cell('A2', 'keep'),
+        ...invalid.map((formula, index) => ({ ...formulaCell(formula), address: 'B' + (index + 1) })),
+    ])]);
+    const editor = await openWorkbook(t, original);
+    for (let index = 0; index < invalid.length; index++) {
+        const row = index + 1;
+        editor.select(`A${row}:B${row + 1}`);
+        editor.element('fill-down').click();
+        assert.match(editor.notice(), new RegExp(`Cannot fill B${row + 1}\\.`), invalid[index]);
+        assert.equal(editor.status(), 'Saved');
+    }
+    editor.select('A2');
+    assert.equal(editor.element('cell-A2').textContent, 'keep');
+});
 const numberText = [sheet('Sheet1', [cell('A1', '1')])];
 for (const [reason, latest, initial = base] of [
     ['overlapping value', view(2, [sheet('Sheet1', [cell('A1', 'local')])])],
@@ -189,6 +762,7 @@ for (const [reason, latest, initial = base] of [
     ['read-only sheet', view(2, [sheet('Sheet1', base.sheets[0].cells, { readOnly: true })])],
     ['read-only cell', target({ readOnly: true })],
     ['read-only range at a blank target', view(2, [sheet('Sheet1', [], { readOnlyRanges: [range] })]), view(1, [sheet('Sheet1', [])])],
+    ['table added at the edit target', view(2, [sheet('Sheet1', base.sheets[0].cells, { layout: { tableInputs: [range] } })])],
     ['renamed sheet', view(2, [sheet('Renamed', base.sheets[0].cells)])],
     ['reordered sheets', view(2, [sheet('Sheet2', []), ...base.sheets]), view(1, [...base.sheets, sheet('Sheet2', [])])],
     ['duplicate address', view(2, [sheet('Sheet1', [cell('A1', 'peer'), cell('A1', 'original')])])],
@@ -359,12 +933,19 @@ test('undo restores the exact imported date format ID and redo recognizes the ac
     const date = { numberFormat: 'date', numberFormatId: 14 };
     const percent = { numberFormat: 'percent', numberFormatId: 10 };
     const formatted = (version, format) => view(version, [sheet('Sheet1', [
-        cell('A1', '45292', { rawType: 'number', format }),
-    ])]);
+        cell('A1', '45292', { rawType: 'number', format: format === date ? 0 : format, appearanceId: 1 }),
+        cell('B1', '45293', { rawType: 'number', format: format === date ? 0 : date, appearanceId: 2 }),
+    ], {
+        cellFormats: format === date ? [date] : undefined,
+        layout: { appearances: { 1: { horizontal: 'left' }, 2: { horizontal: 'right' } } },
+    })]);
     const editor = await openWorkbook(t, formatted(1, date), formatted(2, percent), formatted(3, date));
     const patch = { sheet: 'Sheet1', address: 'A1', value: '', formatOnly: true };
 
+    assert.equal(editor.element('cell-A1').style.textAlign, 'left');
+    assert.equal(editor.element('cell-B1').style.textAlign, 'right');
     editor.choose('number-format', 'percent');
+    assert.equal(editor.element('cell-B1').textContent, '2024-01-02');
     editor.save();
     await setImmediate();
     assert.deepEqual(editor.requests[1].body.changes, [{ ...patch, format: { numberFormat: 'percent' } }]);
@@ -387,7 +968,10 @@ test('undo restores the exact imported date format ID and redo recognizes the ac
 
 test('undo restores the original unsupported fill ID and fingerprint', async t => {
     const solid = { fill: '#FF0000' };
-    const formatted = (version, format) => view(version, [sheet('Sheet1', [cell('A1', 'value', { format })])]);
+    const formatted = (version, format) => view(version, [sheet('Sheet1', [
+        cell('A1', 'value', { format: format === unsupportedFill ? 0 : format }),
+        cell('B1', 'same style', { format: format === unsupportedFill ? 0 : unsupportedFill }),
+    ], { cellFormats: format === unsupportedFill ? [unsupportedFill] : undefined })]);
     const editor = await openWorkbook(t, formatted(1, unsupportedFill), formatted(2, {}),
         formatted(3, unsupportedFill), formatted(4, solid));
     const patch = { sheet: 'Sheet1', address: 'A1', value: '', formatOnly: true };
@@ -422,7 +1006,9 @@ test('undo restores the original unsupported fill ID and fingerprint', async t =
 });
 
 test('clearing an unsupported fill stops after a 409 when the peer changes the pattern at the same fill ID', async t => {
-    const formatted = (version, format) => view(version, [sheet('Sheet1', [cell('A1', 'value', { format })])]);
+    const formatted = (version, format) => view(version, [sheet('Sheet1', [
+        cell('A1', 'value', { format: 0 }), cell('B1', 'same style', { format: 0 }),
+    ], { cellFormats: [format] })]);
     const peerFill = { ...unsupportedFill, fillFingerprint: 'b'.repeat(64) };
     const editor = await openWorkbook(t, formatted(1, unsupportedFill), conflict, formatted(2, peerFill), formatted(3, {}));
     editor.element('no-fill').click();
@@ -435,6 +1021,22 @@ test('clearing an unsupported fill stops after a 409 when the peer changes the p
     assert.deepEqual(editor.methods(), ['GET', 'POST', 'GET']);
     assert.equal(editor.status(), 'Reload required');
 });
+
+for (const [label, format, cellFormats] of [
+    ['missing table', 0, undefined],
+    ['invalid table', 0, {}],
+    ['negative index', -1, [{ bold: true }]],
+    ['fractional index', 0.5, [{ bold: true }]],
+    ['out-of-range index', 1, [{ bold: true }]],
+    ['null format', 0, [null]],
+    ['invalid format', 0, [{ fill: 'unsupported', fillId: 3 }]],
+]) {
+    test('workbook load rejects a cell format with ' + label, async t => {
+        const initial = view(1, [sheet('Sheet1', [cell('A1', 'value', { format })], { cellFormats })]);
+        const editor = await openWorkbookWithResponder(t, initial, () => undefined, { initialStatus: 'Load failed' });
+        assert.equal(editor.notice(), 'The server returned invalid cell formatting.');
+    });
+}
 
 test('formatting a protected range or more than 1,000 cells leaves the entire selection unchanged', async t => {
     const initial = view(1, [sheet('Sheet1', [

@@ -2,7 +2,6 @@ using System.Globalization;
 using System.Text;
 using System.Xml;
 using System.Xml.Linq;
-using CellBridge.Client.Excel;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 
@@ -30,7 +29,7 @@ internal static partial class WordEditingPackage
     private static readonly XNamespace MarkupCompatibility = "http://schemas.openxmlformats.org/markup-compatibility/2006";
     private const string ProjectionPackageError = "Open a valid, unencrypted .docx within the browser's package limits.";
     private const string ReviewPackageError = "Open a valid, unencrypted .docx within the Word review package limits.";
-    private static readonly ExcelWorkbookLimits ProjectionLimits = new()
+    private static readonly OfficePackageLimits ProjectionLimits = new()
     {
         MaxPackageBytes = 32 * 1024 * 1024,
         MaxExpandedBytes = 64 * 1024 * 1024,
@@ -38,7 +37,7 @@ internal static partial class WordEditingPackage
         MaxEntries = 2_048,
         MaxXmlDepth = 64
     };
-    private static readonly ExcelWorkbookLimits ReviewLimits = new()
+    private static readonly OfficePackageLimits ReviewLimits = new()
     {
         MaxPartBytes = 32 * 1024 * 1024,
         MaxEntries = 8_192
@@ -59,38 +58,34 @@ internal static partial class WordEditingPackage
     };
 
     internal static WordParagraphProjection[] Read(Stream input) =>
-        WithProjectionDocument(input, static (_, document) => document.Read());
+        WithProjectionDocument(input, static document => document.Read(), projectSavedPackage: true);
 
     internal static MemoryStream Apply(Stream input, WordParagraphProjection[] paragraphs) =>
-        WithProjectionDocument(input, (bytes, document) => new MemoryStream(document.Apply(paragraphs) ?? bytes));
+        WithProjectionDocument(input, document => document.Apply(paragraphs));
 
-    private static T WithProjectionDocument<T>(Stream input, Func<byte[], Document, T> action)
+    private enum LayoutMode { None, Display, ObjectEdit, PictureInsert }
+
+    private static T WithProjectionDocument<T>(Stream input, Func<Document, T> action,
+        LayoutMode layout = LayoutMode.None, bool projectSavedPackage = false)
     {
-        using var buffer = new MemoryStream();
-        Span<byte> chunk = stackalloc byte[8192];
-        int read;
-        while ((read = input.Read(chunk)) != 0)
-        {
-            if (buffer.Length + read > ProjectionLimits.MaxPackageBytes)
-                throw new InvalidDataException("The Word document exceeds the browser's file size limit.");
-            buffer.Write(chunk[..read]);
-        }
-
-        var bytes = buffer.ToArray();
-        return WithDocument(bytes, ProjectionLimits, MaxParagraphs, ProjectionPackageError,
-            document => action(bytes, document), buffer.Capacity);
+        var package = RawOfficeZip.EditorInput.Read(input, ProjectionLimits.MaxPackageBytes,
+            "The Word document exceeds the browser's file size limit.", projectSavedPackage);
+        return WithDocument(package.Bytes, ProjectionLimits, MaxParagraphs, ProjectionPackageError,
+            action, package.BufferCapacity, layout, package);
     }
 
-    private static T WithDocument<T>(byte[] bytes, ExcelWorkbookLimits limits, int maxBlocks, string packageError,
-        Func<Document, T> action, int inputBufferCapacity = 0)
+    private static T WithDocument<T>(byte[] bytes, OfficePackageLimits limits, int maxBlocks, string packageError,
+        Func<Document, T> action, int inputBufferCapacity = 0, LayoutMode layout = LayoutMode.None,
+        RawOfficeZip.EditorInput? editorInput = null)
     {
         if (bytes.LongLength > limits.MaxPackageBytes)
             throw new InvalidDataException(packageError);
-        var budget = new ExcelMemoryBudget(limits.MaxSessionBytes);
+        var budget = new PackageMemoryBudget(limits.MaxSessionBytes);
         budget.Charge(bytes.LongLength + inputBufferCapacity);
-        using var zip = PackageOperation(() => new RawExcelZip(bytes, limits.MaxExpandedBytes, budget,
-            limits.MaxPartBytes, limits.MaxEntries), packageError);
-        var document = PackageOperation(() => new Document(bytes, zip, budget, limits, maxBlocks, packageError), packageError);
+        using var zip = PackageOperation(() => editorInput is null
+            ? new RawOfficeZip(bytes, limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries)
+            : new RawOfficeZip(editorInput, limits, budget), packageError);
+        var document = PackageOperation(() => new Document(bytes, zip, budget, limits, maxBlocks, packageError, layout), packageError);
         return action(document);
     }
 
@@ -144,9 +139,9 @@ internal static partial class WordEditingPackage
 
     private sealed partial class Document
     {
-        private readonly RawExcelZip _zip;
-        private readonly ExcelMemoryBudget _budget;
-        private readonly ExcelWorkbookLimits _limits;
+        private readonly RawOfficeZip _zip;
+        private readonly PackageMemoryBudget _budget;
+        private readonly OfficePackageLimits _limits;
         private readonly string _packageError;
         private readonly XDocument _types;
         private readonly string _documentPath;
@@ -163,14 +158,16 @@ internal static partial class WordEditingPackage
         private readonly Dictionary<string, string> _idsByStyle = new(StringComparer.Ordinal);
         private readonly HashSet<string> _stylesWithHiddenFormatting = new(StringComparer.Ordinal);
         private readonly Dictionary<(string Id, string Type), bool> _displayableStyles = new();
+        private readonly Dictionary<string, StyleInheritance> _styleInheritance = new(StringComparer.Ordinal);
         private readonly Dictionary<string, XDocument> _changes = new(StringComparer.OrdinalIgnoreCase);
         private string? _defaultStyleId;
         private string? _defaultCharacterStyleId;
         private string? _defaultTableStyleId;
         private bool _displayableDefaults = true;
+        private BlockRange[]? _blockRanges;
 
-        internal Document(byte[] bytes, RawExcelZip zip, ExcelMemoryBudget budget, ExcelWorkbookLimits limits,
-            int maxBlocks, string packageError)
+        internal Document(byte[] bytes, RawOfficeZip zip, PackageMemoryBudget budget, OfficePackageLimits limits,
+            int maxBlocks, string packageError, LayoutMode layout)
         {
             _zip = zip;
             _budget = budget;
@@ -222,6 +219,16 @@ internal static partial class WordEditingPackage
                 IndexStyles();
             }
             LoadComments(main);
+            if (layout == LayoutMode.PictureInsert)
+                IndexPictureStoryPaths(package);
+            if (layout is LayoutMode.Display or LayoutMode.ObjectEdit)
+                IndexPictures(main, includeDataUrls: layout == LayoutMode.Display);
+            if (layout == LayoutMode.Display)
+            {
+                IndexCharts(main);
+                IndexPageParts(main);
+                IndexReferences(main);
+            }
         }
 
         private XName W(string name) => _word + name;
@@ -238,39 +245,67 @@ internal static partial class WordEditingPackage
 
         internal WordParagraphProjection[] Read() => Project();
 
-        private WordParagraphProjection[] Project(bool[]? restrictedGaps = null)
+        private WordParagraphProjection[] Project(bool[]? restrictedGaps = null, WordBlockLayout[]? layouts = null)
         {
             var paragraphs = new WordParagraphProjection[_blocks.Length];
             var remainingRuns = MaxRuns;
             var remainingText = MaxText;
-            int fieldDepth = 0;
-            int deletionRanges = 0;
-            var ranges = new HashSet<(string Kind, string Id)>();
+            var ranges = BlockRanges;
+            var tableBudget = new TableLayoutBudget();
             for (var index = 0; index < _blocks.Length; index++)
             {
-                var block = _blocks[index];
-                var inRange = fieldDepth != 0 || ranges.Count != 0;
-                var uncertainDisplay = fieldDepth != 0 || deletionRanges != 0;
-                UpdateRanges(block, ref fieldDepth, ref deletionRanges, ranges);
-                var continuesRange = fieldDepth != 0 || ranges.Count != 0;
+                var range = ranges[index];
                 if (restrictedGaps is not null)
-                    restrictedGaps[index + 1] = continuesRange;
-                var paragraph = !inRange && !continuesRange && block.Name == W("p")
-                    ? ReadParagraph(index, block) ?? ReviewParagraph(index, block) : null;
-                paragraphs[index] = paragraph ?? ReadOnlyBlock(index, block,
-                    uncertainDisplay || fieldDepth != 0 || deletionRanges != 0);
-                foreach (var run in paragraphs[index].Runs)
+                    restrictedGaps[index + 1] = range.ContinuesRange;
+                var paragraph = paragraphs[index] = ProjectBlock(index, range, out var display);
+                if (layouts is not null)
+                    layouts[index] = ReadBlockLayout(_blocks[index], paragraph, range.Isolated, display, ref tableBudget);
+                foreach (var run in paragraph.Runs)
                     CountRun(run, ref remainingRuns, ref remainingText);
             }
+            if (layouts is not null)
+                ResolveBookmarkLinks(layouts);
             return paragraphs;
+        }
+
+        private WordParagraphProjection ProjectBlock(int index, BlockRange range, out string? display)
+        {
+            var block = _blocks[index];
+            var paragraph = range.Isolated && block.Name == W("p")
+                ? ReadParagraph(index, block) ?? ReviewParagraph(index, block) : null;
+            display = paragraph is null && range.CanDisplay ? ReadDisplayText(block) : null;
+            return paragraph ?? ReadOnlyBlock(index, block, display);
+        }
+
+        private readonly record struct BlockRange(bool Isolated, bool CanDisplay, bool ContinuesRange, bool ContinuesPermission);
+
+        private BlockRange[] BlockRanges => _blockRanges ??= ScanBlockRanges(_blocks.Length);
+
+        private BlockRange[] ScanBlockRanges(int count)
+        {
+            // These are the boundaries in the original body. Consumers run before edits mutate range markup.
+            var result = new BlockRange[count];
+            var ranges = new HashSet<(string Kind, string Id)>();
+            var fieldDepth = 0;
+            var deletionRanges = 0;
+            var permissions = 0;
+            for (var index = 0; index < count; index++)
+            {
+                var inRange = fieldDepth != 0 || ranges.Count != 0;
+                var uncertainDisplay = fieldDepth != 0 || deletionRanges != 0;
+                UpdateRanges(_blocks[index], ref fieldDepth, ref deletionRanges, ref permissions, ranges);
+                var continuesRange = fieldDepth != 0 || ranges.Count != 0;
+                result[index] = new(!inRange && !continuesRange, !uncertainDisplay && fieldDepth == 0 && deletionRanges == 0,
+                    continuesRange, permissions != 0);
+            }
+            return result;
         }
 
         private static bool IsDeletionRange(string kind) =>
             kind is "moveFromRange" or "customXmlDelRange" or "customXmlMoveFromRange";
 
-        private WordParagraphProjection ReadOnlyBlock(int index, XElement block, bool uncertainDisplay)
+        private WordParagraphProjection ReadOnlyBlock(int index, XElement block, string? display)
         {
-            var display = uncertainDisplay ? null : ReadDisplayText(block);
             var restriction = block.Name == W("tbl")
                 ? WordProjectionRestriction.Table
                 : block.Descendants().Any(node => node.Name.Namespace == _word &&
@@ -286,6 +321,7 @@ internal static partial class WordEditingPackage
         {
             if (!_displayableDefaults || !StyleAllowsDisplay(_defaultCharacterStyleId, "character") ||
                 block.Name != W("p") && block.Name != W("tbl") ||
+                block.Name == W("tbl") && !PropertiesAllowDisplay(block, "tblPr", "tblStyle", _defaultTableStyleId, "table") ||
                 block.Descendants().Any(IsDeletionRangeStart))
                 return null;
 
@@ -298,7 +334,8 @@ internal static partial class WordEditingPackage
                 fields.Count != 0 || remainingFieldMarkers != 0)
                 return null;
             var display = text.ToString();
-            return string.IsNullOrWhiteSpace(display) ? null : display;
+            return block.Name != W("tbl") && string.IsNullOrWhiteSpace(display) &&
+                !display.Contains('\f') && !display.Contains('\v') ? null : display;
         }
 
         private bool IsDeletionRangeStart(XElement element) => element.Name.Namespace == _word &&
@@ -312,11 +349,14 @@ internal static partial class WordEditingPackage
              element.Name == W("tc") && element.Element(W("tcPr"))?.Element(W("cellDel")) is not null);
 
         private bool AppendDisplayBlock(XElement block, StringBuilder text, Stack<bool> fields,
-            ref int remainingFieldMarkers, bool showText)
+            ref int remainingFieldMarkers, bool showText, int depth = 1)
         {
             if (block.Name == W("p"))
                 return AppendDisplayParagraph(block, text, fields, ref remainingFieldMarkers,
                     showText && ParagraphAllowsDisplay(block));
+
+            if (depth > 32)
+                return false;
 
             showText &= PropertiesAllowDisplay(block, "tblPr", "tblStyle", _defaultTableStyleId, "table");
             var firstRow = true;
@@ -332,12 +372,12 @@ internal static partial class WordEditingPackage
                         text.Append('\t');
                     firstCell = false;
                     var firstBlock = true;
-                    foreach (var child in cell.Elements().Where(child => child.Name == W("p") || child.Name == W("tbl")))
+                    foreach (var child in TableCellBlocks(cell))
                     {
                         if (showText && !firstBlock)
                             text.Append('\n');
                         firstBlock = false;
-                        if (!AppendDisplayBlock(child, text, fields, ref remainingFieldMarkers, showText))
+                        if (!AppendDisplayBlock(child, text, fields, ref remainingFieldMarkers, showText, depth + 1))
                             return false;
                     }
                 }
@@ -459,7 +499,7 @@ internal static partial class WordEditingPackage
             return _displayableStyles[(id, type)] = true;
         }
 
-        private void UpdateRanges(XElement block, ref int fieldDepth, ref int deletionRanges,
+        private void UpdateRanges(XElement block, ref int fieldDepth, ref int deletionRanges, ref int permissions,
             HashSet<(string Kind, string Id)> ranges)
         {
             // Fields and annotation ranges can start in one body block and end in another.
@@ -477,21 +517,22 @@ internal static partial class WordEditingPackage
                 }
 
                 var name = node.Name.LocalName;
+                var starts = name.EndsWith("Start", StringComparison.Ordinal);
+                if (!starts && !name.EndsWith("End", StringComparison.Ordinal))
+                    continue;
                 if ((string?)node.Attribute(W("id")) is not { } id)
                     continue;
-                if (name == "permStart")
-                    ranges.Add(("perm", id));
-                else if (name == "permEnd")
-                    ranges.Remove(("perm", id));
-                else if (name.EndsWith("Start", StringComparison.Ordinal) && RangeStarts.Contains(name[..^5]))
+                var kind = starts ? name[..^5] : name[..^3];
+                if (kind != "perm" && !RangeStarts.Contains(kind))
+                    continue;
+                var changed = starts ? ranges.Add((kind, id)) : ranges.Remove((kind, id));
+                if (changed)
                 {
-                    if (ranges.Add((name[..^5], id)) && IsDeletionRange(name[..^5]))
-                        deletionRanges++;
-                }
-                else if (name.EndsWith("End", StringComparison.Ordinal) && RangeStarts.Contains(name[..^3]))
-                {
-                    if (ranges.Remove((name[..^3], id)) && IsDeletionRange(name[..^3]))
-                        deletionRanges--;
+                    var delta = starts ? 1 : -1;
+                    if (kind == "perm")
+                        permissions += delta;
+                    else if (IsDeletionRange(kind))
+                        deletionRanges += delta;
                 }
             }
         }
@@ -499,14 +540,7 @@ internal static partial class WordEditingPackage
         private WordParagraphProjection? ReadParagraph(int index, XElement block)
         {
             var properties = block.Element(W("pPr"));
-            if (!_displayableDefaults || !StyleAllowsDisplay(_defaultCharacterStyleId, "character") ||
-                !ParagraphAllowsDisplay(block) || HasOtherNodes(block) ||
-                properties?.Elements().Any(property => property.Name.Namespace != _word ||
-                    !ParagraphProperties.Contains(property.Name.LocalName)) == true ||
-                properties?.Elements().GroupBy(property => property.Name).Any(group => group.Count() > 1) == true ||
-                properties?.Descendants().Any(node => node.Name == MarkupCompatibility + "AlternateContent" ||
-                    node.Name.Namespace == _word && node.Name.LocalName is "rPrChange" or "ins" or "del" or "moveFrom" or "moveTo") == true ||
-                !IsSimpleValue(properties?.Element(W("pStyle"))) || !IsSimpleValue(properties?.Element(W("jc"))))
+            if (!HasPlainParagraphProperties(block, properties))
                 return null;
 
             var hasNumbering = properties?.Element(W("numPr")) is not null;
@@ -532,6 +566,16 @@ internal static partial class WordEditingPackage
             return new WordParagraphProjection(index, ReadStyleKind(id ?? _defaultStyleId), align, runs.ToArray(), _locked, list,
                 LineSpacing: spacing.Multiple, LineRule: spacing.Rule, LineTwips: spacing.Twips);
         }
+
+        private bool HasPlainParagraphProperties(XElement block, XElement? properties) =>
+            _displayableDefaults && StyleAllowsDisplay(_defaultCharacterStyleId, "character") &&
+            ParagraphAllowsDisplay(block) && !HasOtherNodes(block) &&
+            properties?.Elements().Any(property => property.Name.Namespace != _word ||
+                !ParagraphProperties.Contains(property.Name.LocalName)) != true &&
+            properties?.Elements().GroupBy(property => property.Name).Any(group => group.Count() > 1) != true &&
+            properties?.Descendants().Any(node => node.Name == MarkupCompatibility + "AlternateContent" ||
+                node.Name.Namespace == _word && node.Name.LocalName is "rPrChange" or "ins" or "del" or "moveFrom" or "moveTo") != true &&
+            IsSimpleValue(properties?.Element(W("pStyle"))) && IsSimpleValue(properties?.Element(W("jc")));
 
         private WordRunProjection? ReadRun(XElement element, int index)
         {
@@ -609,16 +653,42 @@ internal static partial class WordEditingPackage
                 : null
             : KnownStyle(id);
 
-        private string ReadStyleKind(string? id)
+        private sealed record StyleInheritance(XElement[] Styles, string Kind, XElement? Alignment, bool? HasNumbering,
+            bool Truncated);
+
+        private StyleInheritance? ReadStyleInheritance(string? id)
         {
-            for (var depth = 0; id is not null && depth < 32; depth++)
+            if (id is null)
+                return null;
+            if (_styleInheritance.TryGetValue(id, out var cached))
+                return cached;
+            var style = _stylesById.GetValueOrDefault(id);
+            if (style is null)
+                return null;
+
+            var styles = new List<XElement>();
+            string? kind = null;
+            XElement? alignment = null;
+            bool? hasNumbering = null;
+            string? current = id;
+            while (style is not null && styles.Count < 32)
             {
-                if (StyleKind(id) is { } kind)
-                    return kind;
-                id = _stylesById.TryGetValue(id, out var style) ? AttributeValue(style.Element(W("basedOn"))) : null;
+                styles.Add(style);
+                kind ??= StyleKind(current!);
+                var properties = style.Element(W("pPr"));
+                alignment ??= properties?.Element(W("jc"));
+                if (hasNumbering is null && properties?.Element(W("numPr")) is not null)
+                    hasNumbering = !IsNumberingDisabled(properties);
+
+                current = AttributeValue(style.Element(W("basedOn")));
+                style = current is null ? null : _stylesById.GetValueOrDefault(current);
             }
-            return "normal";
+            if (styles.Count < 32)
+                kind ??= KnownStyle(current);
+            return _styleInheritance[id] = new(styles.ToArray(), kind ?? "normal", alignment, hasNumbering, style is not null);
         }
+
+        private string ReadStyleKind(string? id) => ReadStyleInheritance(id)?.Kind ?? KnownStyle(id) ?? "normal";
 
         private string DefaultStyleKind => ReadStyleKind(_defaultStyleId);
 
@@ -626,19 +696,16 @@ internal static partial class WordEditingPackage
         {
             if (properties?.Element(W("jc")) is { } direct)
                 return ProjectionAlignment(AttributeValue(direct));
-            for (var depth = 0; id is not null && _stylesById.TryGetValue(id, out var style); depth++)
-            {
-                if (depth == 32)
-                    return null;
-                if (style.Element(W("pPr"))?.Element(W("jc")) is { } inherited)
-                    return ProjectionAlignment(AttributeValue(inherited));
-                id = AttributeValue(style.Element(W("basedOn")));
-            }
+            var inheritance = ReadStyleInheritance(id);
+            if (inheritance?.Alignment is { } inherited)
+                return ProjectionAlignment(AttributeValue(inherited));
+            if (inheritance?.Truncated == true)
+                return null;
             var defaults = _styles?.Root?.Element(W("docDefaults"))?.Element(W("pPrDefault"))?.Element(W("pPr"));
             return defaults?.Element(W("jc")) is { } alignment ? ProjectionAlignment(AttributeValue(alignment)) : "left";
         }
 
-        internal byte[]? Apply(WordParagraphProjection[] paragraphs)
+        internal MemoryStream Apply(WordParagraphProjection[] paragraphs)
         {
             if (_locked)
                 throw new InvalidDataException("Open this protected or signed document in Word to edit it.");
@@ -676,9 +743,9 @@ internal static partial class WordEditingPackage
             }
             changed |= RemoveUntil(ref next, _section);
             if (!changed)
-                return null;
+                return _zip.UnchangedForEditor();
             SaveNumbering();
-            return SaveDocument();
+            return SaveDocumentForEditor();
         }
 
         private static bool RemoveUntil(ref XElement? next, XElement? boundary)
@@ -936,6 +1003,7 @@ internal static partial class WordEditingPackage
                 CreateStylesPart();
             _styles!.Root!.Add(style);
             _stylesById.Add(id, style);
+            _styleInheritance.Clear();
             _idsByStyle.Add(kind, id);
             _changes[_stylesPath!] = _styles;
             return id;

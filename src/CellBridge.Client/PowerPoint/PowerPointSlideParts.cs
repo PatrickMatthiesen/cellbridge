@@ -81,7 +81,7 @@ internal sealed partial class PowerPointPackage
 
         var presentationRelationship = Relationships(PresentationPart).Single(relationship =>
             Required(relationship, "Id") == relationshipId);
-        foreach (var name in _entriesByName.Keys.Where(name => name.EndsWith(".rels", StringComparison.OrdinalIgnoreCase)))
+        foreach (var name in _zip.PartPaths.Where(name => name.EndsWith(".rels", StringComparison.OrdinalIgnoreCase)))
         {
             var marker = name.LastIndexOf("_rels/", StringComparison.OrdinalIgnoreCase);
             if (marker < 0 || marker > 0 && name[marker - 1] != '/')
@@ -144,7 +144,7 @@ internal sealed partial class PowerPointPackage
 
     private string PartFingerprint(string path)
     {
-        using var stream = _entriesByName[path].Open();
+        using var stream = _zip.OpenPart(path);
         return Convert.ToHexString(SHA256.HashData(stream));
     }
 
@@ -159,7 +159,7 @@ internal sealed partial class PowerPointPackage
             if (!_zip.Contains(part) && !_loaded.ContainsKey(part) &&
                 !_zip.Contains(RelationshipsPath(part)) && !_loaded.ContainsKey(RelationshipsPath(part)) &&
                 FindContentType(part) is null &&
-                !_entriesByName.Keys.Concat(_loaded.Keys).Any(name =>
+                !_zip.PartPaths.Concat(_loaded.Keys).Any(name =>
                     name.StartsWith(part + "/", StringComparison.OrdinalIgnoreCase) ||
                     name.StartsWith(RelationshipsPath(part) + "/", StringComparison.OrdinalIgnoreCase)))
                 return part;

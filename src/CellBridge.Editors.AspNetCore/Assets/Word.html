@@ -199,6 +199,19 @@
                     <div id="spacing-double" role="option" data-spacing="2" aria-selected="false">2</div>
                 </div>
             </div>
+            <div class="tool-group word-insert-tools" role="group" aria-label="Insert and table layout">
+                <button id="word-insert-table" type="button" aria-label="Insert table" title="Insert table" aria-haspopup="dialog" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="1"/><path d="M3 10h18M3 14.5h18M9 10v9m6-9v9"/></svg>
+                    <span>Table</span>
+                </button>
+                <button id="word-insert-picture" type="button" aria-label="Insert picture" title="Insert picture" aria-haspopup="dialog" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg>
+                    <span>Picture</span>
+                </button>
+                <button id="word-table-layout" type="button" title="Select a table cell to edit its layout" aria-haspopup="dialog" disabled>
+                    Table layout
+                </button>
+            </div>
             <div class="tool-group">
                 <select id="zoom" aria-label="Document zoom" title="Document zoom">
                     <option value="0.75">75%</option>
@@ -213,7 +226,7 @@
             </div>
         </div>
 
-        <p id="suggest-help">Select a paragraph to suggest new wording. Select text to comment on it.</p>
+        <p id="suggest-help">Type or delete within a paragraph. Submit with Ctrl or ⌘ + Enter. Cancel with Esc.</p>
         <div id="find-panel" role="search" aria-label="Find and replace" hidden>
             <div class="find-row">
                 <input type="text" id="find-text" aria-label="Find in document" placeholder="Find in document" autocomplete="off" spellcheck="false">
@@ -269,24 +282,122 @@
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
                     </button>
                 </header>
+                <div id="review-navigation" role="group" aria-label="Tracked change navigation">
+                    <button id="review-previous" type="button" aria-disabled="true">Previous change</button>
+                    <button id="review-next" type="button" aria-disabled="true">Next change</button>
+                    <span id="review-position" role="status">0 of 0</span>
+                </div>
                 <div id="review-content">
                     <p id="review-summary"></p>
-                    <div id="review-composer"></div>
+                    <form id="review-form" hidden>
+                        <label for="review-text" id="review-label"></label>
+                        <p id="review-context"></p>
+                        <textarea id="review-text" aria-describedby="review-context" rows="3"></textarea>
+                        <div class="review-actions">
+                            <button id="review-submit" type="submit">Submit</button>
+                            <button id="review-cancel" type="button">Cancel</button>
+                        </div>
+                    </form>
                     <div id="review-items"></div>
                 </div>
             </aside>
         </div>
         <p id="review-status" class="visually-hidden" role="status"></p>
-        <form id="review-form" hidden>
-            <label for="review-text" id="review-label"></label>
-            <p id="review-context"></p>
-            <textarea id="review-text" aria-describedby="review-context" rows="3"></textarea>
-            <div class="review-actions">
-                <button id="review-submit" type="submit">Submit</button>
-                <button id="review-cancel" type="button">Cancel</button>
-                <button id="comment-instead" type="button" hidden>Comment on paragraph</button>
-            </div>
-        </form>
+        <p id="object-edit-status" class="visually-hidden" role="status"></p>
+        <dialog id="object-dialog" aria-labelledby="object-title">
+            <form id="object-form" novalidate>
+                <h2 id="object-title"></h2>
+                <div id="object-text-fields">
+                    <label for="object-text">Paragraph text</label>
+                    <textarea id="object-text" rows="4" maxlength="32768"></textarea>
+                </div>
+                <div id="object-picture-fields" hidden>
+                    <div class="word-object-dimensions">
+                        <label for="object-width">Width (pt)
+                            <input id="object-width" type="number" min="1" max="1440" step="any"
+                                   required aria-describedby="object-dimension-help" disabled>
+                        </label>
+                        <label for="object-height">Height (pt)
+                            <input id="object-height" type="number" min="1" max="1440" step="any"
+                                   required aria-describedby="object-dimension-help" disabled>
+                        </label>
+                    </div>
+                    <p id="object-dimension-help">1 to 1440 points per side</p>
+                    <label class="word-object-lock">
+                        <input id="object-lock" type="checkbox" checked> Lock aspect ratio
+                    </label>
+                    <label for="object-alt">Alternative text</label>
+                    <textarea id="object-alt" rows="2" maxlength="256" aria-describedby="object-alt-help"></textarea>
+                    <p id="object-alt-help">Up to 256 characters</p>
+                </div>
+                <div id="word-table-fields" hidden>
+                    <p id="word-table-context" class="word-authoring-help"></p>
+                    <label id="word-table-action-field">Action
+                        <select id="word-table-action">
+                            <option value="">Choose an action</option>
+                            <optgroup label="Rows">
+                                <option value="rowBefore">Insert row above</option>
+                                <option value="rowAfter">Insert row below</option>
+                                <option value="deleteRow">Delete row</option>
+                                <option value="rowHeight">Set row height</option>
+                            </optgroup>
+                            <optgroup label="Columns">
+                                <option value="columnBefore">Insert column left</option>
+                                <option value="columnAfter">Insert column right</option>
+                                <option value="deleteColumn">Delete column</option>
+                                <option value="columnWidth">Set column width</option>
+                            </optgroup>
+                            <optgroup label="Cell">
+                                <option value="insertNested">Insert nested table</option>
+                                <option value="merge">Merge cells</option>
+                                <option value="split">Split merged cell</option>
+                                <option value="fill">Set cell fill</option>
+                                <option value="border">Set cell border color</option>
+                            </optgroup>
+                            <optgroup label="Table">
+                                <option value="cellPadding">Set table cell padding</option>
+                                <option value="deleteTable">Delete table</option>
+                            </optgroup>
+                        </select>
+                    </label>
+                    <div class="word-object-dimensions" id="word-table-grid" hidden>
+                        <label>Rows <input id="word-table-rows" type="number" step="1" min="1" required></label>
+                        <label>Columns <input id="word-table-columns" type="number" step="1" min="1" required></label>
+                    </div>
+                    <label id="word-table-size-field" hidden><span id="word-table-size-label"></span>
+                        <input id="word-table-size" type="number" min="1" max="1584" step="any" required>
+                    </label>
+                    <label id="word-table-color-field" hidden><span id="word-table-color-label"></span>
+                        <input id="word-table-color" type="color">
+                    </label>
+                    <p id="word-table-action-help" class="word-authoring-help"></p>
+                </div>
+                <div id="word-upload-fields" hidden>
+                    <label>Picture file
+                        <input id="word-picture-file" type="file" accept="image/png,image/jpeg" aria-describedby="word-picture-help">
+                    </label>
+                    <p id="word-picture-help" class="word-authoring-help">PNG or JPEG, under 1.4 MiB.</p>
+                    <figure id="word-picture-preview" hidden>
+                        <img id="word-picture-image" alt="">
+                        <figcaption id="word-picture-size"></figcaption>
+                    </figure>
+                    <label>Alternative text
+                        <textarea id="word-picture-alt" rows="2" maxlength="256"></textarea>
+                    </label>
+                </div>
+                <p id="object-error" role="alert"></p>
+                <p id="object-progress" role="status"></p>
+                <div class="word-object-actions">
+                    <button id="word-object-table-layout" type="button" hidden>Table layout</button>
+                    <button id="object-cancel" type="button">Cancel</button>
+                    <button id="object-apply" type="submit">Apply</button>
+                </div>
+            </form>
+        </dialog>
+        <div id="suggest-actions" role="group" aria-label="Suggestion draft" hidden>
+            <button id="suggest-submit" type="button" aria-keyshortcuts="Control+Enter Meta+Enter">Submit suggestion</button>
+            <button id="suggest-cancel" type="button" aria-keyshortcuts="Escape">Cancel</button>
+        </div>
         <p class="visually-hidden" id="editor-help">Press Alt + F10 to reach the formatting controls. Press Escape in the controls to return here.</p>
         <noscript><p class="loading-message">Enable JavaScript to open this document.</p></noscript>
     </main>

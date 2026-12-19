@@ -20,7 +20,8 @@ internal sealed class BrowserEditorFixture(WebApplication app) : IAsyncDisposabl
 {
     public CellBridgeDocumentService Service => app.Services.GetRequiredService<CellBridgeDocumentService>();
 
-    public static async Task<BrowserEditorFixture> StartAsync(Action<IServiceCollection>? configureServices = null)
+    public static async Task<BrowserEditorFixture> StartAsync(Action<IServiceCollection>? configureServices = null,
+        bool enableOfficeRealTime = true)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -30,7 +31,8 @@ internal sealed class BrowserEditorFixture(WebApplication app) : IAsyncDisposabl
         builder.WebHost.UseTestServer();
         builder.Logging.ClearProviders();
         var content = new InMemoryContentStore();
-        builder.Services.AddCellBridge(new(new InMemoryDocumentRepository(content), content), requireDurability: false);
+        builder.Services.AddCellBridge(new(new InMemoryDocumentRepository(content), content), requireDurability: false,
+            configure: options => options.EnableOfficeRealTime = enableOfficeRealTime);
         builder.Services.AddSingleton(new AuthenticationOrigin("https://localhost"));
         builder.Services.AddAuthentication("test-cookie").AddCookie("test-cookie");
         builder.Services.AddAntiforgery(options => options.HeaderName = AuthenticationServices.AntiforgeryHeader);

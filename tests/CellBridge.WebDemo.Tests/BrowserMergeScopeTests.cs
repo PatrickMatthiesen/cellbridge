@@ -51,6 +51,40 @@ public sealed class BrowserMergeScopeTests
         var reopened = await owner.GetFromJsonAsync<JsonElement>(path);
         Assert.Equal(Version(accepted), Version(reopened));
         Assert.Equal(Scope(accepted), Scope(reopened));
+        Assert.Contains(text, reopened.GetRawText());
+    }
+
+    [Fact]
+    public async Task WordScopeMatchesMainPartPathAndDirectBodyBlockFields()
+    {
+        const string word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        const string word2010 = "http://schemas.microsoft.com/office/word/2010/wordml";
+        const string other = "urn:scope-test";
+        using var original = WordReviewDocument.Create($"""
+            <w:p xmlns:w14="{word2010}" w14:paraId="a1b2c3d4"><w:r><w:t>First</w:t></w:r></w:p>
+            <w:tbl><w:tr><w:tc><w:p xmlns:w14="{word2010}" w14:paraId="12345678"/></w:tc></w:tr></w:tbl>
+            <x:p xmlns:x="{other}" xmlns:w14="{word2010}" w14:paraId="87654321"/>
+            <w:p xmlns:w14="{word2010}" w14:paraId=""/>
+            <w:p paraId="unqualified"/>
+            """);
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        var head = Assert.IsType<DocumentHead>(
+            await fixture.Service.CreateAsync("/shared/WordScopeFields.docx", original.ToArray(), Actor));
+        using var expected = new BrowserMergeScope(head.Package, ".docx");
+        foreach (var field in new string?[]
+        {
+            "/word/document.xml",
+            word, "p", "a1b2c3d4",
+            word, "tbl", null,
+            other, "p", null,
+            word, "p", "",
+            word, "p", null,
+        })
+            expected.Append(field);
+
+        using var actual = new BrowserMergeScope(head.Package, ".docx");
+        BrowserWord.ReadView(original, actual);
+        Assert.Equal(expected.Finish(), actual.Finish());
     }
 
     [Fact]

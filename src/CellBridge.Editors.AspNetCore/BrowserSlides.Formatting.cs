@@ -30,12 +30,113 @@ internal static partial class BrowserSlides
 
     private static bool IsRgb(string? value) => value?.Length == 6 && value.All(Uri.IsHexDigit);
 
+    private sealed class ParagraphFingerprint : IDisposable
+    {
+        private const int ChunkSize = 4096;
+        private readonly IncrementalHash _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        private readonly MemoryStream _buffer = new(ChunkSize);
+        private XElement? _lastRunProperties;
+        private XElement? _lastNamespaceScope;
+        private string? _lastRunXml;
+
+        internal ParagraphFingerprint() => Writer = new BinaryWriter(_buffer);
+
+        internal BinaryWriter Writer { get; }
+
+        internal void WriteProperties(XElement? properties, bool cacheRun)
+        {
+            Writer.Write(properties is null ? "" : cacheRun ? RunXml(properties) : properties.ToString(SaveOptions.DisableFormatting));
+        }
+
+        internal void FlushIfFull()
+        {
+            if (_buffer.Length >= ChunkSize)
+                Flush();
+        }
+
+        internal string Finish()
+        {
+            Flush();
+            Span<byte> digest = stackalloc byte[32];
+            _hash.GetHashAndReset(digest);
+            return Convert.ToHexStringLower(digest);
+        }
+
+        private void Flush()
+        {
+            _hash.AppendData(_buffer.GetBuffer().AsSpan(0, (int)_buffer.Length));
+            _buffer.SetLength(0);
+            if (_buffer.Capacity > ChunkSize * 4)
+                _buffer.Capacity = ChunkSize;
+        }
+
+        private string RunXml(XElement properties)
+        {
+            // Reuse the exact XML for repeated empty run properties under the same namespace declarations.
+            if (!properties.IsEmpty || properties.Attributes().Any(attribute =>
+                    attribute.IsNamespaceDeclaration || attribute.Name.Namespace != XNamespace.None))
+                return properties.ToString(SaveOptions.DisableFormatting);
+
+            var scope = NamespaceScope(properties);
+            if (scope == _lastNamespaceScope && properties.Name == _lastRunProperties?.Name &&
+                SameAttributes(properties, _lastRunProperties))
+                return _lastRunXml!;
+
+            var xml = properties.ToString(SaveOptions.DisableFormatting);
+            if (xml.Length <= ChunkSize)
+            {
+                _lastRunProperties = properties;
+                _lastNamespaceScope = scope;
+                _lastRunXml = xml;
+            }
+            return xml;
+        }
+
+        private static XElement? NamespaceScope(XElement properties)
+        {
+            for (var ancestor = properties.Parent; ancestor is not null; ancestor = ancestor.Parent)
+            {
+                for (var attribute = ancestor.FirstAttribute; attribute is not null; attribute = attribute.NextAttribute)
+                {
+                    if (attribute.IsNamespaceDeclaration)
+                        return ancestor;
+                }
+            }
+            return null;
+        }
+
+        private static bool SameAttributes(XElement left, XElement right)
+        {
+            var other = right.FirstAttribute;
+            for (var attribute = left.FirstAttribute; attribute is not null; attribute = attribute.NextAttribute)
+            {
+                if (other is null || attribute.Name != other.Name || attribute.Value != other.Value)
+                    return false;
+                other = other.NextAttribute;
+            }
+            return other is null;
+        }
+
+        public void Dispose()
+        {
+            _hash.Dispose();
+            Writer.Dispose();
+        }
+    }
+
     private sealed partial class Deck
     {
         private readonly Dictionary<XElement, byte[]> _inheritedFormatHashes = [];
+        private readonly Dictionary<string, ThemeFormatting> _themes = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<Slide, Dictionary<string, string>> _themeColorMaps = [];
 
-        private (BrowserSlideFormat Format, string Fingerprint, string[]? MixedProperties) ReadParagraphFormat(
-            Slide slide, XElement paragraph, XElement body, ShapeFormatting shape)
+        private sealed record ThemeFormatting(XElement? Styles, Dictionary<string, XElement?> Colors,
+            string? MajorTypeface, string? MinorTypeface);
+
+        private readonly record struct RunFormat(bool Bold, bool Italic, double FontSize, string? Color, XElement? Fill);
+
+        private (BrowserSlideFormat? Format, string? Fingerprint, string[]? MixedProperties, string? Typeface) ReadParagraphFormat(
+            Slide slide, XElement paragraph, XElement body, ShapeFormatting shape, ParagraphFingerprint? fingerprint)
         {
             var properties = paragraph.Element(A + "pPr");
             var level = Math.Clamp(Number(properties, "lvl") ?? 0, 0, 8);
@@ -74,31 +175,33 @@ internal static partial class BrowserSlides
             var inheritedItalic = FirstAttribute(runDefaults, "i");
             var inheritedFill = runDefaults.Select(FindFill).FirstOrDefault(fill => fill is not null);
             var inheritedColor = ResolveColor(slide, inheritedFill, shape.FontReference);
-            var inheritedFormat = new BrowserSlideFormat(IsOn(inheritedBold), IsOn(inheritedItalic), inheritedSize, inheritedColor, align);
-
-            using var hash = SHA256.Create();
-            using var stream = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write);
-            using var fingerprint = new BinaryWriter(stream);
-            fingerprint.Write(alignment ?? "");
-            var paragraphDefaults = properties?.Element(A + "defRPr");
-            WriteRunFormat(paragraphDefaults, inheritedFormat);
-            fingerprint.Write(runDefaults.Length - (paragraphDefaults is null ? 0 : 1));
-            foreach (var style in runDefaults)
+            var inheritedFormat = new RunFormat(IsOn(inheritedBold), IsOn(inheritedItalic), inheritedSize, inheritedColor, inheritedFill);
+            if (fingerprint is not null)
             {
-                if (style != paragraphDefaults)
-                    fingerprint.Write(InheritedFormatHash(style));
+                var writer = fingerprint.Writer;
+                writer.Write(alignment ?? "");
+                var paragraphDefaults = properties?.Element(A + "defRPr");
+                WriteRunFormat(fingerprint, paragraphDefaults, inheritedFormat);
+                writer.Write(runDefaults.Length - (paragraphDefaults is null ? 0 : 1));
+                foreach (var style in runDefaults)
+                {
+                    if (style != paragraphDefaults)
+                        writer.Write(InheritedFormatHash(style));
+                }
+                writer.Write(shape.FontReference is not null);
+                if (shape.FontReference is { } fontReference)
+                    writer.Write(InheritedFormatHash(fontReference));
             }
-            fingerprint.Write(shape.FontReference is not null);
-            if (shape.FontReference is { } fontReference)
-                fingerprint.Write(InheritedFormatHash(fontReference));
 
             var end = paragraph.Element(A + "endParaRPr");
-            var endFormat = ReadRun(end).Format;
-            WriteRunFormat(end, endFormat);
+            var endFormat = ReadRun(end);
+            if (fingerprint is not null)
+                WriteRunFormat(fingerprint, end, endFormat);
+            var inheritedTypeface = runDefaults.Select(LatinTypeface).FirstOrDefault(name => name is not null);
+            string? typeface = null;
 
-            BrowserSlideFormat? first = null;
-            BrowserSlideFormat? firstRun = null;
-            XElement? firstFill = null;
+            RunFormat? first = null;
+            RunFormat? firstRun = null;
             bool mixedBold = false, mixedItalic = false, mixedColor = false, mixedSize = false;
             foreach (var run in paragraph.Elements())
             {
@@ -107,28 +210,38 @@ internal static partial class BrowserSlides
                     continue;
 
                 var runProperties = run.Element(A + "rPr");
-                var (format, fill) = ReadRun(runProperties);
+                var format = ReadRun(runProperties);
                 var length = run.Element(A + "t")?.Value.Length ?? 0;
-                fingerprint.Write(run.Name.LocalName);
-                fingerprint.Write(length);
-                WriteRunFormat(runProperties, format);
+                if (fingerprint is not null)
+                {
+                    fingerprint.Writer.Write(run.Name.LocalName);
+                    fingerprint.Writer.Write(length);
+                    WriteRunFormat(fingerprint, runProperties, format, cacheRun: true);
+                }
                 if (!isTextRun)
                     continue;
                 firstRun ??= format;
                 if (length == 0)
                     continue;
-                if (first is null)
+                if (first is not { } firstFormat)
                 {
                     first = format;
-                    firstFill = fill;
+                    typeface = LatinTypeface(runProperties);
                     continue;
                 }
 
-                mixedBold |= format.Bold != first.Bold;
-                mixedItalic |= format.Italic != first.Italic;
-                mixedColor |= format.Color != first.Color || format.Color is null && !XNode.DeepEquals(fill, firstFill);
-                mixedSize |= format.FontSize != first.FontSize;
+                if (fingerprint is not null)
+                {
+                    mixedBold |= format.Bold != firstFormat.Bold;
+                    mixedItalic |= format.Italic != firstFormat.Italic;
+                    mixedColor |= format.Color != firstFormat.Color || format.Color is null && !XNode.DeepEquals(format.Fill, firstFormat.Fill);
+                    mixedSize |= format.FontSize != firstFormat.FontSize;
+                }
             }
+
+            typeface = ResolveTypeface(slide, (first is not null ? typeface : LatinTypeface(end)) ?? inheritedTypeface, shape.FontReference);
+            if (fingerprint is null)
+                return default;
 
             List<string> mixedProperties = [];
             if (mixedBold) mixedProperties.Add("bold");
@@ -136,32 +249,48 @@ internal static partial class BrowserSlides
             if (mixedColor) mixedProperties.Add("color");
             if (mixedSize) mixedProperties.Add("fontSize");
 
-            stream.FlushFinalBlock();
             // End paragraph properties are the insertion style when the paragraph has no visible text.
             var formatForPreview = first ?? (end is not null ? endFormat : firstRun ?? inheritedFormat);
-            return (formatForPreview, Convert.ToHexStringLower(hash.Hash!),
-                mixedProperties.Count == 0 ? null : mixedProperties.ToArray());
+            return (new BrowserSlideFormat(formatForPreview.Bold, formatForPreview.Italic, formatForPreview.FontSize,
+                formatForPreview.Color, align), fingerprint.Finish(), mixedProperties.Count == 0 ? null : mixedProperties.ToArray(), typeface);
 
-            void WriteRunFormat(XElement? run, BrowserSlideFormat format)
-            {
-                fingerprint.Write(run?.ToString(SaveOptions.DisableFormatting) ?? "");
-                fingerprint.Write(format.Bold!.Value);
-                fingerprint.Write(format.Italic!.Value);
-                fingerprint.Write(format.Color ?? "");
-                fingerprint.Write(format.FontSize!.Value);
-            }
-
-            (BrowserSlideFormat Format, XElement? Fill) ReadRun(XElement? run)
+            RunFormat ReadRun(XElement? run)
             {
                 var fill = FindFill(run);
-                var format = new BrowserSlideFormat(
+                return new RunFormat(
                     IsOn((string?)run?.Attribute("b") ?? inheritedBold),
                     IsOn((string?)run?.Attribute("i") ?? inheritedItalic),
                     FontSize(run) ?? inheritedSize,
                     fill is null ? inheritedColor : ResolveColor(slide, fill, shape.FontReference),
-                    align);
-                return (format, fill ?? inheritedFill);
+                    fill ?? inheritedFill);
             }
+        }
+
+        private static void WriteRunFormat(ParagraphFingerprint fingerprint, XElement? run, RunFormat format, bool cacheRun = false)
+        {
+            fingerprint.WriteProperties(run, cacheRun);
+            var writer = fingerprint.Writer;
+            writer.Write(format.Bold);
+            writer.Write(format.Italic);
+            writer.Write(format.Color ?? "");
+            writer.Write(format.FontSize);
+            fingerprint.FlushIfFull();
+        }
+
+        private string? LatinTypeface(XElement? properties) => (string?)properties?.Element(A + "latin")?.Attribute("typeface");
+
+        private string? ResolveTypeface(Slide slide, string? typeface, XElement? reference)
+        {
+            if (string.IsNullOrEmpty(typeface))
+                typeface = (string?)reference?.Attribute("idx") == "major" ? "+mj-lt" : "+mn-lt";
+            if (typeface is "+mj-lt" or "+mn-lt")
+            {
+                if (slide.Layout?.ThemePath is not { } theme)
+                    return null;
+                var fonts = ReadTheme(theme);
+                typeface = typeface == "+mj-lt" ? fonts.MajorTypeface : fonts.MinorTypeface;
+            }
+            return typeface?.Length is > 0 and <= 128 ? typeface : null;
         }
 
         private byte[] InheritedFormatHash(XElement style)
@@ -211,18 +340,85 @@ internal static partial class BrowserSlides
             return IsRgb(rgb) ? "#" + rgb!.ToLowerInvariant() : null;
         }
 
+        private string? ResolveDrawingColor(Slide slide, XElement? color, XElement? placeholder)
+        {
+            var baseColor = color?.Name == A + "schemeClr" ? ThemeColor(slide, (string?)color.Attribute("val")) : color;
+            var rgb = baseColor?.Name == A + "srgbClr" ? (string?)baseColor.Attribute("val")
+                : baseColor?.Name == A + "sysClr" ? (string?)baseColor.Attribute("lastClr")
+                : null;
+            if (!IsRgb(rgb))
+                return null;
+
+            var red = Convert.ToInt32(rgb![..2], 16) / 255d;
+            var green = Convert.ToInt32(rgb[2..4], 16) / 255d;
+            var blue = Convert.ToInt32(rgb[4..], 16) / 255d;
+            var alpha = 1d;
+            XElement?[] sources = color == placeholder ? [baseColor, color == baseColor ? null : color] :
+                [baseColor, color == baseColor ? null : color, placeholder];
+            foreach (var transform in sources.OfType<XElement>().SelectMany(element => element.Elements()))
+            {
+                if (Number(transform, "val") is not { } value || transform.Name.Namespace != A)
+                    return null;
+                var ratio = value / 100_000d;
+                switch (transform.Name.LocalName)
+                {
+                    case "alpha": alpha = ratio; break;
+                    case "alphaMod": alpha *= ratio; break;
+                    case "alphaOff": alpha += ratio; break;
+                    case "tint":
+                        red = 1 - (1 - red) * ratio;
+                        green = 1 - (1 - green) * ratio;
+                        blue = 1 - (1 - blue) * ratio;
+                        break;
+                    case "shade":
+                        red *= ratio;
+                        green *= ratio;
+                        blue *= ratio;
+                        break;
+                    default: return null;
+                }
+            }
+            static int Channel(double value) => (int)Math.Round(Math.Clamp(value, 0, 1) * 255);
+            var result = $"#{Channel(red):x2}{Channel(green):x2}{Channel(blue):x2}";
+            return alpha == 1d ? result : result + $"{Channel(alpha):x2}";
+        }
+
         private XElement? ThemeColor(Slide slide, string? color)
         {
             if (slide.Layout is not { ThemePath: { } theme } layout || string.IsNullOrEmpty(color))
                 return null;
-            var layoutRoot = Root(layout.Path, P + "sldLayout");
-            var masterRoot = layout.MasterPath is { } master ? Root(master, P + "sldMaster") : null;
-            var map = slide.Tree.Parent!.Parent!.Element(P + "clrMapOvr")?.Element(A + "overrideClrMapping") ??
-                layoutRoot.Element(P + "clrMapOvr")?.Element(A + "overrideClrMapping") ?? masterRoot?.Element(P + "clrMap");
-            var schemeColor = (string?)map?.Attributes().FirstOrDefault(attribute => attribute.Name.LocalName == color) ?? color;
-            var scheme = Root(theme, A + "theme").Element(A + "themeElements")?.Element(A + "clrScheme");
-            return scheme?.Elements().FirstOrDefault(element => element.Name.Namespace == A &&
-                element.Name.LocalName == schemeColor)?.Elements().FirstOrDefault();
+            if (!_themeColorMaps.TryGetValue(slide, out var colors))
+            {
+                var layoutRoot = Root(layout.Path, P + "sldLayout");
+                var masterRoot = layout.MasterPath is { } master ? Root(master, P + "sldMaster") : null;
+                var map = slide.Tree.Parent!.Parent!.Element(P + "clrMapOvr")?.Element(A + "overrideClrMapping") ??
+                    layoutRoot.Element(P + "clrMapOvr")?.Element(A + "overrideClrMapping") ?? masterRoot?.Element(P + "clrMap");
+                colors = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var attribute in map?.Attributes() ?? [])
+                    colors.TryAdd(attribute.Name.LocalName, attribute.Value);
+                _themeColorMaps.Add(slide, colors);
+            }
+            return ReadTheme(theme).Colors.GetValueOrDefault(colors.GetValueOrDefault(color, color));
+        }
+
+        private ThemeFormatting ReadTheme(string path)
+        {
+            if (_themes.TryGetValue(path, out var theme))
+                return theme;
+            var elements = Root(path, A + "theme").Element(A + "themeElements");
+            var colors = new Dictionary<string, XElement?>(StringComparer.Ordinal);
+            foreach (var color in elements?.Element(A + "clrScheme")?.Elements() ?? [])
+            {
+                if (color.Name.Namespace == A)
+                    colors.TryAdd(color.Name.LocalName, color.Elements().FirstOrDefault());
+            }
+            var fonts = elements?.Element(A + "fontScheme");
+            theme = new ThemeFormatting(elements?.Element(A + "fmtScheme"), colors, Typeface("majorFont"), Typeface("minorFont"));
+            _themes.Add(path, theme);
+            return theme;
+
+            string? Typeface(string kind) =>
+                (string?)fonts?.Element(A + kind)?.Element(A + "latin")?.Attribute("typeface");
         }
 
         private bool ApplyFormat(XElement paragraph, BrowserSlideFormat? format)

@@ -42,8 +42,7 @@ internal static partial class BrowserDocumentEndpoints
         {
             var ct = context.RequestAborted;
             var head = await documents.GetDocumentMetadataAsync(id, actor, ct);
-            var access = await documents.GetAccessAsync(actor, head, ct);
-            if (!access.HasFlag(DocumentAccess.Read)) throw new UnauthorizedAccessException();
+            var access = await RequireAccessAsync(documents, actor, head, DocumentAccess.Read, ct);
             if (CheckFormat(head, format) is { } error) return error;
             return Results.Json(new
             {
@@ -57,12 +56,8 @@ internal static partial class BrowserDocumentEndpoints
             IAntiforgery antiforgery) => RunAsync(context, id, format, async actor =>
         {
             var ct = context.RequestAborted;
-            if (!context.Request.HasJsonContentType())
-                return Error(StatusCodes.Status415UnsupportedMediaType, $"Send the {format.Kind} operation as JSON.");
-            if (context.Request.ContentLength > format.MaxRequestBytes) return RequestTooLarge(format);
-            await ValidateAntiforgeryAsync(context, antiforgery);
-
-            var (command, requestError) = await ReadCommandAsync<TCommand>(context.Request, format, OperationsJson, ct);
+            var (command, requestError) = await ReadJsonCommandAsync<TCommand>(context, antiforgery, format,
+                OperationsJson, $"Send the {format.Kind} operation as JSON.");
             if (requestError is not null) return requestError;
             if (command is null)
                 return Error(StatusCodes.Status400BadRequest, $"Send a {format.Kind} operation.");
@@ -70,31 +65,21 @@ internal static partial class BrowserDocumentEndpoints
             if (isWrite && string.IsNullOrWhiteSpace(expectedVersion))
                 return Error(StatusCodes.Status400BadRequest, $"Send the current {format.Kind} version with the operation.");
 
-            var required = isWrite ? DocumentAccess.Read | DocumentAccess.Write : DocumentAccess.Read;
-            var head = await documents.GetDocumentMetadataAsync(id, actor, ct);
-            if (isWrite && !(await documents.GetAccessAsync(actor, head, ct)).HasFlag(required))
-                throw new UnauthorizedAccessException();
-            if (CheckFormat(head, format) is { } error) return error;
-            if (isWrite && Version(head.Package) != expectedVersion) return Stale(format);
-            if (head.Package.Length > MaxPackageBytes) return PackageTooLarge(format);
-
-            await using var opened = await documents.OpenDocumentAsync(new DocumentIdentity.Resource(id), null, actor, ct);
-            var access = await documents.GetAccessAsync(actor, opened.Current, ct);
-            if (!access.HasFlag(required)) throw new UnauthorizedAccessException();
-            if (CheckFormat(opened.Current, format) is { } changed) return changed;
-            var version = Version(opened.Package);
-            if (isWrite && version != expectedVersion) return Stale(format);
-            if (opened.Package.Length > MaxPackageBytes) return PackageTooLarge(format);
-
-            var (result, updatedPackage) = execute(opened.Content, command, version, access.HasFlag(DocumentAccess.Write), ct);
-            using var updated = updatedPackage;
-            if (isWrite && updated is not null)
-            {
-                if (updated.Length > MaxPackageBytes) return PackageTooLarge(format);
-                var saved = await BrowserCoauthor.CommitAsync(context, actor, opened.Package, updated.ToArray(), ct);
-                result = withVersion(result, Version(saved));
-            }
-            return Results.Json(result, OperationsJson);
+            return await WithOpenDocumentAsync(context, id, actor, documents, format,
+                isWrite ? expectedVersion : null, operations: true, async (opened, access) =>
+                {
+                    var version = isWrite ? expectedVersion! : Version(opened.Package);
+                    var (result, updatedPackage) = execute(opened.Content, command, version,
+                        access.HasFlag(DocumentAccess.Write), ct);
+                    using var updated = updatedPackage;
+                    if (isWrite && updated is not null)
+                    {
+                        if (CheckPackageSize(updated.Length, format) is { } error) return error;
+                        var saved = await CommitPackageAsync(context, actor, opened.Package, updated);
+                        result = withVersion(result, Version(saved));
+                    }
+                    return Results.Json(result, OperationsJson);
+                });
         }));
     }
 }

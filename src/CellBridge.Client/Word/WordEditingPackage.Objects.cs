@@ -1,0 +1,211 @@
+using System.Text.Json.Serialization;
+using System.Xml.Linq;
+
+namespace CellBridge.Client.Word;
+
+internal sealed record WordObjectEdit([property: JsonRequired] int Source, int? TableParagraph = null,
+    string? Text = null, double? Width = null, double? Height = null, string? Alt = null);
+
+internal static partial class WordEditingPackage
+{
+    internal static MemoryStream EditObject(Stream input, WordObjectEdit edit) =>
+        WithProjectionDocument(input, document => document.EditObject(edit),
+            LayoutMode.ObjectEdit);
+
+    private sealed partial class Document
+    {
+        private const string ObjectTargetError = "Choose a current Word table paragraph or inline picture that can be edited.";
+
+        internal MemoryStream EditObject(WordObjectEdit edit)
+        {
+            if (_locked)
+                throw new InvalidDataException("Open this protected or signed document in Word to edit it.");
+            if (_trackChanges)
+                throw new InvalidDataException("Use suggestions when Word Track Changes is on.");
+            if ((uint)edit.Source >= (uint)_blocks.Length || edit.TableParagraph < 0)
+                throw new InvalidDataException(ObjectTargetError);
+
+            var changePicture = edit.Width is not null || edit.Height is not null || edit.Alt is not null;
+            if (edit.Text is null ? !changePicture : changePicture || edit.TableParagraph is null)
+                throw new InvalidDataException("Send either table paragraph text or inline picture properties.");
+            if (edit.Text is { } text && (text.Length > MaxTableText || !IsXmlText(text)))
+                throw new InvalidDataException("Use valid Word table text with no more than 32,768 characters.");
+            if (!ValidPictureSize(edit.Width) || !ValidPictureSize(edit.Height))
+                throw new InvalidDataException("Use picture dimensions between 1 and 1440 points.");
+            if (edit.Alt is { } alt && (alt.Length > MaxPictureAltLength || !IsXmlText(alt)))
+                throw new InvalidDataException("Use valid picture alternative text with no more than 256 characters.");
+
+            var block = _blocks[edit.Source];
+            var (layout, tableBudget, remainingText, originalText) = ProjectObjectLayout(edit.Source);
+            var target = block;
+            var picture = layout.Picture;
+            if (edit.TableParagraph is { } ordinal)
+            {
+                var paragraph = FindTableParagraph(layout.Table, ordinal);
+                if (paragraph is null || edit.Text is not null && !paragraph.CanEditText)
+                    throw new InvalidDataException(ObjectTargetError);
+                target = NestedTableBlocks(block).Where(child => child.Name == W("p")).ElementAtOrDefault(ordinal)
+                    ?? throw new InvalidDataException(ObjectTargetError);
+                picture = paragraph.Picture;
+            }
+
+            if (edit.Text is { } replacement)
+            {
+                var originalBudget = tableBudget;
+                TryChargeTableLayout(block, ReadDisplayText(block)!, ref originalBudget);
+                if (!ReplaceTableText(target, NormalizeLineBreaks(replacement)))
+                    return _zip.UnchangedForEditor();
+                // Only this table's text and element counts changed. Reuse its original budget in document order.
+                var display = ReadDisplayText(block);
+                var remainingRuns = 1;
+                remainingText += originalText;
+                CountRun(new WordRunProjection(display ?? "Table"), ref remainingRuns, ref remainingText);
+                if (display is null ||
+                    FindTableParagraph(ReadTableLayout(block, display, ref tableBudget), edit.TableParagraph!.Value) is not { CanEditText: true })
+                    throw new InvalidDataException("The edit exceeds the browser's Word table limits.");
+                KeepFollowingTableLayouts(edit.Source + 1, originalBudget, tableBudget);
+            }
+            else
+            {
+                if (picture is not { CanEdit: true } || !_pictureLayouts.TryGetValue(target, out var indexed) ||
+                    indexed.EditTarget is not { } pictureTarget)
+                    throw new InvalidDataException(ObjectTargetError);
+                if (!EditPicture(pictureTarget, edit))
+                    return _zip.UnchangedForEditor();
+            }
+            return SaveDocumentForEditor();
+        }
+
+        private (WordBlockLayout Layout, TableLayoutBudget Budget, int RemainingText, int OriginalText) ProjectObjectLayout(int source)
+        {
+            var ranges = BlockRanges;
+            var budget = new TableLayoutBudget();
+            var targetBudget = budget;
+            var remainingRuns = MaxRuns;
+            var remainingText = MaxText;
+            var originalText = 0;
+            var layout = new WordBlockLayout();
+            var tableName = W("tbl");
+            var targetIsTable = _blocks[source].Name == tableName;
+            for (var index = 0; index < _blocks.Length; index++)
+            {
+                var block = _blocks[index];
+                var range = ranges[index];
+                var paragraph = ProjectBlock(index, range, out var display);
+                if (targetIsTable && range.Isolated && index <= source && block.Name == tableName && display is not null)
+                {
+                    if (index == source)
+                    {
+                        targetBudget = budget;
+                        originalText = display.Length;
+                        layout = new(Table: ReadTableLayout(block, display, ref budget));
+                    }
+                    else
+                    {
+                        // Earlier tables consume the same budget even when their layout would fail.
+                        TryChargeTableLayout(block, display, ref budget);
+                    }
+                }
+                else if (index == source && range.Isolated && block.Name == W("p") &&
+                    paragraph.Restriction == WordProjectionRestriction.UnsupportedContent)
+                {
+                    layout = new(Picture: ReadPictureLayout(block));
+                }
+                foreach (var run in paragraph.Runs)
+                    CountRun(run, ref remainingRuns, ref remainingText);
+            }
+            return (layout, targetBudget, remainingText, originalText);
+        }
+
+        private static WordTableParagraph? FindTableParagraph(WordTableLayout? table, int ordinal) =>
+            table?.SelfAndDescendants().SelectMany(item => item.Cells()).SelectMany(cell => cell.Paragraphs)
+                .SingleOrDefault(paragraph => paragraph.TableParagraph == ordinal);
+
+        private static bool ValidPictureSize(double? points) => points is null or (>= 1 and <= MaxPicturePoints);
+
+        private static bool EditPicture(PictureEditTarget target, WordObjectEdit edit)
+        {
+            var changed = false;
+            if (edit.Width is { } width)
+                SetSize("cx", width);
+            if (edit.Height is { } height)
+                SetSize("cy", height);
+            if (edit.Alt is { } alt && alt != (string?)target.Properties.Attribute("descr"))
+            {
+                target.Properties.SetAttributeValue("descr", alt);
+                changed = true;
+            }
+            return changed;
+
+            void SetSize(string name, double points)
+            {
+                var emus = (int)Math.Round(points * EmusPerPoint, MidpointRounding.AwayFromZero);
+                if ((int?)target.Extent.Attribute(name) == emus)
+                    return;
+                target.Extent.SetAttributeValue(name, emus);
+                target.ShapeExtent?.SetAttributeValue(name, emus);
+                changed = true;
+            }
+        }
+
+        private bool ReplaceTableText(XElement paragraph, string text)
+        {
+            var runs = paragraph.Elements(W("r")).Select(run => (Element: run, Text: ReadRun(run, 0)!.Text)).ToArray();
+            var before = string.Concat(runs.Select(run => run.Text));
+            if (before == text)
+                return false;
+            if (before.Length == 0)
+            {
+                if (runs.Length == 0)
+                    paragraph.Add(new XElement(W("r"), TextElements(text)));
+                else
+                    ReplaceRunText(runs[0].Element, runs[0].Element.Element(W("rPr")), text);
+                return true;
+            }
+
+            var start = 0;
+            while (start < before.Length && start < text.Length && before[start] == text[start])
+                start++;
+            if (SplitsSurrogate(before, start) || SplitsSurrogate(text, start))
+                start--;
+            var oldEnd = before.Length;
+            var newEnd = text.Length;
+            while (oldEnd > start && newEnd > start && before[oldEnd - 1] == text[newEnd - 1])
+            {
+                oldEnd--;
+                newEnd--;
+            }
+            if (SplitsSurrogate(before, oldEnd) || SplitsSurrogate(text, newEnd))
+            {
+                oldEnd++;
+                newEnd++;
+            }
+
+            var offset = 0;
+            var next = start;
+            foreach (var run in runs)
+            {
+                var end = offset + run.Text.Length;
+                // Insertions at a run boundary use the formatting of the preceding text, when present.
+                var affected = run.Text.Length > 0 && (start == oldEnd
+                    ? next < newEnd && offset <= start && end >= start
+                    : offset < oldEnd && end > start);
+                if (affected)
+                {
+                    var left = Math.Max(0, start - offset);
+                    var right = Math.Min(run.Text.Length, oldEnd - offset);
+                    var until = end >= oldEnd ? newEnd : Math.Min(newEnd, next + right - left);
+                    if (SplitsSurrogate(text, until))
+                        until++;
+                    var updated = string.Concat(run.Text.AsSpan(0, left), text.AsSpan(next, until - next),
+                        run.Text.AsSpan(right));
+                    if (updated != run.Text)
+                        ReplaceRunText(run.Element, run.Element.Element(W("rPr")), updated);
+                    next = until;
+                }
+                offset = end;
+            }
+            return true;
+        }
+    }
+}
