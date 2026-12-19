@@ -771,6 +771,80 @@ test('a successful paste selects only the pasted range for Delete and Save', asy
     ]);
 });
 
+test('paste skips a read-only merge inside the range and saves both editable cells', async t => {
+    const merge = { startRow: 1, startColumn: 2, endRow: 1, endColumn: 3 };
+    const options = { readOnlyRanges: [merge], layout: { merges: [merge] } };
+    const label = cell('B1', 'merged label', { readOnly: true });
+    const original = view(1, [sheet('Sheet1', [label], options)]);
+    const saved = view(2, [sheet('Sheet1', [cell('A1', 'one'), label, cell('D1', 'four')], options)]);
+    const editor = await openWorkbook(t, original, saved);
+    clipboardEvent(editor.element('grid'), 'paste', new Map([['text/plain', 'one\ttwo\tthree\tfour']]));
+    assert.equal(editor.notice(), 'Skipped 2 read-only cells.');
+    assert.equal(editor.element('address').value, 'A1:D1');
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests[1].body.changes, [
+        { sheet: 'Sheet1', address: 'A1', value: 'one' },
+        { sheet: 'Sheet1', address: 'D1', value: 'four' },
+    ]);
+    assert.equal(editor.element('cell-B1').textContent, 'merged label');
+    assert.equal(editor.element('cell-B1').getAttribute('aria-colspan'), '2');
+});
+
+test('paste selects the merge anchor for a covered endpoint and Delete stays within the paste', async t => {
+    const merge = { startRow: 1, startColumn: 2, endRow: 1, endColumn: 3 };
+    const options = { readOnlyRanges: [merge], layout: { merges: [merge] } };
+    const label = cell('B1', 'merged label', { readOnly: true });
+    const outside = cell('D1', 'keep D1');
+    const original = view(1, [sheet('Sheet1', [cell('A1', 'old A1'), label, outside], options)]);
+    const saved = view(2, [sheet('Sheet1', [label, outside], options)]);
+    const editor = await openWorkbook(t, original, saved);
+    const grid = editor.element('grid');
+    editor.select('D1:A1');
+    clipboardEvent(grid, 'paste', new Map([['text/plain', 'one\ttwo\tthree']]));
+    assert.equal(editor.element('address').value, 'A1:B1');
+    assert.equal(grid.getAttribute('aria-activedescendant'), 'cell-A1');
+    assert.equal(editor.element('cell-A1').textContent, 'one');
+    editor.shortcut('Delete', {});
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests[1].body.changes, [{ sheet: 'Sheet1', address: 'A1', value: '' }]);
+});
+
+test('paste rejects a covered endpoint whose anchor would extend Delete above the pasted range', async t => {
+    const merge = { startRow: 1, startColumn: 3, endRow: 2, endColumn: 3 };
+    const options = { readOnlyRanges: [merge], layout: { merges: [merge] } };
+    const outside = [cell('A1', 'keep A1'), cell('B1', 'keep B1'), cell('C1', 'merged label', { readOnly: true })];
+    const original = view(1, [sheet('Sheet1', [...outside, cell('B2', 'keep B2')], options)]);
+    const editor = await openWorkbook(t, original, original);
+    editor.select('A2');
+    clipboardEvent(editor.element('grid'), 'paste', new Map([['text/plain', 'one\ttwo\tthree']]));
+    assert.match(editor.notice(), /merged cell extends above or left of the pasted range/i);
+    assert.equal(editor.element('address').value, 'A2');
+    editor.shortcut('Delete', {});
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.methods(), ['GET']);
+    assert.equal(editor.element('cell-A1').textContent, 'keep A1');
+    assert.equal(editor.element('cell-B1').textContent, 'keep B1');
+    assert.equal(editor.element('cell-B2').textContent, 'keep B2');
+});
+
+test('paste rejects a hidden column even when a read-only merge covers it', async t => {
+    const merge = { startRow: 1, startColumn: 2, endRow: 1, endColumn: 3 };
+    const original = view(1, [sheet('Sheet1', [cell('A1', 'keep A1'), cell('D1', 'keep D1')], {
+        readOnlyRanges: [merge], layout: { merges: [merge], columnWidths: { 3: 0 } },
+    })]);
+    const editor = await openWorkbook(t, original);
+    clipboardEvent(editor.element('grid'), 'paste', new Map([['text/plain', 'one\ttwo\tthree\tfour']]));
+    assert.match(editor.notice(), /Paste needs a visible destination range. Check C1/);
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.methods(), ['GET']);
+    assert.equal(editor.element('cell-A1').textContent, 'keep A1');
+    assert.equal(editor.element('cell-D1').textContent, 'keep D1');
+});
+
 test('fill leaves the entire range untouched for unsupported syntax or an out-of-bounds reference', async t => {
     const invalid = [
         "=SUM('Unclosed!A1)",

@@ -1855,8 +1855,15 @@
             setNotice('The pasted range must fit within ' + gridRange + '.');
             return;
         }
-        if (!hasVisibleSelection() || !cellVisible(first) || !cellVisible(last)) {
+        if (!hasVisibleSelection() || !cellVisible(first, null) || !cellVisible(last, null)) {
             setNotice('Paste needs a visible destination range. Nothing was pasted.');
+            return;
+        }
+        const firstAnchor = anchorAt(first);
+        const lastAnchor = anchorAt(last);
+        // Keep Delete's selection bounds inside the pasted rectangle.
+        if (firstAnchor.row < top || firstAnchor.column < left || lastAnchor.row < top || lastAnchor.column < left) {
+            setNotice('A merged cell extends above or left of the pasted range. Nothing was pasted.');
             return;
         }
         if (matrix.some(row => row.some(value => value.length > cellLengthLimit))) {
@@ -1865,8 +1872,8 @@
         }
         const result = { skipped: 0 };
         if (!record(pasteChanges(top, left, matrix, width, copied, result))) return;
-        active = first;
-        end = last;
+        active = firstAnchor;
+        end = lastAnchor;
         showSelection();
         reportSkipped(result.skipped);
     }
@@ -1880,12 +1887,12 @@
             for (const [columnOffset, text] of row.entries()) {
                 const position = { row: top + rowOffset, column: left + columnOffset };
                 const cellAddress = address(position);
-                if (!cellVisible(position)) {
+                if (!cellVisible(position, null)) {
                     setNotice('Paste needs a visible destination range. Check ' + cellAddress + '. Nothing was pasted.');
                     yield null;
                     return;
                 }
-                if (readOnlyCell(currentSheet, cellAddress)) {
+                if (!cellVisible(position) || readOnlyCell(currentSheet, cellAddress)) {
                     result.skipped++;
                     continue;
                 }
