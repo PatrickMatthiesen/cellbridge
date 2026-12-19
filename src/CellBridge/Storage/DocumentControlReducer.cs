@@ -11,6 +11,33 @@ namespace CellBridge.Storage.Abstractions;
 /// <summary>Current-document decisions executed under the affected document's guard. Performs no I/O.</summary>
 public static class DocumentControlReducer
 {
+    /// <summary>Applies coordination changes within an accepted publication.</summary>
+    public static ControlResult ApplyPublication(DocumentControlRead current, PreparedDocumentPublication publication)
+    {
+        var expiration = ExpireForPublication(current);
+        var active = expiration.Current;
+        var coordination = active.Coordination;
+        if (!publication.SignalBrowserSave || publication.Revision is null ||
+            publication.Receipt.ContentVersion == current.Head.ContentVersion ||
+            coordination.CoauthorTransitionPending || coordination.CoauthorClients.Length != 1 ||
+            !publication.LockAttributes.TryGetValue("ClientID", out var browserClient) ||
+            !publication.LockAttributes.TryGetValue("SchemaLockID", out var schemaId))
+            return expiration;
+
+        var coauthorClient = coordination.CoauthorClients[0];
+        if (SameClient(coauthorClient, browserClient) ||
+            !coordination.SchemaOwners.Any(lease => lease.OwnerSubject == publication.Admission.Actor.Subject &&
+                SameClient(lease.Client, browserClient) && StringComparer.OrdinalIgnoreCase.Equals(lease.Id, schemaId)))
+            return expiration;
+
+        var coauthor = coordination.SchemaOwners.FirstOrDefault(lease => SameClient(lease.Client, coauthorClient));
+        if (coauthor is null || coauthor.BrowserRefreshPending) return expiration;
+        return new(active with { Coordination = coordination with
+        {
+            SchemaOwners = coordination.SchemaOwners.Replace(coauthor, coauthor with { BrowserRefreshPending = true }),
+        } }, true);
+    }
+
     /// <summary>Captures time-driven cleanup in the same transaction as an accepted publication.</summary>
     public static ControlResult ExpireForPublication(DocumentControlRead current)
     {
@@ -164,9 +191,6 @@ public static class DocumentControlReducer
         var coordinator = FssHttpLockCoordinator.Restore(document, current.Coordination, current.UtcNow, command.Actor.Actor);
         if (request.Type == SubRequestType.ServerTime)
             response.SubResponseDataAttributes["ServerTime"] = current.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture);
-        else if (command.SignalBrowserSave && request.Type == SubRequestType.SchemaLock &&
-            request.SubRequestDataAttributes.GetValueOrDefault("SchemaLockRequestType") == "ReleaseLock")
-            coordinator.ApplySchemaLock(request, response, signalBrowserSave: true);
         else
             CellBridgeRequestProcessor.ApplyMetadata(document, request, response, NullLogger.Instance, "",
                 new CellBridgeActor(command.Actor.Actor));

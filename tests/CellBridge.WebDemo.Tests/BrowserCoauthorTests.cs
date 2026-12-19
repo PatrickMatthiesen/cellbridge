@@ -13,6 +13,7 @@ using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace CellBridge.WebDemo.Tests;
@@ -137,21 +138,41 @@ public sealed class BrowserCoauthorTests
     [Fact]
     public async Task BrowserRefreshHintWaitsForStatusFromTheSameOfficeLease()
     {
-        await using var fixture = await BrowserEditorFixture.StartAsync(enableOfficeRealTime: false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var gate = new CellResponseGate(LogLevel.Debug, ":PutChanges status=ok", timeout.Token);
+        await using var fixture = await BrowserEditorFixture.StartAsync(
+            services => services.AddSingleton<ILogger<CellBridgeRequestProcessor>>(gate));
         using var owner = await fixture.SignInAsync(Owner);
         using var browser = await fixture.SignInAsync(Browser, canCreate: false);
         using var office = await fixture.SignInAsync(Office, canCreate: false);
         var (id, download) = await BrowserEditorFixture.CreateDocumentAsync(owner, DocumentName, "docx");
         await SetAccessAsync(fixture, id, Browser, ReadWrite);
         await SetAccessAsync(fixture, id, Office, ReadWrite);
-        await using var session = await OpenOfficeAsync(fixture, download);
+        await using var session = await OpenOfficeAsync(fixture, download, enableRealTime: true);
         var transport = OfficeTransport(fixture);
         var view = await ReadWordAsync(browser, id);
         var schema = CellBridgeDocumentSession.ExcelSchemaLockId;
 
         Assert.True(await IsOnlyClientAsync(office, id));
-        using var save = await SaveAsync(browser, id, view, "Browser update");
+        var saveRequest = Task.Run(() => SaveAsync(browser, id, view, "Browser update"));
+        try
+        {
+            if (await Task.WhenAny(gate.ResponseReady.Task, saveRequest).WaitAsync(timeout.Token) == saveRequest)
+            {
+                using var earlyResponse = await saveRequest;
+                await ReadWordAsync(earlyResponse);
+                Assert.Fail("The save finished before its PutChanges response reached the test gate.");
+            }
+
+            var published = await ReadControlAsync(fixture, id);
+            Assert.Contains(published.Coordination.SchemaOwners, lease => lease.OwnerSubject == Browser);
+            Assert.Contains(published.Coordination.SchemaOwners, lease => lease.OwnerSubject == Office && lease.BrowserRefreshPending);
+            Assert.False(await IsOnlyClientAsync(office, id));
+        }
+        finally { gate.Resume.TrySetResult(); }
+        using var save = await saveRequest;
         await ReadWordAsync(save);
+        await AssertPersistedContentHintAsync(session);
         await AssertOnlyOfficeWriterAsync(fixture, id, session.ClientId);
         Assert.False(await IsOnlyClientAsync(office, id));
         Assert.True(await IsOnlyClientAsync(browser, id));
@@ -199,7 +220,7 @@ public sealed class BrowserCoauthorTests
         view = await ReadWordAsync(firstSave);
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var gate = new CellQueryGate(timeout.Token);
+        var gate = new CellResponseGate(LogLevel.Information, "Cell response token=", timeout.Token);
         var transport = new InProcessCellBridgeTransport(new CellBridgeRequestProcessor(fixture.Service, gate),
             Origin, Actor(Office));
         var query = new FsshttpbCellRequest
@@ -229,7 +250,7 @@ public sealed class BrowserCoauthorTests
             }));
         try
         {
-            if (await Task.WhenAny(gate.QueryCompleted.Task, batch).WaitAsync(timeout.Token) == batch)
+            if (await Task.WhenAny(gate.ResponseReady.Task, batch).WaitAsync(timeout.Token) == batch)
             {
                 await batch;
                 Assert.Fail("The status batch finished before its file query reached the test gate.");
@@ -584,20 +605,21 @@ public sealed class BrowserCoauthorTests
 
     private static string ParagraphText(WordParagraph paragraph) => string.Concat(paragraph.Runs.Select(run => run.Text));
 
-    private sealed class CellQueryGate(CancellationToken cancellationToken) : ILogger<CellBridgeRequestProcessor>
+    private sealed class CellResponseGate(LogLevel level, string marker, CancellationToken cancellationToken)
+        : ILogger<CellBridgeRequestProcessor>
     {
-        internal TaskCompletionSource QueryCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource ResponseReady { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Information;
+        public bool IsEnabled(LogLevel logLevel) => logLevel == level;
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            if (logLevel == LogLevel.Information && formatter(state, exception).StartsWith("Cell response token=", StringComparison.Ordinal))
+            if (logLevel == level && formatter(state, exception).Contains(marker, StringComparison.Ordinal))
             {
-                QueryCompleted.TrySetResult();
+                ResponseReady.TrySetResult();
                 Resume.Task.WaitAsync(cancellationToken).GetAwaiter().GetResult();
             }
         }

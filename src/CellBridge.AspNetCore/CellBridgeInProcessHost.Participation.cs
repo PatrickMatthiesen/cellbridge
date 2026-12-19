@@ -10,12 +10,8 @@ public sealed partial class CellBridgeInProcessHost
 {
     /// <summary>Releases an owned Excel client on the indicated document lifecycle, even after its grant is revoked.</summary>
     /// <remarks>The trusted host must supply the subject and client from its original participation record.</remarks>
-    public Task ReleaseParticipationAsync(Guid resourceId, long lifecycleGeneration, string subject, Guid clientId,
-        CancellationToken cancellationToken = default) =>
-        ReleaseParticipationAsync(resourceId, lifecycleGeneration, subject, clientId, signalBrowserSave: false, cancellationToken);
-
-    internal async Task ReleaseParticipationAsync(Guid resourceId, long lifecycleGeneration, string subject, Guid clientId,
-        bool signalBrowserSave, CancellationToken cancellationToken)
+    public async Task ReleaseParticipationAsync(Guid resourceId, long lifecycleGeneration, string subject, Guid clientId,
+        CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(lifecycleGeneration);
         ArgumentException.ThrowIfNullOrWhiteSpace(subject);
@@ -72,10 +68,8 @@ public sealed partial class CellBridgeInProcessHost
                 AuthorityGeneration = head.AuthorityGeneration,
                 StateVersion = head.StateVersion,
             };
-            var result = await repository.ExecuteControlAsync(new DocumentControlCommand.Office(resourceId, cleanup, release)
-            {
-                SignalBrowserSave = signalBrowserSave && schemaOwner && !coauthor,
-            }, token).ConfigureAwait(false);
+            var result = await repository.ExecuteControlAsync(new DocumentControlCommand.Office(resourceId, cleanup, release),
+                token).ConfigureAwait(false);
             if (result.Current.Head.LifecycleGeneration != lifecycleGeneration) return;
             if (!result.Changed && result.Current.Head.StateVersion == cleanup.StateVersion && result.ErrorCode is not null)
                 throw new InvalidOperationException("CellBridge could not release the Excel client.");

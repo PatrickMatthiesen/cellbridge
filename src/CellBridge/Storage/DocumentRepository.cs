@@ -156,6 +156,7 @@ public sealed record PreparedDocumentPublication(Guid ResourceId, DocumentActorA
     public DocumentCounterChange CounterChange { get; init; } = new();
     public Guid? DeliveryOperationId { get; init; }
     public string? HostLockToken { get; init; }
+    internal bool SignalBrowserSave { get; init; }
 }
 public sealed record DocumentCounterChange
 {
@@ -197,7 +198,6 @@ public abstract record DocumentControlCommand(Guid ResourceId, DocumentActorAdmi
     public sealed record Office(Guid Id, DocumentActorAdmission Actor, FssHttpSubRequest Request)
         : DocumentControlCommand(Id, Actor)
     {
-        internal bool SignalBrowserSave { get; init; }
         internal (long LifecycleGeneration, ulong RevisionNumber)? ObservedRevision { get; init; }
     }
     public sealed record ExpireEditors(Guid Id, DocumentActorAdmission Actor)

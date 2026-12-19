@@ -199,8 +199,9 @@ readers as coauthors. `AmIAlone` returns false while a transition remains pendin
 this is a compatibility interpretation of notification behavior, not a literal
 extra rule in the [AmIAlone operation][Oalone]. The separate MS-SHDACCWS
 `IsOnlyClient` returns false while the persisted native transition is pending.
-Releasing the schema lock after an accepted browser save also records a refresh
-hint on the sole active native coauthor lease if no native transition is pending.
+Publishing a browser save records a refresh hint on the sole active native
+coauthor lease if no native transition is pending. The hint is visible before
+the browser sends its real-time notification and releases its schema lease.
 While that lease is the sole active coauthor, `IsOnlyClient` returns false for
 its owner. A matching `GetCoauthoringStatus` clears the hint for that client and
 schema ID. A status request whose batch saw an older file revision leaves the

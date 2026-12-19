@@ -87,11 +87,7 @@ public sealed class FssHttpLockCoordinator
     }
 
     /// <summary>Processes SchemaLockRequestType (GetLock, ReleaseLock, RefreshLock, ConvertToExclusive, CheckLockAvailability).</summary>
-    public LockOperationResult ApplySchemaLock(FssHttpSubRequest request, FssHttpSubResponse response, DateTime? now = null) =>
-        ApplySchemaLock(request, response, signalBrowserSave: false, now);
-
-    internal LockOperationResult ApplySchemaLock(FssHttpSubRequest request, FssHttpSubResponse response,
-        bool signalBrowserSave, DateTime? now = null)
+    public LockOperationResult ApplySchemaLock(FssHttpSubRequest request, FssHttpSubResponse response, DateTime? now = null)
     {
         var attrs = request.SubRequestDataAttributes;
         if (!TryRead(attrs, "SchemaLockRequestType", out var operation))
@@ -171,11 +167,6 @@ public sealed class FssHttpLockCoordinator
                         if (_schemaOwners.Count != 0)
                             return Fail(response, LockOperationResult.Conflict, "InvalidCoauthSession");
                         return LockOperationResult.Released;
-                    }
-                    if (signalBrowserSave && !_transitionPending && _coauthors.Count == 1 && !_coauthors.Contains(client))
-                    {
-                        var coauthor = _coauthors.Single();
-                        _schemaOwners[coauthor] = _schemaOwners[coauthor] with { BrowserRefreshPending = true };
                     }
                     _schemaOwners.Remove(client);
                     RemoveCoauthor(client);

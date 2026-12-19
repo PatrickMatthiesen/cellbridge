@@ -10,7 +10,6 @@
     <ProjectReference Include="../CellBridge.Client/CellBridge.Client.csproj" />
   </ItemGroup>
   <ItemGroup>
-    <InternalsVisibleTo Include="CellBridge.Editors.AspNetCore" />
     <InternalsVisibleTo Include="CellBridge.FssHttp.Tests" />
     <InternalsVisibleTo Include="CellBridge.Storage.Tests" />
   </ItemGroup>

@@ -263,8 +263,8 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             }
 
             var result = await ExecuteSaveAsync(current, pending, cancellationToken);
-            if (result.Succeeded)
-                await NotifySavedAsync(_options.HostManagedCommit.HasValue ? cancellationToken : CancellationToken.None);
+            if (result.Succeeded && !_options.HostManagedCommit.HasValue)
+                await NotifySavedAsync(CancellationToken.None);
             return result;
         }
         finally { _gate.Release(); }
@@ -410,7 +410,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         return current with { File = file, FileCell = cell, Package = expectedPackage };
     }
 
-    private async Task NotifySavedAsync(CancellationToken cancellationToken)
+    internal async Task NotifySavedAsync(CancellationToken cancellationToken)
     {
         if (_realTime is not { } channel) return;
         try

@@ -385,8 +385,9 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                 if (current is null || current.PublicationSequence != partition.Before.PublicationSequence || current.StorageIndex != partition.Before.StorageIndex)
                     return new PublicationResult(PublicationStatus.Reprepare, head);
             }
-            var expiration = DocumentControlReducer.ExpireForPublication(control);
-            if (expiration.Changed) metadata = checked(metadata + await WriteControlAsync(db, expiration.Current, cancellationToken));
+            var publishedControl = DocumentControlReducer.ApplyPublication(control, publication);
+            if (publishedControl.Changed)
+                metadata = checked(metadata + await WriteControlAsync(db, publishedControl.Current, cancellationToken));
             foreach (var partition in publication.Partitions)
             {
                 var written = await WritePartitionAsync(db, head, partition, false, cancellationToken);
@@ -422,7 +423,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             if (!filePublication && publication.Package is { } metadataPackage &&
                 (metadataPackage.Root != head.Package.Root || metadataPackage.Length != head.Package.Length || metadataPackage.Sha256 != head.Package.Sha256))
                 throw new InvalidOperationException("A metadata publication cannot change the selected file root or bytes.");
-            var next = expiration.Current.Head with { StateVersion = checked(head.StateVersion + 1), ModifiedUtc = filePublication ? publication.RequestedModifiedUtc ?? now : head.ModifiedUtc,
+            var next = publishedControl.Current.Head with { StateVersion = checked(head.StateVersion + 1), ModifiedUtc = filePublication ? publication.RequestedModifiedUtc ?? now : head.ModifiedUtc,
                 ContentVersion = publication.Receipt.ContentVersion, Package = publication.Package ?? head.Package,
                 LatestRevisionNumber = publication.Revision?.RevisionNumber ?? head.LatestRevisionNumber,
                 PrunedThroughRevision = pruning.PrunedThroughRevision,
