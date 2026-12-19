@@ -12,6 +12,7 @@ public sealed class BrowserTableInputTests
     private const string SheetPath = "xl/worksheets/sheet1.xml";
     private const string RelationshipsPath = "xl/worksheets/_rels/sheet1.xml.rels";
     private static readonly XNamespace Main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    private static readonly XNamespace Revision = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision";
 
     [Fact]
     public void SavesPlainTableAndWorksheetInputsAndRecalculates()
@@ -50,6 +51,56 @@ public sealed class BrowserTableInputTests
         var calculation = XDocument.Parse(Part(saved, "xl/workbook.xml")).Root!.Element(Main + "calcPr")!;
         Assert.Equal("true", (string?)calculation.Attribute("fullCalcOnLoad"));
         Assert.Equal("false", (string?)calculation.Attribute("calcCompleted"));
+    }
+
+    [Fact]
+    public void SavesPlainCellBesideDesktopTableWithoutLosingFormulasOrDesktopData()
+    {
+        const string stringsPath = "xl/sharedStrings.xml";
+        const string uid = "{00000000-0009-0000-0100-000001000000}";
+        using var workbook = CreateWorkbook();
+        using (var document = SpreadsheetDocument.Open(workbook, true))
+        {
+            var book = document.WorkbookPart!;
+            book.AddNewPart<SharedStringTablePart>().SharedStringTable =
+                new SharedStringTable(new SharedStringItem(new Text("Desktop edit"))) { Count = 1U, UniqueCount = 1U };
+            book.WorksheetParts.Single().Worksheet!.GetFirstChild<SheetData>()!.Append(
+                new Row(new Cell(new CellValue("0")) { CellReference = "J6", DataType = CellValues.SharedString })
+                { RowIndex = 6U });
+        }
+        RewritePart(workbook, TablePath, table =>
+        {
+            XNamespace compatibility = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+            XNamespace columnRevision = "http://schemas.microsoft.com/office/spreadsheetml/2016/revision3";
+            table.SetAttributeValue(XNamespace.Xmlns + "mc", compatibility.NamespaceName);
+            table.SetAttributeValue(XNamespace.Xmlns + "xr", Revision.NamespaceName);
+            table.SetAttributeValue(XNamespace.Xmlns + "xr3", columnRevision.NamespaceName);
+            table.SetAttributeValue(compatibility + "Ignorable", "xr xr3");
+            table.SetAttributeValue(Revision + "uid", "{00000000-000C-0000-FFFF-FFFF00000000}");
+            table.Element(Main + "autoFilter")!.SetAttributeValue(Revision + "uid", uid);
+            table.Descendants(Main + "tableColumn").First().SetAttributeValue(columnRevision + "uid",
+                "{00000000-0010-0000-0000-000001000000}");
+        });
+        RewritePart(workbook, SheetPath, sheet => sheet.SetAttributeValue(Revision + "uid", uid));
+
+        var sheet = BrowserWorkbook.Read(workbook)[0];
+        Assert.False(sheet.ReadOnly);
+        Assert.False(Cell(sheet, "A2").ReadOnly);
+        AssertRejected(workbook, new("Inputs", "B2", "8"));
+
+        using var saved = BrowserWorkbook.Apply(workbook, [new("Inputs", "J7", "Browser edit")]);
+        var reopened = BrowserWorkbook.Read(saved)[0];
+        Assert.Equal("Browser edit", Cell(reopened, "J7").Value);
+        Assert.Equal("Desktop edit", Cell(reopened, "J6").Value);
+        Assert.Equal(Part(workbook, TablePath), Part(saved, TablePath));
+        var expectedStrings = XDocument.Parse(Part(workbook, stringsPath)).Root!;
+        expectedStrings.SetAttributeValue("count", 2);
+        Assert.True(XNode.DeepEquals(expectedStrings, XDocument.Parse(Part(saved, stringsPath)).Root));
+        var originalSheet = XDocument.Parse(Part(workbook, SheetPath)).Root!;
+        var savedSheet = XDocument.Parse(Part(saved, SheetPath)).Root!;
+        Assert.Equal(uid, (string?)savedSheet.Attribute(Revision + "uid"));
+        Assert.Equal(originalSheet.Descendants(Main + "f").Select(formula => formula.Value),
+            savedSheet.Descendants(Main + "f").Select(formula => formula.Value));
     }
 
     [Theory]
@@ -204,7 +255,9 @@ public sealed class BrowserTableInputTests
                     root.Add(new XElement(Main + "extLst"));
                     break;
                 case "table filter":
-                    root.Element(Main + "autoFilter")!.Add(new XElement(Main + "filterColumn", new XAttribute("colId", 0)));
+                    var filter = root.Element(Main + "autoFilter")!;
+                    filter.SetAttributeValue(Revision + "uid", "{00000000-0009-0000-0100-000001000000}");
+                    filter.Add(new XElement(Main + "filterColumn", new XAttribute("colId", 0)));
                     break;
                 case "query table":
                     root.SetAttributeValue("tableType", "queryTable");

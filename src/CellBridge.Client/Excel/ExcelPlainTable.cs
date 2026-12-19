@@ -8,6 +8,7 @@ internal sealed record ExcelPlainTable(CellRange Range, CellRange[] LockedRanges
 {
     private static readonly XName RevisionUid = XName.Get("uid", "http://schemas.microsoft.com/office/spreadsheetml/2014/revision");
     private static readonly XName ColumnUid = XName.Get("uid", "http://schemas.microsoft.com/office/spreadsheetml/2016/revision3");
+    private static readonly XName Ignorable = XName.Get("Ignorable", "http://schemas.openxmlformats.org/markup-compatibility/2006");
 
     internal static ExcelPlainTable? Read(XElement table, int maxRanges)
     {
@@ -15,7 +16,7 @@ internal sealed record ExcelPlainTable(CellRange Range, CellRange[] LockedRanges
                 "headerRowCount", "totalsRowCount", "totalsRowShown", "insertRow", "insertRowShift",
                 "published", "comment", "headerRowDxfId", "dataDxfId", "totalsRowDxfId",
                 "headerRowBorderDxfId", "tableBorderDxfId", "totalsRowBorderDxfId",
-                "headerRowCellStyle", "dataCellStyle", "totalsRowCellStyle", RevisionUid) ||
+                "headerRowCellStyle", "dataCellStyle", "totalsRowCellStyle", RevisionUid, Ignorable) ||
             !HasUnsignedId(table) || !HasValidFormats(table) || HasText(table) ||
             string.IsNullOrWhiteSpace((string?)table.Attribute("displayName")) ||
             (string?)table.Attribute("tableType") is not (null or "worksheet") ||
@@ -34,7 +35,7 @@ internal sealed record ExcelPlainTable(CellRange Range, CellRange[] LockedRanges
         if (columns is null ||
             children.Length != 1 + (filter is null ? 0 : 1) + (style is null ? 0 : 1) ||
             children.Any(child => child != columns && child != filter && child != style) ||
-            filter is not null && (headers == 0 || !IsInactiveFilter(filter) ||
+            filter is not null && (headers == 0 || !IsInactiveFilter(filter, allowRevisionUid: true) ||
                 !TryRange((string?)filter.Attribute("ref"), out var filterRange) ||
                 filterRange != new CellRange(range.Start, range.End with { Row = range.End.Row - totals })) ||
             style is not null && (!HasOnlyAttributes(style, "name", "showFirstColumn", "showLastColumn",
@@ -89,8 +90,9 @@ internal sealed record ExcelPlainTable(CellRange Range, CellRange[] LockedRanges
         return locked.Count <= maxRanges ? new ExcelPlainTable(range, locked.ToArray()) : null;
     }
 
-    internal static bool IsInactiveFilter(XElement filter) =>
-        !filter.HasElements && !HasText(filter) && HasOnlyAttributes(filter, "ref") &&
+    internal static bool IsInactiveFilter(XElement filter, bool allowRevisionUid = false) =>
+        !filter.HasElements && !HasText(filter) &&
+        HasOnlyAttributes(filter, allowRevisionUid ? ["ref", RevisionUid] : ["ref"]) &&
         TryRange((string?)filter.Attribute("ref"), out _);
 
     internal static bool HasOnlyAttributes(XElement element, params XName[] allowed) =>
