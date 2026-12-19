@@ -52,8 +52,6 @@ internal static partial class WordEditingPackage
         private const int DefaultCellVerticalMargin = 60;
         private const int DefaultCellHorizontalMargin = 144;
         private static readonly WordTablePadding EmptyCellPadding = new(null, null, null, null);
-        private static readonly WordTablePadding DefaultCellPadding =
-            new(DefaultCellVerticalMargin, DefaultCellHorizontalMargin, DefaultCellVerticalMargin, DefaultCellHorizontalMargin);
         private readonly Dictionary<string, TableStyleCantSplit> _tableStyleCantSplit = new(StringComparer.Ordinal);
 
         [Flags]
@@ -458,13 +456,7 @@ internal static partial class WordEditingPackage
         private WordTablePadding ReadTablePadding(XElement? tableProperties, string? styleId, bool nested)
         {
             var styles = ReadStyleInheritance(styleId)?.Styles ?? [];
-            // Conditional style margins depend on the row and table look. Keep the existing preview
-            // behavior for missing sides in these tables until conditional margin projection is supported.
-            var hasConditionalMargins = nested && styles.SelectMany(style => style.Elements(W("tblStylePr"))).Any(condition =>
-                (string?)condition.Attribute(W("type")) != "wholeTable" &&
-                (condition.Element(W("tblPr"))?.Element(W("tblCellMar")) is not null ||
-                 condition.Element(W("tcPr"))?.Element(W("tcMar")) is not null));
-            var tablePadding = nested && !hasConditionalMargins ? DefaultCellPadding : EmptyCellPadding;
+            var tablePadding = nested ? ReadNestedCellPaddingFallback(styles) : EmptyCellPadding;
             var styleCellPadding = EmptyCellPadding;
             foreach (var style in styles.Reverse())
             {
@@ -473,6 +465,22 @@ internal static partial class WordEditingPackage
             }
             return ReadCellPadding(tableProperties?.Element(W("tblCellMar")))
                 .WithFallback(styleCellPadding.WithFallback(tablePadding));
+        }
+
+        private WordTablePadding ReadNestedCellPaddingFallback(XElement[] styles)
+        {
+            // Conditional margins depend on the row and table look. Leave fallback unset on sides they declare.
+            var conditionalMargins = styles.SelectMany(style => style.Elements(W("tblStylePr")))
+                .Where(condition => (string?)condition.Attribute(W("type")) != "wholeTable")
+                .SelectMany(condition => condition.Elements(W("tblPr")).Elements(W("tblCellMar"))
+                    .Concat(condition.Elements(W("tcPr")).Elements(W("tcMar"))))
+                .ToArray();
+            return new WordTablePadding(
+                Fallback("top", DefaultCellVerticalMargin), Fallback("right", DefaultCellHorizontalMargin, "end"),
+                Fallback("bottom", DefaultCellVerticalMargin), Fallback("left", DefaultCellHorizontalMargin, "start"));
+
+            int? Fallback(string side, int value, string? logical = null) =>
+                conditionalMargins.Any(margins => TableSide(margins, side, logical) is not null) ? null : value;
         }
 
         private WordTablePadding ReadCellPadding(XElement? margins)

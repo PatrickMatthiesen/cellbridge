@@ -166,6 +166,33 @@ public sealed class WordTableLayoutTests
     }
 
     [Theory]
+    [InlineData("<w:tblPr><w:tblCellMar><w:top w:type='dxa' w:w='120'/></w:tblCellMar></w:tblPr>", null, 144)]
+    [InlineData("<w:tcPr><w:tcMar><w:start w:type='nil'/></w:tcMar></w:tcPr>", 60, null)]
+    public void FillsNestedMarginsOnSidesWithoutConditionalDeclarations(string condition, int? top, int? left)
+    {
+        using var package = CreatePackage("""
+            <w:tbl><w:tr><w:tc>
+              <w:tbl>
+                <w:tblPr><w:tblStyle w:val="Derived"/><w:tblLook w:val="0020"/></w:tblPr>
+                <w:tr><w:tc><w:p/></w:tc></w:tr>
+                <w:tr><w:tc><w:p/></w:tc></w:tr>
+              </w:tbl><w:p/>
+            </w:tc></w:tr></w:tbl>
+            """, $"""
+            <w:style w:type="table" w:styleId="Base">
+              <w:tblStylePr w:type="firstRow">{condition}</w:tblStylePr>
+            </w:style>
+            <w:style w:type="table" w:styleId="Derived"><w:basedOn w:val="Base"/></w:style>
+            """);
+
+        var outer = Assert.Single(WordEditingPackage.ReadView(package).Layout.Blocks[0].Table!.Cells());
+        var inner = Assert.Single(outer.NestedTables!).Table;
+        Assert.Equal(2, inner.Rows.Length);
+        Assert.All(inner.Rows, row => Assert.Equal(new WordTablePadding(top, 144, 60, left),
+            Assert.Single(row.Cells).Padding));
+    }
+
+    [Theory]
     [InlineData("", false)]
     [InlineData("<w:cantSplit/>", true)]
     [InlineData("<w:cantSplit w:val='1'/>", true)]
