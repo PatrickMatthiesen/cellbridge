@@ -946,23 +946,37 @@ test('a reverse paste skips a covered origin and keeps the pasted bounds through
     assert.equal(editor.element('address').value, 'C2');
 });
 
-test('pasting only into a covered cell retires the wider selection before Delete', async t => {
+test('saving another edit after a covered paste keeps Delete off the editable merge anchor', async t => {
     const merge = { startRow: 1, startColumn: 1, endRow: 2, endColumn: 1 };
-    const options = { readOnlyRanges: [merge], layout: { merges: [merge] } };
-    const original = view(1, [sheet('Sheet1', [cell('A1', 'merged label', { readOnly: true }),
-        cell('D2', 'keep D2'), cell('B3', 'keep B3')], options)]);
-    const editor = await openWorkbook(t, original);
+    const anchor = { ...merge, endRow: 1 };
+    const input = { startRow: 1, startColumn: 5, endRow: 1, endColumn: 5 };
+    const options = { layout: { merges: [merge], validatedInputsOnly: true,
+        validations: [{ ranges: [anchor, input], minimum: 0, maximum: 9, allowBlank: true }] } };
+    const unchanged = [cell('A1', '1'), cell('D2', 'keep D2'), cell('B3', 'keep B3')];
+    const original = view(1, [sheet('Sheet1', [...unchanged, cell('E1', '2')], options)]);
+    const saved = view(2, [sheet('Sheet1', [...unchanged, cell('E1', '3')], options)]);
+    const editor = await openWorkbook(t, original, saved);
     const grid = editor.element('grid');
+    editor.edit('E1', '3');
     editor.select('D2:A3');
     clipboardEvent(grid, 'paste', new Map([['text/plain', 'one']]));
     assert.equal(editor.notice(), 'Skipped 1 read-only cell.');
     assert.equal(editor.element('address').value, 'A2');
     assert.equal(grid.getAttribute('aria-activedescendant'), null);
-    editor.shortcut('Delete', {});
     editor.save();
     await setImmediate();
-    assert.deepEqual(editor.methods(), ['GET']);
-    assert.equal(editor.element('cell-A1').textContent, 'merged label');
+    assert.deepEqual(editor.requests[1].body.changes, [{ sheet: 'Sheet1', address: 'E1', value: '3' }]);
+    const addressAfterSave = editor.element('address').value;
+    editor.shortcut('Delete', {});
+    assert.deepEqual(
+        { addressAfterSave, anchorAfterDelete: editor.element('cell-A1').textContent },
+        { addressAfterSave: 'A2', anchorAfterDelete: '1' },
+    );
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.methods(), ['GET', 'POST']);
+    for (const { address, value } of unchanged)
+        assert.equal(editor.element('cell-' + address).textContent, value);
 });
 
 test('a one-row paste selects an editable vertical merge that Delete clears', async t => {

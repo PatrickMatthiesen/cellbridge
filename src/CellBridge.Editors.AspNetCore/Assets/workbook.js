@@ -203,7 +203,8 @@
 
     function reconcileSelection() {
         if (end.pasteOrigin) {
-            if (positionVisible(active) && hasVisibleSelection()) return;
+            // A covered destination has no rendered cell. Saving must not move Delete to its anchor.
+            if (positionVisible(active) && positionVisible(end.pasteOrigin) && positionVisible(end)) return;
             end = active;
         }
         active = anchorAt(active);
