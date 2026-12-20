@@ -1,0 +1,217 @@
+using System.Collections.Concurrent;
+using DocumentFormat.OpenXml;
+using DocumentFormat.OpenXml.Packaging;
+using DocumentFormat.OpenXml.Validation;
+using Microsoft.Playwright;
+
+namespace CellBridge.Editor.BrowserTests;
+
+internal static class BrowserRun
+{
+    private static readonly ViewportSize Desktop = new() { Width = 1440, Height = 1000 };
+    private static readonly ViewportSize Narrow = new() { Width = 390, Height = 844 };
+    private static readonly Scenario[] ScenariosToRun =
+    [
+        new("word", "word", "docx", Scenarios.WordAsync,
+            path => Validate<WordprocessingDocument>(path, WordprocessingDocument.Open, Scenarios.CheckWord)),
+        new("excel", "excel", "xlsx", Scenarios.ExcelAsync,
+            path => Validate<SpreadsheetDocument>(path, SpreadsheetDocument.Open, Scenarios.CheckExcel)),
+        new("slides", "slides", "pptx", Scenarios.SlidesAsync,
+            path => Validate<PresentationDocument>(path, PresentationDocument.Open, Scenarios.CheckSlides)),
+        new("advanced-word", "word", "docx", Scenarios.AdvancedWordAsync,
+            path => Validate<WordprocessingDocument>(path, WordprocessingDocument.Open, Scenarios.CheckAdvancedWord),
+            Scenarios.CreateAdvancedWord),
+        new("advanced-excel", "excel", "xlsx", Scenarios.AdvancedExcelAsync,
+            path => Validate<SpreadsheetDocument>(path, SpreadsheetDocument.Open, Scenarios.CheckAdvancedExcel),
+            Scenarios.CreateAdvancedExcel),
+        new("advanced-slides", "slides", "pptx", Scenarios.AdvancedSlidesAsync,
+            path => Validate<PresentationDocument>(path, PresentationDocument.Open, Scenarios.CheckAdvancedSlides),
+            Scenarios.CreateAdvancedSlides),
+    ];
+
+    internal static async Task WriteFixturesAsync(string directory, CancellationToken cancellationToken)
+    {
+        foreach (var scenario in ScenariosToRun)
+        {
+            if (scenario.CreateFixture is { } create)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await File.WriteAllBytesAsync(Path.Combine(directory, scenario.FileName), create(), cancellationToken);
+            }
+        }
+    }
+
+    public static async Task<int> RunAsync(Uri library, string login, string password, string? filter,
+        string evidenceDirectory, CancellationToken shutdown)
+    {
+        using var playwright = await Playwright.CreateAsync();
+        await using var browser = await playwright.Chromium.LaunchAsync(new() { Headless = true });
+        await using var context = await browser.NewContextAsync(new()
+        {
+            // Program checks that this disposable host has a loopback origin.
+            IgnoreHTTPSErrors = true,
+            ViewportSize = Desktop,
+            AcceptDownloads = true,
+        });
+        context.SetDefaultTimeout(15_000);
+        await SignInAsync(context, library, login, password);
+
+        Directory.CreateDirectory(evidenceDirectory);
+        Console.WriteLine($"Evidence directory {evidenceDirectory}");
+        var failed = false;
+        foreach (var scenario in ScenariosToRun.Where(scenario => filter is null || scenario.Format == filter))
+        {
+            shutdown.ThrowIfCancellationRequested();
+            var page = await context.NewPageAsync();
+            var failures = new PageFailures(page);
+            Console.WriteLine($"Running {scenario.Name}.");
+            try
+            {
+                await RunScenarioAsync(page, library, scenario, evidenceDirectory, failures);
+            }
+            catch (Exception exception)
+            {
+                failures.Record(exception.ToString());
+            }
+            finally
+            {
+                await page.CloseAsync();
+            }
+
+            if (failures.Report(scenario.Name))
+                failed = true;
+            else
+                Console.WriteLine($"Passed {scenario.Name}.");
+        }
+
+        shutdown.ThrowIfCancellationRequested();
+        return failed ? 1 : 0;
+    }
+
+    private static async Task SignInAsync(IBrowserContext context, Uri library, string login, string password)
+    {
+        var page = await context.NewPageAsync();
+        var failures = new PageFailures(page);
+        try
+        {
+            await page.GotoAsync(library.AbsoluteUri);
+            await page.Locator("#login").FillAsync(login);
+            await page.Locator("#password").FillAsync(password);
+            await page.GetByRole(AriaRole.Button, new() { Name = "Sign in", Exact = true }).ClickAsync();
+            await page.GetByRole(AriaRole.Button, new() { Name = "Sign out", Exact = true }).WaitForAsync();
+        }
+        catch (Exception exception)
+        {
+            failures.Record(exception.Message);
+        }
+        finally
+        {
+            await page.CloseAsync();
+        }
+
+        if (failures.Report("Sign-in"))
+            throw new InvalidOperationException("The browser reported a sign-in error.");
+    }
+
+    private static async Task RunScenarioAsync(IPage page, Uri library, Scenario scenario, string evidenceDirectory,
+        PageFailures failures)
+    {
+        var card = page.Locator($"article[data-file-name='{scenario.FileName}']");
+        await page.GotoAsync(library.AbsoluteUri);
+        if (scenario.CreateFixture is null)
+        {
+            await page.Locator("summary").Filter(new() { HasText = "New document" }).ClickAsync();
+            await page.GetByLabel("File type", new() { Exact = true }).SelectOptionAsync(scenario.Extension);
+            await page.GetByLabel("Name", new() { Exact = true }).FillAsync(scenario.DocumentName);
+            await page.GetByRole(AriaRole.Button, new() { Name = "Create document", Exact = true }).ClickAsync();
+        }
+        await card.GetByRole(AriaRole.Link, new() { Name = "Edit in browser", Exact = true }).ClickAsync();
+        await Scenarios.WaitForEditorAsync(page);
+
+        await scenario.Edit(page);
+        await Scenarios.WaitForEditorAsync(page);
+        var prefix = Path.Combine(evidenceDirectory, scenario.Name);
+        await page.SetViewportSizeAsync(Desktop.Width, Desktop.Height);
+        await page.ScreenshotAsync(new() { Path = prefix + "-desktop.png", Animations = ScreenshotAnimations.Disabled });
+        await page.SetViewportSizeAsync(Narrow.Width, Narrow.Height);
+        await page.ScreenshotAsync(new() { Path = prefix + "-narrow.png", Animations = ScreenshotAnimations.Disabled });
+
+        await page.SetViewportSizeAsync(Desktop.Width, Desktop.Height);
+        await page.GotoAsync(library.AbsoluteUri);
+        var link = card.GetByRole(AriaRole.Link, new() { Name = "Download", Exact = true });
+        var href = await link.GetAttributeAsync("href")
+            ?? throw new InvalidOperationException($"The library download link for {scenario.FileName} has no URL.");
+        failures.DownloadUrl = new Uri(library, href).AbsoluteUri;
+        var download = await page.RunAndWaitForDownloadAsync(() => link.ClickAsync());
+        var path = Path.Combine(evidenceDirectory, scenario.FileName);
+        await download.SaveAsAsync(path);
+        scenario.CheckPackage(path);
+    }
+
+    private static void Validate<T>(string path, Func<string, bool, T> open, Action<T> check) where T : OpenXmlPackage
+    {
+        using var package = open(path, false);
+        var errors = new OpenXmlValidator(FileFormatVersions.Microsoft365).Validate(package).ToArray();
+        if (errors.Length > 0)
+        {
+            var details = errors.Select(error => $"{error.Part?.Uri} {error.Path?.XPath}: {error.Description}");
+            throw new InvalidOperationException($"Open XML validation failed for {path}.{Environment.NewLine}{string.Join(Environment.NewLine, details)}");
+        }
+
+        check(package);
+    }
+
+    private sealed record Scenario(string Name, string Format, string Extension, Func<IPage, Task> Edit,
+        Action<string> CheckPackage, Func<byte[]>? CreateFixture = null)
+    {
+        public string DocumentName => $"browser-authoring-{Name}";
+        public string FileName => $"{DocumentName}.{Extension}";
+    }
+
+    private sealed class PageFailures
+    {
+        private readonly ConcurrentQueue<string> errors = new();
+        public string? DownloadUrl { get; set; }
+
+        public PageFailures(IPage page)
+        {
+            page.PageError += (_, error) => Record($"JavaScript error: {error}");
+            page.Crash += (_, _) => Record("Chromium page crashed.");
+            page.Response += (_, response) =>
+            {
+                if (response.Status >= 400)
+                    Record($"HTTP {response.Status} for {response.Request.Method} {response.Url}");
+            };
+            page.RequestFailed += (_, request) =>
+            {
+                if (request.Failure == "net::ERR_ABORTED" && IsExpectedAbort(request))
+                    return;
+
+                Record($"{request.Failure} for {request.Method} {request.Url}");
+            };
+        }
+
+        public void Record(string message) => errors.Enqueue(message);
+
+        private bool IsExpectedAbort(IRequest request)
+        {
+            // Chromium treats the download as an aborted navigation.
+            if (request.Url == DownloadUrl)
+                return true;
+
+            var path = new Uri(request.Url).AbsolutePath;
+            // The editors cancel presence requests on navigation. Excel also cancels stale previews.
+            return request.Method == "POST" && path.StartsWith("/api/", StringComparison.Ordinal) &&
+                (path.EndsWith("/presence", StringComparison.Ordinal) ||
+                 path.StartsWith("/api/workbooks/", StringComparison.Ordinal) && path.EndsWith("/preview", StringComparison.Ordinal));
+        }
+
+        public bool Report(string stage)
+        {
+            var messages = errors.ToArray();
+            foreach (var message in messages)
+                Console.Error.WriteLine($"{stage} failed: {message}");
+            return messages.Length > 0;
+        }
+    }
+}

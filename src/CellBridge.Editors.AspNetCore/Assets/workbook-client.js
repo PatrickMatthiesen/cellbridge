@@ -2,10 +2,20 @@
 
 (() => {
     const signInMessage = 'Sign in again from the library to open or save this workbook.';
+    const resultTypes = new Set(['number', 'text', 'boolean', 'error', 'blank', 'date']);
 
     /** @param {number} status @param {string} message */
     function workbookError(status, message) {
         return Object.assign(new Error(message), { status });
+    }
+
+    function validPreviewChart(chart) {
+        return chart?.start && chart.end && ['line', 'bar', 'column', 'pie'].includes(chart.kind) &&
+            (chart.title == null || typeof chart.title === 'string') &&
+            Array.isArray(chart.labels) && chart.labels.every(label => typeof label === 'string') &&
+            Array.isArray(chart.series) && chart.series.every(series =>
+                typeof series?.name === 'string' && Array.isArray(series.values) &&
+                series.values.every(value => value === null || Number.isFinite(value)));
     }
 
     globalThis.WorkbookClient = class WorkbookClient {
@@ -42,32 +52,76 @@
 
         /** @param {AbortSignal} [signal] */
         async read(signal) {
-            return this.#request(undefined, signal);
+            return this.#viewRequest(undefined, signal);
         }
 
         /** @param {string} version @param {readonly WorkbookChange[]} changes @param {string} csrfToken */
         async save(version, changes, csrfToken) {
-            return this.#request({ version, changes, csrfToken });
+            return this.#viewRequest({ version, changes, csrfToken });
+        }
+
+        /** @param {string} version @param {WorkbookEdit} edit @param {string} csrfToken */
+        async saveEdit(version, edit, csrfToken) {
+            return this.#viewRequest({ version, edit, csrfToken });
         }
 
         /**
-         * @param {{ version: string, changes: readonly WorkbookChange[], csrfToken: string }} [edit]
+         * @param {string} version
+         * @param {readonly WorkbookChange[]} changes
+         * @param {string} csrfToken
+         * @param {AbortSignal} [signal]
+         */
+        async preview(version, changes, csrfToken, signal) {
+            const endpoint = new URL(this.#endpoint, location.href);
+            endpoint.pathname = endpoint.pathname.replace(/\/+$/, '') + '/preview';
+            endpoint.hash = '';
+            const { data, status } = await this.#request({ version, changes, csrfToken }, signal, endpoint.href);
+            if (typeof data?.version !== 'string' || !Array.isArray(data.sheets) || !data.sheets.every(sheet =>
+                typeof sheet?.name === 'string' && Array.isArray(sheet.cells) && sheet.cells.every(cell =>
+                    typeof cell?.address === 'string' && typeof cell.value === 'string' &&
+                    resultTypes.has(cell.resultType)) &&
+                (sheet.charts == null || Array.isArray(sheet.charts) && sheet.charts.every(validPreviewChart)))) {
+                throw workbookError(status, 'The server did not return a workbook preview.');
+            }
+            return data;
+        }
+
+        /**
+         * @param {WorkbookWriteRequest} [request]
          * @param {AbortSignal} [signal]
          * @returns {Promise<WorkbookView>}
          */
-        async #request(edit, signal) {
+        async #viewRequest(request, signal) {
+            const { data, status } = await this.#request(request, signal);
+            if (typeof data?.name !== 'string' || typeof data.version !== 'string' ||
+                typeof data.canWrite !== 'boolean' || typeof data.canEdit !== 'boolean' || typeof data.csrfToken !== 'string' ||
+                (data.presenceScope != null && typeof data.presenceScope !== 'string') ||
+                !Array.isArray(data.sheets) || !data.sheets.every(sheet =>
+                    typeof sheet?.name === 'string' && Array.isArray(sheet.cells) && sheet.cells.every(cell =>
+                        typeof cell?.address === 'string' && typeof cell.value === 'string' &&
+                        (cell.formula === null || typeof cell.formula === 'string') && typeof cell.readOnly === 'boolean'))) {
+                throw workbookError(status, 'The server did not return a workbook.');
+            }
+            return data;
+        }
+
+        /**
+         * @param {WorkbookWriteRequest} [request]
+         * @param {AbortSignal} [signal]
+         */
+        async #request(request, signal, endpoint = this.#endpoint) {
             let response;
             try {
                 const headers = new Headers({ Accept: 'application/json' });
                 let body;
-                if (edit) {
-                    const { version, changes, csrfToken } = edit;
+                if (request) {
+                    const { csrfToken, ...payload } = request;
                     headers.set('Content-Type', 'application/json');
                     headers.set('X-CellBridge-CSRF', csrfToken);
-                    body = JSON.stringify({ version, changes });
+                    body = JSON.stringify(payload);
                 }
-                response = await fetch(this.#endpoint, {
-                    method: edit ? 'POST' : 'GET',
+                response = await fetch(endpoint, {
+                    method: request ? 'POST' : 'GET',
                     mode: 'same-origin',
                     credentials: 'same-origin',
                     cache: 'no-store',
@@ -81,11 +135,11 @@
             }
 
             if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-                if (edit) throw workbookError(response.status, 'The workbook save request was redirected.');
+                if (request) throw workbookError(response.status, endpoint === this.#endpoint
+                    ? 'The workbook save request was redirected.' : 'The workbook preview request was redirected.');
                 throw workbookError(401, signInMessage);
             }
 
-            /** @type {(WorkbookView & { error?: unknown }) | null} */
             const data = await response.json().catch(() => null);
             if (!response.ok) {
                 const fallback = response.status === 401 ? signInMessage
@@ -96,16 +150,7 @@
                 throw workbookError(response.status, message);
             }
 
-            if (typeof data?.name !== 'string' || typeof data.version !== 'string' ||
-                typeof data.canWrite !== 'boolean' || typeof data.canEdit !== 'boolean' || typeof data.csrfToken !== 'string' ||
-                (data.presenceScope != null && typeof data.presenceScope !== 'string') ||
-                !Array.isArray(data.sheets) || !data.sheets.every(sheet =>
-                    typeof sheet?.name === 'string' && Array.isArray(sheet.cells) && sheet.cells.every(cell =>
-                        typeof cell?.address === 'string' && typeof cell.value === 'string' &&
-                        (cell.formula === null || typeof cell.formula === 'string') && typeof cell.readOnly === 'boolean'))) {
-                throw workbookError(response.status, 'The server did not return a workbook.');
-            }
-            return data;
+            return { data, status: response.status };
         }
     };
 })();

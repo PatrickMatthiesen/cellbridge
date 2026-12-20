@@ -13,12 +13,12 @@ public sealed class BrowserFormulaTests
     [InlineData("=IF(FALSE,WEBSERVICE(\"https://example.test/\"),1)")]
     [InlineData("=cmd|' /C calc'!A0")]
     [InlineData("=[Workbook.xlsx]Sheet1!A1")]
-    [InlineData("=Sheet1!A1")]
+    [InlineData("=MissingSheet!A1")]
     [InlineData("=SUM(Amount)")]
     [InlineData("=SUM(Table1[Amount])")]
     [InlineData("=SUM(A:A)")]
-    [InlineData("=SUM(A1:BA500)")]
-    [InlineData("=AZ501")]
+    [InlineData("=SUM(A1:DY10000)")]
+    [InlineData("=DX10001")]
     [InlineData("=A0")]
     [InlineData("=A01")]
     [InlineData("=A1#")]
@@ -39,8 +39,7 @@ public sealed class BrowserFormulaTests
     [InlineData("=VLOOKUP(1,A1:B2,2,A1)")]
     [InlineData("=VLOOKUP(1,A1:B2,2,\"FALSE\")")]
     [InlineData("=VLOOKUP(1,1,1,FALSE)")]
-    [InlineData("=VLOOKUP(1,Sheet1!A1:B2,2,FALSE)")]
-    [InlineData("=VLOOKUP(1,A1:AZ501,2,FALSE)")]
+    [InlineData("=VLOOKUP(1,A1:DX10001,2,FALSE)")]
     [InlineData("=VLOOKUP(A1:A2,A1:B2,2,FALSE)")]
     [InlineData("=VLOOKUP(1,A1:B2,A1:B2,FALSE)")]
     [InlineData("==A1")]
@@ -104,12 +103,62 @@ public sealed class BrowserFormulaTests
         using var workbook = CreateWorkbook([
             Scalar("A1", "3"), Scalar("B1", "#DIV/0!", CellValues.Error), Formula("C1", formula[1..], "12345"),
             Scalar("A2", "0"), Scalar("A3", "7", CellValues.String), Scalar("A4", "1", CellValues.Boolean)]);
-        Assert.Equal(new BrowserCell("C1", expected, formula, ReadOnly: false, Calculated: true, ResultType: resultType),
+        Assert.Equal(new BrowserCell("C1", expected, formula, ReadOnly: false, Calculated: true, RawType: "formula", ResultType: resultType),
             ReadCell(workbook, "C1"));
+    }
+
+    [Fact]
+    public void KeepsFullPrecisionForDependenciesAndFormatsNumbersForText()
+    {
+        using var workbook = CreateWorkbook([
+            Formula("A1", "0.1+0.2", "99"), Scalar("B1", "0.3"), Scalar("C1", "hit", CellValues.String),
+            Formula("A2", "(A1-B1)*2^54", "99"), Formula("B2", "A1&\"\"", "99"),
+            Formula("C2", "VLOOKUP(A1,B1:C1,2,FALSE)", "99")]);
+
+        var cells = BrowserWorkbook.Read(workbook).Single().Cells.ToDictionary(cell => cell.Address);
+        Assert.All(new[] { "A1", "A2", "B2", "C2" }, address => Assert.True(cells[address].Calculated));
+        Assert.Equal("0.3", cells["A1"].Value);
+        Assert.Equal("1", cells["A2"].Value);
+        Assert.Equal("0.3", cells["B2"].Value);
+        Assert.Equal("#N/A", cells["C2"].Value);
+    }
+
+    [Fact]
+    public void BindsRepeatedFormulaTextInEachSheet()
+    {
+        const string formula = "InputValue+1";
+        const string withLocalReference = "IF(FALSE,OnlyFirst,1)";
+        using var workbook = CreateWorkbook([
+            Scalar("A1", "4"), Formula("B1", formula, "99"), Formula("C1", withLocalReference, "99")]);
+        using (var document = SpreadsheetDocument.Open(workbook, true))
+        {
+            var book = document.WorkbookPart!;
+            var second = book.AddNewPart<WorksheetPart>();
+            second.Worksheet = new Worksheet(new SheetData(new Row(
+                Scalar("A1", "11"), Formula("B1", formula, "99"), Formula("C1", withLocalReference, "99")) { RowIndex = 1U }));
+            Assert.NotNull(book.Workbook);
+            book.Workbook.Sheets!.Append(new Sheet { Id = book.GetIdOfPart(second), Name = "Sheet2", SheetId = 2U });
+            book.Workbook.DefinedNames = new DefinedNames(
+                new DefinedName("Sheet1!$A$1") { Name = "InputValue", LocalSheetId = 0U },
+                new DefinedName("Sheet2!$A$1") { Name = "InputValue", LocalSheetId = 1U },
+                new DefinedName("Sheet1!$A$1") { Name = "OnlyFirst", LocalSheetId = 0U });
+            book.Workbook.CalculationProperties = new CalculationProperties { CalculationCompleted = false };
+        }
+
+        workbook.Position = 0;
+        var sheets = BrowserWorkbook.Read(workbook);
+        var firstCells = sheets[0].Cells.ToDictionary(cell => cell.Address);
+        var secondCells = sheets[1].Cells.ToDictionary(cell => cell.Address);
+        Assert.Equal("5", firstCells["B1"].Value);
+        Assert.Equal("12", secondCells["B1"].Value);
+        Assert.True(firstCells["C1"].Calculated);
+        Assert.True(secondCells["C1"].ReadOnly);
+        Assert.False(secondCells["C1"].Calculated);
     }
 
     [Theory]
     [InlineData("VLOOKUP(\"Widget\",$A$1:B$14,2,FALSE)", "first")]
+    [InlineData("VLOOKUP(\"Widget\",Sheet1!$A$1:B$14,2,FALSE)", "first")]
     [InlineData("vlookup(\"Widget\",$B14:$A$1,2,0)", "first")]
     [InlineData("VLOOKUP(7,A1:B14,2.9,FALSE)", "numeric")]
     [InlineData("VLOOKUP(\"7\",A1:B14,\"2\",FALSE)", "text")]
@@ -157,7 +206,7 @@ public sealed class BrowserFormulaTests
             Scalar("A16", "0.3"), Scalar("B16", "rounded", CellValues.String),
             Formula("F1", formula, "99")]);
 
-        Assert.Equal(new BrowserCell("F1", expected, "=" + formula, false, true, ResultType: resultType), ReadCell(workbook, "F1"));
+        Assert.Equal(new BrowserCell("F1", expected, "=" + formula, false, true, RawType: "formula", ResultType: resultType), ReadCell(workbook, "F1"));
     }
 
     [Fact]
@@ -168,7 +217,7 @@ public sealed class BrowserFormulaTests
             Scalar("A1", "120"), Scalar("B1", "2.15"),
             Scalar("A2", "130"), Scalar("B2", "3.25"), Scalar("D1", "120")]);
         using var revised = BrowserWorkbook.Apply(workbook, [new("Sheet1", "E1", formula, Formula: true)]);
-        Assert.Equal(new BrowserCell("E1", "2.2", formula, false, true, ResultType: "number"), ReadCell(revised, "E1"));
+        Assert.Equal(new BrowserCell("E1", "2.2", formula, false, true, RawType: "formula", ResultType: "number"), ReadCell(revised, "E1"));
 
         revised.Position = 0;
         using (var document = SpreadsheetDocument.Open(revised, false))
@@ -181,7 +230,7 @@ public sealed class BrowserFormulaTests
 
         revised.Position = 0;
         using var updated = BrowserWorkbook.Apply(revised, [new("Sheet1", "D1", "130")]);
-        Assert.Equal(new BrowserCell("E1", "3.3", formula, false, true, ResultType: "number"), ReadCell(updated, "E1"));
+        Assert.Equal(new BrowserCell("E1", "3.3", formula, false, true, RawType: "formula", ResultType: "number"), ReadCell(updated, "E1"));
     }
 
     [Fact]
@@ -215,7 +264,7 @@ public sealed class BrowserFormulaTests
             Scalar("A2", "small", CellValues.String), Scalar("B2", "17"),
             Formula("C1", expensive, "99"), Formula("C2", "VLOOKUP(\"small\",A1:B2,2,FALSE)", "99")]);
 
-        Assert.Equal(new BrowserCell("C1", "", "=" + expensive, false), ReadCell(workbook, "C1"));
+        Assert.Equal(new BrowserCell("C1", "", "=" + expensive, false, RawType: "formula"), ReadCell(workbook, "C1"));
         Assert.Equal("17", ReadCell(workbook, "C2").Value);
     }
 
@@ -234,8 +283,8 @@ public sealed class BrowserFormulaTests
             new("Sheet1", "D1", "=SUM(A1:B1)", Formula: true),
             new("Sheet1", "E1", "=WEBSERVICE(\"https://example.test/\")")]);
 
-        Assert.Equal(new BrowserCell("B1", "15", "=A1*3", false, true, ResultType: "number"), ReadCell(revised, "B1"));
-        Assert.Equal(new BrowserCell("D1", "20", "=SUM(A1:B1)", false, true, ResultType: "number"), ReadCell(revised, "D1"));
+        Assert.Equal(new BrowserCell("B1", "15", "=A1*3", false, true, RawType: "formula", ResultType: "number"), ReadCell(revised, "B1"));
+        Assert.Equal(new BrowserCell("D1", "20", "=SUM(A1:B1)", false, true, RawType: "formula", ResultType: "number"), ReadCell(revised, "D1"));
         revised.Position = 0;
         using (var document = SpreadsheetDocument.Open(revised, false))
         {
@@ -254,7 +303,7 @@ public sealed class BrowserFormulaTests
 
         revised.Position = 0;
         using var replaced = BrowserWorkbook.Apply(revised, [new("Sheet1", "B1", "11")]);
-        Assert.Equal(new BrowserCell("B1", "11", null, false), ReadCell(replaced, "B1"));
+        Assert.Equal(new BrowserCell("B1", "11", null, false, RawType: "number"), ReadCell(replaced, "B1"));
         Assert.Equal("16", ReadCell(replaced, "D1").Value);
     }
 
@@ -305,17 +354,51 @@ public sealed class BrowserFormulaTests
         Assert.Empty(cells["E1"].Value);
     }
 
-    [Fact]
-    public void CapsFormulaSizeDepthAndRepetitiveRangeWork()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RejectsFormulasBeyondSizeAndParseDepthLimits(bool deep)
     {
-        Assert.False(BrowserFormula.IsSupported("=1" + new string(' ', 1_024)));
-        Assert.False(BrowserFormula.IsSupported("=" + new string('(', 40) + "1" + new string(')', 40)));
-        var expensive = string.Join("+", Enumerable.Repeat("SUM(B1:AZ500)", 5));
-        using var workbook = CreateWorkbook([
-            Formula("A1", expensive, "99"), Formula("A2", "SUM(B1:AZ500)", "99"), Scalar("AZ500", "17")]);
+        var formula = deep ? "=" + new string('(', 40) + "1" + new string(')', 40) : "=1" + new string(' ', 1_024);
+        using var workbook = CreateWorkbook([Scalar("A1", "3")]);
+        Assert.Throws<InvalidDataException>(() =>
+            BrowserWorkbook.Apply(workbook, [new("Sheet1", "B1", formula, Formula: true)]));
+    }
 
-        Assert.Equal(new BrowserCell("A1", "", "=" + expensive, false), ReadCell(workbook, "A1"));
-        Assert.Equal(new BrowserCell("A2", "17", "=SUM(B1:AZ500)", false, true, ResultType: "number"), ReadCell(workbook, "A2"));
+    [Fact]
+    public void CapsRepetitiveRangeWork()
+    {
+        var expensive = string.Join("+", Enumerable.Repeat("SUM(B1:Z1200)", 4));
+        var stored = Enumerable.Range(1, 1200).SelectMany(row => Enumerable.Range('B', 25)
+            .Select(column => Scalar($"{(char)column}{row}", "1")));
+        using var workbook = CreateWorkbook([
+            Formula("A1", expensive, "99"), Formula("A2", "SUM(B1:Z1200)", "99"), .. stored]);
+
+        var cells = BrowserWorkbook.Read(workbook).Single().Cells;
+        Assert.Equal(new BrowserCell("A1", "", "=" + expensive, false, RawType: "formula"), cells[0]);
+        Assert.Equal(new BrowserCell("A2", "30000", "=SUM(B1:Z1200)", false, true, RawType: "formula", ResultType: "number"),
+            Assert.Single(cells, cell => cell.Address == "A2"));
+    }
+
+    [Fact]
+    public void CalculatesSparseRangesAndSavesTheFarCorner()
+    {
+        using var workbook = CreateWorkbook([Scalar("B2", "3"), Scalar("DX10000", "17")]);
+        BrowserChange[] changes =
+        [
+            new("Sheet1", "A1", "=SUM(B2:DX10000)", Formula: true),
+            new("Sheet1", "A2", "=COUNT(B2:DX10000)", Formula: true),
+            new("Sheet1", "A3", "=AND(B2:DX10000)", Formula: true),
+            new("Sheet1", "A4", "=COUNTIF(B1:DX10000,\"\")", Formula: true),
+            new("Sheet1", "DX10000", "=B2+4", Formula: true)
+        ];
+        var preview = BrowserWorkbook.Preview(workbook, changes).Single().Cells;
+        Assert.Equal(["10", "2", "TRUE", "1269998", "7"], preview.Where(cell => cell.Calculated).Select(cell => cell.Value));
+
+        workbook.Position = 0;
+        using var saved = BrowserWorkbook.Apply(workbook, changes);
+        Assert.Equal(preview.Where(cell => cell.Calculated).Select(cell => (cell.Address, cell.Value)),
+            BrowserWorkbook.Read(saved).Single().Cells.Where(cell => cell.Calculated).Select(cell => (cell.Address, cell.Value)));
     }
 
     [Fact]

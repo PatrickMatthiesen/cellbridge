@@ -107,6 +107,7 @@ public sealed partial class CellBridgeDocumentService
             if (prepared.Publication is not { } publication) return new(prepared.Response, head);
             publication = publication with
             {
+                SignalBrowserSave = kind == DocumentPartitionKind.FileContents && expectedPackage is not null,
                 Fence = publication.Fence with
                 {
                     PreparedCoordination = originalCoordination,

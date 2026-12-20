@@ -29,7 +29,8 @@ public sealed class SlidesFormattingTests
         Assert.Equal(32.5, projection.RootElement.GetProperty("format").GetProperty("fontSize").GetDouble());
         Assert.Equal(["bold", "italic", "color", "fontSize"],
             projection.RootElement.GetProperty("mixedProperties").EnumerateArray().Select(value => value.GetString()));
-        Assert.Matches("^[0-9a-f]{64}$", projection.RootElement.GetProperty("formatFingerprint").GetString()!);
+        Assert.Equal("67b1619b72ce24475073a64400bee9e0566854bd14026c05ae305d3a827e4a02",
+            projection.RootElement.GetProperty("formatFingerprint").GetString());
 
         var change = JsonSerializer.Deserialize<BrowserSlideChange>(
             """{"slide":0,"shape":7,"paragraph":0,"text":"Original title","format":{"italic":false,"color":"#ba4321","align":"right"}}""",
@@ -95,6 +96,32 @@ public sealed class SlidesFormattingTests
                 AssertRunColorAndItalic(style);
             });
         AssertRunColorAndItalic(Assert.IsType<A.DefaultRunProperties>(properties.GetFirstChild<A.DefaultRunProperties>()));
+    }
+
+    [Fact]
+    public void FingerprintsRepeatedRunPropertiesWithTheirOriginalXml()
+    {
+        using var source = new MemoryStream();
+        source.Write(SlidesTestDeck.CreateWithContent());
+        source.Position = 0;
+        using (var document = PresentationDocument.Open(source, true))
+        {
+            var body = Assert.Single(SlidesTestDeck.OrderedSlides(document)).Slide!.Descendants<P.TextBody>().Single();
+            body.ReplaceChild(new A.Paragraph("""
+                <a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                  <a:r><a:rPr b="1" i="0"/><a:t>A</a:t></a:r>
+                  <a:r><a:rPr b="1" i="0"/><a:t>B</a:t></a:r>
+                  <a:r><a:rPr i="0" b="1"/><a:t>C</a:t></a:r>
+                  <a:r xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/main"><d:rPr i="0" b="1"/><a:t>D</a:t></a:r>
+                  <a:r><a:rPr i="0" b="1"></a:rPr><a:t>E</a:t></a:r>
+                </a:p>
+                """), body.Elements<A.Paragraph>().First());
+        }
+
+        source.Position = 0;
+        var paragraph = TextShape(BrowserSlides.Read(source)).Paragraphs[0];
+        Assert.Equal("ABCDE", paragraph.Text);
+        Assert.Equal("6adba5457b45bc38232ffa7d4390f89c58668149e4ae78aa7434cb8ea36a49fb", paragraph.FormatFingerprint);
     }
 
     [Fact]

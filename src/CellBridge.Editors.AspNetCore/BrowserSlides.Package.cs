@@ -1,6 +1,5 @@
 using System.Xml.Linq;
-using CellBridge.Client.Excel;
-using DocumentFormat.OpenXml;
+using CellBridge.Client;
 using DocumentFormat.OpenXml.Packaging;
 
 namespace CellBridge.Editors.AspNetCore;
@@ -17,12 +16,13 @@ internal static partial class BrowserSlides
 
     private sealed record LayoutReference(string Path, string? MasterPath, string? ThemePath);
 
-    private sealed class Slide(uint id, string path, XElement tree, LayoutReference? layout)
+    private sealed class Slide(uint id, string path, XElement tree, LayoutReference? layout, SlidePart? part)
     {
         internal uint Id { get; } = id;
         internal string Path { get; } = path;
         internal XElement Tree { get; } = tree;
         internal LayoutReference? Layout { get; } = layout;
+        internal SlidePart? Part { get; } = part;
         internal HashSet<uint> Ids { get; } = [];
         internal HashSet<uint> AmbiguousIds { get; } = [];
         internal Dictionary<uint, XElement> Shapes { get; } = [];
@@ -31,8 +31,8 @@ internal static partial class BrowserSlides
 
     private sealed partial class Deck
     {
-        private readonly RawExcelZip _zip;
-        private readonly ExcelMemoryBudget _budget;
+        private readonly RawOfficeZip _zip;
+        private readonly PackageMemoryBudget _budget;
         private readonly XNamespace P;
         private readonly XNamespace A;
         private readonly XNamespace R;
@@ -47,21 +47,12 @@ internal static partial class BrowserSlides
         private XElement? _blankSlide;
         private int _nextSlideNumber = 1;
 
-        internal Deck(byte[] bytes, RawExcelZip zip, ExcelMemoryBudget budget)
+        internal Deck(PresentationPart main, RawOfficeZip zip, PackageMemoryBudget budget)
         {
             _zip = zip;
             _budget = budget;
             _types = Root(ContentTypesPath, ContentTypes + "Types");
             var rootRelationships = Root(RootRelationshipsPath, Relationships + "Relationships");
-            using var stream = new MemoryStream(bytes, writable: false);
-            using var package = PresentationDocument.Open(stream, false, new OpenSettings
-            {
-                MaxCharactersInPart = Limits.MaxPartBytes,
-                MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013)
-            });
-            if (package.DocumentType != PresentationDocumentType.Presentation || package.PresentationPart is not { } main)
-                throw new InvalidDataException("Open a .pptx presentation to use the browser editor.");
-
             _presentationPath = PartPath(main);
             _presentation = ReadXml(_presentationPath).Root ?? throw new InvalidDataException("The presentation is empty.");
             var prefix = _presentation.Name.NamespaceName switch
@@ -101,7 +92,7 @@ internal static partial class BrowserSlides
                 if (_slides.Count >= MaxSlides || id is < 256 or >= 2147483648 || !_slideIds.Add(id) || !usedParts.Add(path))
                     throw new InvalidDataException("The presentation has too many slides or contains invalid slide references.");
                 var slide = Root(path, P + "sld");
-                _slides.Add(IndexSlide(id, path, ShapeTree(slide), part.SlideLayoutPart is { } layout ? Layout(layout) : null));
+                _slides.Add(IndexSlide(id, path, ShapeTree(slide), part.SlideLayoutPart is { } layout ? Layout(layout) : null, part));
             }
 
             _registeredLayouts = (_presentation.Element(P + "sldMasterIdLst")?.Elements(P + "sldMasterId") ?? [])
@@ -143,7 +134,25 @@ internal static partial class BrowserSlides
         private IEnumerable<XElement> ShapeElements(XElement tree) => tree.Elements().Where(element =>
             element.Name != P + "nvGrpSpPr" && element.Name != P + "grpSpPr" && element.Name != P + "extLst");
 
-        private XElement? ShapeProperties(XElement element) => element.Element(P + "nvSpPr")?.Element(P + "cNvPr");
+        private XElement? ShapeProperties(XElement element)
+        {
+            var name = element.Name.LocalName switch
+            {
+                "sp" => "nvSpPr",
+                "pic" => "nvPicPr",
+                "cxnSp" => "nvCxnSpPr",
+                "grpSp" => "nvGrpSpPr",
+                "graphicFrame" => "nvGraphicFramePr",
+                _ => null
+            };
+            return name is null ? null : OnlyElement(OnlyElement(element, P + name), P + "cNvPr");
+        }
+
+        private static XElement? OnlyElement(XElement? parent, XName name)
+        {
+            var first = parent?.Element(name);
+            return first is not null && !first.ElementsAfterSelf(name).Any() ? first : null;
+        }
 
         private int? BrowserPlaceholderRole(XElement shape)
         {
@@ -158,25 +167,34 @@ internal static partial class BrowserSlides
             };
         }
 
-        private Slide IndexSlide(uint slideId, string path, XElement tree, LayoutReference? layout)
+        private Slide IndexSlide(uint slideId, string path, XElement tree, LayoutReference? layout, SlidePart? part = null)
         {
-            var slide = new Slide(slideId, path, tree, layout);
+            var slide = new Slide(slideId, path, tree, layout, part);
             foreach (var properties in tree.Descendants(P + "cNvPr"))
             {
                 var id = Id(properties);
                 if (id > 0 && !slide.Ids.Add(id))
                     slide.AmbiguousIds.Add(id);
             }
-            foreach (var shape in tree.Elements(P + "sp"))
-            {
-                var id = Id(ShapeProperties(shape));
-                if (id is 0 or > int.MaxValue || slide.AmbiguousIds.Contains(id))
-                    continue;
-                slide.Shapes.Add(id, shape);
-                if (BrowserPlaceholderRole(shape) is { } role)
-                    slide.BrowserPlaceholders.Add(role);
-            }
+            IndexShapes(tree, 0);
             return slide;
+
+            void IndexShapes(XElement container, int depth)
+            {
+                foreach (var shape in ShapeElements(container))
+                {
+                    if (shape.Name == P + "grpSp" && depth < MaxGroupDepth)
+                        IndexShapes(shape, depth + 1);
+                    if (shape.Name != P + "sp")
+                        continue;
+                    var id = Id(ShapeProperties(shape));
+                    if (id is 0 or > int.MaxValue || slide.AmbiguousIds.Contains(id))
+                        continue;
+                    slide.Shapes.Add(id, shape);
+                    if (depth == 0 && BrowserPlaceholderRole(shape) is { } role)
+                        slide.BrowserPlaceholders.Add(role);
+                }
+            }
         }
 
         private XDocument ReadXml(string path)
@@ -209,7 +227,7 @@ internal static partial class BrowserSlides
 
             if (_blankSlide is null)
             {
-                using var template = new RawExcelZip(OfficeDocumentTemplates.CreatePowerPointPresentation(),
+                using var template = new RawOfficeZip(OfficeDocumentTemplates.CreatePowerPointPresentation(),
                     Limits.MaxExpandedBytes, _budget, Limits.MaxPartBytes, Limits.MaxEntries);
                 _appendLayout = SelectAppendLayout(template);
                 _blankSlide = TemplateRoot(template, "ppt/slides/slide1.xml");
@@ -220,23 +238,10 @@ internal static partial class BrowserSlides
             AddPart(path, root);
             AddContentType(path, PowerPointContentType + "slide+xml");
             AddRelationship(path, _appendLayout!.Path, "slideLayout");
-            var relationshipId = AddRelationship(_presentationPath, path, "slide");
-
-            var id = _slideIds.DefaultIfEmpty(255u).Max() + 1;
-            if (id >= 2147483648)
-            {
-                id = 256;
-                while (_slideIds.Contains(id))
-                    id++;
-            }
-            _slideIds.Add(id);
-            PresentationList("sldIdLst", "sldMasterIdLst", "notesMasterIdLst", "handoutMasterIdLst")
-                .Add(new XElement(P + "sldId", new XAttribute("id", id), new XAttribute(R + "id", relationshipId)));
-            MarkChanged(_presentationPath);
-            _slides.Add(IndexSlide(id, path, ShapeTree(root), _appendLayout));
+            RegisterSlide(path, root, _appendLayout);
         }
 
-        private LayoutReference SelectAppendLayout(RawExcelZip template)
+        private LayoutReference SelectAppendLayout(RawOfficeZip template)
         {
             foreach (var layout in _registeredLayouts)
                 if ((string?)Root(layout.Path, P + "sldLayout").Attribute("type") == "blank")
@@ -275,7 +280,7 @@ internal static partial class BrowserSlides
             return new LayoutReference(layoutPath, masterPath, themePath);
         }
 
-        private XElement TemplateRoot(RawExcelZip template, string path)
+        private XElement TemplateRoot(RawOfficeZip template, string path)
         {
             var root = template.ReadXml(path, _budget, Limits.MaxXmlDepth).Root!;
             root.Remove();

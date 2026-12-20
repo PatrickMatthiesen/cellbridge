@@ -36,6 +36,10 @@ internal sealed class ExcelStyles(XElement? root, Func<string> themeSignature)
 
     internal XElement? FillRecord(uint id) => At(_fills, id);
 
+    internal XElement? Border(uint index) => At(_borders, Index(Effective(Cell(index), "applyBorder", "borderId"), "borderId"));
+
+    internal XElement? Alignment(uint index) => Effective(Cell(index), "applyAlignment", S + "alignment")?.Element(S + "alignment");
+
     internal uint NumberFormatId(uint index) => Index(Effective(Cell(index), "applyNumberFormat", "numFmtId"), "numFmtId");
 
     internal string? NumberFormatCode(uint id) => _formats.GetValueOrDefault(id);
@@ -71,8 +75,8 @@ internal sealed class ExcelStyles(XElement? root, Func<string> themeSignature)
         {
             Font(index),
             Fill(index),
-            At(_borders, Index(Effective(cell, "applyBorder", "borderId"), "borderId")),
-            Effective(cell, "applyAlignment", S + "alignment")?.Element(S + "alignment"),
+            Border(index),
+            Alignment(index),
             Effective(cell, "applyProtection", S + "protection")?.Element(S + "protection"),
             _colors
         };

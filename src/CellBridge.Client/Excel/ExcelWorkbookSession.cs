@@ -152,7 +152,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
     }
 
     private async Task<ExcelWriteResult> WriteAsync(string? baseRevision,
-        Func<CellBridgeDocumentSnapshot, ExcelMemoryBudget, Func<CellBridgeDocumentSnapshot, ExcelMergeResult>> createEdit,
+        Func<CellBridgeDocumentSnapshot, PackageMemoryBudget, Func<CellBridgeDocumentSnapshot, ExcelMergeResult>> createEdit,
         CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
@@ -251,7 +251,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
         }
     }
 
-    private ExcelMemoryBudget Budget() => new(_limits.MaxSessionBytes - _retainedBytes - (_unresolved?.Package.LongLength ?? 0));
+    private PackageMemoryBudget Budget() => new(_limits.MaxSessionBytes - _retainedBytes - (_unresolved?.Package.LongLength ?? 0));
 
     private ExcelWorkbookLimits LimitsForRead(CellBridgeDocumentSnapshot snapshot) =>
         _limits with { MaxSessionBytes = Math.Max(1,

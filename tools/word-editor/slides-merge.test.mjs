@@ -30,8 +30,22 @@ const conflict = () => Response.json({ error: 'The presentation changed.' }, { s
 const get = { method: 'GET' };
 const change = (paragraph, text, format) => ({ slide: 0, shape: 1, paragraph, text, ...(format && { format }) });
 const post = (version, ...changes) => ({ method: 'POST', token: `token-${version}`, body: { version, changes } });
+const postEdit = (version, kind, slide, fields = {}) =>
+    ({ method: 'POST', token: `token-${version}`, body: { version, edit: { kind, slide, ...fields } } });
 const presenceRevision = (version, texts) => ({ ...revision(version, texts), presenceScope: 'presence-deck' });
 const formatFingerprint = (...runs) => createHash('sha256').update(JSON.stringify(runs)).digest('hex');
+
+function groupedRevision(version, texts) {
+    const data = revision(version, texts);
+    const shapes = data.deck.slides[0].shapes;
+    Object.assign(shapes[0], {
+        id: 12, groupPath: [9, 10], groupMatrix: { a: 0, b: 2, c: -1, d: 0 },
+    });
+    shapes.push(shape(['Outside the group']));
+    return data;
+}
+
+const groupedChange = (paragraph, text, format) => ({ ...change(paragraph, text, format), shape: 12 });
 
 const firstSlide = [256, 'First slide'];
 const secondSlide = [257, 'Second slide'];
@@ -53,7 +67,7 @@ function placeholderShape(role, id = role, text = '') {
     };
 }
 
-async function openEditor(t, responders, { collaboration = false } = {}) {
+async function openEditor(t, responders, { collaboration = false, observeThumbnails = false } = {}) {
     const { window } = new JSDOM(markup.replace('{{apiUrl}}', '/api/slides'), {
         url: 'https://cellbridge.test/slides', runScripts: 'outside-only', pretendToBeVisual: collaboration,
     });
@@ -64,6 +78,29 @@ async function openEditor(t, responders, { collaboration = false } = {}) {
     }
     const { document } = window;
     const byId = id => document.getElementById(id);
+    // jsdom exposes the dialog element but does not implement its modal methods.
+    for (const dialog of document.querySelectorAll('dialog')) {
+        dialog.showModal ??= () => { dialog.open = true; };
+        dialog.close ??= () => { dialog.open = false; };
+    }
+    let thumbnailObserver;
+    if (observeThumbnails) {
+        window.IntersectionObserver = class {
+            targets = new Set();
+
+            constructor(callback, { root }) {
+                this.callback = callback;
+                this.root = root;
+                thumbnailObserver = this;
+            }
+
+            observe(target) { this.targets.add(target); }
+            unobserve(target) { this.targets.delete(target); }
+            disconnect() { this.targets.clear(); }
+            takeRecords() { return []; }
+            show(target, isIntersecting) { this.callback([{ target, isIntersecting }]); }
+        };
+    }
     const fields = () => [...document.querySelectorAll('#canvas textarea')];
     const requests = [];
     const presenceRequests = [];
@@ -109,7 +146,7 @@ async function openEditor(t, responders, { collaboration = false } = {}) {
     await setImmediate();
     assert.equal(byId('save-status').textContent, 'Saved');
     return {
-        requests, presenceRequests, refreshSignals, document, byId, fields, snapshot,
+        requests, presenceRequests, refreshSignals, document, byId, fields, snapshot, thumbnailObserver,
         connection(connected, version = peerVersion) {
             online = connected;
             peerVersion = version;
@@ -126,6 +163,11 @@ async function openEditor(t, responders, { collaboration = false } = {}) {
             return target.dispatchEvent(new window.KeyboardEvent('keydown', {
                 key, bubbles: true, cancelable: true, ...options,
             }));
+        },
+        input(id, value) {
+            const field = byId(id);
+            field.value = value;
+            field.dispatchEvent(new window.Event('input', { bubbles: true }));
         },
         controlValue(id, value) {
             const control = byId(id);
@@ -149,6 +191,330 @@ async function openEditor(t, responders, { collaboration = false } = {}) {
         },
     };
 }
+
+test('Slides renders pictures only for visible and selected thumbnails, including during presentation', async t => {
+    const data = revision('v1');
+    const picture = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jPscAAAAASUVORK5CYII=';
+    data.deck.images = [picture];
+    for (const slide of data.deck.slides) {
+        slide.shapes.push({ ...shape([]), id: 2, drawing: { image: 0, rotation: 0 } });
+    }
+    data.deck.slides.push({ shapes: [shape(['Last slide'])] });
+    const editor = await openEditor(t, [data], { observeThumbnails: true });
+    const { byId, thumbnail, thumbnailObserver: observer } = editor;
+    const rail = byId('thumbnails');
+    const [first, second, last] = rail.children;
+    const canvas = byId('canvas');
+
+    assert.equal(observer.root, rail);
+    assert.deepEqual([...observer.targets], [first, second, last]);
+    assert.equal(rail.querySelectorAll('img').length, 1);
+    assert.equal(thumbnail(1), '');
+    assert.equal(second.getAttribute('aria-label'), 'Slide 2');
+    for (const img of [first.querySelector('img'), canvas.querySelector('img')]) {
+        assert.equal(img.getAttribute('src'), picture);
+        assert.equal(img.getAttribute('decoding'), 'async');
+    }
+
+    observer.show(second, true);
+    assert.equal(thumbnail(1), 'Another slide');
+    observer.show(second, false);
+    assert.equal(thumbnail(1), '');
+    observer.show(first, false);
+    assert.equal(thumbnail(0), 'TitleDetailFooter');
+
+    last.focus();
+    last.click();
+    assert.equal(last.getAttribute('aria-current'), 'true');
+    assert.equal(thumbnail(0), '');
+    assert.equal(thumbnail(2), 'Last slide');
+    assert.deepEqual(editor.values(), ['Last slide']);
+    byId('present').click();
+    editor.key(canvas, 'ArrowLeft');
+    assert.equal(byId('position').value, 'Slide 2 of 3');
+    assert.equal(canvas.querySelector('p').textContent, 'Another slide');
+    assert.equal(thumbnail(1), 'Another slide');
+    assert.equal(thumbnail(2), '');
+    byId('exit').click();
+    assert.deepEqual(editor.values(), ['Another slide']);
+});
+
+test('Slides uses projected preset paths and their paints on the canvas, thumbnails and in presentation', async t => {
+    const data = revision('v1');
+    const [arrow] = data.deck.slides[0].shapes;
+    const path = 'M0 5 L35 5 L35 0 L50 10 L35 20 L35 15 L0 15 Z';
+    Object.assign(arrow, { height: 20, drawing: {
+        geometry: 'rightArrow', rotation: 90, flipHorizontal: true, stroke: '#123456', strokeWidth: 2, dash: 'dash',
+        gradient: { angle: 0, scaled: true, stops: [{ offset: 0, color: '#ffffff' }, { offset: 1, color: '#000000' }] },
+        paths: [{ data: path, fill: true, stroke: true }],
+    } });
+    const [flowchart] = data.deck.slides[1].shapes;
+    const frame = 'M0 0 L50 0 L50 50 L0 50 Z';
+    const bars = 'M6.25 0 L6.25 50 M43.75 0 L43.75 50';
+    Object.assign(flowchart, {
+        groupPath: [19], groupMatrix: { a: 0, b: -1, c: 2, d: 0 },
+        drawing: { geometry: 'flowChartPredefinedProcess', fill: '#abcdef', stroke: '#123456', strokeWidth: 2,
+            paths: [{ data: frame, fill: true, stroke: true }, { data: bars, fill: false, stroke: true }] },
+    });
+    const { byId, fields, thumbnailObserver } = await openEditor(t, [data], { observeThumbnails: true });
+    const canvas = byId('canvas');
+    const [first, second] = byId('thumbnails').children;
+
+    function checkArrow(container) {
+        const svg = container.querySelector('svg.shape-drawing');
+        const outline = svg.querySelector('path');
+        assert.equal(svg.getAttribute('viewBox'), '0 0 50 20');
+        assert.equal(svg.parentElement.style.transform, 'rotate(90deg) scale(-1, 1)');
+        assert.equal(outline.getAttribute('d'), path);
+        assert.equal(outline.getAttribute('fill'), `url(#${svg.querySelector('linearGradient').id})`);
+        assert.equal(outline.getAttribute('stroke'), '#123456');
+        assert.equal(outline.getAttribute('stroke-dasharray'), '8 6');
+    }
+
+    function checkFlowchart(container) {
+        const svg = container.querySelector('svg.shape-drawing');
+        const [outline, dividers] = svg.querySelectorAll('path');
+        assert.equal(svg.parentElement.style.transform, 'matrix(0, -1, 2, 0, 0, 0)');
+        assert.equal(outline.getAttribute('d'), frame);
+        assert.equal(outline.getAttribute('fill'), '#abcdef');
+        assert.equal(dividers.getAttribute('d'), bars);
+        assert.equal(dividers.getAttribute('fill'), 'none');
+        assert.equal(dividers.getAttribute('stroke'), '#123456');
+    }
+
+    assert.equal(fields()[0].value, 'Title');
+    checkArrow(canvas);
+    checkArrow(first);
+    thumbnailObserver.show(second, true);
+    checkFlowchart(second);
+    byId('present').click();
+    checkArrow(canvas);
+    assert.equal(canvas.querySelector('p').textContent, 'Title');
+    second.click();
+    checkFlowchart(canvas);
+    assert.equal(canvas.querySelector('p').textContent, 'Another slide');
+});
+
+test('Slides renders open connectors with arrows, dashes and flips in all slide views', async t => {
+    const data = revision('v1');
+    const bent = 'M0 0 L12.5 0 L12.5 50 L50 50';
+    const curved = 'M0 0 C0 0 0 25 0 50';
+    for (const [slide, geometry, width, path] of [
+        [0, 'bentConnector3', 50, bent],
+        [1, 'curvedConnector2', 0, curved],
+    ]) {
+        data.deck.slides[slide].shapes.push({
+            ...shape([]), id: 20, width,
+            drawing: { geometry, rotation: 30, flipHorizontal: true, flipVertical: true,
+                fill: '#2468ac', stroke: '#123456', strokeWidth: 2, dash: 'dash', head: 'triangle', tail: 'arrow',
+                paths: [{ data: path, fill: false, stroke: true }] },
+        });
+    }
+    const { byId, thumbnailObserver } = await openEditor(t, [data], { observeThumbnails: true });
+    const canvas = byId('canvas');
+    const [first, second] = byId('thumbnails').children;
+
+    function check(container, data, viewBox) {
+        const svg = container.querySelector('svg.shape-drawing');
+        const outline = svg.querySelector('svg > path');
+        assert.equal(svg.getAttribute('viewBox'), viewBox);
+        assert.equal(svg.parentElement.style.transform, 'rotate(30deg) scale(-1, -1)');
+        assert.equal(outline.getAttribute('d'), data);
+        assert.equal(outline.getAttribute('fill'), 'none');
+        assert.equal(outline.getAttribute('stroke'), '#123456');
+        assert.equal(outline.getAttribute('stroke-dasharray'), '8 6');
+        const [head, tail] = svg.querySelectorAll('marker');
+        assert.equal(outline.getAttribute('marker-start'), `url(#${head.id})`);
+        assert.equal(outline.getAttribute('marker-end'), `url(#${tail.id})`);
+        assert.equal(head.getAttribute('orient'), 'auto-start-reverse');
+        assert.equal(tail.getAttribute('orient'), 'auto-start-reverse');
+        assert.equal(head.firstElementChild.getAttribute('fill'), '#123456');
+        assert.equal(head.firstElementChild.getAttribute('stroke'), 'none');
+        assert.equal(tail.getAttribute('overflow'), 'visible');
+        assert.equal(tail.firstElementChild.getAttribute('fill'), 'none');
+        assert.equal(tail.firstElementChild.getAttribute('stroke'), '#123456');
+        return head.id;
+    }
+
+    assert.notEqual(check(canvas, bent, '0 0 50 50'), check(first, bent, '0 0 50 50'));
+    thumbnailObserver.show(second, true);
+    check(second, curved, '0 0 1 50');
+    byId('present').click();
+    check(canvas, bent, '0 0 50 50');
+    second.click();
+    check(canvas, curved, '0 0 1 50');
+});
+
+test('Slides merges and rebases edits while their thumbnail is offscreen', async t => {
+    const remote = revision('v2', ['Title', 'Remote detail', 'Footer', 'Another slide']);
+    remote.deck.slides[0].shapes[0].paragraphs[1].format = { italic: true };
+    const saved = revision('v3', ['Local title', 'Remote detail', 'Footer', 'Another slide']);
+    const savedShape = saved.deck.slides[0].shapes[0];
+    savedShape.x = 25;
+    savedShape.paragraphs[0].format = { bold: true };
+    savedShape.paragraphs[1].format = { italic: true };
+    const editor = await openEditor(t, [revision('v1'), conflict, remote, saved], { observeThumbnails: true });
+    const { byId, thumbnail, thumbnailObserver: observer } = editor;
+    const [first] = byId('thumbnails').children;
+    editor.fields()[0].focus();
+    byId('bold').click();
+    editor.edit(0, 'Local title');
+    byId('next').click();
+    assert.equal(thumbnail(0), '');
+
+    editor.save();
+    await setImmediate();
+
+    const posted = change(0, 'Local title', { bold: true });
+    assert.deepEqual(editor.requests, [get, post('v1', posted), get, post('v2', posted)]);
+    assert.equal(byId('save-status').textContent, 'Saved');
+    assert.deepEqual(editor.values(), ['Another slide']);
+    assert.equal(thumbnail(0), '');
+    observer.show(first, true);
+    assert.equal(thumbnail(0), 'Local titleRemote detailFooter');
+    assert.equal(first.querySelector('.shape').style.left, '25%');
+    assert.equal(first.querySelectorAll('p')[0].style.fontWeight, '700');
+    assert.equal(first.querySelectorAll('p')[1].style.fontStyle, 'italic');
+    observer.show(first, false);
+    byId('undo').click();
+    assert.equal(byId('position').value, 'Slide 1 of 2');
+    assert.equal(thumbnail(0), 'TitleRemote detailFooter');
+    byId('redo').click();
+    assert.equal(thumbnail(0), 'Local titleRemote detailFooter');
+});
+
+test('Slides removes thumbnail observations on undo and restores them after page navigation', async t => {
+    const editor = await openEditor(t, [revision('v1')], { observeThumbnails: true });
+    const { byId, document, thumbnail, thumbnailObserver: observer } = editor;
+    const rail = byId('thumbnails');
+    byId('new-slide').click();
+    const removed = rail.lastElementChild;
+    assert.equal(observer.targets.has(removed), true);
+    byId('undo').click();
+    assert.equal(observer.targets.has(removed), false);
+    observer.show(removed, true);
+    assert.equal(removed.querySelectorAll('.shape').length, 0);
+    byId('redo').click();
+    assert.deepEqual([...observer.targets], [...rail.children]);
+    assert.equal(rail.lastElementChild.querySelectorAll('.shape').length, 2);
+
+    const window = document.defaultView;
+    const [first] = rail.children;
+    window.dispatchEvent(new window.Event('pagehide'));
+    assert.equal(observer.targets.size, 0);
+    observer.show(first, true);
+    assert.equal(thumbnail(0), '');
+    window.dispatchEvent(new window.Event('pageshow'));
+    assert.deepEqual([...observer.targets], [...rail.children]);
+    observer.show(first, true);
+    assert.equal(thumbnail(0), 'TitleDetailFooter');
+});
+
+test('Slides Find counts literal matches across slides and wraps in both directions', async t => {
+    const data = revision('v1', ['A.B and a.b', 'AxB', 'Other text', 'Read-only A.B']);
+    data.deck.slides[1].shapes[0].paragraphs[0].readOnly = true;
+    const editor = await openEditor(t, [data]);
+    const { document, byId, key } = editor;
+    const find = byId('find-text');
+    const result = () => byId('find-result').textContent;
+    const highlighted = () => document.querySelector('#canvas [data-find-match]');
+    const [field] = editor.fields();
+    field.focus();
+    field.setSelectionRange(1, 3, 'backward');
+
+    assert.equal(key(field, 'f', { ctrlKey: true }), false);
+    assert.equal(document.activeElement, find);
+    assert.equal(byId('find').getAttribute('aria-expanded'), 'true');
+    editor.input('find-text', 'a.b');
+    assert.equal(result(), 'Match 1 of 3, slide 1');
+    assert.equal(highlighted(), field.parentElement);
+    assert.equal(key(find, 'Enter'), false);
+    assert.equal(result(), 'Match 2 of 3, slide 1');
+    assert.deepEqual([field.selectionStart, field.selectionEnd, field.selectionDirection], [1, 3, 'backward']);
+    byId('find-next').click();
+    assert.equal(result(), 'Match 3 of 3, slide 2');
+    assert.equal(byId('position').value, 'Slide 2 of 2');
+    assert.equal(highlighted().textContent, 'Read-only A.B');
+
+    key(find, 'Enter');
+    assert.equal(result(), 'Match 1 of 3, slide 1');
+    key(find, 'Enter', { shiftKey: true });
+    assert.equal(result(), 'Match 3 of 3, slide 2');
+    byId('find-previous').click();
+    assert.equal(result(), 'Match 2 of 3, slide 1');
+    assert.equal(key(find, 'ArrowRight'), true);
+
+    editor.input('find-text', '[');
+    assert.equal(result(), 'No matches');
+    assert.equal(highlighted(), null);
+    assert.equal(byId('find-next').disabled, true);
+    assert.equal(byId('find-previous').disabled, true);
+    editor.input('find-text', '');
+    assert.equal(result(), '');
+    assert.equal(key(find, 'Escape'), false);
+    assert.equal(byId('find-bar').hidden, true);
+    assert.equal(byId('find').getAttribute('aria-expanded'), 'false');
+    assert.equal(document.activeElement, byId('canvas'));
+    assert.deepEqual(editor.requests, [get]);
+    assert.equal(byId('save-status').textContent, 'Saved');
+});
+
+test('Slides Find preserves editing, undo, save and presentation shortcuts', async t => {
+    const editor = await openEditor(t, [revision('v1'), revision('v2', ['Route map', 'Detail', 'Footer', 'Another slide'])]);
+    const { document, byId, key } = editor;
+    const find = byId('find-text');
+    const result = () => byId('find-result').textContent;
+    editor.edit(0, 'Route map');
+    const [field] = editor.fields();
+    field.focus();
+    field.setSelectionRange(2, 5);
+    assert.equal(key(field, 'f', { metaKey: true }), false);
+    editor.input('find-text', 'route');
+    assert.equal(result(), 'Match 1 of 1, slide 1');
+    key(find, 'Escape');
+    assert.equal(document.activeElement, field);
+    assert.deepEqual([field.selectionStart, field.selectionEnd], [2, 5]);
+
+    byId('find').click();
+    assert.equal(key(find, 'z', { ctrlKey: true }), true);
+    assert.equal(key(field, 'z', { ctrlKey: true }), false);
+    assert.equal(result(), 'No matches');
+    assert.equal(key(field, 'z', { ctrlKey: true, shiftKey: true }), false);
+    assert.equal(result(), '1 match');
+    key(find, 'Enter');
+    assert.equal(result(), 'Match 1 of 1, slide 1');
+    find.focus();
+    assert.equal(key(find, 's', { ctrlKey: true }), false);
+    await setImmediate();
+    assert.deepEqual(editor.requests, [get, post('v1', change(0, 'Route map'))]);
+
+    byId('present').click();
+    assert.equal(byId('find-bar').hidden, true);
+    assert.equal(document.querySelector('[data-find-match]'), null);
+    assert.equal(key(byId('canvas'), 'f', { ctrlKey: true }), true);
+    assert.equal(byId('find-bar').hidden, true);
+    assert.equal(key(byId('canvas'), 'ArrowRight'), false);
+    assert.equal(byId('position').value, 'Slide 2 of 2');
+    assert.equal(key(byId('canvas'), 'Escape'), false);
+    assert.equal(document.body.classList.contains('presenting'), false);
+});
+
+test('Slides Find refreshes its count when a peer changes the deck', async t => {
+    const remote = presenceRevision('v2', ['Route map', 'Detail', 'Footer', 'Route notes']);
+    const editor = await openEditor(t, [presenceRevision('v1'), remote], { collaboration: true });
+    const { document, byId, key } = editor;
+    byId('find').click();
+    editor.input('find-text', 'route');
+    assert.equal(byId('find-result').textContent, 'No matches');
+
+    await editor.advance(5000, 'v2');
+    assert.equal(byId('find-result').textContent, '2 matches');
+    assert.equal(document.activeElement, byId('find-text'));
+    assert.equal(key(byId('find-text'), 'Enter'), false);
+    assert.equal(byId('find-result').textContent, 'Match 1 of 2, slide 1');
+    assert.equal(document.querySelector('[data-find-match] textarea').value, 'Route map');
+    assert.deepEqual(editor.requests, [get, get]);
+});
 
 test('Slides formats the active paragraph on the canvas, thumbnail and presentation', async t => {
     const original = revision('v1');
@@ -751,17 +1117,80 @@ for (const [label, slideId, shapes] of [
 
 test('Slides tracks the active slide and focused thumbnail independently when a slide moves', async t => {
     const remote = identifiedRevision('v2', [secondSlide, thirdSlide, firstSlide]);
-    const editor = await openEditor(t, [identifiedRevision('v1'), remote], { collaboration: true });
+    const editor = await openEditor(t, [identifiedRevision('v1'), remote], {
+        collaboration: true, observeThumbnails: true,
+    });
     editor.byId('next').click();
     const rail = editor.byId('thumbnails');
-    rail.children[0].focus();
+    const [oldFirst] = rail.children;
+    oldFirst.focus();
 
     await editor.advance(5000, 'v2');
 
     assert.equal(editor.byId('position').value, 'Slide 1 of 3');
     assert.equal(rail.children[0].getAttribute('aria-current'), 'true');
     assert.equal(editor.document.activeElement, rail.children[2]);
+    assert.equal(editor.thumbnail(0), 'Second slide');
+    assert.equal(editor.thumbnail(2), '');
+    assert.deepEqual([...editor.thumbnailObserver.targets], [...rail.children]);
+    editor.thumbnailObserver.show(oldFirst, true);
+    assert.equal(oldFirst.querySelectorAll('.shape').length, 0);
+    editor.thumbnailObserver.show(rail.children[2], true);
     assert.equal(editor.thumbnail(2), 'First slide');
+});
+
+test('Slides labels every sectioned thumbnail and updates membership after a move', async t => {
+    const original = identifiedRevision('v1');
+    original.deck.slides[0].sectionName = '<Opening>';
+    original.deck.slides[1].sectionName = 'Review';
+    const moved = identifiedRevision('v2', [secondSlide, firstSlide, thirdSlide]);
+    moved.deck.slides[0].sectionName = moved.deck.slides[1].sectionName = 'Review';
+    const editor = await openEditor(t, [original, moved], { collaboration: true, observeThumbnails: true });
+    const rail = editor.byId('thumbnails');
+    const [first, second, third] = rail.children;
+    assert.equal(first.getAttribute('aria-label'), 'Slide 1');
+    assert.equal(first.getAttribute('aria-description'), 'Section: <Opening>');
+    assert.equal(first.querySelector('.thumbnail-section').textContent, '<Opening>');
+    assert.equal(second.querySelector('.thumbnail-section').textContent, 'Review');
+    assert.equal(third.querySelector('.thumbnail-section'), null);
+    assert.equal(editor.thumbnail(1), '');
+
+    editor.controlValue('slide-actions', 'later');
+    await setImmediate();
+
+    const [previous, selected, next] = rail.children;
+    assert.equal(rail.children.length, 3);
+    assert.equal(selected.getAttribute('aria-current'), 'true');
+    assert.equal(selected.getAttribute('aria-description'), 'Section: Review');
+    assert.equal(selected.querySelector('.thumbnail-section').textContent, 'Review');
+    assert.equal(editor.thumbnail(1), 'First slide');
+    selected.focus();
+    editor.key(selected, 'ArrowRight');
+    assert.equal(editor.document.activeElement, next);
+    assert.equal(next.getAttribute('aria-current'), 'true');
+    assert.equal(previous.getAttribute('aria-current'), null);
+    assert.deepEqual(editor.requests, [get, postEdit('v1', 'slideMove', 0, { target: 1 })]);
+});
+
+test('Slides keeps navigation and paragraph editing available with read-only slide management', async t => {
+    const data = identifiedRevision('v1');
+    data.deck.slideManagementReadOnly = true;
+    const saved = identifiedRevision('v2', [[256, 'Updated title'], secondSlide, thirdSlide]);
+    saved.deck.slideManagementReadOnly = true;
+    const editor = await openEditor(t, [data, saved], { collaboration: true });
+    const rail = editor.byId('thumbnails');
+    assert.equal(editor.byId('new-slide').disabled, true);
+    assert.equal(editor.byId('slide-actions').disabled, true);
+    assert.equal(rail.children.length, 3);
+    assert.equal(rail.querySelector('.thumbnail-section'), null);
+    editor.byId('next').click();
+    assert.deepEqual(editor.values(), ['Second slide']);
+    rail.firstElementChild.click();
+    editor.edit(0, 'Updated title');
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests, [get, post('v1', change(0, 'Updated title'))]);
+    assert.equal(editor.byId('save-status').textContent, 'Saved');
 });
 
 for (const [label, original, remote, selectedText] of [
@@ -957,6 +1386,62 @@ test('Slides merges disjoint paragraphs and removes stale undo and redo entries'
     assert.deepEqual(editor.values(), remote.slice(0, 3));
 });
 
+test('Slides merges grouped text and formatting by shape ID and preserves undo and redo', async t => {
+    const remote = groupedRevision('v2', ['Title', 'Peer detail', 'Footer', 'Another slide']);
+    const saved = groupedRevision('v3', ['Group heading', 'Peer detail', 'Footer', 'Another slide']);
+    saved.deck.slides[0].shapes[0].paragraphs[0].format = { italic: true };
+    const editor = await openEditor(t, [groupedRevision('v1'), conflict, remote, saved]);
+    const [field] = editor.fields();
+    const box = field.closest('.shape');
+    assert.ok(box.matches('.grouped.editable'));
+    assert.equal(box.style.transform, 'matrix(0, 2, -1, 0, 0, 0)');
+    editor.edit(0, 'Group heading');
+    field.focus();
+    assert.equal(editor.key(field, 'i', { ctrlKey: true }), false);
+    editor.save();
+    await setImmediate();
+
+    const draft = groupedChange(0, 'Group heading', { italic: true });
+    assert.deepEqual(editor.requests, [get, post('v1', draft), get, post('v2', draft)]);
+    assert.equal(editor.byId('save-status').textContent, 'Saved');
+    assert.equal(editor.document.activeElement, field);
+    assert.equal(box.style.transform, 'matrix(0, 2, -1, 0, 0, 0)');
+    assert.deepEqual(editor.values(), ['Group heading', 'Peer detail', 'Footer', 'Outside the group']);
+
+    const undo = editor.byId('undo');
+    const redo = editor.byId('redo');
+    undo.click();
+    assert.equal(field.parentElement.style.fontStyle, 'normal');
+    undo.click();
+    assert.equal(field.value, 'Title');
+    redo.click();
+    redo.click();
+    assert.equal(field.parentElement.style.fontStyle, 'italic');
+    assert.equal(field.value, 'Group heading');
+    assert.equal(editor.fields()[1].value, 'Peer detail');
+});
+
+for (const [label, modify] of [
+    ['a reparented shape with identical geometry', shapes => { shapes[0].groupPath = [9, 11]; }],
+    ['a reparented ancestor with identical geometry', shapes => { shapes[0].groupPath = [8, 10]; }],
+    ['missing group ancestry', shapes => { delete shapes[0].groupPath; }],
+    ['a duplicate shape ID', shapes => { shapes[1].id = shapes[0].id; }],
+    ['a newly locked paragraph', shapes => { shapes[0].paragraphs[0].readOnly = true; }],
+]) {
+    test(`Slides refuses a grouped edit retry for ${label}`, async t => {
+        const fresh = groupedRevision('v2');
+        modify(fresh.deck.slides[0].shapes);
+        const editor = await openEditor(t, [groupedRevision('v1'), conflict, fresh]);
+        editor.edit(0, 'Local group heading');
+        editor.save();
+        await setImmediate();
+
+        assert.deepEqual(editor.requests, [get, post('v1', groupedChange(0, 'Local group heading')), get]);
+        assert.equal(editor.values()[0], 'Local group heading');
+        assert.equal(editor.byId('save-status').textContent, 'Reload required');
+    });
+}
+
 test('Slides preserves edits made during the retry for the next save', async t => {
     const retry = Promise.withResolvers();
     const editor = await openEditor(t, [
@@ -1086,6 +1571,283 @@ test('Slides does not rebase a local append', async t => {
         { slide: 2, shape: -1, paragraph: 0, text: 'Added slide title' }), get]);
     assert.equal(editor.values()[0], 'Added slide title');
     assert.equal(editor.byId('save-status').textContent, 'Reload required');
+});
+
+test('Slides saves pending text before arranging a native object and retains paragraph Undo', async t => {
+    const saved = identifiedRevision('v2', [[256, 'Local title'], secondSlide, thirdSlide]);
+    const arranged = identifiedRevision('v3', [[256, 'Local title'], secondSlide, thirdSlide]);
+    let finishTextSave;
+    const textSave = new Promise(resolve => { finishTextSave = resolve; });
+    const editor = await openEditor(t, [identifiedRevision('v1'), () => textSave, arranged], { collaboration: true });
+    editor.edit(0, 'Local title');
+    editor.controlValue('object-actions', 'bringForward');
+    await setImmediate();
+    assert.deepEqual(editor.requests, [get, post('v1', change(0, 'Local title'))]);
+    assert.equal(editor.fields()[0].readOnly, true);
+    assert.equal(editor.byId('slide-actions').disabled, true);
+    editor.key(editor.document.querySelector('#canvas .shape'), 'Delete');
+    finishTextSave(Response.json(saved));
+    await setImmediate();
+
+    assert.deepEqual(editor.requests, [get, post('v1', change(0, 'Local title')),
+        postEdit('v2', 'bringForward', 0, { shape: 1 })]);
+    assert.equal(editor.fields()[0].readOnly, false);
+    editor.byId('undo').click();
+    assert.deepEqual(editor.values(), ['First slide']);
+});
+
+test('Slides saves reconciled text but requires review before applying a queued structural command', async t => {
+    const remote = revision('v2', ['Title', 'Peer detail', 'Footer', 'Another slide']);
+    const saved = revision('v3', ['Local title', 'Peer detail', 'Footer', 'Another slide']);
+    const editor = await openEditor(t, [revision('v1'), conflict, remote, saved,
+        revision('v4', ['Local title', 'Peer detail', 'Footer', 'Another slide'])]);
+    editor.edit(0, 'Local title');
+    editor.controlValue('object-actions', 'sendToBack');
+    await setImmediate();
+    const posted = change(0, 'Local title');
+    assert.deepEqual(editor.requests, [get, post('v1', posted), get, post('v2', posted)]);
+    assert.deepEqual(editor.values(), ['Local title', 'Peer detail', 'Footer']);
+    assert.match(editor.byId('message').textContent, /Review the current slide/);
+
+    editor.controlValue('object-actions', 'sendToBack');
+    await setImmediate();
+    assert.deepEqual(editor.requests.at(-1), postEdit('v3', 'sendToBack', 0, { shape: 1 }));
+});
+
+test('Slides drags and resizes in slide points and cancels a pointer gesture', async t => {
+    const moved = revision('v2');
+    const resized = revision('v3');
+    Object.assign(moved.deck.slides[0].shapes[0], { x: 10, y: 5 });
+    Object.assign(resized.deck.slides[0].shapes[0], { x: 10, y: 5, width: 60 });
+    const editor = await openEditor(t, [revision('v1'), moved, resized]);
+    const canvas = editor.byId('canvas');
+    canvas.getBoundingClientRect = () => ({ width: 200, height: 200 });
+    const window = editor.document.defaultView;
+    const pointer = (target, type, clientX, clientY) => target.dispatchEvent(new window.PointerEvent(type, {
+        clientX, clientY, pointerId: 1, button: 0, bubbles: true, cancelable: true,
+    }));
+
+    pointer(canvas.querySelector('.shape'), 'pointerdown', 5, 5);
+    assert.equal(canvas.querySelectorAll('.object-handle').length, 9);
+    pointer(canvas, 'pointermove', 25, 15);
+    assert.equal(canvas.querySelector('.shape').style.left, '10%');
+    pointer(canvas, 'pointercancel', 25, 15);
+    assert.equal(canvas.querySelector('.shape').style.left, '0%');
+    assert.deepEqual(editor.requests, [get]);
+
+    pointer(canvas.querySelector('.shape'), 'pointerdown', 5, 5);
+    pointer(canvas, 'pointerup', 25, 15);
+    await setImmediate();
+    pointer(canvas.querySelector('[data-handle="e"]'), 'pointerdown', 120, 45);
+    pointer(canvas, 'pointerup', 140, 45);
+    await setImmediate();
+    assert.deepEqual(editor.requests, [get, postEdit('v1', 'transform', 0, { shape: 1, x: 10, y: 5 }),
+        postEdit('v2', 'transform', 0, { shape: 1, width: 60 })]);
+    assert.equal(canvas.querySelector('.shape').style.width, '60%');
+    assert.equal(editor.document.activeElement.dataset.handle, 'e');
+});
+
+test('Slides moves and resizes a nested object in the displayed coordinate system', async t => {
+    const data = groupedRevision('v1');
+    const grouped = data.deck.slides[0].shapes[0];
+    Object.assign(grouped, { x: 70, y: 10, groupTransform: { canMove: true, canResize: true } });
+    const moved = groupedRevision('v2');
+    Object.assign(moved.deck.slides[0].shapes[0], grouped, { x: 80, y: 20 });
+    const resized = groupedRevision('v3');
+    Object.assign(resized.deck.slides[0].shapes[0], grouped, { x: 80, y: 30, width: 45 });
+    const editor = await openEditor(t, [data, moved, resized]);
+    const canvas = editor.byId('canvas');
+    canvas.getBoundingClientRect = () => ({ width: 200, height: 200 });
+    const { PointerEvent } = editor.document.defaultView;
+    const pointer = (target, type, clientX, clientY) => target.dispatchEvent(new PointerEvent(type, {
+        clientX, clientY, pointerId: 1, button: 0, bubbles: true, cancelable: true,
+    }));
+
+    pointer(canvas.querySelector('.grouped'), 'pointerdown', 80, 70);
+    const frame = canvas.querySelector('.object-frame');
+    assert.equal(frame.style.transform, 'matrix(0, 2, -1, 0, 0, 0)');
+    assert.equal(frame.style.transformOrigin, '0 0');
+    assert.equal(editor.byId('object-actions').disabled, true);
+    pointer(canvas, 'pointerup', 100, 90);
+    await setImmediate();
+    pointer(canvas.querySelector('[data-handle="w"]'), 'pointerdown', 80, 70);
+    pointer(canvas, 'pointerup', 80, 90);
+    await setImmediate();
+
+    assert.deepEqual(editor.requests, [get, postEdit('v1', 'transform', 0, { shape: 12, x: 80, y: 20 }),
+        postEdit('v2', 'transform', 0, { shape: 12, width: 45, y: 30 })]);
+    assert.equal(editor.document.activeElement.dataset.handle, 'w');
+    editor.key(editor.document.activeElement, 'Delete');
+    assert.equal(editor.requests.length, 3);
+});
+
+test('Slides clicking a focused text area restores its object handles without moving the caret', async t => {
+    const editor = await openEditor(t, [revision('v1')]);
+    const canvas = editor.byId('canvas');
+    const [field] = editor.fields();
+    field.focus();
+    field.setSelectionRange(2, 4);
+    canvas.click();
+    assert.equal(canvas.querySelector('.object-frame'), null);
+    assert.equal(editor.document.activeElement, field);
+
+    field.click();
+    assert.ok(canvas.querySelector('[aria-label="Move selected object"]'));
+    assert.equal(editor.document.activeElement, field);
+    assert.deepEqual([field.selectionStart, field.selectionEnd], [2, 4]);
+    assert.equal(editor.byId('bold').disabled, false);
+
+    const window = editor.document.defaultView;
+    field.dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true }));
+    canvas.dispatchEvent(new window.MouseEvent('click', { bubbles: true, detail: 1 }));
+    assert.ok(canvas.querySelector('.object-frame'));
+    canvas.dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true }));
+    canvas.dispatchEvent(new window.MouseEvent('click', { bubbles: true, detail: 1 }));
+    assert.equal(canvas.querySelector('.object-frame'), null);
+});
+
+test('Slides inserts after the current slide, moves to the final index and preserves the slide on a delete conflict', async t => {
+    const inserted = [259, 'Inserted slide'];
+    const editor = await openEditor(t, [identifiedRevision('v1'),
+        identifiedRevision('v2', [firstSlide, inserted, secondSlide, thirdSlide]),
+        identifiedRevision('v3', [firstSlide, secondSlide, inserted, thirdSlide]), conflict], { collaboration: true });
+    editor.controlValue('slide-actions', 'slideInsert');
+    await setImmediate();
+    assert.deepEqual(editor.values(), ['Inserted slide']);
+    editor.controlValue('slide-actions', 'later');
+    await setImmediate();
+    assert.equal(editor.byId('position').value, 'Slide 3 of 4');
+    editor.controlValue('slide-actions', 'slideDelete');
+    await setImmediate();
+    assert.deepEqual(editor.requests, [get, postEdit('v1', 'slideInsert', 0), postEdit('v2', 'slideMove', 1, { target: 2 }),
+        postEdit('v3', 'slideDelete', 2)]);
+    assert.deepEqual(editor.values(), ['Inserted slide']);
+    assert.equal(editor.byId('save-status').textContent, 'Reload required');
+    assert.equal(editor.byId('slide-actions').disabled, true);
+});
+
+test('Slides renders spanned native table cells and posts logical cell and axis addresses', async t => {
+    const data = revision('v1');
+    const cell = (column, text, extra) => ({ column, rowSpan: 1, colSpan: 1, text,
+        fill: '#123456', border: '#AABBCC', ...extra });
+    data.deck.slides[0].shapes.push({
+        ...shape([]), id: 8, table: { canEdit: true, columns: [22, 38], rows: [
+            { height: 10, cells: [cell(0, 'Merged', { rowSpan: 2 }), cell(1, 'Upper')] },
+            { height: 18, cells: [cell(1, 'Lower')] },
+        ] },
+    });
+    const resized = structuredClone(data);
+    resized.version = 'v3';
+    resized.csrfToken = 'token-v3';
+    resized.deck.slides[0].shapes[1].table.rows[1].height = 25;
+    const editor = await openEditor(t, [data, { ...data, version: 'v2', csrfToken: 'token-v2' }, resized]);
+    const canvas = editor.byId('canvas');
+    const cells = canvas.querySelectorAll('td');
+    assert.equal(cells.length, 3);
+    assert.equal(cells[0].rowSpan, 2);
+    assert.equal(cells[0].style.backgroundColor, 'rgb(18, 52, 86)');
+    assert.equal(cells[2].dataset.column, '1');
+    cells[0].click();
+    assert.equal(canvas.querySelectorAll('.object-handle').length, 1);
+    editor.controlValue('table-actions', 'rowAfter');
+    await setImmediate();
+    canvas.querySelector('td[data-row="1"]').click();
+    editor.controlValue('table-height', '25');
+    await setImmediate();
+    assert.deepEqual(editor.requests, [get, postEdit('v1', 'tableInsertRow', 0, { shape: 8, row: 2 }),
+        postEdit('v2', 'tableRowHeight', 0, { shape: 8, row: 1, height: 25 })]);
+    assert.equal(editor.byId('table-position').textContent, 'Row 2, column 2');
+});
+
+test('Slides edits cells of a nested table while hiding unavailable object commands', async t => {
+    const data = groupedRevision('v1');
+    const grouped = data.deck.slides[0].shapes[0];
+    grouped.paragraphs = [];
+    grouped.table = { canEdit: true, columns: [50], rows: [
+        { height: 25, cells: [{ column: 0, rowSpan: 1, colSpan: 1, text: 'Before' }] },
+    ] };
+    const locked = structuredClone(grouped);
+    locked.id = 13;
+    locked.table.canEdit = false;
+    data.deck.slides[0].shapes.push(locked);
+    const editor = await openEditor(t, [data, { ...data, version: 'v2', csrfToken: 'token-v2' }]);
+    const canvas = editor.byId('canvas');
+    assert.equal(canvas.querySelectorAll('.grouped td').length, 2);
+    const cell = canvas.querySelector('.grouped td[data-row]');
+    assert.equal(canvas.querySelectorAll('.grouped td[data-row]').length, 1);
+    cell.click();
+    assert.equal(editor.byId('table-tools').hidden, false);
+    assert.equal(editor.byId('object-actions').disabled, true);
+    assert.equal(canvas.querySelectorAll('.object-handle').length, 0);
+    editor.controlValue('table-width', '60');
+    await setImmediate();
+    assert.deepEqual(editor.requests, [get, postEdit('v1', 'tableColumnWidth', 0, { shape: 12, column: 0, width: 60 })]);
+    assert.equal(editor.byId('table-position').textContent, 'Row 1, column 1');
+    assert.equal(canvas.querySelector('td[data-cell-selected]').dataset.row, '0');
+});
+
+test('Slides renders table heading styles, bands and direct overrides', async t => {
+    const data = revision('v1');
+    const cell = (text, fill, extra) => ({ column: 0, rowSpan: 1, colSpan: 1, text, fill, ...extra });
+    data.deck.slides[0].shapes.push({
+        ...shape([]), id: 8, table: { canEdit: true, columns: [50], rows: [
+            { height: 15, cells: [cell('Plain\nHeading', '#204060', {
+                textColor: '#faf1e8', bold: true, borderColors: ['#345678', '#00000000', '#faf1e8', '#faf1e8'],
+                textRuns: [{ start: 0, length: 5, bold: false, color: '#010203' }],
+            })] },
+            { height: 15, cells: [cell('Body', '#a6b3bf', { textColor: '#172635' })] },
+            { height: 15, cells: [cell('Clear', '#00000000')] },
+        ] },
+    });
+    const editor = await openEditor(t, [data]);
+    const [header, band, clear] = editor.byId('canvas').querySelectorAll('td');
+    assert.equal(header.style.backgroundColor, 'rgb(32, 64, 96)');
+    assert.equal(header.style.borderLeftColor, 'rgb(52, 86, 120)');
+    assert.equal(header.style.borderRightColor, 'rgba(0, 0, 0, 0)');
+    assert.equal(header.firstChild.style.color, 'rgb(250, 241, 232)');
+    assert.equal(header.firstChild.style.fontWeight, '700');
+    const override = header.querySelector('span');
+    assert.equal(override.textContent, 'Plain');
+    assert.equal(override.style.color, 'rgb(1, 2, 3)');
+    assert.equal(override.style.fontWeight, '400');
+    assert.equal(header.textContent, 'Plain\nHeading');
+    assert.equal(band.style.backgroundColor, 'rgb(166, 179, 191)');
+    assert.equal(clear.style.backgroundColor, 'rgba(0, 0, 0, 0)');
+    assert.equal(editor.byId('unsupported').hidden, true);
+});
+
+test('Slides sends applicable shape fields and raw picture data through the same revision path', async t => {
+    const drawn = revision('v2');
+    const pictured = revision('v3');
+    const inserted = { ...shape(['Callout']), id: 9 };
+    drawn.deck.slides[0].shapes.push(inserted);
+    pictured.deck.slides[0].shapes.push(inserted, { ...shape([]), id: 10, drawing: { image: 0 } });
+    const picture = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jPscAAAAASUVORK5CYII=';
+    pictured.deck.images = ['data:image/png;base64,' + picture];
+    const editor = await openEditor(t, [revision('v1'), drawn, pictured]);
+    editor.byId('insert-shape').click();
+    editor.controlValue('shape-type', 'ellipse');
+    editor.byId('shape-text').value = 'Callout';
+    editor.byId('shape-fill').value = '#123abc';
+    editor.byId('shape-dialog').querySelector('[value="apply"]').click();
+    await setImmediate();
+    assert.equal(editor.byId('shape-dialog').open, false);
+    assert.equal(editor.document.querySelector('#canvas [data-selected]').getAttribute('aria-label'), 'Shape 2');
+
+    const window = editor.document.defaultView;
+    editor.byId('insert-image').click();
+    const input = editor.byId('image-file');
+    Object.defineProperty(input, 'files', {
+        value: [new window.File([Buffer.from(picture, 'base64')], 'picture.png', { type: 'image/png' })],
+    });
+    input.dispatchEvent(new window.Event('change', { bubbles: true }));
+    for (let i = 0; i < 8 && editor.requests.length < 3; i++) await setImmediate();
+    await setImmediate();
+
+    assert.deepEqual(editor.requests, [get,
+        postEdit('v1', 'insertShape', 0, { type: 'ellipse', text: 'Callout', color: '#123ABC' }),
+        postEdit('v2', 'insertImage', 0, { data: picture })]);
+    assert.equal(editor.byId('canvas').querySelector('[data-selected] img').src, pictured.deck.images[0]);
 });
 
 test('Slides skips the fresh read when the original view has no merge scope', async t => {

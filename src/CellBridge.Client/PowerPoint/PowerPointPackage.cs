@@ -1,7 +1,5 @@
 using System.Globalization;
-using System.IO.Compression;
 using System.Xml.Linq;
-using CellBridge.Client.Excel;
 
 namespace CellBridge.Client.PowerPoint;
 
@@ -18,11 +16,9 @@ internal sealed partial class PowerPointPackage : IDisposable
     private const string PowerPointContentType = "application/vnd.openxmlformats-officedocument.presentationml.";
     internal const int MaxTextCharacters = 1_000_000;
 
-    private static readonly ExcelWorkbookLimits Limits = new();
-    private readonly ExcelMemoryBudget _budget = new(Limits.MaxSessionBytes);
-    private readonly RawExcelZip _zip;
-    private readonly ZipArchive _entries;
-    private readonly Dictionary<string, ZipArchiveEntry> _entriesByName;
+    private static readonly OfficePackageLimits Limits = new();
+    private readonly PackageMemoryBudget _budget = new(Limits.MaxSessionBytes);
+    private readonly RawOfficeZip _zip;
     private readonly Dictionary<string, XDocument> _loaded = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, XDocument> _changed = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _removed = new(StringComparer.OrdinalIgnoreCase);
@@ -37,11 +33,9 @@ internal sealed partial class PowerPointPackage : IDisposable
     internal PowerPointPackage(byte[] bytes)
     {
         CheckSize(bytes);
-        _zip = new RawExcelZip(bytes, Limits.MaxExpandedBytes, _budget);
+        _zip = new RawOfficeZip(bytes, Limits.MaxExpandedBytes, _budget);
         try
         {
-            _entries = new ZipArchive(new MemoryStream(bytes, writable: false));
-            _entriesByName = _entries.Entries.ToDictionary(entry => entry.FullName, StringComparer.OrdinalIgnoreCase);
             PresentationPart = FindRelatedPart("", "officeDocument")
                 ?? throw new InvalidDataException("The package has no presentation relationship.");
             _presentationRelationships = RelationshipsPath(PresentationPart);
@@ -58,7 +52,6 @@ internal sealed partial class PowerPointPackage : IDisposable
         }
         catch
         {
-            _entries?.Dispose();
             _zip.Dispose();
             throw;
         }
@@ -67,12 +60,15 @@ internal sealed partial class PowerPointPackage : IDisposable
     internal string PresentationPart { get; }
     internal bool HasChanges => _changed.Count != 0 || _removed.Count != 0;
 
-    internal static void CheckSize(byte[] bytes) => CheckSize(bytes.LongLength);
+    private const string SizeError = "The presentation exceeds the package size limit.";
 
-    internal static void CheckSize(long length)
+    internal static byte[] ReadBytes(Stream input, CancellationToken cancellationToken) =>
+        BrowserPackageInput.Read(input, Limits.MaxPackageBytes, SizeError, cancellationToken).Bytes;
+
+    internal static void CheckSize(byte[] bytes)
     {
-        if (length > Limits.MaxPackageBytes)
-            throw new InvalidDataException("The presentation exceeds the package size limit.");
+        if (bytes.LongLength > Limits.MaxPackageBytes)
+            throw new InvalidDataException(SizeError);
     }
 
     internal bool IsReadOnly()
@@ -311,9 +307,8 @@ internal sealed partial class PowerPointPackage : IDisposable
     private string ExistingTarget(string source, XElement relationship)
     {
         var target = ResolveTarget(source, relationship);
-        if (!_entriesByName.TryGetValue(target, out var entry))
-            throw new InvalidDataException($"The presentation is missing '{target}'.");
-        return entry.FullName;
+        return _zip.FindPartPath(target)
+            ?? throw new InvalidDataException($"The presentation is missing '{target}'.");
     }
 
     private static string ResolveTarget(string source, XElement relationship)
@@ -341,9 +336,5 @@ internal sealed partial class PowerPointPackage : IDisposable
         uint.TryParse(Required(element, name), NumberStyles.None, CultureInfo.InvariantCulture, out var id)
         ? id : throw new InvalidDataException($"The '{element.Name.LocalName}' element has an invalid ID.");
 
-    public void Dispose()
-    {
-        _entries.Dispose();
-        _zip.Dispose();
-    }
+    public void Dispose() => _zip.Dispose();
 }

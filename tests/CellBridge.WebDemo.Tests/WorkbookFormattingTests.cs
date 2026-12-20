@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text.Json;
 using System.Xml.Linq;
 using DocumentFormat.OpenXml;
@@ -8,7 +9,7 @@ using Drawing = DocumentFormat.OpenXml.Drawing;
 
 namespace CellBridge.WebDemo.Tests;
 
-public sealed class WorkbookFormattingTests
+public sealed class WorkbookFormattingTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     [Fact]
     public void ReadsImportedStylesAndDateSystem()
@@ -34,6 +35,61 @@ public sealed class WorkbookFormattingTests
         Assert.Equal("#008000", format.GetProperty("color").GetString());
         Assert.False(format.TryGetProperty("bold", out _));
         Assert.False(format.TryGetProperty("fillFingerprint", out _));
+    }
+
+    [Fact]
+    public void SharesDenseCellFormatsAndKeepsSparseCellJson()
+    {
+        using var source = ImportedWorkbook();
+        var sheet = Assert.Single(BrowserWorkbook.Read(source));
+        var first = CellAt(sheet, "A1");
+        var second = CellAt(sheet, "M1");
+        var third = CellAt(sheet, "J1");
+        var unstyled = CellAt(sheet, "A5");
+        var sparse = sheet with { Cells = [first, second, third, unstyled] };
+        var options = JsonSerializerOptions.Web;
+        var sparseBefore = JsonSerializer.SerializeToUtf8Bytes(sparse, options);
+        var sparseAfter = JsonSerializer.SerializeToUtf8Bytes(BrowserWorkbookSheetResponse.Create(sparse), options);
+        Assert.Equal(sparseBefore, sparseAfter);
+
+        var styles = new[] { first, second, third };
+        var columns = Enumerable.Range('A', 26).Select(code => ((char)code).ToString()).ToArray();
+        columns = [.. columns, .. columns.Select(column => "A" + column)];
+        var dense = sheet with
+        {
+            Cells = Enumerable.Range(0, 500 * 52).Select(index => styles[index % styles.Length] with
+            {
+                Address = columns[index % 52] + (index / 52 + 1)
+            }).ToArray()
+        };
+        var denseBefore = JsonSerializer.SerializeToUtf8Bytes(dense, options);
+        var denseAfter = JsonSerializer.SerializeToUtf8Bytes(BrowserWorkbookSheetResponse.Create(dense), options);
+        Assert.True(denseAfter.Length < denseBefore.Length * 0.75);
+        output.WriteLine($"Dense JSON {denseBefore.Length:N0} -> {denseAfter.Length:N0} bytes");
+        output.WriteLine($"Dense gzip {GzipLength(denseBefore):N0} -> {GzipLength(denseAfter):N0} bytes");
+        output.WriteLine($"Sparse JSON {sparseBefore.Length:N0} -> {sparseAfter.Length:N0} bytes");
+
+        using var json = JsonDocument.Parse(denseAfter);
+        var table = json.RootElement.GetProperty("cellFormats");
+        Assert.Equal(styles.Select(cell => cell.Format), table.Deserialize<BrowserCellFormat[]>(options));
+        var cells = json.RootElement.GetProperty("cells");
+        Assert.Equal(dense.Cells.Length, cells.GetArrayLength());
+        var index = 0;
+        foreach (var cell in cells.EnumerateArray())
+        {
+            Assert.Equal(index % styles.Length, cell.GetProperty("format").GetInt32());
+            Assert.Equal(dense.Cells[index].AppearanceId,
+                cell.TryGetProperty("appearanceId", out var appearance) ? appearance.GetUInt32() : (uint?)null);
+            index++;
+        }
+
+        static long GzipLength(byte[] bytes)
+        {
+            using var compressed = new MemoryStream();
+            using (var gzip = new GZipStream(compressed, CompressionLevel.Fastest, leaveOpen: true))
+                gzip.Write(bytes);
+            return compressed.Length;
+        }
     }
 
     [Fact]

@@ -323,7 +323,7 @@ internal static partial class WordEditingPackage
             }
         }
 
-        private void ReplaceRunText(XElement result, XElement properties, string text)
+        private void ReplaceRunText(XElement result, XElement? properties, string text)
         {
             var offset = 0;
             var start = 0;

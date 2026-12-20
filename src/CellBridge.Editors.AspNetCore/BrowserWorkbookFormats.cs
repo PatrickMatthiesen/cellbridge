@@ -20,6 +20,11 @@ internal sealed record BrowserCellFormat(
         NumberFormatId is null && FillId is null && FillFingerprint is null;
 }
 
+internal sealed record BrowserCellAppearance(
+    string? FontName = null, double? FontSize = null, bool Underline = false, bool Strike = false,
+    string? Horizontal = null, string? Vertical = null, bool Wrap = false, int Indent = 0,
+    string? Top = null, string? Right = null, string? Bottom = null, string? Left = null, string? NumberCode = null);
+
 internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
 {
     private const string CurrencyCode = """[$$-409]#,##0.00""";
@@ -45,6 +50,7 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
 
     private readonly ExcelPackage _workbook = workbook;
     private readonly Dictionary<uint, BrowserCellFormat?> _read = [];
+    private readonly Dictionary<uint, BrowserCellAppearance?> _appearance = [];
     private readonly Dictionary<uint, string> _fillFingerprints = [];
     private readonly Dictionary<(uint Style, BrowserCellFormat Format), uint> _patches = [];
     private readonly Dictionary<string, uint> _outputNumberFormatIds = new(StringComparer.Ordinal);
@@ -119,6 +125,61 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
         var result = format.IsEmpty ? null : format;
         _read.Add(style, result);
         return result;
+    }
+
+    internal BrowserCellAppearance? ReadAppearance(uint style)
+    {
+        if (_appearance.TryGetValue(style, out var cached))
+            return cached;
+
+        var font = Existing.Font(style);
+        var name = (string?)font?.Element(S + "name")?.Attribute("val");
+        var points = (double?)font?.Element(S + "sz")?.Attribute("val");
+        var underline = font?.Element(S + "u") is { } line && (string?)line.Attribute("val") != "none";
+        var alignment = Existing.Alignment(style);
+        var horizontal = (string?)alignment?.Attribute("horizontal");
+        var vertical = (string?)alignment?.Attribute("vertical");
+        var border = Existing.Border(style);
+        var numberId = Existing.NumberFormatId(style);
+        var numberCode = Existing.NumberFormatCode(numberId) ?? (numberId switch
+        {
+            1 => "0",
+            3 => "#,##0",
+            9 => "0%",
+            _ => null
+        });
+        var result = new BrowserCellAppearance(
+            name is { Length: > 0 and <= 128 } ? name : null,
+            points is >= 1 and <= 409 ? points : null,
+            underline, FontFlag(font, "strike"),
+            horizontal switch { "left" or "right" or "center" or "justify" => horizontal, "centerContinuous" => "center", _ => null },
+            vertical is "top" or "center" or "bottom" ? vertical : null,
+            IsTrue(alignment?.Attribute("wrapText")),
+            Math.Clamp((int?)alignment?.Attribute("indent") ?? 0, 0, 250),
+            ReadBorder(border, "top"), ReadBorder(border, "right"), ReadBorder(border, "bottom"), ReadBorder(border, "left"),
+            ReadNumberFormat(numberId) == "custom" && numberCode is { Length: <= 64 } ? numberCode : null);
+        _workbook.Charge(256 + ((result.FontName?.Length ?? 0) + (result.NumberCode?.Length ?? 0)) * 2L);
+        if (result == new BrowserCellAppearance())
+            result = null;
+        _appearance.Add(style, result);
+        return result;
+    }
+
+    private string? ReadBorder(XElement? borders, string name)
+    {
+        var border = borders?.Element(S + name);
+        var stroke = (string?)border?.Attribute("style") switch
+        {
+            "hair" or "thin" => "1px solid",
+            "medium" => "2px solid",
+            "thick" => "3px solid",
+            "double" => "3px double",
+            "dotted" => "1px dotted",
+            "dashed" or "dashDot" or "dashDotDot" => "1px dashed",
+            "mediumDashed" or "mediumDashDot" or "mediumDashDotDot" or "slantDashDot" => "2px dashed",
+            _ => null
+        };
+        return stroke is null ? null : stroke + " " + (ReadColor(border?.Element(S + "color")) ?? "#000000");
     }
 
     private string ReadFillFingerprint(uint id, XElement fill)
@@ -431,11 +492,32 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
         }
     }
 
-    private string? ReadColor(XElement? color)
+    internal string? ReadColor(XElement? color)
     {
         if (color is null || ResolveColor(color) is not { } rgb)
             return null;
         return "#" + Tint(rgb, (string?)color.Attribute("tint"));
+    }
+
+    internal BrowserTableThemeColors? ReadTableThemeColors(string? style)
+    {
+        var (accent, defaultRgb) = style switch
+        {
+            "TableStyleMedium2" or "TableStyleMedium9" => (4, "156082"),
+            "TableStyleMedium4" => (6, "196B24"),
+            _ => (-1, ""),
+        };
+        if (accent < 0)
+            return null;
+
+        _themeColors ??= ReadThemeColors();
+        if (_themeColors[accent].Rgb is not { } rgb || rgb == defaultRgb)
+            return null;
+
+        var light = "#" + Tint(rgb, "0.8");
+        return style == "TableStyleMedium9"
+            ? new("#" + rgb, "#" + Tint(rgb, "0.6"), light)
+            : new("#" + rgb, light);
     }
 
     private string? ResolveColor(XElement color, Span<bool> themeReferences = default, Span<bool> indexedReferences = default)

@@ -256,6 +256,40 @@ environment variables override the file. These inputs do not select resources.
 Never stop another worktree's AppHost. Finish an active capture with
 `tools/capture/stop.py` before stopping its AppHost.
 
+### Chromium editor authoring tests
+
+The opt-in runner opens the real WebDemo library in headless Chromium and tests
+Word, Excel and Slides. It starts an isolated Aspire session with disposable
+PostgreSQL and generates a local test account. It is outside `CellBridge.slnx`.
+
+Install .NET 11, Docker, the Aspire CLI compatible with the pinned packages, and
+PowerShell to run the Playwright installer. Start Docker and make sure a local
+ASP.NET Core HTTPS development certificate exists (`dotnet dev-certs https`).
+From the repository root, build the runner and install Chromium:
+
+```sh
+dotnet build tests/CellBridge.Editor.BrowserTests
+pwsh tests/CellBridge.Editor.BrowserTests/bin/Debug/net11.0/playwright.ps1 install chromium
+dotnet run --project tests/CellBridge.Editor.BrowserTests
+```
+
+On Linux, use `install --with-deps chromium` if Chromium's system libraries are
+missing. Append `-- word`, `-- excel` or `-- slides` to run a single editor.
+Each editor has a blank document test and a test with an existing file.
+The existing files contain a nested Word table, an Excel table with formulas
+and frozen panes, and a grouped PowerPoint table in a deck with sections.
+Each run writes desktop and 390-pixel screenshots and the downloaded Office files
+under `artifacts/browser-editors/authoring/`. The runner checks each file with
+Open XML validation and assertions for the edits made in Chromium.
+
+For manual checks with the same disposable setup, run
+`dotnet run --project tests/CellBridge.Editor.BrowserTests -- --serve`.
+Open the printed HTTPS URL and sign in with the generated account. The library
+includes the three existing files under names that start with
+`browser-authoring-advanced-`. Trust the development certificate for
+your browser if needed. Press Ctrl+C to stop the
+site and remove its database. This mode does not require the Chromium install.
+
 ### Manual browser formatting checks
 
 Start the development AppHost as above and sign in to WebDemo at `/library`.

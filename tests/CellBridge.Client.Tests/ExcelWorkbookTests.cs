@@ -178,6 +178,23 @@ public sealed class ExcelWorkbookTests
     }
 
     [Fact]
+    public void EditsKeepImplicitCoordinatesAndUpdateDimension()
+    {
+        var original = Workbook("<row r='2'><c r='B2'><v>1</v></c><c><v>2</v></c></row>" +
+            "<row><c><v>3</v></c></row>", beforeData: "<dimension ref='A2:C3'/>");
+
+        var edited = Edit(original, new ExcelCellEdit("B2", ExcelCellValue.Blank),
+            new ExcelCellEdit("D2", ExcelCellValue.Number(4)), new ExcelCellEdit("A1", ExcelCellValue.Number(5)));
+        var root = Part(edited, "xl/worksheets/sheet1.xml").Root!;
+
+        Assert.Equal("A1:D3", (string?)root.Element(S + "dimension")?.Attribute("ref"));
+        Assert.Equal(["1", "2", "3"], root.Descendants(S + "row").Select(row => (string?)row.Attribute("r")));
+        Assert.Equal(["A1", "C2", "D2", "A3"], root.Descendants(S + "c").Select(cell => (string?)cell.Attribute("r")));
+        Assert.Equal(ExcelCellValue.Number(2), Assert.Single(ExcelWorkbook.ReadRange(edited, 4, "C2")).Value);
+        Validate(edited);
+    }
+
+    [Fact]
     public void MergesDisjointCellsAndReportsAnOverlapWithOriginalValues()
     {
         var original = Workbook("<row r='1'><c r='A1'><v>1</v></c><c r='B1'><v>2</v></c></row>");
@@ -1310,7 +1327,7 @@ public sealed class ExcelWorkbookTests
 
         var beyondLimit = Workbook("", afterData: nesting + "<x/>" + closing);
         var error = Assert.Throws<InvalidDataException>(() => ExcelWorkbook.ReadRange(beyondLimit, 4, "A1"));
-        Assert.Equal("The workbook XML exceeds the nesting limit.", error.Message);
+        Assert.Equal("The package XML exceeds the nesting limit.", error.Message);
     }
 
     [Fact]
@@ -1325,7 +1342,7 @@ public sealed class ExcelWorkbookTests
 
         var error = Assert.Throws<InvalidDataException>(() =>
             ExcelWorkbook.ReadRange(Workbook("", afterData: denseXml), 4, "A1", limits: limits));
-        Assert.Equal("The workbook exceeds the Excel session memory budget.", error.Message);
+        Assert.Equal("The package exceeds the session memory budget.", error.Message);
     }
 
     [Fact]

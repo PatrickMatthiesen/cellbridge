@@ -13,22 +13,13 @@ internal static class ExcelDocumentPackage
 
         limits ??= new ExcelWorkbookLimits();
         limits.Validate();
-        using var buffer = new MemoryStream();
-        Span<byte> chunk = stackalloc byte[8192];
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var read = input.Read(chunk);
-            if (read == 0)
-                break;
-            if (buffer.Length + read > Math.Min(limits.MaxPackageBytes, limits.MaxSessionBytes / 2))
-                return (Unsupported("The workbook exceeds the Excel package size limit.", version), null);
-            buffer.Write(chunk[..read]);
-        }
+        var maxBytes = Math.Min(limits.MaxPackageBytes, limits.MaxSessionBytes / 2);
+        if (BrowserPackageInput.TryRead(input, maxBytes, cancellationToken) is not { } package)
+            return (Unsupported("The workbook exceeds the Excel package size limit.", version), null);
 
-        var (result, updated) = Execute(buffer.ToArray(), command, version, canEdit, limits, limits.MaxCellsPerOperation,
-            cancellationToken, buffer.Capacity);
-        return (result, updated is null ? null : new MemoryStream(updated, writable: false));
+        var (result, updated) = Execute(package.Bytes, command, version, canEdit, limits, limits.MaxCellsPerOperation,
+            cancellationToken, package.BufferCapacity);
+        return (result, updated is null ? null : BrowserPackageInput.CreateOwnedStream(updated));
     }
 
     internal static (ExcelDocumentResult Result, byte[]? UpdatedPackage) Execute(byte[] input,
@@ -41,7 +32,7 @@ internal static class ExcelDocumentPackage
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var budget = new ExcelMemoryBudget(limits.MaxSessionBytes);
+            var budget = new PackageMemoryBudget(limits.MaxSessionBytes);
             budget.Charge(input.LongLength + inputBufferCapacity);
             using var workbook = new ExcelPackage(input, limits, budget, requireStandardWorkbook: true);
             var sheets = workbook.Worksheets();
@@ -92,7 +83,7 @@ internal static class ExcelDocumentPackage
     }
 
     private static byte[]? Apply(ExcelPackage workbook, IEnumerable<(uint SheetId, IEnumerable<ExcelCellEdit> Edits)> groups,
-        ExcelWorkbookLimits limits, ExcelMemoryBudget budget, CancellationToken cancellationToken)
+        ExcelWorkbookLimits limits, PackageMemoryBudget budget, CancellationToken cancellationToken)
     {
         var targets = new Dictionary<uint, (ExcelWorksheet Sheet, Dictionary<CellAddress, ExcelCellValue> Edits)>();
         var remaining = limits.MaxCellsPerOperation;

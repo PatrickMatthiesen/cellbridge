@@ -101,6 +101,12 @@ public sealed class StandaloneEditorTests
             Assert.True(engine.Success, "Word must import its embedded engine by a relative URL.");
             var engineScript = await ReadJavaScriptAsync(owner, new Uri(scriptUrl, engine.Groups[1].Value));
             Assert.Contains("export", engineScript);
+            foreach (var module in new[] { "word-layout.js", "word-tables.js", "word-charts.js" })
+                await ReadJavaScriptAsync(owner, new Uri(scriptUrl, module));
+        }
+        else if (route == "workbooks")
+        {
+            await ReadJavaScriptAsync(owner, AssetUrl(owner, html, "workbook-charts.js"));
         }
 
         await AssertStatusAsync(owner, new Uri(scriptUrl, "unknown-editor-asset.js").PathAndQuery, HttpStatusCode.NotFound);

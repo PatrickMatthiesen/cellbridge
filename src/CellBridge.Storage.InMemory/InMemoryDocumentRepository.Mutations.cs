@@ -225,8 +225,8 @@ public sealed partial class InMemoryDocumentRepository
                     binding.NextSequence, publication.Receipt.ContentVersion, publication.Package!);
                 binding = binding with { NextSequence = checked(binding.NextSequence + 1) };
             }
-            var expiry = DocumentControlReducer.ExpireForPublication(current);
-            var expiryMetadata = expiry.Changed ? checked(ControlMetadataBytes(expiry.Current) - ControlMetadataBytes(current)) : 0;
+            var control = DocumentControlReducer.ApplyPublication(current, publication);
+            var controlMetadata = control.Changed ? checked(ControlMetadataBytes(control.Current) - ControlMetadataBytes(current)) : 0;
             IReadOnlyList<int> pruning = publication.Revision is null ? [] : PlanRevisionPruning(entry, cancellationToken);
             var prunedThrough = entry.Head.PrunedThroughRevision;
             long prunedBytes = 0;
@@ -236,12 +236,12 @@ public sealed partial class InMemoryDocumentRepository
                 prunedBytes = checked(prunedBytes + Bytes(expired));
                 prunedThrough = Math.Max(prunedThrough, expired.RevisionNumber);
             }
-            var metadataBytes = checked(PublicationMetadataDelta(entry, publication, delivery) + expiryMetadata - prunedBytes);
+            var metadataBytes = checked(PublicationMetadataDelta(entry, publication, delivery) + controlMetadata - prunedBytes);
             var charged = publication with { CounterChange = publication.CounterChange with { StoredBytes = metadataBytes } };
             var counters = DocumentPublicationRules.NextCounters(entry.Head.Counters with
                 { Revisions = checked(entry.Head.Counters.Revisions - pruning.Count) }, charged, newPhysicalBytes,
                 added.Length, added.Sum(p => p.Element.Payload.Length), delivery is null ? 0 : 1, delivery?.Package.Length ?? 0);
-            var next = expiry.Current.Head with
+            var next = control.Current.Head with
             {
                 StateVersion = checked(entry.Head.StateVersion + 1), Package = publication.Package ?? entry.Head.Package,
                 ContentVersion = fileChanged ? publication.Receipt.ContentVersion : entry.Head.ContentVersion,
@@ -256,11 +256,11 @@ public sealed partial class InMemoryDocumentRepository
             DocumentPublicationRules.CheckLimits(next, operationLimits);
             cancellationToken.ThrowIfCancellationRequested();
             foreach (var part in publication.Partitions) ApplyPartition(entry.Partitions[part.After.Kind], part);
-            if (expiry.Changed)
+            if (control.Changed)
             {
-                entry.Coordination = expiry.Current.Coordination;
-                entry.Editors = expiry.Current.Editors;
-                entry.Partitions[2].Head = expiry.Current.Partitions.Single(partition => partition.Kind == 2);
+                entry.Coordination = control.Current.Coordination;
+                entry.Editors = control.Current.Editors;
+                entry.Partitions[2].Head = control.Current.Partitions.Single(partition => partition.Kind == 2);
             }
             foreach (var reference in references)
             {

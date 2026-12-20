@@ -33,7 +33,7 @@ public static class ExcelWorkbook
     }
 
     internal static IReadOnlyList<ExcelCell> ReadRange(ExcelWorksheet sheet, string a1Range, int maxCells,
-        ExcelMemoryBudget budget, CancellationToken cancellationToken = default)
+        PackageMemoryBudget budget, CancellationToken cancellationToken = default)
     {
         var result = new List<ExcelCell>();
         foreach (var address in CellRange.Parse(a1Range).Enumerate(maxCells))
@@ -48,7 +48,7 @@ public static class ExcelWorkbook
 
     internal static (IReadOnlyList<ExcelWorkbookCellChange> Changes, bool Truncated) DiffValues(
         byte[] beforeBytes, byte[] afterBytes, int maxChanges, ExcelWorkbookLimits limits,
-        ExcelMemoryBudget budget, CancellationToken cancellationToken)
+        PackageMemoryBudget budget, CancellationToken cancellationToken)
     {
         using var before = new ExcelPackage(beforeBytes, limits, budget);
         using var after = new ExcelPackage(afterBytes, limits, budget);
@@ -109,7 +109,7 @@ public static class ExcelWorkbook
     }
 
     internal static ExcelSheetAddition AddSheet(byte[] bytes, string name, ExcelWorkbookLimits limits,
-        ExcelMemoryBudget budget)
+        PackageMemoryBudget budget)
     {
         using var workbook = new ExcelPackage(bytes, limits, budget);
         var sheetId = workbook.AddSheet(name);
@@ -118,7 +118,7 @@ public static class ExcelWorkbook
 
     internal static ExcelMergeResult MergeCells(byte[] baseBytes, byte[] currentBytes, bool sameRevision, uint sheetId,
         Dictionary<CellAddress, ExcelCellValue> changes, Dictionary<CellAddress, ExcelCellValue>? expected,
-        ExcelConflictPolicy policy, ExcelWorkbookLimits limits, ExcelMemoryBudget budget)
+        ExcelConflictPolicy policy, ExcelWorkbookLimits limits, PackageMemoryBudget budget)
     {
         if (!Enum.IsDefined(policy))
             throw new ArgumentOutOfRangeException(nameof(policy));
@@ -299,7 +299,7 @@ public static class ExcelWorkbook
     }
 
     internal static Dictionary<CellAddress, ExcelCellValue> ParseEdits(IEnumerable<ExcelCellEdit> edits, int maxCells,
-        ExcelMemoryBudget budget, bool validateValues = true)
+        PackageMemoryBudget budget, bool validateValues = true)
     {
         ArgumentNullException.ThrowIfNull(edits);
         var result = new Dictionary<CellAddress, ExcelCellValue>();
@@ -341,11 +341,11 @@ public static class ExcelWorkbook
         }
     }
 
-    private static (ExcelWorkbookLimits Limits, ExcelMemoryBudget Budget) Prepare(ExcelWorkbookLimits? limits, long bytes)
+    private static (ExcelWorkbookLimits Limits, PackageMemoryBudget Budget) Prepare(ExcelWorkbookLimits? limits, long bytes)
     {
         limits ??= new ExcelWorkbookLimits();
         limits.Validate();
-        var budget = new ExcelMemoryBudget(limits.MaxSessionBytes);
+        var budget = new PackageMemoryBudget(limits.MaxSessionBytes);
         budget.Charge(bytes);
         return (limits, budget);
     }

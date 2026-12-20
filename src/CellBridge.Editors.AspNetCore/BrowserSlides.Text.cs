@@ -14,46 +14,82 @@ internal static partial class BrowserSlides
             XElement? MasterStyle, bool IsTitle, XElement? FontReference);
         private readonly Dictionary<string, PlaceholderIndex> _placeholders = new(StringComparer.OrdinalIgnoreCase);
 
-        private bool TryReadShape(Slide slide, XElement shape, ref int remainingText, ref int remainingParagraphs,
-            out BrowserShape result, out bool incomplete)
+        private BrowserShape? ReadShape(Slide slide, XElement shape, ParagraphFingerprint? fingerprint, GroupFrame? parent,
+            ref int remainingText, ref int remainingParagraphs,
+            out bool incomplete)
         {
-            result = null!;
-            incomplete = false;
+            incomplete = true;
             var id = Id(ShapeProperties(shape));
-            if (id is 0 or > int.MaxValue || slide.AmbiguousIds.Contains(id) || IsHidden(shape) ||
-                shape.Element(P + "txBody") is not { } body)
-                return false;
-            var formatting = ShapeLayout(slide, shape);
+            if (id is 0 or > int.MaxValue || slide.AmbiguousIds.Contains(id))
+                return null;
+            if (shape.Name == P + "graphicFrame")
+                return ReadTableShape(slide, shape, (int)id, fingerprint is not null, parent,
+                    ref remainingText, ref remainingParagraphs, out incomplete);
+            if (shape.Name != P + "sp" && shape.Name != P + "pic" && shape.Name != P + "cxnSp")
+                return null;
+            var formatting = ShapeLayout(slide, shape, parent is not null);
             if (formatting.Bounds is not { } bounds)
-                return false;
-
-            var paragraphs = new List<BrowserSlideParagraph>();
-            BrowserSlideFormat? firstStyle = null;
-            var editableBody = CanEditBody(shape, body);
-            foreach (var paragraph in body.Elements(A + "p"))
+                return null;
+            var x = bounds.X;
+            var y = bounds.Y;
+            BrowserSlideMatrix? groupMatrix = null;
+            if (parent is { } group)
             {
-                var text = ParagraphText(paragraph);
-                remainingText -= text.Length;
-                if (--remainingParagraphs < 0 || remainingText < 0 || text.Length > MaxParagraphText)
+                if (ReadGroupedShapeTransform(formatting.Transform, bounds, group) is not { } world)
+                    return null;
+                (x, y) = (world.X, world.Y);
+                groupMatrix = world.Matrix;
+            }
+
+            incomplete = false;
+            var paragraphs = fingerprint is null ? null : new List<BrowserSlideParagraph>();
+            BrowserSlideFormat? firstStyle = null;
+            var body = shape.Name == P + "sp" ? shape.Element(P + "txBody") : null;
+            if (body is not null && !HasTextContent(shape, body))
+                body = null;
+            var editableBody = paragraphs is not null && body is not null && parent?.Locked != true && CanEditBody(shape, body);
+            foreach (var paragraph in body?.Elements(A + "p") ?? [])
+            {
+                var text = paragraphs is null ? null : new StringBuilder();
+                remainingText -= ReadParagraphText(paragraph, text);
+                if (--remainingParagraphs < 0 || remainingText < 0)
                     throw new InvalidDataException("The presentation exceeds the browser's text limit.");
+                var (format, digest, mixedProperties, typeface) = ReadParagraphFormat(slide, paragraph, body!, formatting, fingerprint);
+                if (paragraphs is null)
+                    continue;
                 var editable = editableBody && CanEditParagraph(paragraph);
-                var (format, fingerprint, mixedProperties) = ReadParagraphFormat(slide, paragraph, body, formatting);
                 firstStyle ??= format;
-                paragraphs.Add(new BrowserSlideParagraph(text, _locked || !editable, format,
-                    mixedProperties is null ? null : true, fingerprint, mixedProperties));
+                paragraphs.Add(new BrowserSlideParagraph(text!.ToString(), _locked || !editable, format,
+                    mixedProperties is null ? null : true, digest, mixedProperties, typeface));
                 incomplete |= !editable;
             }
-            if (firstStyle is null)
+            var drawing = ReadDrawing(slide, shape, formatting, fingerprint is not null, parent is not null,
+                body is not null && paragraphs is not null, out var textInsets, ref incomplete);
+            if (paragraphs is null)
+                return null;
+            if (firstStyle is null && drawing is null)
+            {
+                incomplete = true;
+                return null;
+            }
+
+            return new BrowserShape((int)id, x, y, bounds.Width, bounds.Height, firstStyle?.FontSize ?? 24,
+                firstStyle?.Bold ?? false, firstStyle?.Color, paragraphs.ToArray(),
+                parent is null ? BrowserPlaceholderRole(shape) : null,
+                drawing, body is null ? null : ReadTextBox(body, formatting, textInsets), groupMatrix, parent?.Path,
+                GroupTransform: parent is null || bounds.Width <= 0 || bounds.Height <= 0 ||
+                    !TryReadObjectLocks(shape, out var locks) ? null :
+                    GroupObjectTransform(parent, locks, isTable: false));
+        }
+
+        private bool CanEditShape(Slide slide, XElement shape)
+        {
+            if (IsHidden(shape) || !TryReadGroupParent(slide, shape, out var parent) || parent?.Locked == true)
                 return false;
 
-            incomplete |= Number(formatting.Transform, "rot") is not (null or 0) ||
-                IsOn((string?)formatting.Transform?.Attribute("flipH")) || IsOn((string?)formatting.Transform?.Attribute("flipV")) ||
-                shape.Element(P + "spPr")?.Elements().Any(element => element.Name == A + "custGeom" ||
-                    element.Name == A + "prstGeom" && (string?)element.Attribute("prst") != "rect" ||
-                    element.Name == A + "gradFill" || element.Name == A + "blipFill") == true;
-            result = new BrowserShape((int)id, bounds.X, bounds.Y, bounds.Width, bounds.Height, firstStyle.FontSize!.Value,
-                firstStyle.Bold!.Value, firstStyle.Color, paragraphs.ToArray(), BrowserPlaceholderRole(shape));
-            return true;
+            var formatting = ShapeLayout(slide, shape, parent is not null);
+            return formatting.Bounds is { } bounds &&
+                (parent is null || ReadGroupedShapeTransform(formatting.Transform, bounds, parent) is not null);
         }
 
         private bool IsHidden(XElement shape) => IsOn((string?)ShapeProperties(shape)?.Attribute("hidden"));
@@ -61,7 +97,7 @@ internal static partial class BrowserSlides
         private XElement? Placeholder(XElement shape) =>
             shape.Element(P + "nvSpPr")?.Element(P + "nvPr")?.Element(P + "ph");
 
-        private ShapeFormatting ShapeLayout(Slide slide, XElement shape)
+        private ShapeFormatting ShapeLayout(Slide slide, XElement shape, bool grouped)
         {
             var placeholder = Placeholder(shape);
             var type = (string?)placeholder?.Attribute("type") ?? "obj";
@@ -91,13 +127,18 @@ internal static partial class BrowserSlides
                 }));
             }
 
-            var directTransform = Transform(shape);
+            var directTransform = grouped ? OnlyElement(OnlyElement(shape, P + "spPr"), A + "xfrm") : Transform(shape);
             var layoutTransform = Transform(layoutShape);
             var masterTransform = Transform(masterShape);
             var title = PlaceholderType(type) == "title";
-            var bounds = ReadBounds(directTransform) ?? ReadBounds(layoutTransform) ?? ReadBounds(masterTransform) ??
-                (placeholder is null ? null : PlaceholderBounds(title));
-            return new ShapeFormatting(bounds, directTransform ?? layoutTransform ?? masterTransform, layoutShape, masterShape,
+            var isConnector = shape.Name == P + "cxnSp" ||
+                (string?)shape.Element(P + "spPr")?.Element(A + "prstGeom")?.Attribute("prst") == "line";
+            var bounds = ReadBounds(directTransform, isConnector);
+            if (!grouped)
+                bounds ??= ReadBounds(layoutTransform) ?? ReadBounds(masterTransform) ??
+                    (placeholder is null ? null : PlaceholderBounds(title));
+            var transform = grouped ? directTransform : directTransform ?? layoutTransform ?? masterTransform;
+            return new ShapeFormatting(bounds, transform, layoutShape, masterShape,
                 masterStyle, title, FontReference(shape) ?? FontReference(layoutShape) ?? FontReference(masterShape));
         }
 
@@ -126,12 +167,13 @@ internal static partial class BrowserSlides
 
         private XElement? Transform(XElement? shape) => shape?.Element(P + "spPr")?.Element(A + "xfrm");
 
-        private Bounds? ReadBounds(XElement? transform)
+        private Bounds? ReadBounds(XElement? transform, bool isConnector = false)
         {
-            var offset = transform?.Element(A + "off");
-            var extent = transform?.Element(A + "ext");
+            var offset = OnlyElement(transform, A + "off");
+            var extent = OnlyElement(transform, A + "ext");
             return Number(offset, "x") is { } x && Number(offset, "y") is { } y &&
-                Number(extent, "cx") is > 0 and { } width && Number(extent, "cy") is > 0 and { } height
+                Number(extent, "cx") is >= 0 and { } width && Number(extent, "cy") is >= 0 and { } height &&
+                (isConnector ? width > 0 || height > 0 : width > 0 && height > 0)
                 ? new Bounds(x / EmuPerPoint, y / EmuPerPoint, width / EmuPerPoint, height / EmuPerPoint)
                 : null;
         }
@@ -140,10 +182,19 @@ internal static partial class BrowserSlides
             ? new Bounds(_width * 0.075, _height * 0.10, _width * 0.85, _height * 0.18)
             : new Bounds(_width * 0.075, _height * 0.31, _width * 0.85, _height * 0.55);
 
-        private bool CanEditBody(XElement shape, XElement body) =>
-            shape.Elements(P + "txBody").Count() == 1 &&
-            !IsOn((string?)shape.Element(P + "nvSpPr")?.Element(P + "cNvSpPr")?.Element(A + "spLocks")?.Attribute("noTextEdit")) &&
-            body.Elements().All(element => element.Name == A + "bodyPr" || element.Name == A + "lstStyle" || element.Name == A + "p");
+        private bool HasTextContent(XElement shape, XElement body) =>
+            IsOn((string?)shape.Element(P + "nvSpPr")?.Element(P + "cNvSpPr")?.Attribute("txBox")) ||
+            Placeholder(shape) is not null ||
+            body.Elements(A + "p").Any(paragraph => paragraph.Elements().Any(element =>
+                element.Name != A + "pPr" && element.Name != A + "endParaRPr"));
+
+        private bool CanEditBody(XElement shape, XElement body)
+        {
+            var locks = shape.Element(P + "nvSpPr")?.Element(P + "cNvSpPr")?.Elements(A + "spLocks") ?? [];
+            return HasTextContent(shape, body) && shape.Elements(P + "txBody").Count() == 1 &&
+                !locks.Any(element => IsOn((string?)element.Attribute("noTextEdit")) || IsOn((string?)element.Attribute("noSelect"))) &&
+                body.Elements().All(element => element.Name == A + "bodyPr" || element.Name == A + "lstStyle" || element.Name == A + "p");
+        }
 
         private bool CanEditParagraph(XElement paragraph) =>
             paragraph.Elements().All(element => element.Name == A + "pPr" || element.Name == A + "endParaRPr" ||
@@ -155,16 +206,33 @@ internal static partial class BrowserSlides
         private string ParagraphText(XElement paragraph)
         {
             var text = new StringBuilder();
+            ReadParagraphText(paragraph, text);
+            return text.ToString();
+        }
+
+        private int ReadParagraphText(XElement paragraph, StringBuilder? text,
+            Action<XElement, int, int>? readRun = null)
+        {
+            var length = 0;
             foreach (var element in paragraph.Elements())
             {
                 if (element.Name == A + "r" || element.Name == A + "fld")
-                    text.Append(element.Element(A + "t")?.Value);
+                {
+                    var value = element.Element(A + "t")?.Value;
+                    if (value is { Length: > 0 })
+                        readRun?.Invoke(element, length, value.Length);
+                    length += value?.Length ?? 0;
+                    text?.Append(value);
+                }
                 else if (element.Name == A + "br")
-                    text.Append('\n');
-                if (text.Length > MaxParagraphText)
+                {
+                    length++;
+                    text?.Append('\n');
+                }
+                if (length > MaxParagraphText)
                     throw new InvalidDataException("The presentation exceeds the browser's paragraph size limit.");
             }
-            return text.ToString();
+            return length;
         }
 
         private bool ReplaceText(XElement paragraph, string text)

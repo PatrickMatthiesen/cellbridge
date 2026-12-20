@@ -41,13 +41,15 @@ public sealed partial class CellBridgeInProcessHost
             if (!schemaOwner && !editor) return;
 
             var head = current.Head;
+            var coauthor = current.Coordination.CoauthorClients.Any(member =>
+                Guid.TryParse(member, out var id) && id == clientId);
             var release = schemaOwner ? new FssHttpSubRequest
             {
-                Type = SubRequestType.Coauth,
+                Type = coauthor ? SubRequestType.Coauth : SubRequestType.SchemaLock,
                 SubRequestDataAttributes =
                 {
                     ["ClientID"] = client,
-                    ["CoauthRequestType"] = "ExitCoauthoring",
+                    [coauthor ? "CoauthRequestType" : "SchemaLockRequestType"] = coauthor ? "ExitCoauthoring" : "ReleaseLock",
                     ["SchemaLockID"] = CellBridgeDocumentSession.ExcelSchemaLockId,
                 },
             } : new FssHttpSubRequest

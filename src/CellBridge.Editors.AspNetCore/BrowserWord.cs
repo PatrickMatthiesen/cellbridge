@@ -20,7 +20,7 @@ internal static partial class BrowserWord
         new(paragraph.Source, paragraph.Style, paragraph.Align, Array.ConvertAll(paragraph.Runs, ToBrowser),
             paragraph.ReadOnly, paragraph.List, paragraph.Restriction switch
             {
-                WordProjectionRestriction.Table => "Open this document in Word to edit the table.",
+                WordProjectionRestriction.Table => "Select a table cell in Editing mode for available text and layout controls.",
                 WordProjectionRestriction.UnsupportedRevisions =>
                     "This paragraph contains tracked changes. Use any available review actions or open it in Word.",
                 WordProjectionRestriction.UnsupportedContent =>

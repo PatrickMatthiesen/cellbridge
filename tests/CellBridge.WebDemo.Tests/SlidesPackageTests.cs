@@ -16,6 +16,10 @@ public sealed class SlidesPackageTests
         var slide = Assert.Single(deck.Slides);
         Assert.True(slide.HasUnsupportedContent);
         var shape = Assert.Single(slide.Shapes, shape => shape.Id == SlidesTestDeck.TextShapeId);
+        var picture = Assert.Single(slide.Shapes, shape => shape.Id == 8);
+        Assert.Empty(picture.Paragraphs);
+        Assert.Equal(0, picture.Drawing?.Image);
+        Assert.Equal($"data:image/png;base64,{SlidesTestDeck.PixelBase64}", Assert.Single(deck.Images!));
         Assert.Collection(shape.Paragraphs,
             paragraph =>
             {
@@ -30,10 +34,160 @@ public sealed class SlidesPackageTests
 
         source.Position = 0;
         using var edited = BrowserSlides.Apply(source, [new(0, shape.Id, 0, "Updated title")]);
+        var savedSlide = Assert.Single(BrowserSlides.Read(edited).Slides);
+        Assert.Equal("Updated title", Assert.Single(savedSlide.Shapes, item => item.Id == shape.Id).Paragraphs[0].Text);
+        edited.Position = 0;
         using var document = PresentationDocument.Open(edited, isEditable: false);
         AssertValid(document);
         var editedSlide = Assert.Single(SlidesTestDeck.OrderedSlides(document));
         SlidesTestDeck.AssertOriginalSlide(editedSlide, "Updated title");
+    }
+
+    [Fact]
+    public void DirectSaveEnforcesTheAggregateTextLimitAfterEditing()
+    {
+        using var source = new MemoryStream();
+        source.Write(SlidesTestDeck.CreateWithContent());
+        source.Position = 0;
+        using (var document = PresentationDocument.Open(source, true))
+        {
+            var body = Assert.Single(SlidesTestDeck.OrderedSlides(document)).Slide!.Descendants<P.TextBody>().Single();
+            var text = new string('a', 32_767);
+            for (var index = 0; index < 64; index++)
+                body.Append(new A.Paragraph(new A.Run(new A.Text(text))));
+        }
+
+        source.Position = 0;
+        using var atLimit = BrowserSlides.Apply(source, [new(0, SlidesTestDeck.TextShapeId, 0, new string('b', 63))]);
+        Assert.Single(BrowserSlides.Read(atLimit).Slides);
+
+        source.Position = 0;
+        var error = Assert.Throws<InvalidDataException>(() =>
+            BrowserSlides.Apply(source, [new(0, SlidesTestDeck.TextShapeId, 0, new string('b', 64))]));
+        Assert.Equal("The presentation exceeds the browser's text limit.", error.Message);
+    }
+
+    [Theory]
+    [InlineData("shapes", "The presentation exceeds the browser's shape limit.")]
+    [InlineData("paragraphs", "The presentation exceeds the browser's text limit.")]
+    [InlineData("paragraph length", "The presentation exceeds the browser's paragraph size limit.")]
+    public void DirectSaveChecksLimitsOutsideTheEditedParagraph(string limit, string message)
+    {
+        using var source = new MemoryStream();
+        source.Write(SlidesTestDeck.CreateWithContent());
+        source.Position = 0;
+        using (var document = PresentationDocument.Open(source, true))
+        {
+            var tree = Assert.Single(SlidesTestDeck.OrderedSlides(document)).Slide!.CommonSlideData!.ShapeTree!;
+            var body = tree.Descendants<P.TextBody>().Single();
+            switch (limit)
+            {
+                case "shapes":
+                    for (var index = 0; index < 19_999; index++)
+                        tree.Append(new P.GraphicFrame());
+                    break;
+                case "paragraphs":
+                    for (var index = 0; index < 19_999; index++)
+                        body.Append(new A.Paragraph());
+                    break;
+                case "paragraph length":
+                    body.Append(new A.Paragraph(new A.Run(new A.Text(new string('a', 32_768)))));
+                    break;
+            }
+        }
+
+        source.Position = 0;
+        var error = Assert.Throws<InvalidDataException>(() =>
+            BrowserSlides.Apply(source, [new(0, SlidesTestDeck.TextShapeId, 0, "Updated title")]));
+        Assert.Equal(message, error.Message);
+    }
+
+    [Fact]
+    public void DirectSaveRejectsAnInvalidThemePart()
+    {
+        using var source = new MemoryStream();
+        source.Write(SlidesTestDeck.CreateWithContent());
+        source.Position = 0;
+        using (var document = PresentationDocument.Open(source, true))
+        {
+            var slide = Assert.Single(SlidesTestDeck.OrderedSlides(document));
+            var theme = slide.SlideLayoutPart!.SlideMasterPart!.ThemePart!;
+            using var invalid = new MemoryStream("<unexpected/>"u8.ToArray());
+            theme.FeedData(invalid);
+        }
+
+        source.Position = 0;
+        var error = Assert.Throws<InvalidDataException>(() =>
+            BrowserSlides.Apply(source, [new(0, SlidesTestDeck.TextShapeId, 0, "Updated title")]));
+        Assert.Equal("The presentation part has an unexpected XML root.", error.Message);
+    }
+
+    [Fact]
+    public void ProjectsSolidBackgroundAndDecorativeShapesInPackageOrder()
+    {
+        using var sample = new MemoryStream();
+        sample.Write(OfficeDocumentTemplates.CreatePowerPointPresentation());
+        sample.Position = 0;
+        using (var document = PresentationDocument.Open(sample, isEditable: true))
+        {
+            var slide = Assert.Single(SlidesTestDeck.OrderedSlides(document)).Slide!;
+            var common = slide.CommonSlideData!;
+            common.Background = new P.Background(new P.BackgroundProperties(
+                new A.SolidFill(new A.RgbColorModelHex { Val = "142955" })));
+            common.ShapeTree!.Append(new P.Shape("""
+                <p:sp xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                      xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                  <p:nvSpPr><p:cNvPr id="2" name="Marker"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+                  <p:spPr>
+                    <a:xfrm><a:off x="12700" y="25400"/><a:ext cx="38100" cy="50800"/></a:xfrm>
+                    <a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>
+                    <a:solidFill><a:srgbClr val="AABBCC"><a:alpha val="50000"/></a:srgbClr></a:solidFill>
+                    <a:ln><a:noFill/></a:ln>
+                  </p:spPr>
+                  <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr/></a:p></p:txBody>
+                </p:sp>
+                """), new P.ConnectionShape("""
+                <p:cxnSp xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                         xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                  <p:nvCxnSpPr><p:cNvPr id="3" name="Rule"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr>
+                  <p:spPr>
+                    <a:xfrm><a:off x="12700" y="25400"/><a:ext cx="38100" cy="0"/></a:xfrm>
+                    <a:prstGeom prst="line"><a:avLst/></a:prstGeom>
+                    <a:ln w="25400">
+                      <a:solidFill><a:srgbClr val="112233"/></a:solidFill>
+                      <a:custDash><a:ds d="300000" sp="200000"/></a:custDash>
+                    </a:ln>
+                  </p:spPr>
+                </p:cxnSp>
+                """));
+            slide.Save();
+        }
+
+        sample.Position = 0;
+        var projected = Assert.Single(BrowserSlides.Read(sample).Slides);
+        Assert.False(projected.HasUnsupportedContent);
+        Assert.Equal("#142955", projected.Background);
+        Assert.Collection(projected.Shapes,
+            marker =>
+            {
+                Assert.Equal(2, marker.Id);
+                Assert.Equal((1, 2, 3, 4), (marker.X, marker.Y, marker.Width, marker.Height));
+                Assert.Equal("ellipse", marker.Drawing?.Geometry);
+                Assert.Equal("#aabbcc80", marker.Drawing?.Fill);
+                Assert.Empty(marker.Paragraphs);
+            },
+            rule =>
+            {
+                Assert.Equal(3, rule.Id);
+                Assert.Equal(0, rule.Height);
+                Assert.Equal("line", rule.Drawing?.Geometry);
+                Assert.Equal("#112233", rule.Drawing?.Stroke);
+                Assert.Equal(2, rule.Drawing?.StrokeWidth);
+                Assert.Equal(new double[] { 3, 2 }, rule.Drawing?.CustomDash);
+                Assert.Empty(rule.Paragraphs);
+            });
+        sample.Position = 0;
+        Assert.Throws<InvalidDataException>(() => BrowserSlides.Apply(sample, [new(0, 2, 0, "Injected text")]));
     }
 
     [Fact]
@@ -118,8 +272,8 @@ internal static class SlidesTestDeck
 {
     internal const int TextShapeId = 7;
     private const string FieldId = "{413CD42E-A233-4328-AD0E-B35B6480FDAB}";
-    private static readonly byte[] Pixel = Convert.FromBase64String(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwTpsJAAICATNWh+JUAAAAAElFTkSuQmCC");
+    internal const string PixelBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwTpsJAAICATNWh+JUAAAAAElFTkSuQmCC";
+    private static readonly byte[] Pixel = Convert.FromBase64String(PixelBase64);
 
     internal static byte[] CreateWithContent()
     {

@@ -130,15 +130,11 @@ internal static partial class WordEditingPackage
         private bool HasInheritedNumbering(XElement? properties)
         {
             var id = AttributeValue(properties?.Element(W("pStyle"))) ?? _defaultStyleId;
-            for (var depth = 0; id is not null && _stylesById.TryGetValue(id, out var style); depth++)
-            {
-                if (depth == 32)
-                    return true;
-                var inherited = style.Element(W("pPr"));
-                if (inherited?.Element(W("numPr")) is not null)
-                    return !IsNumberingDisabled(inherited);
-                id = AttributeValue(style.Element(W("basedOn")));
-            }
+            var inheritance = ReadStyleInheritance(id);
+            if (inheritance?.HasNumbering is bool inherited)
+                return inherited;
+            if (inheritance?.Truncated == true)
+                return true;
 
             var defaults = _styles?.Root?.Element(W("docDefaults"))?.Element(W("pPrDefault"))?.Element(W("pPr"));
             return defaults?.Element(W("numPr")) is not null && !IsNumberingDisabled(defaults);

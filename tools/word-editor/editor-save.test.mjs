@@ -311,3 +311,33 @@ test('Word preserves an offline review draft until the user submits it online', 
     assert.equal(JSON.parse(editor.requests[0].body).review.text, 'Offline comment');
     assert.equal(document.getElementById('review-form').hidden, true);
 });
+
+test('Slides reuse a matching revision image array and accept a full fallback', async t => {
+    const data = structuredClone(slides);
+    const url = 'data:image/png;base64,AA==';
+    const firstDigest = 'A'.repeat(64);
+    const secondDigest = 'B'.repeat(64);
+    data.imageDigest = firstDigest;
+    data.deck.images = [url];
+    data.deck.slides[0].shapes.push({
+        id: 2, x: 50, y: 50, width: 50, height: 50, fontSize: 10,
+        drawing: { image: 0, rotation: 0 }, paragraphs: [],
+    });
+    const editor = await openEditor(t, 'Slides', data, attempt => {
+        const saved = structuredClone(data);
+        saved.version = 'saved-' + attempt;
+        saved.deck.slides[0].shapes[0].paragraphs[0].text = 'edit ' + attempt;
+        saved.imageDigest = attempt === 1 ? firstDigest : secondDigest;
+        saved.imagesReused = attempt !== 2;
+        if (saved.imagesReused) delete saved.deck.images;
+        return Response.json(saved);
+    });
+    for (const [index, digest] of [firstDigest, firstDigest, secondDigest].entries()) {
+        await editor.edit('edit ' + (index + 1));
+        editor.saveShortcut();
+        await setImmediate();
+        assert.equal(editor.status.textContent, 'Saved');
+        assert.equal(editor.requests[index].headers['X-CellBridge-Image-Digest'], digest);
+        assert.equal(editor.document.querySelector('#canvas img').getAttribute('src'), url);
+    }
+});
