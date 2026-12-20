@@ -172,14 +172,18 @@
         position.column >= anchor.column && position.column <= right);
     const anchorAt = position => mergeAt(position)?.anchor ?? position;
     const positionVisible = ({ row, column }) => heightOf(row) > 0 && widthOf(column) > 0;
-    const selectionEndVisible = () => end.exact ? positionVisible(end) : cellVisible(end);
-    const hasVisibleSelection = () => Boolean(currentSheet && cellVisible(active) && selectionEndVisible());
-    const bounds = () => ({
-        top: Math.min(active.row, end.row),
-        bottom: Math.max(active.row, end.row),
-        left: Math.min(active.column, end.column),
-        right: Math.max(active.column, end.column)
-    });
+    const selectionEndVisible = () => end.pasteOrigin ? positionVisible(end) : cellVisible(end);
+    const hasVisibleSelection = () => Boolean(currentSheet && cellVisible(active) && selectionEndVisible() &&
+        (!end.pasteOrigin || positionVisible(end.pasteOrigin)));
+    function bounds() {
+        const start = end.pasteOrigin ?? active;
+        return {
+            top: Math.min(start.row, end.row),
+            bottom: Math.max(start.row, end.row),
+            left: Math.min(start.column, end.column),
+            right: Math.max(start.column, end.column)
+        };
+    }
 
     function cellVisible(position, merge = mergeAt(position)) {
         const { row, column } = position;
@@ -198,7 +202,7 @@
     }
 
     function reconcileSelection() {
-        if (end.exact) {
+        if (end.pasteOrigin) {
             if (positionVisible(active) && hasVisibleSelection()) return;
             end = active;
         }
@@ -525,7 +529,7 @@
 
     function cellInRange(cell, row, column, { top, bottom, left, right, exact }) {
         if (row < top || row > bottom || column < left || column > right) return false;
-        if (!exact) return true;
+        if (!exact || cell.getAttribute('aria-readonly') !== 'true') return true;
         const rowSpan = Number(cell.getAttribute('aria-rowspan')) || 1;
         const columnSpan = Number(cell.getAttribute('aria-colspan')) || 1;
         return row + rowSpan - 1 <= bottom && column + columnSpan - 1 <= right;
@@ -556,7 +560,7 @@
         selection.hidden = !hasVisibleSelection();
         let { top, bottom, left, right } = bounds();
         const activeMerge = mergeAt(active);
-        const exact = end.exact === true;
+        const exact = Boolean(end.pasteOrigin);
         if (!exact) {
             for (const merge of [activeMerge, mergeAt(end)]) {
                 if (!merge) continue;
@@ -1875,20 +1879,16 @@
             setNotice('Paste needs a visible destination range. Nothing was pasted.');
             return;
         }
-        // The active cell must be rendered inside the pasted rectangle.
-        if (!cellVisible(first)) {
-            setNotice('A merged cell extends above or left of the pasted range. Nothing was pasted.');
-            return;
-        }
         if (matrix.some(row => row.some(value => value.length > cellLengthLimit))) {
             setNotice('A cell can contain up to 32,767 characters.');
             return;
         }
         const result = { skipped: 0 };
         if (!record(pasteChanges(top, left, matrix, width, copied, result))) return;
-        active = first;
-        end = { ...last, exact: true };
-        showSelection();
+        // Even an entirely covered paste must retire the previous Delete range.
+        active = cellVisible(first) ? first : result.firstWritable ?? first;
+        end = { ...last, pasteOrigin: first };
+        showSelection(active);
         reportSkipped(result.skipped);
     }
 
@@ -1910,6 +1910,7 @@
                     result.skipped++;
                     continue;
                 }
+                result.firstWritable ??= position;
                 const formula = copied?.formulas.has(rowOffset * width + columnOffset) ?? false;
                 const value = formula ? shiftedFormula(text, top - copied.top, left - copied.left) : text;
                 if (value === null) {
