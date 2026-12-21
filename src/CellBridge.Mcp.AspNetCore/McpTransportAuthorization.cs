@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using CellBridge.AspNetCore;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
@@ -78,14 +79,14 @@ internal static class McpTransportAuthorization
             // Timer delays use a 32-bit millisecond interval. Longer-lived credentials
             // are checked at admission on each request.
             if (remaining is null || remaining.Value.TotalMilliseconds > uint.MaxValue - 1)
-                return await next(invocation);
+                return await InvokeTransportAsync();
 
             using var expirationTimer = new CancellationTokenSource(remaining.Value, timeProvider);
             using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(previousCancellation, expirationTimer.Token);
             context.RequestAborted = cancellation.Token;
             try
             {
-                return await next(invocation);
+                return await InvokeTransportAsync();
             }
             catch (OperationCanceledException) when (expirationTimer.IsCancellationRequested && !previousCancellation.IsCancellationRequested)
             {
@@ -96,6 +97,37 @@ internal static class McpTransportAuthorization
             finally
             {
                 context.RequestAborted = previousCancellation;
+            }
+        }
+
+        async ValueTask<object?> InvokeTransportAsync()
+        {
+            // Let the SDK validate any existing identifier, including an empty one.
+            if (principal.Identities.Any(identity => identity.IsAuthenticated &&
+                (identity.FindFirst(ClaimTypes.NameIdentifier) is not null ||
+                 identity.FindFirst("sub") is not null || identity.FindFirst(ClaimTypes.Upn) is not null)))
+                return await next(invocation);
+
+            // Use the same identity and subject claim lookup as CellBridgeActor.FromPrincipal.
+            var subjectIdentity = principal.Identities.FirstOrDefault(identity => identity.IsAuthenticated &&
+                identity.HasClaim(claim => claim.Type == CellBridgeActor.SubjectClaim));
+            if (subjectIdentity?.FindFirst(CellBridgeActor.SubjectClaim) is not { } subject ||
+                subject.Value != caller.Identity.Subject)
+                return await next(invocation);
+
+            var sdkIdentity = subjectIdentity.Clone();
+            sdkIdentity.AddClaim(new Claim(ClaimTypes.NameIdentifier, subject.Value, subject.ValueType,
+                subject.Issuer, subject.OriginalIssuer));
+            var previousUser = context.User;
+            context.User = new ClaimsPrincipal(principal.Identities.Select(identity =>
+                ReferenceEquals(identity, subjectIdentity) ? sdkIdentity : identity));
+            try
+            {
+                return await next(invocation);
+            }
+            finally
+            {
+                context.User = previousUser;
             }
         }
     }
