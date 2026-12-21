@@ -179,6 +179,11 @@ principal. MCP uses `BearerScheme` for authentication even if the host's
 `DefaultPolicy` lists other schemes. If the named policy lists an authentication
 scheme, it must be `BearerScheme`.
 
+After authorization, CellBridge supplies the MCP SDK with a request-local
+`NameIdentifier` copied from the caller's `cellbridge:subject` claim, including
+its issuer, when no authenticated identity has a `NameIdentifier`, `sub`, or UPN
+claim. The SDK validates any existing identifier for session ownership.
+
 Missing or invalid bearer authentication returns `401 Unauthorized` with a
 Bearer challenge. If an authenticated caller fails the host authorization
 policy, MCP returns `403 Forbidden` with `error="insufficient_scope"` in the
