@@ -131,6 +131,15 @@ export function recoveryCommand(edit, slide) {
     const command = edit.kind.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
     const details = [heading, command[0].toUpperCase() + command.slice(1)];
     const original = [slide ? heading : heading + ' · No original slide'];
+    if (edit.kind === 'insertChart') {
+        const { type, title, categories, series } = edit.chart;
+        const header = ['Category', ...series.map(item => item.name)].join('\t');
+        const rows = categories.map((label, index) => [label, ...series.map(item => item.values[index])].join('\t'));
+        return { local: [...details, type, title, header, ...rows].join('\n'), original: original.join('\n') };
+    }
+    if (edit.kind === 'themeColors') return {
+        local: [...details, edit.type].join('\n'), original: [...original, ...(slide?.themeColors ?? [])].join('\n'),
+    };
     if (edit.kind === 'renameSection') return {
         local: [...details, edit.text].join('\n'), original: [...original, 'Section name', slide.sectionName ?? ''].join('\n'),
     };

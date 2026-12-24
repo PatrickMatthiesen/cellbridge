@@ -2,6 +2,7 @@ import { byId, canvas, fields, shapeButton } from './dom.js';
 import { layout, lineMarker, presetGeometry, svgElement } from './drawing.js';
 import { slidePoint } from './geometry.js';
 import { busy, canOpenSlidePanel } from './guards.js';
+import { bindChartInsertion } from './insert-chart.js';
 import { bindToolbarMenu, menuIcon } from './menus.js';
 import { validLineSize } from './shapes.js';
 import { drafts, interaction, model, saveState, selection } from './state.js';
@@ -17,6 +18,7 @@ export function canDraw() {
 }
 
 export function bindInsertion({ dialogs, runEdit }) {
+    bindChartInsertion(dialogs);
     const shapeDialog = byId('shape-dialog');
     const tableDialog = byId('table-dialog');
 

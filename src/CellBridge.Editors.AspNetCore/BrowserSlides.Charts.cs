@@ -36,7 +36,8 @@ internal static partial class BrowserSlides
                 Chart: native.Chart, ChartSeriesIds: editable?.Series.Select(series => series.Id).ToArray(),
                 ChartTransform: ReadChartTransformPermissions(slide, frame, native),
                 ChartLabelEdits: editable is null ? null : ReadChartLabelEdits(editable, native),
-                ChartSeriesEdits: ReadChartSeriesEdits(frame, native, editable));
+                ChartSeriesEdits: ReadChartSeriesEdits(frame, native, editable),
+                CanDeleteChart: CanDeleteChart(slide, frame, native, editable));
         }
 
         private SlideChartFrame? ReadChartProjection(Slide slide, XElement frame)
@@ -66,6 +67,42 @@ internal static partial class BrowserSlides
             var after = ObjectBounds(edit, native.Bounds);
             if (SetObjectBounds(native.Transform, native.Bounds, after, permissions.CanMove, permissions.CanResize))
                 MarkChanged(slide.Path);
+        }
+
+        private bool CanDeleteChart(Slide slide, XElement frame, SlideChartFrame native, EditableChart? editable) =>
+            editable is not null && !native.Protected &&
+            TryReadObjectLocks(frame, out var locks) && !HasObjectLock(locks, "noDelete") &&
+            HasValidChartTransformMarkup(frame, native, locks) &&
+            !HasObjectReferences(slide, Id(ShapeProperties(frame))) &&
+            frame.DescendantsAndSelf().Attributes().Count(attribute => attribute.Name.Namespace == R) == 1 &&
+            editable.Chart.Root!.DescendantsAndSelf().Attributes().Count(attribute => attribute.Name.Namespace == R) == 1;
+
+        private void DeleteChart(Slide slide, XElement frame, BrowserSlideEdit edit)
+        {
+            if (edit is not { X: null, Y: null, Width: null, Height: null, Type: null, Text: null, Data: null,
+                    Color: null, Row: 0, Column: 0, Rows: 1, Columns: 1, Target: null, ExtraProperties: null or { Count: 0 } } ||
+                FindProjectedChart(frame) is not { } native)
+                throw new InvalidDataException("Choose a chart that can be deleted on this slide.");
+
+            using var editable = ReadEditableChart(slide, frame, native);
+            if (editable is null || !CanDeleteChart(slide, frame, native, editable))
+                throw new InvalidDataException("Delete this protected, shared or unsupported chart in PowerPoint.");
+
+            var relationshipsPath = RelationshipsPath(slide.Path);
+            var relationshipId = (string)native.Reference.Attribute(R + "id")!;
+            var relationship = Root(relationshipsPath, Relationships + "Relationships")
+                .Elements(Relationships + "Relationship").Single(element => (string?)element.Attribute("Id") == relationshipId);
+            relationship.Remove();
+            frame.Remove();
+            _removedSlideParts.Add(editable.Path);
+            _removedSlideParts.Add(RelationshipsPath(editable.Path));
+            _removedSlideParts.Add(editable.WorkbookPath);
+            foreach (var type in _types.Elements(ContentTypes + "Override").Where(type =>
+                _removedSlideParts.Contains(((string?)type.Attribute("PartName"))?.TrimStart('/') ?? "")).ToArray())
+                type.Remove();
+            MarkChanged(slide.Path);
+            MarkChanged(relationshipsPath);
+            MarkChanged(ContentTypesPath);
         }
 
         private SlideChartFrame? FindProjectedChart(XElement target)
@@ -148,7 +185,25 @@ internal static partial class BrowserSlides
                 chart = ReadSlideChartPart(path);
                 _slideChartCaches.Add(path, chart);
             }
-            return chart is null ? null : new(bounds, transform, part, reference, chart.Chart, chart.Protected);
+            return chart is null ? null : new(bounds, transform, part, reference,
+                part.ThemeOverridePart is null ? ResolveChartAccents(slide, chart.Chart) : chart.Chart, chart.Protected);
+        }
+
+        private BrowserWorkbookChart ResolveChartAccents(Slide slide, BrowserWorkbookChart chart) =>
+            chart.Series.Any(series => series.SchemeAccent is not null) ? chart with
+            {
+                Series = Array.ConvertAll(chart.Series, series => series.SchemeAccent is { } accent
+                    ? series with { Color = ResolveChartAccent(slide, accent) }
+                    : series)
+            } : chart;
+
+        private string? ResolveChartAccent(Slide slide, string accent)
+        {
+            var color = ThemeColor(slide, accent);
+            var rgb = color?.Name == A + "srgbClr" ? (string?)color.Attribute("val")
+                : color?.Name == A + "sysClr" ? (string?)color.Attribute("lastClr")
+                : null;
+            return color?.HasElements == false && IsRgb(rgb) ? "#" + rgb!.ToLowerInvariant() : null;
         }
 
         private SlideChartCache? ReadSlideChartPart(string path)

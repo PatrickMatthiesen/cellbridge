@@ -7,7 +7,7 @@ internal static partial class BrowserSlides
     private sealed partial class Deck
     {
         private const string ChartContentType = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
-        private readonly List<(string Path, ReadOnlyMemory<byte> Data)> _copiedChartWorkbooks = [];
+        private readonly List<(string Path, ReadOnlyMemory<byte> Data)> _addedChartWorkbooks = [];
 
         private Dictionary<string, string> CopySlideCharts(Slide source)
         {
@@ -33,7 +33,7 @@ internal static partial class BrowserSlides
                 var workbookBytes = new byte[chart.Workbook.PackageBytes];
                 using (var stream = _zip.OpenPart(chart.WorkbookPath))
                     stream.ReadExactly(workbookBytes);
-                _copiedChartWorkbooks.Add((workbookPath, workbookBytes));
+                _addedChartWorkbooks.Add((workbookPath, workbookBytes));
                 AddContentType(workbookPath, EmbeddedWorkbookType);
 
                 var relationships = CopySlideXml(RelationshipsPath(chart.Path));

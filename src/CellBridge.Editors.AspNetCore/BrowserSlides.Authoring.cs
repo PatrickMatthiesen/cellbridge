@@ -15,7 +15,7 @@ internal sealed record BrowserSlideEdit(string Kind,
     [property: JsonNumberHandling(JsonNumberHandling.Strict)] double? Rotation = null,
     BrowserSlideFormat? TableFormat = null, BrowserSlideChartLabel? ChartLabel = null, BrowserSlideLineStyle? LineStyle = null,
     BrowserSlideTextBoxEdit? TextBox = null, BrowserSlideChartSeriesEdit? ChartSeries = null, BrowserSlideCrop? Crop = null,
-    BrowserSlideGradient? Gradient = null)
+    BrowserSlideGradient? Gradient = null, BrowserSlideChartInsert? Chart = null)
 {
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? ExtraProperties { get; init; }
@@ -53,6 +53,8 @@ internal static partial class BrowserSlides
                 throw new InvalidDataException("Use chartLabel only with a chart label edit.");
             if (edit.ChartSeries is not null && edit.Kind != "chartSeries")
                 throw new InvalidDataException("Use chartSeries only with a chart series edit.");
+            if (edit.Chart is not null && edit.Kind != "insertChart")
+                throw new InvalidDataException("Use chart only when inserting a chart.");
             if (edit.TableFormat is not null && edit.Kind != "tableTextFormat")
                 throw new InvalidDataException("Use tableFormat only with a table text format edit.");
             if (edit.LineStyle is not null && edit.Kind != "lineStyle")
@@ -73,7 +75,8 @@ internal static partial class BrowserSlides
                 edit.Kind is "transform" or "tableRowHeight" or "tableColumnWidth" or "tableFill" or "tableBorder" or
                     "tableInsertRow" or "tableInsertColumn" or "tableDeleteRow" or "tableDeleteColumn" or "tableMerge" or "tableSplit";
             var drawingEdit = edit.Kind is "shapeGradient" or "flip";
-            if (edit.SlideId is not null && !drawingEdit && !tableLayout && edit.Kind is not ("separateTableObjects" or "renameSection"))
+            if (edit.SlideId is not null && !drawingEdit && !tableLayout &&
+                edit.Kind is not ("separateTableObjects" or "renameSection" or "insertChart" or "themeColors"))
                 throw new InvalidDataException("This edit does not accept a slide ID.");
 
             var slideEdit = edit.Kind.StartsWith("slide", StringComparison.Ordinal);
@@ -88,7 +91,11 @@ internal static partial class BrowserSlides
                 return EditChartLabel(_slides[edit.Slide], edit);
             if (edit.Kind == "chartSeries")
                 return EditChartSeries(edit);
-            if (edit.Kind == "slideLayout")
+            if (edit.Kind == "insertChart")
+                InsertChart(_slides[edit.Slide], edit);
+            else if (edit.Kind == "themeColors")
+                ChangeThemeColors(edit);
+            else if (edit.Kind == "slideLayout")
                 ChangeSlideLayout(edit);
             else if (edit.Kind == "renameSection")
                 RenameSlideSection(edit);
@@ -109,7 +116,7 @@ internal static partial class BrowserSlides
                 return _zip.UnchangedForEditor();
             ReadSlides(fingerprint: null);
             return _zip.RewriteForEditor(_changes, _removedSlideParts, Limits, _budget, _addedObjectMedia,
-                additionalParts: _copiedChartWorkbooks);
+                additionalParts: _addedChartWorkbooks);
         }
     }
 }

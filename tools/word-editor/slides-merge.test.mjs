@@ -4091,6 +4091,77 @@ test('Slides cancels a drawing before a peer refresh and blocks placement on a r
     assert.deepEqual(editor.requests, [get, get]);
 });
 
+for (const [direction, middle] of [
+    ['horizontally', { ...secondPosition, x: 40 }],
+    ['vertically', { ...secondPosition, y: 41 }],
+]) test(`Slides distributes unequal objects ${direction} in one undoable move`, async t => {
+    const last = { shape: 9, x: 80, y: 70 };
+    function three(version, position) {
+        const data = multiObjectRevision(version, firstPosition, position);
+        data.deck.slides[0].shapes.push({ ...shape([]), id: 9, x: last.x, y: last.y, width: 10, height: 22 });
+        return data;
+    }
+    const editor = await openEditor(t, [three('v1'), proof(three('v2', middle)), proof(three('v3'))]);
+    selectTwoObjects(editor);
+    editor.byId('align-objects').click();
+    const label = 'Distribute ' + direction;
+    assert.ok(isMenuItemDisabled(slideMenuItems(editor.document).get(label)));
+    editor.key(editor.document.activeElement, 'Escape');
+    const canvas = editor.byId('canvas');
+    objectClick(canvas.querySelectorAll('.selectable')[2], { shiftKey: true });
+    editor.menuAction('align-objects', label);
+    await setImmediate();
+    assert.equal(canvas.querySelectorAll('[data-selected]').length, 3);
+    editor.byId('undo').click();
+    await setImmediate();
+    assert.deepEqual(editor.requests, [get, postEdit('v1', 'moveObjects', 0, {
+        positions: [firstPosition, middle, last],
+    }), restore('v2')]);
+});
+
+test('Slides theme menu saves once and marks the active palette after the deck refreshes', async t => {
+    const palette = { id: 'ocean', name: 'Ocean', colors: ['#155C9E', '#178385', '#9E5815', '#245017', '#311544', '#4A159E'] };
+    function deck(version, colors) {
+        const data = identifiedRevision(version);
+        delete data.presenceScope;
+        data.deck.themePalettes = [palette];
+        for (const slide of data.deck.slides) slide.themeColors = colors;
+        return data;
+    }
+    const editor = await openEditor(t, [deck('v1', []), proof(deck('v2', palette.colors))]);
+    editor.menuAction('theme-colors', 'Ocean');
+    await setImmediate();
+    editor.byId('theme-colors').click();
+    const selected = slideMenuItems(editor.document).get('Ocean');
+    assert.equal(selected.getAttribute('aria-current'), 'true');
+    selected.click();
+    await setImmediate();
+    assert.deepEqual(editor.requests, [get, postEdit('v1', 'themeColors', 0, { slideId: 256, type: 'ocean' })]);
+});
+
+test('Slides offers chart deletion only when the server can safely remove the associated parts', async t => {
+    function deck(version, deletable) {
+        const data = chartPointRevision(version);
+        data.deck.slides = [data.deck.slides[3]];
+        data.deck.slides[0].shapes[1].canDeleteChart = deletable;
+        if (!deletable) data.deck.slides[0].shapes[1].chartTransform = { canMove: true };
+        return data;
+    }
+    const after = deck('v2', false);
+    after.deck.slides[0].shapes.pop();
+    for (const deletable of [false, true]) {
+        const editor = await openEditor(t, [deck('v1', deletable), proof(after)]);
+        editor.byId('canvas').querySelector('.shape-chart.selectable').click();
+        editor.byId('object-actions').click();
+        const actions = slideMenuItems(editor.document);
+        assert.ok(actions.has('Chart data'));
+        assert.equal(actions.has('Delete chart'), deletable);
+        actions.get('Delete chart')?.click();
+        await setImmediate();
+        assert.deepEqual(editor.requests, deletable ? [get, postEdit('v1', 'deleteObject', 0, { shape: 8 })] : [get]);
+    }
+});
+
 for (const [direction, coordinates] of [
     ['left', [10, 20, 10, 36]], ['center', [32.5, 20, 27.5, 36]], ['right', [55, 20, 45, 36]],
     ['top', [10, 20, 45, 20]], ['middle', [10, 32, 45, 28]], ['bottom', [10, 44, 45, 36]],

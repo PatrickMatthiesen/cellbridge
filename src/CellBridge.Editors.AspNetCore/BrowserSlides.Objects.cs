@@ -71,9 +71,19 @@ internal static partial class BrowserSlides
             }
 
             var target = FindSlideObject(slide, edit.Shape);
-            if (edit.Kind == "transform" && target?.Name == P + "graphicFrame" && IsChartFrame(target))
+            if (target?.Name == P + "graphicFrame" && IsChartFrame(target))
             {
-                TransformChart(slide, target, edit);
+                switch (edit.Kind)
+                {
+                    case "transform":
+                        TransformChart(slide, target, edit);
+                        break;
+                    case "deleteObject":
+                        DeleteChart(slide, target, edit);
+                        break;
+                    default:
+                        throw new InvalidDataException(ObjectTargetError);
+                }
                 return;
             }
             if (target is null || !TryReadGroupParent(slide, target, out var parent) ||
@@ -439,10 +449,7 @@ internal static partial class BrowserSlides
         private bool DeleteObject(Slide slide, XElement shape, XElement? locks, bool isTable)
         {
             var id = Id(ShapeProperties(shape));
-            if (isTable || HasObjectLock(locks, "noDelete") ||
-                slide.Tree.Document!.Descendants().Any(element =>
-                    uint.TryParse((string?)element.Attribute("spid"), out var target) && target == id ||
-                    (element.Name == A + "stCxn" || element.Name == A + "endCxn") && Id(element) == id))
+            if (isTable || HasObjectLock(locks, "noDelete") || HasObjectReferences(slide, id))
                 throw new InvalidDataException("The object cannot be deleted here because of its type, locks, or slide references.");
 
             // Keep the relationship and its part because other markup may also reference them.
@@ -453,6 +460,11 @@ internal static partial class BrowserSlides
             slide.Shapes.Remove(id);
             return true;
         }
+
+        private bool HasObjectReferences(Slide slide, uint id) =>
+            slide.Tree.Document!.Descendants().Any(element =>
+                uint.TryParse((string?)element.Attribute("spid"), out var target) && target == id ||
+                (element.Name == A + "stCxn" || element.Name == A + "endCxn") && Id(element) == id);
 
         private bool ReorderObject(Slide slide, XElement shape, XElement? locks, string kind)
         {

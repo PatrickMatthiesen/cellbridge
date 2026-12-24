@@ -1,6 +1,6 @@
 import { model, selection } from './state.js';
 
-export const insertion = ['insertShape', 'insertImage', 'tableInsert'];
+export const insertion = ['insertShape', 'insertImage', 'tableInsert', 'insertChart'];
 export const boundsKeys = ['x', 'y', 'width', 'height'];
 export const emuPerPoint = 12700;
 export const objectSelectionLimit = 64;
@@ -8,6 +8,11 @@ export const copyUnavailable = 'Select one editable top-level text box, simple s
 
 export function canArrange() {
     return Boolean(selection.shape && !selection.shape.chart && !selection.shape.groupPath && !selection.shape.table?.textOnly);
+}
+
+export function canDeleteObject() {
+    const shape = selection.shape;
+    return shape?.chart ? shape.canDeleteChart === true && !shape.groupPath : canArrange();
 }
 
 export function canEditObjectBounds(shape) {

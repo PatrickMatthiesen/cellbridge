@@ -104,7 +104,7 @@ internal static partial class BrowserSlides
             if (BrowserWorkbookCharts.ReadSlideCache(editable.Chart.Root!) is not { } projected ||
                 projected.Series.Length != native.Chart.Series.Length)
                 throw InvalidChartSeriesStyle();
-            var updated = projected.Series[command.Series];
+            var updated = ResolveChartAccents(slide, projected).Series[command.Series];
             if (!string.Equals(updated.Color, changeColor ? color : saved.Color, StringComparison.OrdinalIgnoreCase) ||
                 updated.Dashed != (command.Dashed ?? saved.Dashed) || updated.Markers != (command.Markers ?? saved.Markers))
                 throw InvalidChartSeriesStyle();

@@ -70,6 +70,7 @@ export function createNavigation({
         updateAuthoringControls();
         speakerNotes.updateNotesPane();
         if (!findBar.hidden) finder.showFindMatch();
+        if (model.presenting) canvas.dispatchEvent(new Event('slidechange'));
     }
 
     byId('previous').addEventListener('click', () => selectSlide(model.index - 1));

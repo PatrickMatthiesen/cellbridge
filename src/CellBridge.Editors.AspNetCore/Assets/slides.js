@@ -27,6 +27,7 @@ import { createTableRenderer } from './slides/table-render.js';
 import { createTableResize } from './slides/table-resize.js';
 import { createTables } from './slides/tables.js';
 import { createTextEditor } from './slides/text.js';
+import { bindThemes } from './slides/themes.js';
 import { createThumbnailRail } from './slides/thumbnails.js';
 import { createUndo } from './slides/undo.js';
 
@@ -74,9 +75,10 @@ const saveController = createSaveController({
     cellEditor, pictures, revisions, selectSlide, speakerNotes, textChanges, thumbnailRail, updateControls,
 });
 
-const slideShow = createSlideShow({ finder, selectSlide, thumbnailRail, updateControls });
+const slideShow = createSlideShow({ finder, selectSlide, thumbnailRail, updateControls, renderer });
 const objectClipboard = createObjectClipboard({ pictures, runEdit });
 bindInsertion({ dialogs, runEdit });
+bindThemes(runEdit);
 const objectCommands = createObjectCommands({
     cellEditor, dialogs, gestures, objectClipboard, pictures, runEdit, selectObject, shapePaint, tables, textEditor,
     thumbnailRail,

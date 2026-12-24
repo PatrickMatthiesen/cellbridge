@@ -387,7 +387,13 @@ PowerPoint presentation with fresh names. Open each with **Edit in browser**.
    shape and move it so you can select each. Use Shift-click
    to select both. Use **Align objects**, drag the selection while holding Alt
    and check that both objects move without snapping. Check placement and
-   title formatting in **Present**. Press Escape to return. Open the arrow
+   title formatting in **Present**. Press Escape to return. Select a third
+   object, choose **Align objects** and distribute horizontally. Undo and
+   check all three positions. Use **Insert chart** to paste a small table
+   from Sheets. Choose **Ocean** under **Theme colors**. Reopen and check
+   the chart colors and values. Add speaker notes and open **Presenter view**.
+   Verify the notes stay off the audience display. Advance from either
+   window and close the audience window to return to editing. Open the arrow
    beside **New slide**, choose **Comparison** and check its five editable
    fields. Type a title and check that Undo is available. Right-click its
    thumbnail and choose **Duplicate slide**. Check that the copy appears

@@ -196,6 +196,27 @@ export function createGestures({ runEdit, selectObject, textEditor }) {
         }));
     }
 
+    function distributeObjects(axis) {
+        const shapes = selection.objects;
+        if (shapes.length < 3) return;
+        // Use the rotated outlines for spacing. Keep the two end objects fixed
+        // and preserve selection order for the atomic move and its undo.
+        const ordered = shapes.map((shape, index) => {
+            const [start, center, end] = alignmentAnchors(shape)[axis];
+            return { start, center, end, index };
+        }).sort((a, b) => a.center - b.center || a.start - b.start);
+        const extent = ordered.at(-1).end - ordered[0].start;
+        const occupied = ordered.reduce((total, item) => total + item.end - item.start, 0);
+        const gap = (extent - occupied) / (ordered.length - 1);
+        const positions = shapes.map(({ x, y }) => ({ x, y }));
+        let next = ordered[0].end + gap;
+        for (const { index, start, end } of ordered.slice(1, -1)) {
+            positions[index][axis ? 'y' : 'x'] += next - start;
+            next += end - start + gap;
+        }
+        moveObjects(shapes, positions);
+    }
+
     canvas.addEventListener('pointermove', moveGesture);
     for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) canvas.addEventListener(type, finishGesture);
 
@@ -206,5 +227,6 @@ export function createGestures({ runEdit, selectObject, textEditor }) {
 
     return {
         startGesture, previewBounds, turnObject, cancelGesture, transformObject, moveObjects, alignSelectedObjects,
+        distributeObjects,
     };
 }

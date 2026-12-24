@@ -7,7 +7,7 @@ import { canOpenSlidePanel, canRenameSection, mayAuthor, objectCommandBlocked } 
 import { bindToolbarMenu, isContextMenuKey, menuIcon } from './menus.js';
 import { paintChoices } from './paint.js';
 import {
-    canAddShapeText, canArrange, canChangeTableLayout, canEditGradient, canEditObjectBounds, canFlip, canPaint,
+    canAddShapeText, canArrange, canChangeTableLayout, canDeleteObject, canEditGradient, canEditObjectBounds, canFlip, canPaint,
     canStyleLine, canStyleOutline, canStyleShape,
 } from './shapes.js';
 import { interaction, model, selection } from './state.js';
@@ -18,7 +18,7 @@ export function createObjectCommands({
     thumbnailRail,
 }) {
     function objectAction(kind) {
-        if (!canArrange()) return;
+        if (!(kind === 'deleteObject' ? canDeleteObject() : canArrange())) return;
         void runEdit({ kind: kind === 'deleteObject' && selection.shape.table ? 'tableDelete' : kind, shape: selection.shape.id });
     }
 
@@ -83,29 +83,32 @@ export function createObjectCommands({
         const transforms = flipMenuItems(shape, onObject);
         if (bounds) transforms.unshift(boundsMenuItem(onObject(() => dialogs.openObjectBoundsEditor(shape))));
         if (transforms.length) add(transforms);
-        if (canArrange() || bounds && !shape.chart) add(arrangeMenuItems(onObject(objectAction)));
+        if (canDeleteObject() || bounds && !shape.chart) add(arrangeMenuItems(onObject(objectAction)));
         return items;
     }
 
     function arrangeMenuItems(run) {
+        const deletion = ['deleteObject', selection.shape.chart ? 'Delete chart' : selection.shape.table ? 'Delete table' : 'Delete object',
+            'M4 6h16M9 6V3h6v3m3 0-1 15H7L6 6m4 4v7m4-7v7'];
         const available = canArrange();
-        return [
+        const actions = selection.shape.chart ? [] : [
             ['bringForward', 'Bring forward', 'M3 20h9v-8H3zm15-2V5m-4 4 4-4 4 4'],
             ['sendBackward', 'Send backward', 'M3 4h9v8H3zm15 2v13m-4-4 4 4 4-4'],
             ['bringToFront', 'Bring to front', 'M3 20h9v-8H3zm15-4V6m-4 4 4-4 4 4M14 2h8'],
             ['sendToBack', 'Send to back', 'M3 4h9v8H3zm15 4v10m-4-4 4 4 4-4m-8 8h8'],
-            ['deleteObject', selection.shape.table ? 'Delete table' : 'Delete object', 'M4 6h16M9 6V3h6v3m3 0-1 15H7L6 6m4 4v7m4-7v7'],
-        ].map(([kind, label, icon]) => ({
-            id: kind, label, icon: menuIcon(icon), disabled: !available, destructive: kind === 'deleteObject',
-            title: available ? label : kind === 'deleteObject' ?
-                'Grouped objects cannot be deleted here.' : 'Layer order is fixed inside a group.',
-            run: () => run(kind),
-        }));
+        ];
+        return [...actions, deletion].map(([kind, label, icon]) => {
+            const destructive = kind === 'deleteObject';
+            const disabled = destructive ? !canDeleteObject() : !available;
+            return { id: kind, label, icon: menuIcon(icon), disabled, destructive,
+                title: !disabled ? label : destructive ? 'Grouped objects cannot be deleted here.' : 'Layer order is fixed inside a group.',
+                run: () => run(kind) };
+        });
     }
 
     function alignMenuItems(prefix = 'Align') {
         const selectedShapes = selection.objects;
-        return [
+        const alignment = [
             ['left', 'M3 3v18m4-15h13v4H7zm0 8h8v4H7z'],
             ['center', 'M12 3v3m0 4v4m0 4v3M5 6h14v4H5zm3 8h8v4H8z'],
             ['right', 'M21 3v18M4 6h13v4H4zm5 8h8v4H9z'],
@@ -116,6 +119,16 @@ export function createObjectCommands({
             id: 'align-' + direction, label: `${prefix} ${direction}`, icon: menuIcon(icon),
             run: () => { if (selection.objects === selectedShapes) gestures.alignSelectedObjects(direction); },
         }));
+        const distribution = [
+            ['horizontally', 'M3 4v16M21 4v16M10 7h4v10h-4zM5 12h3m8 0h3'],
+            ['vertically', 'M4 3h16M4 21h16M7 10h10v4H7zM12 5v3m0 8v3'],
+        ].map(([direction, icon], axis) => ({
+            id: 'distribute-' + direction, label: 'Distribute ' + direction, icon: menuIcon(icon),
+            aliases: 'space objects evenly equal gaps', disabled: selectedShapes.length < 3,
+            title: selectedShapes.length < 3 ? 'Select at least three objects.' : 'Keep both end objects in place.',
+            run: () => { if (selection.objects === selectedShapes) gestures.distributeObjects(axis); },
+        }));
+        return [...alignment, ...distribution];
     }
 
     function showObjectMenu(event) {

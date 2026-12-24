@@ -9,11 +9,12 @@ import { lineTypes } from './insert.js';
 import { commandModifier } from './menus.js';
 import { session } from './session.js';
 import {
-    canAddShapeText, canArrange, canChangeTableLayout, canCopyObject, canEditGradient, canEditObjectBounds,
+    canAddShapeText, canChangeTableLayout, canCopyObject, canDeleteObject, canEditGradient, canEditObjectBounds,
     canEditPicture, canStyleOutline, canTransform,
 } from './shapes.js';
 import { slideLayouts } from './slide-commands.js';
 import { interaction, model, saveState, selection } from './state.js';
+import { paletteActions } from './themes.js';
 
 export function bindCommands({
     dialogs, gestures, objectClipboard, objectCommands, pictures, runEdit, selectSlide, shapePaint, slideMenu,
@@ -27,6 +28,7 @@ export function bindCommands({
         if (!model.deck.slides.length && ![newSlideButton, layoutButton].includes(node)) return 'Add a slide first.';
         if (!model.canEdit) return 'This presentation is read-only.';
         if (!mayAuthor()) return 'Editing is temporarily unavailable.';
+        if (node.id === 'theme-colors') return 'This presentation has no editable theme colors.';
         if (node === linkButton) return 'Select one editable text box, shape or picture that supports hyperlinks.';
         if ([newSlideButton, layoutButton, changeLayoutButton, duplicateSlideButton].includes(node)) {
             if (model.deck.slideManagementReadOnly) return 'Slide management is read-only in this presentation.';
@@ -95,7 +97,7 @@ export function bindCommands({
                 icon: 'copy', shortcut: commandModifier + 'c', disabled: Boolean(reason), reason,
                 run: onObject(() => objectClipboard.copyObjectToClipboard(shape)) });
         }
-        if (canArrange()) {
+        if (canDeleteObject()) {
             for (const item of objectCommands.arrangeMenuItems(onObject(objectCommands.objectAction))) {
                 items.push({ ...item, aliases: item.destructive ? 'remove shape' : 'arrange object layer order' });
             }
@@ -121,6 +123,11 @@ export function bindCommands({
         if (!slide) {
             suggested.push(newSlideButton, layoutButton);
             return;
+        }
+        for (const palette of paletteActions(runEdit)) {
+            items.push({ id: palette.id, label: 'Theme colors · ' + palette.label, icon: 'slide',
+                aliases: 'palette accents design theme colours', disabled: palette.current,
+                reason: palette.title, run: palette.run });
         }
         if (canRenameSection(slide)) items.push({
             id: 'rename-section', label: 'Rename section', description: slide.sectionName, icon: 'slide',

@@ -10,14 +10,17 @@ namespace CellBridge.Editors.AspNetCore;
 
 internal sealed record BrowserDeck(double Width, double Height, BrowserSlide[] Slides, bool ReadOnly = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? Images = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool SlideManagementReadOnly = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool SlideManagementReadOnly = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideThemePalette[]? ThemePalettes = null);
+internal sealed record BrowserSlideThemePalette(string Id, string Name, string[] Colors);
 internal sealed record BrowserSlide(uint SlideId, BrowserShape[] Shapes, bool HasUnsupportedContent,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Background = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideGradient? BackgroundGradient = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SectionName = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideNotes? Notes = null,
     bool CanChangeLayout = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanRenameSection = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanRenameSection = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? ThemeColors = null);
 internal sealed record BrowserSlideNotes(string Text,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ReadOnly = false);
 internal sealed record BrowserShape(int Id, double X, double Y, double Width, double Height, double FontSize,
@@ -37,7 +40,8 @@ internal sealed record BrowserShape(int Id, double X, double Y, double Width, do
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideChartLabelEdits? ChartLabelEdits = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanAddText = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanEditTextBox = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideChartSeriesEdits? ChartSeriesEdits = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideChartSeriesEdits? ChartSeriesEdits = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanDeleteChart = false);
 internal sealed record BrowserSlideTransform(bool CanMove, bool CanResize);
 internal sealed record BrowserSlideParagraph(string Text, bool ReadOnly,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideFormat? Format = null,
@@ -163,7 +167,7 @@ internal static partial class BrowserSlides
             var slides = ReadSlides(fingerprint, sections)!;
             var slideManagementReadOnly = !validSections || slides.Length == 0 && sections is { OnlySlideList: null };
             return new BrowserDeck(_width, _height, slides, _locked, _images.Count == 0 ? null : _images.ToArray(),
-                slideManagementReadOnly);
+                slideManagementReadOnly, ReadThemePalettes());
         }
 
         private BrowserSlide[]? ReadSlides(ParagraphFingerprint? fingerprint, SlideSections? sections = null)
@@ -189,7 +193,8 @@ internal static partial class BrowserSlides
                         shapes.Add(VirtualShape(Body));
                     result![index] = new BrowserSlide(slide.Id, shapes.ToArray(), unsupported, background, gradient,
                         ReadSectionName(sections?.SlideReferences[index]), ReadSpeakerNotes(notes, slide.Id),
-                        ReadLayoutChange(slide) is not null, CanRenameSlideSection(sections?.SlideReferences[index]));
+                        ReadLayoutChange(slide) is not null, CanRenameSlideSection(sections?.SlideReferences[index]),
+                        ReadSlideThemeColors(slide));
                 }
 
                 void ReadTree(XElement tree, GroupFrame? parent)

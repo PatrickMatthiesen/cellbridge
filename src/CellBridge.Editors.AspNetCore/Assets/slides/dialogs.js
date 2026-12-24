@@ -151,14 +151,15 @@ export function createDialogs({ runEdit }) {
             } else input.readOnly = locked;
         }
         for (const button of buttons) button.disabled = Boolean(saving || button.value !== 'cancel' && locked);
+        for (const group of dialog.querySelectorAll('fieldset')) group.disabled = locked;
         dialog.querySelector('[data-table-picker] [role="grid"]')?.toggleAttribute('inert', locked);
     }
 
-    function bindAuthoringDialog(dialog, getEdit) {
+    function bindAuthoringDialog(dialog, getEdit, draftFields) {
         const form = dialog.querySelector('form');
         const inputs = [...form.querySelectorAll('input, select, textarea')];
         const buttons = form.querySelectorAll('.dialog-actions button');
-        const values = () => inputs.filter(input => !input.closest('[hidden]')).map(input => [input, input.value]);
+        const values = () => (draftFields ?? inputs.filter(input => !input.closest('[hidden]'))).map(input => [input, input.value]);
         form.querySelector('button[value="cancel"]').addEventListener('click', () => {
             if (!drafts.authoring?.saving && !saveState.authoring) dialog.close();
         });

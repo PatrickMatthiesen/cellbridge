@@ -395,24 +395,24 @@ internal static partial class BrowserSlides
                     color = ThemeColor(slide, (string?)color.Attribute("val"));
             }
 
-            if (color is null || color.HasElements)
-                return null;
-            var rgb = color.Name == A + "srgbClr" ? (string?)color.Attribute("val")
-                : color.Name == A + "sysClr" ? (string?)color.Attribute("lastClr")
+            return color?.HasElements == false && ReadRgb(color) is { } rgb ? "#" + rgb.ToLowerInvariant() : null;
+        }
+
+        private string? ReadRgb(XElement? color)
+        {
+            var rgb = color?.Name == A + "srgbClr" ? (string?)color.Attribute("val")
+                : color?.Name == A + "sysClr" ? (string?)color.Attribute("lastClr")
                 : null;
-            return IsRgb(rgb) ? "#" + rgb!.ToLowerInvariant() : null;
+            return IsRgb(rgb) ? rgb : null;
         }
 
         private string? ResolveDrawingColor(Slide slide, XElement? color, XElement? placeholder)
         {
             var baseColor = color?.Name == A + "schemeClr" ? ThemeColor(slide, (string?)color.Attribute("val")) : color;
-            var rgb = baseColor?.Name == A + "srgbClr" ? (string?)baseColor.Attribute("val")
-                : baseColor?.Name == A + "sysClr" ? (string?)baseColor.Attribute("lastClr")
-                : null;
-            if (!IsRgb(rgb))
+            if (ReadRgb(baseColor) is not { } rgb)
                 return null;
 
-            var red = Convert.ToInt32(rgb![..2], 16) / 255d;
+            var red = Convert.ToInt32(rgb[..2], 16) / 255d;
             var green = Convert.ToInt32(rgb[2..4], 16) / 255d;
             var blue = Convert.ToInt32(rgb[4..], 16) / 255d;
             var alpha = 1d;

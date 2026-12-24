@@ -17,6 +17,7 @@ internal sealed record BrowserWorkbookChartSeries(string Name, double?[] Values,
     public BrowserWorkbookChartValueLabels? ValueLabels { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public BrowserChartSource? Source { get; init; }
+    internal string? SchemeAccent { get; init; }
 }
 
 internal sealed record BrowserWorkbookChartValueLabels(string Position,
@@ -430,12 +431,14 @@ internal static partial class BrowserWorkbookCharts
             var symbol = Val(item.Element(C + "marker"), "symbol");
             var markers = symbol is null ? Val(item.Parent, "marker") is "1" or "true" : symbol != "none";
             var dataFormat = ReadDataFormat(valueSource);
+            var paint = kind == "line" ? line : shape;
             series.Add(new(name ?? $"Series {series.Count + 1}", Array.ConvertAll(values, Number),
-                Fill(kind == "line" ? line : shape),
+                Fill(paint),
                 (string?)line?.Element(A + "prstDash")?.Attribute("val") is { } dash && dash != "solid", markers,
                 dataFormat)
             {
-                ValueLabels = ReadValueLabels(item, kind, values.Length, dataFormat)
+                ValueLabels = ReadValueLabels(item, kind, values.Length, dataFormat),
+                SchemeAccent = slideCache && root.Element(C + "clrMapOvr") is null ? ReadSchemeAccent(paint) : null
             });
             sources?.Add(new(ReadReference(valueSource, allowText: false), ReadReference(categorySource, allowText: true),
                 categories?.Length ?? 0, directName is null ? ReadReference(text, allowText: true) : null, name is not null));
@@ -696,6 +699,13 @@ internal static partial class BrowserWorkbookCharts
     private static string? Fill(XElement? shape) =>
         (string?)shape?.Element(A + "solidFill")?.Element(A + "srgbClr")?.Attribute("val") is { Length: 6 } rgb &&
         rgb.All(Uri.IsHexDigit) ? "#" + rgb : null;
+
+    private static string? ReadSchemeAccent(XElement? shape) =>
+        shape?.Element(A + "solidFill")?.Elements().Take(2).ToArray() is [var color] &&
+        color.Name == A + "schemeClr" && !color.HasElements &&
+        (string?)color.Attribute("val") is { } accent &&
+        accent is "accent1" or "accent2" or "accent3" or "accent4" or "accent5" or "accent6"
+            ? accent : null;
 
     private static string? Label(string? value) => value is { Length: > 0 and <= MaxLabel } ? value : null;
     private static string? Val(XElement? source, string name) => (string?)source?.Element(C + name)?.Attribute("val");

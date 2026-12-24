@@ -421,8 +421,9 @@ the reopened file before reapplying edits.
 
   **Change slide layout** applies a different layout to a supported slide.
   Filled text boxes stay on the slide even if the new layout has fewer
-  fields. Use **Notes** to add speaker notes. The notes stay out of the
-  presentation view and printed slides.
+  fields. Choose **Theme colors** to change the six accent colors across a
+  supported presentation. Colors set directly on individual objects stay
+  the same. Use **Speaker notes** to add private notes.
 
   Choose **Text box** to start typing in a new box, or open **Shapes**
   to insert a shape, line or arrow. For precise placement, choose **Draw**
@@ -442,7 +443,9 @@ the reopened file before reapplying edits.
   to change the corner radius.
   Hold Alt while dragging to bypass snapping. Toggle an object in the selection
   with Shift-click, Ctrl-click, Command-click or Shift+Space on a focused
-  object. Move selected objects together or use **Align objects**. Resize a
+  object. Move selected objects together or use **Align objects**. Select
+  at least three objects to distribute them horizontally or vertically
+  with equal gaps. The two outer objects stay in place. Resize a
   supported shape or picture with its handles. Right-click its border or
   focus it and press Shift+F10 to set **Size and position** in points.
   Use **Arrange objects** to change its stacking order or delete it.
@@ -479,6 +482,12 @@ the reopened file before reapplying edits.
   arcs and Bézier curves. The editor uses supported shape guides to
   calculate the outline and position text inside the shape.
 
+  Choose **Insert chart** for a column, bar, line or pie chart. Type the
+  data or paste a table from a spreadsheet, with series names across the
+  top and categories down the left. You can use up to 50 categories and
+  six series, or one series for a pie. The presentation stores the chart
+  and its embedded Excel workbook. Press Delete on a selected chart to
+  remove it when no other content needs its parts.
   Drag a supported chart to move it or use its handles to resize it.
   PowerPoint can lock position and size separately. Open **Chart data**
   to see the saved series and values.
@@ -486,8 +495,13 @@ the reopened file before reapplying edits.
   both the chart and its embedded workbook. Series settings include colors
   and, for line charts, markers and dash patterns. Values from external
   sources or formula cells are read-only.
-  **Present** shows the preview from the current slide. Press Escape to return
-  to the editor. A mixed paragraph previews the first nonempty text run's
+  **Present** starts the slide show from the current slide. **Presenter view**
+  opens a separate audience window. Move that window to the audience display
+  and choose **Full screen**. The editor shows your notes, a timer and the
+  next slide. Use the arrow keys in either window to advance or go back.
+  Press Escape to return to the editor. Notes stay out of printed slides.
+
+  A mixed paragraph previews the first nonempty text run's
   formatting and keeps run differences for properties you leave alone.
   If a paragraph has several text colors,
   changing its alignment preserves the colors. Applying one color replaces

@@ -98,6 +98,7 @@
             button.tabIndex = -1;
             button.setAttribute('role', 'menuitem');
             button.setAttribute('aria-label', item.label);
+            if (item.current) button.setAttribute('aria-current', 'true');
             if (item.disabled) button.setAttribute('aria-disabled', 'true');
             if (item.destructive) button.classList.add('editor-menu-destructive');
             if (item.title) button.title = item.title;

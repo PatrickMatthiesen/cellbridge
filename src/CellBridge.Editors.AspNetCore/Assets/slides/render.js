@@ -68,7 +68,7 @@ export function createRenderer({ chartEditor, objectEditor, tableRenderer, table
                     .every(value => Number.isFinite(value * 100))) {
                 layout(box, shape);
                 renderChart(box, shape, number, !miniature && !model.presenting);
-                if (editing && box.classList.contains('chart-has-action') && canEditObjectBounds(shape))
+                if (editing && box.classList.contains('chart-has-action') && (canEditObjectBounds(shape) || shape.canDeleteChart))
                     objectEditor.attachObject(box, shape, duplicateIds, number);
             } else box.hidden = true;
             return box;

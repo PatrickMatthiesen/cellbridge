@@ -154,19 +154,26 @@ current file changed, reload the history before deciding whether to restore.
 - **Slides.** Open the arrow beside **New slide** for eight layouts. Use
   **Text box** to start typing or open **Shapes** to choose a shape.
   Choose **Draw** beside a text box or shape to place it by clicking or dragging.
-  Move or resize a supported chart with its handles. Choose
+  Use **Insert chart** to create a column, bar, line or pie chart with an
+  embedded workbook. Enter values or paste a table with series names and
+  category labels. Move or resize a supported chart with its handles. Choose
   **Duplicate slide** on the toolbar or in the thumbnail menu. Open the
   menu with right-click or Shift+F10. Press Ctrl+D or Command+D with a
   thumbnail focused to duplicate its slide or with an object selected
   to duplicate the object. **Change slide layout** keeps populated fields.
   Drag a table by its border or adjust a rounded rectangle with its
   diamond handle. Use the toolbar to change shape fills, linear gradients,
-  outlines and slide backgrounds. Flip a supported object from its context menu.
+  outlines and slide backgrounds. Use **Theme colors** to change the accent
+  palette across supported presentations. In **Align objects**, distribute
+  three or more selected objects evenly between the outer two.
+  Flip a supported object from its context menu.
   Edit line widths, dash patterns and arrowheads. Crop or
   replace a supported picture and change its alternative text. Use the
   link shortcut to attach a web link to a supported object. Double-click
-  an editable section name to rename it. **Notes** stores speaker notes
-  in the presentation. Edit category labels, series names, values and
+  an editable section name to rename it. **Speaker notes** stores notes
+  in the presentation. **Presenter view** shows notes, elapsed time and
+  the next slide privately while a second window shows the current slide.
+  Edit category labels, series names, values and
   series appearance in supported charts.
   Supported editable charts are copied with
   independent embedded workbooks. The browser blocks duplication for slides

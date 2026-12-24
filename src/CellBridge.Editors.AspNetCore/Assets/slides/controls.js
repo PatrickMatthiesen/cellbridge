@@ -13,7 +13,7 @@ import { paintChoices } from './paint.js';
 import { colorHex, editableSize } from './paragraphs.js';
 import { session } from './session.js';
 import {
-    canAddShapeText, canArrange, canCopyObject, canEditGradient, canEditObjectBounds, canFlip, canPaint,
+    canAddShapeText, canArrange, canCopyObject, canDeleteObject, canEditGradient, canEditObjectBounds, canFlip, canPaint,
     canSelectTogether, canStyleOutline, canTransform, copyUnavailable,
 } from './shapes.js';
 import { dirty, drafts, interaction, model, notesDrafts, saveState, selection } from './state.js';
@@ -61,7 +61,10 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
     function arrangeTooltip() {
         const shape = selection.shape;
         if (canArrange()) return 'Arrange objects';
-        if (shape?.chart) return 'Chart data, size and position';
+        if (shape?.chart) {
+            if (!canEditObjectBounds(shape)) return 'Chart data and delete';
+            return canDeleteObject() ? 'Chart data, size, position and delete' : 'Chart data, size and position';
+        }
         if (canFlip(shape) || canEditGradient(shape)) return 'Object actions';
         if (canEditObjectBounds(shape)) return 'Size and position. Layer order and deletion are unavailable inside a group.';
         if (!shape) return 'Select one object to arrange.';
@@ -93,6 +96,7 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
         byId('previous').disabled = navigatingBlocked || model.index === 0;
         byId('next').disabled = navigatingBlocked || model.index + 1 >= count;
         presentButton.disabled = !count || Boolean(saveState.authoring);
+        byId('presenter-view').disabled = presentButton.disabled;
         findButton.disabled = !model.deck || Boolean(saveState.authoring);
         findText.readOnly = Boolean(saveState.authoring);
         slideActions.disabled = !enabled || !count;
@@ -115,7 +119,10 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
             } else button.removeAttribute('title');
             button.setAttribute('aria-keyshortcuts', shortcuts.join(' '));
         }
-        for (const id of ['insert-text-box', 'insert-shape', 'insert-image', 'insert-table']) {
+        byId('theme-colors').disabled = !enabled || !count || !model.deck?.themePalettes?.length;
+        byId('theme-colors').title = enabled && count && !model.deck.themePalettes?.length
+            ? 'This presentation has no editable theme colors.' : 'Change theme colors on all slides. Custom colors stay the same.';
+        for (const id of ['insert-text-box', 'insert-shape', 'insert-image', 'insert-table', 'insert-chart']) {
             byId(id).disabled = !enabled || !count;
         }
         if (!canDraw()) interaction.cancelDrawing?.();
@@ -127,7 +134,7 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
         duplicateObjectButton.disabled = !enabled || !canCopyObject(selection.shape);
         duplicateObjectButton.title = !enabled ? editingReason : duplicateObjectButton.disabled ? copyUnavailable :
             'Duplicate object (Ctrl or Cmd + D).';
-        objectActions.disabled = !enabled || !(canCopyObject(selection.shape) || canArrange() || canEditObjectBounds(selection.shape) ||
+        objectActions.disabled = !enabled || !(canCopyObject(selection.shape) || canDeleteObject() || canEditObjectBounds(selection.shape) ||
             canAddShapeText(selection.shape) || selection.shape?.canEditTextBox === true ||
             canFlip(selection.shape) || canEditGradient(selection.shape));
         objectActions.title = enabled ? arrangeTooltip() : editingReason;
@@ -159,7 +166,7 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
             drafts.paint.version !== model.version || drafts.paint.shape && drafts.paint.shape !== selection.shape)) shapePaint.closePaintTools(true);
         alignObjects.disabled = !enabled || !multiple || saveState.savingText;
         alignObjects.title = !enabled ? editingReason : saveState.savingText ? 'Wait for the save to finish.' :
-            multiple ? 'Align selected objects' : selection.shape && !canSelectTogether(selection.shape) ?
+            multiple ? 'Align selected objects or distribute three or more evenly' : selection.shape && !canSelectTogether(selection.shape) ?
                 'This object cannot be aligned with other objects.' : 'Shift-click to select at least two movable objects.';
         const countLabel = multiple ? `${selection.objects.length} selected` : '';
         if (objectSelectionCount.textContent !== countLabel) objectSelectionCount.textContent = countLabel;
