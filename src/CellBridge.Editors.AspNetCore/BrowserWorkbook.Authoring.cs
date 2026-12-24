@@ -10,7 +10,9 @@ internal sealed record BrowserWorkbookEdit(string Kind, string Sheet, string Ran
     string? Name = null, string? Color = null, string? Type = null, string? Operator = null, double? Value = null,
     bool Header = true, BrowserValidationEdit? Validation = null, BrowserChartEdit? Chart = null,
     BrowserConditionalEdit? Rule = null, BrowserLinkTarget? Link = null, bool? BandedRows = null,
-    string? PreviousName = null, string? PreviousRange = null);
+    string? PreviousName = null, string? PreviousRange = null, BrowserAutoFilterCriterion? Filter = null);
+
+internal sealed record BrowserAutoFilterCriterion(int Column, string[] Values, bool IncludeBlanks);
 
 internal sealed record BrowserValidationEdit(string Type, bool AllowBlank, string? Operator = null,
     string? Formula1 = null, string? Formula2 = null, string[]? Choices = null, string? SourceName = null);
@@ -46,6 +48,8 @@ internal static partial class BrowserWorkbook
                 throw InputError("Choose a table before changing row banding.");
             if ((edit.PreviousName is not null || edit.PreviousRange is not null) && edit.Kind != "editName")
                 throw InputError("Choose a named range before editing its name or location.");
+            if (edit.Filter is not null && edit.Kind is not ("setAutoFilterCriteria" or "clearAutoFilterCriteria"))
+                throw InputError("Choose a worksheet AutoFilter before changing its criteria.");
             if (edit.Kind is "setInternalLink" or "removeInternalLink")
                 return EditInternalLink(workbook, target.SheetId, worksheet, edit);
             if (edit.Kind is "setHyperlink" or "removeHyperlink")
@@ -120,7 +124,7 @@ internal static partial class BrowserWorkbook
             case "defineName" or "removeName" or "editName":
                 EditNamedRange(workbook, sheetId, book, sheet, edit);
                 break;
-            case "setAutoFilter" or "removeAutoFilter":
+            case "setAutoFilter" or "removeAutoFilter" or "setAutoFilterCriteria" or "clearAutoFilterCriteria":
                 EditAutoFilter(workbook, sheetId, book, sheet, edit);
                 break;
             case "setDropdown" or "removeDropdown" or "setValidation" or "removeValidation":

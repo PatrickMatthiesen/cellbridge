@@ -54,6 +54,10 @@ export function bindWorksheetTools() {
     toggleGridlines.addEventListener('click', () =>
         changeView(toggleGridlines, model.sheet?.layout?.showGridLines === false ? 'showGridlines' : 'hideGridlines', 'A1'));
     setAutoFilter.addEventListener('click', () => changeView(setAutoFilter, 'setAutoFilter', rangeLabel(bounds())));
+    const clearFilters = element('clear-auto-filter-criteria');
+    clearFilters.addEventListener('click', () => {
+        if (model.sheet?.autoFilter) changeView(clearFilters, 'clearAutoFilterCriteria', rangeLabel(model.sheet.autoFilter));
+    });
     removeAutoFilter.addEventListener('click', () => {
         if (model.sheet?.autoFilter) changeView(removeAutoFilter, 'removeAutoFilter', rangeLabel(model.sheet.autoFilter));
     });

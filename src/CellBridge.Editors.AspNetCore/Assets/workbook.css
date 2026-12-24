@@ -1,3 +1,5 @@
+@import './workbook-print.css';
+
 :root {
     --ink: #1d2736;
     --muted: #546376;
@@ -372,6 +374,11 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
 #filter-search { border-color: #b7c1ce; padding-inline: 8px; }
 #filter-form { grid-template-columns: minmax(0, 1fr); }
 .filter-options, #filter-pages { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+#filter-scope, #filter-clears { flex-wrap: wrap; }
+#filter-scope label { flex: auto; justify-content: center; gap: 5px; min-height: 32px; border-radius: 5px; cursor: pointer; }
+#filter-scope label:has(:checked) { color: #075d38; background: var(--selected); }
+#filter-scope label:has(:disabled) { color: var(--muted); cursor: default; }
+#filter-clears button { color: var(--green); border-color: var(--line); }
 #filter-values {
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -617,6 +624,17 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
     border-bottom: 0;
 }
 .cell > .filter-arrow:enabled:hover { color: #075d38; background: var(--selected); }
+.cell > .filter-arrow.is-filtered { color: white; background: var(--green); }
+.cell > .filter-arrow.is-filtered::after {
+    width: 12px;
+    height: 12px;
+    border: 0;
+    background: currentColor;
+    clip-path: polygon(0 8%, 100% 8%, 62% 52%, 62% 88%, 38% 100%, 38% 52%);
+}
+@media (forced-colors: active) {
+    .cell > .filter-arrow.is-filtered::after { forced-color-adjust: none; background: ButtonText; }
+}
 .cell.spilled-text { overflow: visible; }
 .cell.spilled-text > .cell-label {
     position: relative;

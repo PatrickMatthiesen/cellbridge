@@ -2,6 +2,7 @@ import { address, columnName } from './addresses.js';
 import { updateValueBar } from './controls.js';
 import { cellDisplay, displayedResult } from './display.js';
 import { filterClear, grid } from './elements.js';
+import { hasFormulaOutput } from './entries.js';
 import { indexMatches } from './find-index.js';
 import { formattedValue, generalNumber } from './format.js';
 import {
@@ -12,7 +13,24 @@ import { sizeSheet } from './grid-view.js';
 import { appearanceAt } from './paint.js';
 import { renderGrid, renderSelection, reveal } from './render.js';
 import { cancelFillDrag } from './selection.js';
-import { cursor, inputState, model, transfer } from './state.js';
+import { cursor, edits, inputState, model, transfer } from './state.js';
+
+// Saved filters match literal cell values across the entire range. Rows hidden
+// by this or another column's filter must still be available for selection.
+export function workbookFilterCounts(range, column) {
+    const counts = new Map();
+    const pending = edits.pending.get(model.sheet.name);
+    for (let row = range.top + 1; row <= range.bottom; row++) {
+        const key = address({ row, column });
+        const cell = model.sheet.cells.get(key);
+        const draft = pending?.get(key);
+        if (draft?.formula || hasFormulaOutput(cell) ||
+            cell?.rawType && !['blank', 'string', 'number', 'boolean'].includes(cell.rawType)) return;
+        const value = draft?.value ?? cell?.value ?? '';
+        counts.set(value, (counts.get(value) ?? 0) + 1);
+    }
+    return counts;
+}
 
 // A personal filter only changes row offsets. The workbook, edit history and
 // formula inputs always use the original worksheet coordinates.

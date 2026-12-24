@@ -199,9 +199,9 @@ internal sealed partial class ExcelWorksheet
 
         var readOnly = _root.Elements().Any(element => element.Name.Namespace != S || element.Name.LocalName is
             "sheetProtection" or "protectedRanges" or "pivotTableParts" or "extLst" or "sortState" or "customSheetViews");
-        var filters = _root.Elements(S + "autoFilter").Take(2).ToArray();
-        readOnly |= !ExcelPlainTable.IsOff(_root.Element(S + "sheetPr")?.Attribute("filterMode")) ||
-            filters.Length > 1 || filters.Any(filter => !ExcelPlainTable.IsInactiveFilter(filter));
+        ExcelPlainAutoFilter? activeFilter = null;
+        if (!readOnly)
+            readOnly = !ReadPlainAutoFilter(maxColumns, out activeFilter);
         var links = _root.Elements(S + "hyperlinks").Elements(S + "hyperlink")
             .Select(link => CellRange.Parse(Required(link, "ref"))).ToArray();
         var calculated = _formulaRanges.Where(formula => formula.Type is "array" or "dataTable")
@@ -276,6 +276,8 @@ internal sealed partial class ExcelWorksheet
         if (!readOnly)
             readOnly = !ReadConditionalRanges(locked, maxLocked, out unlockedFormats) ||
                 !ReadPlainTables(tables, locked, maxLocked - unlockedFormats);
+        if (!readOnly && activeFilter is not null)
+            readOnly = tables.Concat(_merged).Any(range => ExcelPlainTable.Intersects(range, activeFilter.Range));
         var validations = readOnly ? [] : ExcelPlainValidation.Read(_package, _root, _part);
         readOnly |= validations is null;
         _package.Charge(32L * (locked.Count + links.Length + tables.Count + unlockedFormats));
@@ -283,6 +285,7 @@ internal sealed partial class ExcelWorksheet
             links.Length == 0 && !hasSpecialCells;
         _plainEditing = new PlainEditingRestrictions(readOnly, links, locked.ToArray(), calculated, sharedRanges,
             tables.ToArray(), columnStyles, validations ?? [], locked.Count + unlockedFormats < maxLocked, canEditDropdowns);
+        PlainAutoFilter = readOnly ? null : activeFilter;
     }
 
     private static void IndexSharedFormula(Dictionary<uint, SharedFormula?> groups,
@@ -983,6 +986,7 @@ internal sealed partial class ExcelWorksheet
             return changed;
         if (textCountDelta != 0)
             _package.AdjustTextStringCount(textCountDelta);
+        ReapplyPlainAutoFilter(changed);
         foreach (var rowIndex in changed.Select(address => address.Row).Distinct())
         {
             var row = _rows[rowIndex];

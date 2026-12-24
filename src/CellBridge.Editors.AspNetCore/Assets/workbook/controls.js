@@ -270,7 +270,9 @@ export function updateWorksheetActions() {
     const layout = model.sheet?.layout;
     namesButton.disabled = viewNamesButton.disabled = authoring.applying || Boolean(submission.changes) ||
         !model.sheet || (!canNameSelection() && !model.workbook.namedRanges.size);
-    viewToolsButton.disabled = blocked && viewNamesButton.disabled;
+    const print = element('print');
+    print.disabled = !model.sheet || authoring.applying || Boolean(inputState.edit && inputState.edit.sheet !== model.sheet.name);
+    viewToolsButton.disabled = blocked && viewNamesButton.disabled && print.disabled;
     freezeFirstRow.disabled = freezeFirstColumn.disabled = toggleGridlines.disabled = blocked;
     extendViewButton.disabled = blocked || !visible;
     freezePanes.disabled = blocked || !visible || (cursor.active.row === 0 && cursor.active.column === 0);
@@ -278,6 +280,10 @@ export function updateWorksheetActions() {
     const gridlineLabel = layout?.showGridLines === false ? 'Show gridlines' : 'Hide gridlines';
     if (toggleGridlines.textContent !== gridlineLabel) toggleGridlines.textContent = gridlineLabel;
     const savedFilter = model.sheet?.autoFilter && rangeLabel(model.sheet.autoFilter);
+    const clearFilters = element('clear-auto-filter-criteria');
+    clearFilters.hidden = !(savedFilter && layout?.autoFilterCriteria?.length);
+    clearFilters.disabled = clearFilters.hidden || blocked || Boolean(cursor.filterView)
+        || model.peerRefreshPending || layout?.canEditAutoFilterCriteria !== true;
     const filterBlocked = blocked || layout?.canEditAutoFilter !== true || Boolean(cursor.filterView) || model.peerRefreshPending;
     const filterRange = rangeAddress(first, last);
     setAutoFilter.disabled = filterBlocked || !visible || !!chart || !dataRows || merged || touchesTable ||

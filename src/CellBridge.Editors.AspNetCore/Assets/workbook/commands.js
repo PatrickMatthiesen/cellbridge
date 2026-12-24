@@ -47,6 +47,11 @@ function worksheetCommandReason(node) {
         if (inputState.edit && inputState.edit.sheet !== model.sheet.name) return 'Finish editing the formula first.';
         if (!hasVisibleSelection()) return 'Select visible cells.';
     }
+    if (node.id === 'clear-auto-filter-criteria') {
+        if (cursor.filterView) return 'Clear the personal filter view first.';
+        if (model.peerRefreshPending) return 'Wait for the latest worksheet changes.';
+        return 'Open this worksheet in Excel to change its saved filters.';
+    }
     if (node === setAutoFilter || node === removeAutoFilter) {
         if (cursor.filterView) return 'Clear the filter view first.';
         if (!model.sheet.layout?.canEditAutoFilter) return 'Open this worksheet in Excel to change its filter arrows.';

@@ -1,0 +1,102 @@
+#print-preview {
+    --paper-width: 210mm;
+    --paper-height: 297mm;
+    background: var(--hover);
+}
+#print-preview.print-landscape { --paper-width: 297mm; --paper-height: 210mm; }
+.print-page {
+    position: relative;
+    overflow: hidden;
+    width: var(--paper-width);
+    height: var(--paper-height);
+    background: white;
+}
+.print-content {
+    position: absolute;
+    inset: 12mm;
+    transform-origin: top left;
+}
+.print-content .workbook-chart { z-index: 1; }
+
+@media screen {
+    #print-preview.print-direct { visibility: hidden; pointer-events: none; }
+    /* Leave the virtual grid at its original size and scroll position. */
+    body:has(> #print-preview:not(.print-direct)) > :not(#print-preview) { visibility: hidden; }
+    #print-preview {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+    }
+    .print-toolbar {
+        overflow: auto;
+        max-height: 50dvh;
+        flex: none;
+        background: white;
+        border-bottom: 1px solid var(--line);
+    }
+    .print-heading, .print-settings {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 8px var(--side);
+    }
+    .print-heading {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        border-bottom: 1px solid var(--line);
+        background: white;
+    }
+    .print-heading h2 { margin: 0; font-size: 16px; }
+    #print-confirm {
+        margin-left: auto;
+        padding-inline: 20px;
+        background: var(--green);
+        color: white;
+        font-weight: 600;
+    }
+    #print-confirm:enabled:hover { background: #075d38; }
+    .print-settings { flex-wrap: wrap; }
+    .print-settings label {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        min-width: 0;
+    }
+    .print-settings select { border-color: var(--line); padding-inline: 6px; max-width: 100%; }
+    #print-status { margin-left: auto; color: var(--muted); overflow-wrap: anywhere; }
+    #print-pages {
+        overflow: auto;
+        flex: 1;
+        padding: 16px;
+        overscroll-behavior: contain;
+    }
+    #print-pages:focus-visible { outline: 2px solid var(--green); outline-offset: -2px; }
+    .print-page {
+        margin: 0 auto 16px;
+        zoom: var(--preview-scale, 1);
+        box-shadow: 0 1px 5px #1d273630;
+    }
+}
+@media screen and (max-width: 740px) {
+    .print-settings { gap: 8px; }
+    .print-settings label { flex: 1 1 120px; display: grid; gap: 2px; font-size: 12px; }
+    .print-settings select { min-height: 40px; font-size: 16px; }
+    #print-status { flex-basis: 100%; }
+}
+@media print {
+    @page { size: A4 portrait; margin: 0; }
+    @page worksheet-landscape { size: A4 landscape; margin: 0; }
+    html body, #print-preview { height: auto; display: block; overflow: visible; background: white; }
+    body > :not(#print-preview), .print-toolbar { display: none !important; }
+    body:has(> #print-preview.print-landscape) { page: worksheet-landscape; }
+    .print-page {
+        height: calc(var(--paper-height) - 1px);
+        break-inside: avoid;
+        print-color-adjust: exact;
+        -webkit-print-color-adjust: exact;
+    }
+    .print-page + .print-page { break-before: page; }
+}

@@ -32,7 +32,7 @@ internal sealed record BrowserChange(string Sheet, string Address, string Value,
 internal static partial class BrowserWorkbook
 {
     private const int MaxColumns = 128;
-    private const int MaxRows = 10_000;
+    private const int MaxRows = ExcelPlainAutoFilter.MaxRows;
     private const int MaxChanges = 1_000;
     internal const int MaxSheets = 128;
     private const int MaxRestrictedRanges = 512;

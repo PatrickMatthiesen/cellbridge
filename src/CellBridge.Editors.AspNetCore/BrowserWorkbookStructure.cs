@@ -16,6 +16,7 @@ internal static partial class BrowserWorkbookStructure
             throw new InvalidDataException("Choose a range inside the browser grid.");
 
         var worksheet = Root(sheet);
+        GuardAutoFilterStructure(worksheet, range, edit.Kind);
         switch (edit.Kind)
         {
             case "insertRow" or "deleteRow" or "insertColumn" or "deleteColumn":
@@ -59,6 +60,49 @@ internal static partial class BrowserWorkbookStructure
         ExcelPlainTable.TryRange(text, out var range)
             ? range
             : throw new InvalidDataException("Choose a valid Excel cell or range.");
+
+    private static void GuardAutoFilterStructure(Worksheet worksheet, CellRange range, string kind)
+    {
+        var filter = worksheet.GetFirstChild<AutoFilter>();
+        if (filter?.HasChildren != true && worksheet.GetFirstChild<SheetProperties>()?.FilterMode?.Value != true)
+            return;
+        if (!ExcelPlainAutoFilter.TryRange(filter?.Reference?.Value, out var active) || (kind switch
+        {
+            "rowHeight" => range.Start.Row <= active.End.Row && range.End.Row >= active.Start.Row,
+            "columnWidth" => range.Start.Column <= active.End.Column && range.End.Column >= active.Start.Column,
+            "merge" or "split" => ExcelPlainTable.Intersects(range, active),
+            _ => true
+        }))
+            throw BrowserWorkbook.InputError("Clear saved filters before making this worksheet structure change.");
+    }
+
+    internal static void ApplyAutoFilterRowMask(Worksheet worksheet, CellRange range, bool[] hiddenRows)
+    {
+        var data = Data(worksheet);
+        using var rows = ReadRows(data).GetEnumerator();
+        var hasRow = rows.MoveNext();
+        for (var offset = 0; offset < hiddenRows.Length; offset++)
+        {
+            var index = range.Start.Row + offset + 1;
+            while (hasRow && rows.Current.Index < index)
+                hasRow = rows.MoveNext();
+            var hidden = hiddenRows[offset];
+            if (hasRow && rows.Current.Index == index)
+            {
+                var row = rows.Current.Element;
+                if ((row.Hidden?.Value == true) != hidden)
+                    row.Hidden = hidden ? true : null;
+            }
+            else if (hidden)
+            {
+                var row = new Row { RowIndex = (uint)index, Hidden = true };
+                if (hasRow)
+                    data.InsertBefore(row, rows.Current.Element);
+                else
+                    data.Append(row);
+            }
+        }
+    }
 
     private static void EditRows(Worksheet sheet, CellRange range, double? height, bool? hidden)
     {

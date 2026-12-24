@@ -23,7 +23,8 @@ function applyRange(top, left, matrix, copied, mode) {
     if (readOnlySheet(model.sheet) || !finishEdit()) return;
     const width = Math.max(...matrix.map(row => row.length));
     const first = { row: top, column: left };
-    const last = { row: top + matrix.length - 1, column: left + width - 1 };
+    const [rows, columns] = mode === 'transpose' ? [width, matrix.length] : [matrix.length, width];
+    const last = { row: top + rows - 1, column: left + columns - 1 };
     if (last.row >= rowCount || last.column >= columnCount) {
         setNotice('The pasted range must fit within ' + gridRange + '.');
         return;
@@ -48,7 +49,10 @@ function applyRange(top, left, matrix, copied, mode) {
 function* pasteChanges(top, left, matrix, width, copied, result, mode) {
     for (const [rowOffset, row] of matrix.entries()) {
         for (const [columnOffset, text] of row.entries()) {
-            const position = { row: top + rowOffset, column: left + columnOffset };
+            // Read the original snapshot in order, even when the destination overlaps the source.
+            const position = mode === 'transpose'
+                ? { row: top + columnOffset, column: left + rowOffset }
+                : { row: top + rowOffset, column: left + columnOffset };
             const cellAddress = address(position);
             if (!positionVisible(position)) {
                 setNotice('Paste needs a visible destination range. Check ' + cellAddress + '. Nothing was pasted.');
@@ -78,7 +82,8 @@ function* pasteChanges(top, left, matrix, width, copied, result, mode) {
                 continue;
             }
             const formula = copied?.formulas.has(offset) ?? false;
-            const value = formula ? shiftedFormula(text, position.row - copied.sourceRows[rowOffset], left - copied.left) : text;
+            const value = formula ? shiftedFormula(text, position.row - copied.sourceRows[rowOffset],
+                position.column - (copied.left + columnOffset)) : text;
             if (value === null) {
                 setNotice('Cannot paste a formula into ' + cellAddress +
                     '. Check the formula syntax and keep references within ' + gridRange + '.');

@@ -358,7 +358,11 @@ PowerPoint presentation with fresh names. Open each with **Edit in browser**.
    and check the number formats and fill. In F1, type `=SUM(`, drag from E2
    to E3, then widen column E. Check that the range highlight widens and
    the caret stays in F1. Type `)` and press Enter. Check that F1 shows 11. Filter D1:E3 by
-   name, check that F1 still shows 11 and clear the filter.
+   name, check that F1 still shows 11 and clear the filter. Repeat with
+   **Save in workbook**, reopen the file, check the hidden row and clear
+   the saved filter. Copy D1:E3 and choose **Transpose** at D5. Check that
+   the names run across the first row and Undo removes the entire paste.
+   Preview D1:E3 with Ctrl+P and check that **Selection** excludes F1.
    Select D1:E3 and insert a chart titled `Scores`. Right-click the chart and
    check for **Position chart** and **Delete chart**. Press Escape, drag the
    chart's move handle and release it. Reopen the workbook to verify

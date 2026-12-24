@@ -113,12 +113,14 @@ export function filterArrow(column) {
     button.type = 'button';
     button.className = 'filter-arrow';
     button.tabIndex = -1;
-    button.title = 'Filter column ' + columnName(column) + ' only for you (Alt+↓)';
+    const active = model.sheet.layout.autoFilterCriteria?.some(filter => filter.column === column + 1);
+    button.classList.toggle('is-filtered', Boolean(active));
+    button.title = 'Filter column ' + columnName(column) + (active ? ' · Saved filter active' : '') + ' (Alt+↓)';
     button.setAttribute('aria-label', button.title);
     button.setAttribute('aria-haspopup', 'dialog');
     button.setAttribute('aria-controls', filterDialog.id);
     button.setAttribute('aria-keyshortcuts', 'Alt+ArrowDown');
-    // Leave the selection and any linked header alone when opening a private view.
+    // Leave the selection and any linked header alone when opening the menu.
     button.addEventListener('pointerdown', event => event.stopPropagation());
     button.addEventListener('mousedown', event => {
         event.preventDefault();

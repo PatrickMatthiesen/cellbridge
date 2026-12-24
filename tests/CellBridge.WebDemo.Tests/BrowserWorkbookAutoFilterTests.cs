@@ -122,6 +122,112 @@ public sealed class BrowserWorkbookAutoFilterTests
         Assert.Null(Layout(removedNameless).AutoFilter);
     }
 
+    [Fact]
+    public void SavesCombinesReplacesAndClearsNativeValueFilters()
+    {
+        const string range = "B6:C11";
+        using var source = CreateFilterData();
+        Assert.True(Layout(source).CanEditAutoFilterCriteria);
+        var request = JsonSerializer.Deserialize<BrowserWorkbookEdit>(
+            """{"kind":"setAutoFilterCriteria","sheet":"Buyer team's!","range":"B6:C11","filter":{"column":2,"values":["Open"],"includeBlanks":false}}""",
+            JsonSerializerOptions.Web)!;
+        source.Position = 0;
+        using var first = BrowserWorkbook.Author(source, request);
+        AssertSavedCriteria(first, [8, 10, 11, 12], new BrowserAutoFilterCriterion(2, ["Open"], false));
+        AssertRejected(first, "setAutoFilter", "B6:C12");
+        AssertRejected(first, "removeAutoFilter", range);
+        AssertRejected(first, "rowHeight", "A8", type: "unhide");
+        AssertRejected(first, "insertRow", "A8");
+        AssertRejected(first, "merge", "B7:C7");
+        AssertRejected(first, "setAutoFilterCriteria", "B6:C10", new(2, ["Open"], false));
+        AssertRejected(first, "setAutoFilterCriteria", range, new(1, ["Open"], false));
+
+        using var combined = Edit(first, "setAutoFilterCriteria", range, new(3, ["4"], false));
+        AssertSavedCriteria(combined, [8, 9, 10, 11, 12], new(2, ["Open"], false), new(3, ["4"], false));
+        using var replaced = Edit(combined, "setAutoFilterCriteria", range, new(2, ["Closed"], true));
+        AssertSavedCriteria(replaced, [7, 9, 11, 12], new(2, ["Closed"], true), new(3, ["4"], false));
+        using var clearedColumn = Edit(replaced, "clearAutoFilterCriteria", range, new(3, [], false));
+        AssertSavedCriteria(clearedColumn, [7, 9, 12], new BrowserAutoFilterCriterion(2, ["Closed"], true));
+        using var clearedAll = Edit(clearedColumn, "clearAutoFilterCriteria", range);
+        AssertSavedCriteria(clearedAll, [12]);
+        Assert.Equal(24d, Layout(clearedAll).RowHeights[7]);
+
+        using var before = Open(source);
+        using var after = Open(clearedAll);
+        var original = Worksheet(before.WorkbookPart!, DataSheet).Worksheet!;
+        var updated = Worksheet(after.WorkbookPart!, DataSheet).Worksheet!;
+        Assert.Equal(original.GetFirstChild<DataValidations>()!.OuterXml, updated.GetFirstChild<DataValidations>()!.OuterXml);
+        Assert.Equal(original.Descendants<Cell>().Select(cell => cell.OuterXml), updated.Descendants<Cell>().Select(cell => cell.OuterXml));
+        Assert.Equal(Worksheet(before.WorkbookPart!, "Summary").Worksheet!.OuterXml,
+            Worksheet(after.WorkbookPart!, "Summary").Worksheet!.OuterXml);
+    }
+
+    [Fact]
+    public void SavedFilterUpdatesItsHiddenMaskAfterLiteralEdits()
+    {
+        const string range = "B6:C11";
+        using var source = CreateFilterData();
+        using var arrows = Edit(source, "setAutoFilter", range);
+        using var filtered = Edit(arrows, "setAutoFilterCriteria", range, new(3, ["4"], true));
+        AssertSavedCriteria(filtered, [9, 12], new BrowserAutoFilterCriterion(3, ["4"], true));
+        filtered.Position = 0;
+        Assert.False(BrowserWorkbook.Read(filtered).Single(sheet => sheet.Name == DataSheet).Cells
+            .Single(cell => cell.Address == "C7").ReadOnly);
+        filtered.Position = 0;
+        using var changed = BrowserWorkbook.Apply(filtered,
+            [new(DataSheet, "C7", "2", false), new(DataSheet, "C9", "4", false), new(DataSheet, "C11", "5", false)]);
+        AssertSavedCriteria(changed, [7, 11, 12], new BrowserAutoFilterCriterion(3, ["4"], true));
+        using var cleared = Edit(changed, "clearAutoFilterCriteria", range, new(3, [], false));
+        AssertSavedCriteria(cleared, [12]);
+        Assert.Equal(24d, Layout(cleared).RowHeights[7]);
+    }
+
+    [Theory]
+    [InlineData("prehidden")]
+    [InlineData("grouped")]
+    [InlineData("mismatched mask")]
+    public void RejectsFilteringWhenHiddenRowsCannotBeAssignedToTheFilter(string shape)
+    {
+        using var source = CreateFilterData(sheet =>
+        {
+            var row = sheet.Descendants<Row>().Single(item => item.RowIndex?.Value == 7U);
+            if (shape == "grouped")
+                row.OutlineLevel = 1;
+            else
+                row.Hidden = true;
+            if (shape == "mismatched mask")
+            {
+                sheet.GetFirstChild<SheetProperties>()!.FilterMode = true;
+                sheet.AddChild(new AutoFilter(new FilterColumn(new Filters(new Filter { Val = "Open" })) { ColumnId = 0U })
+                    { Reference = "B6:C11" });
+            }
+        });
+        AssertRejected(source, "setAutoFilterCriteria", "B6:C11", new(2, ["Open"], false));
+        AssertRejected(source, "clearAutoFilterCriteria", "B6:C11");
+        if (shape == "mismatched mask")
+        {
+            Assert.False(Layout(source).CanEditAutoFilterCriteria);
+            source.Position = 0;
+            Assert.True(BrowserWorkbook.Read(source).Single(sheet => sheet.Name == DataSheet).ReadOnly);
+        }
+    }
+
+    [Theory]
+    [InlineData("""<filters><dateGroupItem year="2026" dateTimeGrouping="year"/></filters>""")]
+    [InlineData("""<dynamicFilter type="aboveAverage"/>""")]
+    [InlineData("""<customFilters><customFilter operator="greaterThan" val="4"/></customFilters>""")]
+    public void KeepsUnsupportedNativeCriteriaProtected(string criteria)
+    {
+        using var source = CreateFilterData(sheet =>
+        {
+            var column = new FilterColumn($"""<filterColumn xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" colId="0">{criteria}</filterColumn>""");
+            sheet.AddChild(new AutoFilter(column) { Reference = "B6:C11" });
+        });
+        Assert.False(Layout(source).CanEditAutoFilterCriteria);
+        AssertRejected(source, "clearAutoFilterCriteria", "B6:C11");
+        AssertRejected(source, "setAutoFilterCriteria", "B6:C11", new(2, ["Open"], false));
+    }
+
     [Theory]
     [InlineData("A6")]
     [InlineData("A6:Z6")]
@@ -292,16 +398,55 @@ public sealed class BrowserWorkbookAutoFilterTests
         return BrowserWorkbook.Read(stream).Single(sheet => sheet.Name == DataSheet).Layout;
     }
 
-    private static MemoryStream Edit(Stream stream, string kind, string range)
+    private static void AssertSavedCriteria(Stream stream, uint[] hidden, params BrowserAutoFilterCriterion[] criteria)
     {
-        stream.Position = 0;
-        return BrowserWorkbook.Author(stream, new(kind, DataSheet, range));
+        var layout = Layout(stream);
+        Assert.Equal(new BrowserReadOnlyRange(6, 2, 11, 3), layout.AutoFilter);
+        Assert.True(layout.CanEditAutoFilterCriteria);
+        Assert.Equal(criteria.Length == 0, layout.CanEditAutoFilter);
+        var json = JsonSerializer.Serialize(layout, JsonSerializerOptions.Web);
+        Assert.Contains("\"canEditAutoFilterCriteria\":true", json);
+        if (criteria.Length == 0)
+        {
+            Assert.Null(layout.AutoFilterCriteria);
+            Assert.DoesNotContain("\"autoFilterCriteria\"", json);
+        }
+        else
+            Assert.Equal(JsonSerializer.Serialize(criteria), JsonSerializer.Serialize(layout.AutoFilterCriteria));
+        using var document = Open(stream);
+        var workbook = document.WorkbookPart!;
+        var sheet = Worksheet(workbook, DataSheet).Worksheet!;
+        Assert.Empty(new OpenXmlValidator(FileFormatVersions.Office2019).Validate(document)
+            .Select(error => $"{error.Path?.XPath}: {error.Description}"));
+        var database = Assert.Single(workbook.Workbook!.DefinedNames!.Elements<DefinedName>());
+        Assert.Equal(DataPrefix + "$B$6:$C$11", database.Text);
+        Assert.Equal(criteria.Length > 0, sheet.GetFirstChild<SheetProperties>()!.FilterMode?.Value == true);
+        Assert.Equal("FF1A2B3C", sheet.GetFirstChild<SheetProperties>()!.GetFirstChild<TabColor>()!.Rgb!.Value);
+        var filter = Assert.Single(sheet.Elements<AutoFilter>());
+        Assert.Equal("B6:C11", filter.Reference!.Value);
+        Assert.Collection(filter.Elements<FilterColumn>(), criteria.Select(criterion => (Action<FilterColumn>)(column =>
+        {
+            Assert.Equal((uint)(criterion.Column - 2), column.ColumnId!.Value);
+            var values = Assert.Single(column.Elements<Filters>());
+            Assert.Equal(criterion.IncludeBlanks, values.Blank?.Value == true);
+            Assert.Equal(criterion.Values, values.Elements<Filter>().Select(value => value.Val!.Value));
+        })).ToArray());
+        Assert.Equal(hidden, sheet.Descendants<Row>().Where(row => row.Hidden?.Value == true)
+            .Select(row => row.RowIndex!.Value));
     }
 
-    private static void AssertRejected(MemoryStream source, string kind, string range)
+    private static MemoryStream Edit(Stream stream, string kind, string range, BrowserAutoFilterCriterion? filter = null,
+        string? type = null)
+    {
+        stream.Position = 0;
+        return BrowserWorkbook.Author(stream, new(kind, DataSheet, range, Type: type, Filter: filter));
+    }
+
+    private static void AssertRejected(MemoryStream source, string kind, string range, BrowserAutoFilterCriterion? filter = null,
+        string? type = null)
     {
         var before = source.ToArray();
-        Assert.Throws<InvalidDataException>(() => Edit(source, kind, range));
+        Assert.Throws<InvalidDataException>(() => Edit(source, kind, range, filter, type));
         Assert.Equal(before, source.ToArray());
     }
 
@@ -317,6 +462,22 @@ public sealed class BrowserWorkbookAutoFilterTests
     private static WorksheetPart Worksheet(WorkbookPart book, string name) =>
         (WorksheetPart)book.GetPartById(book.Workbook!.Sheets!.Elements<Sheet>()
             .Single(sheet => sheet.Name?.Value == name).Id!.Value!);
+
+    private static MemoryStream CreateFilterData(Action<Worksheet>? configure = null) =>
+        CreateWorkbook((_, sheet) =>
+        {
+            sheet.AddChild(new SheetProperties(new TabColor { Rgb = "FF1A2B3C" }));
+            var data = sheet.GetFirstChild<SheetData>()!;
+            data.RemoveAllChildren<Row>();
+            data.Append(
+                new Row(TextCell("B6", "Status"), TextCell("C6", "Count")) { RowIndex = 6U },
+                new Row(TextCell("B7", "Open"), NumberCell("C7", "4")) { RowIndex = 7U, Height = 24, CustomHeight = true },
+                new Row(TextCell("B8", "Closed"), NumberCell("C8", "4")) { RowIndex = 8U },
+                new Row(TextCell("B9", "Open"), NumberCell("C9", "2")) { RowIndex = 9U },
+                new Row(TextCell("A10", "Blank status"), NumberCell("C10", "4")) { RowIndex = 10U },
+                new Row(TextCell("A12", "Hidden outside range")) { RowIndex = 12U, Hidden = true });
+            configure?.Invoke(sheet);
+        });
 
     private static MemoryStream CreateWorkbook(Action<WorkbookPart, Worksheet>? configure = null)
     {
@@ -356,4 +517,7 @@ public sealed class BrowserWorkbookAutoFilterTests
 
     private static Cell TextCell(string reference, string text) =>
         new(new InlineString(new Text(text))) { CellReference = reference, DataType = CellValues.InlineString };
+
+    private static Cell NumberCell(string reference, string value) =>
+        new(new CellValue(value)) { CellReference = reference };
 }

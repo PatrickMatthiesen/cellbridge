@@ -131,8 +131,9 @@ current file changed, reload the history before deciding whether to restore.
   rows or replace a calculated column with its verified values.
   Open **Validation options** and choose **Dropdown** on a simple worksheet to create a
   list of allowed values. Use **Data validation** to set number limits
-  or edit list choices. **Filter view** filters one column for the current
-  tab only. **Add filter arrows** saves the range in the worksheet. Press
+  or edit list choices. **Filter view** can filter one column in the current
+  tab or save value filters in the workbook on supported worksheet ranges.
+  Press Ctrl+P or Command+P to preview the worksheet or selection. Press
   Shift+F2 on a cell to add a note that saves in the workbook.
   Set font, fill, alignment, wrapping and number format on editable cells.
   Choose a currency, edit a supported custom format or change decimal places
@@ -146,7 +147,8 @@ current file changed, reload the history before deciding whether to restore.
   press Shift+F10, for its actions. Text inputs keep
   the browser's native context menu. **Paste copied cells** carries supported
   formatting and adjusts relative references. **Paste values** and
-  **Paste formatting** transfer one or the other. Drag a row or column
+  **Paste formatting** transfer one or the other. **Transpose** swaps rows
+  and columns. Drag a row or column
   divider or double-click to fit the contents. If you have unsaved cell
   edits, the new size saves together with them.
 - **Slides.** Open the arrow beside **New slide** for eight layouts. Use

@@ -144,6 +144,14 @@ interface WorkbookChartAnchor {
     y: number;
 }
 
+interface WorkbookFilterCriteria {
+    /** One-based column number in the worksheet. */
+    column: number;
+    /** Literal cell values. Select blanks separately. */
+    values: string[];
+    includeBlanks: boolean;
+}
+
 interface WorkbookSheetLayout {
     defaultRowHeight: number | null;
     defaultColumnWidth: number | null;
@@ -154,6 +162,8 @@ interface WorkbookSheetLayout {
     /** Saved worksheet filter range. Its first row contains the filter arrows. */
     autoFilter?: WorkbookReadOnlyRange;
     canEditAutoFilter?: boolean;
+    autoFilterCriteria?: WorkbookFilterCriteria[];
+    canEditAutoFilterCriteria?: boolean;
     /** Workbook names for visible rectangular ranges on this sheet, in A1 notation. */
     namedRanges?: Record<string, string>;
     /** Navigable worksheet-scoped names defined on this sheet, in A1 notation. */
@@ -336,8 +346,11 @@ type WorkbookTableStyle = 'TableStyleMedium2' | 'TableStyleMedium4' | 'TableStyl
 type WorkbookEdit = { sheet: string; range: string } & (
     /** Use the first scrollable cell, or A1 to unfreeze. */
     { kind: 'freezePanes' } |
-    /** Set the worksheet range or remove its exact saved range. Value choices are local. */
+    /** Set the worksheet range or remove its exact saved range. */
     { kind: 'setAutoFilter' | 'removeAutoFilter' } |
+    { kind: 'setAutoFilterCriteria'; filter: WorkbookFilterCriteria } |
+    /** Omit filter to clear every column. For one column, send empty values and includeBlanks false. */
+    { kind: 'clearAutoFilterCriteria'; filter?: WorkbookFilterCriteria } |
     { kind: 'setHyperlink'; name: string } |
     { kind: 'removeHyperlink' } |
     /** Use the worksheet name as displayed and a single A1 address. Use the anchor for merged cells. */

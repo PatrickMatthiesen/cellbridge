@@ -304,17 +304,23 @@ the reopened file before reapplying edits.
   to copy values, formulas and supported formatting within the workbook.
   Ctrl+V or Command+V does the same when the browser keeps the copy metadata.
   Use **Paste values** for results only or **Paste formatting** for styles
-  only. **Paste text** keeps destination formatting. Text inputs keep the
+  only. **Transpose** swaps the copied rows and columns, carries formatting
+  and shifts formula references from each source cell. **Paste text** keeps
+  destination formatting. Text inputs keep the
   browser's native context menu. Use the link shortcut to edit an HTTP
   or HTTPS link on a populated cell or link to a cell on a visible sheet.
   Press Shift+F2 to add a plain-text note to a cell. Notes save in the
   workbook. Supported imported notes are read-only.
 
-  Select a range or a cell in a table and choose **Filter view** to show
-  rows matching values in one column. The filter only affects this browser
-  tab. **Clear filter view** restores the rows. Formulas still use all rows.
-  **Add filter arrows** saves the filter range in the worksheet. Use
-  Alt+Down on one of its headers to choose values for your view.
+  Select a range with headers and choose **Filter view**, or press Alt+Down
+  on a filter arrow. **Only my view** filters one column in this tab.
+  **Save in workbook** saves value choices on supported worksheet ranges
+  in the XLSX file. Choose values on another column to narrow the result.
+  Use **Worksheet view** to clear saved filters or remove the arrows.
+
+  Open **Worksheet view** and choose **Print** or press Ctrl+P or Command+P.
+  Preview the active worksheet or the selection, including cells outside
+  the screen. Choose orientation and scaling before printing.
 
   Use the heading menu to enter an exact size, fit contents, hide rows or
   columns or show them again. Drag or double-click a divider while typing

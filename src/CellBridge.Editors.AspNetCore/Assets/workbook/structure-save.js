@@ -3,7 +3,7 @@ import {
     historyBlocked, selectedHyperlink, selectedNote, sheetCommands, tableActions, validationTarget,
     worksheetDialogOpen, writableSheet
 } from './actions.js';
-import { address, gridBounds, rangeAddress, rangeLabel } from './addresses.js';
+import { address, columnName, gridBounds, rangeAddress, rangeLabel } from './addresses.js';
 import { trimStructureHistory } from './cells.js';
 import { chartTargetMatches } from './chart-model.js';
 import { updateControls, updateValueBar } from './controls.js';
@@ -35,6 +35,9 @@ function describeStructure(command, direction = '') {
     const details = [
         sheet + ' · ' + (kind === 'removeRule' ? 'Rule ' + command.rule.id : range),
         direction + label,
+        command.filter && 'Column ' + columnName(command.filter.column - 1),
+        command.filter && JSON.stringify(command.filter.values),
+        command.filter?.includeBlanks && 'Include blanks',
         command.link && command.link.sheet + '!' + command.link.address,
         removedLink && removedLink.targetSheet + '!' + address(removedLink.target),
         name,

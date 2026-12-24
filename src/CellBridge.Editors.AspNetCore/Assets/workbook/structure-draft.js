@@ -27,6 +27,8 @@ export const structureCommandLabels = {
     removeInternalLink: 'Remove worksheet link',
     freezePanes: 'Freeze panes',
     setAutoFilter: 'Set worksheet filter range',
+    setAutoFilterCriteria: 'Save filter',
+    clearAutoFilterCriteria: 'Clear saved filters',
     removeAutoFilter: 'Remove filter arrows',
     hideGridlines: 'Hide gridlines',
     showGridlines: 'Show gridlines',

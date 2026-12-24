@@ -912,8 +912,8 @@ for (const [permission, modify] of [
         modify(initial);
         const workbook = await openWorkbook(t, initial);
         assert.equal(workbook.element('structure').disabled, true);
-        assert.equal(workbook.element('view-tools-button').disabled, true);
-        assert.ok([...workbook.element('view-tools').querySelectorAll('button')].every(button => button.disabled));
+        assert.equal(workbook.element('view-tools-button').disabled, false);
+        assert.deepEqual([...workbook.element('view-tools').querySelectorAll('button:enabled')].map(button => button.id), ['print']);
         assert.equal(workbook.element('table-tools-button').disabled, true);
         assert.equal(workbook.element('chart-tools-button').disabled, true);
         workbook.element('structure').click();
@@ -1829,7 +1829,7 @@ test('switching schemes updates the live link shortcut, help, menu and linked ce
     assert.equal(menuItem(workbook, 'Edit link').getAttribute('aria-keyshortcuts'), linkShortcut.shortcut);
     window.CellBridgeMenu.close(true);
     assert.equal(workbook.key('k', { ctrlKey: true }), false);
-    assert.equal(workbook.key('p', { ctrlKey: true }), false);
+    assert.equal(workbook.key('k', { ctrlKey: true, altKey: true }), false);
     assert.equal(dialog.open, false);
     assert.equal(workbook.key('K', { code: 'KeyK', metaKey: true, shiftKey: true }), true);
     assert.equal(document.activeElement, element('hyperlink-url'));
@@ -2279,7 +2279,7 @@ test('cell menu on a validated worksheet combines editing with visible input nav
     assert.ok(!commands.suggested.includes('next-input'));
     assert.equal(workbook.context(element('cell-A1')), true);
     assert.deepEqual([...document.querySelectorAll('[role="menuitem"]')].map(item => item.getAttribute('aria-label')),
-        ['Copy', 'Paste copied cells', 'Paste values', 'Paste formatting', 'Paste text', 'Clear contents',
+        ['Copy', 'Paste copied cells', 'Paste values', 'Paste formatting', 'Transpose', 'Paste text', 'Clear contents',
             'Add link', 'Next input', 'Previous input', 'Apply borders', 'Create table']);
     menuItem(workbook, 'Add link').click();
     assert.equal(element('hyperlink-kind').value, 'web');
@@ -2427,7 +2427,7 @@ test('keyboard menus target the active cell and its row without changing the sel
     assert.equal(menu.style.left, '142px');
     assert.equal(menu.style.top, '74px');
     assert.deepEqual([...menu.querySelectorAll('[role="menuitem"]')].map(item => item.getAttribute('aria-label')),
-        ['Copy', 'Paste copied cells', 'Paste values', 'Paste formatting', 'Paste text', 'Clear contents',
+        ['Copy', 'Paste copied cells', 'Paste values', 'Paste formatting', 'Transpose', 'Paste text', 'Clear contents',
             'Apply borders', 'Resize table']);
     workbook.key('Escape', {}, document.activeElement);
     assert.equal(document.querySelector('[role="menu"]'), null);

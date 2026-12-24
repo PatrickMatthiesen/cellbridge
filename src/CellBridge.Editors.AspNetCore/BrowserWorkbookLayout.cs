@@ -22,7 +22,9 @@ internal sealed record BrowserSheetLayout(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanEditValidations = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserReadOnlyRange? AutoFilter = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanEditAutoFilter = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, string>? LocalNamedRanges = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, string>? LocalNamedRanges = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserAutoFilterCriterion[]? AutoFilterCriteria = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanEditAutoFilterCriteria = false)
 {
     internal static BrowserSheetLayout Read(ExcelWorksheet worksheet, CellRange grid, BrowserWorkbookFormats formats,
         IReadOnlyDictionary<uint, BrowserCellAppearance> appearances,
@@ -71,14 +73,16 @@ internal sealed record BrowserSheetLayout(
                 Math.Min(range.End.Column, grid.End.Column))).ToArray();
         workbook.Charge(64L * tableInputs.Length);
         var (frozenRows, frozenColumns) = BrowserWorkbookViews.ReadFrozenPanes(workbook.LoadedWorksheetRoot(sheetId), grid);
-        var (autoFilter, canEditAutoFilter) = BrowserWorkbook.ReadAutoFilter(workbook, sheetId, worksheet, grid, readOnly);
+        var (autoFilter, canEditAutoFilter, criteria, canEditCriteria) =
+            BrowserWorkbook.ReadAutoFilter(workbook, sheetId, worksheet, grid, readOnly);
         return new(Dimension(worksheet.DefaultRowHeight, false, 409), Dimension(worksheet.DefaultColumnWidth, false, 255),
             worksheet.ShowGridLines, rows, columns, merges, formats.Read(0), appearances, rowAppearances, columnAppearances,
             validations,
             links, BrowserConditionalFormatting.Read(workbook, sheetId, grid, formats),
             tableInputs.Length == 0 ? null : tableInputs, ReadTables(workbook, sheetId, grid, formats),
             frozenRows, frozenColumns, !readOnly && worksheet.CanEditDropdowns, namedRanges,
-            !readOnly && worksheet.CanEditValidations, autoFilter, canEditAutoFilter, localNamedRanges);
+            !readOnly && worksheet.CanEditValidations, autoFilter, canEditAutoFilter, localNamedRanges,
+            criteria, canEditCriteria);
     }
 
     private static BrowserNativeTable[]? ReadTables(ExcelPackage workbook, uint sheetId, CellRange grid, BrowserWorkbookFormats formats)

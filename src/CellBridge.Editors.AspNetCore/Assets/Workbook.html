@@ -178,7 +178,7 @@
                             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16m-4-4 4 4 4-4M12 4h9m-9 5h7m-7 5h5m-5 5h3"/></svg>
                         </button>
                         <button class="editor-icon" id="filter-view" type="button" aria-haspopup="dialog" aria-controls="filter-dialog" aria-pressed="false"
-                                aria-label="Filter view" title="Filter view by column values, only for you" disabled>
+                                aria-label="Filter view" title="Filter by value for yourself or save the filter in the workbook" disabled>
                             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18l-7 8v6l-4 2v-8z"/></svg>
                         </button>
                         <button class="editor-icon" id="validation-tools-button" type="button" aria-label="Validation options" title="Create or edit dropdowns and data validation"
@@ -191,7 +191,7 @@
                         </button>
                     </div>
                     <div class="editor-group" role="group" aria-label="Worksheet actions">
-                        <button id="view-tools-button" type="button" aria-label="Worksheet view" title="Worksheet view: freeze panes, gridlines, filter arrows and range selection"
+                        <button id="view-tools-button" type="button" aria-label="Worksheet view" title="Worksheet view: print, freeze panes, gridlines, filter arrows and range selection"
                                 data-tool-panel aria-controls="view-tools" aria-expanded="false" disabled>
                             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM3 10h18M10 4v16"/><path d="M3 4h18v6H10v10H3z" fill="currentColor" fill-opacity=".2"/></svg><span class="editor-label">View</span>
                         </button>
@@ -208,12 +208,14 @@
                     </div>
                 </div>
                 <div class="editor-tool-panel" id="view-tools" role="group" aria-label="Worksheet view options" hidden>
+                    <button id="print" type="button" title="Print or preview the worksheet (Ctrl or Cmd + P)" aria-keyshortcuts="Control+p Meta+p" disabled>Print…</button>
                     <button id="freeze-panes" type="button" title="Freeze rows above and columns to the left of the active cell" disabled>Freeze panes</button>
                     <button id="freeze-first-row" type="button" disabled>Freeze first row</button>
                     <button id="freeze-first-column" type="button" disabled>Freeze first column</button>
                     <button id="unfreeze-panes" type="button" disabled>Unfreeze panes</button>
                     <button id="toggle-gridlines" type="button" disabled>Hide gridlines</button>
                     <button id="set-auto-filter" type="button" title="Select a header row and its data to save filter arrows in the workbook" disabled>Add filter arrows</button>
+                    <button id="clear-auto-filter-criteria" type="button" title="Clear all saved filters on this sheet and keep the arrows" hidden disabled>Clear saved filters</button>
                     <button id="remove-auto-filter" type="button" title="Remove the saved filter arrows from this worksheet" hidden disabled>Remove filter arrows</button>
                     <button id="extend-view" type="button" aria-pressed="false" disabled>Extend range selection</button>
                     <button id="view-named-ranges" type="button" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Named ranges</button>
@@ -300,6 +302,7 @@
                     <button id="paste-cells" type="button" disabled>Paste copied cells</button>
                     <button id="paste-values" type="button" disabled>Paste values</button>
                     <button id="paste-formatting" type="button" disabled>Paste formatting</button>
+                    <button id="paste-transpose" type="button" disabled>Transpose</button>
                     <button id="paste-text" type="button" disabled>Paste text</button>
                     <button id="fill-down" type="button" aria-label="Fill down" aria-keyshortcuts="Control+d" title="Fill down from the top row (Ctrl + D)" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h14v4H5zM12 10v11m-5-5 5 5 5-5"/></svg>Fill down<kbd>Ctrl+D</kbd>
@@ -691,11 +694,19 @@
                         <h2 id="filter-heading">Filter view</h2>
                         <p id="filter-range"></p>
                     </header>
-                    <p id="filter-help"><span id="filter-saved" hidden>The workbook stores the filter arrows. </span>Only you see this view. Your value choices are never saved or exported.</p>
+                    <div class="filter-options" id="filter-scope" role="radiogroup" aria-label="Filter scope" hidden>
+                        <label class="sort-choice"><input type="radio" name="scope" id="filter-personal" checked>Only my view</label>
+                        <label class="sort-choice"><input type="radio" name="scope" id="filter-workbook" aria-describedby="filter-help">Save in workbook</label>
+                    </div>
+                    <p id="filter-help" aria-live="polite"><span id="filter-saved" hidden>The arrows are saved. </span><span id="filter-description"></span></p>
                     <label class="structure-field">Column
                         <select id="filter-column"></select>
                     </label>
                     <label class="sort-choice"><input type="checkbox" id="filter-header"> First row is a header</label>
+                    <div class="filter-options" id="filter-clears" hidden>
+                        <button id="filter-clear-column" type="button">Clear column</button>
+                        <button id="filter-clear-saved" type="button">Clear all filters</button>
+                    </div>
                     <input type="search" id="filter-search" aria-label="Search values" placeholder="Search values" autocomplete="off">
                     <div class="filter-options">
                         <label class="sort-choice"><input type="checkbox" id="filter-all"><span>Select all</span></label>
@@ -707,8 +718,9 @@
                         <span id="filter-page" role="status"></span>
                         <button type="button" id="filter-next">Next</button>
                     </div>
+                    <p id="filter-message" class="worksheet-warning" role="alert" hidden></p>
                     <footer>
-                        <button id="filter-reset" type="button">Clear filter</button>
+                        <button id="filter-reset" type="button">Clear my view</button>
                         <button id="filter-cancel" type="button">Cancel</button>
                         <button class="worksheet-primary" id="filter-apply" type="submit">Apply</button>
                     </footer>
@@ -894,7 +906,8 @@
                     <li>Use the plus button to add a worksheet. Open Worksheet actions or right-click a tab to rename or delete it. Double-click a tab to rename it.</li>
                     <li>Choose View to show or hide gridlines, or freeze the rows above and columns to the left of the active cell. For example, select B2 to freeze row 1 and column A.</li>
                     <li>Select a header row and its data, then choose View to add or replace the worksheet's saved filter arrows. You can also remove them in View.</li>
-                    <li>Click a filter arrow, press <kbd>Alt</kbd> + <kbd>↓</kbd> on a header, or choose Filter view beside Sort. Your choices hide rows only for you. Clear the filter in the status bar or switch sheets to show all rows again.</li>
+                    <li>Click a filter arrow, press <kbd>Alt</kbd> + <kbd>↓</kbd> on a header, or choose Filter view beside Sort. Choose a personal view to hide rows just for you, or save the filter in the workbook. Clear saved filters in View to keep the arrows and show all matching rows again.</li>
+                    <li>Use <kbd>Ctrl+P</kbd> or <kbd>Cmd+P</kbd> to preview and print the worksheet or selection.</li>
                     <li>Use the arrow beside the name box to create, edit or visit a named range. Type a workbook name or a name on this sheet into the box. Use Sheet1!Budget for a name on another sheet. Select the exact range to remove its name.</li>
                     <li>Open Validation and choose Dropdown to enter one option per line. Select one cell in a dropdown to edit or remove the list for its entire range.</li>
                     <li>Open Validation and choose Data validation to limit entries to numbers or a list. Select one cell in an existing rule to change or remove the rule for its entire range.</li>
@@ -911,7 +924,7 @@
                     <li>Drag the fill handle to repeat cells. Select a range and use <kbd>Ctrl+D</kbd> to fill down or <kbd>Ctrl+R</kbd> to fill right. Relative references adjust with fill and paste.</li>
                     <li>Choose a font, size or horizontal alignment on the toolbar. Clear a font field to restore its default. Open Format for strikethrough and vertical alignment.</li>
                     <li>Choose a currency on the toolbar. Open Format to change decimal places, toggle the thousands separator or clear the cell fill.</li>
-                    <li>Open Paste for fill and paste options. Paste values uses the results available when you copied the cells. Paste formatting keeps destination values and formulas. Paste text reads the system clipboard.</li>
+                    <li>Open Paste for fill and paste options. Paste values uses the results available when you copied the cells. Paste formatting keeps destination values and formulas. Transpose swaps rows and columns, including formatting. Paste text reads the system clipboard.</li>
                     <li>Drag a heading divider to resize. Use Undo to reverse a resize or row insertion.</li>
                     <li>Sort moves values and keeps formatting in place. Check the sort range includes related columns.</li>
                 </ul>

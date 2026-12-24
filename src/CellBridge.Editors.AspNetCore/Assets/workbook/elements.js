@@ -127,7 +127,10 @@ export const applyBorder = element('apply-border');
 export const copyCellsButton = element('copy-cells');
 export const pasteToolsButton = element('paste-tools-button');
 export const pasteTextButton = element('paste-text');
-export const pasteButtons = { all: element('paste-cells'), values: element('paste-values'), formatting: element('paste-formatting') };
+export const pasteButtons = {
+    all: element('paste-cells'), values: element('paste-values'),
+    formatting: element('paste-formatting'), transpose: element('paste-transpose')
+};
 export const noFillButton = element('no-fill');
 export const numberFormat = element('number-format');
 export const currencyButton = element('currency-button');

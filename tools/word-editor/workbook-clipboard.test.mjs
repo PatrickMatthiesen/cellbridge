@@ -350,6 +350,43 @@ test('toolbar Copy and Paste values snapshot calculated results and keep number 
     ]);
 });
 
+test('Transpose swaps an overlapping rectangle once and moves each formula from its own source cell', async t => {
+    const page = await openWorkbook(t, [
+        cell('A1', 'Start'), cell('B1', '7', { formula: '=B5+$A$1+B$2+$C6', rawType: 'formula', format: { italic: true } }),
+        cell('C1', 'End'), cell('A2', '1', { rawType: 'number' }), cell('B2', '2'), cell('C2', '123'),
+    ]);
+    const { element } = page;
+    page.select('A1:C2');
+    page.clipboard('copy');
+    page.select('C2');
+    page.menu('Transpose').click();
+    assert.equal(element('address').value, 'C2:D4');
+    assert.equal(element('cell-C2').textContent, 'Start');
+    assert.equal(element('cell-D2').textContent, '1');
+    assert.equal(element('cell-C3').style.fontStyle, 'italic');
+    assert.equal(element('cell-C4').textContent, 'End');
+    assert.equal(element('cell-D4').textContent, '123');
+    element('undo').click();
+    assert.equal(element('cell-C2').textContent, '123');
+    assert.equal(element('cell-D4').textContent, '');
+    element('redo').click();
+    element('save').click();
+    await setImmediate();
+    const changes = page.requests[0].changes;
+    assert.equal(changes.find(change => change.address === 'C3').value, '=C7+$A$1+C$2+$C8');
+    assert.equal(changes.find(change => change.address === 'D4').literalType, 'string');
+});
+
+test('Transpose checks the swapped dimensions before writing any cells', async t => {
+    const page = await openWorkbook(t, [cell('A1', 'one'), cell('A2', 'two')]);
+    page.select('A1:A2');
+    page.clipboard('copy');
+    page.select('DX1');
+    page.element('paste-transpose').click();
+    assert.match(page.window.document.body.textContent, /pasted range must fit/);
+    assert.ok(page.element('undo').disabled);
+});
+
 test('Paste formatting uses the appearance and draft without moving a formula or changing protected cells', async t => {
     const style = { underline: true, horizontal: 'center', vertical: 'center', wrap: true, fontSize: 14 };
     const page = await openWorkbook(t, [
