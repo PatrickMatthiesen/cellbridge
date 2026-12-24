@@ -65,7 +65,7 @@ export function bindWorksheetTools() {
             const panel = button.closest('.editor-tool-panel');
             const anchor = panel ? toolbar.querySelector('[aria-controls="' + panel.id + '"]') : button;
             if (panel) anchor.setAttribute('aria-expanded', 'false');
-            if (chartTools.contains(button)) openSelectedChartCommand(kind, undefined, anchor);
+            if (chartTools.contains(button) && kind !== 'addChart') openSelectedChartCommand(kind, undefined, anchor);
             else startStructure(kind, selectionTarget(), anchor);
         });
     }

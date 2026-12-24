@@ -595,6 +595,26 @@ test('font menus and Format actions close after selection and restore grid focus
     assert.equal(window.document.activeElement, grid);
 });
 
+test('Paste and fill works without copied cells and returns focus to the grid', async t => {
+    const page = await openWorkbook(t, [cell('A1', 'Hello')]);
+    const { grid, element, window } = page;
+    for (const [range, id, key, destination] of [
+        ['A1:A2', 'fill-down', 'Control+d', 'A2'],
+        ['A1:B1', 'fill-right', 'Control+r', 'B1'],
+    ]) {
+        page.select(range);
+        element('paste-tools-button').click();
+        const button = element(id);
+        assert.equal(button.closest('.editor-tool-panel'), element('paste-tools'));
+        assert.equal(button.getAttribute('aria-keyshortcuts'), key);
+        button.click();
+        await Promise.resolve();
+        assert.equal(element('paste-tools').hidden, true);
+        assert.equal(window.document.activeElement, grid);
+        assert.equal(element('cell-' + destination).textContent, 'Hello');
+    }
+});
+
 test('currency menu preserves precision and formatting paste restores the exact source preset', async t => {
     const source = { numberFormat: 'currency', currency: 'DKK', decimals: 0, numberFormatId: 167 };
     const page = await openWorkbook(t, [

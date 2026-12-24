@@ -331,10 +331,12 @@ test('Slides palette offers only applicable layouts and uses the selected slide 
         { collaboration: true });
     const first = slideCommands(document);
     assert.ok(first.suggested.includes(byId('duplicate-slide')));
+    assert.equal(first.command('delete-slide').disabled, false);
     assert.equal(first.command('change-layout-titleContent'), undefined);
     assert.match(first.reason(byId('change-slide-layout')), /PowerPoint/);
     first.destinations[1].run();
     first.command('insert-layout-titleContent').run();
+    first.command('delete-slide').run();
     assert.deepEqual(requests, [get]);
     slideCommands(document).command('change-layout-titleContent').run();
     await setImmediate();
@@ -2582,7 +2584,7 @@ test('Slides keeps navigation and paragraph editing available with read-only sli
     assert.equal(editor.byId('new-slide').disabled, true);
     editor.byId('slide-actions').click();
     const actions = slideMenuItems(editor.document);
-    for (const label of ['Add slide at end', 'Move slide earlier', 'Move slide later'])
+    for (const label of ['Add slide at end', 'Move slide earlier', 'Move slide later', 'Delete slide'])
         assert.ok(isMenuItemDisabled(actions.get(label)), label);
     assert.equal(isMenuItemDisabled(actions.get('Slide background…')), false);
     editor.key(editor.document.activeElement, 'Escape');
@@ -3724,8 +3726,9 @@ test('Slides keeps permanent toolbar controls in place and disables inapplicable
     assert.ok(shapeMenu);
     const items = slideMenuItems(document);
     assert.deepEqual([...items.keys()], [
-        'Rectangle', 'Rounded rectangle', 'Ellipse', 'Triangle', 'Diamond', 'Right arrow',
-        'Line', 'Line arrow', 'Double arrow', 'Customize shape…',
+        ...['Text box', 'Rectangle', 'Rounded rectangle', 'Ellipse', 'Triangle', 'Diamond', 'Right arrow',
+            'Line', 'Line arrow', 'Double arrow'].flatMap(label => [label, 'Draw ' + label.toLowerCase()]),
+        'Customize shape…',
     ]);
     items.get('Rectangle').click();
     await setImmediate();
@@ -3770,7 +3773,7 @@ test('Slides inserts a line from the palette and anchors line style to its toolb
     const saved = identifiedRevision('v2', [firstSlide]);
     delete saved.presenceScope;
     saved.deck.slides[0].shapes.push(lineRevision('v2', {}, { stroke: null }).deck.slides[0].shapes[0]);
-    const { byId, document, requests } = await openEditor(t, [data, proof(saved)]);
+    const { byId, document, key, requests } = await openEditor(t, [data, proof(saved)]);
     const { command } = slideCommands(document);
     assert.ok(command('insert-line') && command('insert-lineDoubleArrow'));
     command('insert-lineArrow').run();
@@ -3779,7 +3782,26 @@ test('Slides inserts a line from the palette and anchors line style to its toolb
     trigger.getBoundingClientRect = () => new document.defaultView.DOMRect(80, 20, 120, 32);
     trigger.click();
     const dialog = byId('line-style-dialog');
+    assert.ok(dialog.open && dialog.hasAttribute('data-editor-panel'));
+    assert.equal(trigger.getAttribute('aria-expanded'), 'true');
     assert.equal(dialog.style.top, '57px');
+    const outline = document.querySelector('[data-slide-paint="shapeOutline"]');
+    outline.focus();
+    assert.equal(dialog.open, false);
+    assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+    assert.equal(document.activeElement, outline);
+    key(outline, 'ArrowDown');
+    assert.equal(outline.getAttribute('aria-expanded'), 'true');
+    assert.ok(byId('slide-paint-tools').contains(document.activeElement));
+    key(document.activeElement, 'Escape');
+    assert.equal(document.activeElement, outline);
+    trigger.focus();
+    key(trigger, 'ArrowDown');
+    assert.equal(document.activeElement, dialog.querySelector('[name="width"]'));
+    key(document.activeElement, 'Escape');
+    assert.equal(dialog.open, false);
+    assert.equal(document.activeElement, trigger);
+    trigger.click();
     assert.match(byId('line-color-hint').textContent, /no color/);
     dialog.querySelector('[value="apply"]').click();
     assert.equal(dialog.open, false);
@@ -3943,7 +3965,7 @@ for (const [label, type, width, height, markers] of [
         const bounds = { x: 100, y: 50, width, height };
         const editor = await openEditor(t, [drawingRevision('v1'), proof(drawingRevision('v2', bounds))]);
         const pointer = drawingPointer(editor);
-        editor.menuAction('draw-on-slide', label);
+        editor.menuAction('insert-shape', 'Draw ' + label.toLowerCase());
         pointer('pointerdown', 100, 120);
         pointer('pointermove', 100 + width * 2, 120 + height * 2);
         const preview = editor.byId('canvas').querySelector('.draw-preview');
@@ -3960,20 +3982,19 @@ test('Slides places a default text box inside the slide edge, focuses it and und
     const editor = await openEditor(t, [drawingRevision('v1'), proof(drawingRevision('v2', bounds)), proof(drawingRevision('v3'))]);
     const { byId, document, key, requests } = editor;
     const pointer = drawingPointer(editor);
-    const button = byId('draw-on-slide');
+    const button = byId('insert-shape');
     button.focus();
     key(button, 'ArrowDown');
     assert.equal(button.getAttribute('aria-expanded'), 'true');
     const items = slideMenuItems(document);
-    assert.deepEqual([...items.keys()], [
-        'Text box', 'Rectangle', 'Rounded rectangle', 'Ellipse', 'Triangle', 'Diamond', 'Right arrow',
-        'Line', 'Line arrow', 'Double arrow',
-    ]);
-    assert.equal(byId('slide-draw-menu').querySelectorAll('svg.slide-shape-preview').length, items.size);
-    key(document.activeElement, 'ArrowDown');
-    assert.equal(document.activeElement, items.get('Rectangle'));
-    key(document.activeElement, 'ArrowUp');
+    assert.equal(byId('slide-shape-menu').querySelectorAll('svg.slide-shape-preview').length, 10);
     assert.equal(document.activeElement, items.get('Text box'));
+    key(document.activeElement, 'ArrowRight');
+    assert.equal(document.activeElement, items.get('Draw text box'));
+    key(document.activeElement, 'ArrowDown');
+    assert.equal(document.activeElement, items.get('Draw rectangle'));
+    key(document.activeElement, 'ArrowUp');
+    assert.equal(document.activeElement, items.get('Draw text box'));
     key(document.activeElement, 'Enter');
     assert.equal(button.getAttribute('aria-expanded'), 'false');
     assert.equal(document.activeElement, byId('canvas'));
@@ -3997,7 +4018,7 @@ test('Slides previews a shape in every direction and commits the released bounds
     const { byId, document, requests } = editor;
     const canvas = byId('canvas');
     const pointer = drawingPointer(editor);
-    editor.menuAction('draw-on-slide', 'Right arrow');
+    editor.menuAction('insert-shape', 'Draw right arrow');
     pointer('pointerdown', 700, 420, 1, editor.fields()[0]);
     const preview = canvas.querySelector('.draw-preview');
     assert.equal(preview.style.width, '18%');
@@ -4028,7 +4049,7 @@ test('Slides discards drawing on Escape, capture loss, blur or navigation and ke
     const canvas = byId('canvas');
     const pointer = drawingPointer(editor);
     for (const end of ['Escape', 'pointercancel', 'lostpointercapture', 'blur', 'next']) {
-        editor.menuAction('draw-on-slide', 'Ellipse');
+        editor.menuAction('insert-shape', 'Draw ellipse');
         pointer('pointerdown', 250, 100);
         pointer('pointermove', 310, 250);
         assert.ok(canvas.querySelector('.draw-preview ellipse'));
@@ -4041,7 +4062,7 @@ test('Slides discards drawing on Escape, capture loss, blur or navigation and ke
         pointer('pointerup', 310, 250);
     }
     byId('previous').click();
-    editor.menuAction('draw-on-slide', 'Text box');
+    editor.menuAction('insert-shape', 'Draw text box');
     editor.menuAction('insert-shape', 'Diamond');
     await setImmediate();
     assert.equal(byId('draw-hint').textContent, '');
@@ -4052,17 +4073,21 @@ test('Slides cancels a drawing before a peer refresh and blocks placement on a r
     const peer = Promise.withResolvers();
     const editor = await openEditor(t, [identifiedRevision('v1'), () => peer.promise], { collaboration: true });
     const pointer = drawingPointer(editor);
-    editor.menuAction('draw-on-slide', 'Rounded rectangle');
+    editor.menuAction('insert-shape', 'Draw rounded rectangle');
     pointer('pointerdown', 120, 100);
     assert.ok(editor.document.querySelector('.draw-preview'));
     await editor.advance(5000, 'v2');
-    assert.equal(editor.byId('draw-on-slide').disabled, true);
+    editor.byId('insert-shape').click();
+    const items = slideMenuItems(editor.document);
+    assert.equal(isMenuItemDisabled(items.get('Draw rounded rectangle')), true);
+    assert.equal(isMenuItemDisabled(items.get('Rounded rectangle')), false);
+    editor.key(editor.document.activeElement, 'Escape');
     assert.equal(editor.document.querySelector('.draw-preview'), null);
     pointer('pointerup', 250, 200);
     peer.resolve(Response.json({ ...identifiedRevision('v2'), canEdit: false }));
     await setImmediate();
     assert.equal(editor.byId('save-status').textContent, 'Read-only');
-    assert.equal(editor.menuAction('draw-on-slide', 'Text box'), false);
+    assert.equal(editor.menuAction('insert-shape', 'Draw text box'), false);
     assert.deepEqual(editor.requests, [get, get]);
 });
 
@@ -4321,14 +4346,14 @@ test('Slides inserts after the current slide, moves to the final index and prese
     await setImmediate();
     assert.deepEqual([...rail.children], [first, second, added, third]);
     assert.equal(editor.byId('position').value, 'Slide 3 of 4');
-    editor.byId('delete-slide').click();
+    editor.menuAction('slide-actions', 'Delete slide');
     await setImmediate();
     assert.deepEqual(editor.requests, [get, postEdit('v1', 'slideInsert', 0), postEdit('v2', 'slideMove', 1, { target: 2 }),
         postEdit('v3', 'slideDelete', 2)]);
     assert.deepEqual(editor.values(), ['Inserted slide']);
     assert.equal(editor.byId('save-status').textContent, 'Reload required');
     assert.equal(editor.byId('slide-actions').disabled, true);
-    assert.equal(editor.byId('delete-slide').disabled, true);
+    assert.equal(editor.menuAction('slide-actions', 'Delete slide'), false);
 });
 
 const slideLayouts = [
@@ -5195,7 +5220,7 @@ test('Slides restores a deleted slide and the text history on it, then redoes th
     const { byId } = editor;
     byId('next').click();
     editor.edit(0, 'Edited');
-    byId('delete-slide').click();
+    slideCommands(editor.document).command('delete-slide').run();
     await setImmediate();
     assert.deepEqual(editor.values(), ['Third slide']);
     byId('undo').click();
@@ -5264,7 +5289,7 @@ test('Slides keeps only the new chain after a reset and lets editing continue af
     byId('canvas').querySelector('.selectable').focus();
     byId('duplicate-object').click();
     await setImmediate();
-    byId('delete-slide').click();
+    editor.menuAction('slide-actions', 'Delete slide');
     await setImmediate();
     byId('undo').click();
     await setImmediate();

@@ -263,8 +263,8 @@ export function updateWorksheetActions() {
         merge: allowStructure && (dataRows > 0 || valueColumns > 0) && !merged && !touchesTable,
         split: allowStructure && merged,
         border: allowStructure && !merged && !unsupportedSelectionEdges.size,
-        createTable: allowStructure && !merged && !touchesTable,
-        addChart: dataRows >= 1 && dataRows <= 128 && valueColumns >= 1 && valueColumns <= 6
+        createTable: !chart && allowStructure && !merged && !touchesTable,
+        addChart: !chart && dataRows >= 1 && dataRows <= 128 && valueColumns >= 1 && valueColumns <= 6
     };
     structureButton.disabled = blocked;
     const layout = model.sheet?.layout;
@@ -289,18 +289,22 @@ export function updateWorksheetActions() {
     const removeLabel = 'Remove filter arrows' + (savedFilter ? ' · ' + savedFilter : '');
     if (setAutoFilter.textContent !== setLabel) setAutoFilter.textContent = setLabel;
     if (removeAutoFilter.textContent !== removeLabel) removeAutoFilter.textContent = removeLabel;
-    tableToolsButton.disabled = !tableCommands.length;
-    chartToolsButton.disabled = !chartAvailable;
+    tableToolsButton.disabled = blocked || !visible || !!chart;
+    chartToolsButton.disabled = chart ? !chartAvailable : blocked || !visible;
+    tableToolsButton.toggleAttribute('data-selected', !!table);
+    chartToolsButton.toggleAttribute('data-selected', !!chart);
+    element('validation-tools-button').disabled = !available.setDropdown && !available.setValidation;
+    element('rule-tools-button').disabled = blocked || !visible;
     grid.toggleAttribute('data-can-author', !blocked);
     for (const button of structureShortcuts) {
         const kind = button.dataset.structureCommand;
-        if (tableTools.contains(button)) {
+        if (tableTools.contains(button) && kind !== 'createTable') {
             button.disabled = !tableCommands.includes(kind);
             if (kind === 'toggleTableBandedRows') {
                 const label = bandingLabel(!table?.showRowStripes);
                 if (button.textContent !== label) button.textContent = label;
             }
-        } else if (chartTools.contains(button)) {
+        } else if (chartTools.contains(button) && kind !== 'addChart') {
             button.disabled = !chartAvailable ||
                 (kind === 'updateChart' && !chartTarget.chart.id) ||
                 (kind !== 'deleteChart' && !canOpenInteractiveWorksheetAction());

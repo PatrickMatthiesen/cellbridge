@@ -1,3 +1,4 @@
+import { bindFontPicker } from '../editor-fonts.js';
 import { canEditSelection, worksheetDialogOpen } from './actions.js';
 import { rangeLabel } from './addresses.js';
 import { record } from './cells.js';
@@ -70,21 +71,27 @@ export function toggleFormat(property, button) {
     if (!button.disabled) applyFormat(property, button.getAttribute('aria-pressed') !== 'true');
 }
 
+function prepareFormatChoice(button, choose) {
+    if (button.disabled || !finishSelectionEdit()) return;
+    const sheet = model.sheet.name;
+    const selection = rangeLabel(bounds());
+    return value => {
+        if (!button.disabled && sheet === model.sheet?.name && selection === rangeLabel(bounds())) choose(value);
+    };
+}
+
 function bindFormatMenu(button, id, choices, current, choose) {
     function open() {
-        if (button.disabled || !finishSelectionEdit()) return;
+        const commit = prepareFormatChoice(button, choose);
+        if (!commit) return;
         const menu = window.CellBridgeMenu;
         if (button.getAttribute('aria-expanded') === 'true') return menu.close(true);
-        const sheet = model.sheet.name;
-        const selection = rangeLabel(bounds());
         const selected = current();
         menu.open({
             id, anchor: button, label: button.getAttribute('aria-label'),
             items: choices.map(([value, label]) => ({
                 label, icon: value === selected ? '✓' : ' ',
-                run() {
-                    if (!button.disabled && sheet === model.sheet?.name && selection === rangeLabel(bounds())) choose(value);
-                }
+                run: () => commit(value),
             })),
             onClose: () => button.setAttribute('aria-expanded', 'false')
         });
@@ -131,9 +138,9 @@ export function bindFormatting() {
         });
     }
 
-    bindFormatMenu(fontMenus.fontName, 'font-name-menu',
-        ['Aptos', 'Arial', 'Calibri', 'Cambria', 'Consolas', 'Georgia', 'Times New Roman', 'Verdana'].map(name => [name, name]),
-        () => fontInputs.fontName.value, name => applyFormat('fontName', name));
+    bindFontPicker(fontInputs.fontName, 'Default', () => prepareFormatChoice(fontMenus.fontName, name => {
+        if (validFontName(name)) applyFormat('fontName', name);
+    }));
     bindFormatMenu(fontMenus.fontSize, 'font-size-menu',
         [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 28, 36, 48, 72].map(size => [size, size + ' pt']),
         () => Number(fontInputs.fontSize.value), size => applyFormat('fontSize', size));

@@ -1,6 +1,6 @@
 import { outlineStyleLabel } from './dialogs.js';
 import {
-    alignObjects, byId, changeLayoutButton, deleteSlideButton, drawButton, duplicateObjectButton,
+    alignObjects, byId, changeLayoutButton, duplicateObjectButton,
     duplicateSlideButton, findButton, findText, layoutButton, lineStyleButton, linkButton, newSlideButton,
     objectActions, objectSelectionCount, paintButtons, presentButton, slideActions, thumbnails,
 } from './dom.js';
@@ -8,6 +8,7 @@ import { paintDraftDirty } from './drafts.js';
 import { updateTextTools } from './formatting.js';
 import { canRenameSection, mayAuthor, slideActionAvailable } from './guards.js';
 import { future, history } from './history.js';
+import { canDraw } from './insert.js';
 import { paintChoices } from './paint.js';
 import { colorHex, editableSize } from './paragraphs.js';
 import { session } from './session.js';
@@ -96,7 +97,6 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
         findText.readOnly = Boolean(saveState.authoring);
         slideActions.disabled = !enabled || !count;
         duplicateSlideButton.disabled = !slideActionAvailable('slideDuplicate');
-        deleteSlideButton.disabled = !slideActionAvailable('slideDelete');
         const movable = slideManagementEnabled && count > 1;
         for (const [button, { slide }] of thumbnails) {
             button.draggable = movable;
@@ -118,8 +118,7 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
         for (const id of ['insert-text-box', 'insert-shape', 'insert-image', 'insert-table']) {
             byId(id).disabled = !enabled || !count;
         }
-        drawButton.disabled = !enabled || !count || model.peerRefreshPending || saveState.savingText || Boolean(saveState.savingNotes);
-        if (drawButton.disabled) interaction.cancelDrawing?.();
+        if (!canDraw()) interaction.cancelDrawing?.();
         const multiple = selection.objects.length > 1;
         const editingReason = !model.deck ? 'Load a presentation first.' : !model.canEdit ? 'This presentation is read-only.' :
             model.presenting ? 'Exit the slideshow to edit.' : 'Editing is temporarily unavailable.';

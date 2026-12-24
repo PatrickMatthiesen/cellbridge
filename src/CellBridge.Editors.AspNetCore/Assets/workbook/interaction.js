@@ -32,20 +32,18 @@ import { cancelFillDrag, finishDrag, select } from './selection.js';
 import { formulaHelp, session } from './session.js';
 import { followInternalLink, inWorksheetTools } from './sheets.js';
 import { cursor, gesture, inputState, model } from './state.js';
+import { bindZoom } from '../editor-zoom.js';
 import { openStructure } from './structure.js';
 
 let frame;
 
 function setZoom(percent) {
-    if (!finishEdit()) return;
+    if (!finishEdit()) return false;
     closeWorksheetContextMenu();
     cancelFillDrag();
     setZoomLevel(percent);
     grid.style.setProperty('--row-height', headingHeight + 'px');
     grid.style.setProperty('--cell-font', baseFont * zoom / 100 + 'px');
-    element('zoom').textContent = zoom + '%';
-    element('zoom-in').disabled = zoom >= 200;
-    element('zoom-out').disabled = zoom <= 70;
     sizeSheet();
     if (model.sheet) {
         reconcileSelection();
@@ -67,9 +65,7 @@ function scheduleRender() {
 }
 
 export function bindGridEvents() {
-    element('zoom-in').addEventListener('click', () => setZoom(zoom + 10));
-    element('zoom-out').addEventListener('click', () => setZoom(zoom - 10));
-    element('zoom').addEventListener('click', () => setZoom(100));
+    bindZoom(element('zoom'), value => setZoom(Number(value)));
 
     grid.addEventListener('scroll', scheduleRender, { passive: true });
     new ResizeObserver(scheduleRender).observe(grid);

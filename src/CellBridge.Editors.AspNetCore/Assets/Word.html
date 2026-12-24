@@ -98,21 +98,18 @@
                     </button>
                 </div>
                 <div class="editor-group" role="group" aria-label="Font">
-                    <select title="Font family: Aptos inherited from the paragraph style" id="font-family" aria-label="Font family" disabled>
-                        <optgroup label="Paragraph style">
-                            <option value="">Aptos</option>
-                        </optgroup>
-                        <option hidden disabled>Mixed</option>
-                        <optgroup label="Direct formatting">
-                            <option>Aptos</option>
-                            <option>Arial</option>
-                            <option>Calibri</option>
-                            <option>Times New Roman</option>
-                            <option>Georgia</option>
-                            <option>Verdana</option>
-                            <option>Courier New</option>
-                        </optgroup>
-                    </select>
+                    <div class="editor-font-picker">
+                        <select title="Font family: Aptos inherited from the paragraph style" id="font-family" aria-label="Font family" disabled>
+                            <optgroup label="Paragraph style">
+                                <option value="">Aptos</option>
+                            </optgroup>
+                            <option hidden disabled>Mixed</option>
+                            <optgroup label="Direct formatting"></optgroup>
+                        </select>
+                        <button id="font-family-button" type="button" aria-label="Choose font family" title="Choose font family" aria-haspopup="menu" aria-expanded="false" disabled>
+                            <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
+                        </button>
+                    </div>
                     <select title="Font size: 12 pt inherited from the paragraph style" id="font-size" aria-label="Font size" disabled>
                         <optgroup label="Paragraph style">
                             <option value="">12 pt</option>

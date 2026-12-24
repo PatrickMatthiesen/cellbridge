@@ -64,7 +64,7 @@ function worksheetCommandReason(node) {
     if (model.sheet.validations.length) {
         if (['merge', 'split', 'border', 'createTable'].includes(kind) && containsValidation(bounds()))
             return 'Select cells outside the validated inputs.';
-        if (tableTools.contains(node) && kind !== 'styleTable' && kind !== 'toggleTableBandedRows') {
+        if (tableTools.contains(node) && kind !== 'createTable' && kind !== 'styleTable' && kind !== 'toggleTableBandedRows') {
             const table = tableAt(selectionTarget().first);
             if (table && containsValidation(gridBounds(table.range)))
                 return 'This table contains validated inputs. You can still change its style.';
@@ -82,6 +82,8 @@ function worksheetCommandReason(node) {
     if (node === hyperlinkButton) return 'Select one editable cell with content.';
     if (node === noteButton) return model.sheet.canEditNotes ? 'Select one cell.' : 'Notes are read-only.';
     if (node === freezePanes) return 'Select a cell below or to the right of A1.';
+    if ((kind === 'addChart' || kind === 'createTable' || node === tableToolsButton) && cursor.selectedChart)
+        return 'Select worksheet cells first.';
     if (kind === 'merge' || kind === 'split' || kind === 'createTable') {
         if (kind === 'split') return 'Select merged cells.';
         if (rangeHasMerges(model.sheet, bounds())) return 'Unmerge the selected cells first.';

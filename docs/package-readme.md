@@ -123,7 +123,7 @@ changes can end the tab's history.
   Choose **Named ranges** beside the address box to define and edit workbook
   or worksheet names. Use **Table tools** to rename a table, change banded
   rows or replace a calculated column with its verified values.
-  Use **Dropdown** on a simple worksheet to create a
+  Open **Validation options** and choose **Dropdown** on a simple worksheet to create a
   list of allowed values. Use **Data validation** to set number limits
   or edit list choices. **Filter view** filters one column for the current
   tab only. **Add filter arrows** saves the range in the worksheet. Press
@@ -144,8 +144,8 @@ changes can end the tab's history.
   divider or double-click to fit the contents. If you have unsaved cell
   edits, the new size saves together with them.
 - **Slides.** Open the arrow beside **New slide** for eight layouts. Use
-  **Text box** to start typing or **Shape** to choose a shape. Choose
-  **Draw on slide** to place a text box or shape by clicking or dragging.
+  **Text box** to start typing or open **Shapes** to choose a shape.
+  Choose **Draw** beside a text box or shape to place it by clicking or dragging.
   Move or resize a supported chart with its handles. Choose
   **Duplicate slide** on the toolbar or in the thumbnail menu. Open the
   menu with right-click or Shift+F10. Press Ctrl+D or Command+D with a

@@ -170,6 +170,7 @@ test('horizontal bars are available for insertion and render signed values in wo
     const { window, document, element, change, key, apply, posts } = await openWorkbook(t, []);
     change('address', 'A1:C3');
     key(element('address'), 'Enter');
+    element('chart-tools-button').click();
     document.querySelector('[data-structure-command="addChart"]').click();
     change('structure-chart-type', 'bar');
     apply.click();

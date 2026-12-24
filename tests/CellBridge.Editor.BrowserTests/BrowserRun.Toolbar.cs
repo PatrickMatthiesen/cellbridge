@@ -77,8 +77,7 @@ internal static partial class BrowserRun
 
         await page.SetViewportSizeAsync(781, Laptop.Height);
         await CheckChromeWidthAsync(page);
-        await Expect(scrollLeft).ToBeHiddenAsync();
-        await Expect(scrollRight).ToBeHiddenAsync();
+        await CheckToolstripScrollAsync(strip, scrollLeft, scrollRight);
     }
 
     private static async Task CheckPermanentToolsAsync(IPage page, ILocator strip, string format)
@@ -102,20 +101,24 @@ internal static partial class BrowserRun
 
         if (format == "excel")
         {
-            foreach (var selector in new[] { "#bold", "#auto-sum", "button[data-structure-command='createTable']", "#structure", "#sort-ascending" })
+            foreach (var selector in new[] { "#bold", "#auto-sum", "#structure", "#sort-ascending", "#validation-tools-button", "#rule-tools-button" })
                 await Expect(strip.Locator(selector)).ToBeVisibleAsync();
             foreach (var selector in new[] { "#table-tools-button", "#chart-tools-button" })
             {
                 await Expect(strip.Locator(selector)).ToBeVisibleAsync();
-                await Expect(strip.Locator(selector)).ToBeDisabledAsync();
+                await Expect(strip.Locator(selector)).ToBeEnabledAsync();
             }
             return;
         }
 
         foreach (var selector in new[] { "#previous", "#next", "#position", "#zoom" })
             await Expect(page.Locator(selector)).ToBeVisibleAsync();
-        foreach (var selector in new[] { "#new-slide", "#new-slide-layout", "#change-slide-layout", "#duplicate-slide", "#delete-slide", "#insert-text-box", "#insert-shape", "#insert-image", "#insert-table", "#slide-actions" })
+        foreach (var selector in new[] { "#new-slide", "#new-slide-layout", "#change-slide-layout", "#duplicate-slide", "#insert-text-box", "#insert-shape", "#insert-image", "#insert-table", "#slide-actions" })
             await Expect(strip.Locator(selector)).ToBeVisibleAsync();
+        await strip.Locator("#slide-actions").ClickAsync();
+        await Expect(page.Locator("#slide-actions-menu").GetByRole(AriaRole.Menuitem,
+            new() { Name = "Delete slide", Exact = true })).ToBeVisibleAsync();
+        await page.Keyboard.PressAsync("Escape");
         foreach (var selector in new[] { "#object-actions", "#align-objects", "#table-tools-button" })
         {
             await Expect(strip.Locator(selector)).ToBeVisibleAsync();
@@ -127,7 +130,8 @@ internal static partial class BrowserRun
     {
         await Expect(left).ToBeInViewportAsync(new() { Ratio = 1 });
         await Expect(right).ToBeInViewportAsync(new() { Ratio = 1 });
-        await Expect(left).ToBeDisabledAsync();
+        // Resizing preserves the position of the tool last used on the phone.
+        await PanAsync(left, "el => el.scrollLeft <= 1");
         await Expect(right).ToBeEnabledAsync();
         await PanAsync(right, "el => el.scrollWidth - el.clientWidth - el.scrollLeft <= 1");
         await Expect(left).ToBeEnabledAsync();

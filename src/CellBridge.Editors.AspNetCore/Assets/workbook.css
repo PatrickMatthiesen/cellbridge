@@ -62,7 +62,7 @@ button:is([aria-pressed="true"], [aria-expanded="true"]):enabled { background: v
     stroke-linejoin: round;
 }
 :is(a, button, input, textarea, select):focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
-.formula-bar, .find-bar, .find-row, .notice, .workbook-footer, .status-bar, .zoom {
+.formula-bar, .find-bar, .find-row, .notice, .workbook-footer, .status-bar {
     display: flex;
     flex: none;
     align-items: center;
@@ -111,13 +111,15 @@ button:is([aria-pressed="true"], [aria-expanded="true"]):enabled { background: v
     text-overflow: ellipsis;
 }
 .font-entry input::placeholder { color: var(--muted); }
-.font-entry #font-size { inline-size: 61px; appearance: textfield; text-align: center; padding-inline: 2px; }
+.font-entry #font-size { inline-size: 46px; appearance: textfield; text-align: center; padding-inline: 1px; }
+#font-size::placeholder { font-size: 11px; }
 #font-size::-webkit-inner-spin-button { appearance: none; }
-.editor-toolbar .font-entry button { inline-size: 24px; padding: 0; }
+.editor-toolbar .font-entry button { inline-size: 22px; padding: 0; }
 .editor-toolbar .font-entry button svg { inline-size: 12px; block-size: 12px; }
 #font-size-menu { width: 112px; }
-#currency-button { inline-size: 60px; padding: 0; font-size: 12px; font-weight: 600; }
-#group-digits { inline-size: 44px; padding-inline: 0; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+#currency-button { inline-size: 54px; padding: 0; font-size: 12px; font-weight: 600; }
+.number-actions { display: grid; grid-template-columns: 1fr auto auto; gap: 4px; }
+.editor-toolbar[data-editor="workbook"] .number-actions .editor-icon { justify-content: center; }
 #number-format { width: 96px; height: var(--editor-control-size); }
 .alignment-entry { position: relative; }
 .alignment-entry svg {
@@ -189,9 +191,14 @@ button:is([aria-pressed="true"], [aria-expanded="true"]):enabled { background: v
     #format-tools #border-color { width: 42px; }
 }
 #paste-source { max-width: 190px; overflow-wrap: anywhere; padding-inline: 7px; color: var(--muted); font-size: 12px; }
-#paste-text { border-top-color: var(--line); }
+#paste-text, #fill-down { border-top-color: var(--line); }
 #paste-tools { min-inline-size: 158px; }
+#paste-tools kbd { margin-inline-start: auto; color: var(--muted); font: inherit; font-size: 12px; }
 #view-tools { min-inline-size: 178px; }
+.selection-hint { max-inline-size: 232px; padding: 4px 7px; color: var(--muted); font-size: 12px; }
+:is(#table-tools-button, #chart-tools-button)[data-selected] { color: var(--editor-accent); background: var(--editor-active); }
+#table-tools:has([data-structure-command="styleTable"]:enabled) .selection-hint,
+#chart-tools:has([data-structure-command="deleteChart"]:enabled) .selection-hint { display: none; }
 #toggle-gridlines, #set-auto-filter { border-top-color: var(--line); }
 #row-column-tools { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .worksheet-axis-tools { display: grid; }
@@ -200,30 +207,46 @@ button:is([aria-pressed="true"], [aria-expanded="true"]):enabled { background: v
     padding-inline-start: 4px;
 }
 
+#extend { display: none; }
 @media (pointer: coarse), (max-width: 780px) {
+    #extend { display: inline-flex; }
     #extend-view { display: none; }
     .font-entry #font-size { inline-size: 72px; }
+    #font-size::placeholder { font-size: inherit; }
     .editor-toolbar .font-entry button { inline-size: 36px; }
 }
 @media (min-width: 781px) and (pointer: fine) {
-    #extend { display: none; }
-    .editor-toolbar[data-editor="workbook"] .editor-group { gap: 2px; padding-inline: 4px; }
-    .editor-toolbar[data-editor="workbook"] .color-tool .color-picker { inline-size: 22px; }
+    .editor-toolbar[data-editor="workbook"] .color-tool { gap: 0; }
+    .editor-toolbar[data-editor="workbook"] .color-tool .color-picker { inline-size: 18px; block-size: var(--editor-control-size); }
 }
-
-@media (min-width: 781px) and (max-width: 1100px) and (pointer: fine) {
-    .editor-toolbar[data-editor="workbook"] .editor-group { gap: 1px; }
+@media (780px < width < 1360px) and (pointer: fine) {
+    .editor-toolbar[data-editor="workbook"] .editor-toolstrip { padding-inline: 12px; }
 }
-
-/* Keep the formatting and clipboard controls together above worksheet actions. */
-@media (1180px <= width < 1960px) and (pointer: fine) {
-    .editor-toolbar[data-editor="workbook"] .editor-toolstrip { row-gap: 2px; }
-    .editor-toolstrip > .editor-group:has(#bold, #number-format, #copy-cells) { order: -1; }
-    .editor-toolbar[data-editor="workbook"] .editor-toolstrip::before { content: ""; flex-basis: 100%; }
+@media (780px < width < 1640px) and (pointer: fine) {
+    /* Keep the native alignment picker and reflect its value in the toolbar icon. */
+    #align-horizontal { width: 40px; padding: 0; text-indent: 45px; }
+    #align-horizontal option { text-indent: 0; }
+    .alignment-entry:has([value="mixed"]:checked) svg { stroke-dasharray: 2 3; }
+    .editor-toolbar #number-format { width: 88px; padding-inline: 4px 20px; font-size: 12px; }
 }
-@media (1240px <= width < 2080px) and (pointer: fine) {
-    .editor-toolbar[data-editor="workbook"] #structure { inline-size: var(--editor-control-size); padding: 0; }
-    .editor-toolbar[data-editor="workbook"] #structure .editor-label { display: none; }
+/* Show labels for the less familiar actions first as the toolbar widens. */
+@media (width < 1360px) {
+    .editor-toolbar button[aria-label]:not(#extend):has(> svg + .editor-label) {
+        inline-size: var(--editor-control-size);
+        padding-inline: 0;
+    }
+    .editor-toolbar button[aria-label]:not(#extend) > svg + .editor-label { display: none; }
+}
+@media (1360px <= width < 1920px) and (pointer: fine) {
+    .editor-toolbar :is(#structure, #auto-sum, #format-tools-button, #paste-tools-button, #view-tools-button) {
+        inline-size: var(--editor-control-size);
+        padding-inline: 0;
+    }
+    :is(#structure, #auto-sum, #format-tools-button, #paste-tools-button, #view-tools-button) .editor-label { display: none; }
+}
+@media (1360px <= width < 1500px) and (pointer: fine) {
+    .editor-toolbar :is(#table-tools-button, #chart-tools-button) { inline-size: var(--editor-control-size); padding-inline: 0; }
+    :is(#table-tools-button, #chart-tools-button) .editor-label { display: none; }
 }
 
 dialog.structure-dialog[data-editor-panel] { width: min(340px, calc(100vw - 16px)); }
@@ -869,9 +892,6 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
 .sheet-name-controls button { padding-inline: 8px; border: 1px solid var(--line); }
 #sheet-name-message:not(:empty) { display: block; margin-top: 4px; color: var(--muted); }
 .grid[data-picking-reference] .cell { cursor: crosshair; touch-action: none; }
-.zoom { font-size: 12px; font-variant-numeric: tabular-nums; }
-.zoom button { padding: 0 6px; }
-#zoom { min-width: 48px; }
 .status-bar {
     /* A pending calculation or a selection summary shouldn't move the bottom row. */
     --status-padding: 5px;
@@ -938,14 +958,14 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
     .formula-bar:has(#hyperlink.has-link) .address { width: 76px; }
     .workbook-footer { flex-wrap: wrap; row-gap: 0; }
     .sheets { flex: 1 1 90px; }
-    .zoom { margin-inline-start: auto; }
+    .editor-zoom { margin-inline-start: auto; }
 }
 @media (pointer: coarse), (max-width: 680px) {
     #follow-web-link { min-height: 40px; }
     button:not(.editor-toolbar button, .grid .axis-actions, .grid .filter-arrow) { min-height: 40px; }
     .sheet-picker { min-height: 40px; }
     .sheet-actions button { min-width: 40px; }
-    .masthead button, .zoom button, .find-row button, #expand-formula { min-width: 36px; }
+    .masthead button, .find-row button, #expand-formula { min-width: 36px; }
     input, textarea, .cell-editor { font-size: 16px; }
     .address { height: 38px; width: 120px; padding-inline: 5px; }
     .value-bar textarea { height: 36px; padding-block: 8px; }

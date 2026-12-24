@@ -101,6 +101,7 @@ export function updateFormatControls(resetBorder = false) {
     for (const [property, select] of Object.entries(alignments)) {
         select.disabled = disabled;
         select.value = selection[property] === mixedFormat ? 'mixed' : selection[property];
+        if (property === 'horizontal') select.title = 'Horizontal alignment: ' + select.selectedOptions[0].label;
     }
     for (const [property, input] of Object.entries(fontInputs)) {
         const mixed = selection[property] === mixedFormat;

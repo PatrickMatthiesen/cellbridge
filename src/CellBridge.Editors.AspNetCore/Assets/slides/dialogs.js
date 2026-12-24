@@ -4,7 +4,7 @@ import { changedDialogFields, lineStyleValues } from './drafts.js';
 import { renderDrawing } from './drawing.js';
 import { transformEdit } from './geometry.js';
 import { canOpenSlidePanel, mayAuthor } from './guards.js';
-import { commandModifier } from './menus.js';
+import { bindToolbarMenuTrigger, commandModifier } from './menus.js';
 import { boundsKeys, canStyleOutline, canTransform, emuPerPoint, insertion, validLineSize } from './shapes.js';
 import { drafts, interaction, model, saveState, selection } from './state.js';
 import { updateDraftWarning } from './status.js';
@@ -70,6 +70,7 @@ export function createDialogs({ runEdit }) {
         for (const [name, value] of Object.entries(initial)) lineFields.namedItem(name).value = value;
         previewLineStyle(shape);
         openLineStyleDialog(anchor, { shape, initial });
+        lineStyleButton.setAttribute('aria-expanded', String(lineStyleDialog.open && anchor === lineStyleButton));
     }
 
     function previewLineStyle(shape) {
@@ -231,6 +232,7 @@ export function createDialogs({ runEdit }) {
             const draft = drafts.authoring;
             window.CellBridgePanel.open(dialog, anchor, {
                 side: canvas.contains(anchor) ? 'right' : 'bottom',
+                avoid: dialog === lineStyleDialog ? () => objects.get(draft.shape)?.getBoundingClientRect() : undefined,
                 keepOpen: () => draft.saving || changedDialogFields(draft.initial),
             });
             inputs.find(input => !input.disabled)?.focus({ preventScroll: true });
@@ -242,7 +244,13 @@ export function createDialogs({ runEdit }) {
             field.add(new Option(type[0].toUpperCase() + type.slice(1), type));
     }
     const openLineStyleDialog = bindAuthoringDialog(lineStyleDialog, lineStyleEdit);
-    lineStyleButton.addEventListener('click', () => openLineStyleEditor(selection.shape, lineStyleButton));
+    bindToolbarMenuTrigger(lineStyleButton, event => {
+        event.preventDefault();
+        openLineStyleEditor(selection.shape, lineStyleButton);
+    });
+    lineStyleDialog.addEventListener('close', () => {
+        if (!lineStyleDialog.open) lineStyleButton.setAttribute('aria-expanded', 'false');
+    });
     lineStyleDialog.addEventListener('input', () => previewLineStyle(drafts.authoring.shape));
     const openObjectBoundsDialog = bindAuthoringDialog(objectBoundsDialog, objectBoundsEdit);
     const openLinkDialog = bindAuthoringDialog(linkDialog, linkEdit);

@@ -1,3 +1,4 @@
+import { bindFontPicker } from '../editor-fonts.js';
 import { cellFormatReason, rangeForCells, selectedCellElement, tableEdit } from './cell-range.js';
 import {
     addTextButton, alignments, boxControls, colorInput, fields, findLines, fontInput, formatTools, lists, marks,
@@ -291,6 +292,7 @@ export function createTextEditor({ moveHistory, notifyChange, runEdit, selectObj
         button.addEventListener('click', () =>
             applyFormat('list', selection.paragraph?.format.list === button.dataset.list ? 'none' : button.dataset.list));
     }
+    bindFontPicker(fontInput, 'Theme font');
     fontInput.addEventListener('change', () => applyFormat('fontFamily', fontInput.value));
     colorInput.addEventListener('change', () => applyFormat('color', colorInput.value.toUpperCase()));
 

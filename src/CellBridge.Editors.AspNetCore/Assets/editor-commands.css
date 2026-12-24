@@ -4,7 +4,7 @@
     align-items: center;
     justify-content: center;
     gap: 7px;
-    min-block-size: 34px;
+    min-block-size: 30px;
     padding-inline: 8px;
     border: 0;
     color: var(--editor-ink);
@@ -26,7 +26,7 @@
     color: #576579;
     fill: none;
     stroke: currentColor;
-    stroke-width: 1.8;
+    stroke-width: 1.5;
     stroke-linecap: round;
     stroke-linejoin: round;
 }
@@ -209,10 +209,9 @@
 @media (width <= 1050px), (pointer: coarse) {
     .editor-command-hint { display: none; }
 }
-@media (width <= 780px) {
+@media (width <= 970px) {
     .masthead .editor-command-trigger {
-        inline-size: 36px;
-        min-block-size: 40px;
+        inline-size: 30px;
         padding-inline: 0;
     }
     .editor-command-label { display: none; }

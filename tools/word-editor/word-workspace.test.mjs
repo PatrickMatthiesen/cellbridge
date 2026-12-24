@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readAsset } from './test-assets.mjs';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
 
-const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
-const [markup, script] = await Promise.all(['Word.html', 'word-workspace.js'].map(file =>
-    readFile(new URL(file, assets), 'utf8')));
+const [markup, script] = await Promise.all(['Word.html', 'word-workspace.js'].map(readAsset));
 
 function openWorkspace(t) {
     const { window } = new JSDOM(markup, { runScripts: 'outside-only' });
@@ -185,6 +183,10 @@ test('zoom keeps the current page in view and Fit width responds to column resiz
     workspace.layout();
     assert.equal(workspace.scroller.style.getPropertyValue('--zoom'), '0.7');
     assert.equal(workspace.scrollCalls, previousScrolls);
+    assert.ok(workspace.byId('zoom-out').disabled);
+    workspace.byId('zoom-in').click();
+    assert.equal(workspace.zoom.value, '0.75');
+    assert.equal(workspace.scroller.style.getPropertyValue('--zoom'), '0.75');
 
     workspace.changeZoom('1');
     workspace.scroll(0);

@@ -1,3 +1,4 @@
+import { bindZoom } from '../editor-zoom.js';
 import { byId, canvas, fields, findBar, findLines, objects, rail, thumbnails } from './dom.js';
 import { paintDraftDirty } from './drafts.js';
 import { updateFormatControls } from './formatting.js';
@@ -52,6 +53,7 @@ export function createNavigation({
         }
         byId('position').value = count ? `Slide ${model.index + 1} of ${count}` : 'No slides';
         byId('zoom').disabled = !count;
+        syncZoom();
         updateUnsupported(slide);
         byId('empty').hidden = !!count;
         canvas.hidden = !count;
@@ -72,7 +74,7 @@ export function createNavigation({
 
     byId('previous').addEventListener('click', () => selectSlide(model.index - 1));
     byId('next').addEventListener('click', () => selectSlide(model.index + 1));
-    byId('zoom').addEventListener('change', event => document.body.style.setProperty('--zoom', event.target.value));
+    const syncZoom = bindZoom(byId('zoom'), value => document.body.style.setProperty('--zoom', value));
 
     return { selectSlide };
 }

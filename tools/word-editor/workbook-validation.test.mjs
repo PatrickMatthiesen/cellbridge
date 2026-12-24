@@ -58,6 +58,7 @@ async function openWorkbook(t, initial, ...responses) {
             key('Enter', {}, box);
         },
         open() {
+            element('validation-tools-button').click();
             element('data-validation').click();
             assert.ok(dialog.open);
         },

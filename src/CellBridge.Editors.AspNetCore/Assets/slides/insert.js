@@ -1,10 +1,10 @@
-import { byId, canvas, drawButton, fields } from './dom.js';
+import { byId, canvas, fields, shapeButton } from './dom.js';
 import { layout, lineMarker, presetGeometry, svgElement } from './drawing.js';
 import { slidePoint } from './geometry.js';
 import { busy, canOpenSlidePanel } from './guards.js';
-import { bindToolbarMenu } from './menus.js';
+import { bindToolbarMenu, menuIcon } from './menus.js';
 import { validLineSize } from './shapes.js';
-import { drafts, interaction, model, selection } from './state.js';
+import { drafts, interaction, model, saveState, selection } from './state.js';
 
 export const lineTypes = [
     ['line', 'Line', ''],
@@ -12,13 +12,17 @@ export const lineTypes = [
     ['lineDoubleArrow', 'Double arrow', 'M26 20h8v-8 M14 4H6v8'],
 ];
 
+export function canDraw() {
+    return !shapeButton.disabled && !model.peerRefreshPending && !saveState.savingText && !saveState.savingNotes;
+}
+
 export function bindInsertion({ dialogs, runEdit }) {
     const shapeDialog = byId('shape-dialog');
     const tableDialog = byId('table-dialog');
 
-    function shapeMenuItems(draw = false) {
+    function shapeMenuItems() {
         const outlines = {
-            ...(draw && { textBox: 'M6 9V4h7m14 0h7v5m0 6v5h-7m-14 0H6v-5m9-7h10m-5 0v8m-3 0h6' }),
+            textBox: 'M6 9V4h7m14 0h7v5m0 6v5h-7m-14 0H6v-5m9-7h10m-5 0v8m-3 0h6',
             rect: 'M6 4h28v16H6z',
             roundRect: 'M11 4h18q5 0 5 5v6q0 5-5 5H11q-5 0-5-5V9q0-5 5-5z',
             ellipse: 'M6 12a14 8 0 1 1 28 0 14 8 0 1 1-28 0z',
@@ -27,27 +31,33 @@ export function bindInsertion({ dialogs, runEdit }) {
             arrow: 'M6 8h15V3l13 9-13 9v-5H6z',
         };
         const color = byId('shape-fill').defaultValue.toUpperCase();
-        const items = Object.entries(outlines).map(([type, d]) => {
+        const items = [];
+        const pencil = menuIcon('M4 16 16 4l4 4L8 20l-5 1zM14 6l4 4');
+        const draw = canDraw();
+        function add(command, label, path) {
             const preview = svgElement('svg', { class: 'slide-shape-preview', viewBox: '0 0 40 24', 'aria-hidden': 'true' });
-            preview.append(svgElement('path', { d, ...(type === 'textBox' && { fill: 'none' }) }));
-            const label = byId('shape-type').querySelector(`[value="${type}"]`).label;
-            const command = { kind: 'insertShape', type, ...(type !== 'textBox' && { color }) };
-            return {
-                label, preview, title: draw ? 'Click to place or drag to size.' : 'Insert this shape.',
-                run: () => draw ? startDrawing(command, label) : runEdit(command),
-            };
-        });
-        for (const [type, label, ends] of lineTypes) {
-            const preview = svgElement('svg', { class: 'slide-shape-preview', viewBox: '0 0 40 24', 'aria-hidden': 'true' });
-            preview.append(svgElement('path', { d: 'M6 4 34 20' + ends, fill: 'none', stroke: 'currentColor' }));
-            const command = { kind: 'insertShape', type };
-            items.push({ label, preview, run: () => draw ? startDrawing(command, label) : runEdit(command) });
+            preview.append(svgElement('path', path));
+            items.push({
+                label, preview, title: 'Insert ' + label.toLowerCase(),
+                run: () => command.type === 'textBox' ? insertTextBox() : runEdit(command),
+            }, {
+                label: 'Draw ' + label.toLowerCase(), icon: pencil, disabled: !draw,
+                title: draw ? 'Click to place or drag to size.' : 'Wait for saving or refreshing to finish.',
+                run: () => startDrawing(command, label),
+            });
         }
-        if (draw) return [items[0], null, ...items.slice(1)];
+        for (const [type, d] of Object.entries(outlines)) {
+            const label = byId('shape-type').querySelector(`[value="${type}"]`).label;
+            add({ kind: 'insertShape', type, ...(type !== 'textBox' && { color }) }, label,
+                { d, ...(type === 'textBox' && { fill: 'none' }) });
+        }
+        for (const [type, label, ends] of lineTypes) {
+            add({ kind: 'insertShape', type }, label, { d: 'M6 4 34 20' + ends, fill: 'none', stroke: 'currentColor' });
+        }
         return [...items, null, { label: 'Customize shape…', run: () => {
             if (!canOpenSlidePanel()) return;
             byId('shape-type').value = 'rect';
-            openShapeDialog(byId('insert-shape'));
+            openShapeDialog(shapeButton);
         } }];
     }
 
@@ -71,7 +81,7 @@ export function bindInsertion({ dialogs, runEdit }) {
     }
 
     function startDrawing(command, label) {
-        if (drawButton.disabled || !canOpenSlidePanel() || busy()) return;
+        if (!canDraw() || !canOpenSlidePanel() || busy()) return;
         interaction.cancelDrawing?.();
         const controller = new AbortController();
         const { signal } = controller;
@@ -108,7 +118,7 @@ export function bindInsertion({ dialogs, runEdit }) {
             if (event.key !== 'Escape') return;
             event.preventDefault();
             cancel();
-            drawButton.focus({ preventScroll: true });
+            shapeButton.focus({ preventScroll: true });
         }, { capture: true, signal });
 
         function cancel() {
@@ -129,7 +139,7 @@ export function bindInsertion({ dialogs, runEdit }) {
             const bounds = drawBounds(type, start, drag ? point : undefined);
             if (event.type === 'pointerup') {
                 cancel();
-                if (drawButton.disabled || busy() || line && !validLineSize(bounds.width, bounds.height)) return;
+                if (!canDraw() || busy() || line && !validLineSize(bounds.width, bounds.height)) return;
                 if (type === 'textBox') void insertTextBox(bounds);
                 else void runEdit({ ...command, ...bounds });
                 return;
@@ -155,8 +165,7 @@ export function bindInsertion({ dialogs, runEdit }) {
         return { kind: 'insertShape', type, ...(text && { text }),
             ...(type !== 'textBox' && { color: byId('shape-fill').value.toUpperCase() }) };
     });
-    bindToolbarMenu(byId('insert-shape'), 'slide-shape-menu', shapeMenuItems, 2);
-    bindToolbarMenu(drawButton, 'slide-draw-menu', () => shapeMenuItems(true), 2);
+    bindToolbarMenu(shapeButton, 'slide-shape-menu', shapeMenuItems, 2);
     const openTableDialog = dialogs.bindAuthoringDialog(tableDialog, () => {
         const rows = byId('table-rows').valueAsNumber, columns = byId('table-columns').valueAsNumber;
         return rows * columns <= 2500 ? { kind: 'tableInsert', rows, columns } :

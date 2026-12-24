@@ -30,12 +30,11 @@ export const formatReason = byId('format-unavailable');
 export const newSlideButton = byId('new-slide');
 export const layoutButton = byId('new-slide-layout');
 export const changeLayoutButton = byId('change-slide-layout');
-export const drawButton = byId('draw-on-slide');
+export const shapeButton = byId('insert-shape');
 export const linkButton = byId('slide-link');
 
 export const slideActions = byId('slide-actions');
 export const duplicateSlideButton = byId('duplicate-slide');
-export const deleteSlideButton = byId('delete-slide');
 export const presentButton = byId('present');
 export const objectActions = byId('object-actions');
 export const duplicateObjectButton = byId('duplicate-object');

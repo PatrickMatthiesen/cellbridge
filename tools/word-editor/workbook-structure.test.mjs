@@ -1484,6 +1484,31 @@ function workbookCommands({ document, window }) {
     return { ...detail, find: label => detail.items.find(item => item.label === label) };
 }
 
+test('toolbar panels focus the first applicable action and return to their trigger on Escape', async t => {
+    const initial = view();
+    Object.assign(initial.sheets[0].layout, { canEditDropdowns: true, canEditValidations: true });
+    const workbook = await openWorkbook(t, initial);
+    const { document, element, key } = workbook;
+    for (const [range, tool, first] of [
+        ['A1', 'table', 'createTable'], ['B2', 'table', 'renameTable'],
+        ['A1', 'chart', null], ['B2:C4', 'chart', 'addChart'],
+        ['D1', 'validation', 'setDropdown'], ['D2', 'rule', 'addRule'],
+    ]) {
+        workbook.select(range);
+        const trigger = element(tool + '-tools-button');
+        const panel = element(tool + '-tools');
+        trigger.focus();
+        assert.equal(key('ArrowDown', {}, trigger), true);
+        assert.equal(panel.hidden, false);
+        assert.equal(document.activeElement, first ? panel.querySelector(`[data-structure-command="${first}"]`) : panel);
+        if (!first) assert.match(panel.querySelector('.selection-hint').textContent, /header row/);
+        assert.equal(key('Escape', {}, document.activeElement), true);
+        assert.equal(panel.hidden, true);
+        assert.equal(document.activeElement, trigger);
+        assert.equal(element('address').value, range);
+    }
+});
+
 test('palette discovery keeps the selection and offers worksheet actions, adjacent hidden rows and merge guidance', async t => {
     const initial = view();
     initial.sheets[0].layout.rowHeights = { 2: 0 };
@@ -2784,7 +2809,8 @@ test('table header menu edits in place and undo restores the native column', asy
     const enabledCommands = () => [...tableTools.querySelectorAll('button:not(:disabled)')]
         .map(button => button.dataset.structureCommand);
     assert.equal(tableButton.hidden, false);
-    assert.equal(tableButton.disabled, true);
+    assert.equal(tableButton.disabled, false);
+    assert.deepEqual(enabledCommands(), ['createTable']);
     assert.equal(tableTools.hidden, true);
     workbook.select('B3');
     assert.equal(tableButton.disabled, false);
@@ -3145,7 +3171,8 @@ test('keyboard positioning checks both cell counts and pixels and uses the selec
     initial.sheets[0].layout.rowHeights = { 1: 100, 2: 100 };
     const workbook = await openWorkbook(t, initial, chartView(2));
     const { element, dialog, requests } = workbook;
-    assert.equal(element('chart-tools-button').disabled, true);
+    assert.equal(element('chart-tools-button').disabled, false);
+    assert.equal(element('chart-tools').querySelector('[data-structure-command="addChart"]').disabled, true);
     assert.equal(element('chart-tools').querySelector('[data-structure-command="positionChart"]').disabled, true);
     const { move, range } = chartControls(workbook);
     move.click(); // Keyboard activation dispatches a detail-zero click.

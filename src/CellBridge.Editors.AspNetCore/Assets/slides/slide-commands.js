@@ -1,5 +1,5 @@
 import {
-    canvas, changeLayoutButton, deleteSlideButton, duplicateSlideButton, layoutButton, newSlideButton,
+    canvas, changeLayoutButton, duplicateSlideButton, layoutButton, newSlideButton,
     presentButton, rail, slideActions, thumbnails,
 } from './dom.js';
 import { svgElement } from './drawing.js';
@@ -92,6 +92,8 @@ export function createSlideCommands({ objectCommands, runEdit, selectSlide, slid
         slideDelete: 'Delete slide',
     };
 
+    const deleteIcon = menuIcon('M4 6h16M9 6V3h6v3m3 0-1 15H7L6 6m4 4v7m4-7v7');
+
     function slideMenuItem(kind, run = () => slideAction(kind)) {
         return { label: slideCommands[kind], run, disabled: !slideActionAvailable(kind), destructive: kind === 'slideDelete' };
     }
@@ -120,7 +122,7 @@ export function createSlideCommands({ objectCommands, runEdit, selectSlide, slid
             ['slideDuplicate', duplicateSlideButton.querySelector('svg')],
             ['earlier', menuIcon('M12 19V5m-6 6 6-6 6 6')],
             ['later', menuIcon('M12 5v14m-6-6 6 6 6-6')],
-            ['slideDelete', deleteSlideButton.querySelector('svg')],
+            ['slideDelete', deleteIcon],
         ];
         const items = [
             { label: 'New slide', icon: newSlideButton.querySelector('svg'), run: onSlide(() => insertSlide()),
@@ -149,11 +151,14 @@ export function createSlideCommands({ objectCommands, runEdit, selectSlide, slid
     bindToolbarMenuTrigger(changeLayoutButton, event => showSlideLayouts(changeLayoutButton, event, true));
     duplicateSlideButton.addEventListener('click', () => slideAction('slideDuplicate'));
 
-    deleteSlideButton.addEventListener('click', () => slideAction('slideDelete'));
     bindToolbarMenu(slideActions, 'slide-actions-menu', () => {
         const slide = model.deck.slides[model.index];
         const onSlide = run => () => { if (model.deck.slides[model.index] === slide && mayAuthor()) run(); };
-        return [...['append', 'earlier', 'later'].map(kind => slideMenuItem(kind)), null, ...objectCommands.slideContentMenuItems(onSlide)];
+        return [
+            ...['append', 'earlier', 'later'].map(kind => slideMenuItem(kind)), null,
+            ...objectCommands.slideContentMenuItems(onSlide), null,
+            { ...slideMenuItem('slideDelete', onSlide(() => slideAction('slideDelete'))), icon: deleteIcon },
+        ];
     });
     rail.addEventListener('contextmenu', showThumbnailMenu);
     rail.addEventListener('dblclick', event => {

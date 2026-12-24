@@ -293,7 +293,10 @@ internal static partial class Scenarios
             var tableButton = page.Locator("#table-tools-button");
             await SelectAsync("A1");
             await Expect(tableButton).ToBeVisibleAsync();
-            await Expect(tableButton).ToBeDisabledAsync();
+            await Expect(tableButton).ToBeEnabledAsync();
+            var createPanel = await OpenToolPanelAsync(page, tableButton);
+            await Expect(createPanel.Locator("[data-structure-command='createTable']")).ToBeEnabledAsync();
+            await page.Keyboard.PressAsync("Escape");
             var inactiveSlot = await BoxAsync(tableButton);
 
             await SelectAsync("B2");
@@ -326,7 +329,9 @@ internal static partial class Scenarios
 
             var chartButton = page.Locator("#chart-tools-button");
             await Expect(chartButton).ToBeVisibleAsync();
-            await Expect(chartButton).ToBeDisabledAsync();
+            var createPanel = await OpenToolPanelAsync(page, chartButton);
+            await Expect(createPanel.Locator("[data-structure-command='addChart']")).ToBeDisabledAsync();
+            await page.Keyboard.PressAsync("Escape");
             await Expect(chart).ToBeInViewportAsync();
             await Expect(bar.Locator("title")).ToHaveTextAsync("Amount, North: 12");
             await bar.ClickAsync();
@@ -383,7 +388,7 @@ internal static partial class Scenarios
             await Expect(selectChart).ToHaveAttributeAsync("aria-pressed", "true");
             for (var step = 0; step < 3; step++)
                 await page.Locator("#zoom-out").ClickAsync();
-            await Expect(page.Locator("#zoom")).ToHaveTextAsync("70%");
+            await Expect(page.Locator("#zoom")).ToHaveValueAsync("70");
             var title = await BoxAsync(chart.Locator("text[font-weight='600']").First);
             var occupied = new List<LocatorBoundingBoxResult> { title };
             foreach (var control in new[] { selectChart, moveChart, resizeChart, frame.GetByRole(AriaRole.Button, new() { Name = "Delete chart" }) })
@@ -393,7 +398,7 @@ internal static partial class Scenarios
                     throw new InvalidOperationException($"The chart control {control} overlaps the title or another control, or is smaller than 24 pixels.");
                 occupied.Add(box);
             }
-            await page.Locator("#zoom").ClickAsync();
+            await page.Locator("#zoom").SelectOptionAsync("100");
             await resizeChart.PressAsync("Enter");
             await Expect(rangeField).ToHaveValueAsync(ExcelChartRange);
             await cancel.ClickAsync();
@@ -479,8 +484,10 @@ internal static partial class Scenarios
             var opener = command switch
             {
                 "rowHeight" or "columnWidth" => "#structure",
-                "resizeTable" or "styleTable" or "renameTableHeader" or "toggleTableTotals" or "setTableColumnFormula" or "deleteTable" => "#table-tools-button",
-                "positionChart" or "deleteChart" => "#chart-tools-button",
+                "createTable" or "resizeTable" or "styleTable" or "renameTableHeader" or "toggleTableTotals" or "setTableColumnFormula" or "deleteTable" => "#table-tools-button",
+                "addChart" or "positionChart" or "deleteChart" => "#chart-tools-button",
+                "addRule" or "editRule" or "clearRules" => "#rule-tools-button",
+                "setDropdown" or "setValidation" => "#validation-tools-button",
                 _ => null,
             };
             var scope = opener is not null

@@ -61,6 +61,7 @@ export function updateFormatControls(resetSize = false) {
         formatTools.title = reason;
     }
     sizeInput.disabled = colorInput.disabled = fontInput.disabled = !format;
+    byId('font-family-button').disabled = !format || !window.CellBridgeMenu;
     const family = format && selection.paragraph && isMixedProperty(selection.paragraph, 'fontFamily') &&
         !selection.paragraph.forceFormat.has('fontFamily') ? 'mixed' : format?.fontFamily ?? '';
     const imported = fontInput.querySelector('[data-imported]');

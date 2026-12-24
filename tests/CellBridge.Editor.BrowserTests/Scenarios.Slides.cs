@@ -312,7 +312,9 @@ internal static partial class Scenarios
                     if ((background[3] ?? 1) !== 1) return 'The navigation bar background is translucent.';
                     if (bar.querySelector('#notes-toggle')?.getClientRects().length)
                         return 'Speaker notes are exposed in presentation mode.';
-                    for (const control of [...bar.querySelectorAll('button:not(#notes-toggle)'), bar.querySelector('#position')]) {
+                    if (bar.querySelector('.editor-zoom')?.getClientRects().length)
+                        return 'Editor zoom is exposed in presentation mode.';
+                    for (const control of [...bar.querySelectorAll('.navigation button'), bar.querySelector('#position')]) {
                         const box = rect(control);
                         const style = getComputedStyle(control);
                         if (!box.width || !box.height || box.left < 0 || box.right > innerWidth ||

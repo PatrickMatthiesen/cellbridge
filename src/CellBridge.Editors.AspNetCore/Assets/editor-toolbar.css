@@ -1,9 +1,10 @@
 :root {
     --editor-accent: var(--blue, var(--green, var(--accent, #2058ae)));
-    --editor-control-radius: 7px;
+    --editor-control-radius: 5px;
+    --editor-control-size: 28px;
     --editor-gutter: clamp(12px, 1.25vw, 24px);
-    --editor-surface: #f5f7fb;
-    --editor-hover: #e8eef6;
+    --editor-surface: #f8f9fb;
+    --editor-hover: #e9edf3;
     --editor-ink: #25344a;
     --editor-active: color-mix(in srgb, var(--editor-accent) 11%, white);
     --editor-active-hover: color-mix(in srgb, var(--editor-accent) 16%, white);
@@ -30,22 +31,22 @@
     display: flex;
     flex: none;
     align-items: center;
-    gap: 6px;
-    min-height: 54px;
-    padding: 6px var(--editor-gutter);
+    gap: 4px;
+    min-height: 46px;
+    padding: 4px var(--editor-gutter);
     background: white;
 }
 .masthead .library-link {
     flex: none;
-    inline-size: 36px;
-    min-height: 36px;
-    padding: 0 8px;
+    inline-size: 30px;
+    min-height: 30px;
+    padding: 0;
     color: var(--muted);
     text-decoration: none;
 }
 .masthead .library-link:hover { color: var(--editor-accent); background: var(--hover); }
 .masthead .library-link svg { width: 16px; height: 16px; }
-.masthead :is(#find, #find-toggle, #focus-mode, #download-copy) { inline-size: 36px; padding-inline: 0; }
+.masthead :is(#find, #find-toggle, #focus-mode, #download-copy) { inline-size: 30px; padding-inline: 0; }
 .masthead #download-copy[aria-busy] { cursor: progress; opacity: .6; }
 .editor-file-status {
     flex: none;
@@ -60,7 +61,16 @@
     color: var(--editor-accent);
     background: var(--editor-active);
 }
-.masthead :is(.library-link, button, select, summary) { border-radius: var(--editor-control-radius); }
+.masthead :is(.library-link, button, select, summary) {
+    border-radius: var(--editor-control-radius);
+    block-size: 30px;
+}
+.masthead :is(button, summary, .library-link) > svg,
+.editor-zoom svg {
+    inline-size: 16px;
+    block-size: 16px;
+    stroke-width: 1.5;
+}
 .masthead :is(.library-link, button, select, summary):focus-visible {
     outline: 2px solid var(--editor-accent);
     outline-offset: -2px;
@@ -76,15 +86,16 @@
 }
 .editor-heading .editor-file-icon {
     grid-row: 1 / span 3;
-    width: 24px;
-    height: 24px;
+    width: 22px;
+    height: 22px;
     color: var(--editor-accent);
 }
 .editor-heading h1 {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 16px;
+    font-size: 15px;
+    line-height: 20px;
     font-weight: 600;
     letter-spacing: -.015em;
 }
@@ -94,6 +105,7 @@
     gap: 6px;
     color: var(--muted);
     font-size: 12px;
+    line-height: 16px;
     overflow-wrap: anywhere;
 }
 .save-status::before {
@@ -122,12 +134,11 @@
     color: var(--editor-ink);
 }
 .editor-heading .editor-history button {
-    inline-size: 34px;
-    block-size: 34px;
+    inline-size: 30px;
+    block-size: 30px;
     padding: 0;
 }
 .editor-heading .editor-history button:hover:enabled { background: var(--editor-hover); }
-.editor-heading .editor-history svg { width: 18px; height: 18px; }
 .masthead #save {
     flex: none;
     padding-inline: 12px;
@@ -146,16 +157,45 @@
 .editor-chrome > .masthead { z-index: auto; }
 .editor-chrome .editor-presence-list { z-index: 6; }
 
+.editor-zoom {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 1px;
+    color: var(--editor-ink);
+    font: 12px/1.35 "Segoe UI", system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+}
+.editor-zoom button,
+.editor-zoom #zoom {
+    min-width: 0;
+    height: var(--editor-control-size);
+    padding: 0;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--editor-control-radius);
+    font: inherit;
+}
+.editor-zoom button { width: var(--editor-control-size); }
+.editor-zoom #zoom {
+    width: 70px;
+    padding-inline: 5px 22px;
+    text-align: center;
+    cursor: pointer;
+}
+.editor-zoom #zoom:has([value="fit-width"]:checked) { width: 82px; }
+.editor-zoom button:enabled:hover { background: var(--editor-hover); }
+.editor-zoom :is(button, select):focus-visible { outline-offset: -2px; }
+
 .editor-toolbar[data-editor] {
-    --editor-control-size: 34px;
     display: flex;
     flex: none;
     align-items: center;
     gap: 0;
     min-inline-size: 0;
     max-inline-size: 100%;
-    padding: 0 var(--editor-gutter);
-    border-block: 1px solid #e0e6ef;
+    padding: 0;
+    border-block: 1px solid #e2e7ee;
     background: var(--editor-surface);
     color: var(--editor-ink);
 }
@@ -163,23 +203,23 @@
 .editor-toolstrip {
     display: flex;
     flex: 1 1 auto;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     min-inline-size: 0;
-    padding-block: 5px;
-    overflow: clip;
-    row-gap: 4px;
+    padding: 4px var(--editor-gutter);
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    scrollbar-width: none;
 }
 
 .editor-toolstrip > .editor-group {
     display: flex;
-    flex: 0 1 auto;
-    flex-wrap: wrap;
+    flex: none;
+    flex-wrap: nowrap;
     align-items: center;
-    gap: 3px;
+    gap: 1px;
     min-inline-size: 0;
-    max-inline-size: 100%;
-    padding-inline: 6px;
+    padding-inline: 4px;
 }
 
 .editor-toolbar .editor-toolstrip > .editor-group:first-child { padding-inline-start: 0; }
@@ -189,7 +229,6 @@
     content: "";
     position: absolute;
     inset-block: 5px;
-    /* A separator belongs between groups. Clip it at the start of a wrapped line. */
     inset-inline-start: -1px;
     border-inline-start: 1px solid #dce4ef;
     pointer-events: none;
@@ -200,13 +239,14 @@
     border-radius: var(--editor-control-radius);
 }
 
-.editor-toolbar :is(button, select, .color-picker, .point-size) {
+.editor-toolbar .editor-toolstrip :is(button, select, .color-picker, .point-size) {
     min-block-size: var(--editor-control-size);
+    block-size: var(--editor-control-size);
 }
 
 .editor-toolstrip button {
     inline-size: auto;
-    padding-inline: 8px;
+    padding-inline: 5px;
 }
 
 .editor-toolbar button.editor-icon { block-size: var(--editor-control-size); }
@@ -244,11 +284,11 @@
 .editor-toolbar :is(button, .color-picker) > svg,
 .editor-tool-panel button > svg {
     flex: none;
-    inline-size: 18px;
-    block-size: 18px;
+    inline-size: 16px;
+    block-size: 16px;
     fill: none;
     stroke: currentColor;
-    stroke-width: 1.8;
+    stroke-width: 1.5;
     stroke-linecap: round;
     stroke-linejoin: round;
 }
@@ -397,29 +437,18 @@ dialog[data-editor-panel] h2 { font-size: 15px; }
     outline-offset: -2px;
 }
 
-@media (780px < width < 1360px) and (pointer: fine) {
-    .editor-toolbar[data-editor] { --editor-control-size: 32px; }
-    .editor-toolstrip > .editor-group { gap: 2px; padding-inline: 4px; }
-    .editor-toolstrip button { padding-inline: 5px; }
-}
-
-@media (width < 1240px) {
-    .editor-toolstrip button:has(> svg) > .editor-label {
-        position: absolute;
-        inline-size: 1px;
-        block-size: 1px;
-        overflow: hidden;
-        clip-path: inset(50%);
-        white-space: nowrap;
-    }
-    .editor-toolbar button:has(> svg + .editor-label) {
-        inline-size: var(--editor-control-size);
-        padding-inline: 0;
-    }
+@media (min-width: 1440px) {
+    :root { --editor-control-size: 30px; }
 }
 
 @media (pointer: coarse), (max-width: 780px) {
-    .editor-toolbar[data-editor] { --editor-control-size: 44px; }
+    :root { --editor-control-size: 42px; }
+    .masthead :is(.library-link, button, select, summary) { min-inline-size: 40px; min-block-size: 40px; }
+    .editor-heading .editor-history button { inline-size: 42px; block-size: 42px; }
+    .editor-toolstrip { padding-inline: 8px; }
+    .editor-toolstrip > .editor-group { padding-inline: 6px; }
+    .editor-toolbar .editor-strip-scroll { inline-size: 40px; }
+    .editor-toolbar :is(button, .color-picker) > svg { inline-size: 18px; block-size: 18px; }
     .editor-tool-panel :is(button, select, input) { min-block-size: 40px; }
     .editor-toolbar .color-tool .color-picker { inline-size: 36px; }
     .editor-size-grid button[role="gridcell"] { height: 32px; }
@@ -429,34 +458,18 @@ dialog[data-editor-panel] h2 { font-size: 15px; }
     .editor-size-grid button[role="gridcell"] { height: 24px; }
 }
 
-@media (max-width: 780px), (max-width: 1024px) and (max-height: 460px) {
-    .editor-toolbar[data-editor] { padding-inline: 0; }
-    .editor-toolstrip {
-        flex-wrap: nowrap;
-        padding-inline: 8px;
-        overflow-x: auto;
-        overscroll-behavior-inline: contain;
-        scrollbar-width: none;
-    }
-    .editor-toolstrip > .editor-group {
-        flex: none;
-        flex-wrap: nowrap;
-        max-inline-size: none;
-        padding-inline: 6px;
-    }
-    .editor-toolbar .editor-strip-scroll:not([hidden]) { display: inline-flex; }
-    .editor-strip-scroll[data-direction="left"] { margin-inline-start: 4px; }
-    .editor-strip-scroll[data-direction="right"] { margin-inline-end: 4px; }
-    .editor-toolbar:has([data-direction="left"][aria-disabled="false"]) { --strip-left: transparent; }
-    .editor-toolbar:has([data-direction="right"][aria-disabled="false"]) { --strip-right: transparent; }
-    .editor-toolstrip:not(:focus-within) {
-        mask-image: linear-gradient(to right, var(--strip-left, black), black 12px,
-            black calc(100% - 12px), var(--strip-right, black));
-    }
+.editor-toolbar .editor-strip-scroll:not([hidden]) { display: inline-flex; }
+.editor-strip-scroll[data-direction="left"] { margin-inline-start: 4px; }
+.editor-strip-scroll[data-direction="right"] { margin-inline-end: 4px; }
+.editor-toolbar:has([data-direction="left"][aria-disabled="false"]) { --strip-left: transparent; }
+.editor-toolbar:has([data-direction="right"][aria-disabled="false"]) { --strip-right: transparent; }
+.editor-toolstrip:not(:focus-within) {
+    mask-image: linear-gradient(to right, var(--strip-left, black), black 12px,
+        black calc(100% - 12px), var(--strip-right, black));
 }
 
-@media (pointer: coarse) {
-    .editor-heading .editor-history button { inline-size: 42px; block-size: 42px; }
+@media (max-width: 970px) {
+    .masthead #add-comment span { display: none; }
 }
 @media (max-width: 700px) {
     .masthead {
@@ -469,19 +482,27 @@ dialog[data-editor-panel] h2 { font-size: 15px; }
         padding-inline: 5px;
     }
     .masthead > button { min-width: 36px; min-height: 40px; }
-    .editor-heading { min-width: 76px; column-gap: 5px; margin-inline: 2px; }
+    .editor-heading { column-gap: 5px; margin-inline: 2px; }
     .editor-heading .editor-file-icon { width: 21px; height: 21px; }
     .editor-heading h1 { font-size: 14px; }
     .editor-heading .save-status { font-size: 11px; }
     .masthead #save { padding-inline: 7px; }
 }
-@media (max-width: 370px) {
-    .masthead { flex-wrap: wrap; }
-}
 @media (max-width: 520px) {
     .masthead #present > span { display: none; }
     .masthead #save svg { display: none; }
-    .masthead #add-comment span { display: none; }
+    .masthead { flex-wrap: wrap; }
+    .masthead .editor-heading { min-inline-size: 80px; }
+}
+@media (max-width: 375px) {
+    .masthead { column-gap: 1px; padding-inline: 4px; }
+    .masthead .editor-heading {
+        grid-template-columns: minmax(0, 1fr);
+        min-inline-size: 58px;
+    }
+    .masthead .editor-heading .editor-file-icon { display: none; }
+    .editor-heading :is(h1, .save-status) { grid-column: 1; }
+    .masthead #save { padding-inline: 5px; }
 }
 @media (forced-colors: active) {
     .editor-size-grid button[data-filled]::before { background: Highlight; forced-color-adjust: none; }

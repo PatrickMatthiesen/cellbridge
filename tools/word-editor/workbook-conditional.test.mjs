@@ -72,7 +72,11 @@ async function openWorkbook(t, initial, ...saves) {
     const list = element('rule-list');
     return {
         document, element, grid, button, panel, list, apply, posts, input, key,
-        open() { button.click(); assert.ok(panel.open); },
+        open() {
+            element('rule-tools-button').click();
+            button.click();
+            assert.ok(panel.open);
+        },
         select(address) {
             const box = element('address');
             box.focus();
@@ -92,10 +96,10 @@ test('the palette opens rules at the toolbar, selects the active cell and preser
     const overview = [text, { ...numeric, priority: 2, range: range(14, 4) }, numeric,
         ...[19, 20, 21, 22].map(row => ({ ...warning, priority: row - 16, range: range(row, 8),
             comparison: { operator: 'greaterThan', first: 0 } }))];
-    const { document, element, button, grid, key, input, field, select, panel, list, posts, save } =
+    const { document, element, grid, key, input, field, select, panel, list, posts, save } =
         await openWorkbook(t, overview, [numeric]);
     select('H23');
-    button.getBoundingClientRect = () => ({ top: 50, left: 80, right: 130, bottom: 82 });
+    element('rule-tools-button').getBoundingClientRect = () => ({ top: 50, left: 80, right: 130, bottom: 82 });
     key(grid, 'q', { altKey: true });
     const search = document.querySelector('.editor-command-input');
     input(search, 'Manage conditional formatting rules');

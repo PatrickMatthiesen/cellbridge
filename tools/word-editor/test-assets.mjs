@@ -9,7 +9,7 @@ const bundles = new Map();
 // source so individual tests can supply the session or chart helpers they use.
 export function readAsset(name) {
     const url = new URL(name, assets);
-    if (!['word.js', 'workbook.js', 'slides.js'].includes(name)) return readFile(url, 'utf8');
+    if (!['word.js', 'word-workspace.js', 'workbook.js', 'slides.js'].includes(name)) return readFile(url, 'utf8');
     if (!bundles.has(name)) {
         bundles.set(name, build({
             entryPoints: [fileURLToPath(url)], bundle: true, format: 'iife', write: false,

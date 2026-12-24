@@ -214,13 +214,17 @@ internal static partial class BrowserRun
         await Expect(page.Locator(".editor-toolbar")).ToBeVisibleAsync();
         // The toolbar's ResizeObserver updates scroll buttons after viewport changes.
         await page.EvaluateAsync("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
-        var overflow = await page.Locator(".masthead, .editor-toolbar").EvaluateAllAsync<string[]>(
+        var overflow = await page.Locator(".masthead, .editor-toolbar, .slide-status, #word-status-bar, .workbook-footer").EvaluateAllAsync<string[]>(
             """
             sections => sections.flatMap(section => {
                 const bounds = section.getBoundingClientRect();
                 const left = Math.max(0, bounds.left);
                 const right = Math.min(document.documentElement.clientWidth, bounds.right);
                 const overflow = [];
+                const strip = section.querySelector('.editor-toolstrip');
+                if (strip && window.innerWidth >= 1280 && (strip.scrollWidth > strip.clientWidth + 1 ||
+                    strip.getBoundingClientRect().height > 46))
+                    overflow.push("Desktop tools must fit on one row");
                 if (section.scrollWidth > section.clientWidth + 1)
                     overflow.push(`${section.className} (${section.scrollWidth}px of ${section.clientWidth}px)`);
                 for (const control of section.querySelectorAll('a[href], button, input, select, textarea, summary')) {
@@ -228,7 +232,7 @@ internal static partial class BrowserRun
                     if (!rect.width || !rect.height || getComputedStyle(control).visibility !== 'visible') continue;
                     if (rect.left >= left - 1 && rect.right <= right + 1) continue;
                     const scroller = control.closest('.editor-toolstrip');
-                    if (scroller && window.innerWidth <= 780) {
+                    if (scroller && window.innerWidth < 1280) {
                         const overflowX = getComputedStyle(scroller).overflowX;
                         if (overflowX === 'auto' || overflowX === 'scroll') {
                             const clip = scroller.getBoundingClientRect();
@@ -250,7 +254,7 @@ internal static partial class BrowserRun
     {
         await CheckChromeWidthAsync(page);
         var next = page.GetByRole(AriaRole.Button, new() { Name = "Next slide", Exact = true });
-        var zoom = page.GetByRole(AriaRole.Combobox, new() { Name = "Zoom", Exact = true });
+        var zoom = page.GetByRole(AriaRole.Combobox, new() { Name = "Slide zoom", Exact = true });
         var slides = page.Locator("#thumbnails > button");
         await Expect(slides.First).ToHaveAttributeAsync("aria-current", "true");
         await Expect(next).ToBeInViewportAsync(new() { Ratio = 1 });

@@ -1,3 +1,5 @@
+import { bindZoom } from './editor-zoom.js';
+
 const focusButton = document.getElementById('focus-mode');
 const zoom = document.getElementById('zoom');
 const printButton = document.getElementById('print');
@@ -129,8 +131,11 @@ function scheduleRefresh() {
     refreshFrame = requestAnimationFrame(() => {
         refreshFrame = null;
         if (print.matches) return;
-        focusButton.disabled = printButton.disabled = zoom.disabled = workspace.hidden;
+        for (const control of [focusButton, printButton, zoom]) {
+            if (control.disabled !== workspace.hidden) control.disabled = workspace.hidden;
+        }
         if (zoom.value === 'fit-width') fitWidth();
+        syncZoom();
         showPageNumber();
     });
 }
@@ -198,11 +203,11 @@ window.addEventListener('keydown', event => {
     }
 }, true);
 
-zoom.addEventListener('change', () => {
+const syncZoom = bindZoom(zoom, () => {
     const anchor = captureZoomAnchor();
     const fit = zoom.value === 'fit-width';
     workspace.toggleAttribute('data-fit-width', fit);
     zoomAnchor = (fit ? fitWidth() : setZoom(zoom.value)) ? anchor : null;
-});
+}, () => Number(rootStyle.getPropertyValue('--zoom')) || 1);
 printButton.addEventListener('click', () => window.print());
 scheduleRefresh();

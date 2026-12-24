@@ -59,7 +59,7 @@
                         </button>
                     </div>
                     <div class="editor-group" id="formatting" role="group" aria-label="Cell formatting">
-                        <div class="font-entry">
+                        <div class="editor-font-picker">
                             <input id="font-name" type="text" aria-label="Font family" maxlength="128" placeholder="Default" autocomplete="off" spellcheck="false" disabled>
                             <button id="font-name-button" type="button" aria-label="Choose font family" title="Choose font family" aria-haspopup="menu" aria-expanded="false" disabled>
                                 <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
@@ -101,9 +101,6 @@
                                 <input type="color" id="fill-color" aria-label="Choose fill color" value="#ffff00" disabled>
                             </label>
                         </div>
-                        <button class="editor-icon" id="no-fill" type="button" aria-label="No fill" title="Clear cell fill" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="m6 18 12-12"/></svg>
-                        </button>
                         <div class="alignment-entry">
                             <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h16M2 12h16"/><path d="M2 8h10M2 16h10"/></svg>
                             <select id="align-horizontal" aria-label="Horizontal alignment" title="Horizontal alignment" disabled>
@@ -120,7 +117,7 @@
                             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 20V4h16v16M4 12h16M12 4v16" stroke-dasharray="2 2"/><path d="M4 20h16" stroke-width="2.4"/></svg>
                         </button>
                         <button id="format-tools-button" class="editor-icon" type="button" data-tool-panel aria-controls="format-tools" aria-expanded="false"
-                                aria-label="Cell format options" title="Custom numbers, indentation, border edges and text formatting" disabled>
+                                aria-label="Cell format options" title="Number formats, decimal places, indentation, borders, fill and text formatting" disabled>
                             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16M4 12h16M4 20h16M8 2v4m8 4v4m-6 4v4"/></svg><span class="editor-label">Format</span>
                         </button>
                     </div>
@@ -138,20 +135,13 @@
                         <button id="currency-button" class="editor-dropdown" type="button" aria-label="Choose currency" title="Choose currency" aria-haspopup="menu" aria-expanded="false" disabled>
                             <span id="currency-code" aria-hidden="true">$</span>
                         </button>
-                        <button id="group-digits" type="button" aria-label="Thousands separator" aria-pressed="false" title="Thousands separator" disabled>1,000</button>
-                        <button id="decrease-decimal" class="editor-icon" type="button" aria-label="Decrease decimal" title="Decrease decimal" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 6h14m-4-4 4 4-4 4M6 20h.2"/><rect x="11" y="12" width="6" height="9" rx="3"/></svg>
-                        </button>
-                        <button id="increase-decimal" class="editor-icon" type="button" aria-label="Increase decimal" title="Increase decimal" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19 6H5l4-4M5 6l4 4M2 20h.2"/><rect x="6" y="12" width="6" height="9" rx="3"/><rect x="16" y="12" width="6" height="9" rx="3"/></svg>
-                        </button>
                     </div>
                     <div class="editor-group" role="group" aria-label="Clipboard">
                         <button class="editor-icon" id="copy-cells" type="button" aria-label="Copy cells" title="Copy cells" disabled>
                             <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
                         </button>
                         <button class="editor-icon" id="paste-tools-button" type="button" data-tool-panel aria-controls="paste-tools" aria-expanded="false"
-                                aria-label="Paste options" title="Paste options" disabled>
+                                aria-label="Paste and fill" title="Paste and fill down or right" disabled>
                             <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="4" rx="1"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M8 12h8m-8 4h5"/></svg><span class="editor-label">Paste</span>
                         </button>
                     </div>
@@ -168,23 +158,13 @@
                         </button>
                     </div>
                     <div class="editor-group" role="group" aria-label="Tables and charts">
-                        <button type="button" data-structure-command="createTable" aria-label="Create table" title="Create table"
-                                aria-haspopup="dialog" aria-controls="structure-dialog" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 5H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-7M3 10h10m-10 4.5h18M9 10v9m6-6v6M18 2v8m-4-4h8"/></svg>
-                            <span class="editor-label">Table</span>
-                        </button>
-                        <button type="button" data-structure-command="addChart" aria-label="Insert chart" title="Insert a chart from a header row, categories, and values"
-                                aria-haspopup="dialog" aria-controls="structure-dialog" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v16h18M7 16v-4h3v4zM12 16V8h3v8zM17 16V5h3v11z"/></svg>
-                            <span class="editor-label">Chart</span>
-                        </button>
-                        <button class="editor-icon" id="table-tools-button" type="button" aria-label="Table tools" title="Table tools for the selected table"
+                        <button class="editor-icon" id="table-tools-button" type="button" aria-label="Table tools" title="Create a table or manage the selected table"
                                 data-tool-panel aria-controls="table-tools" aria-expanded="false" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 20H3V4h18v7M3 9h18M3 14h10M9 9v11m6-11v2m1 9 5-5m-6 1 2-2m2 7 2-2"/></svg>
+                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 5H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-7M3 10h10m-10 4.5h18M9 10v9m6-6v6M18 2v8m-4-4h8"/></svg><span class="editor-label">Table</span>
                         </button>
-                        <button class="editor-icon" id="chart-tools-button" type="button" aria-label="Chart tools" title="Chart tools for the selected chart"
+                        <button class="editor-icon" id="chart-tools-button" type="button" aria-label="Chart tools" title="Insert a chart or manage the selected chart"
                                 data-tool-panel aria-controls="chart-tools" aria-expanded="false" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v16h9M7 16v-4h3v4zM12 16V8h3v6m2-2V5h3v5m-4 10 5-5m-6 1 2-2m2 7 2-2"/></svg>
+                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v16h18M7 16v-4h3v4zM12 16V8h3v8zM17 16V5h3v11z"/></svg><span class="editor-label">Chart</span>
                         </button>
                     </div>
                     <div class="editor-group" role="group" aria-label="Data">
@@ -201,32 +181,13 @@
                                 aria-label="Filter view" title="Filter view by column values, only for you" disabled>
                             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18l-7 8v6l-4 2v-8z"/></svg>
                         </button>
-                        <button class="editor-icon" id="dropdown" type="button" data-structure-command="setDropdown" aria-haspopup="dialog"
-                                aria-controls="structure-dialog" aria-label="Dropdown" title="Create or edit a dropdown list for the selected cells" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="9" rx="2"/><path d="M6 8.5h4m4-1 2 2 2-2M6 17h12M6 21h8"/></svg>
+                        <button class="editor-icon" id="validation-tools-button" type="button" aria-label="Validation options" title="Create or edit dropdowns and data validation"
+                                data-tool-panel aria-controls="validation-tools" aria-expanded="false" disabled>
+                            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 14l2 2 3-4m3 1 3 3m0-3-3 3"/></svg><span class="editor-label">Validation</span>
                         </button>
-                        <button id="data-validation" type="button" data-structure-command="setValidation" aria-haspopup="dialog"
-                                aria-controls="structure-dialog" aria-label="Data validation" title="Set number limits or list choices for the selected cells" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 14l2 2 3-4m3 1 3 3m0-3-3 3"/></svg><span class="editor-label">Data validation</span>
-                        </button>
-                        <button class="editor-icon" id="fill-down" type="button" aria-label="Fill down" title="Fill down from the top row" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h14v4H5zM12 10v11m-5-5 5 5 5-5"/></svg>
-                        </button>
-                        <button class="editor-icon" id="fill-right" type="button" aria-label="Fill right" title="Fill right from the left column" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h4v14H3zM10 12h11m-5-5 5 5-5 5"/></svg>
-                        </button>
-                    </div>
-                    <div class="editor-group" role="group" aria-label="Conditional formatting">
-                        <button id="conditional-rules" type="button" data-structure-command="editRule" aria-label="Manage conditional formatting rules"
-                                title="Edit or remove conditional formatting rules on this sheet" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>
+                        <button class="editor-icon" id="rule-tools-button" type="button" aria-label="Conditional formatting rules" title="Add, manage or clear conditional formatting rules"
+                                data-tool-panel aria-controls="rule-tools" aria-expanded="false" disabled>
                             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM3 9h18M3 15h18M9 4v16"/><path d="M10 10h10v4H10z" fill="currentColor" stroke="none"/></svg><span class="editor-label">Rules</span>
-                        </button>
-                        <button class="editor-icon" type="button" data-structure-command="addRule" aria-label="Add conditional formatting rule" title="Add conditional formatting rule"
-                                aria-haspopup="dialog" aria-controls="structure-dialog" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M18 10V4H3v16h8M3 9h15M3 14h7m-2-5v11m5-4h8m-4-4v8"/></svg>
-                        </button>
-                        <button class="editor-icon" type="button" data-structure-command="clearRules" aria-label="Clear conditional formatting rules" title="Clear conditional formatting rules" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M18 10V4H3v16h8M3 9h15M3 14h7m-2-5v11m5-4h8"/></svg>
                         </button>
                     </div>
                     <div class="editor-group" role="group" aria-label="Worksheet actions">
@@ -258,6 +219,15 @@
                     <button id="view-named-ranges" type="button" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Named ranges</button>
                 </div>
                 <div class="editor-tool-panel" id="format-tools" role="group" aria-label="Cell format options" hidden>
+                    <div class="number-actions" role="group" aria-label="Number formatting">
+                        <button id="group-digits" type="button" aria-pressed="false" title="Thousands separator" disabled>Thousands separator</button>
+                        <button id="decrease-decimal" class="editor-icon" type="button" aria-label="Decrease decimal" title="Decrease decimal" disabled>
+                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 6h14m-4-4 4 4-4 4M6 20h.2"/><rect x="11" y="12" width="6" height="9" rx="3"/></svg>
+                        </button>
+                        <button id="increase-decimal" class="editor-icon" type="button" aria-label="Increase decimal" title="Increase decimal" disabled>
+                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19 6H5l4-4M5 6l4 4M2 20h.2"/><rect x="6" y="12" width="6" height="9" rx="3"/><rect x="16" y="12" width="6" height="9" rx="3"/></svg>
+                        </button>
+                    </div>
                     <div class="format-action">
                         <label class="workbook-format-field">Custom number code
                             <input id="number-code" type="text" autocomplete="off" spellcheck="false"
@@ -307,6 +277,9 @@
                         <button id="apply-border" type="button" aria-label="Apply border edge" disabled>Apply</button>
                     </div>
                     <p id="format-error" role="alert" hidden></p>
+                    <button id="no-fill" type="button" title="Clear cell fill" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="m6 18 12-12"/></svg>No fill
+                    </button>
                     <button id="strike" type="button" aria-pressed="false" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 7c-1-2-3-3-5-3-3 0-5 1-5 4 0 2 1 3 5 4m0 0c4 1 5 2 5 4 0 2-2 4-5 4-2 0-4-1-5-3M4 12h16"/></svg>
                         Strikethrough
@@ -322,12 +295,18 @@
                     <button id="reset-font-name" type="button" disabled>Reset font name</button>
                     <button id="reset-font-size" type="button" disabled>Reset font size</button>
                 </div>
-                <div class="editor-tool-panel" id="paste-tools" role="group" aria-label="Paste options" hidden>
+                <div class="editor-tool-panel" id="paste-tools" role="group" aria-label="Paste and fill" hidden>
                     <span id="paste-source"></span>
                     <button id="paste-cells" type="button" disabled>Paste copied cells</button>
                     <button id="paste-values" type="button" disabled>Paste values</button>
                     <button id="paste-formatting" type="button" disabled>Paste formatting</button>
                     <button id="paste-text" type="button" disabled>Paste text</button>
+                    <button id="fill-down" type="button" aria-label="Fill down" aria-keyshortcuts="Control+d" title="Fill down from the top row (Ctrl + D)" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h14v4H5zM12 10v11m-5-5 5 5 5-5"/></svg>Fill down<kbd>Ctrl+D</kbd>
+                    </button>
+                    <button id="fill-right" type="button" aria-label="Fill right" aria-keyshortcuts="Control+r" title="Fill right from the left column (Ctrl + R)" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h4v14H3zM10 12h11m-5-5 5 5-5 5"/></svg>Fill right<kbd>Ctrl+R</kbd>
+                    </button>
                 </div>
                 <div class="editor-tool-panel" id="row-column-tools" role="group" aria-label="Rows and columns" hidden>
                     <div class="worksheet-axis-tools" role="group" aria-label="Rows">
@@ -345,7 +324,26 @@
                         <button type="button" data-structure-command="showColumns" disabled>Unhide all columns</button>
                     </div>
                 </div>
+                <div class="editor-tool-panel" id="validation-tools" role="group" aria-label="Validation and dropdowns" hidden>
+                    <button id="dropdown" type="button" data-structure-command="setDropdown" aria-haspopup="dialog"
+                            aria-controls="structure-dialog" title="Create or edit a dropdown list for the selected cells" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="9" rx="2"/><path d="M6 8.5h4m4-1 2 2 2-2M6 17h12M6 21h8"/></svg>Dropdown
+                    </button>
+                    <button id="data-validation" type="button" data-structure-command="setValidation" aria-haspopup="dialog"
+                            aria-controls="structure-dialog" title="Set number limits or list choices for the selected cells" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 14l2 2 3-4m3 1 3 3m0-3-3 3"/></svg>Data validation
+                    </button>
+                </div>
+                <div class="editor-tool-panel" id="rule-tools" role="group" aria-label="Conditional formatting" hidden>
+                    <button type="button" data-structure-command="addRule" aria-label="Add conditional formatting rule"
+                            aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Add rule</button>
+                    <button id="conditional-rules" type="button" data-structure-command="editRule" aria-label="Manage conditional formatting rules"
+                            title="Edit or remove conditional formatting rules on this sheet" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Manage rules</button>
+                    <button type="button" data-structure-command="clearRules" aria-label="Clear conditional formatting rules" disabled>Clear rules from selection</button>
+                </div>
                 <div class="editor-tool-panel" id="table-tools" role="group" aria-label="Table tools" hidden>
+                    <button type="button" data-structure-command="createTable" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Create table</button>
+                    <span class="selection-hint">Select a cell in a table to manage it.</span>
                     <button type="button" data-structure-command="renameTable" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Rename table</button>
                     <button type="button" data-structure-command="resizeTable" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Resize table</button>
                     <button type="button" data-structure-command="styleTable" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Table style</button>
@@ -356,7 +354,9 @@
                     <button type="button" data-structure-command="clearTableColumnFormula" title="Clear the formula from the entire table column and keep its current values" disabled>Replace calculated column with values</button>
                     <button type="button" data-structure-command="deleteTable" disabled>Convert table to range</button>
                 </div>
-                <div class="editor-tool-panel" id="chart-tools" role="group" aria-label="Chart tools" hidden>
+                <div class="editor-tool-panel" id="chart-tools" role="group" aria-label="Chart tools" aria-describedby="chart-selection-hint" hidden>
+                    <button type="button" data-structure-command="addChart" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Insert chart</button>
+                    <span class="selection-hint" id="chart-selection-hint">Select a header row, categories and values to insert a chart. Select a chart to edit it.</span>
                     <button type="button" data-structure-command="updateChart" aria-haspopup="dialog" aria-controls="structure-dialog"
                             title="Edit chart title, legend, colors and data ranges (F2)" disabled>Edit chart</button>
                     <button type="button" data-structure-command="positionChart" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Position chart</button>
@@ -838,11 +838,22 @@
                     </div>
                     <span id="sheet-name-message" role="status"></span>
                 </form>
-                <div class="zoom" role="group" aria-label="Worksheet zoom">
-                    <button type="button" id="zoom-out" aria-label="Zoom out" title="Zoom out"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
-                    <button type="button" id="zoom" title="Reset zoom to 100%">100%</button>
-                    <button type="button" id="zoom-in" aria-label="Zoom in" title="Zoom in"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg></button>
-                </div>
+                <select id="zoom" aria-label="Worksheet zoom" title="Worksheet zoom">
+                    <option value="70">70%</option>
+                    <option value="80">80%</option>
+                    <option value="90">90%</option>
+                    <option value="100" selected>100%</option>
+                    <option value="110">110%</option>
+                    <option value="120">120%</option>
+                    <option value="130">130%</option>
+                    <option value="140">140%</option>
+                    <option value="150">150%</option>
+                    <option value="160">160%</option>
+                    <option value="170">170%</option>
+                    <option value="180">180%</option>
+                    <option value="190">190%</option>
+                    <option value="200">200%</option>
+                </select>
             </div>
             <div class="status-bar">
                 <button type="button" id="filter-clear" aria-label="Clear filter view" title="Clear filter view" hidden>
@@ -885,8 +896,8 @@
                     <li>Select a header row and its data, then choose View to add or replace the worksheet's saved filter arrows. You can also remove them in View.</li>
                     <li>Click a filter arrow, press <kbd>Alt</kbd> + <kbd>↓</kbd> on a header, or choose Filter view beside Sort. Your choices hide rows only for you. Clear the filter in the status bar or switch sheets to show all rows again.</li>
                     <li>Use the arrow beside the name box to create, edit or visit a named range. Type a workbook name or a name on this sheet into the box. Use Sheet1!Budget for a name on another sheet. Select the exact range to remove its name.</li>
-                    <li>Choose Dropdown beside Filter to enter one option per line. Select one cell in a dropdown to edit or remove the list for its entire range.</li>
-                    <li>Choose Data validation to limit entries to numbers or a list. Select one cell in an existing rule to change or remove the rule for its entire range.</li>
+                    <li>Open Validation and choose Dropdown to enter one option per line. Select one cell in a dropdown to edit or remove the list for its entire range.</li>
+                    <li>Open Validation and choose Data validation to limit entries to numbers or a list. Select one cell in an existing rule to change or remove the rule for its entire range.</li>
                     <li>Press <kbd>Alt+F10</kbd> to reach the toolbar.</li>
                 </ul>
             </section>
@@ -899,8 +910,8 @@
                     <li>Use <kbd>Ctrl</kbd> or <kbd>Cmd</kbd> with <kbd>F</kbd> to find, <kbd>B</kbd> to bold, <kbd>I</kbd> to italicize or <kbd>U</kbd> to underline. Use <kbd>Ctrl+H</kbd> to replace text in editable values.</li>
                     <li>Drag the fill handle to repeat cells. Select a range and use <kbd>Ctrl+D</kbd> to fill down or <kbd>Ctrl+R</kbd> to fill right. Relative references adjust with fill and paste.</li>
                     <li>Choose a font, size or horizontal alignment on the toolbar. Clear a font field to restore its default. Open Format for strikethrough and vertical alignment.</li>
-                    <li>Choose a currency or use Increase decimal and Decrease decimal to change how numbers appear. These controls keep the underlying values.</li>
-                    <li>Paste values uses the results available when you copied the cells. Paste formatting keeps destination values and formulas. Paste text reads the system clipboard.</li>
+                    <li>Choose a currency on the toolbar. Open Format to change decimal places, toggle the thousands separator or clear the cell fill.</li>
+                    <li>Open Paste for fill and paste options. Paste values uses the results available when you copied the cells. Paste formatting keeps destination values and formulas. Paste text reads the system clipboard.</li>
                     <li>Drag a heading divider to resize. Use Undo to reverse a resize or row insertion.</li>
                     <li>Sort moves values and keeps formatting in place. Check the sort range includes related columns.</li>
                 </ul>

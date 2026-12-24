@@ -66,6 +66,7 @@
     // Most commands use their existing toolbar glyph. Navigation and contextual
     // actions use the same 24-unit view box and stroke weight.
     const paths = {
+        tools: 'M2 5h10M2 10h6M2 15h6m10-1 4 5m-2.5-9a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0',
         search: 'M15 15l6 6M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0',
         arrow: 'M4 12h16m-6-6 6 6-6 6',
         chevron: 'm9 6 6 6-6 6',
@@ -121,7 +122,7 @@
     trigger.setAttribute('aria-controls', 'editor-command-panel');
     const hint = element('span', 'editor-command-hint');
     hint.setAttribute('aria-hidden', 'true');
-    trigger.append(glyph('search'), element('span', 'editor-command-label', 'Search tools'), hint);
+    trigger.append(glyph('tools'), element('span', 'editor-command-label', 'Search tools'), hint);
     heading.after(trigger);
 
     const panel = element('dialog', 'editor-command-panel');
@@ -277,7 +278,7 @@
         'notes-toggle': 'speaker notes presenter',
         'cell-note': 'comment annotate notes',
         'insert-table': 'add insert table', 'insert-text-box': 'add insert text box',
-        'insert-shape': 'insert shape add rectangle arrow line circle',
+        'insert-shape': 'insert shape add rectangle arrow line circle draw on slide',
         'insert-image': 'add insert image photo picture', 'word-insert-picture': 'image photo',
         'duplicate-slide': 'copy clone slide', 'duplicate-object': 'copy clone shape',
         'filter-view': 'filter rows autofilter', 'named-ranges': 'define name range',
@@ -313,7 +314,7 @@
         document.dispatchEvent(new CustomEvent('editorcommands', { detail }));
         const candidates = new Map();
         for (const root of [strip, heading, ...masthead.querySelectorAll('.review-tools'),
-            ...document.querySelectorAll('.sheet-actions, .zoom')]) {
+            ...document.querySelectorAll('.sheet-actions, .editor-zoom')]) {
             for (const node of root.querySelectorAll(controls)) candidates.set(node, {});
         }
         for (const node of masthead.querySelectorAll(':scope > :is(' + controls + ')')) candidates.set(node, {});

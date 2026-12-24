@@ -1,5 +1,5 @@
 import {
-    addTextButton, alignObjects, byId, canvas, changeLayoutButton, deleteSlideButton, duplicateObjectButton,
+    addTextButton, alignObjects, byId, canvas, changeLayoutButton, duplicateObjectButton,
     duplicateSlideButton, fields, findButton, formatReason, formatTools, layoutButton, lineStyleButton,
     linkButton, newSlideButton, notesField, notesToggle, objectActions, objects, presentButton, rail,
     tableEditCell, tableHeight, tableTools, tableToolsButton, tableWidth, textTools, textToolsButton,
@@ -28,10 +28,9 @@ export function bindCommands({
         if (!model.canEdit) return 'This presentation is read-only.';
         if (!mayAuthor()) return 'Editing is temporarily unavailable.';
         if (node === linkButton) return 'Select one editable text box, shape or picture that supports hyperlinks.';
-        if ([newSlideButton, layoutButton, changeLayoutButton, duplicateSlideButton, deleteSlideButton].includes(node)) {
+        if ([newSlideButton, layoutButton, changeLayoutButton, duplicateSlideButton].includes(node)) {
             if (model.deck.slideManagementReadOnly) return 'Slide management is read-only in this presentation.';
             if (node === changeLayoutButton) return node.title;
-            if (node === deleteSlideButton) return 'Keep at least one slide.';
             return 'Presentations can have up to 256 slides.';
         }
         if (node === tableToolsButton || tableTools.contains(node)) {
@@ -131,6 +130,13 @@ export function bindCommands({
             if (slideActionAvailable(kind)) items.push({ id: 'slide-' + kind, icon: kind === 'append' ? 'plus' : 'arrow',
                 aliases, ...slideMenu.slideMenuItem(kind, () => { if (model.deck.slides[model.index] === slide) slideMenu.slideAction(kind); }) });
         }
+        items.push({
+            id: 'delete-slide', icon: 'slide', aliases: 'remove slide',
+            ...slideMenu.slideMenuItem('slideDelete', () => {
+                if (model.deck.slides[model.index] === slide) slideMenu.slideAction('slideDelete');
+            }),
+            reason: model.deck.slideManagementReadOnly ? 'Slide management is read-only in this presentation.' : 'Keep at least one slide.',
+        });
         for (const [type, label] of lineTypes) {
             items.push({ id: 'insert-' + type, label: 'Insert ' + label.toLowerCase(), aliases: 'shape line connector',
                 icon: 'shape', run: () => {

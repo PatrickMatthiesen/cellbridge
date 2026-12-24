@@ -3,7 +3,7 @@ import { address, columnCount, gridRange, rowCount } from './addresses.js';
 import { record } from './cells.js';
 import { cellDisplay } from './display.js';
 import { setNotice } from './draft.js';
-import { autoSumButton, fillDown, fillHandle, fillPreview, fillRight, grid } from './elements.js';
+import { autoSumButton, fillDown, fillHandle, fillPreview, fillRight, grid, pasteToolsButton } from './elements.js';
 import { entryAt, readOnlyCell, selectedAddresses } from './entries.js';
 import { finishSelectionEdit } from './formulas.js';
 import {
@@ -295,6 +295,10 @@ export function bindFill() {
     }, true);
 
     autoSumButton.addEventListener('click', autoSum);
-    fillDown.addEventListener('click', () => fillSelection(true));
-    fillRight.addEventListener('click', () => fillSelection(false));
+    for (const button of [fillDown, fillRight]) {
+        button.addEventListener('click', () => {
+            pasteToolsButton.setAttribute('aria-expanded', 'false');
+            fillSelection(button === fillDown);
+        });
+    }
 }

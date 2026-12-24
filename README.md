@@ -319,8 +319,8 @@ the reopened file before reapplying edits.
   Use **+** to add a sheet, double-click a tab to rename it or open the
   worksheet menu to move, duplicate or delete a supported sheet.
   Sheets with notes cannot be duplicated in the browser.
-  **Create table** suggests a range
-  for a single cell. Check the range or type one such as `C2:F20`, choose
+  Open **Table tools** and choose **Create table**. For a single cell, the
+  editor suggests a range. Check it or type one such as `C2:F20`, choose
   whether the first row contains headers and optionally name the table.
   Use **Table tools** to rename or resize a table, change its style,
   toggle banded rows or totals, or convert it back to a range. Edit supported
@@ -335,7 +335,7 @@ the reopened file before reapplying edits.
   `=SUM(SalesAmounts)`. You can rename a supported range and update its
   formula references. Change the address or remove a name when it is unused.
 
-  On a simple worksheet, select a range and choose **Dropdown** to enter
+  Select a range on a simple worksheet, open **Validation options** and choose **Dropdown** to enter
   one option per line. The list supports up to 255 characters including
   separators and up to 10,000 cells. Choose a cell in a list and open
   **Dropdown** again to edit or remove that list. The browser also supports
@@ -355,7 +355,7 @@ the reopened file before reapplying edits.
   refuses to delete a table column that a formula still references.
 
   To insert a chart, select a header row, a column of category labels and
-  up to six numeric columns. Choose **Insert chart**.
+  up to six numeric columns. Open **Chart tools** and choose **Insert chart**.
   Column, horizontal bar and line charts support up to 128 data rows.
   Pie charts use one numeric column. Select a supported chart and press
   F2 or choose **Edit chart** to change the title, legend, colors and
@@ -411,10 +411,10 @@ the reopened file before reapplying edits.
   fields. Use **Notes** to add speaker notes. The notes stay out of the
   presentation view and printed slides.
 
-  Choose **Text box** to start typing in a new box, or choose **Shape**
-  to pick a shape, line or arrow from the gallery. For precise placement,
-  choose **Draw on slide**, pick a text box or shape, then click to place it
-  or drag to set its size. Press Escape to cancel. Use **Picture** or **Table**
+  Choose **Text box** to start typing in a new box, or open **Shapes**
+  to insert a shape, line or arrow. For precise placement, choose **Draw**
+  beside the item, then click to place it or drag to set its size.
+  Press Escape to cancel. Use **Picture** or **Table**
   to add an image or a table. You can also paste a PNG or JPEG or drop it
   where you want it on the slide. Select a supported picture to crop it,
   replace it or edit its alternative text. Use the link shortcut on a

@@ -368,7 +368,7 @@ PowerPoint presentation with fresh names. Open each with **Edit in browser**.
    that B1 still shows 11 and its formula now uses `Points`. Leave `=SUM(A1`
    unfinished in B2 and verify that B1 stays at 11. Double-click the column
    divider, correct the formula with **Edit formula** and save.
-   Select C1:C2 and use **Dropdown** to
+   Select C1:C2, open **Validation options** and use **Dropdown** to
    add `Ready` and `Done` on separate lines. Choose `Ready` in C2, reload and
    check that the value and both choices remain.
 4. In Slides, type `Formatting check` in the title box and `Body text` in the
@@ -376,8 +376,8 @@ PowerPoint presentation with fresh names. Open each with **Edit in browser**.
    size to 48 with Enter, choose a text color and select **Align right**.
    Choose **Text box**, check that the placeholder disappears on focus and
    type a two-line caption with Enter. Drag its edge and check that Undo
-   restores its position. Use **Draw on slide** to drag out a rounded
-   rectangle. Check its position and size, drag the diamond to
+   restores its position. Open **Shapes**, choose **Draw** beside the rounded
+   rectangle and drag on the slide. Check its position and size, drag the diamond to
    adjust its corners and pick a **Shape fill** swatch. Switch to **Gradient**,
    add a stop and change its opacity. Apply and undo the change. Insert a second
    shape and move it so you can select each. Use Shift-click

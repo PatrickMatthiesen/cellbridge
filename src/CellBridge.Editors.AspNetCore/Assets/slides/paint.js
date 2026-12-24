@@ -2,6 +2,7 @@ import { byId, canvas, gradientForm, objects, paintButtons, paintTools, rail } f
 import { paintDraftDirty } from './drafts.js';
 import { renderDrawing } from './drawing.js';
 import { canOpenSlidePanel, mayAuthor, objectCommandBlocked } from './guards.js';
+import { bindToolbarMenuTrigger } from './menus.js';
 import { colorHex, tablePaintHex } from './paragraphs.js';
 import { canEditGradient, canPaint, canStyleShape } from './shapes.js';
 import { drafts, model, selection } from './state.js';
@@ -29,6 +30,8 @@ export function createShapePaint({ runEdit }) {
     function openPaintTools(kind, shape, trigger = document.activeElement, gradient = false) {
         const slide = model.deck.slides[model.index];
         if (!mayAuthor() || !slide || !canPaint(kind, shape) || !canOpenSlidePanel()) return;
+        // A new swatch trigger can run before the previous native close event.
+        if (drafts.paint && !paintTools.open) closePaintTools();
         const [label, reset, readColor] = paintChoices[kind];
         const current = readColor(shape, slide);
         const anchor = shape && canvas.contains(trigger) ? objects.get(shape) : trigger;
@@ -196,8 +199,10 @@ export function createShapePaint({ runEdit }) {
     for (const button of paintButtons) {
         const kind = button.dataset.slidePaint;
         button.setAttribute('aria-expanded', 'false');
-        button.addEventListener('click', () =>
-            openPaintTools(kind, kind === 'background' ? undefined : selection.shape, button));
+        bindToolbarMenuTrigger(button, event => {
+            event.preventDefault();
+            openPaintTools(kind, kind === 'background' ? undefined : selection.shape, button);
+        });
     }
     paintPalette.addEventListener('input', updateDraftWarning);
     byId('slide-fill-solid').addEventListener('click', () => showGradient(false));

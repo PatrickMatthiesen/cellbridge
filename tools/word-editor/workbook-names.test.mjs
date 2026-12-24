@@ -61,6 +61,7 @@ async function openWorkbook(t, initial, ...responses) {
             key('Enter', {}, box);
         },
         openDropdown() {
+            element('validation-tools-button').click();
             element('dropdown').click();
             assert.ok(dialog.open);
         },
@@ -259,6 +260,7 @@ test('validation only offers workbook names and names from the sheet being valid
     const workbook = await openWorkbook(t, scopedView(1, { LocalSales: 'D1:D3' }, { LocalRates: 'F1:F2' }));
     const { element } = workbook;
     function sources() {
+        element('validation-tools-button').click();
         element('data-validation').click();
         workbook.input(element('validation-type'), 'list');
         const options = [...element('validation-source').options].map(option => option.value);
@@ -266,6 +268,8 @@ test('validation only offers workbook names and names from the sheet being valid
         return options;
     }
     assert.deepEqual(sources(), ['', 'Regions', 'LocalSales']);
+    await Promise.resolve();
+    assert.equal(element('validation-tools').hidden, true);
     workbook.select('Regional_Sales');
     assert.deepEqual(sources(), ['', 'Regions', 'LocalRates']);
 });

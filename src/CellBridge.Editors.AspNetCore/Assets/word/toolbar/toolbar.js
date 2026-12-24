@@ -1,3 +1,4 @@
+import { bindFontPicker } from '../../editor-fonts.js';
 import { cellWritable, drafts, editing, writeBlocked } from '../access.js';
 import { byId, controls, linkDialog } from '../controls.js';
 import { activeMark, activeValue, changeParagraph, editableSelection, formatCommand, mixedValue } from '../document/commands.js';
@@ -143,6 +144,7 @@ export function updateToolbar() {
     for (const control of [controls.font, controls.size, controls.color, controls.clear, controls.highlight]) {
         control.disabled = !marksEnabled;
     }
+    byId('font-family-button').disabled = !marksEnabled || !window.CellBridgeMenu;
     controls.spacing.disabled = !layoutEnabled;
     const hasLockedIndent = blocks.some(({ block }) => block.attrs.settingLocks & settingLocks.leftTwips);
     controls.increaseIndent.disabled = controls.decreaseIndent.disabled = !layoutEnabled || hasLockedIndent;
@@ -184,6 +186,7 @@ let highlightPicker;
 export let spacingPicker;
 
 export function bindToolbarPickers() {
+    bindFontPicker(controls.font, 'Use style font');
     highlightPicker = toolbarPicker(controls.highlight, option => {
         formatCommand({ highlight: option.dataset.highlight })(view.state, view.dispatch);
     }, 4);
