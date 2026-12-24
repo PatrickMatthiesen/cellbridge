@@ -266,6 +266,7 @@
     }
 
     const aliases = {
+        'version-history': 'revision history restore previous versions open older copy',
         'download-copy': 'export download file save as local copy',
         'word-link': 'link hyperlink url website insert edit',
         'word-contents': 'toc insert update refresh references rebuild headings',
@@ -659,6 +660,7 @@
     // Capture before the editor handles Ctrl+K, Alt shortcuts or Escape.
     window.addEventListener('keydown', event => {
         if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || composing) return;
+        if (event.target.closest?.('#editor-versions')) return;
         if (paletteShortcut(event)) {
             if (panel.hidden && (event.repeat || !open())) return;
             event.preventDefault();

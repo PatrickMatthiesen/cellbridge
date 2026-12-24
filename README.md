@@ -101,6 +101,13 @@ to reach more commands. Most
 settings open beside the button or object you selected. **Download a copy**
 saves pending edits and downloads the current Office file.
 
+Open **Version history** beside Undo and Redo to see who saved each
+revision and when. Select an earlier version to inspect it read-only or
+download an exact copy. Choose **Back to current** to return. Writers can
+choose **Restore this version** and confirm to make that copy current as a
+new revision. This keeps the intervening versions and checks for newer
+saves before restoring.
+
 Press Alt+Q, Alt+/ or Ctrl+Shift+P to open **Search tools**. Search for
 a command or jump to a heading, worksheet, named range or slide. Use the
 arrow keys and Enter to choose an item. Unavailable commands explain which

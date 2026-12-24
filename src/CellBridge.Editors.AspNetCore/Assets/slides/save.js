@@ -23,6 +23,7 @@ export function createSaveController({
         setStatus('loading', 'Loading…');
         try {
             revisions.install(await request());
+            if (document.body.dataset.previewRevision) document.dispatchEvent(new Event('editor-version-ready'));
             if (model.presenceScope) session.collaborate({
                 snapshot: () => ({
                     version: model.version, presenceScope: model.presenceScope, csrfToken: model.csrfToken,

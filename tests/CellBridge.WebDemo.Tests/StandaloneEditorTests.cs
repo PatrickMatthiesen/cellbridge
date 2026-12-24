@@ -93,6 +93,11 @@ public sealed class StandaloneEditorTests
         await AssertStatusAsync(owner, "/portal/files", HttpStatusCode.OK);
 
         var api = $"{EditorRoot}/api/{route}/{id:D}";
+        var editor = $"{EditorRoot}/{route}/{id:D}";
+        var preview = await owner.GetStringAsync($"{editor}?revision=1&returnUrl=%2Fportal%2Ffiles");
+        Assert.Contains($"data-api-url=\"{api}/versions/1\"", preview);
+        await AssertStatusAsync(owner, $"{editor}?revision=1&revision=2", HttpStatusCode.BadRequest);
+        await AssertStatusAsync(owner, $"{editor}?revision=0", HttpStatusCode.BadRequest);
         var version = (await owner.GetFromJsonAsync<JsonElement>(api)).GetProperty("version").GetString();
         using var download = await owner.GetAsync($"{api}/download?version={version}");
         download.EnsureSuccessStatusCode();

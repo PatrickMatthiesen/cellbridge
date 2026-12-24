@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -98,6 +99,14 @@ public static class CellBridgeEditorExtensions
             var routeBase = request.PathBase.Add(new PathString(pagePath[..groupEnd]));
             var assetUrl = routeBase.Add(new PathString($"{AssetPath}/{AssetVersion}")).ToUriComponent();
             var apiUrl = routeBase.Add(new PathString($"/api/{section}/{id:D}")).ToUriComponent();
+            // A historical page must never fall back to the writable endpoint.
+            if (request.Query.TryGetValue("revision", out var revisions))
+            {
+                if (revisions.Count != 1 ||
+                    !ulong.TryParse(revisions[0], NumberStyles.None, CultureInfo.InvariantCulture, out var revision) || revision == 0)
+                    return Results.BadRequest("Invalid document version.");
+                apiUrl += "/versions/" + revision.ToString(CultureInfo.InvariantCulture);
+            }
             var libraryUrl = request.PathBase.Add(libraryPath).ToUriComponent();
             if (assetUrl.StartsWith("//", StringComparison.Ordinal) || libraryUrl.StartsWith("//", StringComparison.Ordinal))
                 return Results.BadRequest();

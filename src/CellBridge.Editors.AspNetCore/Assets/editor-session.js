@@ -37,7 +37,8 @@
         const current = new URL(window.location.href);
         const hasReturnUrl = [...current.searchParams.keys()].some(key => key.toLowerCase() === 'returnurl');
         const referrer = hasReturnUrl ? null : sameOriginUrl(document.referrer);
-        const opener = referrer?.href === current.href ? null : referrer;
+        // Never bounce the library link between a document and its version previews.
+        const opener = referrer?.pathname === current.pathname ? null : referrer;
         const destination = opener ?? sameOriginUrl(link.getAttribute('href'));
         if (!destination) {
             link.removeAttribute('href');
@@ -916,7 +917,15 @@
         });
         watchUnload(dirty());
         bindBack(dirty, flushForBack);
-        if (downloadVersion) bindDownload(() => !composing && !draftDirty && downloadVersion(), flush, reportFileAction);
+        if (downloadVersion) {
+            const availableVersion = () => !composing && !draftDirty && downloadVersion();
+            bindDownload(availableVersion, flush, reportFileAction);
+            document.dispatchEvent(new CustomEvent('editorsession', { detail: {
+                loadedVersion: downloadVersion,
+                beforeOpen: async () => Boolean(availableVersion() && await flushForBack() &&
+                    availableVersion() && !dirty() && !inFlight && !recoveryMessage),
+            } }));
+        }
         return {
             changed, flush, post, collaborate, setRecoveryNeeded, setDraftDirty,
             get draftDirty() { return draftDirty; },

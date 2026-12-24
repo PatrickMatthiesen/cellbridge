@@ -156,6 +156,7 @@ export async function load() {
         const data = await readWorkbook();
         const firstLoad = !model.workbook;
         showWorkbook(data);
+        if (document.body.dataset.previewRevision) document.dispatchEvent(new Event('editor-version-ready'));
         if (firstLoad && data.presenceScope) {
             session.collaborate({
                 snapshot: () => model.workbook,

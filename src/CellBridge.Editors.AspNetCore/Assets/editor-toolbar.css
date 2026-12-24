@@ -139,6 +139,36 @@
     padding: 0;
 }
 .editor-heading .editor-history button:hover:enabled { background: var(--editor-hover); }
+.editor-history #version-history[aria-expanded="true"] { color: var(--editor-accent); background: var(--editor-active); }
+body[data-preview-revision] .masthead #save,
+.editor-heading:has(.preview-version-label) .save-status:not([data-state="error"]) { display: none; }
+.editor-heading .preview-version-label {
+    grid-column: 2;
+    color: var(--editor-accent);
+    font-weight: 500;
+    font-size: 12px;
+    line-height: 16px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.masthead #version-return {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    gap: 5px;
+    padding-inline: 8px;
+    height: 30px;
+    font-size: 13px;
+    font-weight: 600;
+    border-radius: var(--editor-control-radius);
+    color: var(--editor-accent);
+    background: var(--editor-active);
+    text-decoration: none;
+}
+.masthead #version-return:hover { background: var(--editor-active-hover); }
+.masthead #version-return svg { fill: none; stroke: currentColor; width: 16px; height: 16px; stroke-width: 1.5; }
 .masthead #save {
     flex: none;
     padding-inline: 12px;
@@ -443,6 +473,7 @@ dialog[data-editor-panel] h2 { font-size: 15px; }
 
 @media (pointer: coarse), (max-width: 780px) {
     :root { --editor-control-size: 42px; }
+    .masthead #version-return { min-width: 40px; min-height: 40px; }
     .masthead :is(.library-link, button, select, summary) { min-inline-size: 40px; min-block-size: 40px; }
     .editor-heading .editor-history button { inline-size: 42px; block-size: 42px; }
     .editor-toolstrip { padding-inline: 8px; }
@@ -472,6 +503,7 @@ dialog[data-editor-panel] h2 { font-size: 15px; }
     .masthead #add-comment span { display: none; }
 }
 @media (max-width: 700px) {
+    .masthead #version-return span, .preview-version-label span { display: none; }
     .masthead {
         gap: 3px;
         padding-inline: 8px;
@@ -501,7 +533,7 @@ dialog[data-editor-panel] h2 { font-size: 15px; }
         min-inline-size: 58px;
     }
     .masthead .editor-heading .editor-file-icon { display: none; }
-    .editor-heading :is(h1, .save-status) { grid-column: 1; }
+    .editor-heading :is(h1, .save-status, .preview-version-label) { grid-column: 1; }
     .masthead #save { padding-inline: 5px; }
 }
 @media (forced-colors: active) {

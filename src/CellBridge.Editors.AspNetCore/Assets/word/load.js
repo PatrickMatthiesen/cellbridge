@@ -38,6 +38,7 @@ export async function load() {
         updateToolbar();
         updateFindControls();
         updateSaveStatus();
+        if (document.body.dataset.previewRevision) document.dispatchEvent(new Event('editor-version-ready'));
         if (data.presenceScope) {
             session.collaborate({
                 snapshot: () => model.revision,

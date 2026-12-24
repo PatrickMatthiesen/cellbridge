@@ -94,6 +94,12 @@ Redo for structural edits use retained revisions in the current tab.
 Restoring an earlier state writes a new revision. Reloads and concurrent
 changes can end the tab's history.
 
+**Version history** lists the saved revisions retained by the document
+store, including saves made outside this tab. Choose a revision to open
+a read-only preview and download that version. Editors with write access
+can confirm **Restore this version** to add it as a new revision. If the
+current file changed, reload the history before deciding whether to restore.
+
 - **Word.** In **Editing** mode, apply text highlighting from the palette or
   choose **No color**. Set paragraph line spacing to 1, 1.15, 1.5 or 2,
   or choose **Use style spacing**. Open **Paragraph settings** to adjust

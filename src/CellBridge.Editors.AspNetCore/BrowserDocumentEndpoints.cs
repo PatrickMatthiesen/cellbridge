@@ -31,6 +31,7 @@ internal static partial class BrowserDocumentEndpoints
         if (workbook)
         {
             const string workbookPath = "/api/workbooks/{id:guid}";
+            const string mediaType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
             var previewFormat = new DocumentFormat("workbook", ".xlsx", "Excel", 256 * 1024, "256 KiB",
                 "Send a workbook version and 1 to 1000 valid cell changes.");
             var format = previewFormat with
@@ -38,7 +39,8 @@ internal static partial class BrowserDocumentEndpoints
                 InvalidEditMessage = "Send a workbook version and either 1 to 1000 valid cell changes, one workbook edit, or one restore proof."
             };
             MapWorkbookOperations(routes, workbookPath + "/operations", format);
-            MapDownload(routes, workbookPath, format, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+            MapDownload(routes, workbookPath, format, mediaType);
+            MapVersions<BrowserSheet[]>(routes, workbookPath, format, mediaType, BrowserWorkbook.Read, WorkbookResponse);
             routes.MapPost(workbookPath + "/preview", (Guid id, HttpContext context, CellBridgeDocumentService documents,
                 IAntiforgery antiforgery) => RunAsync(context, id, previewFormat,
                     actor => WithCurrentDocumentAsync<WorkbookSaveRequest>(context, id, actor, documents, antiforgery,
@@ -50,10 +52,12 @@ internal static partial class BrowserDocumentEndpoints
         if (word)
         {
             const string wordPath = "/api/word/{id:guid}";
+            const string mediaType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
             var format = new DocumentFormat("document", ".docx", "Word", 2 * 1024 * 1024, "2 MiB",
                 "Send a document version with paragraphs, one review action, one object edit, one page setup, or one restore proof.");
             MapPresence(routes, wordPath, format, mount);
-            MapDownload(routes, wordPath, format, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+            MapDownload(routes, wordPath, format, mediaType);
+            MapVersions<BrowserWordView>(routes, wordPath, format, mediaType, BrowserWord.ReadView, WordResponse);
             MapDocument<WordSaveRequest, BrowserWordView>(routes, wordPath, format, mount,
                 BrowserWord.ReadView, ValidWordSave, ApplyWord,
                 WordResponse);
@@ -65,10 +69,12 @@ internal static partial class BrowserDocumentEndpoints
         if (slides)
         {
             const string slidesPath = "/api/slides/{id:guid}";
+            const string mediaType = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
             var format = new DocumentFormat("presentation", ".pptx", "PowerPoint", 2 * 1024 * 1024, "2 MiB",
                 "Send a presentation version and either 1 to 1000 valid paragraph changes, one presentation edit, or one restore proof.");
             MapSlideOperations(routes, slidesPath + "/operations", format);
-            MapDownload(routes, slidesPath, format, "application/vnd.openxmlformats-officedocument.presentationml.presentation");
+            MapDownload(routes, slidesPath, format, mediaType);
+            MapVersions<BrowserDeck>(routes, slidesPath, format, mediaType, BrowserSlides.Read, SlidesResponse);
             MapPresence(routes, slidesPath, format, mount);
             MapDocument<SlidesSaveRequest, BrowserDeck>(routes, slidesPath, format, mount,
                 BrowserSlides.Read, ValidSlidesSave, (stream, edit, _) => (edit.Edit is { } authoring
@@ -82,18 +88,20 @@ internal static partial class BrowserDocumentEndpoints
     {
         routes.MapGet(pattern + "/download", (Guid id, HttpContext context, CellBridgeDocumentService documents) =>
             RunAsync(context, id, format, actor => WithOpenDocumentAsync(context, id, actor, documents, format,
-                expectedVersion: null, operations: false, (opened, _) =>
-                {
-                    // A reader may download the revision they see. Never substitute a newer writer's revision.
-                    if (context.Request.Query["version"] != Version(opened.Package))
-                        return Task.FromResult(Stale(format));
+                expectedVersion: null, operations: false,
+                (opened, _) => Task.FromResult(DownloadPackage(context, format, mediaType, opened)))));
+    }
 
-                    var input = BrowserPackageInput.TryRead(opened.Content, MaxPackageBytes, context.RequestAborted);
-                    if (input is null) return Task.FromResult(PackageTooLarge(format));
-                    context.Response.Headers.XContentTypeOptions = "nosniff";
-                    context.Response.Headers.ContentSecurityPolicy = "sandbox; default-src 'none'";
-                    return Task.FromResult(Results.File(input.Value.Bytes, mediaType, Path.GetFileName(opened.Current.Path)));
-                })));
+    private static IResult DownloadPackage(HttpContext context, DocumentFormat format, string mediaType, DocumentDownload opened)
+    {
+        // A reader may download the exact revision they see.
+        if (context.Request.Query["version"] != Version(opened.Package)) return Stale(format);
+
+        var input = BrowserPackageInput.TryRead(opened.Content, MaxPackageBytes, context.RequestAborted);
+        if (input is null) return PackageTooLarge(format);
+        context.Response.Headers.XContentTypeOptions = "nosniff";
+        context.Response.Headers.ContentSecurityPolicy = "sandbox; default-src 'none'";
+        return Results.File(input.Value.Bytes, mediaType, Path.GetFileName(opened.Current.Path));
     }
 
     private static void MapDocument<TRequest, TContent>(RouteGroupBuilder routes, string pattern, DocumentFormat format, Guid? mount,

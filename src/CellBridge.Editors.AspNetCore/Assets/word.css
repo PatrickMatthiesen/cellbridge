@@ -1316,6 +1316,7 @@ body:not([data-word-recovery]) .editor-recovery-action { display: none; }
 
 /* Review tools and paragraph annotations */
 .review-tools { display: flex; align-items: center; gap: 4px; }
+body[data-preview-revision] :is(#review-mode, #add-comment) { display: none; }
 .word-document-actions { display: contents; }
 #word-outline-slot:empty { display: none; }
 .focused #word-outline-slot, #word-outline-slot:has(#outline-items:empty) { display: none; }
