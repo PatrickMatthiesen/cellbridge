@@ -44,7 +44,16 @@ public static class CellBridgeEditorExtensions
             ["cellbridge-icon.png"] = "image/png",
             ["editor-session.js"] = JavaScript,
             ["editor-presence.css"] = Css,
+            ["editor-toolbar.css"] = Css,
+            ["editor-toolbar.js"] = JavaScript,
+            ["editor-colors.js"] = JavaScript,
+            ["editor-commands.css"] = Css,
+            ["editor-commands.js"] = JavaScript,
+            ["editor-menu.css"] = Css,
+            ["editor-menu.js"] = JavaScript,
         };
+        if (options.EnableWord || options.EnableSlides)
+            assets["editor-table-picker.js"] = JavaScript;
         if (options.EnableWord)
         {
             MapPage(app, "word", "Word.html", libraryPath);
@@ -64,9 +73,11 @@ public static class CellBridgeEditorExtensions
             assets["workbook.js"] = JavaScript;
             assets["workbook-client.js"] = JavaScript;
             assets["workbook-summary.js"] = JavaScript;
-            assets["workbook-charts.js"] = JavaScript;
+            assets["workbook-formulas.js"] = JavaScript;
             assets["workbook-client.d.ts"] = Text;
         }
+        if (options.EnableWorkbook || options.EnableSlides)
+            assets["workbook-charts.js"] = JavaScript;
         if (options.EnableSlides)
         {
             MapPage(app, "slides", "Slides.html", libraryPath);
@@ -115,6 +126,7 @@ public static class CellBridgeEditorExtensions
                 .Replace("{{assets}}", encoder.Encode(assetUrl), StringComparison.Ordinal)
                 .Replace("{{apiUrl}}", encoder.Encode(apiUrl), StringComparison.Ordinal)
                 .Replace("{{libraryUrl}}", encoder.Encode(libraryUrl), StringComparison.Ordinal);
+            context.Response.Headers.CacheControl = "private, no-store";
             return Results.Content(html, "text/html; charset=utf-8");
         }).RequireAuthorization();
     }

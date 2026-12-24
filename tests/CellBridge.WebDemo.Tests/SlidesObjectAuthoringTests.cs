@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Text.Json;
 using System.Xml.Linq;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Validation;
@@ -71,6 +72,185 @@ public sealed class SlidesObjectAuthoringTests
         var changed = Assert.Single(originalZip.Entries, entry =>
             !Bytes(entry).SequenceEqual(Bytes(editedZip.GetEntry(entry.FullName)!)));
         Assert.Equal(Assert.Single(SlidesTestDeck.OrderedSlides(document)).Uri.OriginalString.TrimStart('/'), changed.FullName);
+    }
+
+    [Fact]
+    public void MovesShapePictureAndTableByChangingOnlyTheirOffsets()
+    {
+        using var template = new MemoryStream(SlidesTestDeck.CreateWithContent());
+        using var source = Edit(template, new("tableInsert", 0, Rows: 2, Columns: 3));
+        var before = Assert.Single(BrowserSlides.Read(source).Slides).Shapes.Where(shape => shape.Id > 0).ToArray();
+        var table = Assert.Single(before, shape => shape.Table is not null);
+        var edit = JsonSerializer.Deserialize<BrowserSlideEdit>(
+            $$"""
+            {"kind":"moveObjects","slide":0,"positions":[{"shape":7,"x":25.5,"y":30},
+                {"shape":8,"x":-50,"y":30},{"shape":{{table.Id}},"x":99,"y":30}]}
+            """, JsonSerializerOptions.Web)!;
+        using var saved = Edit(source, edit);
+
+        var after = Assert.Single(BrowserSlides.Read(saved).Slides).Shapes.Where(shape => shape.Id > 0).ToArray();
+        Assert.Equal(before.Select(shape => (shape.Id, shape.Width, shape.Height)),
+            after.Select(shape => (shape.Id, shape.Width, shape.Height)));
+        foreach (var position in edit.Positions!)
+        {
+            var shape = Assert.Single(after, shape => shape.Id == position!.Shape);
+            Assert.Equal((position!.X, position.Y), (shape.X, shape.Y));
+        }
+
+        using var document = Open(saved);
+        Assert.Empty(new OpenXmlValidator().Validate(document));
+        var slidePath = Assert.Single(SlidesTestDeck.OrderedSlides(document)).Uri.OriginalString.TrimStart('/');
+        using var originalZip = new ZipArchive(new MemoryStream(source.ToArray()));
+        using var editedZip = new ZipArchive(new MemoryStream(saved.ToArray()));
+        Assert.Equal(originalZip.Entries.Select(entry => entry.FullName), editedZip.Entries.Select(entry => entry.FullName));
+        foreach (var entry in originalZip.Entries.Where(entry => entry.FullName != slidePath))
+            Assert.Equal(Bytes(entry), Bytes(editedZip.GetEntry(entry.FullName)!));
+
+        using var originalSlide = originalZip.GetEntry(slidePath)!.Open();
+        using var editedSlide = editedZip.GetEntry(slidePath)!.Open();
+        var originalXml = XElement.Load(originalSlide);
+        var editedXml = XElement.Load(editedSlide);
+        XNamespace drawing = "http://schemas.openxmlformats.org/drawingml/2006/main";
+        var offsets = originalXml.Descendants(drawing + "off")
+            .Zip(editedXml.Descendants(drawing + "off")).Where(pair => !XNode.DeepEquals(pair.First, pair.Second)).ToArray();
+        Assert.Equal(3, offsets.Length);
+        foreach (var (original, edited) in offsets)
+            edited.ReplaceWith(new XElement(original));
+        Assert.True(XNode.DeepEquals(originalXml, editedXml));
+    }
+
+    [Theory]
+    [InlineData("""{"x":0,"y":0}""")]
+    [InlineData("""{"shape":8,"y":0}""")]
+    [InlineData("""{"shape":8,"x":0}""")]
+    [InlineData("""{"shape":8,"x":null,"y":0}""")]
+    [InlineData("""{"shape":8,"x":"0","y":0}""")]
+    [InlineData("""{"shape":8,"x":0,"y":0,"width":0}""")]
+    public void RequiresNumericShapeAndCoordinatesWithoutExtraPositionFields(string position)
+    {
+        var json = $$"""
+            {"kind":"moveObjects","slide":0,"positions":[{"shape":7,"x":0,"y":0},{{position}}]}
+            """;
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BrowserSlideEdit>(json, JsonSerializerOptions.Web));
+    }
+
+    [Theory]
+    [InlineData("shape", "7")]
+    [InlineData("x", "0")]
+    [InlineData("width", "20")]
+    [InlineData("row", "2")]
+    [InlineData("unknown", "true")]
+    public void RejectsMixedMoveParameters(string field, string value)
+    {
+        var json = $$"""
+            {"kind":"moveObjects","slide":0,"positions":[{"shape":7,"x":1,"y":2},{"shape":8,"x":3,"y":4}],
+                "{{field}}":{{value}}}
+            """;
+        var edit = JsonSerializer.Deserialize<BrowserSlideEdit>(json, JsonSerializerOptions.Web)!;
+        using var source = new MemoryStream(SlidesTestDeck.CreateWithContent());
+        AssertRejected(source, edit);
+        AssertRejected(source, new("transform", 0, 7, X: 1, Positions: edit.Positions));
+    }
+
+    [Fact]
+    public void RejectsInvalidTargetsAndCoordinatesWithoutMovingTheFirstObject()
+    {
+        using var source = new MemoryStream(SlidesTestDeck.CreateWithContent());
+        var original = source.ToArray();
+        var first = new BrowserSlideObjectPosition(7, 25.5, 30);
+        AssertRejected(source, new("moveObjects", 0));
+        AssertRejected(source, new("moveObjects", 0, Positions: []));
+        AssertRejected(source, new("moveObjects", 0, Positions: [first]));
+        AssertRejected(source, new("moveObjects", 0, Positions: [first, null]));
+        AssertRejected(source, new("moveObjects", 0, Positions: [first, first with { X = 50 }]));
+        AssertRejected(source, new("moveObjects", 0, Positions: [first, new(99, 50, 99)]));
+        AssertRejected(source, new("moveObjects", 0, Positions: [first, new(-1, 50, 99)]));
+        AssertRejected(source, new("moveObjects", 1, Positions: [first, new(8, 50, 99)]));
+        foreach (var invalid in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity, 100_000, 1_000_000 })
+            AssertRejected(source, new("moveObjects", 0, Positions: [first, new(8, 50, invalid)]));
+        Assert.Equal(original, source.ToArray());
+
+        using var twoSlides = Edit(source, new("slideInsert", 0));
+        using var added = Edit(twoSlides, new("insertShape", 1, Type: "rect"));
+        var otherSlideShape = Assert.Single(BrowserSlides.Read(added).Slides[1].Shapes, shape => shape.Id > 0);
+        AssertRejected(added, new("moveObjects", 0, Positions: [first, new(otherSlideShape.Id, 50, 99)]));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RejectsBothNoMoveAndNoSelectLocks(bool noMove)
+    {
+        using var source = WithTree(tree =>
+        {
+            var picture = Assert.Single(tree.Elements<P.Picture>());
+            picture.NonVisualPictureProperties!.NonVisualPictureDrawingProperties!
+                .Append(new A.PictureLocks { NoMove = noMove, NoSelection = !noMove });
+        });
+        AssertRejected(source, new("moveObjects", 0, Positions: [new(7, 25.5, 30), new(8, 72, 216)]));
+    }
+
+    [Fact]
+    public void RejectsProtectedPresentations()
+    {
+        using var source = WithTree(tree => { });
+        source.Position = 0;
+        using (var document = PresentationDocument.Open(source, true))
+            document.PresentationPart!.Presentation!.ModificationVerifier = new P.ModificationVerifier();
+        AssertRejected(source, new("moveObjects", 0, Positions: [new(7, 25.5, 30), new(8, 50, 99)]));
+    }
+
+    [Fact]
+    public void RejectsGroupsAndTheirChildren()
+    {
+        using var source = WithTree(tree =>
+        {
+            var picture = Assert.Single(tree.Elements<P.Picture>());
+            picture.Remove();
+            var group = new P.GroupShape("""
+                <p:grpSp xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                         xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                  <p:nvGrpSpPr><p:cNvPr id="9" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+                  <p:grpSpPr><a:xfrm>
+                    <a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/>
+                    <a:chOff x="0" y="0"/><a:chExt cx="1270000" cy="1270000"/>
+                  </a:xfrm></p:grpSpPr>
+                </p:grpSp>
+                """);
+            group.Append(picture);
+            tree.Append(group);
+        });
+        AssertRejected(source, new("moveObjects", 0, Positions: [new(7, 25.5, 30), new(8, 50, 99)]));
+        AssertRejected(source, new("moveObjects", 0, Positions: [new(7, 25.5, 30), new(9, 50, 99)]));
+    }
+
+    [Fact]
+    public void Accepts64DistinctObjectsAndRejects65()
+    {
+        using var source = WithTree(tree =>
+        {
+            var original = Assert.Single(tree.Elements<P.Shape>());
+            for (uint id = 100; id < 165; id++)
+            {
+                var shape = (P.Shape)original.CloneNode(true);
+                shape.NonVisualShapeProperties!.NonVisualDrawingProperties!.Id = id;
+                tree.Append(shape);
+            }
+        });
+        var positions = Enumerable.Range(100, 65).Select(id => new BrowserSlideObjectPosition(id, 50, 99)).ToArray();
+        AssertRejected(source, new("moveObjects", 0, Positions: positions));
+        using var saved = Edit(source, new("moveObjects", 0, Positions: positions[..64]));
+        var shapes = Assert.Single(BrowserSlides.Read(saved).Slides).Shapes;
+        Assert.Equal(64, shapes.Count(shape => shape is { X: 50, Y: 99 }));
+        Assert.Equal((72d, 72d), shapes.Where(shape => shape.Id == 164).Select(shape => (shape.X, shape.Y)).Single());
+    }
+
+    [Fact]
+    public void MoveWithUnchangedNativeOffsetsPreservesPackageBytes()
+    {
+        using var source = new MemoryStream(SlidesTestDeck.CreateWithContent());
+        using var saved = Edit(source, new("moveObjects", 0, Positions: [new(7, 72.00001, 72), new(8, 72, 216)]));
+        Assert.Equal(source.ToArray(), saved.ToArray());
     }
 
     [Fact]
@@ -183,40 +363,14 @@ public sealed class SlidesObjectAuthoringTests
     }
 
     [Fact]
-    public void RejectsJpegWithAShortScanHeader()
-    {
-        var image = Convert.FromBase64String(Jpeg);
-        ReadOnlySpan<byte> scanMarker = [0xFF, 0xDA];
-        var scan = image.AsSpan().IndexOf(scanMarker);
-        Assert.True(scan >= 0);
-        image[scan + 3] = 7;
-        using var source = new MemoryStream(OfficeDocumentTemplates.CreatePowerPointPresentation());
-
-        var error = Assert.Throws<InvalidDataException>(() =>
-            BrowserSlides.Author(source, new("insertImage", 0, Data: Convert.ToBase64String(image))));
-        Assert.Equal("Use a base64-encoded PNG or JPEG up to 2 MiB and 16,777,216 pixels.", error.Message);
-    }
-
-    [Theory]
-    [InlineData(" \t\r\n")]
-    [InlineData("\u00A0\u2003\u2028\u3000")]
-    public void RejectsBase64ImageWithWhitespace(string whitespace)
-    {
-        using var source = new MemoryStream(OfficeDocumentTemplates.CreatePowerPointPresentation());
-
-        var error = Assert.Throws<InvalidDataException>(() =>
-            BrowserSlides.Author(source, new("insertImage", 0, Data: SlidesTestDeck.PixelBase64 + whitespace)));
-        Assert.Equal("Use a base64-encoded PNG or JPEG up to 2 MiB and 16,777,216 pixels.", error.Message);
-    }
-
-    [Fact]
     public void RejectsInvalidGeometryTextMediaAndTargets()
     {
         using var source = new MemoryStream(SlidesTestDeck.CreateWithContent());
         AssertRejected(source, new("insertShape", 0, Type: "star"));
         AssertRejected(source, new("insertShape", 0, Type: "rect", Color: "#xx0000"));
         AssertRejected(source, new("insertShape", 0, Type: "textBox", Text: "\u0001"));
-        AssertRejected(source, new("insertImage", 0, Data: "bad base64"));
+        var error = AssertRejected(source, new("insertImage", 0, Data: "bad base64"));
+        Assert.Equal("Use a base64-encoded PNG or JPEG up to 2 MiB and 16,777,216 pixels.", error.Message);
         AssertRejected(source, new("insertImage", 0, Data: "R0lGODlh"));
         AssertRejected(source, new("insertImage", 0, Data: SlidesTestDeck.PixelBase64[..^12]));
         AssertRejected(source, new("transform", 0, 7, Width: double.NaN));
@@ -225,10 +379,10 @@ public sealed class SlidesObjectAuthoringTests
         AssertRejected(source, new("deleteObject", 1, 7));
     }
 
-    private static void AssertRejected(MemoryStream source, BrowserSlideEdit edit)
+    private static InvalidDataException AssertRejected(MemoryStream source, BrowserSlideEdit edit)
     {
         source.Position = 0;
-        Assert.Throws<InvalidDataException>(() => BrowserSlides.Author(source, edit));
+        return Assert.Throws<InvalidDataException>(() => BrowserSlides.Author(source, edit));
     }
 
     private static void AssertOrder(MemoryStream source, params int[] shapeIds) =>

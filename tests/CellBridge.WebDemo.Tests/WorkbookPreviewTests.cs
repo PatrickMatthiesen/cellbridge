@@ -38,6 +38,7 @@ public sealed class WorkbookPreviewTests
         var sheet = Assert.Single(result.GetProperty("sheets").EnumerateArray());
         Assert.Equal(SheetName, sheet.GetProperty("name").GetString());
         Assert.Equal(JsonValueKind.Null, sheet.GetProperty("charts").ValueKind);
+        Assert.Equal(JsonValueKind.Null, sheet.GetProperty("invalidFormulas").ValueKind);
         var calculated = Assert.Single(sheet.GetProperty("cells").EnumerateArray());
         Assert.Equal("A2", calculated.GetProperty("address").GetString());
         Assert.Equal("21", calculated.GetProperty("value").GetString());
@@ -53,21 +54,61 @@ public sealed class WorkbookPreviewTests
     }
 
     [Theory]
-    [InlineData("")]
-    [InlineData("/preview")]
-    public async Task ReportsTheCellWithAnUnresolvedFormula(string suffix)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IsolatedPreviewReturnsErrorsAndRecalculatesOtherEditsWithoutWriting(bool multiple)
     {
         await using var fixture = await BrowserEditorFixture.StartAsync();
         using var owner = await fixture.SignInAsync(Owner);
-        var (id, _) = await BrowserEditorFixture.CreateDocumentAsync(owner, "Preview.xlsx", "xlsx");
+        var (id, download) = await BrowserEditorFixture.CreateDocumentAsync(owner, "Preview.xlsx", "xlsx");
         var path = $"/api/workbooks/{id:D}";
-        var view = await owner.GetFromJsonAsync<JsonElement>(path);
+        var blank = await owner.GetFromJsonAsync<JsonElement>(path);
+        using var save = await PostChangesAsync(owner, path, blank,
+            new { sheet = SheetName, address = "C19", value = "45323" },
+            new { sheet = SheetName, address = "D19", value = "=MONTH(C19)", formula = true });
+        Assert.Equal(HttpStatusCode.OK, save.StatusCode);
+        var saved = await save.Content.ReadFromJsonAsync<JsonElement>();
+        var version = saved.GetProperty("version").GetString();
+        var original = await owner.GetByteArrayAsync(download);
 
-        using var response = await PostChangesAsync(owner, path + suffix, view,
-            new { sheet = SheetName, address = "A1", value = "=IF(FALSE,Missing!A1,3)", formula = true });
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
-        var error = await response.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Contains("Sheet1!A1", error.GetProperty("error").GetString());
+        var changes = new List<object>
+        {
+            new { sheet = SheetName, address = "A1", value = "7" },
+            new { sheet = SheetName, address = "A2", value = "=A1*3", formula = true },
+            new { sheet = SheetName, address = "B1", value = "=D19+1", formula = true },
+            new { sheet = SheetName, address = "B2", value = "=IFERROR(D19,A1)", formula = true },
+            new { sheet = SheetName, address = "d19", value = "=MONTH(C19", formula = true },
+            new { sheet = SheetName, address = "E19", value = "=1/0", formula = true },
+        };
+        if (multiple)
+            changes.Add(new { sheet = SheetName, address = "F19", value = "=Missing!A1", formula = true });
+
+        using var preview = await PostChangesWithIsolationAsync(owner, $"{path}/preview", saved, true, changes.ToArray());
+        Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
+        var result = await preview.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(version, result.GetProperty("version").GetString());
+        var sheet = Assert.Single(result.GetProperty("sheets").EnumerateArray());
+        Assert.Equal(multiple ? ["D19", "F19"] : new[] { "D19" },
+            sheet.GetProperty("invalidFormulas").EnumerateArray().Select(address => address.GetString()));
+        var cells = sheet.GetProperty("cells").EnumerateArray().ToDictionary(cell => cell.GetProperty("address").GetString()!);
+        Assert.Equal(multiple ? 6 : 5, cells.Count);
+        AssertResult("A2", "21", "number");
+        AssertResult("B1", "#VALUE!", "error");
+        AssertResult("B2", "7", "number");
+        AssertResult("D19", "#VALUE!", "error");
+        AssertResult("E19", "#DIV/0!", "error");
+        if (multiple)
+            AssertResult("F19", "#VALUE!", "error");
+
+        var reopened = await owner.GetFromJsonAsync<JsonElement>(path);
+        Assert.Equal(version, reopened.GetProperty("version").GetString());
+        Assert.Equal(original, await owner.GetByteArrayAsync(download));
+
+        void AssertResult(string address, string value, string type)
+        {
+            Assert.Equal(value, cells[address].GetProperty("value").GetString());
+            Assert.Equal(type, cells[address].GetProperty("resultType").GetString());
+        }
     }
 
     [Fact]
@@ -119,9 +160,11 @@ public sealed class WorkbookPreviewTests
     }
 
     [Theory]
-    [InlineData("/preview")]
-    [InlineData("")]
-    public async Task UnresolvedSheetReferenceRejectsWholeBatchAtTheInvalidCell(string endpointSuffix)
+    [InlineData("/preview", null)]
+    [InlineData("/preview", false)]
+    [InlineData("", null)]
+    [InlineData("", false)]
+    public async Task UnresolvedSheetReferenceRejectsWholeBatchAtTheInvalidCell(string endpointSuffix, bool? isolation)
     {
         await using var fixture = await BrowserEditorFixture.StartAsync();
         using var owner = await fixture.SignInAsync(Owner);
@@ -131,20 +174,73 @@ public sealed class WorkbookPreviewTests
         var version = blank.GetProperty("version").GetString();
         var original = await owner.GetByteArrayAsync(download);
 
-        using var response = await PostChangesAsync(owner, path + endpointSuffix, blank,
+        object[] changes =
+        [
             new { sheet = SheetName, address = "A1", value = "2", formula = false },
             new { sheet = SheetName, address = "A2", value = "3", formula = false },
             new { sheet = SheetName, address = "A3", value = "=SUM('Sheet1'!A1:A2)", formula = true },
-            new { sheet = SheetName, address = "B4", value = "='Missing Sheet'!A1", formula = true });
+            new { sheet = SheetName, address = "b4", value = "=IF(FALSE,'Missing Sheet'!A1,3)", formula = true },
+        ];
+        using var response = isolation is { } isolate
+            ? await PostChangesWithIsolationAsync(owner, path + endpointSuffix, blank, isolate, changes)
+            : await PostChangesAsync(owner, path + endpointSuffix, blank, changes);
         Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
         var problem = await response.Content.ReadFromJsonAsync<JsonElement>();
-        var error = problem.GetProperty("error").GetString();
-        Assert.Contains($"{SheetName}!B4.", error);
-        Assert.DoesNotContain($"{SheetName}!A3", error);
+        Assert.Equal(SheetName, problem.GetProperty("sheet").GetString());
+        Assert.Equal("B4", problem.GetProperty("address").GetString());
+        Assert.Equal($"Check the formula in {SheetName}!B4. Use supported functions, references in A1:DX10000 on visible sheets, and commas between arguments.",
+            problem.GetProperty("error").GetString());
 
         var reopened = await owner.GetFromJsonAsync<JsonElement>(path);
         Assert.Equal(version, reopened.GetProperty("version").GetString());
         Assert.Equal(original, await owner.GetByteArrayAsync(download));
+    }
+
+    [Theory]
+    [InlineData("", true)]
+    [InlineData("/preview", "true")]
+    [InlineData("/preview", 1)]
+    [InlineData("/preview", null)]
+    public async Task IsolationRequiresABooleanAndCanOnlyBeEnabledForPreview(string suffix, object? option)
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        using var owner = await fixture.SignInAsync(Owner);
+        var (id, download) = await BrowserEditorFixture.CreateDocumentAsync(owner, "Preview.xlsx", "xlsx");
+        var path = $"/api/workbooks/{id:D}";
+        var blank = await owner.GetFromJsonAsync<JsonElement>(path);
+        var original = await owner.GetByteArrayAsync(download);
+
+        using var response = await PostChangesWithIsolationAsync(owner, path + suffix, blank, option,
+            new { sheet = SheetName, address = "A1", value = "=1+2", formula = true });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(original, await owner.GetByteArrayAsync(download));
+    }
+
+    [Theory]
+    [InlineData("B1", "MONTH(C19", "B1")]
+    [InlineData("B1", "=MONTH(C19\u0001", null)]
+    [InlineData("XFD1", "=MONTH(C19", null)]
+    [InlineData("a1", "=MONTH(C19", null)]
+    public async Task IsolationStillRejectsInvalidInputs(string address, string value, string? formulaAddress)
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        using var owner = await fixture.SignInAsync(Owner);
+        var (id, _) = await BrowserEditorFixture.CreateDocumentAsync(owner, "Preview.xlsx", "xlsx");
+        var path = $"/api/workbooks/{id:D}";
+        var blank = await owner.GetFromJsonAsync<JsonElement>(path);
+
+        using var response = await PostChangesWithIsolationAsync(owner, $"{path}/preview", blank, true,
+            new { sheet = SheetName, address = "A1", value = "2" },
+            new { sheet = SheetName, address, value, formula = true });
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(formulaAddress is not null, problem.TryGetProperty("address", out var rejected));
+        if (formulaAddress is not null)
+            Assert.Equal(formulaAddress, rejected.GetString());
+        else
+            Assert.Single(problem.EnumerateObject());
     }
 
     [Fact]
@@ -225,12 +321,20 @@ public sealed class WorkbookPreviewTests
         params object[] changes) =>
         PostChangesWithTokenAsync(client, path, view, view.GetProperty("csrfToken").GetString()!, changes);
 
-    private static async Task<HttpResponseMessage> PostChangesWithTokenAsync(HttpClient client, string path,
-        JsonElement view, string token, params object[] changes)
+    private static Task<HttpResponseMessage> PostChangesWithTokenAsync(HttpClient client, string path,
+        JsonElement view, string token, params object[] changes) =>
+        PostCommandAsync(client, path, token, new { version = view.GetProperty("version"), changes });
+
+    private static Task<HttpResponseMessage> PostChangesWithIsolationAsync(HttpClient client, string path,
+        JsonElement view, object? isolateInvalidFormulas, params object[] changes) =>
+        PostCommandAsync(client, path, view.GetProperty("csrfToken").GetString()!,
+            new { version = view.GetProperty("version"), changes, isolateInvalidFormulas });
+
+    private static async Task<HttpResponseMessage> PostCommandAsync(HttpClient client, string path, string token, object command)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, path)
         {
-            Content = JsonContent.Create(new { version = view.GetProperty("version"), changes }),
+            Content = JsonContent.Create(command),
         };
         request.Headers.Add(AuthenticationServices.AntiforgeryHeader, token);
         return await client.SendAsync(request);

@@ -18,9 +18,9 @@ export function paragraphStyle(layout) {
         points('padding-' + side, value.space);
     }
     points('margin-top', layout.before);
+    points('margin-right', layout.right);
     points('margin-bottom', layout.after);
     points('margin-left', layout.left);
-    points('margin-right', layout.right);
     points('text-indent', layout.firstLine);
     points('--word-tab-stop', layout.dotLeader);
     points('font-size', layout.size);
@@ -28,12 +28,17 @@ export function paragraphStyle(layout) {
     if (rgb(layout.color)) css.push('color:' + layout.color);
     if (layout.bold) css.push('font-weight:700');
     if (layout.italic) css.push('font-style:italic');
+    if (layout.keepNext != null) css.push('break-after:' + (layout.keepNext ? 'avoid' : 'auto'));
+    if (layout.keepLines != null) css.push('break-inside:' + (layout.keepLines ? 'avoid' : 'auto'));
     if (layout.font) {
         const fallback = fontFallbacks.get(layout.font.toLowerCase());
         css.push('font-family:' + JSON.stringify(layout.font) + (fallback ? ', ' + fallback : ''));
     }
     if (Number.isFinite(layout.lineHeight)) css.push('line-height:' + 1.15 * layout.lineHeight);
     points('line-height', layout.exactLineHeight);
+    if (Number.isFinite(layout.minimumLineHeight)) {
+        css.push(`line-height:max(1.15em, ${layout.minimumLineHeight}pt)`);
+    }
     border('top', layout.top);
     border('bottom', layout.bottom);
     border('left', layout.leftBorder);
@@ -43,15 +48,24 @@ export function paragraphStyle(layout) {
 export function pictureDOM(picture) {
     return ['img', {
         alt: picture.alt, src: picture.dataUrl,
+        'aria-description': picture.name && picture.name !== picture.alt ? picture.name : null,
         style: `width:${picture.width}pt;max-width:100%;height:auto;aspect-ratio:${picture.width}/${picture.height};vertical-align:bottom`,
     }];
 }
 
 export function setPageSize(page) {
     const root = document.documentElement.style;
+    // Reserve a line for a visible story outside a narrow margin. Leave room
+    // for body text even when both distances approach 40% of a small page.
+    function storySpace(lines, firstLines, distance) {
+        if (!lines?.length && !(page?.differentFirstPage && firstLines?.length)) return;
+        return Math.min(page.height * .45, distance + 15);
+    }
     for (const [name, value] of Object.entries({
         width: page?.width, height: page?.height, top: page?.top, bottom: page?.bottom,
         left: page?.left, right: page?.right, header: page?.headerDistance, footer: page?.footerDistance,
+        'header-space': storySpace(page?.header, page?.firstHeader, page?.headerDistance),
+        'footer-space': storySpace(page?.footer, page?.firstFooter, page?.footerDistance),
     })) {
         if (Number.isFinite(value)) root.setProperty('--page-' + name, value + 'pt');
         else root.removeProperty('--page-' + name);
@@ -71,8 +85,12 @@ const tableFurniture = '.word-table-gap, .word-repeated-header';
 const rootGeometryProperties = ['zoom', '--zoom', '--page-width', '--page-height', '--page-top',
     '--page-bottom', '--page-left', '--page-right', '--page-header', '--page-footer'];
 
+export function paragraphBreakBefore({ settings, layout }) {
+    return settings?.pageBreakBefore ?? (layout?.paragraph?.inherited ?? layout?.paragraph)?.breakBefore ?? false;
+}
+
 function explicitBreak(node, pos) {
-    return Boolean(node.attrs.layout?.pageBreak || pos && node.attrs.layout?.paragraph?.breakBefore);
+    return Boolean(node.attrs.layout?.pageBreak || pos && paragraphBreakBefore(node.attrs));
 }
 
 function hasDotLeader(node) {
@@ -132,7 +150,7 @@ function lineBreaks(paragraph, index, top, zoom, budget) {
     const style = getComputedStyle(paragraph);
     const lineHeight = parseFloat(style.lineHeight);
     const range = paragraph.ownerDocument.createRange();
-    if (!(lineHeight > 0) || !range.getClientRects || paragraph.style.backgroundColor ||
+    if (!(lineHeight > 0) || !range.getClientRects || paragraph.style.backgroundColor || paragraph.style.breakInside === 'avoid' ||
         ['Top', 'Right', 'Bottom', 'Left'].some(side => parseFloat(style['border' + side + 'Width']) > 0)) return null;
     const origin = top + (parseFloat(style.paddingTop) || 0) + (parseFloat(style.borderTopWidth) || 0);
     const points = [];
@@ -141,17 +159,11 @@ function lineBreaks(paragraph, index, top, zoom, budget) {
     const center = rect => (rect.top + rect.bottom) / (2 * zoom);
     for (const text of textNodes(paragraph)) {
         if (--budget.measurements < 0) return null;
-        range.selectNodeContents(text);
-        for (const rect of range.getClientRects()) {
-            if (--budget.measurements < 0) return null;
-            const middle = center(rect);
-            firstCenter ??= middle;
-            lastCenter ??= middle;
-            if (rect.height / zoom > lineHeight + 2) return null;
-            if (Math.abs(middle - lastCenter) <= tolerance) continue;
-            // Mixed baselines or line heights can make a text rectangle straddle the cut.
-            if (Math.abs(middle - lastCenter - lineHeight) > tolerance) return null;
-            const threshold = (lastCenter + middle) / 2;
+        const base = offset;
+        // Pagination needs every line's height, but only the first character of
+        // lines that actually continue on a new page. Resolve those before any
+        // split replaces text nodes or restores the previous page furniture.
+        function lineOffset(threshold) {
             let low = 0, high = text.length - 1;
             while (low < high) {
                 if (--budget.measurements < 0) return null;
@@ -164,8 +176,21 @@ function lineBreaks(paragraph, index, top, zoom, budget) {
             // A range inside a surrogate pair can report the rectangle of the whole glyph.
             if (low && text.data.charCodeAt(low) >= 0xDC00 && text.data.charCodeAt(low) <= 0xDFFF &&
                 text.data.codePointAt(low - 1) > 0xFFFF) low--;
+            return base + low;
+        }
+        range.selectNodeContents(text);
+        for (const rect of range.getClientRects()) {
+            if (--budget.measurements < 0) return null;
+            const middle = center(rect);
+            firstCenter ??= middle;
+            lastCenter ??= middle;
+            if (rect.height / zoom > lineHeight + 2) return null;
+            if (Math.abs(middle - lastCenter) <= tolerance) continue;
+            // Mixed baselines or line heights can make a text rectangle straddle the cut.
+            if (Math.abs(middle - lastCenter - lineHeight) > tolerance) return null;
+            const threshold = (lastCenter + middle) / 2;
             const y = origin + middle - firstCenter;
-            points.push({ paragraph: index, offset: offset + low, before: y, top: y });
+            points.push({ paragraph: index, lineOffset, threshold, before: y, top: y });
             lastCenter = middle;
         }
         offset += text.length;
@@ -173,8 +198,7 @@ function lineBreaks(paragraph, index, top, zoom, budget) {
     return points;
 }
 
-function measureRow(row, zoom, limit, bodyHeight, budget) {
-    const rowTop = row.getBoundingClientRect().top;
+function measureRow(row, rowTop, zoom, limit, bodyHeight, budget) {
     const cells = [];
     for (const cell of row.cells) {
         const paragraphs = Array.from(cell.children).filter(child => !child.matches('.word-row-extension'));
@@ -218,11 +242,13 @@ function measureMergedRows(first, end, rows, bounds, zoom, budget) {
                 cell.rowSpan > 1 && cell.querySelector(':not(p, h1, h2, h3, blockquote, span, strong, em, u, s)')) return null;
             const anchor = cell.firstElementChild;
             if (!anchor) continue;
-            let before = Infinity, after = -Infinity;
+            let before = Infinity, after = -Infinity, anchorTop;
             for (const paragraph of cell.children) {
                 if (--budget.measurements < 0) return null;
                 range.selectNodeContents(paragraph);
-                for (const rect of [paragraph.getBoundingClientRect(), ...range.getClientRects()]) {
+                const paragraphRect = paragraph.getBoundingClientRect();
+                if (paragraph === anchor) anchorTop = relative(paragraphRect.top);
+                for (const rect of [paragraphRect, ...range.getClientRects()]) {
                     if (--budget.measurements < 0) return null;
                     if (!rect.height) continue;
                     before = Math.min(before, relative(rect.top));
@@ -231,7 +257,7 @@ function measureMergedRows(first, end, rows, bounds, zoom, budget) {
             }
             const cellEnd = Math.min(index + cell.rowSpan, end) - 1;
             if (before + geometryTolerance < relative(top) || after > relative(bounds(cellEnd).bottom) + geometryTolerance) return null;
-            cells.push({ column, anchor: relative(anchor.getBoundingClientRect().top),
+            cells.push({ column, anchor: anchorTop,
                 before, after, width: cell.getBoundingClientRect().width / zoom, end: cellEnd - first });
         }
         measured.push({ top: relative(top), height: (bottom - top) / zoom, cells });
@@ -255,7 +281,7 @@ function measureMergedRows(first, end, rows, bounds, zoom, budget) {
     return boundaries.length ? { rows: measured, boundaries } : null;
 }
 
-function measureTable(table, block, offset, zoom, bodyHeight, budget, candidates) {
+function measureTable(table, block, offset, zoom, bodyHeight, candidates, unsafe) {
     const rows = sourceRows(table);
     if (!rows.length || rows.length === 1 && block.bottom - block.top <= bodyHeight + geometryTolerance) return [block];
     const headerRows = table.tHead ? sourceRows(table.tHead) : [];
@@ -289,45 +315,146 @@ function measureTable(table, block, offset, zoom, bodyHeight, budget, candidates
         }
         const group = groups.at(-1);
         const row = rows[first];
-        if (bodyHeight > 0 && end === first + 1 && group.bottom - group.top > bodyHeight + geometryTolerance &&
-            !row.hasAttribute('data-word-cant-split') && budget.measurements > 0) {
+        if (bodyHeight <= 0 || group.bottom - group.top <= bodyHeight + geometryTolerance) continue;
+        if (end === first + 1 && !row.hasAttribute('data-word-cant-split')) {
             candidates.add(row);
-            row.classList.add('word-split-row');
-            const header = group.headerHeight || 0;
-            const cells = measureRow(row, zoom, bodyHeight - header, bodyHeight, budget);
-            if (cells) group.split = { table, row, index: first, top: rowTop(first), cells };
-        } else if (bodyHeight > 0 && end > first + 1 && first >= headers &&
-            group.bottom - group.top > bodyHeight + geometryTolerance && budget.measurements > 0) {
-            const merged = measureMergedRows(first, end, rows, rowRect, zoom, budget);
-            if (merged) group.split = { table, row, index: first, top: rowTop(first), merged };
+            group.measureSplit = budget => {
+                const top = row.getBoundingClientRect().top;
+                const cells = measureRow(row, top, zoom, bodyHeight - (group.headerHeight || 0), bodyHeight, budget);
+                if (cells) group.split = { table, row, index: first, top: (top - offset) / zoom, cells };
+            };
+        } else if (end > first + 1 && first >= headers && unsafe && !unsafe.has(row)) {
+            group.measureSplit = budget => {
+                const merged = measureMergedRows(first, end, rows, rowRect, zoom, budget);
+                if (merged) group.split = { table, row, index: first, top: rowTop(first), merged };
+            };
         }
     }
     return groups;
 }
 
-function measureBlocks(editor, zoom, bodyHeight, textHeights) {
-    const { top: origin, width } = editor.dom.getBoundingClientRect();
+function measureBlocks(root, eachBlock, zoom, bodyHeight, textHeights, unsafe) {
+    const { top: origin, width } = root.getBoundingClientRect();
     const blocks = [];
     const tables = [];
     const candidates = new Set();
-    const budget = { measurements: rowMeasurementBudget };
     const viewing = document.body.dataset.mode === 'viewing';
-    editor.state.doc.forEach((node, pos) => {
-        const dom = editor.nodeDOM(pos);
+    eachBlock((node, pos, dom) => {
         const rect = dom.getBoundingClientRect();
         if (node.isTextblock) textHeights.set(dom, rect.height);
         const block = {
             pos, top: (rect.top - origin) / zoom, bottom: (rect.bottom - origin) / zoom,
             forced: explicitBreak(node, pos), marker: Boolean(node.attrs.layout?.pageBreak),
-            keepNext: heading.test(dom.tagName) || viewing && dom.hasAttribute('data-deleted-break'),
+            // Body paragraphs are already measured as whole blocks. An explicit
+            // keepNext switch also overrides the fallback for built-in headings.
+            keepNext: (node.attrs.layout?.paragraph?.keepNext ?? heading.test(dom.tagName)) ||
+                viewing && dom.hasAttribute('data-deleted-break'),
         };
         const table = node.attrs.layout?.table && dom.firstElementChild;
         if (table?.classList.contains('word-table')) {
             tables.push(table);
-            for (const group of measureTable(table, block, origin, zoom, bodyHeight, budget, candidates)) blocks.push(group);
+            const groups = () => measureTable(table, block, origin, zoom, bodyHeight, candidates, unsafe);
+            // Defer row reads for intact tables until we know how much page space
+            // remains. Remeasure existing breaks and split rows in natural flow.
+            if (block.bottom - block.top <= bodyHeight + geometryTolerance &&
+                !tableBreaks.has(table) && !tableSplits.has(table) && !block.keepNext) {
+                blocks.push({ ...block, groups });
+            } else {
+                for (const group of groups()) blocks.push(group);
+            }
         } else blocks.push(block);
     });
+    // Top-align every candidate before measuring any cell content. Alternating
+    // the class change and the paragraph reads forces layout once per tall row.
+    for (const row of candidates) {
+        if (!row.classList.contains('word-split-row')) row.classList.add('word-split-row');
+    }
     return { blocks, tables, width, candidates };
+}
+
+export function contentsIndent(level) {
+    return 12 * Math.min(6, Math.max(0, (level ?? 1) - 1));
+}
+
+// Cached PAGEREF values must follow the document's paper size. The editing
+// surface can be narrower on a phone, or when the review sidebar is open.
+// Measure the proposed list too, since adding entries can move later headings.
+export function contentsPageNumbers(view, page, targets, existing, proposed, headingLevel) {
+    if (!view.dom.getBoundingClientRect().width) return;
+    const paper = document.createElement('div');
+    paper.className = 'paper word-measuring word-contents-measure';
+    paper.inert = true;
+    const root = document.createElement('div');
+    root.className = 'ProseMirror';
+    paper.append(root);
+    const replaced = new Set(existing.map(row => row.key));
+    const templates = new Map();
+    const levels = new Map();
+    if (proposed) {
+        const links = new Map(existing.map(row => [row.key, row.target]));
+        view.state.doc.forEach((node, pos) => {
+            const key = node.attrs.key;
+            if (links.has(key)) templates.set(links.get(key), { dom: view.nodeDOM(pos), node });
+            if (targets.has(key)) levels.set(key, headingLevel(node));
+        });
+    }
+    const rows = [];
+    const tablePositions = new Map();
+    const add = (node, dom) => {
+        if (node.attrs.layout?.table) tablePositions.set(dom.firstElementChild, rows.length);
+        rows.push({ node, dom });
+        root.append(dom);
+    };
+    const addContents = (template, model) => {
+        for (const entry of proposed) {
+            // Match the native rows and level changes in WriteContentsIndent.
+            const prior = templates.get(entry.target);
+            const dom = (prior?.dom ?? template)?.cloneNode(false) ?? document.createElement('p');
+            if (!prior || entry.refreshLevel) dom.style.marginLeft = contentsIndent(levels.get(entry.target)) + 'pt';
+            const link = document.createElement('span');
+            link.className = 'word-contents-link';
+            const label = document.createElement('span');
+            label.textContent = entry.text;
+            const tab = document.createElement('span');
+            tab.className = 'word-contents-tab';
+            const number = document.createElement('span');
+            number.textContent = entry.page ?? 1;
+            link.append(label, tab, number);
+            dom.append(link);
+            add(prior?.node ?? model ?? { attrs: {} }, dom);
+        }
+    };
+    if (proposed && !existing.length) addContents();
+    view.state.doc.forEach((node, pos) => {
+        const dom = view.nodeDOM(pos);
+        if (proposed && replaced.has(node.attrs.key)) {
+            if (node.attrs.key === existing[0].key) addContents(dom, node);
+        } else add(node, dom.cloneNode(true));
+    });
+    for (const el of root.querySelectorAll('[id]')) el.removeAttribute('id');
+    document.body.append(paper);
+    try {
+        const style = getComputedStyle(root);
+        const height = (page?.height ?? 792) * pointsToPixels;
+        const top = parseFloat(style.paddingTop) || 0;
+        const bottom = parseFloat(style.paddingBottom) || 0;
+        const eachBlock = callback => rows.forEach(({ node, dom }, index) => callback(node, index, dom));
+        const measured = measureBlocks(root, eachBlock, 1, height - top - bottom, new WeakMap(), new Set());
+        const { gaps, splits } = paginate(measured.blocks, height, top, bottom);
+        const breaks = new Map();
+        const advance = (index, count) => breaks.set(index, (breaks.get(index) ?? 0) + count);
+        for (const gap of gaps) advance(gap.block.pos, 1);
+        for (const split of splits) advance(tablePositions.get(split.table), split.plan.cuts.length);
+        let current = 1;
+        const pages = new Map();
+        rows.forEach(({ node }, index) => {
+            current += breaks.get(index) ?? 0;
+            if (targets.has(node.attrs.key)) pages.set(node.attrs.key, current);
+        });
+        return pages;
+    } finally {
+        paper.remove();
+    }
 }
 
 function planRow(block, available, height, margins, headerBudget, continuationBudget, repeatHeaders) {
@@ -351,7 +478,7 @@ function planRow(block, available, height, margins, headerBudget, continuationBu
             const point = cell.points[cell.next - 1];
             const shift = nextPage + (repeat ? headerHeight : 0) - point.top;
             if (shift <= cell.shift) return null;
-            cell.parts.push({ paragraph: point.paragraph, offset: point.offset, shift });
+            cell.parts.push({ point, shift });
             cell.shift = shift;
             progress ||= cell.next > 1;
         }
@@ -361,6 +488,13 @@ function planRow(block, available, height, margins, headerBudget, continuationBu
         limit += height + pageGutter;
         end = Math.max(naturalHeight, ...cells.map(cell => cell.end + cell.shift));
     } while (end > limit + geometryTolerance);
+    for (const { parts } of cells) {
+        for (const [index, { point, shift }] of parts.entries()) {
+            const offset = point.offset ?? point.lineOffset(point.threshold);
+            if (offset === null) return null;
+            parts[index] = { paragraph: point.paragraph, offset, shift };
+        }
+    }
     return { cuts, cells: cells.map(({ parts, shift }) => ({ parts, shift })),
         extra: end - naturalHeight, headerBudget };
 }
@@ -398,6 +532,7 @@ function paginate(blocks, height, top, bottom) {
     let hasContent = false;
     let remainingHeaders = repeatedHeaderBudget;
     let remainingContinuations = rowContinuationBudget;
+    const budget = { measurements: rowMeasurementBudget };
 
     function finishPage() {
         const end = Math.max(start + height, bodyEnd + bottom);
@@ -415,15 +550,25 @@ function paginate(blocks, height, top, bottom) {
         hasContent = false;
     }
 
-    for (let index = 0; index < blocks.length;) {
-        const first = blocks[index];
-        let groupEnd = first.bottom;
-        // A run of headings stays with the first block after it.
-        while (blocks[index].keepNext && index + 1 < blocks.length && !blocks[index + 1].forced) {
-            groupEnd = Math.max(groupEnd, blocks[++index].bottom);
+    // Keep unplaced blocks on a stack so a table can expand into row groups
+    // without repeatedly moving the rest of the document.
+    blocks.reverse();
+    while (blocks.length) {
+        const first = blocks.pop();
+        let row = first;
+        let groupEnd = -Infinity;
+        // A keep-with-next chain stays with the first block after it.
+        while (row.keepNext && blocks.length && !blocks.at(-1).forced) {
+            groupEnd = Math.max(groupEnd, row.bottom);
+            row = blocks.pop();
         }
-
-        const row = blocks[index];
+        if (row.groups && (row !== first || row.bottom + shift + bottom > start + height + geometryTolerance)) {
+            const groups = row.groups();
+            for (let index = groups.length - 1; index > 0; index--) blocks.push(groups[index]);
+            row = groups[0];
+        }
+        groupEnd = Math.max(groupEnd, row.bottom);
+        if (remainingContinuations && budget.measurements > 0) row.measureSplit?.(budget);
         if (row.split && remainingContinuations) {
             const body = height - top - bottom;
             const available = start + height - bottom - row.split.top - shift;
@@ -455,7 +600,6 @@ function paginate(blocks, height, top, bottom) {
                 shift += plan.extra;
                 bodyEnd = groupEnd + shift;
                 hasContent = true;
-                index++;
                 continue;
             }
         }
@@ -469,7 +613,6 @@ function paginate(blocks, height, top, bottom) {
         // A block or heading group taller than the body gets an extended page.
         bodyEnd = Math.max(bodyEnd, groupEnd + shift);
         hasContent ||= !first.marker;
-        index++;
     }
     finishPage();
     return { pages, gaps, splits };
@@ -486,6 +629,8 @@ function copyHeader(header) {
     copy.classList.add('word-repeated-header');
     copy.setAttribute('inert', '');
     copy.setAttribute('aria-hidden', 'true');
+    copy.querySelector('#word-cell-edit')?.remove();
+    copy.querySelector('[data-word-inline-hidden]')?.removeAttribute('data-word-inline-hidden');
     for (const target of copy.querySelectorAll('[data-object-edit]')) {
         for (const attr of ['data-object-edit', 'data-table-paragraph', 'role', 'tabindex',
             'title', 'aria-haspopup', 'aria-label']) target.removeAttribute(attr);
@@ -719,57 +864,66 @@ function updateTableSplits(table, requested) {
     else tableSplits.delete(table);
 }
 
-function positionMergedSplit(entry, zoom) {
-    const origin = entry.row.getBoundingClientRect().top;
+function mergedOffsets(entry, origin, zoom) {
     const offsets = [];
     for (const { row, top, height, anchors } of entry.merge) {
-        const rect = row.getBoundingClientRect();
-        if (Math.abs((rect.top - origin) / zoom - top) > geometryTolerance ||
-            Math.abs(rect.height / zoom - height) > geometryTolerance) return false;
+        const rect = row === entry.row ? origin : row.getBoundingClientRect();
+        if (Math.abs((rect.top - origin.top) / zoom - top) > geometryTolerance ||
+            Math.abs(rect.height / zoom - height) > geometryTolerance) return null;
         for (const { cell, top, width } of anchors) {
-            if (Math.abs(cell.getBoundingClientRect().width / zoom - width) > geometryTolerance) return false;
+            if (Math.abs(cell.getBoundingClientRect().width / zoom - width) > geometryTolerance) return null;
             // Growing a row can move middle- or bottom-aligned content within its cell.
             const previous = parseFloat(cell.style.getPropertyValue('--word-merged-cell-offset')) || 0;
-            const actual = (cell.firstElementChild.getBoundingClientRect().top - origin) / zoom - previous;
+            const actual = (cell.firstElementChild.getBoundingClientRect().top - origin.top) / zoom - previous;
             offsets.push([cell, top - actual]);
         }
     }
-    for (const [cell, offset] of offsets) setPixels(cell.style, '--word-merged-cell-offset', offset);
-    return true;
+    return offsets;
 }
 
-function positionTableSplits(table, zoom, unsafe) {
-    const splits = tableSplits.get(table);
-    if (!splits) return;
-    const wrap = table.parentElement;
-    const wrapRect = wrap.getBoundingClientRect();
-    const tableRect = table.getBoundingClientRect();
-    const width = tableRect.width / zoom;
-    const left = (tableRect.left - wrapRect.left) / zoom + wrap.scrollLeft;
-    let columns;
-    for (const entry of splits.values()) {
-        if (entry.merge && !positionMergedSplit(entry, zoom)) {
-            unsafe.add(entry.row);
-            continue;
+function positionTableSplits(tables, zoom) {
+    const unsafe = new Set();
+    const positions = [];
+    for (const table of tables) {
+        const wrap = table.parentElement;
+        const wrapRect = wrap.getBoundingClientRect();
+        const tableRect = table.getBoundingClientRect();
+        const width = tableRect.width / zoom;
+        const left = (tableRect.left - wrapRect.left) / zoom + wrap.scrollLeft;
+        let columns;
+        for (const entry of tableSplits.get(table).values()) {
+            const origin = entry.row.getBoundingClientRect();
+            const offsets = entry.merge ? mergedOffsets(entry, origin, zoom) : [];
+            if (!offsets) {
+                unsafe.add(entry.row);
+                continue;
+            }
+            const top = (origin.top - wrapRect.top) / zoom;
+            if (!columns && entry.overlays.some(overlay => overlay.firstElementChild)) {
+                columns = Array.from(table.querySelectorAll(':scope > colgroup > col'),
+                    column => column.getBoundingClientRect().width / zoom);
+            }
+            positions.push({ entry, offsets, top, left, width, columns });
         }
-        const top = (entry.row.getBoundingClientRect().top - wrapRect.top) / zoom;
+    }
+    // A failed merge triggers another pagination pass. Only write positions
+    // after all tables have been measured and their merged rows validated.
+    if (unsafe.size) return unsafe;
+    for (const { entry, offsets, top, left, width, columns } of positions) {
+        for (const [cell, offset] of offsets) setPixels(cell.style, '--word-merged-cell-offset', offset);
         for (const [index, overlay] of entry.overlays.entries()) {
             setPixels(overlay.style, 'top', top + entry.plan.cuts[index].top);
             setPixels(overlay.style, 'left', left);
             setPixels(overlay.style, 'width', width);
             const header = overlay.firstElementChild;
-            if (!header) continue;
-            if (!columns) {
-                columns = Array.from(table.querySelectorAll(':scope > colgroup > col'),
-                    column => column.getBoundingClientRect().width / zoom);
-            }
-            if (!columns.length || columns.some(width => width <= 0)) continue;
-            const group = header.querySelector('colgroup') ?? header.insertBefore(
-                table.ownerDocument.createElement('colgroup'), header.firstChild);
-            if (!group.childElementCount) for (const _ of columns) group.append(table.ownerDocument.createElement('col'));
+            if (!header || !columns.length || columns.some(width => width <= 0)) continue;
+            const doc = header.ownerDocument;
+            const group = header.querySelector('colgroup') ?? header.insertBefore(doc.createElement('colgroup'), header.firstChild);
+            if (!group.childElementCount) for (const _ of columns) group.append(doc.createElement('col'));
             for (const [index, column] of Array.from(group.children).entries()) setPixels(column.style, 'width', columns[index]);
         }
     }
+    return unsafe;
 }
 
 // Find updates replace the contents of the protected node before scrolling to
@@ -903,9 +1057,7 @@ export function pagePlugin(currentPage) {
                 }
                 hasTableFurniture = requested.size > 0 || splitRows.size > 0;
                 positionGaps(editor, gaps, zoom);
-                const unsafe = new Set();
-                for (const table of splitRows.keys()) positionTableSplits(table, zoom, unsafe);
-                return unsafe;
+                return positionTableSplits(splitRows.keys(), zoom);
             }
             function draw() {
                 frame = null;
@@ -930,35 +1082,31 @@ export function pagePlugin(currentPage) {
                 const height = (page?.height ?? 792) * pointsToPixels;
                 const top = parseFloat(style.paddingTop) || 0;
                 const bottom = parseFloat(style.paddingBottom) || 0;
-                const { positions } = plugin.getState(editor.state);
-                const measuring = positions.length || hasTableFurniture;
-                if (measuring) paper.classList.add('word-measuring');
-                const { blocks, tables, width, candidates } = measureBlocks(editor, zoom, height - top - bottom, textHeights);
-                if (measuring) paper.classList.remove('word-measuring');
-                let layout = paginate(blocks, height, top, bottom);
-                let unsafe = applyPagination(layout, tables, zoom);
-                if (unsafe.size) {
-                    // A browser can redistribute height among rows with spanning cells.
-                    // Keep the original table layout when it cannot honor the measured cuts.
-                    for (const block of blocks) {
-                        if (unsafe.has(block.split?.row)) delete block.split;
-                    }
-                    layout = paginate(blocks, height, top, bottom);
-                    unsafe = applyPagination(layout, tables, zoom);
-                    if (unsafe.size) {
-                        for (const block of blocks) {
-                            if (block.split?.merged) delete block.split;
-                        }
-                        layout = paginate(blocks, height, top, bottom);
-                        applyPagination(layout, tables, zoom);
-                    }
+                let pages, width;
+                let unsafe = new Set();
+                for (let attempt = 0; attempt < 3; attempt++) {
+                    const { positions } = plugin.getState(editor.state);
+                    const measuring = positions.length || hasTableFurniture;
+                    if (measuring) paper.classList.add('word-measuring');
+                    const eachBlock = callback => editor.state.doc.forEach((node, pos) => callback(node, pos, editor.nodeDOM(pos)));
+                    const measured = measureBlocks(editor.dom, eachBlock, zoom, height - top - bottom, textHeights, unsafe);
+                    const layout = paginate(measured.blocks, height, top, bottom);
+                    if (measuring) paper.classList.remove('word-measuring');
+                    pages = layout.pages;
+                    width = measured.width;
+                    const failed = applyPagination(layout, measured.tables, zoom);
+                    for (const split of layout.splits) measured.candidates.delete(split.row);
+                    for (const row of measured.candidates) row.classList.remove('word-split-row');
+                    if (!failed.size) break;
+                    // Some browsers redistribute merged row heights. Retry without
+                    // failed merges, then without any merges. Recompute line cuts
+                    // against the current text nodes after changing split widgets.
+                    unsafe = attempt === 0 ? failed : null;
                 }
-                const { pages, splits } = layout;
-                for (const split of splits) candidates.delete(split.row);
-                for (const row of candidates) row.classList.remove('word-split-row');
 
                 if (pageChanged) {
-                    const nextStories = JSON.stringify([page?.header, page?.footer]);
+                    const nextStories = JSON.stringify([page?.header, page?.footer, page?.differentFirstPage,
+                        page?.firstHeader, page?.firstFooter]);
                     if (stories !== nextStories) {
                         stories = nextStories;
                         frames.length = 0;
@@ -987,6 +1135,7 @@ export function pagePlugin(currentPage) {
                 if (caret && Math.abs(editor.coordsAtPos(selection.head).top - caret.top) >= 1) {
                     editor.dispatch(editor.state.tr.scrollIntoView());
                 }
+                paper.dispatchEvent(new Event('word-pagination'));
             }
 
             function schedule() {
@@ -1053,6 +1202,7 @@ export function pagePlugin(currentPage) {
                     paper.classList.remove('word-paginated');
                     paper.style.removeProperty('--paper-height');
                     layer.remove();
+                    paper.dispatchEvent(new Event('word-pagination'));
                 },
             };
         },
@@ -1064,10 +1214,12 @@ function pageFrame(page, number) {
     const dom = document.createElement('div');
     dom.className = 'word-page-frame';
     const fields = [];
+    const first = number === 1 && page?.differentFirstPage;
     for (const kind of ['header', 'footer']) {
         const story = document.createElement('div');
         story.className = 'word-' + kind;
-        for (const line of page?.[kind] ?? []) {
+        const lines = first ? (kind === 'header' ? page.firstHeader : page.firstFooter) : page?.[kind];
+        for (const line of lines ?? []) {
             const paragraph = document.createElement('p');
             paragraph.style.cssText = paragraphStyle(line.paragraph);
             paragraph.style.textAlign = line.align;

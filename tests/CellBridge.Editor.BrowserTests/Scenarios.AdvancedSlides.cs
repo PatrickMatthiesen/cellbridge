@@ -96,38 +96,81 @@ internal static partial class Scenarios
         var slides = page.Locator("#thumbnails > button");
         var table = page.Locator("#canvas").GetByRole(AriaRole.Table, new() { Name = "Slide table", Exact = true });
         var cell = table.GetByRole(AriaRole.Row).Nth(1).GetByRole(AriaRole.Cell).Nth(1);
-        var slideActions = page.GetByRole(AriaRole.Combobox, new() { Name = "Slide actions", Exact = true });
+        var duplicateSlide = page.Locator("#duplicate-slide");
 
         await Expect(slides).ToHaveCountAsync(2);
-        await SelectSlideAsync(1);
+        var viewport = page.ViewportSize ?? throw new InvalidOperationException("The browser viewport is missing.");
+        await page.SetViewportSizeAsync(390, 844);
+        var next = page.GetByRole(AriaRole.Button, new() { Name = "Next slide", Exact = true });
+        await Expect(next).ToBeInViewportAsync(new() { Ratio = 1 });
+        await next.ClickAsync();
+        await Expect(slides.Last).ToHaveAttributeAsync("aria-current", "true");
+        await Expect(slides.Last).ToHaveAccessibleNameAsync($"Slide 2 {AppendixSlidesSection}");
+        var previous = page.GetByRole(AriaRole.Button, new() { Name = "Previous slide", Exact = true });
+        await Expect(previous).ToBeInViewportAsync(new() { Ratio = 1 });
+        await previous.ClickAsync();
+        await Expect(slides.First).ToHaveAttributeAsync("aria-current", "true");
+        await Expect(slides.First).ToHaveAccessibleNameAsync($"Slide 1 {GroupedSlidesSection}");
         await Expect(cell).ToHaveTextAsync(OriginalGroupedCell);
-        await SaveAsync(page, () => slideActions.SelectOptionAsync("slideDuplicate"));
+        await SaveAsync(page, () => duplicateSlide.ClickAsync());
+        await page.SetViewportSizeAsync(viewport.Width, viewport.Height);
         await Expect(slides).ToHaveCountAsync(3);
 
-        await SelectSlideAsync(2);
+        await SelectSlideAsync(2, GroupedSlidesSection);
         await Expect(cell).ToHaveTextAsync(OriginalGroupedCell);
+        await CheckGroupedHeadingMenuAsync(page);
         await cell.ClickAsync();
-        await page.GetByRole(AriaRole.Button, new() { Name = "Edit cell", Exact = true }).ClickAsync();
-        await page.Locator("#cell-text").FillAsync(EditedGroupedCell);
-        await SaveAsync(page, () => page.Locator("#cell-dialog button[value='apply']").ClickAsync());
+        var tablePanel = await OpenToolPanelAsync(page, page.Locator("#table-tools-button"));
+        await tablePanel.Locator("#table-edit-cell").ClickAsync();
+        var cellText = page.Locator("#canvas td #cell-text");
+        await cellText.FillAsync(EditedGroupedCell);
+        await SaveAsync(page, () => cellText.PressAsync("Enter"));
+        await Expect(cellText).ToBeHiddenAsync();
         await Expect(cell).ToHaveTextAsync(EditedGroupedCell);
 
         await ReloadAsync(page);
         await Expect(slides).ToHaveCountAsync(3);
         await Expect(slides.Locator(".thumbnail-section"))
             .ToHaveTextAsync(new[] { GroupedSlidesSection, GroupedSlidesSection, AppendixSlidesSection });
-        await SelectSlideAsync(1);
+        await SelectSlideAsync(1, GroupedSlidesSection);
         await Expect(cell).ToHaveTextAsync(OriginalGroupedCell);
-        await SelectSlideAsync(3);
+        await SelectSlideAsync(3, AppendixSlidesSection);
         await Expect(table).ToHaveCountAsync(0);
-        await SelectSlideAsync(2);
+        await SelectSlideAsync(2, GroupedSlidesSection);
         await Expect(cell).ToHaveTextAsync(EditedGroupedCell);
         var heading = table.GetByRole(AriaRole.Cell).First;
         await Expect(heading.Locator("div")).ToHaveCSSAsync("font-weight", "700");
         await Expect(heading).Not.ToHaveCSSAsync("background-color", "rgba(0, 0, 0, 0)");
 
-        Task SelectSlideAsync(int number) =>
-            page.GetByRole(AriaRole.Button, new() { Name = $"Slide {number}", Exact = true }).ClickAsync();
+        Task SelectSlideAsync(int number, string section) =>
+            page.GetByRole(AriaRole.Button, new() { Name = $"Slide {number} {section}", Exact = true }).ClickAsync();
+    }
+
+    private static async Task CheckGroupedHeadingMenuAsync(IPage page)
+    {
+        var heading = page.Locator("#canvas .grouped.selectable:has(textarea)");
+        var menu = page.GetByRole(AriaRole.Menu, new() { Name = "Object actions", Exact = true });
+        var dialog = page.GetByRole(AriaRole.Dialog, new() { Name = "Size and position", Exact = true });
+        var originalLeft = await heading.EvaluateAsync<string>("el => el.style.left");
+        await heading.PressAsync("Shift+F10");
+        await Expect(menu.GetByRole(AriaRole.Menuitem, new() { Name = "Bring to front", Exact = true })).ToBeDisabledAsync();
+        await Expect(menu.GetByRole(AriaRole.Menuitem, new() { Name = "Delete object", Exact = true })).ToBeDisabledAsync();
+        await menu.GetByRole(AriaRole.Menuitem, new() { Name = "Edit text", Exact = true }).ClickAsync();
+        await Expect(heading.Locator("textarea")).ToBeFocusedAsync();
+
+        await page.GetByRole(AriaRole.Button, new() { Name = "Move selected object", Exact = true })
+            .ClickAsync(new() { Button = MouseButton.Right });
+        await menu.GetByRole(AriaRole.Menuitem, new() { Name = "Size and position", Exact = true }).ClickAsync();
+        var horizontal = dialog.GetByLabel("Horizontal position (pt)");
+        await Expect(horizontal).ToHaveValueAsync("100");
+        await horizontal.FillAsync("105");
+        await SaveAsync(page, () => horizontal.PressAsync("Enter"));
+        await Expect(dialog).ToBeHiddenAsync();
+        if (await heading.EvaluateAsync<string>("el => el.style.left") == originalLeft)
+            throw new InvalidOperationException("The grouped heading did not move.");
+        await SaveAsync(page, () => page.Locator("#undo").ClickAsync());
+        if (await heading.EvaluateAsync<string>("el => el.style.left") != originalLeft)
+            throw new InvalidOperationException("Undo did not restore the grouped heading's position.");
     }
 
     internal static void CheckAdvancedSlides(PresentationDocument document)

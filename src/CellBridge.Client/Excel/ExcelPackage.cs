@@ -37,6 +37,9 @@ internal sealed class ExcelPackage : IDisposable
     private ExcelStyles? _styles;
     private string? _themeSignature;
     private (XElement Markup, string Text)[]? _strings;
+    private Dictionary<string, int>? _incomingPartRelationships;
+    private bool _indexedIncomingPartRelationships;
+    private long _remainingOptionalLeafBytes = 4L * 1024 * 1024;
 
     internal ExcelPackage(byte[] bytes, ExcelWorkbookLimits limits, PackageMemoryBudget budget,
         bool requireStandardWorkbook = false)
@@ -508,15 +511,21 @@ internal sealed class ExcelPackage : IDisposable
         MarkChanged(_workbookPart);
     }
 
-    internal uint AddSheet(string name)
+    internal void ValidateSheetName(string name, uint? exceptSheetId = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         if (name.Length > 31 || name.IndexOfAny(['[', ']', ':', '*', '?', '/', '\\']) >= 0 ||
             name.Any(char.IsControl) || name.StartsWith('\'') || name.EndsWith('\'') ||
             name.Equals("History", StringComparison.OrdinalIgnoreCase) ||
-            _sheets.Values.Any(entry => entry.Sheet.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+            _sheets.Values.Any(entry => entry.Sheet.SheetId != exceptSheetId &&
+                entry.Sheet.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("The sheet name is invalid or already in use.", nameof(name));
         XmlConvert.VerifyXmlChars(name);
+    }
+
+    internal uint AddSheet(string name)
+    {
+        ValidateSheetName(name);
         if (IsTrue(_sheetList.Parent?.Element(S + "workbookProtection")?.Attribute("lockStructure")))
             throw new InvalidOperationException("The workbook structure is protected.");
 
@@ -542,6 +551,18 @@ internal sealed class ExcelPackage : IDisposable
         MarkChanged(_workbookRelationships);
         MarkChanged(ContentTypes);
         return id;
+    }
+
+    internal void EditExtendedProperties(Func<XElement, bool> edit)
+    {
+        var relationship = Root(RootRelationships, P + "Relationships").Elements(P + "Relationship").SingleOrDefault(
+            entry => (string?)entry.Attribute("Type") == R.NamespaceName + "/extended-properties");
+        if (relationship is null)
+            return;
+
+        var path = ResolvePart("", relationship);
+        if (edit(Root(path, XName.Get("Properties", "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"))))
+            MarkChanged(path);
     }
 
     internal void PruneCalculationChain(uint sheetId, HashSet<CellAddress> changed)
@@ -731,6 +752,112 @@ internal sealed class ExcelPackage : IDisposable
         return _zip.RewriteForEditor(_changes, _removed, _limits.PackageLimits, _budget);
     }
 
+    internal XDocument? WorksheetRelationshipDocument(uint sheetId)
+    {
+        var path = RelationshipsPath(SheetPath(sheetId));
+        return _zip.Contains(path) ? LoadPart(path) : null;
+    }
+
+    internal MemoryStream SaveWorksheetWithRelationshipsForEditor(uint sheetId, XDocument relationships)
+    {
+        var path = SheetPath(sheetId);
+        MarkChanged(path);
+        _changes.Add(RelationshipsPath(path), relationships);
+        ChargeRewrite();
+        return _zip.RewriteForEditor(_changes, _removed, _limits.PackageLimits, _budget);
+    }
+
+    internal XDocument ContentTypeDocument() => LoadPart(ContentTypes);
+
+    internal string? ReadWorksheetLeafPart(uint sheetId, XElement relationship, string contentType, long maximumBytes,
+        out XDocument? document)
+    {
+        document = null;
+        var path = ResolvePart(SheetPath(sheetId), relationship);
+        if (!_zip.Contains(path) || _zip.PartLength(path) > maximumBytes || _zip.Contains(RelationshipsPath(path)) ||
+            IncomingPartRelationships()?.GetValueOrDefault(path) != 1 ||
+            PartContentType(Root(ContentTypes, Ct + "Types"), path) != contentType)
+            return null;
+        if (!_loaded.TryGetValue(path, out document))
+        {
+            var bytes = _zip.PartLength(path);
+            if (bytes > _remainingOptionalLeafBytes)
+                return null;
+            _remainingOptionalLeafBytes -= bytes;
+            // Bound XML with very many small nodes before it can consume the workbook's normal read budget.
+            var allowance = 128 * 1024 + 12 * bytes;
+            document = _zip.ReadXml(path, new PackageMemoryBudget(allowance), _limits.MaxXmlDepth);
+            Charge(allowance);
+            _loaded.Add(path, document);
+        }
+        return path;
+    }
+
+    internal bool CanAddLeafPart(string path) => !_zip.Contains(path) && !_zip.Contains(RelationshipsPath(path)) &&
+        IncomingPartRelationships()?.GetValueOrDefault(path) == 0 &&
+        !Root(ContentTypes, Ct + "Types").Elements(Ct + "Override").Any(entry =>
+            string.Equals((string?)entry.Attribute("PartName"), "/" + path, StringComparison.OrdinalIgnoreCase));
+
+    private Dictionary<string, int>? IncomingPartRelationships()
+    {
+        if (_indexedIncomingPartRelationships)
+            return _incomingPartRelationships;
+
+        _indexedIncomingPartRelationships = true;
+        // A worksheet-owned part must not be modified through a second relationship elsewhere in the package.
+        // Limit this optional scan independently of normal workbook reads.
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var remainingBytes = 1024 * 1024L;
+        var remainingRelationships = 8_192;
+        foreach (var path in _zip.PartPaths.Where(path => path.EndsWith(".rels", StringComparison.OrdinalIgnoreCase)))
+        {
+            var slash = path.LastIndexOf('/');
+            var directory = slash < 0 ? "" : path[..slash];
+            var parent = directory.LastIndexOf('/');
+            if (!directory.AsSpan(parent + 1).Equals("_rels", StringComparison.OrdinalIgnoreCase))
+                continue;
+            remainingBytes -= _zip.PartLength(path);
+            if (remainingBytes < 0)
+                return null;
+            var source = path.Equals(RootRelationships, StringComparison.OrdinalIgnoreCase)
+                ? "" : directory[..(parent + 1)] + path[(slash + 1)..^5];
+            var root = Root(path, P + "Relationships");
+            foreach (var relationship in root.Elements())
+            {
+                if (--remainingRelationships < 0 || relationship.Name != P + "Relationship" ||
+                    (string?)relationship.Attribute("TargetMode") is not (null or "Internal" or "External"))
+                    return null;
+                if ((string?)relationship.Attribute("TargetMode") == "External")
+                    continue;
+                var target = ResolvePart(source, relationship);
+                counts[target] = counts.GetValueOrDefault(target) + 1;
+            }
+        }
+        Charge(128L * counts.Count);
+        return _incomingPartRelationships = counts;
+    }
+
+    internal MemoryStream SaveWorksheetPartsForEditor(uint sheetId, XDocument relationships,
+        IReadOnlyDictionary<string, XDocument> parts, IEnumerable<string> removed, bool updateMetadata)
+    {
+        if (updateMetadata)
+        {
+            var sheet = SheetPath(sheetId);
+            MarkChanged(sheet);
+            var relationshipPath = RelationshipsPath(sheet);
+            if (relationships.Root!.HasElements)
+                _changes.Add(relationshipPath, relationships);
+            else if (_zip.Contains(relationshipPath))
+                _removed.Add(relationshipPath);
+            MarkChanged(ContentTypes);
+        }
+        foreach (var (path, document) in parts)
+            _changes.Add(path, document);
+        _removed.UnionWith(removed);
+        ChargeRewrite();
+        return _zip.RewriteForEditor(_changes, _removed, _limits.PackageLimits, _budget);
+    }
+
     internal MemoryStream UnchangedForEditor() => _zip.UnchangedForEditor();
 
     internal MemoryStream CopyForAuthoring()
@@ -752,6 +879,11 @@ internal sealed class ExcelPackage : IDisposable
             revisionPointer.Remove();
             MarkChanged(_workbookPart);
         }
+        ChargeRewrite();
+    }
+
+    private void ChargeRewrite()
+    {
         // Account for replacement ZIP, output stream growth and returned buffer.
         _budget.Charge(_zip.PackageBytes * 3L);
         foreach (var (path, document) in _changes)

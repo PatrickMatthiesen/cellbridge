@@ -149,6 +149,7 @@ public sealed class SlidesGroupedObjectTests
         else
             Assert.Null(table);
         Assert.Throws<InvalidDataException>(() => Edit(source, new BrowserSlideEdit("tableFill", 0, id, Color: "#1234AB")));
+        Assert.Throws<InvalidDataException>(() => Edit(source, new BrowserSlideEdit("tableText", 0, id, Text: "Rejected")));
         Assert.Throws<InvalidDataException>(() => Edit(source, new BrowserSlideEdit("transform", 0, id, X: 0)));
     }
 

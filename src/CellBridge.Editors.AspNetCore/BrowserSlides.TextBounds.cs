@@ -9,7 +9,7 @@ internal static partial class BrowserSlides
     {
         private readonly record struct TextInsets(double Left, double Top, double Right, double Bottom);
 
-        private BrowserSlideTextBox ReadTextBox(XElement body, ShapeFormatting shape, TextInsets geometry)
+        private BrowserSlideTextBox ReadTextBox(XElement body, ShapeFormatting shape, TextInsets geometry, bool editable)
         {
             XElement?[] properties = [body.Element(A + "bodyPr"),
                 shape.Layout?.Element(P + "txBody")?.Element(A + "bodyPr"),
@@ -18,6 +18,8 @@ internal static partial class BrowserSlides
                 NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value / EmuPerPoint : fallback;
 
             var (left, top, right, bottom) = (Inset("lIns", 7.2), Inset("tIns", 3.6), Inset("rIns", 7.2), Inset("bIns", 3.6));
+            var bodyInsets = new TextInsets(left, top, right, bottom);
+            var wrap = FirstAttribute(properties, "wrap") switch { "square" => true, "none" => false, _ => (bool?)null };
             var bounds = shape.Bounds!;
             // Keep the text editable on an axis where the shape and body insets leave no room.
             if (left + right + geometry.Left + geometry.Right < bounds.Width)
@@ -30,7 +32,9 @@ internal static partial class BrowserSlides
                 top += geometry.Top;
                 bottom += geometry.Bottom;
             }
-            return new(left, top, right, bottom, FirstAttribute(properties, "anchor"));
+            var anchor = FirstAttribute(properties, "anchor");
+            return editable ? new(left, top, right, bottom, anchor, wrap, bodyInsets.Left, bodyInsets.Top,
+                bodyInsets.Right, bodyInsets.Bottom) : new(left, top, right, bottom, anchor, wrap);
         }
 
         private TextInsets ReadCustomTextInsets(XElement geometry, Bounds bounds, Dictionary<string, string?>? guides,

@@ -26,7 +26,7 @@ internal static partial class WordEditingPackage
                 if (!BlockRanges[index].Isolated || paragraph.Name != W("p") ||
                     ReadParagraph(index, paragraph) is not { } projection ||
                     paragraph.Elements().Any(child => child.Name != W("pPr") && child.Name != W("r")))
-                    throw new InvalidDataException("Select consecutive editable paragraphs without Word markers.");
+                    throw new InvalidDataException("Select consecutive editable paragraphs without hyperlinks or Word markers.");
                 paragraphs[index - source] = projection;
             }
 

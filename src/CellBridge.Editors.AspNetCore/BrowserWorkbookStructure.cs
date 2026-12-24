@@ -8,7 +8,8 @@ namespace CellBridge.Editors.AspNetCore;
 
 internal static partial class BrowserWorkbookStructure
 {
-    internal static void Apply(WorkbookPart book, WorksheetPart sheet, BrowserWorkbookEdit edit)
+    internal static IReadOnlyList<BrowserWorkbookVisuals.ShiftedChart> Apply(ExcelPackage package, uint sheetId, WorkbookPart book, WorksheetPart sheet,
+        BrowserWorkbookEdit edit)
     {
         var range = ReadRange(edit.Range);
         if (!BrowserWorkbook.Grid.Contains(range.Start) || !BrowserWorkbook.Grid.Contains(range.End))
@@ -19,23 +20,35 @@ internal static partial class BrowserWorkbookStructure
         {
             case "insertRow" or "deleteRow" or "insertColumn" or "deleteColumn":
                 var rows = edit.Kind is "insertRow" or "deleteRow";
-                Shift(book, sheet, new(rows, rows ? range.Start.Row : range.Start.Column,
+                var charts = Shift(package, sheetId, book, sheet, new(rows, rows ? range.Start.Row : range.Start.Column,
                     edit.Kind is "insertRow" or "insertColumn"));
                 Stamp(worksheet);
-                break;
-            case "rowHeight":
-                ResizeRows(worksheet, range, ReadSize(edit.Size, 409));
-                break;
-            case "columnWidth":
-                ResizeColumns(worksheet, range, ReadSize(edit.Size, 255));
+                return charts;
+            case "rowHeight" or "columnWidth":
+                var hidden = ReadVisibility(edit);
+                var editRows = edit.Kind == "rowHeight";
+                double? size = hidden is null ? ReadSize(edit.Size, editRows ? 409 : 255) : null;
+                if (editRows)
+                    EditRows(worksheet, range, size, hidden);
+                else
+                    EditColumns(worksheet, range, size, hidden);
                 break;
             case "merge" or "split":
-                EditMerge(sheet, range, edit.Kind == "split");
+                EditMerge(package, sheetId, sheet, range, edit.Kind == "split");
                 break;
             default:
                 throw new InvalidDataException("Choose a supported worksheet structure edit.");
         }
+        return [];
     }
+
+    private static bool? ReadVisibility(BrowserWorkbookEdit edit) => edit switch
+    {
+        { Type: null } => null,
+        { Type: "hide", Size: null } => true,
+        { Type: "unhide", Size: null } => false,
+        _ => throw new InvalidDataException("Specify a size, or use hide or unhide without a size.")
+    };
 
     private static double ReadSize(double? size, int maximum) =>
         size is { } value && double.IsFinite(value) && value >= 0 && value <= maximum
@@ -47,7 +60,7 @@ internal static partial class BrowserWorkbookStructure
             ? range
             : throw new InvalidDataException("Choose a valid Excel cell or range.");
 
-    private static void ResizeRows(Worksheet sheet, CellRange range, double height)
+    private static void EditRows(Worksheet sheet, CellRange range, double? height, bool? hidden)
     {
         var data = Data(sheet);
         using var rows = ReadRows(data).GetEnumerator();
@@ -60,6 +73,8 @@ internal static partial class BrowserWorkbookStructure
             Row row;
             if (hasRow && rows.Current.Index == index)
                 row = rows.Current.Element;
+            else if (hidden == false)
+                continue;
             else
             {
                 row = new Row { RowIndex = (uint)index };
@@ -68,61 +83,86 @@ internal static partial class BrowserWorkbookStructure
                 else
                     data.Append(row);
             }
-            row.Height = height;
-            row.CustomHeight = true;
-            row.Hidden = height == 0 ? true : null;
+            if (height is { } size)
+            {
+                row.Height = size;
+                row.CustomHeight = true;
+            }
+            else if (hidden == false)
+            {
+                if (row.Height?.Value == 0)
+                {
+                    row.Height = null;
+                    row.CustomHeight = null;
+                }
+                else if (row.Hidden?.Value != true)
+                    continue;
+            }
+            row.Hidden = (hidden ?? (height == 0)) ? true : null;
         }
     }
 
-    private static void ResizeColumns(Worksheet sheet, CellRange range, double width)
+    private static void EditColumns(Worksheet sheet, CellRange range, double? width, bool? hidden)
     {
         var (container, columns) = ReadColumns(sheet);
         var first = range.Start.Column;
         var last = range.End.Column;
         var next = first;
-        var resized = new List<Column>();
+        var updated = new List<Column>();
+        var changed = false;
         foreach (var (column, min, max) in columns)
         {
-            if (max < first || min > last)
+            if (hidden != false && next <= last && next < min)
             {
-                if (min > last && next <= last)
-                {
-                    resized.Add(Resize(null, next, last));
-                    next = last + 1;
-                }
-                resized.Add(CopyColumn(column, min, max));
+                var gapEnd = Math.Min(last, min - 1);
+                updated.Add(Edit(null, next, gapEnd));
+                next = gapEnd + 1;
+            }
+            if (max < first || min > last ||
+                hidden == false && column.Hidden?.Value != true && column.Width?.Value != 0)
+            {
+                updated.Add(CopyColumn(column, min, max));
                 continue;
             }
 
             var start = Math.Max(first, min);
             var end = Math.Min(last, max);
             if (min < first)
-                resized.Add(CopyColumn(column, min, first - 1));
-            if (next < start)
-                resized.Add(Resize(null, next, start - 1));
-            resized.Add(Resize(column, start, end));
+                updated.Add(CopyColumn(column, min, first - 1));
+            updated.Add(Edit(column, start, end));
             next = end + 1;
             if (last < max)
-                resized.Add(CopyColumn(column, last + 1, max));
+                updated.Add(CopyColumn(column, last + 1, max));
         }
-        if (next <= last)
-            resized.Add(Resize(null, next, last));
-        WriteColumns(sheet, container, resized);
+        if (hidden != false && next <= last)
+            updated.Add(Edit(null, next, last));
+        if (changed)
+            WriteColumns(sheet, container, updated);
         return;
 
-        Column Resize(Column? existing, int min, int max)
+        Column Edit(Column? existing, int min, int max)
         {
             var column = CopyColumn(existing, min, max);
-            column.Width = width;
-            column.CustomWidth = true;
-            column.BestFit = null;
-            column.Hidden = width == 0 ? true : null;
+            if (width is { } size)
+            {
+                column.Width = size;
+                column.CustomWidth = true;
+                column.BestFit = null;
+            }
+            else if (hidden == false && column.Width?.Value == 0)
+            {
+                column.Width = null;
+                column.CustomWidth = null;
+            }
+            column.Hidden = (hidden ?? (width == 0)) ? true : null;
+            changed = true;
             return column;
         }
     }
 
-    private static void EditMerge(WorksheetPart part, CellRange range, bool split)
+    private static void EditMerge(ExcelPackage package, uint sheetId, WorksheetPart part, CellRange range, bool split)
     {
+        var validations = BrowserWorkbook.RequireValidationEditRanges(package, sheetId);
         var sheet = Root(part);
         var sections = sheet.Elements<MergeCells>().Take(2).ToArray();
         if (sections.Length > 1)
@@ -136,12 +176,15 @@ internal static partial class BrowserWorkbookStructure
             if (overlapping.Any(item => !BrowserWorkbook.Grid.Contains(item.Range.End)))
                 throw new InvalidDataException("Open Excel to split a merged range outside the browser grid.");
             foreach (var item in overlapping)
+                BrowserWorkbook.RejectValidationOverlap(validations, item.Range);
+            foreach (var item in overlapping)
                 item.Cell.Remove();
             if (merges is not null)
                 UpdateMergeCount(merges);
             return;
         }
 
+        BrowserWorkbook.RejectValidationOverlap(validations, range);
         if (range.Start == range.End || overlapping is [{ Range: var existing }] && existing == range)
             return;
         if (overlapping.Length != 0)
@@ -151,6 +194,7 @@ internal static partial class BrowserWorkbookStructure
         if (sheet.Elements<Hyperlinks>().SelectMany(links => links.Elements<Hyperlink>())
             .Any(link => ExcelPlainTable.Intersects(range, ReadRange(link.Reference?.Value))))
             throw new InvalidDataException("Choose cells without hyperlinks to merge.");
+        BrowserWorkbook.ValidateNoteMerge(package, sheetId, range);
 
         foreach (var (row, index) in ReadRows(Data(sheet)))
         {
@@ -175,7 +219,8 @@ internal static partial class BrowserWorkbookStructure
         UpdateMergeCount(merges);
     }
 
-    private static void Shift(WorkbookPart book, WorksheetPart part, AxisShift shift)
+    private static IReadOnlyList<BrowserWorkbookVisuals.ShiftedChart> Shift(ExcelPackage package, uint sheetId,
+        WorkbookPart book, WorksheetPart part, AxisShift shift)
     {
         var worksheet = Root(part);
         var workbook = book.Workbook ?? throw new InvalidDataException("The workbook has no workbook data.");
@@ -187,9 +232,15 @@ internal static partial class BrowserWorkbookStructure
 
         if (worksheet.ChildElements.Any(child => child is not (SheetProperties or SheetDimension or SheetViews or
                 SheetFormatProperties or Columns or SheetData or AutoFilter or MergeCells or PrintOptions or PageMargins
-                or PageSetup or HeaderFooter or TableParts or ConditionalFormatting or Drawing)) ||
-            part.Parts.Any(pair => pair.OpenXmlPart is not (TableDefinitionPart or SpreadsheetPrinterSettingsPart or DrawingsPart)))
+                or PageSetup or HeaderFooter or TableParts or ConditionalFormatting or Drawing or LegacyDrawing
+                or DataValidations or Hyperlinks)) ||
+            part.Parts.Any(pair => pair.OpenXmlPart is not (TableDefinitionPart or SpreadsheetPrinterSettingsPart or
+                DrawingsPart or WorksheetCommentsPart or VmlDrawingPart)))
             throw Unsupported("worksheet dependencies");
+        var hasNotes = worksheet.GetFirstChild<LegacyDrawing>() is not null ||
+            part.Parts.Any(pair => pair.OpenXmlPart is WorksheetCommentsPart or VmlDrawingPart);
+        if (hasNotes && !BrowserWorkbook.HasGeneratedNotes(package, sheetId))
+            throw Unsupported("worksheet drawing or comment dependencies");
         ShiftFrozenViews(worksheet, shift);
 
         var sheets = workbook.Sheets?.Elements<Sheet>().ToArray() ?? [];
@@ -199,19 +250,32 @@ internal static partial class BrowserWorkbookStructure
             throw Unsupported("worksheet identity");
 
         var worksheets = new List<(WorksheetPart Part, string Name)>(sheets.Length);
+        var namedSheets = new Dictionary<string, (WorksheetPart Part, bool Visible)>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in sheets)
         {
             if (entry.Id?.Value is not { } id || !book.TryGetPartById(id, out var related) || related is not WorksheetPart candidate ||
-                entry.Name?.Value is not { Length: > 0 } sheetName)
+                entry.Name?.Value is not { Length: > 0 } sheetName ||
+                !namedSheets.TryAdd(sheetName, (candidate, entry.State?.Value is null || entry.State?.Value == SheetStateValues.Visible)))
                 throw Unsupported("worksheet identity");
             var candidateSheet = Root(candidate);
             if (candidate != part &&
-                (candidateSheet.ChildElements.Any(child => child is Drawing or LegacyDrawing or
-                    WorksheetExtensionList or ConditionalFormatting or DataValidations or CustomSheetViews) ||
-                 candidateSheet.Descendants<Hyperlink>().Any(link => link.Location is not null)))
+                (candidateSheet.ChildElements.Any(child => child is WorksheetExtensionList or CustomSheetViews) ||
+                 (candidateSheet.GetFirstChild<LegacyDrawing>() is not null ||
+                  candidate.Parts.Any(pair => pair.OpenXmlPart is WorksheetCommentsPart or VmlDrawingPart)) &&
+                    (entry.SheetId?.Value is not { } candidateId || !BrowserWorkbook.HasGeneratedNotes(package, candidateId))))
                 throw Unsupported("cross-sheet dependencies");
 
+            ShiftValidations(package, entry.SheetId?.Value, candidateSheet, namedSheets[sheetName].Visible,
+                candidate == part ? shift : null);
             worksheets.Add((candidate, sheetName));
+        }
+
+        var linkMerges = new Dictionary<WorksheetPart, CellRange[]>();
+        foreach (var (candidate, sheetName) in worksheets)
+        {
+            ShiftInternalLinks(candidate, part, namedSheets[sheetName].Visible, namedSheets, linkMerges, shift);
+            if (candidate != part)
+                BrowserWorkbookVisuals.ShiftRules(Root(candidate), null);
         }
 
         var tables = ReadTableShifts(worksheets, part, shift);
@@ -270,9 +334,13 @@ internal static partial class BrowserWorkbookStructure
 
         ShiftCells(worksheet, shift);
         AddShiftedTableCells(worksheet, newCells);
-        BrowserWorkbookVisuals.Shift(book, part, worksheet, name, shift);
+        BrowserWorkbookVisuals.ShiftRules(worksheet, shift);
+        var charts = BrowserWorkbookVisuals.ShiftCharts(package, book, part, namedSheets, shift);
+        if (hasNotes)
+            BrowserWorkbook.ShiftNotes(package, sheetId, part, shift);
         worksheet.SheetDimension?.Remove();
         BrowserWorkbook.InvalidateCalculation(book, workbook).ForceFullCalculation = true;
+        return charts;
     }
 
     private static void ShiftFormulas(Worksheet sheet, string context, string target, bool editedSheet, AxisShift shift,
@@ -479,8 +547,18 @@ internal static partial class BrowserWorkbookStructure
             if (token.Groups["function"].Success)
             {
                 var function = token.Groups["function"].Value.AsSpan();
-                if (function[(function.LastIndexOf('.') + 1)..].Equals("INDIRECT", StringComparison.OrdinalIgnoreCase))
+                function = function[(function.LastIndexOf('.') + 1)..];
+                if (function.Equals("INDIRECT", StringComparison.OrdinalIgnoreCase))
                     throw Unsupported("INDIRECT formulas");
+                if (function.Equals("HYPERLINK", StringComparison.OrdinalIgnoreCase))
+                {
+                    // A local jump such as "#Data!A2" looks like ordinary text to the
+                    // reference rewriter. Only shift links with a known web destination.
+                    var target = formula.AsSpan(token.Index + token.Length + 1).TrimStart();
+                    if (!target.StartsWith("\"https://", StringComparison.OrdinalIgnoreCase) &&
+                        !target.StartsWith("\"http://", StringComparison.OrdinalIgnoreCase))
+                        throw Unsupported("HYPERLINK formulas that may point into the workbook");
+                }
                 return token.Value;
             }
 
@@ -544,24 +622,6 @@ internal static partial class BrowserWorkbookStructure
                 return endText is null ? prefix + startText : prefix + startText + token.Groups["colon"].Value + endText;
             }
 
-            string FormatAxis(string original, int current, int moved)
-            {
-                if (current == moved)
-                    return original;
-                var axis = shift.Rows ? moved.ToString(CultureInfo.InvariantCulture) : ColumnLetters(moved);
-                return original[0] == '$' ? "$" + axis : axis;
-            }
-
-            string FormatCell(string original, CellAddress current, int moved)
-            {
-                if (shift.Coordinate(current) == moved)
-                    return original;
-                var separator = RowStart(original);
-                return shift.Rows
-                    ? original[..separator] + FormatAxis(original[separator..], current.Row, moved)
-                    : FormatAxis(original[..separator], current.Column, moved) + original[separator..];
-            }
-
             string CellAxis(string address) => shift.Rows ? address[RowStart(address)..] : address[..RowStart(address)];
 
             static void CheckNameAnchor(string startAxis, string? endAxis)
@@ -570,6 +630,30 @@ internal static partial class BrowserWorkbookStructure
                     throw Unsupported("relative defined names");
             }
         });
+
+        string FormatAxis(string original, int current, int moved) =>
+            FormatShiftedAxis(original, current, moved, shift.Rows);
+
+        string FormatCell(string original, CellAddress current, int moved) =>
+            FormatShiftedCell(original, current, moved, shift.Rows);
+    }
+
+    private static string FormatShiftedAxis(string original, int current, int moved, bool rows)
+    {
+        if (current == moved)
+            return original;
+        var axis = rows ? moved.ToString(CultureInfo.InvariantCulture) : ColumnLetters(moved);
+        return original[0] == '$' ? "$" + axis : axis;
+    }
+
+    private static string FormatShiftedCell(string original, CellAddress current, int moved, bool rows)
+    {
+        if ((rows ? current.Row : current.Column) == moved)
+            return original;
+        var separator = RowStart(original);
+        return rows
+            ? original[..separator] + FormatShiftedAxis(original[separator..], current.Row, moved, true)
+            : FormatShiftedAxis(original[..separator], current.Column, moved, false) + original[separator..];
     }
 
     private static int RowStart(string address)

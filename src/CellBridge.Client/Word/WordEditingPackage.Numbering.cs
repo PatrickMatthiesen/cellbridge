@@ -283,12 +283,8 @@ internal static partial class WordEditingPackage
         {
             var slash = _documentPath.LastIndexOf('/');
             var directory = _documentPath[..(slash + 1)];
-            var relationshipsPath = directory + "_rels/" + _documentPath[(slash + 1)..] + ".rels";
-            // Style creation can already have staged edits to the same relationships part.
-            if (!_changes.TryGetValue(relationshipsPath, out var relationships))
-                relationships = _zip.Contains(relationshipsPath)
-                    ? PackageOperation(() => ReadXml(relationshipsPath, Relationships + "Relationships"), _packageError)
-                    : new XDocument(new XElement(Relationships + "Relationships"));
+            var relationshipsPath = MainRelationshipsPath;
+            var relationships = MainRelationships;
 
             var types = _types.Root!;
             var names = types.Elements(ContentTypes + "Override").Select(type => (string?)type.Attribute("PartName"))

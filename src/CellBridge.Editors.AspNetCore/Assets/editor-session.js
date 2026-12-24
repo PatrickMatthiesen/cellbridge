@@ -5,7 +5,7 @@
     const heartbeatInterval = 5000;
     const presenceTimeout = 10000;
     const maxPresenceBackoff = 60000;
-    const reopenMessage = 'The file changed on the server. Copy any unsaved edits, then reopen the file.';
+    const reopenMessage = 'This editing session changed on the server. Review and copy any local changes before reopening the file.';
     const signInMessage = 'Your sign-in expired. Copy any unsaved edits, then sign in and reopen the file.';
     const readOnlyMessage = 'Editing access changed. Copy any unsaved edits before reopening the file.';
     const pendingMessage = 'An update is pending. Finish editing to see the latest version.';
@@ -133,7 +133,7 @@
         return response.redirected || response.type === 'opaqueredirect' ? 401 : response.status;
     }
 
-    function startCollaboration({ snapshot, busy, load, install }, capture, writable, showSyncStatus, versionInstalled) {
+    function startCollaboration({ snapshot, busy, load, install, onPeerChange }, capture, writable, showSyncStatus, versionInstalled) {
         const { presenceScope } = snapshot() ?? {};
         if (!presenceScope) return;
         const apiUrl = document.body.dataset.apiUrl;
@@ -258,11 +258,13 @@
                 let versionPending = peer.version !== localVersion;
                 const refreshGrant = typeof local.canWrite === 'boolean' ? local.canWrite !== canWrite
                     : grantPending || (!canWrite && (local.canEdit === true || local.canReview === true));
+                onPeerChange?.(versionPending || refreshGrant);
                 pending = '';
                 if (versionPending || refreshGrant) pending = refreshGrant && !canWrite ? readOnlyMessage : pendingMessage;
 
                 const clean = capture();
                 if (pending && clean.safe && !busy() && clean.revision === start.revision && localVersion === initialVersion) {
+                    if (canWrite ? previousGrant === false : refreshGrant) showSyncStatus(pending);
                     const fresh = await load(signal);
                     signal.throwIfAborted();
                     if (fresh?.presenceScope !== presenceScope) {
@@ -339,7 +341,281 @@
         return true;
     }
 
-    window.CellBridgeSession = ({ dirty, save }) => {
+    const panels = new WeakMap();
+
+    function positionPanel(dialog, anchor, side, avoid) {
+        const viewport = window.visualViewport;
+        const margin = 8;
+        const gap = 5;
+        const left = (viewport?.offsetLeft ?? 0) + margin;
+        const top = (viewport?.offsetTop ?? 0) + margin;
+        const width = Math.max(0, (viewport?.width ?? (document.documentElement.clientWidth || window.innerWidth)) - 2 * margin);
+        const height = Math.max(0, (viewport?.height ?? (document.documentElement.clientHeight || window.innerHeight)) - 2 * margin);
+        dialog.style.maxWidth = `${width}px`;
+        const rect = anchor.getBoundingClientRect();
+        const panelWidth = dialog.getBoundingClientRect().width;
+        const after = rect.right + gap;
+        const before = rect.left - gap - panelWidth;
+        const fitsRight = after + panelWidth <= left + width;
+        const beside = side === 'right' && (fitsRight || before >= left);
+        const below = top + height - rect.bottom - gap;
+        const above = rect.top - gap - top;
+        // Keep the trigger visible unless that would leave too little room for the form.
+        const space = Math.max(above, below);
+        dialog.style.maxHeight = `${beside || space < 140 ? height : Math.min(space, height)}px`;
+        const panelHeight = dialog.getBoundingClientRect().height;
+        let x = rect.left;
+        let y = rect.top;
+        if (beside) {
+            x = fitsRight ? after : before;
+        } else {
+            const flip = panelHeight > below && above > below;
+            y = flip ? rect.top - gap - panelHeight : rect.bottom + gap;
+        }
+        x = Math.max(left, Math.min(x, left + width - panelWidth));
+        y = Math.max(top, Math.min(y, top + height - panelHeight));
+        // A toolbar can be directly above the cells or artwork being edited.
+        // Move only as far as needed to expose the selection and keep the trigger usable.
+        const area = avoid?.();
+        const overlaps = (r, a, b) => a < r.right && a + panelWidth > r.left && b < r.bottom && b + panelHeight > r.top;
+        if (area && overlaps(area, x, y)) {
+            const positions = [[area.right + gap, y], [area.left - gap - panelWidth, y],
+                [x, area.bottom + gap], [x, area.top - gap - panelHeight]];
+            const distance = ([a, b]) => Math.abs(x - a) + Math.abs(y - b);
+            const nearest = positions.filter(([a, b]) => a >= left && a + panelWidth <= left + width &&
+                b >= top && b + panelHeight <= top + height && !overlaps(rect, a, b))
+                .sort((a, b) => distance(a) - distance(b))[0];
+            if (nearest) [x, y] = nearest;
+        }
+        dialog.style.left = `${x}px`;
+        dialog.style.top = `${y}px`;
+    }
+
+    function openPanel(dialog, anchor, { side = 'bottom', keepOpen, avoid } = {}) {
+        panels.get(dialog)?.dispose();
+        const listeners = new AbortController();
+        const { signal } = listeners;
+        const observer = window.ResizeObserver && new ResizeObserver(position);
+        const { left, top, maxWidth, maxHeight } = dialog.style;
+        const state = { dispose, redirected: false };
+        panels.set(dialog, state);
+
+        function position(event) {
+            if (event?.type === 'scroll' && event.composedPath().includes(dialog)) return;
+            if (dialog.open && !signal.aborted) positionPanel(dialog, anchor, side, avoid);
+        }
+
+        function dispose() {
+            if (signal.aborted) return;
+            listeners.abort();
+            observer?.disconnect?.();
+            dialog.removeAttribute('data-editor-panel');
+            Object.assign(dialog.style, { left, top, maxWidth, maxHeight });
+            if (!dialog.style.length) dialog.removeAttribute('style');
+            // Later close listeners still need to know whether focus moved outside.
+            if (state.redirected) window.setTimeout(() => {
+                if (panels.get(dialog) === state) panels.delete(dialog);
+            }, 0);
+            else panels.delete(dialog);
+        }
+
+        function dismiss(event) {
+            const escape = event.type === 'keydown';
+            if (escape && (event.key !== 'Escape' || event.defaultPrevented || event.isComposing)) return;
+            if (!dialog.open) {
+                // Native close is queued. A user can already have moved to another
+                // field by the time the editor tries to restore its original focus.
+                if (event.type === 'focusin' && !dialog.contains(event.target)) state.redirected = true;
+                return;
+            }
+            if (document.querySelector('dialog[open]:not([data-editor-panel])')) return;
+            if (!escape && (event.composedPath().includes(dialog) || keepOpen?.())) return;
+            if (escape) event.preventDefault();
+            state.redirected = !escape;
+            const allowed = dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+            if (signal.aborted || !dialog.open) return;
+            if (allowed) dialog.close();
+            else state.redirected = false;
+        }
+
+        // Setting open directly leaves selection and focus in place until the editor focuses its field.
+        dialog.dataset.editorPanel = '';
+        dialog.open = true;
+        dialog.close ??= function (value) {
+            if (!this.open) return;
+            if (value !== undefined) this.returnValue = value;
+            this.open = false;
+            this.dispatchEvent(new Event('close'));
+        };
+        dialog.addEventListener('close', () => {
+            if (dialog.open) return; // A queued close can arrive after reopening.
+            dispose();
+        }, { signal });
+        document.addEventListener('keydown', dismiss, { signal });
+        for (const type of ['pointerdown', 'click', 'focusin']) {
+            document.addEventListener(type, dismiss, { capture: true, signal });
+        }
+        window.addEventListener('scroll', position, { capture: true, passive: true, signal });
+        window.addEventListener('resize', position, { signal });
+        window.visualViewport?.addEventListener('resize', position, { signal });
+        window.visualViewport?.addEventListener('scroll', position, { signal });
+        observer?.observe(dialog);
+        if (anchor instanceof Element) observer?.observe(anchor);
+        position();
+    }
+
+    window.CellBridgePanel = {
+        open: openPanel,
+        redirected: dialog => panels.get(dialog)?.redirected === true,
+    };
+
+    function recoveryView(status, report) {
+        if (!status || !report) return null;
+
+        const banner = document.createElement('div');
+        banner.className = 'editor-sync-banner';
+        status.before(banner);
+        const actions = document.createElement('div');
+        actions.className = 'editor-recovery-action';
+        actions.hidden = true;
+        const reopen = document.createElement('a');
+        reopen.className = 'editor-reopen';
+        reopen.href = window.location.href;
+        reopen.target = '_blank';
+        reopen.rel = 'noopener';
+        reopen.textContent = 'Reopen in a new tab';
+        reopen.hidden = true;
+        const dialog = document.createElement('dialog');
+        dialog.className = 'editor-recovery';
+        dialog.id = 'editor-recovery';
+        dialog.setAttribute('aria-labelledby', 'editor-recovery-title');
+        dialog.setAttribute('aria-describedby', 'editor-recovery-description');
+        dialog.innerHTML = `
+            <h2 id="editor-recovery-title" tabindex="-1" autofocus>Review local edits</h2>
+            <p id="editor-recovery-description"></p>
+            <div class="editor-recovery-comparison">
+                <label>Local edits<textarea readonly rows="10" spellcheck="false"></textarea></label>
+                <label><span></span><textarea readonly rows="10" spellcheck="false"></textarea></label>
+            </div>
+            <div class="editor-recovery-buttons">
+                <button type="button" data-copy><span>Copy<span class="editor-recovery-label-suffix"> local edits</span></span></button>
+                <button type="button" data-download><span>Download<span class="editor-recovery-label-suffix"> local edits</span></span></button>
+                <form method="dialog"><button>Close</button></form>
+            </div>
+            <p role="status"></p>`;
+        const [local, comparison] = dialog.querySelectorAll('textarea');
+        const feedback = dialog.querySelector('[role="status"]');
+        const copy = dialog.querySelector('[data-copy]');
+        const download = dialog.querySelector('[data-download]');
+        let opening = 0;
+        let modalAction;
+
+        function addAction(container) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = 'Review local edits';
+            button.setAttribute('aria-haspopup', 'dialog');
+            button.setAttribute('aria-controls', dialog.id);
+            button.addEventListener('click', () => {
+                const content = report();
+                dialog.querySelector('#editor-recovery-description').textContent = content.description ??
+                    'Copy or download your local edits as text. Keep original images separately.';
+                local.value = content.local;
+                comparison.value = content.comparison;
+                comparison.parentElement.hidden = !content.comparison;
+                comparison.previousElementSibling.textContent = content.latest
+                    ? 'Latest saved state from the conflict check' : 'Original saved state';
+                copy.disabled = download.disabled = !local.value;
+                feedback.textContent = local.value ? '' : 'There are no local edits to export.';
+                opening++;
+                dialog.showModal();
+                dialog.scrollTop = 0;
+            });
+            container.append(button);
+            return button;
+        }
+
+        addAction(actions);
+        banner.append(status, actions, reopen);
+        document.body.append(dialog);
+        // Keep editor shortcuts out of the comparison, including the save shortcut.
+        dialog.addEventListener('keydown', event => event.stopPropagation());
+        dialog.addEventListener('close', () => {
+            if (!dialog.open) local.value = comparison.value = feedback.textContent = '';
+        });
+        copy.addEventListener('click', async () => {
+            const copyOpening = opening;
+            try {
+                await navigator.clipboard.writeText(local.value);
+            } catch {
+                if (!dialog.open || copyOpening !== opening) return;
+                local.focus();
+                local.select();
+                feedback.textContent = 'Clipboard access is unavailable. Copy the selected text manually.';
+                return;
+            }
+            if (dialog.open && copyOpening === opening) feedback.textContent = 'Local edits copied.';
+        });
+        download.addEventListener('click', () => {
+            const url = URL.createObjectURL(new Blob([local.value], { type: 'text/plain;charset=utf-8' }));
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = 'cellbridge-local-edits.txt';
+            link.click();
+            window.setTimeout(() => URL.revokeObjectURL(url), 0);
+        });
+        return (visible, modal, sessionChanged) => {
+            actions.hidden = !visible;
+            reopen.hidden = !sessionChanged;
+            if (modalAction && (!visible || !modalAction.closest('dialog')?.open || (modal && !modal.contains(modalAction)))) {
+                modalAction.remove();
+                modalAction = undefined;
+            }
+            if (visible && modal?.open && !modalAction) {
+                const button = modalAction = addAction(modal);
+                modal.addEventListener('close', () => {
+                    button.remove();
+                    if (modalAction === button) modalAction = undefined;
+                }, { once: true });
+            }
+        };
+    }
+
+    function bindDownload(version, flush, report) {
+        const button = document.getElementById('download-copy');
+        const url = sameOriginUrl(document.body.dataset.apiUrl);
+        if (!button || !url) return;
+        url.pathname += '/download';
+        button.addEventListener('click', async () => {
+            if (button.hasAttribute('aria-busy')) return;
+            button.setAttribute('aria-busy', 'true');
+            report();
+            try {
+                if (!version()) return report('Finish the current edit before downloading a copy.');
+                if (!await flush()) return report('Save your changes before downloading a copy.');
+                const current = version();
+                if (!current) return report('Finish the current edit before downloading a copy.');
+                url.searchParams.set('version', current);
+                const name = document.querySelector('.editor-heading h1').textContent;
+                const response = await fetch(url.href, { cache: 'no-store', credentials: 'same-origin', redirect: 'error' });
+                if (response.status === 409) return report('The file has changed. Reopen it before downloading a copy.');
+                if (!response.ok || !response.headers.get('Content-Disposition')?.startsWith('attachment')) {
+                    return report('Could not download this file. Check your access and try again.');
+                }
+                const link = document.createElement('a');
+                link.download = name;
+                link.href = URL.createObjectURL(await response.blob());
+                link.click();
+                window.setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+            } catch {
+                report('Could not download this file. Check your connection and try again.');
+            } finally {
+                button.removeAttribute('aria-busy');
+            }
+        });
+    }
+
+    window.CellBridgeSession = ({ dirty, save, recovery, downloadVersion }) => {
         let revision = 0;
         let attemptedRevision = -1;
         let timer;
@@ -348,20 +624,57 @@
         let inFlight;
         let flushing;
         let watchingUnload = false;
+        let draftDirty = false;
+        let fileMessage;
+        let fileMessageTimer;
         let recoveryMessage = '';
         let writeBlock = '';
+        let lastSaveBlock = '';
+        let attentionTimer;
         let saveHold = { required: false };
         let syncMessage = '';
         let collaborationStarted = false;
+        let recoveryNeeded = false;
+        const status = document.querySelector('.editor-sync-status');
+        const showRecovery = recoveryView(status, recovery);
+
+        function reportFileAction(text) {
+            window.clearTimeout(fileMessageTimer);
+            fileMessage?.remove();
+            if (!text) return;
+            fileMessage = document.createElement('p');
+            fileMessage.className = 'editor-file-status';
+            fileMessage.setAttribute('role', 'status');
+            document.querySelector('.masthead').after(fileMessage);
+            fileMessage.textContent = text;
+            fileMessageTimer = window.setTimeout(() => fileMessage.remove(), 8000);
+        }
+
+        function updateRecovery(modal) {
+            const block = saveBlock();
+            showRecovery?.(Boolean(recoveryMessage || recoveryNeeded ||
+                dirty() && (block || saveHold.required)), modal, block === reopenMessage);
+        }
+
+        function setRecoveryNeeded(needed, modal) {
+            recoveryNeeded = needed;
+            updateRecovery(modal);
+        }
 
         function createSaveIntent(explicit = false) {
             return Object.freeze({ hold: saveHold, explicit });
         }
 
+        function saveBlock() {
+            // Going offline cannot clear a terminal access or session failure.
+            if (!online() && (!writeBlock || writeBlock === reconnectingMessage)) return offlineMessage;
+            return writeBlock;
+        }
+
         function saveUnavailable(intent, writing = true) {
             if (recoveryMessage) return recoveryMessage;
-            if (writing && !online()) return offlineMessage;
-            if (writing && writeBlock) return writeBlock;
+            const block = writing && saveBlock();
+            if (block) return block;
             if ((intent && intent.hold !== saveHold) || (saveHold.required && !intent?.explicit)) return manualSaveMessage;
             return '';
         }
@@ -371,12 +684,27 @@
             if (unavailable) throw new SaveUnavailableError(unavailable);
         }
 
-        function showSyncStatus(message = syncMessage) {
+        function showSyncStatus(message = syncMessage, attempted = false) {
             syncMessage = message;
-            const value = saveHold.required && online() && !writeBlock
-                ? recoveryMessage || manualSaveMessage : syncMessage;
-            const status = document.querySelector('.editor-sync-status');
-            if (status && status.textContent !== value) status.textContent = value;
+            const block = saveBlock();
+            // A clean view already refreshed to read-only needs no recovery warning.
+            const warn = Boolean(block && (block !== readOnlyMessage || message === readOnlyMessage || dirty()));
+            const value = warn ? 'Saving is blocked. ' + block :
+                saveHold.required && !block ? recoveryMessage || manualSaveMessage : message;
+            if (status) {
+                status.toggleAttribute('data-save-blocked', warn);
+                if (status.textContent !== value || attempted) status.textContent = value;
+                if (attempted && warn) {
+                    status.setAttribute('data-save-attempt', '');
+                    window.clearTimeout(attentionTimer);
+                    attentionTimer = window.setTimeout(() => status.removeAttribute('data-save-attempt'), 1500);
+                } else if (!warn) status.removeAttribute('data-save-attempt');
+            }
+            updateRecovery();
+            if (lastSaveBlock !== block) {
+                lastSaveBlock = block;
+                document.dispatchEvent(new Event('editorsaveavailabilitychange'));
+            }
         }
 
         function clearManualSaveRequirement() {
@@ -387,17 +715,23 @@
         }
 
         function warnBeforeUnload(event) {
-            if (!dirty() && !inFlight) return;
+            if (!draftDirty && !dirty() && !inFlight) return;
             event.preventDefault();
             event.returnValue = 'Unsaved changes';
         }
 
         function watchUnload(hasChanges) {
-            const shouldWatch = hasChanges || Boolean(inFlight);
+            const shouldWatch = draftDirty || hasChanges || Boolean(inFlight);
             if (watchingUnload === shouldWatch) return;
             watchingUnload = shouldWatch;
             if (shouldWatch) window.addEventListener('beforeunload', warnBeforeUnload);
             else window.removeEventListener('beforeunload', warnBeforeUnload);
+        }
+
+        function setDraftDirty(hasDraft) {
+            if (draftDirty && !hasDraft) reportFileAction();
+            draftDirty = Boolean(hasDraft);
+            watchUnload(dirty());
         }
 
         function cancelAutomatic() {
@@ -418,6 +752,7 @@
             const hasChanges = dirty();
             watchUnload(hasChanges);
             scheduleAutomatic(hasChanges);
+            updateRecovery();
         }
 
         function tryAutomatic() {
@@ -465,6 +800,7 @@
                     watchUnload(hasChanges);
                     if (!hasChanges) cancelAutomatic();
                     else if (automaticDue) tryAutomatic();
+                    updateRecovery();
                     return completed;
                 });
             inFlight = { intent, result };
@@ -489,6 +825,10 @@
 
         function flush({ explicit = false } = {}) {
             const intent = createSaveIntent(explicit);
+            if (saveBlock() && (explicit || !inFlight && dirty())) {
+                showSyncStatus(syncMessage, true);
+                return Promise.resolve(false);
+            }
             if (saveUnavailable(intent, false)) return Promise.resolve(false);
             cancelAutomatic();
             if (flushing?.intent.hold === intent.hold) return flushing.result;
@@ -504,10 +844,15 @@
         }
 
         async function flushForBack() {
-            if (!saveHold.required) return flush();
-            // Let the click finish committing any active edit before checking for changes.
+            // Let focus changes commit any active edit before checking for a panel draft.
             await Promise.resolve();
-            return !inFlight && !recoveryMessage && !dirty();
+            if (!draftDirty) {
+                if (saveHold.required) return !inFlight && !recoveryMessage && !dirty();
+                if (!await flush()) return false;
+                if (!draftDirty) return true;
+            }
+            reportFileAction('Apply or cancel the current edit before leaving.');
+            return false;
         }
 
         async function post(send) {
@@ -526,6 +871,7 @@
                     recoveryMessage = 'The server may have saved your changes. Copy your edits, then reopen the file to check what was saved.';
                     cancelAutomatic();
                     if (saveHold.required) showSyncStatus();
+                    else updateRecovery();
                 }
                 throw error;
             }
@@ -570,9 +916,12 @@
         });
         watchUnload(dirty());
         bindBack(dirty, flushForBack);
+        if (downloadVersion) bindDownload(() => !composing && !draftDirty && downloadVersion(), flush, reportFileAction);
         return {
-            changed, flush, post, collaborate,
+            changed, flush, post, collaborate, setRecoveryNeeded, setDraftDirty,
+            get draftDirty() { return draftDirty; },
             isSaveUnavailable: error => error instanceof SaveUnavailableError,
+            get saveBlock() { return saveBlock(); },
             get recoveryMessage() { return recoveryMessage; },
         };
     };

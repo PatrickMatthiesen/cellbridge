@@ -92,7 +92,7 @@ internal sealed class BrowserEditorFixture(WebApplication app) : IAsyncDisposabl
         using var created = await client.SendAsync(request);
         Assert.Equal(HttpStatusCode.Created, created.StatusCode);
         var location = created.Headers.Location?.OriginalString;
-        Assert.Equal($"/shared/{name}", location);
+        Assert.Equal($"/shared/{Uri.EscapeDataString(name)}", location);
         var document = Assert.Single((await client.GetFromJsonAsync<DocumentListing[]>("/api/documents"))!);
         Assert.Equal(name, document.Name);
         Assert.NotEqual(Guid.Empty, document.ResourceId);

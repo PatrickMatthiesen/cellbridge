@@ -3,12 +3,14 @@ using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Validation;
 using Microsoft.Playwright;
+using static Microsoft.Playwright.Assertions;
 
 namespace CellBridge.Editor.BrowserTests;
 
-internal static class BrowserRun
+internal static partial class BrowserRun
 {
     private static readonly ViewportSize Desktop = new() { Width = 1440, Height = 1000 };
+    private static readonly ViewportSize Laptop = new() { Width = 1280, Height = 720 };
     private static readonly ViewportSize Narrow = new() { Width = 390, Height = 844 };
     private static readonly Scenario[] ScenariosToRun =
     [
@@ -71,7 +73,7 @@ internal static class BrowserRun
             }
             catch (Exception exception)
             {
-                failures.Record(exception.ToString());
+                await RecordFailureAsync(page, failures, exception, Path.Combine(evidenceDirectory, scenario.Name));
             }
             finally
             {
@@ -125,12 +127,43 @@ internal static class BrowserRun
             await page.GetByLabel("Name", new() { Exact = true }).FillAsync(scenario.DocumentName);
             await page.GetByRole(AriaRole.Button, new() { Name = "Create document", Exact = true }).ClickAsync();
         }
+        var checkChrome = scenario.CreateFixture is null;
+        var checkSlideNavigation = !checkChrome && scenario.Format == "slides";
+        if (checkChrome || checkSlideNavigation)
+            await page.SetViewportSizeAsync(Laptop.Width, Laptop.Height);
         await card.GetByRole(AriaRole.Link, new() { Name = "Edit in browser", Exact = true }).ClickAsync();
         await Scenarios.WaitForEditorAsync(page);
 
+        var toolbar = Scenarios.Toolbar(page);
+        var editor = scenario.Format == "excel" ? "workbook" : scenario.Format;
+        await Expect(toolbar).ToHaveAttributeAsync("data-editor", editor);
+        var prefix = Path.Combine(evidenceDirectory, scenario.Name);
+
+        if (checkChrome)
+        {
+            try
+            {
+                await CheckEditorChromeAsync(page, scenario.Format);
+                await page.SetViewportSizeAsync(Desktop.Width, Desktop.Height);
+                await Scenarios.ReloadAsync(page);
+            }
+            catch (Exception exception)
+            {
+                // Continue the edit and export checks after recording the toolbar failure.
+                await RecordFailureAsync(page, failures, exception, prefix + "-toolbar");
+                await page.SetViewportSizeAsync(Desktop.Width, Desktop.Height);
+                await Scenarios.ReloadAsync(page);
+            }
+        }
+        else if (checkSlideNavigation)
+        {
+            await CheckSlideNavigationAsync(page);
+            await page.SetViewportSizeAsync(Desktop.Width, Desktop.Height);
+            await Scenarios.ReloadAsync(page);
+        }
+
         await scenario.Edit(page);
         await Scenarios.WaitForEditorAsync(page);
-        var prefix = Path.Combine(evidenceDirectory, scenario.Name);
         await page.SetViewportSizeAsync(Desktop.Width, Desktop.Height);
         await page.ScreenshotAsync(new() { Path = prefix + "-desktop.png", Animations = ScreenshotAnimations.Disabled });
         await page.SetViewportSizeAsync(Narrow.Width, Narrow.Height);
@@ -146,6 +179,90 @@ internal static class BrowserRun
         var path = Path.Combine(evidenceDirectory, scenario.FileName);
         await download.SaveAsAsync(path);
         scenario.CheckPackage(path);
+    }
+
+    private static async Task RecordFailureAsync(IPage page, PageFailures failures, Exception exception, string prefix)
+    {
+        failures.Record(exception.ToString());
+        try
+        {
+            await page.ScreenshotAsync(new()
+            {
+                Path = prefix + "-failure.png",
+                Animations = ScreenshotAnimations.Disabled,
+                Timeout = 3_000,
+            });
+        }
+        catch (PlaywrightException screenshotError)
+        {
+            failures.Record($"Could not capture the failure screenshot: {screenshotError.Message}");
+        }
+    }
+
+    private static async Task CheckSkipLinkAsync(IPage page, string name, string target)
+    {
+        var skip = page.GetByRole(AriaRole.Link, new() { Name = name, Exact = true });
+        await page.Keyboard.PressAsync("Tab");
+        await Expect(skip).ToBeFocusedAsync();
+        await Expect(skip).ToBeInViewportAsync(new() { Ratio = 1 });
+        await page.Keyboard.PressAsync("Enter");
+        await Expect(page.Locator(target)).ToBeFocusedAsync();
+    }
+
+    private static async Task CheckChromeWidthAsync(IPage page)
+    {
+        await Expect(page.Locator(".editor-toolbar")).ToBeVisibleAsync();
+        // The toolbar's ResizeObserver updates scroll buttons after viewport changes.
+        await page.EvaluateAsync("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+        var overflow = await page.Locator(".masthead, .editor-toolbar").EvaluateAllAsync<string[]>(
+            """
+            sections => sections.flatMap(section => {
+                const bounds = section.getBoundingClientRect();
+                const left = Math.max(0, bounds.left);
+                const right = Math.min(document.documentElement.clientWidth, bounds.right);
+                const overflow = [];
+                if (section.scrollWidth > section.clientWidth + 1)
+                    overflow.push(`${section.className} (${section.scrollWidth}px of ${section.clientWidth}px)`);
+                for (const control of section.querySelectorAll('a[href], button, input, select, textarea, summary')) {
+                    const rect = control.getBoundingClientRect();
+                    if (!rect.width || !rect.height || getComputedStyle(control).visibility !== 'visible') continue;
+                    if (rect.left >= left - 1 && rect.right <= right + 1) continue;
+                    const scroller = control.closest('.editor-toolstrip');
+                    if (scroller && window.innerWidth <= 780) {
+                        const overflowX = getComputedStyle(scroller).overflowX;
+                        if (overflowX === 'auto' || overflowX === 'scroll') {
+                            const clip = scroller.getBoundingClientRect();
+                            const start = rect.left - clip.left + scroller.scrollLeft;
+                            if (clip.left >= left - 1 && clip.right <= right + 1 && rect.width <= scroller.clientWidth &&
+                                start >= -1 && start + rect.width <= scroller.scrollWidth + 1) continue;
+                        }
+                    }
+                    overflow.push(control.id || control.getAttribute('aria-label') || control.textContent.trim());
+                }
+                return overflow;
+            })
+            """);
+        if (overflow.Length > 0)
+            throw new InvalidOperationException($"Editor controls overflow horizontally at {page.ViewportSize?.Width}px: {string.Join(", ", overflow)}.");
+    }
+
+    private static async Task CheckSlideNavigationAsync(IPage page)
+    {
+        await CheckChromeWidthAsync(page);
+        var next = page.GetByRole(AriaRole.Button, new() { Name = "Next slide", Exact = true });
+        var zoom = page.GetByRole(AriaRole.Combobox, new() { Name = "Zoom", Exact = true });
+        var slides = page.Locator("#thumbnails > button");
+        await Expect(slides.First).ToHaveAttributeAsync("aria-current", "true");
+        await Expect(next).ToBeInViewportAsync(new() { Ratio = 1 });
+        await next.ClickAsync();
+        await Expect(slides.Nth(1)).ToHaveAttributeAsync("aria-current", "true");
+
+        await Expect(zoom).ToBeInViewportAsync(new() { Ratio = 1 });
+        var canvas = page.Locator("#canvas");
+        var width = await canvas.EvaluateAsync<double>("slide => slide.getBoundingClientRect().width");
+        await zoom.SelectOptionAsync(new SelectOptionValue { Label = "125%" });
+        if (await canvas.EvaluateAsync<double>("slide => slide.getBoundingClientRect().width") <= width)
+            throw new InvalidOperationException("Zooming to 125% did not enlarge the slide.");
     }
 
     private static void Validate<T>(string path, Func<string, bool, T> open, Action<T> check) where T : OpenXmlPackage

@@ -4,11 +4,13 @@ namespace CellBridge.Editors.AspNetCore;
 
 internal static partial class BrowserFormula
 {
-    // The stored form of [@X] adds 13 characters. An XLOOKUP prefix adds six.
+    // The stored form of [@X] adds 13 characters, more than the six characters of a future function prefix.
     private const int MaxThisRowStorageOverhead = 13;
     private const int MaxStoredFormulaLength = MaxFormulaLength + MaxExpressions * MaxThisRowStorageOverhead;
+    private const int MaxImportedStoredFormulaLength =
+        MaxImportedFormulaLength + MaxImportedExpressions * MaxThisRowStorageOverhead;
 
-    internal static string DisplayFormula(string text) => ExcelFormula.FormatXlookupCalls(text, persist: false);
+    internal static string DisplayFormula(string text) => ExcelFormula.FormatFutureFunctionCalls(text, persist: false);
 
     private static double? LookupMode(IReadOnlyList<Expression> arguments, int index, int defaultMode)
     {

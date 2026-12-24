@@ -5,7 +5,8 @@ using DocumentFormat.OpenXml.Packaging;
 
 namespace CellBridge.Client.Word;
 
-internal sealed record WordPictureInsert([property: JsonRequired] int Source, string Data, string Alt, double Width, double Height);
+internal sealed record WordPictureInsert([property: JsonRequired] int Source, string Data, string Alt, double Width, double Height,
+    int? Offset = null);
 
 internal static partial class WordEditingPackage
 {
@@ -49,7 +50,8 @@ internal static partial class WordEditingPackage
                 throw new InvalidDataException("Choose a current Word block after which to insert the picture.");
             if (_blocks.Length == MaxParagraphs)
                 throw new InvalidDataException("The edit exceeds the browser's paragraph limit.");
-            var index = edit.Source == -1 ? _blocks.Length : edit.Source + 1;
+            var (index, continuation) = edit.Offset is int offset ? LocateCaretInsertion(edit.Source, offset)
+                : (edit.Source == -1 ? _blocks.Length : edit.Source + 1, null);
             if (index > 0 && (BlockRanges[index - 1].ContinuesRange || HasRevisedParagraphMark(_blocks[index - 1])))
                 throw new InvalidDataException("Choose a position outside Word fields, ranges and revised paragraph breaks.");
             if (!ValidPictureSize(edit.Width) || !ValidPictureSize(edit.Height))
@@ -57,18 +59,13 @@ internal static partial class WordEditingPackage
             if (edit.Alt is not { Length: <= MaxPictureAltLength } || !IsXmlText(edit.Alt))
                 throw new InvalidDataException("Use valid picture alternative text with no more than 256 characters.");
 
-            var (image, extension, contentType, _, _) = BrowserImage.DecodeBase64(edit.Data, MaxPictureBytes, _budget,
-                "Use base64 PNG or JPEG picture data within the browser's image limits.");
+            var (image, extension, contentType) = DecodePicture(edit.Data);
             var strict = _word.NamespaceName == Strict;
             var r = strict ? StrictOfficeRelationships : OfficeRelationships;
             var (path, relationshipId) = AddPictureRelationship(extension, contentType, r);
             var paragraph = CreatePictureParagraph(edit, relationshipId, strict, r);
             SetList(paragraph, null);
-            var next = index < _blocks.Length ? _blocks[index] : _section;
-            if (next is null)
-                _body.Add(paragraph);
-            else
-                next.AddBeforeSelf(paragraph);
+            PlaceInsertedBlock(index, paragraph, continuation);
 
             _changes[_documentPath] = _document;
             var output = PackageOperation(() => _zip.RewriteForEditor(_changes, new HashSet<string>(), _limits, _budget,
@@ -79,22 +76,29 @@ internal static partial class WordEditingPackage
         private bool HasRevisedParagraphMark(XElement block) => block.Elements(W("pPr")).Elements(W("rPr")).Elements()
             .Any(node => node.Name.Namespace == _word && node.Name.LocalName is "ins" or "del" or "moveFrom" or "moveTo");
 
+        private (byte[] Bytes, string Extension, string ContentType) DecodePicture(string data)
+        {
+            var (bytes, extension, contentType, _, _) = BrowserImage.DecodeBase64(data, MaxPictureBytes, _budget,
+                "Use base64 PNG or JPEG picture data within the browser's image limits.");
+            return (bytes, extension, contentType);
+        }
+
         private (string Path, string Id) AddPictureRelationship(string extension, string contentType, XNamespace r)
         {
             var slash = _documentPath.LastIndexOf('/');
             var directory = _documentPath[..(slash + 1)];
-            var relationshipsPath = directory + "_rels/" + _documentPath[(slash + 1)..] + ".rels";
-            var relationships = _zip.Contains(relationshipsPath)
-                ? PackageOperation(() => ReadXml(relationshipsPath, Relationships + "Relationships"), _packageError)
-                : new XDocument(new XElement(Relationships + "Relationships"));
+            var relationshipsPath = MainRelationshipsPath;
+            var relationships = MainRelationships;
             var ids = relationships.Root!.Elements(Relationships + "Relationship")
                 .Select(element => (string?)element.Attribute("Id")).ToHashSet(StringComparer.Ordinal);
-            // An unused relationship ID must also stay clear of unresolved references in document markup.
-            foreach (var attribute in _document.Descendants().Attributes().Where(attribute => attribute.Name.Namespace == r))
-                ids.Add(attribute.Value);
-            var id = "rIdBrowserPicture";
+            const string idPrefix = "rIdBrowserPicture";
+            // Legacy markup can refer to an image through attributes outside the relationship namespace.
+            foreach (var attribute in _document.Descendants().Attributes())
+                if (!attribute.IsNamespaceDeclaration && attribute.Value.Trim().StartsWith(idPrefix, StringComparison.Ordinal))
+                    ids.Add(attribute.Value.Trim());
+            var id = idPrefix;
             for (var suffix = 1; ids.Contains(id); suffix++)
-                id = "rIdBrowserPicture" + suffix.ToString(CultureInfo.InvariantCulture);
+                id = idPrefix + suffix.ToString(CultureInfo.InvariantCulture);
 
             var overrides = _types.Root!.Elements(ContentTypes + "Override")
                 .Select(element => (string?)element.Attribute("PartName")).ToHashSet(StringComparer.OrdinalIgnoreCase);

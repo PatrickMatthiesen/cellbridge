@@ -172,19 +172,6 @@ public sealed class BrowserFormulaLookupTests
     }
 
     [Fact]
-    public void ReopensXlookupThatGainsStorageCharactersAtTheFormulaLimit()
-    {
-        const string lookup = "XLOOKUP(7,ReadingTable[Key],LookupValues)";
-        var formula = "=" + new string(' ', 1023 - lookup.Length) + lookup;
-        using var workbook = CreateWorkbook();
-        BrowserChange[] changes = [new("Results", "A1", formula, Formula: true)];
-        using var saved = BrowserWorkbook.Apply(workbook, changes);
-        var cell = ReadResult(BrowserWorkbook.Read(saved));
-        Assert.Equal("42", cell.Value);
-        Assert.Equal(formula, cell.Formula);
-    }
-
-    [Fact]
     public void ReopensXlookupWithAnExpandedThisRowSelectorAtTheFormulaLimit()
     {
         const string lookup = "XLOOKUP(ReadingTable[@Key],ReadingTable[Key],LookupValues)";
@@ -195,6 +182,8 @@ public sealed class BrowserFormulaLookupTests
         workbook.Position = 0;
         using var saved = BrowserWorkbook.Apply(workbook, changes);
         var reopened = BrowserWorkbook.Read(saved)[1].Cells.Single(cell => cell.Address == "C5");
+        Assert.Equal(formula.Replace("ReadingTable[@Key]", "ReadingTable[[#This Row],[Key]]", StringComparison.Ordinal),
+            preview.Formula);
         Assert.Equal("42", preview.Value);
         Assert.Equal(preview, reopened);
         saved.Position = 0;

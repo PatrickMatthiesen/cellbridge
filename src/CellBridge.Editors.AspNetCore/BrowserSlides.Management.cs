@@ -20,7 +20,7 @@ internal static partial class BrowserSlides
             {
                 if (sections is { OnlySlideList: null })
                     throw new InvalidDataException("Choose a section in PowerPoint before inserting the first slide.");
-                AppendSlide();
+                AppendSlide(edit.Type);
                 sections?.OnlySlideList?.Add(SectionSlideReference(_slides[0].Id));
                 return;
             }
@@ -43,7 +43,7 @@ internal static partial class BrowserSlides
                 case "slideInsert":
                 case "slideDuplicate":
                     if (edit.Kind == "slideInsert")
-                        AppendSlide();
+                        AppendSlide(edit.Type, _slides[edit.Slide].Layout);
                     else
                         DuplicateSlide(_slides[edit.Slide]);
                     sectionReference?.AddAfterSelf(SectionSlideReference(_slides[^1].Id));
@@ -118,7 +118,8 @@ internal static partial class BrowserSlides
                 AddContentType(notesPath, PowerPointContentType + "notesSlide+xml");
             }
 
-            CopySlideRelationships(source.Path, path, destinations);
+            var charts = CopySlideCharts(source);
+            CopySlideRelationships(source.Path, path, destinations, charts);
             var root = CopySlideXml(source.Path);
             var creationIds = root.Element(P + "cSld")?.Element(P + "extLst")?.Descendants(Presentation2010 + "creationId");
             if (creationIds is not null)
@@ -141,7 +142,8 @@ internal static partial class BrowserSlides
             RegisterSlide(path, root, source.Layout, source.Part);
         }
 
-        private void CopySlideRelationships(string source, string destination, Dictionary<string, string> destinations)
+        private void CopySlideRelationships(string source, string destination, Dictionary<string, string> destinations,
+            Dictionary<string, string>? charts = null)
         {
             var relationships = CopySlideXml(RelationshipsPath(source));
             var relationshipPrefix = R.NamespaceName + "/";
@@ -150,6 +152,14 @@ internal static partial class BrowserSlides
                 var type = (string?)relationship.Attribute("Type");
                 var kind = type?.StartsWith(relationshipPrefix, StringComparison.Ordinal) == true
                     ? type[relationshipPrefix.Length..] : null;
+                if (kind == "chart")
+                {
+                    if (charts is null || IsExternalSlideRelationship(relationship) ||
+                        !charts.TryGetValue(SlidePartPath(ResolveSlideRelationship(source, relationship)), out var chart))
+                        throw InvalidChartData();
+                    relationship.SetAttributeValue("Target", SlidePartUri(destination).MakeRelativeUri(SlidePartUri(chart)).OriginalString);
+                    continue;
+                }
                 if (kind is not ("slideLayout" or "notesMaster" or "notesSlide" or "slide" or "image" or "hyperlink" or "audio" or "video") &&
                     type != "http://schemas.microsoft.com/office/2007/relationships/media")
                     throw new InvalidDataException("Duplicate slides with comments or embedded objects in PowerPoint.");

@@ -14,7 +14,7 @@ internal sealed record BrowserReviewAction(string Kind, [property: JsonRequired]
     string[]? ReplacementParagraphs = null);
 
 internal sealed record BrowserWordView(BrowserParagraph[] Paragraphs, BrowserRevision[] Revisions, BrowserComment[] Comments,
-    bool ReadOnly, bool TrackChanges, WordLayout Layout);
+    bool ReadOnly, bool TrackChanges, WordLayout Layout, bool CanEditPageSetup);
 
 internal static partial class BrowserWord
 {
@@ -26,7 +26,7 @@ internal static partial class BrowserWord
                 item.Author, item.Date, item.Start, item.Length, item.CanReview)),
             Array.ConvertAll(view.Comments, item => new BrowserComment(item.Id, item.Source, item.ParentId, item.Text,
                 item.Author, item.Date, item.Resolved, item.Start, item.Length, item.CanReview)),
-            view.ReadOnly, view.TrackChanges, view.Layout);
+            view.ReadOnly, view.TrackChanges, view.Layout, view.CanEditPageSetup);
     }
 
     internal static MemoryStream Review(Stream input, BrowserReviewAction action, string author) =>

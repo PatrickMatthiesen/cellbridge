@@ -41,22 +41,6 @@ public sealed class DocumentRequestResolverTests
     }
 
     [Fact]
-    public void ResourceIdWinsOverDriftedUrl()
-    {
-        var store = new DocumentStore();
-        var document = store.Put("/shared/original.docx", [1]);
-
-        var resolved = DocumentRequestResolver.Resolve(store, new FssHttpRequest
-        {
-            Url = "/shared/drifted%20name.docx",
-            UseResourceId = true,
-            ResourceId = document.TransitionId.ToString("D"),
-        });
-
-        Assert.Same(document, resolved);
-    }
-
-    [Fact]
     public void ExplicitInvalidResourceIdNeverFallsBackAndPathLookupRemainsAvailable()
     {
         var store = new DocumentStore();
@@ -90,7 +74,7 @@ public sealed class DocumentRequestResolverTests
     }
 
     [Fact]
-    public void ResourceIdResolutionPreservesLockOwnership()
+    public void ResourceIdWinsOverDriftedUrlAndPreservesLockOwnership()
     {
         var store = new DocumentStore();
         var document = store.Put("/shared/original.docx", [1]);
@@ -110,7 +94,7 @@ public sealed class DocumentRequestResolverTests
 
         var resolved = DocumentRequestResolver.Resolve(store, new FssHttpRequest
         {
-            Url = "/shared/old-encoded-name.docx",
+            Url = "/shared/drifted%20name.docx",
             UseResourceId = true,
             ResourceId = document.TransitionId.ToString("D"),
         });

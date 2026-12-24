@@ -1,12 +1,19 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json.Serialization;
 using System.Xml.Linq;
 
 namespace CellBridge.Editors.AspNetCore;
 
 internal sealed record BrowserSlideMatrix(double A, double B, double C, double D);
-internal sealed record BrowserSlideGradient(double Angle, bool Scaled, BrowserSlideGradientStop[] Stops);
-internal sealed record BrowserSlideGradientStop(double Offset, string Color);
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+[JsonNumberHandling(JsonNumberHandling.Strict)]
+internal sealed record BrowserSlideGradient([property: JsonRequired] double Angle, [property: JsonRequired] bool Scaled,
+    [property: JsonRequired] BrowserSlideGradientStop[] Stops);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+[JsonNumberHandling(JsonNumberHandling.Strict)]
+internal sealed record BrowserSlideGradientStop([property: JsonRequired] double Offset, [property: JsonRequired] string Color);
 internal sealed record BrowserSlidePath(string Data, bool Fill, bool Stroke);
 
 internal static partial class BrowserSlides
@@ -21,7 +28,7 @@ internal static partial class BrowserSlides
         private int _remainingArtwork;
 
         private sealed record GroupFrame(ArtworkTransform Transform, uint[] Path, bool Locked,
-            bool MoveLocked, bool ResizeLocked);
+            bool MoveLocked, bool ResizeLocked, bool AllowsDrawingEdits);
 
         private readonly record struct ArtworkTransform(BrowserSlideMatrix Matrix, double X, double Y)
         {
@@ -49,11 +56,17 @@ internal static partial class BrowserSlides
                 return null;
 
             var locks = OnlyElement(drawing, A + "grpSpLocks");
-            var locked = parent?.Locked == true || locks is null && drawing.Element(A + "grpSpLocks") is not null ||
+            var ambiguousLocks = locks is null && drawing.Element(A + "grpSpLocks") is not null;
+            var locked = parent?.Locked == true || ambiguousLocks ||
                 HasObjectLock(locks, "noSelect") || HasObjectLock(locks, "noDrilldown");
+            var properties = OnlyElement(group, P + "grpSpPr")!;
+            var allowsDrawingEdits = parent?.AllowsDrawingEdits != false && !ambiguousLocks && !HasActiveObjectLocks(locks) &&
+                properties.Element(A + "effectLst")?.HasElements != true && properties.Element(A + "effectDag") is null &&
+                properties.Element(A + "scene3d") is null && properties.Element(A + "extLst")?.HasElements != true;
             return new GroupFrame(transform, [.. (parent?.Path ?? []), id], locked,
                 parent?.MoveLocked == true || HasObjectLock(locks, "noMove"),
-                parent?.ResizeLocked == true || HasObjectLock(locks, "noResize") || HasObjectLock(locks, "noChangeAspect"));
+                parent?.ResizeLocked == true || HasObjectLock(locks, "noResize") || HasObjectLock(locks, "noChangeAspect"),
+                allowsDrawingEdits);
         }
 
         private bool TryReadGroupParent(Slide slide, XElement shape, out GroupFrame? parent)
@@ -121,6 +134,17 @@ internal static partial class BrowserSlides
             return Math.Abs(transform.X) + Math.Abs(a * width) + Math.Abs(c * height) <= limit &&
                 Math.Abs(transform.Y) + Math.Abs(b * width) + Math.Abs(d * height) <= limit &&
                 Math.Abs(a) + Math.Abs(b) + Math.Abs(c) + Math.Abs(d) <= 1024;
+        }
+
+        private bool WithinGroupedFlipBounds(ArtworkTransform world, Bounds bounds)
+        {
+            // Both axes reflect around the same center. Bound the largest origin offset across all four orientations.
+            var (a, b, c, d) = world.Matrix;
+            var x = Math.Abs(world.X + (a * bounds.Width + c * bounds.Height) / 2) +
+                (Math.Abs(a * bounds.Width) + Math.Abs(c * bounds.Height)) / 2;
+            var y = Math.Abs(world.Y + (b * bounds.Width + d * bounds.Height) / 2) +
+                (Math.Abs(b * bounds.Width) + Math.Abs(d * bounds.Height)) / 2;
+            return WithinArtworkBounds(world with { X = x, Y = y }, bounds.Width, bounds.Height);
         }
 
         private (string? Color, BrowserSlideGradient? Gradient) ReadPaint(

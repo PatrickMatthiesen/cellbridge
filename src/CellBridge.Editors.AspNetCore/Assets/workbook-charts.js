@@ -23,8 +23,14 @@
         return typeof value === 'string' && /^#[\da-f]{6}$/i.test(value) ? value : fallback;
     }
 
-    function label(value, format) {
-        const simple = /^(0(?:\.(0{1,4}))?)(%|"([^"]{1,12})")?$/.exec(format ?? '');
+    function simpleFormat(format) {
+        return typeof format === 'string' && format.length <= 20
+            ? /^(0(?:\.(0{1,4}))?)(%|"([^"]{1,12})")?$/.exec(format) : null;
+    }
+
+    function label(value, format, { dataFormat, precise = false } = {}) {
+        const simple = simpleFormat(dataFormat) ?? simpleFormat(format);
+        if (!simple && precise) return String(value);
         if (!simple)
             return Math.abs(value) >= 1e9 || value !== 0 && Math.abs(value) < 1e-4
                 ? value.toExponential(2) : numericLabel.format(value);
@@ -101,12 +107,47 @@
         });
     }
 
+    function drawValueLabels(svgRoot, area, candidates, occupied, background) {
+        const stroke = color(background, '#ffffff');
+        for (const { series, point, x, y, below } of candidates) {
+            const { format, excludedPoints } = series.valueLabels;
+            if (excludedPoints != null && !Array.isArray(excludedPoints)) continue;
+            if (excludedPoints?.includes(point)) continue;
+            const content = label(series.values[point], null, {
+                dataFormat: format ?? series.dataFormat, precise: true
+            });
+            // Use a conservative width estimate since the SVG can still be detached.
+            const fontSize = 9;
+            const halfWidth = (content.length * fontSize + 2) / 2;
+            if (area.right - area.left < 2 * halfWidth) continue;
+            const center = Math.max(area.left + halfWidth, Math.min(area.right - halfWidth, x));
+            const baseline = y + (below ? 15 : -6);
+            const bounds = {
+                left: center - halfWidth, right: center + halfWidth, top: baseline - 10, bottom: baseline + 2
+            };
+            if (bounds.top < area.top || bounds.bottom > area.bottom || occupied.some(box =>
+                bounds.left < box.right && bounds.right > box.left && bounds.top < box.bottom && bounds.bottom > box.top))
+                continue;
+            text(svgRoot, center, baseline, content, 'middle', {
+                class: 'chart-value-label', 'font-size': fontSize, stroke, 'stroke-width': 2,
+                'stroke-linejoin': 'round', 'paint-order': 'stroke fill'
+            });
+            occupied.push(bounds);
+        }
+    }
+
     function drawLine(svgRoot, chart, area, scale) {
         const { left, right, top, bottom } = area;
         const count = chart.labels.length;
-        const step = (right - left) / Math.max(1, count - 1);
-        const x = index => count === 1 ? (left + right) / 2 : left + step * (chart.reverseCategories ? count - 1 - index : index);
+        const between = chart.categoriesBetweenTicks === true;
+        const step = (right - left) / Math.max(1, between ? count : count - 1);
+        const inset = between ? 0.5 : 0;
+        const x = index => count === 1 ? (left + right) / 2 :
+            left + step * ((chart.reverseCategories ? count - 1 - index : index) + inset);
         const y = value => bottom - scale(value) * (bottom - top);
+        const showValueLabels = chart.series.some(series => series.valueLabels);
+        const candidates = [];
+        const occupied = [];
         const labelStep = Math.max(1, Math.ceil(38 / step));
         chart.labels.forEach((category, index) => {
             if (index % labelStep === 0)
@@ -129,11 +170,20 @@
                 'stroke-linejoin': 'round', 'stroke-dasharray': series.dashed ? '5 4' : 'none'
             });
             series.values.forEach((value, point) => {
-                if (Number.isFinite(value) && (series.markers ||
-                    !Number.isFinite(series.values[point - 1]) && !Number.isFinite(series.values[point + 1])))
-                    svg(svgRoot, 'circle', { cx: x(point), cy: y(value), r: 3, fill: stroke });
+                if (!Number.isFinite(value)) return;
+                const cx = x(point);
+                const cy = y(value);
+                if (series.markers || !Number.isFinite(series.values[point - 1]) && !Number.isFinite(series.values[point + 1])) {
+                    svg(svgRoot, 'circle', { cx, cy, r: 3, fill: stroke });
+                    if (showValueLabels)
+                        occupied.push({ left: cx - 4, right: cx + 4, top: cy - 4, bottom: cy + 4 });
+                }
+                const position = series.valueLabels?.position;
+                if (position === 'b' || position === 't')
+                    candidates.push({ series, point, x: cx, y: cy, below: position === 'b' });
             });
         });
+        drawValueLabels(svgRoot, area, candidates, occupied, chart.background);
     }
 
     function drawBars(svgRoot, chart, area, scale) {
@@ -170,24 +220,35 @@
         const y = value => bottom - scale(value) * (bottom - top);
         const baseline = y(0);
         const description = [];
+        const showValueLabels = chart.series.some(series => series.valueLabels);
+        const candidates = [];
+        const occupied = [];
         chart.labels.forEach((category, index) => {
             const x = left + groupWidth * (chart.reverseCategories ? count - 1 - index : index);
             if (index % labelStep === 0)
                 text(svgRoot, x + groupWidth / 2, bottom + 14,
-                    shortLabel(category, Math.min(90, groupWidth * labelStep)), 'middle');
+                    shortLabel(category, groupWidth * labelStep - 8), 'middle');
             chart.series.forEach((series, seriesIndex) => {
                 const value = series.values[index];
                 if (!Number.isFinite(value)) return;
                 const end = y(value);
+                const left = x + groupWidth * 0.15 + seriesIndex * columnWidth;
+                const top = Math.min(baseline, end);
+                const bottom = Math.max(baseline, end);
                 const bar = svg(svgRoot, 'rect', {
-                    x: x + groupWidth * 0.15 + seriesIndex * columnWidth, y: Math.min(baseline, end),
-                    width: columnWidth, height: Math.abs(end - baseline), fill: seriesColor(series, seriesIndex)
+                    x: left, y: top, width: columnWidth, height: bottom - top, fill: seriesColor(series, seriesIndex)
                 });
-                const pointLabel = series.name + ', ' + category + ': ' + label(value, chart.format);
+                if (showValueLabels && bottom > top)
+                    occupied.push({ left, right: left + columnWidth, top, bottom });
+                if (series.valueLabels?.position === 'outEnd')
+                    candidates.push({ series, point: index, x: left + columnWidth / 2, y: end, below: value < 0 });
+                const pointLabel = series.name + ', ' + category + ': ' +
+                    label(value, chart.format, { dataFormat: series.dataFormat });
                 svg(bar, 'title', {}, pointLabel);
                 description.push(pointLabel);
             });
         });
+        drawValueLabels(svgRoot, area, candidates, occupied, chart.background);
         svg(svgRoot, 'desc', {}, description.join('; '));
     }
 
@@ -223,8 +284,9 @@
         let fraction = 0;
         const point = angle => (cx + radius * Math.sin(angle)) + ' ' + (cy - radius * Math.cos(angle));
 
+        const pointLabel = (name, value) => name + ': ' + label(value, chart.format, { dataFormat: series.dataFormat });
         svg(svgRoot, 'desc', {}, (hasNegative ? note + '. ' : '') + entries.map(({ name, value }) =>
-            name + ': ' + label(value, chart.format)).join('; '));
+            pointLabel(name, value)).join('; '));
         for (const { name, value, fill } of slices) {
             const part = Math.abs(value) / max / total;
             const next = fraction + part;
@@ -235,7 +297,7 @@
                     d: 'M' + cx + ' ' + cy + 'L' + point(fraction * fullTurn) + 'A' + radius + ' ' + radius +
                         ' 0 ' + (part > 0.5 ? 1 : 0) + ' 1 ' + point(next * fullTurn) + 'Z', fill
                 });
-            svg(slice, 'title', {}, name + ': ' + label(value, chart.format));
+            svg(slice, 'title', {}, pointLabel(name, value));
             fraction = next;
         }
 
@@ -255,18 +317,45 @@
         });
     }
 
-    function chartGraphic(container, chart, width, height, stale) {
-        const isBar = chart.kind === 'bar';
+    function validChart(chart) {
+        // Match the projection limits in BrowserWorkbookCharts.
+        const validLabel = value => typeof value === 'string' && value.length <= 120;
+        const validNumber = value => value == null || Number.isFinite(value) && Math.abs(value) <= 1e100;
+        return chartTypes.has(chart?.kind) &&
+            (chart.title == null || validLabel(chart.title)) && (chart.format == null || validLabel(chart.format)) &&
+            [chart.minimum, chart.maximum, chart.majorUnit].every(validNumber) &&
+            Array.isArray(chart.labels) && chart.labels.length > 0 && chart.labels.length <= 128 &&
+            chart.labels.every(validLabel) &&
+            Array.isArray(chart.series) && chart.series.length > 0 && chart.series.length <= (chart.kind === 'pie' ? 1 : 6) &&
+            chart.series.every(series => validLabel(series?.name) && Array.isArray(series.values) &&
+                series.values.length <= chart.labels.length && series.values.every(validNumber));
+    }
+
+    function updateStatus(graphic, chart, stale, savedLabel) {
         const chartName = chart.title || chart.series.map(series => series.name).join(', ');
         const type = chartTypes.get(chart.kind);
         const status = stale
             ? chart.usesSavedData ? 'Saved data. Update pending' : 'Chart update pending'
-            : chart.usesSavedData ? savedData : '';
+            : savedLabel ?? (chart.usesSavedData ? savedData : '');
+        graphic.setAttribute('aria-label', [chartName, type, status].filter(Boolean).join('. ') + '.');
+        const label = graphic.querySelector('.chart-status');
+        if (label) label.textContent = status;
+    }
+
+    function chartGraphic(container, chart, width, height, { stale = false, frame = false, savedLabel, drawStatus = true } = {}) {
+        if (!(width >= 132 && height >= 100 && Number.isFinite(width) && Number.isFinite(height)) || !validChart(chart))
+            return;
+        const isBar = chart.kind === 'bar';
         const graphic = svg(container, 'svg', {
-            width: '100%', height: '100%', viewBox: '0 0 ' + width + ' ' + height, role: 'img',
-            'aria-label': [chartName, type, status].filter(Boolean).join('. ') + '.',
+            class: 'chart-graphic', width: '100%', height: '100%', viewBox: '0 0 ' + width + ' ' + height, role: 'img',
             fill: color(chart.textColor, '#475b59'), 'font-family': 'system-ui, sans-serif', 'font-size': 10
         });
+        if (frame) {
+            svg(graphic, 'rect', {
+                x: 0.5, y: 0.5, width: width - 1, height: height - 1,
+                fill: color(chart.background, '#ffffff'), stroke: color(chart.border, '#c5d5cf')
+            });
+        }
 
         const top = chart.title ? 25 : 14;
         if (chart.title)
@@ -276,8 +365,10 @@
         } else {
             drawCartesian(graphic, chart, width, height, top, isBar);
         }
-        if (status)
-            text(graphic, width - 7, height - 5, status, 'end', { 'font-size': 9 });
+        if (drawStatus)
+            text(graphic, width - 7, height - 5, '', 'end', { class: 'chart-status', 'font-size': 9 });
+        updateStatus(graphic, chart, stale, savedLabel);
+        return graphic;
     }
 
     function drawCartesian(graphic, chart, width, height, top, isBar) {
@@ -328,19 +419,17 @@
         };
     }
 
-    function render(charts, columnOffsets, rowOffsets, zoom, { stale = false } = {}) {
+    function render(charts, columnOffsets, rowOffsets, zoom, { stale = false, actions } = {}) {
         const fragment = document.createDocumentFragment();
         const scale = zoom / 100;
         if (!(scale > 0 && Number.isFinite(scale))) return fragment;
 
-        for (const chart of charts ?? []) {
-            if (!chartTypes.has(chart?.kind) || !chart.series?.length || !chart.labels?.length) continue;
+        for (const [index, chart] of (charts ?? []).entries()) {
+            if (!chart?.start || !chart.end) continue;
             const start = position(chart.start, columnOffsets, rowOffsets, scale);
             const end = position(chart.end, columnOffsets, rowOffsets, scale);
             const width = (end.x - start.x) / scale;
             const height = (end.y - start.y) / scale;
-            if (!(width >= 132 && height >= 100 && Number.isFinite(width) && Number.isFinite(height)))
-                continue;
 
             const element = document.createElement('div');
             element.className = 'workbook-chart';
@@ -349,11 +438,15 @@
                 left: start.x + 'px', top: start.y + 'px', width: end.x - start.x + 'px', height: end.y - start.y + 'px',
                 background: color(chart.background, '#ffffff'), border: '1px solid ' + color(chart.border, '#c5d5cf')
             });
-            chartGraphic(element, chart, width, height, stale);
+            if (!chartGraphic(element, chart, width, height, { stale })) continue;
+            actions?.(element, chart, index);
             fragment.append(element);
         }
         return fragment;
     }
 
-    window.CellBridgeWorkbookCharts = { render };
+    window.CellBridgeWorkbookCharts = {
+        render, chartGraphic, updateStatus, seriesColor,
+        formatDataValue: (value, format, dataFormat) => label(value, format, { dataFormat, precise: true })
+    };
 })();

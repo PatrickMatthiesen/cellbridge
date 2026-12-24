@@ -67,7 +67,7 @@ function openSession(t, {
         },
         visibilityState: 'visible',
     });
-    script.runInNewContext({ document, window, URL });
+    script.runInNewContext({ document, window, URL, Event });
 
     let value = 'original';
     let persisted = value;
@@ -85,6 +85,7 @@ function openSession(t, {
         flush: session.flush,
         post: session.post,
         isSaveUnavailable: session.isSaveUnavailable,
+        get saveBlock() { return session.saveBlock; },
         get recoveryMessage() { return session.recoveryMessage; },
         connection(connected) {
             window.navigator.onLine = connected;
@@ -140,9 +141,15 @@ test('autosave debounces edits and cancels when undo restores the saved version'
 
 test('going offline before dispatch defers autosave and stops Save and Back until reconnect', async t => {
     const session = openSession(t);
+    const blocks = [];
+    session.document.addEventListener('editorsaveavailabilitychange', () => blocks.push(session.saveBlock));
+    assert.equal(session.saveBlock, '');
     session.edit('before disconnect');
     session.hide();
     session.connection(false);
+    session.connection(false);
+    assert.match(session.saveBlock, /offline/i);
+    assert.deepEqual(blocks, [session.saveBlock]);
     await session.advance(1500);
     assert.deepEqual(session.saved, []);
 
@@ -157,6 +164,8 @@ test('going offline before dispatch defers autosave and stops Save and Back unti
     assert.equal(session.warnsBeforeUnload(), true);
 
     session.connection(true);
+    assert.equal(session.saveBlock, '');
+    assert.deepEqual(blocks, [blocks[0], '']);
     await session.advance(1499);
     assert.deepEqual(session.saved, []);
     await session.advance(1);
@@ -299,14 +308,17 @@ test('composition suspends autosave and restarts the debounce on compositionend'
     const session = openSession(t);
     session.edit('precomposition');
     session.document.dispatchEvent(new Event('compositionstart'));
+    await session.advance(1500);
+    assert.deepEqual(session.saved, []);
     session.edit('composing');
     session.hide();
-    await session.advance(3000);
+    await session.advance(1500);
     assert.deepEqual(session.saved, []);
     session.document.dispatchEvent(new Event('compositionend'));
-    session.edit('composed');
-    await session.advance(1500);
-    assert.deepEqual(session.saved, [{ automatic: true, value: 'composed' }]);
+    await session.advance(1499);
+    assert.deepEqual(session.saved, []);
+    await session.advance(1);
+    assert.deepEqual(session.saved, [{ automatic: true, value: 'composing' }]);
 });
 
 test('Back checks the active draft and traverses proven opener history after it saves', async t => {
@@ -382,6 +394,8 @@ test('Back stays on the page when its own save throws or leaves the editor dirty
 test('uncertain POST outcomes block queued autosaves, manual saves, and Back', async t => {
     const failures = [
         ['missing response', new TypeError('Network error')],
+        ['opaque redirect', Object.assign(new Error('Redirected'), { status: 0 })],
+        ['HTTP 307 redirect', Object.assign(new Error('Redirected'), { status: 307 })],
         ['request timeout', Object.assign(new Error('Request Timeout'), { status: 408 })],
         ['service unavailable', Object.assign(new Error('Unavailable'), { status: 503 })],
         ['invalid success body', Object.assign(new Error('Invalid response'), { status: 200 })],

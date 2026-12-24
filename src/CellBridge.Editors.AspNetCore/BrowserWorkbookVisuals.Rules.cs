@@ -18,7 +18,7 @@ internal static partial class BrowserWorkbookVisuals
         var priority = 0;
         foreach (var existing in sheet.Descendants().Where(node => node.LocalName == "cfRule"))
         {
-            var raw = existing.GetAttributes().FirstOrDefault(attribute => attribute.LocalName == "priority" && attribute.NamespaceUri == "").Value;
+            var raw = RulePriorityAttribute(existing);
             if (raw is null)
                 continue;
             if (!int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var value) || value <= 0 || value == int.MaxValue)
@@ -26,10 +26,7 @@ internal static partial class BrowserWorkbookVisuals
             priority = Math.Max(priority, value);
         }
 
-        var color = edit.Color;
-        if (color is not null && (color.Length != 7 || color[0] != '#' || !color[1..].All(Uri.IsHexDigit)))
-            throw new InvalidDataException("Expected a conditional formatting color of the form #RRGGBB.");
-        var rgb = color is null ? null : "FF" + color[1..].ToUpperInvariant();
+        var rgb = edit.Color is { } color ? RuleRgb(color) : null;
         var rule = new S.ConditionalFormattingRule { Priority = priority + 1 };
         switch (edit.Type)
         {
@@ -45,7 +42,7 @@ internal static partial class BrowserWorkbookVisuals
                 if (edit.Value is not { } threshold || !double.IsFinite(threshold) || rgb is null)
                     throw new InvalidDataException("A comparison needs a finite threshold and a fill color.");
                 rule.Append(new S.Formula(NumberText(threshold)));
-                rule.FormatId = AddDifferentialFill(book, rgb);
+                rule.FormatId = AddDifferentialFormat(book, new S.DifferentialFormat(DifferentialFill(rgb)));
                 break;
             case "colorScale":
                 CheckVisualRuleArea(groups, range, S.ConditionalFormatValues.ColorScale, BrowserConditionalFormatting.MaxColorScaleCells);
@@ -77,21 +74,34 @@ internal static partial class BrowserWorkbookVisuals
     }
 
     private static void CheckVisualRuleArea(S.ConditionalFormatting[] groups, CellRange pending,
-        S.ConditionalFormatValues type, int limit)
+        S.ConditionalFormatValues type, int limit, S.ConditionalFormattingRule? replacing = null)
     {
         var area = Area(pending);
+        var typeName = new EnumValue<S.ConditionalFormatValues>(type).InnerText;
         foreach (var group in groups)
         {
             if (ParseGridRange(group.SequenceOfReferences?.InnerText) is { } range)
-                area += Area(range) * group.Elements<S.ConditionalFormattingRule>().Count(rule => rule.Type?.Value == type);
+                area += Area(range) * group.Elements<S.ConditionalFormattingRule>().Count(rule =>
+                    rule != replacing && rule.Type?.InnerText == typeName);
         }
         if (area > limit)
-            throw new InvalidDataException("This rule would exceed the browser's conditional formatting cell limit.");
+            throw BrowserWorkbook.InputError("This rule would exceed the browser's conditional formatting cell limit.");
 
         static int Area(CellRange range) => (range.End.Row - range.Start.Row + 1) * (range.End.Column - range.Start.Column + 1);
     }
 
-    private static uint AddDifferentialFill(WorkbookPart book, string rgb)
+    private static string RuleRgb(string? color) =>
+        color is { Length: 7 } && color[0] == '#' && color[1..].All(Uri.IsHexDigit)
+            ? "FF" + color[1..].ToUpperInvariant()
+            : throw BrowserWorkbook.InputError("Expected a conditional formatting color of the form #RRGGBB.");
+
+    private static S.Fill DifferentialFill(string rgb) => new(new S.PatternFill(
+        new S.ForegroundColor { Rgb = rgb }, new S.BackgroundColor { Rgb = rgb }) { PatternType = S.PatternValues.Solid });
+
+    private static string? RulePriorityAttribute(OpenXmlElement rule) =>
+        rule.GetAttributes().FirstOrDefault(attribute => attribute.LocalName == "priority" && attribute.NamespaceUri == "").Value;
+
+    private static uint AddDifferentialFormat(WorkbookPart book, S.DifferentialFormat format)
     {
         var part = book.WorkbookStylesPart;
         if (part is null)
@@ -106,8 +116,9 @@ internal static partial class BrowserWorkbookVisuals
             formats = new S.DifferentialFormats();
             stylesheet.AddChild(formats);
         }
-        var format = new S.DifferentialFormat(new S.Fill(new S.PatternFill(
-            new S.ForegroundColor { Rgb = rgb }, new S.BackgroundColor { Rgb = rgb }) { PatternType = S.PatternValues.Solid }));
+        if (stylesheet.Elements<S.DifferentialFormats>().Skip(1).Any() ||
+            formats.ChildElements.Any(child => child is not S.DifferentialFormat))
+            throw BrowserWorkbook.InputError("This workbook has an unsupported conditional formatting style list.");
         var index = 0u;
         foreach (var existing in formats.Elements<S.DifferentialFormat>())
         {
@@ -118,7 +129,7 @@ internal static partial class BrowserWorkbookVisuals
             index++;
         }
         if (index >= BrowserConditionalFormatting.MaxDifferentialFormats)
-            throw new InvalidDataException("This workbook has reached the conditional formatting style limit.");
+            throw BrowserWorkbook.InputError("This workbook has reached the conditional formatting style limit.");
         formats.Append(format);
         formats.Count = index + 1;
         return index;

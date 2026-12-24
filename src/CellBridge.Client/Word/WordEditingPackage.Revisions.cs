@@ -186,6 +186,10 @@ internal static partial class WordEditingPackage
             var block = _blocks[source];
             if (action.Kind == "suggest")
             {
+                if (block.Element(W("hyperlink")) is not null)
+                    throw new InvalidDataException("Use Word to suggest changes in paragraphs containing hyperlinks.");
+                if (block.Elements(W("bookmarkStart")).Any(marker => (string?)marker.Attribute(W("name")) != "_GoBack"))
+                    throw new InvalidDataException("Edit bookmarked headings directly or use Word to suggest changes.");
                 if (action.Text is null || ReadParagraph(source, block) is not { } paragraph)
                     throw new InvalidDataException("Only editable paragraphs can receive a text suggestion.");
                 var revision = CreateRevisionWriter(author);

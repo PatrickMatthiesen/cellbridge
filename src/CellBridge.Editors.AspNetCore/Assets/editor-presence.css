@@ -93,6 +93,10 @@
     overflow-wrap: anywhere;
 }
 
+.editor-sync-banner {
+    display: contents;
+}
+
 .editor-sync-status {
     flex: none;
     margin: 0;
@@ -106,7 +110,158 @@
     background: #f2f6fb;
 }
 
+.editor-recovery-action:not([hidden]) {
+    flex: none;
+    padding: 5px var(--side, 8px);
+    background: #f2f6fb;
+}
+
+.editor-sync-banner:has(> [data-save-blocked]) {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px 12px;
+    padding: 6px var(--editor-gutter, 12px);
+    border-inline-start: 4px solid #b12223;
+    background: #fff0ef;
+    color: #861c1c;
+}
+
+.editor-sync-banner > .editor-sync-status[data-save-blocked] {
+    flex: 1 1 32rem;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+[data-save-blocked] + .editor-recovery-action:not([hidden]) {
+    padding: 0;
+    background: transparent;
+}
+
+[data-save-blocked] + .editor-recovery-action button {
+    border-color: currentColor;
+    color: inherit;
+}
+
+.editor-sync-banner .editor-reopen {
+    color: inherit;
+    padding-block: 6px;
+    font-weight: 600;
+    text-underline-offset: 3px;
+}
+
+.editor-sync-banner:has(> [data-save-attempt]) {
+    outline: 2px solid currentColor;
+    outline-offset: -2px;
+    background: #ffdfdc;
+}
+
+.presenting .editor-sync-banner { display: none; }
+
+:is(button[aria-controls="editor-recovery"], .editor-recovery-buttons button) {
+    padding-inline: 10px;
+    border-color: var(--muted);
+    background: #fff;
+    font-weight: 600;
+}
+
+:is(button[aria-controls="editor-recovery"], .editor-recovery-buttons button):hover:enabled {
+    border-color: var(--editor-accent);
+    background: var(--hover);
+}
+
+:is(button[aria-controls="editor-recovery"], .editor-recovery-buttons button):focus-visible {
+    outline: 2px solid var(--editor-accent);
+    outline-offset: 2px;
+}
+
+.editor-recovery {
+    box-sizing: border-box;
+    width: min(760px, calc(100% - 24px));
+    max-height: calc(100% - 24px);
+    padding: 16px;
+    border: 1px solid #ccd7e4;
+    border-radius: 8px;
+    background: #fff;
+    color: #233850;
+}
+
+.editor-recovery::backdrop { background: #192b4659; }
+.editor-recovery h2 { margin: 0 0 12px; font-size: 16px; }
+#editor-recovery-description { margin-block: 0 12px; }
+
+.editor-recovery-comparison {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+    gap: 12px;
+}
+
+.editor-recovery-comparison label:not([hidden]) {
+    display: grid;
+    align-content: space-between;
+    gap: 5px;
+    font-weight: 600;
+}
+
+.editor-recovery textarea {
+    box-sizing: border-box;
+    grid-area: auto;
+    width: 100%;
+    min-width: 0;
+    height: clamp(8rem, 26dvh, 15rem);
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    border: 1px solid #bbc9d8;
+    border-radius: 5px;
+    padding: 8px;
+    resize: vertical;
+    font: 13px/1.45 monospace;
+}
+.editor-recovery textarea:focus-visible { outline: 2px solid var(--editor-accent); outline-offset: 1px; }
+
+.editor-recovery-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 12px;
+}
+
+.editor-recovery-buttons button[data-download] {
+    border-color: transparent;
+    background: var(--editor-accent);
+    color: #fff;
+}
+
+.editor-recovery-buttons button[data-download]:hover:enabled {
+    border-color: transparent;
+    background: color-mix(in srgb, var(--editor-accent), black 16%);
+}
+
+.editor-recovery [role="status"] { margin: 8px 0 0; }
+.editor-recovery [role="status"]:empty { display: none; }
+
 @media (max-width: 420px) {
+    :is(button[aria-controls="editor-recovery"], .editor-recovery-buttons button) {
+        height: auto;
+        min-height: 44px;
+        padding-block: 6px;
+    }
+
+    .editor-recovery-label-suffix {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+    }
+
     .masthead:has(> .editor-presence:not([hidden])) > #save {
         flex: none;
     }

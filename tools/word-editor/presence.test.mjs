@@ -113,7 +113,7 @@ test('absent scope and a cross-origin API each leave collaboration idle', async 
     }
 });
 
-for (const [name, firstAction] of [['Word', '.review-tools'], ['Workbook', '#find'], ['Slides', '#present']]) {
+for (const [name, firstAction] of [['Word', '.word-document-actions'], ['Workbook', '#find'], ['Slides', '#present']]) {
     test(name + ' discloses all collaborators and is quiet when alone', async t => {
         const names = ['Ada Lovelace', 'Grace Hopper', 'Katherine Johnson', '<jo>', 'Morgan'];
         const page = openSession(t, {
@@ -246,6 +246,7 @@ test('a pending save and an uncertain save outcome each prevent refresh', async 
     outcome.reject(new TypeError('Connection lost after POST'));
     assert.equal(await flushing, false);
     assert.match(page.session.recoveryMessage, /may have saved your changes/i);
+    assert.equal(page.session.saveBlock, '');
 
     page.edit('Original');
     await page.advance(5000);
@@ -305,18 +306,7 @@ test('an initial write denial refreshes a clean editor with write controls enabl
     }
 });
 
-test('the first heartbeat refreshes an upgraded grant at the same version', async t => {
-    const readOnly = { ...model, canEdit: false, canWrite: false };
-    const writable = { ...model, canWrite: true };
-    const page = openSession(t, { initial: readOnly, load: () => writable });
-    await setImmediate();
-    assert.deepEqual(page.installs, [writable]);
-    await page.advance(5000);
-    assert.equal(page.loads.length, 1);
-    assert.equal(page.message, '');
-});
-
-test('a later heartbeat compares its grant with the view that was installed', async t => {
+test('heartbeats refresh an upgraded grant until the view is writable', async t => {
     const readOnly = { ...model, canEdit: false, canWrite: false };
     const writable = { ...model, canWrite: true };
     const page = openSession(t, {
@@ -324,6 +314,7 @@ test('a later heartbeat compares its grant with the view that was installed', as
         load: (_, count) => count === 1 ? readOnly : writable,
     });
     await setImmediate();
+    assert.equal(page.loads.length, 1);
     assert.deepEqual(page.installs, [readOnly]);
     await page.advance(5000);
     assert.deepEqual(page.installs, [readOnly, writable]);
@@ -338,8 +329,11 @@ test('an offline draft waits for a successful heartbeat before autosave resumes'
         initial: { ...model, canWrite: true },
         respond: (_, count) => count === 1 ? heartbeat() : rejoin.promise,
     });
+    const blocks = [];
+    page.document.addEventListener('editorsaveavailabilitychange', () => blocks.push(page.session.saveBlock));
     await setImmediate();
     page.connection(false);
+    assert.match(page.session.saveBlock, /offline/i);
     page.edit('Offline draft');
     await page.advance(15000);
     assert.equal(await page.session.flush(), false);
@@ -347,6 +341,7 @@ test('an offline draft waits for a successful heartbeat before autosave resumes'
     assert.equal(page.posts.length, 1);
 
     page.connection(true);
+    assert.match(page.session.saveBlock, /checking access/i);
     await page.advance(1500);
     assert.equal(page.posts.length, 2);
     assert.equal(await page.session.flush(), false);
@@ -354,6 +349,11 @@ test('an offline draft waits for a successful heartbeat before autosave resumes'
     assert.deepEqual(page.saves, []);
     rejoin.resolve(heartbeat());
     await setImmediate();
+    assert.equal(page.session.saveBlock, '');
+    assert.equal(blocks.length, 3);
+    assert.match(blocks[0], /offline/i);
+    assert.match(blocks[1], /checking access/i);
+    assert.equal(blocks[2], '');
     await page.advance(1500);
     assert.deepEqual(page.saves, ['Offline draft']);
     assert.equal(page.text, 'Offline draft');
@@ -415,6 +415,8 @@ test('a changed version on reconnect leaves the offline draft for manual save', 
     await page.advance(2000);
     assert.equal(page.posts.length, presencePosts + 1);
     assert.match(page.message, /use save/i);
+    assert.equal(page.session.saveBlock, '');
+    assert.equal(page.document.querySelector('.editor-sync-status').hasAttribute('data-save-blocked'), false);
     assert.equal(await page.session.flush(), false);
     page.document.querySelector('.library-link').click();
     await setImmediate();
@@ -707,6 +709,8 @@ test('restoring write access lets a user save their draft without automatically 
         initial: { ...model, canWrite: true },
         respond: () => heartbeat('v1', allowed),
     });
+    const blocks = [];
+    page.document.addEventListener('editorsaveavailabilitychange', () => blocks.push(page.session.saveBlock));
     await setImmediate();
     page.document.dispatchEvent(new page.window.Event('compositionstart'));
     page.edit(text);
@@ -714,6 +718,11 @@ test('restoring write access lets a user save their draft without automatically 
     await page.advance(5000);
     page.document.dispatchEvent(new page.window.Event('compositionend'));
     assert.match(page.message, /editing access changed/i);
+    assert.match(page.session.saveBlock, /editing access changed/i);
+    const warning = page.document.querySelector('.editor-sync-status').firstChild;
+    await page.advance(5000);
+    assert.equal(page.document.querySelector('.editor-sync-status').firstChild, warning);
+    assert.deepEqual(blocks, [page.session.saveBlock]);
     assert.equal(await page.session.flush(), false);
 
     page.connection(false);
@@ -722,6 +731,7 @@ test('restoring write access lets a user save their draft without automatically 
     await setImmediate();
     await page.advance(1500);
     assert.equal(page.message, '');
+    assert.equal(page.session.saveBlock, '');
     assert.deepEqual(page.saves, []);
     assert.deepEqual(page.loads, []);
     assert.equal(await page.session.flush(), true);
@@ -744,10 +754,19 @@ test('lost access, generation changes and sign-in stop presence and block writes
     ]) {
         await t.test(condition, async subtest => {
             const page = openSession(subtest, { respond, load });
+            const blocks = [];
+            page.document.addEventListener('editorsaveavailabilitychange', () => blocks.push(page.session.saveBlock));
             await setImmediate();
             assert.match(page.message, message);
+            assert.match(page.message, /^Saving is blocked\./);
+            assert.match(page.session.saveBlock, message);
+            if (condition === 'stale generation') assert.match(page.message, /editing session changed on the server/i);
             assert.deepEqual(page.installs, []);
             page.edit('Preserved draft');
+            assert.equal(await page.session.flush({ explicit: true }), false);
+            page.connection(false);
+            page.connection(true);
+            assert.deepEqual(blocks, [page.session.saveBlock]);
             await page.advance(15000);
             assert.equal(page.text, 'Preserved draft');
             assert.equal(page.posts.length, 1);

@@ -265,9 +265,11 @@ PostgreSQL and generates a local test account. It is outside `CellBridge.slnx`.
 Install .NET 11, Docker, the Aspire CLI compatible with the pinned packages, and
 PowerShell to run the Playwright installer. Start Docker and make sure a local
 ASP.NET Core HTTPS development certificate exists (`dotnet dev-certs https`).
-From the repository root, build the runner and install Chromium:
+Build WebDemo to pick up changes to the embedded editor assets. Building the
+runner alone does not rebuild WebDemo. Run these commands in the repository root.
 
 ```sh
+dotnet build src/CellBridge.WebDemo
 dotnet build tests/CellBridge.Editor.BrowserTests
 pwsh tests/CellBridge.Editor.BrowserTests/bin/Debug/net11.0/playwright.ps1 install chromium
 dotnet run --project tests/CellBridge.Editor.BrowserTests
@@ -275,12 +277,23 @@ dotnet run --project tests/CellBridge.Editor.BrowserTests
 
 On Linux, use `install --with-deps chromium` if Chromium's system libraries are
 missing. Append `-- word`, `-- excel` or `-- slides` to run a single editor.
-Each editor has a blank document test and a test with an existing file.
-The existing files contain a nested Word table, an Excel table with formulas
-and frozen panes, and a grouped PowerPoint table in a deck with sections.
-Each run writes desktop and 390-pixel screenshots and the downloaded Office files
-under `artifacts/browser-editors/authoring/`. The runner checks each file with
-Open XML validation and assertions for the edits made in Chromium.
+Each editor has a blank document test and a test with an existing file. The
+runner checks skip links, keyboard focus, access to the toolbar on narrow
+screens and the availability of commands for the current selection.
+Authoring checks include navigating
+a nested Word table while editing, sorting related Excel columns and selecting
+a chart, and moving PowerPoint objects and slides with Undo. The Slides runner
+also checks the thumbnail menu by mouse and keyboard, duplicates a slide and
+saves a **Comparison** slide picked from the eight-layout gallery. The existing
+workbook includes formulas and frozen panes. The existing presentation includes
+a grouped table and sections. The runner writes desktop and 390-pixel
+screenshots and downloads under `artifacts/browser-editors/authoring/`. It
+checks the downloads with Open XML validation and assertions for the edits.
+
+Run `npm ci` and `npm test` in `tools/word-editor` for JavaScript checks,
+including toolbar interactions, browser presence, save and recovery. On a machine
+with limited memory, run the same tests one file at a time with
+`node --test --test-concurrency=1`.
 
 For manual checks with the same disposable setup, run
 `dotnet run --project tests/CellBridge.Editor.BrowserTests -- --serve`.
@@ -290,39 +303,106 @@ includes the three existing files under names that start with
 your browser if needed. Press Ctrl+C to stop the
 site and remove its database. This mode does not require the Chromium install.
 
+Append `--import-directory <path>` after `--serve` to copy top-level `.docx`,
+`.xlsx` and `.pptx` files into the disposable site alongside the generated
+fixtures. The runner skips symbolic links and duplicate names and leaves the
+source files unchanged.
+
 ### Manual browser formatting checks
 
 Start the development AppHost as above and sign in to WebDemo at `/library`.
 Use **New document** to create a blank Word document, Excel workbook and
 PowerPoint presentation with fresh names. Open each with **Edit in browser**.
 
-1. In Word, repeat `This paragraph wraps across several lines.` six times in
+1. At desktop width, Tab to the skip link and activate it. Press Alt+F10 to
+   reach the toolbar. Press Escape to return to the editor. Open a toolbar
+   menu and press Escape to return to its button. Check that the toolbar
+   controls stay in place when you change the selection and that unavailable
+   controls are disabled. Press Alt+Q to find a command, use the arrow keys
+   to navigate results and press Escape to return to the original selection.
+2. In Word, repeat `This paragraph wraps across several lines.` six times in
    the first paragraph. Type `Spacing control` in the second paragraph.
-   Select one word with Shift and the arrow keys. Tab to **Text highlight color**,
-   open it with Enter and choose a swatch with the arrow keys and Enter. Confirm
-   focus returns to the editor and only the selected word changes. Reopen the
-   picker and press Escape to check dismissal. Try **No color**, then restore
-   the highlight. Set the first paragraph's **Line spacing** to 2 with the
-   keyboard. Compare its wrapped lines and the unchanged second paragraph.
-2. In Excel, enter `0.25` in A1, `45292` in A2 and `=A1*2` in A3. Save the
-   values. Select A1:A2 with Shift+Down from A1. Use Ctrl+B or Cmd+B and set a
-   contrasting font color and solid fill. Apply **Percent** to A1 and **Date**
-   to A2. Check for `25.00%` and `2024-01-01` in the grid and raw inputs in the
-   formula bar. Check that bold, font color and fill apply to A1:A2 and that
-   A3 still shows `0.5` with `=A1*2` in the formula bar.
-3. In Slides, type `Formatting check` in the title box and `Body text` in the
+   Select one word with Shift and the arrow keys. Use Alt+F10 and Tab to reach
+   **Text highlight color**. Open it with
+   Enter and choose a swatch with the arrow keys and Enter. Check that focus
+   returns to the editor and only the selected word changes. Reopen the picker
+   and dismiss it with Escape. Try **No color** and restore the highlight.
+   Set the first paragraph's **Line spacing** to 2 and check that the second
+   paragraph keeps its spacing. Open **Insert table** and check that the
+   status still reads **Saved**. Choose a size on the grid, check the row
+   and column counts, and choose **Insert**. Type in the first cell.
+   Press Tab to save and move. Hover the first cell and check that only
+   the active cell has an outline. Press Shift+Tab to return. After saving the cell
+   text, double-click a column divider to fit its contents. Undo the
+   resize, focus the cell and press Shift+F10 to check **Table layout**.
+   Press Escape, then right-click selected text in an ordinary paragraph to
+   check for the browser's native menu. Put the cursor between two words and
+   insert a picture. Check that the text appears on either side of the picture.
+   Undo and check that the original paragraph is back.
+3. In Excel, enter `0.25` in A1, `45292` in A2 and `=A1*2` in A3. Select
+   A1:A2 and apply bold, a contrasting font color and a solid fill. Apply
+   **Percent** to A1 and **Date** to A2. Check for `25.00%`, `2024-01-01` and
+   `0.5` in the grid and the original inputs and formula in the formula bar.
+   In D1:E3 enter headers `Name` and `Score` followed by `Bea` with `8` and
+   `Ada` with `3`. Select D1:D3 and choose **Sort ascending**.
+   Keep the expanded range and mark **First row is a header**. Check that
+   both names keep their scores. Drag a column divider and check that the
+   width saves on release. Double-click the divider to fit the values.
+   Undo and redo the resize. Insert a row and undo it. Copy A1:A2 to B1:B2
+   and check the number formats and fill. In F1, type `=SUM(`, drag from E2
+   to E3, then widen column E. Check that the range highlight widens and
+   the caret stays in F1. Type `)` and press Enter. Check that F1 shows 11. Filter D1:E3 by
+   name, check that F1 still shows 11 and clear the filter.
+   Select D1:E3 and insert a chart titled `Scores`. Right-click the chart and
+   check for **Position chart** and **Delete chart**. Press Escape, drag the
+   chart's move handle and release it. Reopen the workbook to verify
+   the order, width and chart position. On a new sheet, enter 8 and 3 in
+   A1:A2. Use **Named ranges** to name that range `Scores`, then check
+   that `=SUM(Scores)` in B1 gives 11. Rename the range to `Points` and check
+   that B1 still shows 11 and its formula now uses `Points`. Leave `=SUM(A1`
+   unfinished in B2 and verify that B1 stays at 11. Double-click the column
+   divider, correct the formula with **Edit formula** and save.
+   Select C1:C2 and use **Dropdown** to
+   add `Ready` and `Done` on separate lines. Choose `Ready` in C2, reload and
+   check that the value and both choices remain.
+4. In Slides, type `Formatting check` in the title box and `Body text` in the
    body box. With the cursor in the title, use Ctrl+I or Cmd+I. Set the font
-   size to 48 with Enter, choose a text color and select **Align right**. Check
-   that only the title changes in the editor and **Present**. Press Escape to
-   return.
-4. Repeat a formatting action in each editor at a viewport 390 CSS pixels wide.
-   Check for visible keyboard focus and reachable controls. Scroll the toolbar
-   if needed. Check both Word pickers for clipping and verify that Excel and
-   Slides keep the selection or active paragraph when using the toolbar.
-5. In each editor, choose **Save** and wait for confirmation. Use **Back** and
-   reopen from the library. Check the same formatting and the original text,
-   inputs and formula. To check desktop rendering, open the saved files with
+   size to 48 with Enter, choose a text color and select **Align right**.
+   Choose **Text box**, check that the placeholder disappears on focus and
+   type a two-line caption with Enter. Drag its edge and check that Undo
+   restores its position. Use **Draw on slide** to drag out a rounded
+   rectangle. Check its position and size, drag the diamond to
+   adjust its corners and pick a **Shape fill** swatch. Switch to **Gradient**,
+   add a stop and change its opacity. Apply and undo the change. Insert a second
+   shape and move it so you can select each. Use Shift-click
+   to select both. Use **Align objects**, drag the selection while holding Alt
+   and check that both objects move without snapping. Check placement and
+   title formatting in **Present**. Press Escape to return. Open the arrow
+   beside **New slide**, choose **Comparison** and check its five editable
+   fields. Type a title and check that Undo is available. Right-click its
+   thumbnail and choose **Duplicate slide**. Check that the copy appears
+   immediately after it. Check that Undo removes the copy and Redo restores it.
+   Focus a thumbnail and check that Ctrl+D duplicates that slide.
+5. At 390 and 320 CSS pixels, use the arrows at each end of the toolbar to
+   reach both ends of the strip. Tab through the controls and check that
+   focus stays visible. In Word, check the highlight and spacing pickers and
+   edit a narrow table cell. Check that Excel keeps its cell selection and
+   Slides keeps its active paragraph while you scroll the toolbar. Open the
+   slide layout gallery and check that it fits on screen.
+6. Choose **Save** and wait for confirmation. Use **Back** and reopen each
+   file to check the edits. For desktop rendering, open the saved files with
    the library's Office open buttons on Windows.
+7. In a disposable copy, switch the browser's network settings to **Offline**.
+   Change a paragraph, cell or slide title. Open **Review local edits** and
+   compare the draft with the original saved text. Check that the copied text
+   and downloaded file both contain the draft. Close the dialog and check
+   that the draft is still editable. Restore the network connection.
+
+If two accounts have access to a file, open it in separate signed-in browser
+profiles on the same host. Check that **Also here** lists the other account.
+Save an edit in one profile and check that the idle editor refreshes. Hide the
+other tab and check that its entry disappears. Show it again and check that it
+returns.
 
 For a preservation check, use desktop Office to make a Word file with exact
 line spacing, an Excel file with a custom number format such as `0.0000` and

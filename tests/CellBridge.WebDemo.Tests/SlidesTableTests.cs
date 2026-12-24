@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Xml.Linq;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Validation;
 using A = DocumentFormat.OpenXml.Drawing;
@@ -5,7 +7,7 @@ using P = DocumentFormat.OpenXml.Presentation;
 
 namespace CellBridge.WebDemo.Tests;
 
-public sealed class SlidesTableTests
+public sealed partial class SlidesTableTests
 {
     private const string MediumStyle2Accent1 = "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}";
 
@@ -283,6 +285,182 @@ public sealed class SlidesTableTests
         using var merged = Edit(inserted, new("tableMerge", 0, id, Columns: 2));
         Assert.Throws<InvalidDataException>(() => Edit(merged, new("tableText", 0, id, Column: 1, Text: "Covered")));
         Assert.Throws<InvalidDataException>(() => Edit(merged, new("tableMerge", 0, id, Columns: 2)));
+    }
+
+    [Fact]
+    public void EditsOnlyTheNativeTableCellWhenATopLevelShapeSharesItsId()
+    {
+        const int id = SlidesTestDeck.TextShapeId;
+        using var source = ImportedTable();
+        var slide = Assert.Single(BrowserSlides.Read(source).Slides);
+        Assert.True(slide.HasUnsupportedContent);
+        var shape = Assert.Single(slide.Shapes, item => item.Id == id);
+        Assert.True(shape.Table!.TextOnly);
+        Assert.True(shape.Table.CanEdit);
+        Assert.Equal((240d, 120d, 12d), (shape.Width, shape.Height, shape.FontSize));
+        using var json = JsonDocument.Parse(JsonSerializer.Serialize(shape.Table, JsonSerializerOptions.Web));
+        Assert.True(json.RootElement.GetProperty("textOnly").GetBoolean());
+        Assert.DoesNotContain(slide.Shapes.SelectMany(item => item.Paragraphs), item => item.Text == "Original title");
+        Assert.Equal("Original cell", shape.Table.Rows[1].Cells[1].Text);
+
+        var edit = new BrowserSlideEdit("tableText", 0, id, Text: "Revised cell", Row: 1, Column: 1);
+        foreach (var rejected in new[]
+        {
+            edit with { Kind = "tableFill", Color = "#123456" },
+            edit with { Kind = "tableDelete" },
+            edit with { Kind = "transform", X = 100 },
+            new("moveObjects", 0, Positions: [new(id, 100, 100), new(8, 200, 200)]),
+            edit with { Row = -1 },
+            edit with { Column = 2 },
+            edit with { Color = "#123456" },
+            edit with { Width = 100 },
+            edit with { Target = 8 },
+            edit with { Rows = 2 },
+            edit with { ExtraProperties = new() { ["address"] = JsonSerializer.SerializeToElement("B2") } }
+        })
+            Assert.Throws<InvalidDataException>(() => Edit(source, rejected));
+        source.Position = 0;
+        Assert.Throws<InvalidDataException>(() => BrowserSlides.Apply(source, [new(0, id, 0, "Rejected")]));
+
+        using var saved = Edit(source, edit);
+        Assert.Equal("Revised cell", TableShape(saved).Table!.Rows[1].Cells[1].Text);
+
+        source.Position = saved.Position = 0;
+        using var originalPackage = PresentationDocument.Open(source, false);
+        using var editedPackage = PresentationDocument.Open(saved, false);
+        var originalSlide = Assert.Single(SlidesTestDeck.OrderedSlides(originalPackage));
+        var editedSlide = Assert.Single(SlidesTestDeck.OrderedSlides(editedPackage));
+        SlidesTestDeck.AssertOriginalSlide(editedSlide, "Original title");
+        var editedText = Assert.Single(NativeTable(editedSlide).Elements<A.TableRow>().Last()
+            .Elements<A.TableCell>().Last().Descendants<A.Text>());
+        Assert.Equal("Revised cell", editedText.Text);
+        editedText.Text = "Original cell";
+        Assert.True(XNode.DeepEquals(XElement.Parse(originalSlide.Slide!.OuterXml), XElement.Parse(editedSlide.Slide!.OuterXml)));
+    }
+
+    [Theory]
+    [InlineData("another table", false)]
+    [InlineData("nested identity", false)]
+    [InlineData("picture", false)]
+    [InlineData("duplicate text bodies", false)]
+    [InlineData("hidden table", false)]
+    [InlineData("locked table", true)]
+    [InlineData("protected deck", true)]
+    public void ProtectsIneligibleTableIdCollisions(string restriction, bool visible)
+    {
+        using var source = ImportedTable(configure: (document, tree, frame) =>
+        {
+            var properties = frame.NonVisualGraphicFrameProperties!;
+            var shape = Assert.Single(tree.Elements<P.Shape>());
+            switch (restriction)
+            {
+                case "another table":
+                    shape.Remove();
+                    tree.Append(frame.CloneNode(true));
+                    break;
+                case "nested identity":
+                    var group = new P.GroupShape(new P.NonVisualGroupShapeProperties(
+                        new P.NonVisualDrawingProperties { Id = 90, Name = "Group" },
+                        new P.NonVisualGroupShapeDrawingProperties(), new P.ApplicationNonVisualDrawingProperties()),
+                        new P.GroupShapeProperties(), shape.CloneNode(true));
+                    tree.Append(group);
+                    break;
+                case "picture":
+                    shape.Remove();
+                    Assert.Single(tree.Elements<P.Picture>()).NonVisualPictureProperties!.NonVisualDrawingProperties!.Id =
+                        SlidesTestDeck.TextShapeId;
+                    break;
+                case "duplicate text bodies":
+                    var cell = frame.Descendants<A.TableCell>().First();
+                    cell.Append(cell.TextBody!.CloneNode(true));
+                    break;
+                case "hidden table":
+                    properties.NonVisualDrawingProperties!.Hidden = true;
+                    break;
+                case "locked table":
+                    properties.NonVisualGraphicFrameDrawingProperties!.GraphicFrameLocks = new A.GraphicFrameLocks { NoDrilldown = true };
+                    break;
+                case "protected deck":
+                    document.PresentationPart!.Presentation!.Append(new P.ModificationVerifier());
+                    break;
+            }
+        });
+        var slide = Assert.Single(BrowserSlides.Read(source).Slides);
+        Assert.True(slide.HasUnsupportedContent);
+        if (visible)
+        {
+            var table = Assert.Single(slide.Shapes, item => item.Table is not null).Table!;
+            Assert.True(table.TextOnly);
+            Assert.False(table.CanEdit);
+        }
+        else
+            Assert.DoesNotContain(slide.Shapes, item => item.Table is not null);
+        Assert.Throws<InvalidDataException>(() => Edit(source, new("tableText", 0, SlidesTestDeck.TextShapeId, Text: "Rejected")));
+    }
+
+    [Fact]
+    public void ProtectsFieldsInATextOnlyTableCell()
+    {
+        using var source = ImportedTable(configure: (_, _, frame) =>
+        {
+            var cell = frame.Descendants<A.TableCell>().First();
+            cell.TextBody = new A.TextBody(new A.BodyProperties(),
+                new A.Paragraph(new A.Field(new A.Text("1")) { Id = "{413CD42E-A233-4328-AD0E-B35B6480FDAB}", Type = "slidenum" }));
+        });
+        Assert.True(TableShape(source).Table!.CanEdit);
+        Assert.Throws<InvalidDataException>(() => Edit(source, new("tableText", 0, SlidesTestDeck.TextShapeId, Text: "Rejected")));
+    }
+
+    [Theory]
+    [InlineData(60, 120)]
+    [InlineData(3000, 30)]
+    public void ProjectsBoundedGridExtentsAndMovesTheStoredFrame(int rowPoints, int displayHeight)
+    {
+        using var source = ImportedTable(collision: false, configure: (_, _, frame) =>
+        {
+            foreach (var row in frame.Descendants<A.TableRow>())
+                row.Height = rowPoints * 12_700;
+        });
+        var before = TableShape(source);
+        Assert.False(before.Table!.TextOnly);
+        Assert.DoesNotContain("textOnly", JsonSerializer.Serialize(before.Table, JsonSerializerOptions.Web));
+        Assert.Equal(240, before.Width);
+        Assert.Equal(displayHeight, before.Height);
+        using var moved = Edit(source, new("transform", 0, before.Id, X: before.X + 12));
+        var after = TableShape(moved);
+        Assert.Equal(before.X + 12, after.X);
+        Assert.Equal(before.Height, after.Height);
+        moved.Position = 0;
+        using var package = PresentationDocument.Open(moved, false);
+        var frame = Assert.Single(Assert.Single(SlidesTestDeck.OrderedSlides(package)).Slide!.Descendants<P.GraphicFrame>());
+        Assert.Equal(100 * 12_700, frame.Transform!.Extents!.Cx!.Value);
+        Assert.Equal(30 * 12_700, frame.Transform!.Extents!.Cy!.Value);
+    }
+
+    private static MemoryStream ImportedTable(bool collision = true,
+        Action<PresentationDocument, P.ShapeTree, P.GraphicFrame>? configure = null)
+    {
+        using var template = new MemoryStream(SlidesTestDeck.CreateWithContent());
+        using var inserted = Edit(template, new("tableInsert", 0, Width: 240, Height: 120, Rows: 2, Columns: 2));
+        var source = new MemoryStream();
+        source.Write(inserted.ToArray());
+        source.Position = 0;
+        using (var document = PresentationDocument.Open(source, true))
+        {
+            var slide = Assert.Single(SlidesTestDeck.OrderedSlides(document)).Slide!;
+            var tree = slide.CommonSlideData!.ShapeTree!;
+            var frame = Assert.Single(tree.Elements<P.GraphicFrame>());
+            if (collision)
+                frame.NonVisualGraphicFrameProperties!.NonVisualDrawingProperties!.Id = SlidesTestDeck.TextShapeId;
+            frame.Transform!.Extents!.Cx = 100 * 12_700;
+            frame.Transform.Extents.Cy = 30 * 12_700;
+            var cell = frame.Descendants<A.TableRow>().Last().Elements<A.TableCell>().Last();
+            cell.TextBody = new A.TextBody(new A.BodyProperties(),
+                new A.Paragraph(new A.Run(new A.RunProperties { FontSize = 1200 }, new A.Text("Original cell"))));
+            configure?.Invoke(document, tree, frame);
+        }
+        source.Position = 0;
+        return source;
     }
 
     private static A.Table NativeTable(SlidePart part) =>

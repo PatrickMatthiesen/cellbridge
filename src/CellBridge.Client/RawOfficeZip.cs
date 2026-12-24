@@ -12,6 +12,7 @@ internal sealed class RawOfficeZip : IDisposable
     private const uint EndSignature = 0x06054b50;
     private const uint DirectorySignature = 0x02014b50;
     private const uint LocalSignature = 0x04034b50;
+    private static readonly Uri PackageRoot = new("https://package.invalid/");
     private readonly byte[] _bytes;
     private readonly ZipArchive _archive;
     private readonly int _end;
@@ -231,10 +232,12 @@ internal sealed class RawOfficeZip : IDisposable
         ? entry : throw new InvalidDataException($"The package is missing '{part}'.");
 
     internal MemoryStream RewriteForEditor(IReadOnlyDictionary<string, XDocument> changes, IReadOnlySet<string> removed,
-        OfficePackageLimits limits, PackageMemoryBudget budget, (string Path, ReadOnlyMemory<byte> Data)? addedPart = null)
+        OfficePackageLimits limits, PackageMemoryBudget budget, (string Path, ReadOnlyMemory<byte> Data)? addedPart = null,
+        (string Path, ReadOnlyMemory<byte> Data)? replacedPart = null,
+        IReadOnlyList<(string Path, ReadOnlyMemory<byte> Data)>? additionalParts = null)
     {
         RequireValidatedEditorInput();
-        return new VerifiedEditorStream(Rewrite(changes, removed, limits, budget, addedPart));
+        return new VerifiedEditorStream(Rewrite(changes, removed, limits, budget, addedPart, replacedPart, additionalParts));
     }
 
     internal MemoryStream UnchangedForEditor()
@@ -251,13 +254,28 @@ internal sealed class RawOfficeZip : IDisposable
     }
 
     internal byte[] Rewrite(IReadOnlyDictionary<string, XDocument> changes, IReadOnlySet<string> removed,
-        OfficePackageLimits limits, PackageMemoryBudget budget, (string Path, ReadOnlyMemory<byte> Data)? addedPart = null)
+        OfficePackageLimits limits, PackageMemoryBudget budget, (string Path, ReadOnlyMemory<byte> Data)? addedPart = null,
+        (string Path, ReadOnlyMemory<byte> Data)? replacedPart = null,
+        IReadOnlyList<(string Path, ReadOnlyMemory<byte> Data)>? additionalParts = null)
     {
-        if (changes.Count == 0 && removed.Count == 0 && addedPart is null)
+        var binaryAdditions = additionalParts ?? [];
+        if (addedPart is { } binaryAddition)
+            binaryAdditions = [binaryAddition, .. binaryAdditions];
+
+        if (changes.Count == 0 && removed.Count == 0 && binaryAdditions.Count == 0 && replacedPart is null)
         {
             if (_bytes.LongLength > limits.MaxPackageBytes)
                 throw new InvalidDataException("The edited file exceeds the package size limit.");
             return _bytes.ToArray();
+        }
+
+        long replacedLength = 0;
+        if (replacedPart is { } binaryReplacement)
+        {
+            var path = binaryReplacement.Path;
+            replacedLength = ValidateReplacementPath(path, changes.Keys, removed, binaryAdditions.Select(part => part.Path));
+            if (binaryReplacement.Data.Length > limits.MaxPartBytes || binaryReplacement.Data.Length > limits.MaxExpandedBytes)
+                throw new InvalidDataException("The replacement part exceeds the package part or expanded size limit.");
         }
 
         using var replacements = new MemoryStream();
@@ -270,21 +288,20 @@ internal sealed class RawOfficeZip : IDisposable
                 using var target = replacement.Open();
                 xml.Save(target, SaveOptions.DisableFormatting);
             }
-            if (addedPart is { } part)
+            foreach (var part in binaryAdditions)
             {
                 if (Contains(part.Path) || part.Data.Length > limits.MaxPartBytes)
                     throw new InvalidDataException("The added part already exists or exceeds the package part size limit.");
-                var entry = zip.CreateEntry(part.Path, CompressionLevel.Optimal);
-                entry.LastWriteTime = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
-                using var target = entry.Open();
-                target.Write(part.Data.Span);
+                WriteBinaryPart(zip, part.Path, part.Data.Span);
             }
+            if (replacedPart is { } replacementPart)
+                WriteBinaryPart(zip, replacementPart.Path, replacementPart.Data.Span);
         }
         using var changedZip = new RawOfficeZip(replacements.ToArray(), limits.MaxExpandedBytes, budget,
             limits.MaxPartBytes, limits.MaxEntries);
         var changedNames = changedZip._entries.ToDictionary(entry => entry.Name, StringComparer.OrdinalIgnoreCase);
         var added = changedZip._entries.Where(entry => !_parts.ContainsKey(entry.Name)).ToArray();
-        long expanded = ExpandedBytes + changedZip.ExpandedBytes;
+        long expanded = ExpandedBytes - replacedLength + changedZip.ExpandedBytes;
         foreach (var name in changes.Keys)
             if (Contains(name))
                 expanded -= PartLength(name);
@@ -351,6 +368,53 @@ internal sealed class RawOfficeZip : IDisposable
         BinaryPrimitives.WriteUInt32LittleEndian(end[12..], (uint)(position - directoryOffset));
         BinaryPrimitives.WriteUInt32LittleEndian(end[16..], (uint)directoryOffset);
         return output;
+    }
+
+    private long ValidateReplacementPath(string path, IEnumerable<string> changed, IReadOnlySet<string> removed,
+        IEnumerable<string> added)
+    {
+        if (string.IsNullOrEmpty(path) || !_parts.TryGetValue(path, out var part) || part.FullName != path ||
+            Uri.TryCreate(path, UriKind.Absolute, out _) || CanonicalPartPath(path) != path ||
+            path.Split('/').Any(segment => segment.Length == 0 || segment.EndsWith('.')) ||
+            path.Contains("%2f", StringComparison.OrdinalIgnoreCase) || path.Contains("%5c", StringComparison.OrdinalIgnoreCase) ||
+            path.Contains("%00", StringComparison.Ordinal) || IsDirectory(part) || ContainsPathPrefix(path + "/"))
+            throw new InvalidDataException("The replacement path must name an existing package file.");
+
+        for (var separator = path.LastIndexOf('/'); separator >= 0; separator = path.LastIndexOf('/', separator - 1))
+            if (Contains(path[..separator]))
+                throw new InvalidDataException("The replacement path has a package file as a parent directory.");
+
+        if (changed.Any(ConflictsWithReplacement) || removed.Any(ConflictsWithReplacement) || added.Any(ConflictsWithReplacement))
+            throw new InvalidDataException("The replacement part conflicts with another package edit.");
+        return part.Length;
+
+        bool ConflictsWithReplacement(string other)
+        {
+            var candidate = CanonicalPartPath(other.TrimStart('/')) ?? other;
+            return string.Equals(candidate, path, StringComparison.OrdinalIgnoreCase) ||
+                candidate.StartsWith(path + "/", StringComparison.OrdinalIgnoreCase) ||
+                path.StartsWith(candidate + "/", StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static string? CanonicalPartPath(string path) =>
+        Uri.TryCreate(PackageRoot, "./" + path, out var uri) ? uri.AbsolutePath[1..] : null;
+
+    private static bool IsDirectory(ZipArchiveEntry entry)
+    {
+        const int DosDirectory = 0x10;
+        const int UnixTypeMask = 0xf000;
+        const int UnixDirectory = 0x4000;
+        return (entry.ExternalAttributes & DosDirectory) != 0 ||
+            ((entry.ExternalAttributes >> 16) & UnixTypeMask) == UnixDirectory;
+    }
+
+    private static void WriteBinaryPart(ZipArchive zip, string path, ReadOnlySpan<byte> data)
+    {
+        var entry = zip.CreateEntry(path, CompressionLevel.Optimal);
+        entry.LastWriteTime = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        using var target = entry.Open();
+        target.Write(data);
     }
 
     private void WriteLocal(Span<byte> output, ref int position, Entry entry)

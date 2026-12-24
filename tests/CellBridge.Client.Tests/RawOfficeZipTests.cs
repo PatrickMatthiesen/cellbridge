@@ -9,6 +9,7 @@ namespace CellBridge.Client.Tests;
 public sealed class RawOfficeZipTests
 {
     private const string ArchiveComment = "package comment";
+    private const string EmbeddedWorkbook = "ppt/embeddings/workbook.xlsx";
     private static ReadOnlySpan<byte> Prefix => "package prefix"u8;
     private static readonly OfficePackageLimits Limits = new();
 
@@ -192,6 +193,188 @@ public sealed class RawOfficeZipTests
     }
 
     [Fact]
+    public void EditorRewriteReopensWithChangedXmlAndBinaryPartAndPreservesUntouchedRecords()
+    {
+        var original = CreateRewriteArchive(EmbeddedWorkbook, "keep.bin", "chart.xml");
+        using var source = new MemoryStream(original);
+        using var raw = new RawOfficeZip(ReadEditorInput(source), Limits, Budget());
+        var changes = new Dictionary<string, XDocument> { ["CHART.xml"] = new(new XElement("chart")) };
+        byte[] replacement = [0, 3, 5, 255, 13];
+        byte[] addition = [2, 4, 8];
+
+        using var edited = raw.RewriteForEditor(changes, new HashSet<string>(), Limits, Budget(),
+            addedPart: ("added.bin", addition), replacedPart: (EmbeddedWorkbook, replacement));
+        var output = edited.ToArray();
+        var before = ReadCentralDirectory(original);
+        var after = ReadCentralDirectory(output);
+        Assert.Equal(new[] { EmbeddedWorkbook, "keep.bin", "chart.xml", "added.bin" }, after.Select(entry => entry.Name));
+        Assert.NotEqual(before[1].LocalOffset, after[1].LocalOffset);
+        Assert.Equal(original[before[1].LocalOffset..before[2].LocalOffset], output[after[1].LocalOffset..after[2].LocalOffset]);
+        var keptCentral = original.AsSpan(before[1].Offset, before[1].Length).ToArray();
+        BinaryPrimitives.WriteInt32LittleEndian(keptCentral.AsSpan(42), after[1].LocalOffset);
+        Assert.Equal(keptCentral, output.AsSpan(after[1].Offset, after[1].Length).ToArray());
+
+        using var reopened = new RawOfficeZip(ReadEditorInput(edited), Limits, Budget());
+        Assert.Equal("chart", reopened.ReadXml("chart.xml", Budget()).Root!.Name.LocalName);
+        using var buffer = new MemoryStream();
+        using (var binary = reopened.OpenPart(EmbeddedWorkbook))
+            binary.CopyTo(buffer);
+        Assert.Equal(replacement, buffer.ToArray());
+        buffer.SetLength(0);
+        using (var binary = reopened.OpenPart("added.bin"))
+            binary.CopyTo(buffer);
+        Assert.Equal(addition, buffer.ToArray());
+    }
+
+    [Theory]
+    [InlineData("ppt/embeddings/missing.xlsx", false)]
+    [InlineData("PPT/embeddings/workbook.xlsx", false)]
+    [InlineData("", false)]
+    [InlineData("/ppt/embeddings/workbook.xlsx", true)]
+    [InlineData("ppt/embeddings/./workbook.xlsx", true)]
+    [InlineData("ppt/embeddings/other/../workbook.xlsx", true)]
+    [InlineData("ppt/embeddings//workbook.xlsx", true)]
+    [InlineData("ppt/embeddings/workbook.xlsx/", true)]
+    [InlineData("ppt\\embeddings\\workbook.xlsx", true)]
+    [InlineData("ppt/embeddings/workbook.xlsx?query", true)]
+    [InlineData("ppt/embeddings/workbook.xlsx#fragment", true)]
+    [InlineData("ppt/embeddings/%77orkbook.xlsx", true)]
+    [InlineData("ppt/embeddings%2fworkbook.xlsx", true)]
+    [InlineData("ppt/embeddings%5cworkbook.xlsx", true)]
+    [InlineData("C:/ppt/embeddings/workbook.xlsx", true)]
+    public void RewriteRejectsMissingAndNoncanonicalReplacementPaths(string path, bool storePath)
+    {
+        var source = CreateRewriteArchive(storePath ? path : EmbeddedWorkbook);
+        using var raw = new RawOfficeZip(source, Limits.MaxExpandedBytes, Budget());
+
+        Assert.Throws<InvalidDataException>(() => raw.Rewrite(new Dictionary<string, XDocument>(),
+            new HashSet<string>(), Limits, Budget(), replacedPart: (path, new byte[] { 1 })));
+    }
+
+    [Theory]
+    [InlineData("ppt/embeddings")]
+    [InlineData(EmbeddedWorkbook + "/")]
+    [InlineData(EmbeddedWorkbook + "/child.bin")]
+    public void RewriteRejectsReplacementWithConflictingPackageDirectory(string otherPath)
+    {
+        using var raw = new RawOfficeZip(CreateRewriteArchive(EmbeddedWorkbook, otherPath), Limits.MaxExpandedBytes, Budget());
+
+        Assert.Throws<InvalidDataException>(() => raw.Rewrite(new Dictionary<string, XDocument>(),
+            new HashSet<string>(), Limits, Budget(), replacedPart: (EmbeddedWorkbook, new byte[] { 1 })));
+    }
+
+    [Theory]
+    [InlineData(0x10)]
+    [InlineData(0x41ed0000)]
+    public void RewriteRejectsReplacingAnEntryMarkedAsADirectory(int attributes)
+    {
+        using var buffer = new MemoryStream();
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+            zip.CreateEntry(EmbeddedWorkbook).ExternalAttributes = attributes;
+        using var raw = new RawOfficeZip(buffer.ToArray(), Limits.MaxExpandedBytes, Budget());
+
+        Assert.Throws<InvalidDataException>(() => raw.Rewrite(new Dictionary<string, XDocument>(),
+            new HashSet<string>(), Limits, Budget(), replacedPart: (EmbeddedWorkbook, new byte[] { 1 })));
+    }
+
+    [Theory]
+    [InlineData("xml", EmbeddedWorkbook)]
+    [InlineData("xml", "PPT/embeddings/workbook.xlsx")]
+    [InlineData("xml", "ppt/embeddings/./workbook.xlsx")]
+    [InlineData("remove", "PPT/embeddings/workbook.xlsx")]
+    [InlineData("add", EmbeddedWorkbook)]
+    [InlineData("add", "ppt/embeddings/%77orkbook.xlsx")]
+    [InlineData("add", EmbeddedWorkbook + "/child.bin")]
+    public void RewriteRejectsOtherEditsToTheReplacementPath(string operation, string otherPath)
+    {
+        using var raw = new RawOfficeZip(CreateRewriteArchive(EmbeddedWorkbook), Limits.MaxExpandedBytes, Budget());
+        var changed = new Dictionary<string, XDocument>();
+        var removed = new HashSet<string>();
+        (string Path, ReadOnlyMemory<byte> Data)? added = null;
+        switch (operation)
+        {
+            case "xml":
+                changed.Add(otherPath, new XDocument(new XElement("change")));
+                break;
+            case "remove":
+                removed.Add(otherPath);
+                break;
+            case "add":
+                added = (otherPath, new byte[] { 1 });
+                break;
+        }
+
+        var error = Assert.Throws<InvalidDataException>(() => raw.Rewrite(changed, removed, Limits, Budget(),
+            addedPart: added, replacedPart: (EmbeddedWorkbook, new byte[] { 2 })));
+        Assert.Contains("conflicts with another package edit", error.Message);
+    }
+
+    [Fact]
+    public void RewriteReplacementChecksPartPackageExpandedEntryAndSessionLimits()
+    {
+        using var raw = new RawOfficeZip(CreateCompressedArchive(2), Limits.MaxExpandedBytes, Budget());
+        var changes = new Dictionary<string, XDocument>();
+        var removed = new HashSet<string>();
+        var part = (Path: "part0.bin", Data: new ReadOnlyMemory<byte>(new byte[1500]));
+        var exactLimits = Limits with { MaxExpandedBytes = 2524, MaxPartBytes = 1500, MaxEntries = 2 };
+        var output = raw.Rewrite(changes, removed, exactLimits, Budget(), replacedPart: part);
+        exactLimits = exactLimits with { MaxPackageBytes = output.Length };
+        Assert.Equal(output, raw.Rewrite(changes, removed, exactLimits, Budget(), replacedPart: part));
+        using var reopened = new RawOfficeZip(output, exactLimits.MaxExpandedBytes, Budget(), exactLimits.MaxPartBytes, exactLimits.MaxEntries);
+        Assert.Equal(2524, reopened.ExpandedBytes);
+        Assert.Equal(1500, reopened.PartLength(part.Path));
+
+        InvalidDataException RewriteWithLimits(OfficePackageLimits limits) => Assert.Throws<InvalidDataException>(
+            () => raw.Rewrite(changes, removed, limits, Budget(), replacedPart: part));
+
+        Assert.Contains("expanded size", RewriteWithLimits(exactLimits with { MaxExpandedBytes = 2523 }).Message);
+        Assert.Contains("part", RewriteWithLimits(exactLimits with { MaxPartBytes = 1499 }).Message);
+        Assert.Contains("entry limit", RewriteWithLimits(exactLimits with { MaxEntries = 1 }).Message);
+        Assert.Contains("package size limit", RewriteWithLimits(exactLimits with { MaxPackageBytes = output.Length - 1 }).Message);
+        var sessionError = Assert.Throws<InvalidDataException>(() => raw.Rewrite(changes, removed, exactLimits,
+            new PackageMemoryBudget(0), replacedPart: part));
+        Assert.Contains("session memory budget", sessionError.Message);
+    }
+
+    [Fact]
+    public void BinaryAdditionRetainsItsExistingPathAndSizeChecks()
+    {
+        using var raw = new RawOfficeZip(CreateRewriteArchive(EmbeddedWorkbook), Limits.MaxExpandedBytes, Budget());
+        var changes = new Dictionary<string, XDocument>();
+        var removed = new HashSet<string>();
+        byte[] bytes = [1, 2];
+
+        var output = raw.Rewrite(changes, removed, Limits, Budget(), ("added.bin", bytes));
+        using var reopened = new RawOfficeZip(output, Limits.MaxExpandedBytes, Budget());
+        Assert.Equal(2, reopened.PartLength("added.bin"));
+        Assert.Throws<InvalidDataException>(() => raw.Rewrite(changes, removed, Limits, Budget(),
+            (EmbeddedWorkbook.ToUpperInvariant(), bytes)));
+        Assert.Throws<InvalidDataException>(() => raw.Rewrite(changes, removed, Limits with { MaxPartBytes = 1 }, Budget(),
+            ("added.bin", bytes)));
+        Assert.Throws<InvalidOperationException>(() => raw.RewriteForEditor(changes, removed, Limits, Budget(),
+            replacedPart: (EmbeddedWorkbook, bytes)));
+    }
+
+    [Fact]
+    public void MultipleBinaryAdditionsRespectThePackageEntryLimit()
+    {
+        using var raw = new RawOfficeZip(CreateCompressedArchive(1), Limits.MaxExpandedBytes, Budget());
+        var changes = new Dictionary<string, XDocument>();
+        var removed = new HashSet<string>();
+        (string Path, ReadOnlyMemory<byte> Data)[] added = [("one.bin", new byte[2]), ("two.bin", new byte[3])];
+        var limits = Limits with { MaxEntries = 3 };
+
+        var output = raw.Rewrite(changes, removed, limits, Budget(), additionalParts: added);
+        using var reopened = new RawOfficeZip(output, limits.MaxExpandedBytes, Budget(), maxEntries: limits.MaxEntries);
+        Assert.Equal(2, reopened.PartLength("one.bin"));
+        Assert.Equal(3, reopened.PartLength("two.bin"));
+        Assert.Throws<InvalidDataException>(() =>
+            raw.Rewrite(changes, removed, limits with { MaxEntries = 2 }, Budget(), additionalParts: added));
+        Assert.Throws<InvalidDataException>(() =>
+            raw.Rewrite(changes, removed, Limits, Budget(), ("TWO.bin", new byte[1]), additionalParts: added));
+    }
+
+    [Fact]
     public void RewriteChecksExactPackageLimitBeforeAllocatingTheOutput()
     {
         using var buffer = new MemoryStream();
@@ -270,6 +453,25 @@ public sealed class RawOfficeZipTests
         RawOfficeZip.EditorInput.Read(stream, Limits.MaxPackageBytes, "Size limit", projectSavedPackage);
 
     private static PackageMemoryBudget Budget() => new(Limits.MaxSessionBytes);
+
+    private static byte[] CreateRewriteArchive(params string[] names)
+    {
+        using var output = new NonSeekableMemoryStream();
+        using (var archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            archive.Comment = ArchiveComment;
+            foreach (var name in names)
+            {
+                var part = archive.CreateEntry(name);
+                if (!name.EndsWith('/'))
+                {
+                    using var stream = part.Open();
+                    stream.Write("<original />"u8);
+                }
+            }
+        }
+        return output.ToArray();
+    }
 
     private static byte[] CreateCompressedArchive(int count)
     {

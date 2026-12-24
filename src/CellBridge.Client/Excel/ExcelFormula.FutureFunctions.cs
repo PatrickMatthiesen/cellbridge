@@ -6,11 +6,14 @@ internal static partial class ExcelFormula
 {
     private const string FutureFunctionPrefix = "_xlfn.";
     private const string XlookupName = "XLOOKUP";
-    private const string StoredXlookupName = FutureFunctionPrefix + XlookupName;
+    private const string TextJoinName = "TEXTJOIN";
 
-    internal static string FormatXlookupCalls(string formula, bool persist)
+    internal static string FormatFutureFunctionCalls(string formula, bool persist)
     {
-        if (!formula.Contains(persist ? XlookupName : StoredXlookupName, StringComparison.OrdinalIgnoreCase))
+        if (persist
+            ? !formula.Contains(XlookupName, StringComparison.OrdinalIgnoreCase) &&
+                !formula.Contains(TextJoinName, StringComparison.OrdinalIgnoreCase)
+            : !formula.Contains(FutureFunctionPrefix, StringComparison.OrdinalIgnoreCase))
             return formula;
 
         StringBuilder? result = null;
@@ -23,11 +26,13 @@ internal static partial class ExcelFormula
                 if (token.Kind == TokenKind.Symbol && formula[token.Start] == '(' && previous.Kind == TokenKind.Name)
                 {
                     var name = formula.AsSpan(previous.Start, previous.End - previous.Start);
-                    var prefixed = name.Equals(StoredXlookupName, StringComparison.OrdinalIgnoreCase);
-                    var rewrite = persist
-                        ? name.Equals(XlookupName, StringComparison.OrdinalIgnoreCase) ||
-                            prefixed && !name.StartsWith(FutureFunctionPrefix, StringComparison.Ordinal)
-                        : prefixed;
+                    var prefixed = name.StartsWith(FutureFunctionPrefix, StringComparison.OrdinalIgnoreCase);
+                    var localName = prefixed ? name[FutureFunctionPrefix.Length..] : name;
+                    var supported = localName.Equals(XlookupName, StringComparison.OrdinalIgnoreCase) ||
+                        localName.Equals(TextJoinName, StringComparison.OrdinalIgnoreCase);
+                    var rewrite = supported && (persist
+                        ? !name.StartsWith(FutureFunctionPrefix, StringComparison.Ordinal)
+                        : prefixed);
                     if (rewrite)
                     {
                         result ??= new StringBuilder(formula.Length);

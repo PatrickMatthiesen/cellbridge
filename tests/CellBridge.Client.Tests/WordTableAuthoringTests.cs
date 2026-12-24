@@ -258,6 +258,212 @@ public sealed class WordTableAuthoringTests
     }
 
     [Fact]
+    public void InsertsFormattedRegisterRowsAndColumnsWithoutCopyingContentsOrIdentifiers()
+    {
+        const string styles = """
+            <w:style w:type="paragraph" w:styleId="Cell"><w:name w:val="Register text"/></w:style>
+            <w:style w:type="table" w:styleId="Register">
+              <w:name w:val="Project register"/>
+              <w:tblPr>
+                <w:tblBorders>
+                  <w:bottom w:val="single" w:sz="5" w:color="CCDAD6"/>
+                  <w:insideH w:val="single" w:sz="4" w:color="CCDAD6"/>
+                </w:tblBorders>
+              </w:tblPr>
+            </w:style>
+            """;
+        using var original = CreatePackage($"""
+            <w:tbl>
+              <w:tblPr><w:tblStyle w:val="Register"/><w:tblW w:w="9790" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>
+              <w:tblGrid><w:gridCol w:w="4014"/><w:gridCol w:w="5776"/></w:tblGrid>
+              {Row("16313C", 1, "<w:tblHeader/>", "FFFFFF")}
+              {Row("FFFFFF", 3)}
+              {Row("F2F5F4", 5)}
+              {Row("FFFFFF", 7)}
+              {Row("DFEFE9", 9)}
+            </w:tbl>
+            """, styles: styles);
+        using var row = Edit(original, new("insertRow", 0, Row: 1));
+        using var column = Edit(row, new("insertColumn", 0, Column: 1));
+        var table = ReadTable(column);
+        Assert.True(table.FixedLayout);
+        Assert.Equal([4014, 5776, 5776], table.Columns);
+        Assert.Equal([true, false, false, false, false, false], table.Rows.Select(item => item.Header));
+        Assert.All(table.Rows, item => Assert.True(item.CantSplit));
+        var fills = new[] { "#16313c", "#ffffff", "#f2f5f4", "#ffffff", "#f2f5f4", "#dfefe9" };
+        for (var index = 0; index < table.Rows.Length; index++)
+        {
+            Assert.All(table.Rows[index].Cells, cell => Assert.Equal(fills[index], cell.Fill));
+            Assert.Equal("middle", table.Rows[index].Cells[1].VerticalAlign);
+            Assert.Equal("center", Assert.Single(table.Rows[index].Cells[1].Paragraphs).Align);
+            Assert.Equal(new WordTableWidth(5776, "twips"), table.Rows[index].Cells[1].Width);
+            Assert.Equal("#abc123", table.Rows[index].Cells[1].Borders?.Left?.Color);
+            Assert.Empty(CellText(table.Rows[index].Cells[1]));
+        }
+        Assert.All(table.Rows[1].Cells, cell => Assert.Empty(CellText(cell)));
+
+        XNamespace w14 = "http://schemas.microsoft.com/office/word/2010/wordml";
+        var body = ReadBody(column);
+        Assert.Single(body.Descendants(Word + "tblHeader"));
+        Assert.Equal(6, body.Descendants(Word + "cantSplit").Count());
+        Assert.All(body.Descendants(Word + "pStyle"), property => Assert.Equal("Cell", (string?)property.Attribute(Word + "val")));
+        Assert.Equal(ReadBody(original).Descendants(Word + "p").Attributes(w14 + "paraId").Select(attribute => attribute.Value),
+            body.Descendants(Word + "p").Attributes(w14 + "paraId").Select(attribute => attribute.Value));
+        Assert.Equal(ReadBody(original).Descendants(Word + "t").Select(element => element.Value),
+            body.Descendants(Word + "t").Select(element => element.Value));
+        AssertValid(column);
+
+        using var typed = EditText(column, 0, 1, "New heading");
+        var heading = Assert.Single(Assert.Single(ReadTable(typed).Rows[0].Cells[1].Paragraphs).Runs);
+        Assert.Equal("#ffffff", heading.Color);
+        Assert.True(heading.Bold);
+        AssertValid(typed);
+
+        static string Row(string fill, int start, string header = "", string? textColor = null) =>
+            $"<w:tr><w:trPr><w:cantSplit/>{header}</w:trPr>{Cell(fill, start, 4014, textColor)}" +
+            $"{Cell(fill, start + 1, 5776, textColor)}</w:tr>";
+
+        static string Cell(string fill, int id, int width, string? textColor)
+        {
+            var runProperties = textColor is null ? "" : $"<w:rPr><w:b/><w:color w:val='{textColor}'/></w:rPr>";
+            return $"""
+                <w:tc>
+                  <w:tcPr>
+                    <w:tcW w:w="{width}" w:type="dxa"/>
+                    <w:tcBorders><w:left w:val="single" w:sz="4" w:color="ABC123"/></w:tcBorders>
+                    <w:shd w:val="clear" w:fill="{fill}"/><w:vAlign w:val="center"/>
+                  </w:tcPr>
+                  <w:p xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" w14:paraId="{id:X8}">
+                    <w:pPr><w:pStyle w:val="Cell"/><w:jc w:val="center"/></w:pPr>
+                    <w:r>{runProperties}<w:t>Value {id}</w:t></w:r>
+                  </w:p>
+                </w:tc>
+                """;
+        }
+    }
+
+    [Fact]
+    public void FormattingInheritanceDoesNotExtendExistingMerges()
+    {
+        using var original = CreatePackage("""
+            <w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="1200"/></w:tblGrid>
+              <w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Vertical</w:t></w:r></w:p></w:tc>
+                <w:tc><w:p/></w:tc></w:tr>
+              <w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr>
+              <w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Horizontal</w:t></w:r></w:p></w:tc></w:tr>
+            </w:tbl>
+            """);
+        Assert.Throws<InvalidDataException>(() => Edit(original, new("insertRow", 0, Row: 1)));
+        Assert.Throws<InvalidDataException>(() => Edit(original, new("insertColumn", 0, Column: 1)));
+        using var row = Edit(original, new("insertRow", 0, Row: 2));
+        using var column = Edit(row, new("insertColumn", 0, Column: 2));
+        var table = ReadTable(column);
+        Assert.All(table.Rows[2].Cells, cell =>
+        {
+            Assert.Equal(1, cell.RowSpan);
+            Assert.Equal(1, cell.ColSpan);
+            Assert.Empty(CellText(cell));
+        });
+        Assert.Equal(2, table.Rows[0].Cells[0].RowSpan);
+        Assert.Equal(2, table.Rows[3].Cells[0].ColSpan);
+        Assert.Equal(1, table.Rows[3].Cells[1].ColSpan);
+        AssertValid(column);
+    }
+
+    [Fact]
+    public void EditsHeaderSplitAndAlignmentOnAStyledTable()
+    {
+        using var original = CreatePackage("""
+            <w:tbl>
+              <w:tblPr><w:tblStyle w:val="Register"/><w:tblLayout w:type="fixed"/></w:tblPr>
+              <w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>
+              <w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>Heading</w:t></w:r></w:p></w:tc></w:tr>
+              <w:tr><w:tc><w:p><w:r><w:t>Details</w:t></w:r></w:p></w:tc></w:tr>
+              <w:tr><w:tc><w:p><w:r><w:t>Last row</w:t></w:r></w:p></w:tc></w:tr>
+            </w:tbl>
+            """, styles: """
+            <w:style w:type="table" w:styleId="Register">
+              <w:tblPr>
+                <w:tblBorders><w:bottom w:val="single" w:sz="5" w:color="CCDAD6"/><w:insideH w:val="single" w:sz="4" w:color="CCDAD6"/></w:tblBorders>
+                <w:tblCellMar><w:top w:w="81" w:type="dxa"/><w:left w:w="132" w:type="dxa"/><w:bottom w:w="81" w:type="dxa"/><w:right w:w="132" w:type="dxa"/></w:tblCellMar>
+              </w:tblPr>
+              <w:trPr><w:cantSplit/></w:trPr>
+            </w:style>
+            """);
+        Assert.All(ReadTable(original).Rows, row => Assert.True(row.CantSplit));
+        Assert.Throws<InvalidDataException>(() => Edit(original, new("rowHeader", 0, Row: 2, Enabled: true)));
+
+        using var repeated = Edit(original, new("rowHeader", 0, Row: 1, Enabled: true));
+        Assert.Equal([true, true, false], ReadTable(repeated).Rows.Select(row => row.Header));
+        using var cleared = Edit(repeated, new("rowHeader", 0, Enabled: false));
+        Assert.All(ReadTable(cleared).Rows, row => Assert.False(row.Header));
+        AssertValid(cleared);
+        using var restored = Edit(cleared, new("rowHeader", 0, Enabled: true));
+        Assert.Equal([true, true, false], ReadTable(restored).Rows.Select(row => row.Header));
+
+        using var canSplit = Edit(restored, new("rowCantSplit", 0, Row: 1, Enabled: false));
+        Assert.Equal([true, false, true], ReadTable(canSplit).Rows.Select(row => row.CantSplit));
+        using var cantSplit = Edit(canSplit, new("rowCantSplit", 0, Row: 2, Enabled: true));
+        using var centered = Edit(cantSplit, new("tableAlign", 0, Align: "center"));
+        var table = ReadTable(centered);
+        Assert.Equal("center", table.Align);
+        Assert.Equal(["Heading", "Details", "Last row"], table.Cells().Select(CellText));
+        Assert.All(table.Cells(), cell => Assert.Equal(new WordTablePadding(81, 132, 81, 132), cell.Padding));
+        Assert.Equal(new WordTableBorder("solid", 0.5, "#ccdad6"), table.Rows[0].Cells[0].Borders?.Bottom);
+        Assert.Equal(new WordTableBorder("solid", 0.625, "#ccdad6"), table.Rows[2].Cells[0].Borders?.Bottom);
+        var saved = ReadBody(centered);
+        Assert.Equal("Register", (string?)saved.Descendants(Word + "tblStyle").Single().Attribute(Word + "val"));
+        Assert.Equal("off", (string?)saved.Descendants(Word + "cantSplit").First().Attribute(Word + "val"));
+        Assert.Null(saved.Descendants(Word + "cantSplit").Last().Attribute(Word + "val"));
+        AssertValid(centered);
+    }
+
+    [Fact]
+    public void EditsSelectedMarginSidesAndAlignmentThroughAMergedCell()
+    {
+        using var original = CreatePackage("""
+            <w:tbl>
+              <w:tblPr><w:tblCellMar><w:right w:w="144" w:type="dxa"/></w:tblCellMar></w:tblPr>
+              <w:tblGrid><w:gridCol w:w="1200"/><w:gridCol w:w="1800"/></w:tblGrid>
+              <w:tr><w:tc>
+                <w:tcPr><w:gridSpan w:val="2"/><w:vMerge w:val="restart"/>
+                  <w:tcBorders><w:top w:val="single" w:sz="8" w:color="1200AB"/></w:tcBorders>
+                  <w:shd w:val="clear" w:fill="C0FFEE"/>
+                  <w:tcMar><w:start w:w="111" w:type="dxa"/><w:bottom w:w="98" w:type="dxa"/></w:tcMar>
+                  <w:vAlign w:val="top"/>
+                </w:tcPr>
+                <w:p><w:r><w:t>Before</w:t></w:r></w:p>
+                <w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="600"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Nested</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+                <w:p><w:r><w:t>After</w:t></w:r></w:p>
+              </w:tc></w:tr>
+              <w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>
+            </w:tbl>
+            """);
+        var marginEdit = JsonSerializer.Deserialize<WordTableEdit>("""
+            {"kind":"cellMargins","source":0,"row":1,"column":1,"margins":{"top":0,"left":3.125}}
+            """, JsonSerializerOptions.Web)!;
+        using var margins = Edit(original, marginEdit);
+        using var aligned = Edit(margins, new("cellVerticalAlign", 0, Row: 1, Column: 1, Align: "middle"));
+        var cell = Assert.Single(ReadTable(aligned).Cells());
+        Assert.Equal(2, cell.ColSpan);
+        Assert.Equal(2, cell.RowSpan);
+        Assert.Equal("middle", cell.VerticalAlign);
+        Assert.Equal(new WordTablePadding(0, 144, 98, 63), cell.Padding);
+        Assert.Equal("Before\nAfter", CellText(cell));
+        Assert.Equal("Nested", CellText(Assert.Single(Assert.Single(cell.NestedTables!).Table.Cells())));
+        Assert.Equal("#c0ffee", cell.Fill);
+        Assert.Equal(new WordTableBorder("solid", 1, "#1200ab"), cell.Borders?.Top);
+        var saved = ReadBody(aligned);
+        var nativeProperties = saved.Element(Word + "tbl")!.Elements(Word + "tr").Elements(Word + "tc").Elements(Word + "tcPr");
+        Assert.All(nativeProperties, properties =>
+            Assert.Equal("center", (string?)properties.Element(Word + "vAlign")?.Attribute(Word + "val")));
+        Assert.Equal("63", (string?)nativeProperties.First().Element(Word + "tcMar")?.Element(Word + "start")?.Attribute(Word + "w"));
+        Assert.Equal("63", (string?)nativeProperties.Last().Element(Word + "tcMar")?.Element(Word + "left")?.Attribute(Word + "w"));
+        Assert.True(XNode.DeepEquals(ReadBody(original).Descendants(Word + "tbl").Last(), saved.Descendants(Word + "tbl").Last()));
+        AssertValid(aligned);
+    }
+
+    [Fact]
     public void DeletingTheOnlyTableLeavesAnEditableParagraph()
     {
         using var original = CreatePackage("<w:sectPr/>");
@@ -283,7 +489,11 @@ public sealed class WordTableAuthoringTests
             new("deleteTable", -1), new("insertRow", 0, Row: 1), new("insertColumn", 0, Column: 1),
             new("deleteRow", 0), new("deleteColumn", 0), new("fill", 0, Color: "nope"),
             new("merge", 0, Column: 1, Rows: 2), new("merge", 0, Rows: int.MaxValue),
-            new("rowHeight", 0, Size: double.NaN), new("columnWidth", 0, Size: double.PositiveInfinity)
+            new("rowHeight", 0, Size: double.NaN), new("columnWidth", 0, Size: double.PositiveInfinity),
+            new("rowHeader", 0), new("rowCantSplit", 0, Row: 2, Enabled: true), new("tableAlign", 0, Align: "justify"),
+            new("cellVerticalAlign", 0, Align: "center"), new("cellVerticalAlign", 0, Column: -1, Align: "top"),
+            new("cellMargins", 0), new("cellMargins", 0, Margins: new()), new("cellMargins", 0, Margins: new(Left: -1)),
+            new("cellMargins", 0, Margins: new(Right: double.PositiveInfinity))
         ];
         foreach (var edit in invalid)
         {
@@ -291,6 +501,9 @@ public sealed class WordTableAuthoringTests
             Assert.Equal(bytes, merged.ToArray());
         }
         Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<WordTableEdit>("""{"kind":"deleteTable"}""", JsonSerializerOptions.Web));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<WordTableEdit>("""
+            {"kind":"cellMargins","source":0,"margins":{"top":1,"start":2}}
+            """, JsonSerializerOptions.Web));
     }
 
     [Fact]
@@ -372,7 +585,9 @@ public sealed class WordTableAuthoringTests
     {
         stream.Position = 0;
         using var document = WordprocessingDocument.Open(stream, false);
-        Assert.Empty(new OpenXmlValidator(FileFormatVersions.Office2013).Validate(document).Select(error => error.Description));
+        var errors = new OpenXmlValidator(FileFormatVersions.Office2013).Validate(document)
+            .Select(error => $"{error.Path?.XPath}: {error.Description}").ToArray();
+        Assert.True(errors.Length == 0, string.Join(Environment.NewLine, errors));
     }
 
     private static string CellText(WordTableCell cell) =>

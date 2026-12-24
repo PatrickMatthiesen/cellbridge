@@ -41,7 +41,7 @@ internal static partial class BrowserSlides
             {
                 "rightArrow" or "leftArrow" or "upArrow" or "downArrow" or "leftRightArrow" or "upDownArrow"
                     => (("adj1", 50_000), ("adj2", 50_000)),
-                "roundRect" => (("adj", 16_667), default),
+                "roundRect" => ((CornerAdjustmentName, DefaultCornerAdjustment), default),
                 "triangle" or "chevron" => (("adj", 50_000), default),
                 "parallelogram" or "hexagon" or "plus" => (("adj", 25_000), default),
                 "octagon" => (("adj", 29_289), default),
@@ -113,7 +113,7 @@ internal static partial class BrowserSlides
             switch (name)
             {
                 case "roundRect":
-                    var radius = ss * Math.Clamp(a, 0, .5);
+                    var radius = ss * Math.Clamp(a, 0, MaxCornerPercent / 100);
                     if (radius == 0)
                     {
                         outline.Polygon((0, 0), (w, 0), (w, h), (0, h));

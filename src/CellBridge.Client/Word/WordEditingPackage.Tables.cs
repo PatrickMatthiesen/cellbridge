@@ -35,7 +35,7 @@ internal sealed record WordTableBorders(WordTableBorder? Top, WordTableBorder? R
 internal sealed record WordTableBorder(string Style, double Points, string? Color);
 internal sealed record WordTableParagraph(int Offset, string Style, string Align, WordRunProjection[] Runs,
     WordParagraphLayout? Layout, WordPictureLayout? Picture, double? LineSpacing, int? LineTwips,
-    int? TableParagraph = null, bool CanEditText = false);
+    int? TableParagraph = null, bool CanEditText = false, bool CanEditRuns = false);
 
 internal static partial class WordEditingPackage
 {
@@ -200,7 +200,9 @@ internal static partial class WordEditingPackage
             var tableStyleId = AttributeValue(properties?.Element(W("tblStyle"))) ?? _defaultTableStyleId;
             var splitStyle = ReadTableStyleCantSplit(tableStyleId);
             var tableLook = ReadTableLook(properties?.Element(W("tblLook")), splitStyle?.Look ?? TableLook.WordDefault);
-            var tablePadding = ReadTablePadding(properties, tableStyleId, nested: depth > 1);
+            var tableStyles = ReadStyleInheritance(tableStyleId)?.Styles ?? [];
+            var tablePadding = ReadTablePadding(properties, tableStyles, nested: depth > 1);
+            var styleBorders = tableStyles.Elements(W("tblPr")).Elements(W("tblBorders")).ToArray();
             var rows = new List<(bool Header, bool CantSplit, int? Height, WordTablePadding Padding, List<TableCell> Cells)>(
                 rowElements.Length);
             var canEditStructure = canEditTable && CanEditTableProperties(block, properties);
@@ -229,7 +231,7 @@ internal static partial class WordEditingPackage
                 var column = 0;
                 var canEditRow = canEditTable && !HasOtherNodes(row) &&
                     !row.Elements(W("trPr")).Skip(1).Any() && !row.Elements(W("tblPrEx")).Skip(1).Any();
-                canEditStructure &= canEditRow && UniqueTableProperties(rowProperties, "trHeight");
+                canEditStructure &= canEditRow && UniqueTableProperties(rowProperties, "trHeight", "tblHeader", "cantSplit");
                 foreach (var cell in row.Elements(W("tc")))
                 {
                     if (column != 0 && !Consume("\t"))
@@ -245,7 +247,7 @@ internal static partial class WordEditingPackage
 
                     var canEditCell = canEditRow && !HasOtherNodes(cell) && !cell.Elements(W("tcPr")).Skip(1).Any();
                     canEditStructure &= canEditCell &&
-                        UniqueTableProperties(cellProperties, "tcW", "gridSpan", "vMerge", "tcBorders", "shd");
+                        UniqueTableProperties(cellProperties, "tcW", "gridSpan", "vMerge", "tcBorders", "shd", "vAlign", "tcMar");
                     var paragraphs = new List<WordTableParagraph>();
                     List<WordNestedTable>? nestedTables = null;
                     foreach (var child in TableCellBlocks(cell))
@@ -300,7 +302,7 @@ internal static partial class WordEditingPackage
                 columnCount = Math.Max(columnCount, column);
                 var height = rowProperties?.Element(W("trHeight"));
                 var rowPadding = ReadCellPadding(rowExceptions?.Element(W("tblCellMar"))).WithFallback(tablePadding);
-                rows.Add((header, cantSplit, (string?)height?.Attribute(W("hRule")) == "auto"
+                rows.Add((inHeaderRows, cantSplit, (string?)height?.Attribute(W("hRule")) == "auto"
                     ? null : ReadTableTwips(height, "val"), rowPadding, cells));
             }
 
@@ -310,7 +312,8 @@ internal static partial class WordEditingPackage
                 ProjectionAlignment(AttributeValue(properties?.Element(W("jc")))),
                 (string?)properties?.Element(W("tblLayout"))?.Attribute(W("type")) == "fixed", columns,
                 rows.Select((row, index) => new WordTableRow(row.Header,
-                    row.Cells.Select(cell => ProjectTableCell(cell, properties, row.Padding, index, rows.Count, columnCount)).ToArray(),
+                    row.Cells.Select(cell => ProjectTableCell(cell, properties, styleBorders, row.Padding, index, rows.Count,
+                        columnCount)).ToArray(),
                     row.CantSplit, row.Height)).ToArray(), canEditStructure, tableIndex, canEditStructure && depth < MaxTableDepth);
 
             bool Consume(string text)
@@ -415,7 +418,6 @@ internal static partial class WordEditingPackage
                     return null;
             }
 
-            var runs = new List<WordRunProjection>();
             WordPictureLayout? picture = null;
             if (paragraph.Descendants(W("drawing")).Any())
             {
@@ -424,6 +426,14 @@ internal static partial class WordEditingPackage
                     return null;
             }
 
+            var properties = paragraph.Element(W("pPr"));
+            var canEditText = ordinal is not null && picture is null &&
+                paragraph.Element(W("hyperlink")) is null && TryReadParagraphMarkers(paragraph) &&
+                HasPlainParagraphProperties(paragraph, properties);
+            // The text edit path can retain cached page breaks when a run's text is deleted.
+            var canEditRuns = canEditText && !paragraph.Elements(W("r")).Elements(W("lastRenderedPageBreak")).Any();
+            var runs = new List<WordRunProjection>();
+            var runIndex = 0;
             foreach (var run in DisplayRuns(paragraph))
             {
                 var textRun = run;
@@ -432,30 +442,25 @@ internal static partial class WordEditingPackage
                     textRun = new XElement(run);
                     textRun.Elements(W("drawing")).Remove();
                 }
-                if (ReadRun(textRun, runs.Count) is not { } projection)
+                if (ReadRun(textRun, runIndex++) is not { } projection)
                     return null;
                 if (projection.Text.Length > 0)
-                    runs.Add(projection with { SourceRun = null });
+                    runs.Add(canEditRuns ? projection : projection with { SourceRun = null });
             }
             if (picture is not null && runs.Count != 0)
                 return null;
 
-            var properties = paragraph.Element(W("pPr"));
             var style = AttributeValue(properties?.Element(W("pStyle"))) ?? _defaultStyleId;
             var spacing = ReadLineSpacing(properties);
-            var canEditText = ordinal is not null && picture is null &&
-                paragraph.Element(W("hyperlink")) is null && TryReadParagraphMarkers(paragraph) &&
-                HasPlainParagraphProperties(paragraph, properties);
             if (ordinal is null && picture is { CanEdit: true })
                 picture = picture with { CanEdit = false };
             return new WordTableParagraph(offset, ReadStyleKind(style), ReadAlignment(properties, style) ?? "left",
                 runs.ToArray(), ReadParagraphLayout(paragraph), picture, spacing.Multiple, spacing.Twips,
-                canEditText || picture is { CanEdit: true } ? ordinal : null, canEditText);
+                canEditText || picture is { CanEdit: true } ? ordinal : null, canEditText, canEditRuns);
         }
 
-        private WordTablePadding ReadTablePadding(XElement? tableProperties, string? styleId, bool nested)
+        private WordTablePadding ReadTablePadding(XElement? tableProperties, XElement[] styles, bool nested)
         {
-            var styles = ReadStyleInheritance(styleId)?.Styles ?? [];
             var tablePadding = nested ? ReadNestedCellPaddingFallback(styles) : EmptyCellPadding;
             var styleCellPadding = EmptyCellPadding;
             foreach (var style in styles.Reverse())
@@ -504,7 +509,7 @@ internal static partial class WordEditingPackage
         private XElement? TableSide(XElement? source, string side, string? logical) =>
             (logical is null ? null : source?.Element(W(logical))) ?? source?.Element(W(side));
 
-        private WordTableCell ProjectTableCell(TableCell cell, XElement? table, WordTablePadding rowPadding,
+        private WordTableCell ProjectTableCell(TableCell cell, XElement? table, XElement[] styleBorders, WordTablePadding rowPadding,
             int row, int rowCount, int columnCount)
         {
             var properties = cell.Properties;
@@ -531,9 +536,18 @@ internal static partial class WordEditingPackage
                 borders is { Top: null, Right: null, Bottom: null, Left: null } ? null : borders,
                 cell.Paragraphs, cell.NestedTables);
 
-            WordTableBorder? Border(XElement? source, string side, string outerOrInside, string? logical = null) =>
-                ReadTableBorder(TableSide(source, side, logical)) ??
-                ReadTableBorder(TableSide(tableBorders, outerOrInside, side == outerOrInside ? logical : null));
+            WordTableBorder? Border(XElement? source, string side, string outerOrInside, string? logical = null)
+            {
+                var tableLogical = side == outerOrInside ? logical : null;
+                var direct = ReadTableBorder(TableSide(source, side, logical)) ??
+                    ReadTableBorder(TableSide(tableBorders, outerOrInside, tableLogical));
+                if (direct is not null)
+                    return direct;
+                foreach (var style in styleBorders)
+                    if (ReadTableBorder(TableSide(style, outerOrInside, tableLogical)) is { } inherited)
+                        return inherited;
+                return null;
+            }
         }
 
         private bool HasTableGridSkip(XElement? skip) => skip is not null && ReadTableInteger(skip, "val", MaxTableColumns) != 0;

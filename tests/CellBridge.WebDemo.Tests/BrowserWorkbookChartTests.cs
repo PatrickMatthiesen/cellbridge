@@ -203,6 +203,45 @@ public sealed class BrowserWorkbookChartTests
     }
 
     [Fact]
+    public void RetriesBudgetInterruptedFormulaBeforeProjectingChartValues()
+    {
+        const string total = "SUM(Inputs!G1:G2)";
+        // Each dependency scans 54,000 cells. Together they exceed one cell's allowance.
+        const string dependency = "SUMPRODUCT(A1:F9000)";
+        var data = new SheetData(new Row(
+            new Cell(new CellFormula(total)) { CellReference = "A1" }) { RowIndex = 1u });
+        var inputs = new SheetData(
+            new Row(new Cell(new CellValue("0.25")) { CellReference = "A1" },
+                new Cell(new CellFormula(dependency)) { CellReference = "G1" }) { RowIndex = 1u },
+            new Row(new Cell(new CellFormula(dependency)) { CellReference = "G2" }) { RowIndex = 2u });
+        using var workbook = new MemoryStream(Workbook(data: data, inputs: inputs));
+
+        Verify(BrowserWorkbook.Read(workbook), "0.5", .5);
+
+        BrowserChange[] changes = [new("Inputs", "A1", "0.375")];
+        workbook.Position = 0;
+        Verify(BrowserWorkbook.Preview(workbook, changes), "0.75", .75);
+
+        workbook.Position = 0;
+        using var saved = BrowserWorkbook.Apply(workbook, changes);
+        Verify(BrowserWorkbook.Read(saved), "0.75", .75);
+
+        static void Verify(BrowserSheet[] sheets, string expected, double chartPoint)
+        {
+            var dashboard = sheets.Single(sheet => sheet.Name == "Dashboard");
+            var cell = Assert.Single(dashboard.Cells, cell => cell.Address == "A1");
+            Assert.Equal(expected, cell.Value);
+            Assert.Equal("=" + total, cell.Formula);
+            Assert.Equal("number", cell.ResultType);
+            Assert.True(cell.Calculated);
+            Assert.False(cell.ReadOnly);
+            var chart = Assert.Single(dashboard.Charts!);
+            Assert.False(chart.UsesSavedData);
+            Assert.Equal(chartPoint, Assert.Single(chart.Series).Values[0]);
+        }
+    }
+
+    [Fact]
     public void ReadsAndSavesChartValuesCalculatedFromNamesAndTableColumns()
     {
         var data = new SheetData(new Row(

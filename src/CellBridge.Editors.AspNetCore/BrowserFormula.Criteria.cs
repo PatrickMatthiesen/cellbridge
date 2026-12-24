@@ -65,6 +65,61 @@ internal static partial class BrowserFormula
             return result.Length <= MaxCellTextLength ? CalculationValue.String(result.ToString()) : ValueError;
         }
 
+        private CalculationValue? EvaluateTextJoin(Expression[] arguments, int depth)
+        {
+            var evaluated = Evaluate(arguments[0], depth);
+            if (evaluated is not { } separator || separator.Type == ExcelCellType.Error)
+                return evaluated;
+
+            evaluated = Evaluate(arguments[1], depth);
+            if (evaluated is not { } logical || logical.Type == ExcelCellType.Error)
+                return evaluated;
+            if (logical.Type == ExcelCellType.String || !TryNumericValue(logical, out var number))
+                return ValueError;
+
+            var delimiter = separator.Display() ?? "";
+            var ignoreEmpty = number != 0;
+            var result = new StringBuilder();
+            var hasItem = false;
+            foreach (var argument in arguments.AsSpan(2))
+            {
+                if (FindRange(_currentCell, argument) is { } range)
+                {
+                    foreach (var value in AggregateRangeValues(range, depth, includeMissing: !ignoreEmpty))
+                        if (!Append(value, out var failure))
+                            return failure;
+                }
+                else if (!Append(Evaluate(argument, depth), out var failure))
+                {
+                    return failure;
+                }
+            }
+            return CalculationValue.String(result.ToString());
+
+            bool Append(CalculationValue? evaluated, out CalculationValue? failure)
+            {
+                failure = evaluated;
+                if (evaluated is not { } value || value.Type == ExcelCellType.Error)
+                    return false;
+                var text = value.Display() ?? "";
+                if (ignoreEmpty && text.Length == 0)
+                    return true;
+
+                var separatorLength = hasItem ? delimiter.Length : 0;
+                if (text.Length > MaxCellTextLength - result.Length - separatorLength)
+                {
+                    failure = ValueError;
+                    return false;
+                }
+                Step(depth, text.Length + separatorLength);
+                if (hasItem)
+                    result.Append(delimiter);
+                result.Append(text);
+                hasItem = true;
+                return true;
+            }
+        }
+
         private CalculationValue? EvaluateDate(Call call, int depth)
         {
             var date1904 = _workbook.Date1904;

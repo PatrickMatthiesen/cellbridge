@@ -7,7 +7,7 @@ using Xdr = DocumentFormat.OpenXml.Drawing.Spreadsheet;
 
 namespace CellBridge.WebDemo.Tests;
 
-public sealed class BrowserWorkbookVisualAuthoringTests
+public sealed partial class BrowserWorkbookVisualAuthoringTests
 {
     private const string SheetName = "Data O'Brien";
 

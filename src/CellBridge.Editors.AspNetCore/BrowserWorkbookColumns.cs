@@ -11,13 +11,115 @@ namespace CellBridge.Editors.AspNetCore;
 
 internal static partial class BrowserWorkbookTables
 {
-    internal static void ApplyColumnEdit(WorkbookPart book, WorksheetPart sheet, BrowserWorkbookEdit edit)
+    internal static void ProjectEditableHeaders(ExcelPackage package, IReadOnlyList<ExcelSheet> visible, BrowserSheet[] sheets)
+    {
+        if (!sheets.Any(sheet => !sheet.ReadOnly && sheet.Layout.Tables?.Any(table => table.Header) == true))
+            return;
+
+        var candidates = new List<EditableTableHeaders>();
+        try
+        {
+            if (package.TypedWorkbook() is not { Workbook: { } workbook } book ||
+                BrowserWorkbook.ReadValidationEditRanges(package) is not { } validations)
+                return;
+            var dependencies = new HeaderRenameDependencies(book);
+            SharedStringItem[]? shared = null;
+            for (var index = 0; index < sheets.Length; index++)
+            {
+                var sheetId = visible[index].SheetId;
+                if (sheets[index] is not { ReadOnly: false, Layout.Tables: { } tables } ||
+                    !tables.Any(table => table.Header) ||
+                    package.TypedWorksheet(book, sheetId) is not { } sheet)
+                    continue;
+
+                var entries = ReadColumnTables(sheet);
+                var cells = new SheetCells(sheet);
+                var conflicts = ColumnCellConflictRanges(sheet, cells).ToArray();
+                foreach (var target in entries)
+                {
+                    var table = Definition(target.Part);
+                    var range = target.Range;
+                    var bounds = new BrowserReadOnlyRange(range.Start.Row, range.Start.Column, range.End.Row, range.End.Column);
+                    var layoutIndex = Array.FindIndex(tables, layout =>
+                        layout.Header && layout.Name == table.DisplayName?.Value && layout.Range == bounds);
+                    if (layoutIndex < 0)
+                        continue;
+                    try
+                    {
+                        ValidateColumnTarget(workbook, sheet, target, entries.Where(entry => entry != target), validations[sheetId]);
+                    }
+                    catch (InvalidDataException)
+                    {
+                        continue;
+                    }
+
+                    var binding = new HeaderRenameTable(sheet, target);
+                    if (!dependencies.CanRename(binding))
+                        continue;
+                    var header = new CellRange(range.Start, range.End with { Row = range.Start.Row });
+                    var blocked = new bool[Width(header)];
+                    foreach (var conflict in conflicts)
+                    {
+                        if (!ExcelPlainTable.Intersects(header, conflict))
+                            continue;
+                        var start = Math.Max(header.Start.Column, conflict.Start.Column);
+                        var end = Math.Min(header.End.Column, conflict.End.Column);
+                        Array.Fill(blocked, true, start - header.Start.Column, end - start + 1);
+                    }
+
+                    var addresses = new List<string>();
+                    var columnIndex = 0;
+                    foreach (var column in table.TableColumns!.Elements<TableColumn>())
+                    {
+                        var offset = columnIndex++;
+                        var address = header.Start with { Column = header.Start.Column + offset };
+                        if (blocked[offset] || cells.Find(address) is not { } cell)
+                            continue;
+                        if (cell.DataType?.Value == CellValues.SharedString)
+                            shared ??= book.SharedStringTablePart?.SharedStringTable?.Elements<SharedStringItem>().ToArray() ?? [];
+                        if (IsPlainHeader(book, cell, column, shared))
+                            addresses.Add(address.ToString());
+                    }
+                    if (addresses.Count > 0)
+                        candidates.Add(new(tables, layoutIndex, addresses.ToArray(), binding));
+                }
+            }
+
+            if (candidates.Count == 0)
+                return;
+            // Read each dependency part once, including hidden sheets and native chart and pivot definitions.
+            foreach (var (part, node) in TableDependencyNodes(book))
+            {
+                candidates.RemoveAll(candidate => !dependencies.TryReadFormula(candidate.Binding, part, node, out _));
+                if (candidates.Count == 0)
+                    return;
+            }
+        }
+        catch (Exception error) when (error is InvalidDataException or IOException or XmlException or ArgumentException or
+            InvalidOperationException or FormatException or OverflowException or NotSupportedException or OpenXmlPackageException)
+        {
+            // Leave rename unavailable when the native parts cannot be checked.
+            return;
+        }
+
+        foreach (var candidate in candidates)
+        {
+            package.Charge(64L * candidate.Addresses.Length);
+            candidate.Tables[candidate.Index] = candidate.Tables[candidate.Index] with { EditableHeaders = candidate.Addresses };
+        }
+    }
+
+    private sealed record EditableTableHeaders(BrowserNativeTable[] Tables, int Index, string[] Addresses,
+        HeaderRenameTable Binding);
+
+    internal static void ApplyColumnEdit(ExcelPackage package, uint sheetId, WorkbookPart book, WorksheetPart sheet,
+        BrowserWorkbookEdit edit, IEnumerable<CellRange> validations)
     {
         var selection = ReadRange(edit.Range);
         if (selection.Start != selection.End || !BrowserWorkbook.Grid.Contains(selection.Start))
             throw new InvalidDataException("Choose one cell inside an Excel table.");
 
-        var tables = sheet.TableDefinitionParts.Select(part => new TableEntry(part, ReadRange(Definition(part).Reference))).ToArray();
+        var tables = edit.Kind == "clearTableColumnFormula" ? ReadTableEntries(sheet) : ReadColumnTables(sheet);
         var targets = tables.Where(entry => entry.Range.Contains(selection.Start)).Take(2).ToArray();
         if (targets.Length != 1)
             throw new InvalidDataException("Choose a cell inside one Excel table.");
@@ -26,14 +128,8 @@ internal static partial class BrowserWorkbookTables
         var workbook = book.Workbook ?? throw new InvalidDataException("The workbook has no workbook data.");
         var range = target.Range;
         var totals = table.TotalsRowCount?.Value ?? 0;
-        if (!BrowserWorkbook.Grid.Contains(range.End) || target.Part.Parts.Any() ||
-            table.HeaderRowCount?.Value == 0 || range.End.Row - range.Start.Row <= totals ||
-            ExcelPlainTable.Read(XElement.Parse(table.OuterXml), int.MaxValue) is null ||
-            WorksheetRoot(sheet).GetFirstChild<WorksheetExtensionList>() is not null ||
-            workbook.CalculationProperties?.ReferenceMode?.Value == ReferenceModeValues.R1C1)
-            throw new InvalidDataException("Open this table in Excel to change its columns or totals row.");
         var otherTables = tables.Where(entry => entry != target).ToArray();
-        RejectOverlap(sheet, otherTables, range);
+        ValidateColumnTarget(workbook, sheet, target, otherTables, validations);
 
         var cells = new SheetCells(sheet);
         var columns = table.TableColumns!.Elements<TableColumn>().ToArray();
@@ -47,7 +143,7 @@ internal static partial class BrowserWorkbookTables
                     return;
                 break;
             case "toggleTableTotals":
-                ToggleTotals(book, sheet, target, cells, columns, selectedColumn, otherTables);
+                ToggleTotals(book, sheet, target, cells, columns, selectedColumn, otherTables, validations);
                 break;
             case "setTableColumnFormula":
                 var lastDataRow = range.End.Row - (int)totals;
@@ -55,10 +151,32 @@ internal static partial class BrowserWorkbookTables
                     throw new InvalidDataException("Choose a data cell in the calculated column.");
                 SetColumnFormula(sheet, target, cells, columns, selectedColumn, lastDataRow, edit.Name?.Trim());
                 break;
+            case "clearTableColumnFormula":
+                ClearColumnFormula(package, sheetId, workbook, sheet, target, cells, columns,
+                    selectedColumn, range.End.Row - (int)totals);
+                break;
         }
 
         cells.SaveDimensions();
         BrowserWorkbook.InvalidateCalculation(book, workbook);
+    }
+
+    private static TableEntry[] ReadColumnTables(WorksheetPart sheet) =>
+        sheet.TableDefinitionParts.Select(part => new TableEntry(part, ReadRange(Definition(part).Reference))).ToArray();
+
+    private static void ValidateColumnTarget(Workbook workbook, WorksheetPart sheet, TableEntry target,
+        IEnumerable<TableEntry> otherTables, IEnumerable<CellRange> validations)
+    {
+        var table = Definition(target.Part);
+        var range = target.Range;
+        if (!BrowserWorkbook.Grid.Contains(range.End) || target.Part.Parts.Any() || target.Part.ExternalRelationships.Any() ||
+            table.HeaderRowCount?.Value == 0 || range.End.Row - range.Start.Row <= (table.TotalsRowCount?.Value ?? 0) ||
+            ExcelPlainTable.Read(XElement.Parse(table.OuterXml), int.MaxValue) is null ||
+            WorksheetRoot(sheet).GetFirstChild<WorksheetExtensionList>() is not null ||
+            workbook.CalculationProperties?.ReferenceMode?.Value == ReferenceModeValues.R1C1)
+            throw new InvalidDataException("Open this table in Excel to change its columns or totals row.");
+        RejectOverlap(sheet, otherTables, range);
+        BrowserWorkbook.RejectValidationOverlap(validations, range);
     }
 
     private static bool RenameHeader(WorkbookPart book, WorksheetPart sheet, TableEntry target, SheetCells cells,
@@ -81,14 +199,13 @@ internal static partial class BrowserWorkbookTables
         var address = target.Range.Start with { Column = target.Range.Start.Column + index };
         var cell = cells.Find(address);
         var column = columns[index];
-        if (cell is null || HasCellMetadata(cell) || cell.CellFormula is not null ||
-            PlainHeaderText(book, cell) != column.Name!.Value)
+        if (cell is null || !IsPlainHeader(book, cell, column))
             throw new InvalidDataException("Open this header in Excel to rename it safely.");
-        if (name == column.Name.Value)
+        if (name == column.Name!.Value)
             return false;
 
         RejectColumnCellConflicts(sheet, cells, new(address, address));
-        RejectTableColumnDependencies(book, sheet, target, totalsRow: null);
+        RewriteHeaderReferences(book, new HeaderRenameTable(sheet, target), cells, column.Name!.Value!, name);
         column.Name = name;
         cell.CellValue = null;
         cell.DataType = CellValues.InlineString;
@@ -96,19 +213,24 @@ internal static partial class BrowserWorkbookTables
         return true;
     }
 
-    private static string? PlainHeaderText(WorkbookPart book, Cell cell) => cell.DataType?.Value switch
+    private static bool IsPlainHeader(WorkbookPart book, Cell cell, TableColumn column, SharedStringItem[]? shared = null) =>
+        !HasCellMetadata(cell) && cell.ChildElements.Count == 1 && cell.CellFormula is null &&
+        cell.GetAttributes().All(attribute => attribute.NamespaceUri.Length == 0 && attribute.LocalName is ("r" or "s" or "t")) &&
+        PlainHeaderText(book, cell, shared) == column.Name!.Value;
+
+    private static string? PlainHeaderText(WorkbookPart book, Cell cell, SharedStringItem[]? shared = null) => cell.DataType?.Value switch
     {
         var type when type == CellValues.InlineString && cell.InlineString?.ChildElements is [Text text] => text.Text,
         var type when type == CellValues.String => cell.CellValue?.Text,
         var type when type == CellValues.SharedString &&
             int.TryParse(cell.CellValue?.Text, NumberStyles.None, CultureInfo.InvariantCulture, out var item) &&
-            book.SharedStringTablePart?.SharedStringTable?.Elements<SharedStringItem>().ElementAtOrDefault(item)
-                ?.ChildElements is [Text text] => text.Text,
+            (shared is null ? book.SharedStringTablePart?.SharedStringTable?.Elements<SharedStringItem>().ElementAtOrDefault(item) :
+                shared.ElementAtOrDefault(item))?.ChildElements is [Text text] => text.Text,
         _ => null
     };
 
     private static void ToggleTotals(WorkbookPart book, WorksheetPart sheet, TableEntry target, SheetCells cells,
-        TableColumn[] columns, int selectedColumn, TableEntry[] otherTables)
+        TableColumn[] columns, int selectedColumn, TableEntry[] otherTables, IEnumerable<CellRange> validations)
     {
         var table = Definition(target.Part);
         var range = target.Range;
@@ -117,6 +239,8 @@ internal static partial class BrowserWorkbookTables
         var totalRange = new CellRange(range.Start with { Row = row }, range.End with { Row = row });
         if (!BrowserWorkbook.Grid.Contains(totalRange.End))
             throw new InvalidDataException("The totals row would fall outside the browser grid.");
+        if (!visible)
+            BrowserWorkbook.RejectValidationOverlap(validations, totalRange);
         RejectOverlap(sheet, otherTables, totalRange);
         RejectColumnCellConflicts(sheet, cells, totalRange);
 
@@ -182,8 +306,10 @@ internal static partial class BrowserWorkbookTables
             string.Equals(actual, sum, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string TableColumnReference(TableColumn column) => "[" +
-        Regex.Replace(column.Name!.Value!, @"[\[\]#@']", "'$0") + "]";
+    private static string TableColumnReference(TableColumn column) => TableColumnReference(column.Name!.Value!);
+
+    private static string TableColumnReference(string name) => "[" +
+        Regex.Replace(name, @"[\[\]#@']", "'$0") + "]";
 
     private static void SetColumnFormula(WorksheetPart sheet, TableEntry target, SheetCells cells, TableColumn[] columns,
         int index, int lastDataRow, string? formula)
@@ -194,24 +320,11 @@ internal static partial class BrowserWorkbookTables
             BrowserFormula.ReadCalculatedColumn(formula[1..], table.DisplayName!.Value!) is not { } parsed)
             throw new InvalidDataException("Enter a formula using arithmetic and columns in this row, such as =[@Price]*[@Quantity].");
 
-        var columnNumber = target.Range.Start.Column + index;
-        var data = new CellRange(new(target.Range.Start.Row + 1, columnNumber), new(lastDataRow, columnNumber));
+        var data = TableColumnDataRange(target, index, lastDataRow);
         if ((long)(lastDataRow - data.Start.Row + 1) * parsed.Stored.Length > 1_000_000)
             throw new InvalidDataException("Choose a shorter formula for this table.");
         RejectColumnCellConflicts(sheet, cells, data);
-        foreach (var header in parsed.Headers)
-        {
-            var sourceIndex = Array.FindIndex(columns, candidate =>
-                string.Equals(header, candidate.Name?.Value, StringComparison.OrdinalIgnoreCase));
-            if (sourceIndex < 0 || sourceIndex == index || columns[sourceIndex].CalculatedColumnFormula is not null)
-                throw new InvalidDataException("Use existing input columns from this table in the calculation.");
-            var source = target.Range.Start.Column + sourceIndex;
-            var input = new CellRange(data.Start with { Column = source }, data.End with { Column = source });
-            if (cells.Entries.Any(entry => entry.Value.CellFormula is { } existing &&
-                    (input.Contains(entry.Key) || existing.Reference?.Value is { } reference &&
-                        ExcelPlainTable.Intersects(input, ReadRange(reference)))))
-                throw new InvalidDataException("Use table columns with plain input values in the calculation.");
-        }
+        RequirePlainColumnInputs(target, cells, columns, index, lastDataRow, parsed.Headers);
 
         var original = column.CalculatedColumnFormula?.Text;
         foreach (var address in data.Enumerate(BrowserWorkbook.Grid.End.Row))
@@ -229,34 +342,72 @@ internal static partial class BrowserWorkbookTables
             WriteTableFormula(cells.GetOrCreate(address), parsed.Stored);
     }
 
-    private static void RejectColumnCellConflicts(WorksheetPart sheet, SheetCells cells, CellRange range)
+    private static CellRange TableColumnDataRange(TableEntry target, int index, int lastDataRow)
     {
-        var worksheet = WorksheetRoot(sheet);
-        if (worksheet.Descendants<Hyperlink>().Any(link =>
-                ExcelPlainTable.Intersects(range, ReadRange(link.Reference))) ||
-            worksheet.Descendants<DataValidation>().Any(validation =>
-                (validation.SequenceOfReferences?.InnerText ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
-                .Any(reference => ExcelPlainTable.Intersects(range, ReadRange(reference)))) ||
-            cells.Entries.Any(entry => entry.Value.CellFormula?.Reference?.Value is { } reference &&
-                ExcelPlainTable.Intersects(range, ReadRange(reference))))
-            throw new InvalidDataException("Choose table cells without hyperlinks, validation rules, or shared and array formulas.");
+        var column = target.Range.Start.Column + index;
+        return new(new(target.Range.Start.Row + 1, column), new(lastDataRow, column));
     }
 
+    private static void RequirePlainColumnInputs(TableEntry target, SheetCells cells, TableColumn[] columns, int index,
+        int lastDataRow, string[] headers, bool checkMetadata = false)
+    {
+        foreach (var header in headers)
+        {
+            var sourceIndex = Array.FindIndex(columns, candidate =>
+                string.Equals(header, ExcelPackage.DecodeString(candidate.Name!.Value!), StringComparison.OrdinalIgnoreCase));
+            if (sourceIndex < 0 || sourceIndex == index || columns[sourceIndex].CalculatedColumnFormula is not null)
+                throw BrowserWorkbook.InputError("Use existing input columns from this table in the calculation.");
+            var input = TableColumnDataRange(target, sourceIndex, lastDataRow);
+            if (cells.Entries.Any(entry => entry.Value.CellFormula is { } existing &&
+                    (input.Contains(entry.Key) || existing.Reference?.Value is { } reference &&
+                        ExcelPlainTable.Intersects(input, ReadRange(reference))) ||
+                    checkMetadata && input.Contains(entry.Key) && HasCellMetadata(entry.Value)))
+                throw BrowserWorkbook.InputError("Use table columns with plain input values in the calculation.");
+        }
+    }
+
+    private static void RejectColumnCellConflicts(WorksheetPart sheet, SheetCells cells, CellRange range)
+    {
+        if (ColumnCellConflictRanges(sheet, cells).Any(conflict => ExcelPlainTable.Intersects(range, conflict)))
+            throw new InvalidDataException("Choose table cells without hyperlinks or shared and array formulas.");
+    }
+
+    private static IEnumerable<CellRange> ColumnCellConflictRanges(WorksheetPart sheet, SheetCells cells)
+    {
+        var worksheet = WorksheetRoot(sheet);
+        foreach (var link in worksheet.Descendants<Hyperlink>())
+            yield return ReadRange(link.Reference);
+        foreach (var entry in cells.Entries)
+            if (entry.Value.CellFormula?.Reference?.Value is { } reference)
+                yield return ReadRange(reference);
+    }
+
+    private static bool HasHeaderDefinitionDependencies(Table table, Regex names)
+    {
+        return table.TableColumns!.Elements<TableColumn>().Any(column =>
+            UsesColumnFormula(column.CalculatedColumnFormula?.Text) || UsesColumnFormula(column.TotalsRowFormula?.Text));
+
+        bool UsesColumnFormula(string? formula) => formula is not null &&
+            (formula.Contains('[') || names.IsMatch(formula) || formula.Contains("INDIRECT(", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static InvalidDataException ColumnDependencyError() =>
+        new("Open this table in Excel to change it while formulas or objects depend on its structure.");
+
     private static void RejectTableColumnDependencies(WorkbookPart book, WorksheetPart sheet, TableEntry target,
-        CellRange? totalsRow)
+        CellRange totalsRow)
     {
         var table = Definition(target.Part);
         var displayName = table.DisplayName!.Value!;
         if (table.TableColumns!.Elements<TableColumn>().Any(column =>
                 column.CalculatedColumnFormula?.Text is { } formula && formula.Contains('[') &&
-                (totalsRow is null || BrowserFormula.ReadCalculatedColumn(formula, displayName) is null)) ||
-            HasTableDependencies(book, sheet, target, totalsRow is null ? null : CanKeepFormula))
-            throw new InvalidDataException("Open this table in Excel to change it while formulas or objects depend on its structure.");
+                BrowserFormula.ReadCalculatedColumn(formula, displayName) is null) ||
+            HasTableDependencies(book, sheet, target, CanKeepFormula))
+            throw ColumnDependencyError();
 
-        bool CanKeepFormula(XElement node) => totalsRow is { } total &&
-            node.Name.LocalName == "f" && node.Parent is { Name.LocalName: "c" } parent &&
+        bool CanKeepFormula(XElement node) => node.Name.LocalName == "f" && node.Parent is { Name.LocalName: "c" } parent &&
             ExcelPlainTable.TryRange((string?)parent.Attribute("r"), out var cell) &&
-            (total.Contains(cell.Start) ||
+            (totalsRow.Contains(cell.Start) ||
                 target.Range.Contains(cell.Start) && BrowserFormula.ReadCalculatedColumn(node.Value, displayName) is not null);
     }
 

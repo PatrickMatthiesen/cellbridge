@@ -15,6 +15,8 @@ const markup = (await readFile(new URL('Word.html', assets), 'utf8'))
     .replaceAll('{{libraryUrl}}', '/custom/library')
     .replaceAll('{{assets}}', '/custom/assets/v1');
 const sessionScript = await readFile(new URL('editor-session.js', assets), 'utf8');
+const toolbarScript = await readFile(new URL('editor-toolbar.js', assets), 'utf8');
+const menuScript = await readFile(new URL('editor-menu.js', assets), 'utf8');
 // jsdom does not execute module scripts. Bundle the same entry point in memory.
 const { outputFiles: [script] } = await build({
     entryPoints: [fileURLToPath(new URL('word.js', assets))],
@@ -46,7 +48,8 @@ const imported = {
 const conflictResponse = () => Response.json({ error: 'The document has changed.' }, { status: 409 });
 
 async function openWord(t, {
-    conflict = false, data = imported, beforeSave, reviewResponse, objectResponse, referrer, fresh, peerCanWrite,
+    conflict = false, data = imported, beforeSave, reviewResponse, objectResponse, styleResponse, referrer, fresh, peerCanWrite,
+    phone = false, loadToolbar = true, history = false,
 } = {}) {
     const { window } = new JSDOM(markup, {
         url: `https://cellbridge.test/custom/edit/${documentId}`,
@@ -58,6 +61,7 @@ async function openWord(t, {
     const saves = [];
     const reads = [];
     const presence = [];
+    const predecessors = new Map();
     let current = data;
     let peerVersion;
     let online = true;
@@ -66,7 +70,15 @@ async function openWord(t, {
         t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
         Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
     }
-    window.matchMedia = () => ({ matches: false });
+    const phoneHeader = Object.assign(new window.EventTarget(), { matches: phone });
+    window.matchMedia = query => {
+        if (query === '(max-width: 780px)') return phoneHeader;
+        return Object.assign(new window.EventTarget(), { matches: false });
+    };
+    window.Element.prototype.getClientRects = function () {
+        if (!this.isConnected || this.closest('[hidden], [inert]')) return [];
+        return [new window.DOMRect(0, 0, 32, 32)];
+    };
     window.ResizeObserver = class { observe() {} };
     // jsdom does not implement a dialog's top layer or default Escape action.
     window.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
@@ -74,6 +86,8 @@ async function openWord(t, {
     window.TextEncoder = TextEncoder;
     window.Range.prototype.getBoundingClientRect = () => new window.DOMRect();
     window.Range.prototype.getClientRects = () => [];
+    // jsdom has no layout or scrolling. Navigation tests supply their own scroll spy.
+    window.scrollBy = () => {};
     window.fetch = async (url, options) => {
         if (url === new URL(`${apiUrl}/presence`, window.location.href).href) {
             presence.push(options);
@@ -95,9 +109,15 @@ async function openWord(t, {
         if (conflict) return conflictResponse();
         const revision = saves.length + 1;
         let update;
-        if (body.review) {
+        if (body.restore) {
+            update = predecessors.get(body.restore);
+            assert.ok(update, 'A paragraph save cannot be restored');
+        } else if (body.review) {
             assert.ok(reviewResponse, 'Unexpected review request');
             update = await reviewResponse(body.review, current);
+        } else if (body.styleEdit) {
+            assert.ok(styleResponse, 'Unexpected style request');
+            update = await styleResponse(body.styleEdit, current);
         } else if (body.objectEdit) {
             assert.ok(objectResponse, 'Unexpected object request');
             update = await objectResponse(body.objectEdit, current);
@@ -105,15 +125,17 @@ async function openWord(t, {
             update = {
                 paragraphs: body.paragraphs.map((block, source) => {
                     if (block.readOnly) return { ...block, source };
-                    const before = current.paragraphs.find(paragraph => paragraph.source === block.source);
-                    const { lineSpacing, lineRule, lineTwips, ...paragraph } = block;
+                    const before = current.paragraphs.find(paragraph => paragraph.source === (block.source ?? block.splitFrom));
+                    const { lineSpacing, lineRule, lineTwips, settings, splitFrom, ...paragraph } = block;
                     const { lineSpacing: previousMultiple, lineRule: previousRule, lineTwips: previousTwips } = before ?? {};
                     const spacing = lineSpacing != null ? { lineSpacing }
                         : lineRule === 'inherit' ? {}
                         : lineRule != null ? { lineRule, lineTwips }
                         : { lineSpacing: previousMultiple, lineRule: previousRule, lineTwips: previousTwips };
                     return {
-                        ...paragraph, ...spacing, source, runs: block.runs.map((entry, sourceRun) => {
+                        ...paragraph, ...spacing, source,
+                        settings: settings == null ? before?.settings : Object.keys(settings).length ? settings : undefined,
+                        runs: block.runs.map((entry, sourceRun) => {
                             const original = before?.runs.find(run => run.sourceRun === entry.sourceRun);
                             const run = { ...entry, sourceRun };
                             if (entry.highlight === 'inherit') delete run.highlight;
@@ -125,12 +147,15 @@ async function openWord(t, {
             };
             if (current.layout) update.layout = {
                 ...current.layout,
-                blocks: body.paragraphs.map(block => current.layout.blocks[block.source] ?? {}),
+                blocks: body.paragraphs.map(block => current.layout.blocks[block.source ?? block.splitFrom] ?? {}),
             };
         }
+        const proof = history && (!body.paragraphs || body.history) ? `proof-${revision}` : undefined;
+        if (proof && !body.paragraphs) predecessors.set(proof, current);
         current = {
             ...current,
             ...update,
+            history: proof,
             version: `revision-${revision}`,
             csrfToken: `token-${revision}`,
         };
@@ -138,6 +163,8 @@ async function openWord(t, {
     };
 
     window.eval(sessionScript);
+    window.eval(menuScript);
+    if (loadToolbar) window.eval(toolbarScript);
     window.eval(script.text);
     await setImmediate();
     const byId = id => document.getElementById(id);
@@ -147,6 +174,10 @@ async function openWord(t, {
     assert.ok(editor);
     return {
         window, document, byId, editor, reads, saves, status, presence,
+        resizeHeader(narrow) {
+            phoneHeader.matches = narrow;
+            phoneHeader.dispatchEvent(new window.Event('change'));
+        },
         connection(connected, version = peerVersion) {
             online = connected;
             peerVersion = version;
@@ -174,11 +205,11 @@ function select({ document, window, editor }, start, from, end = start, to = fro
     document.dispatchEvent(new window.Event('selectionchange'));
 }
 
-async function typeText(fixture, node, offset, text) {
+async function typeText(fixture, node, offset, text, { isComposing = false } = {}) {
     const { window, document, editor } = fixture;
-    const input = { inputType: 'insertText', data: text, bubbles: true };
+    const input = { inputType: isComposing ? 'insertCompositionText' : 'insertText', data: text, bubbles: true, isComposing };
     select(fixture, node, offset);
-    if (editor.dispatchEvent(new window.InputEvent('beforeinput', { ...input, cancelable: true }))) {
+    if (editor.dispatchEvent(new window.InputEvent('beforeinput', { ...input, cancelable: !isComposing }))) {
         // jsdom does not perform the browser's default contenteditable mutation.
         const range = document.getSelection().getRangeAt(0);
         if (node.nodeType === window.Node.TEXT_NODE) {
@@ -245,6 +276,22 @@ const peerRevision = {
         paragraph(2, collaborative.paragraphs[1].runs),
     ],
 };
+
+test('Word keeps an immediate keyboard jump to the beginning after focus', async t => {
+    const fixture = await openWord(t);
+    const { editor, document } = fixture;
+    const last = textNode(fixture, editor, 'Next paragraph');
+    select(fixture, last, 3);
+    editor.blur();
+    editor.focus();
+    press(fixture, editor, 'Home', { ctrlKey: true });
+    const selection = document.getSelection();
+    assert.equal(selection.focusNode, textNode(fixture, editor, 'Alpha'));
+    assert.equal(selection.focusOffset, 0);
+    press(fixture, editor, 'End', { ctrlKey: true });
+    assert.equal(selection.focusNode, last);
+    assert.equal(selection.focusOffset, last.length);
+});
 
 test('a clean peer refresh preserves Word selection, focus and scroll and resets undo history', async t => {
     const fixture = await openWord(t, { data: collaborative, fresh: peerRevision });
@@ -353,6 +400,9 @@ test('a peer refresh clears a protected preview selection when its match is miss
             assert.equal(reads.length, 2);
             assert.equal(original.isConnected, false);
             assert.equal(document.getSelection().toString(), '');
+            const comment = fixture.byId('add-comment');
+            assert.equal(comment.hidden, false);
+            assert.equal(comment.disabled, paragraphs.every(block => block.readOnly));
         });
     }
 });
@@ -396,6 +446,44 @@ test('a peer refresh preserves a table selection after a repeated header', async
     assert.equal(selection.anchorNode, textNode(fixture, refreshed, 'Selected text'));
     assert.equal(selection.anchorOffset, 8);
     assert.equal(selection.focusOffset, 2);
+});
+
+test('a peer refresh dismisses an open table menu and blocks its old actions', async t => {
+    const table = {
+        canEditStructure: true, columns: [1000],
+        rows: [{ cells: [{ rowSpan: 1, colSpan: 1, paragraphs: [{
+            offset: 0, tableParagraph: 0, runs: [run('Original cell', null)], canEditText: true,
+        }] }] }],
+    };
+    const data = {
+        ...collaborative,
+        paragraphs: [collaborative.paragraphs[0], paragraph(1, [run('Original cell', null)], 'Table')],
+        layout: { blocks: [{}, { table }] },
+    };
+    const fresh = {
+        ...data,
+        version: peerRevision.version,
+        paragraphs: [peerRevision.paragraphs[0], ...data.paragraphs.map(block => ({ ...block, source: block.source + 1 }))],
+        layout: { blocks: [{}, {}, { table }] },
+    };
+    const fixture = await openWord(t, { data, fresh });
+    const { editor, byId, saves } = fixture;
+    const original = editor.querySelector('[data-object-edit="text"]');
+    original.focus();
+    press(fixture, original, 'ContextMenu');
+    const oldAction = byId('word-object-menu').querySelector('[aria-label="Edit cell text"]');
+    await fixture.advance(5000, fresh.version);
+    assert.equal(byId('word-object-menu'), null);
+    assert.equal(original.isConnected, false);
+    oldAction.click();
+    assert.equal(byId('word-cell-edit').hidden, true);
+    assert.deepEqual(saves, []);
+
+    const current = editor.children[2].querySelector('[data-object-edit="text"]');
+    current.focus();
+    press(fixture, current, 'ContextMenu');
+    byId('word-object-menu').querySelector('[aria-label="Edit cell text"]').click();
+    assert.equal(byId('word-cell-text').value, 'Original cell');
 });
 
 test('the first heartbeat refreshes a Word write grant at the same version', async t => {
@@ -532,10 +620,18 @@ test('tracked change navigation follows document order, skips comments, and work
     };
 
     change(fixture, byId('review-mode'), 'suggesting');
-    assert.equal(position.textContent, '0 of 2');
+    const filter = byId('review-filter');
+    assert.equal(filter.value, 'changes');
+    assert.deepEqual([...filter.options].map(option => option.textContent), [
+        'Changes (2)', 'Open comments (1)', 'All comments (1)',
+    ]);
+    assert.equal(byId('review-items').querySelector('[data-comment-id]'), null);
+    assert.equal(position.hidden, true);
+    assert.equal(position.textContent, '');
     next.focus();
     next.click();
     assert.equal(current().dataset.source, '0');
+    assert.equal(position.hidden, false);
     assert.equal(position.textContent, '1 of 2');
     assert.equal(previous.getAttribute('aria-disabled'), 'true');
     previous.click();
@@ -551,27 +647,163 @@ test('tracked change navigation follows document order, skips comments, and work
     editor.firstElementChild.querySelector('[data-revision-id]').click();
     assert.equal(document.activeElement, current());
     assert.equal(position.textContent, '1 of 2');
+    editor.firstElementChild.querySelector('[data-comment-id]').click();
     const note = reviewItem(fixture, 'comment', '3');
-    note.querySelector('.review-jump').click();
-    assert.equal(current(), note);
-    assert.equal(position.textContent, '0 of 2');
+    assert.equal(document.activeElement, note);
+    assert.equal(filter.value, 'open');
+    assert.equal(next.getAttribute('aria-label'), 'Next thread');
+    assert.equal(position.textContent, '1 of 1');
+    assert.equal(byId('review-items').querySelector('[data-revision-id]'), null);
     reviewAction(fixture, 'comment', '3', 'reply');
     draftText(fixture, 'Draft reply');
     assert.equal(previous.getAttribute('aria-disabled'), 'true');
     assert.equal(next.getAttribute('aria-disabled'), 'true');
+    assert.equal(filter.disabled, true);
     next.click();
+    change(fixture, filter, 'changes');
+    editor.firstElementChild.querySelector('[data-revision-id]').click();
+    assert.equal(filter.value, 'open');
     assert.equal(current(), note);
+    assert.equal(document.activeElement, byId('review-text'));
     assert.equal(byId('review-text').value, 'Draft reply');
     byId('review-cancel').click();
+    assert.equal(document.activeElement, note.querySelector('[data-review-action="reply"]'));
+    editor.firstElementChild.querySelector('[data-revision-id]').click();
+    assert.equal(filter.value, 'changes');
+    assert.equal(next.getAttribute('aria-label'), 'Next change');
 
     change(fixture, byId('review-mode'), 'viewing');
     byId('review-toggle').click();
-    previous.click();
+    next.click();
     assert.equal(current().dataset.source, '1');
     assert.equal(position.textContent, '2 of 2');
     assert.deepEqual(locations.at(-1), [editor.lastElementChild, 'center']);
     assert.equal(current().querySelector('[data-review-action]'), null);
     assert.deepEqual(saves, []);
+});
+
+test('comment navigation counts threads, keeps replies together, and targets their root marker', async t => {
+    const first = comment('1', 0, 'First thread', 0, 3);
+    const reply = comment('2', 0, 'Reply', 0, 3, first.id);
+    const nested = comment('3', 0, 'Nested reply', 0, 3, reply.id);
+    const resolved = { ...comment('4', 0, 'Resolved thread', 3, 2), resolved: true };
+    const last = comment('5', 1, 'Last thread', 0, 6);
+    const paragraphs = plain.paragraphs.map(block => paragraph(block.source, block.runs, 'Reviewed.'));
+    const resolving = Promise.withResolvers();
+    const fixture = await openWord(t, {
+        data: { ...reviewable, paragraphs, comments: [last, resolved, nested, first, reply] },
+        reviewResponse: async ({ kind, id }, data) => {
+            assert.equal(kind, 'resolve');
+            assert.equal(id, first.id);
+            await resolving.promise;
+            return { comments: data.comments.map(item =>
+                item.id === last.id ? item : { ...item, resolved: true }) };
+        },
+    });
+    const { byId, editor, document, window } = fixture;
+    const filter = byId('review-filter');
+    const next = byId('review-next');
+    const position = byId('review-position');
+    const cards = () => [...byId('review-items').children].map(card => card.dataset.commentId);
+    const current = () => byId('review-items').querySelector('[aria-current="true"]');
+    const locations = [];
+    window.HTMLElement.prototype.scrollIntoView = function () {
+        if (editor.contains(this)) locations.push(this.dataset.commentId);
+    };
+
+    assert.equal(filter.value, 'open');
+    assert.deepEqual([...filter.options].map(option => option.textContent), [
+        'Changes (0)', 'Open comments (2)', 'All comments (3)',
+    ]);
+    assert.deepEqual(cards(), [first.id, reply.id, nested.id, last.id]);
+    assert.equal(position.hidden, true);
+    byId('review-previous').click();
+    assert.equal(current().dataset.commentId, last.id);
+    assert.equal(position.textContent, '2 of 2');
+    const nestedCard = reviewItem(fixture, 'comment', nested.id);
+    nestedCard.querySelector('.review-jump').click();
+    assert.equal(current(), nestedCard);
+    assert.equal(position.textContent, '1 of 2');
+    assert.equal(locations.at(-1), first.id);
+    next.focus();
+    next.click();
+    assert.equal(document.activeElement, next);
+    assert.equal(current().dataset.commentId, last.id);
+    assert.equal(position.textContent, '2 of 2');
+    assert.equal(locations.at(-1), last.id);
+
+    filter.focus();
+    change(fixture, filter, 'all');
+    assert.equal(document.activeElement, filter);
+    assert.equal(current().dataset.commentId, last.id);
+    assert.equal(position.textContent, '3 of 3');
+    assert.deepEqual(cards(), [first.id, reply.id, nested.id, resolved.id, last.id]);
+    change(fixture, filter, 'open');
+    editor.querySelector(`[data-comment-id="${resolved.id}"]`).click();
+    assert.equal(filter.value, 'all');
+    assert.equal(current().dataset.commentId, resolved.id);
+    assert.equal(document.activeElement, current());
+    assert.equal(position.textContent, '2 of 3');
+
+    change(fixture, filter, 'open');
+    reviewAction(fixture, 'comment', first.id, 'resolve');
+    assert.equal(filter.disabled, true);
+    assert.equal(next.getAttribute('aria-disabled'), 'true');
+    resolving.resolve();
+    await setImmediate();
+    assert.equal(filter.disabled, false);
+    assert.equal(filter.value, 'open');
+    assert.deepEqual(cards(), [last.id]);
+    assert.equal(current().dataset.commentId, last.id);
+    assert.equal(document.activeElement, current());
+    assert.equal(position.textContent, '1 of 1');
+    change(fixture, filter, 'all');
+    assert.deepEqual(cards(), [first.id, reply.id, nested.id, resolved.id, last.id]);
+});
+
+test('deleting a reply or comment saves immediately without a confirmation', async t => {
+    const root = comment('1', 0, 'Root comment', 0, 3);
+    const reply = comment('2', 0, 'Reply', 0, 3, root.id);
+    const fixture = await openWord(t, {
+        data: { ...reviewable, comments: [root, reply] },
+        reviewResponse: ({ id }, data) => ({ comments: data.comments.filter(item => item.id !== id) }),
+    });
+    fixture.window.confirm = () => assert.fail('Unexpected confirmation');
+    for (const [index, item] of [reply, root].entries()) {
+        reviewAction(fixture, 'comment', item.id, 'deleteComment');
+        await setImmediate();
+        assertReviewSave(fixture, index + 1, { kind: 'deleteComment', id: item.id, source: 0 });
+    }
+});
+
+test('a peer refresh keeps a selected reply and its focus when the source index moves', async t => {
+    const root = { ...comment('1', 1, 'Resolved thread', 0, 6), resolved: true };
+    const reply = { ...comment('2', 1, 'Reply', 0, 6, root.id), resolved: true };
+    const data = {
+        ...collaborative,
+        paragraphs: [plain.paragraphs[0], paragraph(1, plain.paragraphs[1].runs, 'Reviewed.')],
+        comments: [root, reply],
+    };
+    const fresh = {
+        ...data,
+        version: peerRevision.version,
+        paragraphs: [...peerRevision.paragraphs.slice(0, 2), { ...data.paragraphs[1], source: 2 }],
+        comments: [root, reply].map(item => ({ ...item, source: 2 })),
+    };
+    const fixture = await openWord(t, { data, fresh });
+    const { byId, document } = fixture;
+    const jump = () => reviewItem(fixture, 'comment', reply.id).querySelector('.review-jump');
+    assert.equal(byId('review-filter').value, 'all');
+    jump().click();
+    jump().focus();
+    byId('review-content').scrollTop = 34;
+    await fixture.advance(5000, fresh.version);
+    assert.equal(document.activeElement, jump());
+    assert.equal(jump().closest('.review-card').dataset.source, '2');
+    assert.equal(jump().closest('.review-card').getAttribute('aria-current'), 'true');
+    assert.equal(byId('review-filter').value, 'all');
+    assert.equal(byId('review-position').textContent, '1 of 1');
+    assert.equal(byId('review-content').scrollTop, 34);
 });
 
 test('a saved decision advances across a paragraph join and falls back at the last change', async t => {
@@ -616,20 +848,19 @@ test('a saved decision advances across a paragraph join and falls back at the la
         await setImmediate();
         assert.equal(position.textContent, count);
         const current = byId('review-items').querySelector('[aria-current="true"]');
-        if (nextId) {
-            assert.equal(current?.dataset.revisionId, nextId);
-            assert.equal(document.activeElement, current);
-            assert.equal(locations.at(-1), nextId);
-        } else {
-            assert.equal(current, null);
-            assert.equal(document.activeElement, byId('review-heading'));
-        }
+        assert.equal(current?.dataset.revisionId, nextId);
+        assert.equal(document.activeElement, current);
+        assert.equal(locations.at(-1), nextId);
     }
 
     await decide(paragraphBreak.id, 'accept', joined.id, '2 of 3');
     await decide(shifted.id, 'reject', joined.id, '2 of 2');
     await decide(joined.id, 'reject', earlier.id, '1 of 1');
-    await decide(earlier.id, 'accept', null, '0 of 0');
+    reviewAction(fixture, 'revision', earlier.id, 'accept');
+    await setImmediate();
+    assert.equal(byId('review-filter').value, 'open');
+    assert.equal(position.textContent, '1 of 1');
+    assert.equal(document.activeElement, reviewItem(fixture, 'comment', note.id));
     assert.equal(byId('review-previous').getAttribute('aria-disabled'), 'true');
     assert.equal(byId('review-next').getAttribute('aria-disabled'), 'true');
     assert.ok(reviewItem(fixture, 'comment', note.id));
@@ -1163,6 +1394,7 @@ test('comments preserve the selection anchor, reply thread, and resolved state a
     assert.equal(document.getSelection().toString(), '😀 wo');
     assert.equal(byId('add-comment').disabled, false);
     byId('add-comment').click();
+    assert.equal(byId('review-summary').hidden, true);
     draftText(fixture, root.text);
     await submitReview(fixture);
     assertReviewSave(fixture, 1, { kind: 'comment', source: 1, start: 1, length: 5, text: root.text });
@@ -1179,23 +1411,206 @@ test('comments preserve the selection anchor, reply thread, and resolved state a
     await setImmediate();
     assertReviewSave(fixture, 3, { kind: 'resolve', id: '41', source: 1 });
     assert.ok(anchors().length && anchors().every(anchor => anchor.classList.contains('resolved')));
+    assert.equal(byId('review-filter').value, 'all');
+    assert.equal(byId('review-position').textContent, '1 of 1');
+    assert.equal(document.activeElement, reviewItem(fixture, 'comment', '41'));
     reviewAction(fixture, 'comment', '41', 'reopen');
     await setImmediate();
     assertReviewSave(fixture, 4, { kind: 'reopen', id: '41', source: 1 });
-    let confirmed = false;
-    window.confirm = () => confirmed;
-    reviewAction(fixture, 'comment', '41', 'deleteComment');
-    await setImmediate();
-    assert.equal(saves.length, 4);
-    confirmed = true;
     reviewAction(fixture, 'comment', '41', 'deleteComment');
     await setImmediate();
     assertReviewSave(fixture, 5, { kind: 'deleteComment', id: '41', source: 1 });
     assert.equal(byId('review-panel').querySelector('[data-comment-id]'), null);
+    assert.equal(byId('review-navigation').hidden, true);
+    assert.equal(byId('review-summary').textContent, 'No changes or comments.');
     assert.deepEqual(anchors(), []);
     assert.equal(editor.lastElementChild.textContent, 'x😀 word');
     assert.equal(saves.length, 5);
 });
+
+test('adding a comment while reviewing changes selects the new thread after save', async t => {
+    const inserted = revision('1', 0, 'insert', 'First', 0);
+    const root = comment('1', 1, 'New comment', 0, 6);
+    const paragraphs = [paragraph(0, plain.paragraphs[0].runs, 'Reviewed.'), plain.paragraphs[1]];
+    const fixture = await openWord(t, {
+        data: { ...reviewable, paragraphs, revisions: [inserted] },
+        reviewResponse: () => ({
+            paragraphs: [paragraphs[0], paragraph(1, paragraphs[1].runs, 'Reviewed.')],
+            comments: [root],
+        }),
+    });
+    const { editor, byId, document } = fixture;
+    const filter = byId('review-filter');
+    assert.equal(filter.value, 'changes');
+    select(fixture, textNode(fixture, editor, 'Second'), 0);
+    byId('add-comment').click();
+    draftText(fixture, root.text);
+    assert.equal(filter.disabled, true);
+    assert.equal(byId('review-close').disabled, false);
+    await submitReview(fixture);
+
+    assertReviewSave(fixture, 1, { kind: 'comment', source: 1, start: 0, length: 6, text: root.text });
+    assert.equal(filter.value, 'open');
+    assert.equal(byId('review-form').hidden, true);
+    const thread = reviewItem(fixture, 'comment', root.id);
+    assert.equal(thread.getAttribute('aria-current'), 'true');
+    assert.equal(document.activeElement, thread);
+    change(fixture, filter, 'changes');
+    assert.ok(reviewItem(fixture, 'revision', inserted.id));
+});
+
+for (const mode of ['editing', 'suggesting']) {
+    test(`closing, cancelling and posting comments preserve ${mode} mode`, async t => {
+        const opening = plain.paragraphs[0];
+        const root = comment('1', 0, 'Check this paragraph', 0, 5);
+        const fixture = await openWord(t, {
+            data: { ...reviewable, paragraphs: [opening] },
+            reviewResponse: () => ({
+                canEdit: false,
+                paragraphs: [paragraph(0, opening.runs, 'This paragraph contains comments.')],
+                comments: [root],
+            }),
+        });
+        const { editor, byId, document, saves } = fixture;
+        const add = byId('add-comment');
+        const close = byId('review-close');
+        const panel = byId('review-panel');
+        const form = byId('review-form');
+        const input = byId('review-text');
+        const toggle = byId('review-toggle');
+        const modes = byId('review-mode');
+        if (mode === 'suggesting') change(fixture, modes, mode);
+        select(fixture, textNode(fixture, editor, 'First'), 2);
+        press(fixture, editor, 'm', { ctrlKey: true, altKey: true });
+        assert.equal(editor.getAttribute('contenteditable'), 'true');
+        assert.equal(modes.disabled, false);
+        assert.equal(document.activeElement, input);
+        assert.equal(close.disabled, false);
+        close.click();
+        assert.equal(panel.hidden, true);
+        assert.equal(form.hidden, true);
+        assert.equal(document.activeElement, toggle);
+
+        add.click();
+        draftText(fixture, 'Retain this text');
+        close.click();
+        assert.equal(byId('save-status').textContent, 'Draft');
+        assert.equal(panel.hidden, true);
+        assert.equal(toggle.hasAttribute('data-draft'), true);
+        assert.equal(editor.getAttribute('contenteditable'), 'true');
+        assert.equal(modes.value, mode);
+        toggle.click();
+        assert.equal(input.value, 'Retain this text');
+        assert.equal(document.activeElement, input);
+        press(fixture, input, 'Escape');
+        assert.equal(panel.hidden, true);
+        add.click();
+        assert.equal(input.value, 'Retain this text');
+        byId('review-cancel').click();
+        assert.equal(byId('save-status').textContent, 'Saved');
+        assert.equal(form.hidden, true);
+        assert.equal(input.value, '');
+        assert.equal(document.activeElement, add);
+        assert.equal(modes.value, mode);
+        assert.deepEqual(saves, []);
+
+        add.click();
+        draftText(fixture, root.text);
+        await submitReview(fixture);
+        assertReviewSave(fixture, 1, { kind: 'comment', source: 0, start: 0, length: 5, text: root.text });
+        assert.equal(document.body.dataset.mode, mode);
+        assert.equal(modes.value, mode);
+        assert.equal(modes.options[0].disabled, false);
+        assert.ok(editor.querySelector('[data-comment-id="1"]'));
+        assert.equal(form.hidden, true);
+    });
+}
+
+test('edits made while composing a comment are saved before posting and preserve its selected anchor', async t => {
+    const root = comment('1', 0, 'Check this phrase', 5, 4);
+    const fixture = await openWord(t, {
+        data: reviewable,
+        reviewResponse: (_, current) => ({
+            paragraphs: [paragraph(0, current.paragraphs[0].runs, 'This paragraph contains comments.'), current.paragraphs[1]],
+            comments: [root],
+        }),
+    });
+    const { editor, byId, saves } = fixture;
+    const text = textNode(fixture, editor, 'First');
+    select(fixture, text, 1, text, 5);
+    byId('add-comment').click();
+    draftText(fixture, root.text);
+    pasteSuggestion(fixture, 'ork');
+    assert.equal(byId('review-submit').disabled, true);
+    assert.match(byId('review-draft-note').textContent, /anchor changed/i);
+    assert.equal(byId('review-text').value, root.text);
+    byId('undo').click();
+    await typeText(fixture, textNode(fixture, editor, 'First'), 0, 'New ');
+    assert.equal(editor.firstElementChild.textContent, 'New First');
+    await submitReview(fixture);
+    assert.equal(saves.length, 2);
+    assert.equal(saves[0].body.paragraphs[0].runs.map(run => run.text).join(''), 'New First');
+    assertReviewSave(fixture, 2, { kind: 'comment', source: 0, start: 5, length: 4, text: root.text });
+    assert.equal(editor.querySelector('[data-comment-id="1"]').textContent, 'irst');
+});
+
+test('a pending suggestion or Viewing mode pauses comment submission without losing the draft', async t => {
+    const fixture = await openWord(t, { data: reviewable });
+    const { editor, byId, saves } = fixture;
+    const modes = byId('review-mode');
+    change(fixture, modes, 'suggesting');
+    byId('add-comment').click();
+    draftText(fixture, 'Retain this text');
+    byId('review-close').click();
+    await typeText(fixture, textNode(fixture, editor, 'Second'), 6, '!');
+    byId('review-toggle').click();
+    assert.equal(byId('review-submit').disabled, true);
+    assert.match(byId('review-draft-note').textContent, /submit or cancel the suggestion/i);
+    byId('suggest-cancel').click();
+    assert.equal(byId('review-submit').disabled, false);
+    change(fixture, modes, 'viewing');
+    assert.equal(byId('add-comment').disabled, true);
+    byId('review-toggle').click();
+    assert.equal(byId('review-text').readOnly, true);
+    assert.equal(byId('review-text').value, 'Retain this text');
+    assert.equal(byId('review-submit').disabled, true);
+    change(fixture, modes, 'suggesting');
+    assert.equal(byId('review-text').readOnly, false);
+    assert.equal(byId('review-submit').disabled, false);
+    assert.deepEqual(saves, []);
+});
+
+for (const status of [423, 409]) {
+    test(`a comment save returning ${status} keeps the draft after closing`, async t => {
+        const root = comment('1', 0, 'Try again', 0, 5);
+        const fixture = await openWord(t, {
+            data: reviewable,
+            beforeSave: number => number === 1 ? Response.json({ error: 'Could not post.' }, { status }) : undefined,
+            reviewResponse: () => ({ comments: [root] }),
+        });
+        const { byId, editor, saves } = fixture;
+        select(fixture, textNode(fixture, editor, 'First'), 1);
+        byId('add-comment').click();
+        draftText(fixture, root.text);
+        await submitReview(fixture);
+        byId('review-close').click();
+        assert.equal(byId('review-panel').hidden, true);
+        byId('review-toggle').click();
+        assert.equal(byId('review-text').value, root.text);
+        assert.equal(byId('review-mode').value, 'editing');
+        if (status === 423) {
+            assert.match(byId('notice-text').textContent, /locked/i);
+            await submitReview(fixture);
+            assert.equal(saves.length, 2);
+            assert.equal(byId('review-form').hidden, true);
+        } else {
+            assert.match(byId('notice-text').textContent, /copy the review draft/i);
+            assert.equal(byId('review-submit').disabled, true);
+            byId('review-submit').click();
+            assert.equal(saves.length, 1);
+        }
+    });
+}
 
 test('read-only access can inspect review items without posting any changes', async t => {
     const inserted = revision('12', 0, 'insert', 'First', 0);
@@ -1213,7 +1628,9 @@ test('read-only access can inspect review items without posting any changes', as
     assert.equal(mode.querySelector('option[value="editing"]').disabled, true);
     assert.equal(mode.querySelector('option[value="suggesting"]').disabled, true);
     assert.equal(editor.getAttribute('contenteditable'), 'false');
-    const items = [reviewItem(fixture, 'revision', inserted.id), reviewItem(fixture, 'comment', '41')];
+    const changeCard = reviewItem(fixture, 'revision', inserted.id);
+    change(fixture, byId('review-filter'), 'open');
+    const items = [changeCard, reviewItem(fixture, 'comment', '41')];
     for (const button of items.flatMap(item => [...item.querySelectorAll('[data-review-action]')])) {
         assert.ok(button.disabled || button.closest('[hidden]'));
         button.click();
@@ -1298,23 +1715,345 @@ test('review waits for pending ordinary changes and uses the returned version an
     assert.equal(editor.querySelector('[data-revision-id]'), null);
 });
 
+function wordCommands({ window, document }) {
+    const detail = { items: [], suggested: [], origin: document.activeElement };
+    document.dispatchEvent(new window.CustomEvent('editorcommands', { detail }));
+    return detail;
+}
+
+test('Word commands follow the live outline and move the caret without changing unsaved text', async t => {
+    const data = { ...plain, paragraphs: [
+        plain.paragraphs[0], { ...plain.paragraphs[1], style: 'heading2' },
+        { ...paragraph(2, [run('Second', null)], 'Protected'), style: 'heading3' },
+    ] };
+    const fixture = await openWord(t, { data });
+    const { editor, document, byId, saves } = fixture;
+    await typeText(fixture, textNode(fixture, editor, 'Second'), 6, ' title');
+    const result = wordCommands(fixture);
+    const headings = result.items.filter(item => item.navigate && item.icon === 'heading');
+    assert.deepEqual(headings.map(item => item.label), ['Second title', 'Second']);
+    assert.match(headings[0].description, /Heading 2.*Paragraph 2/);
+    assert.notEqual(headings[0].id, headings[1].id);
+    let scrolled;
+    editor.querySelector('h2').scrollIntoView = ({ block }) => { scrolled = block; };
+    byId('find-toggle').focus();
+    headings[0].run();
+    assert.equal(document.activeElement, editor);
+    assert.equal(document.getSelection().anchorNode.parentElement.closest('h2'), editor.querySelector('h2'));
+    assert.equal(document.getSelection().anchorOffset, 0);
+    assert.equal(scrolled, 'start');
+    editor.querySelector('h3').scrollIntoView = () => {};
+    headings[1].run();
+    assert.equal(document.activeElement, editor.querySelector('h3'));
+    assert.match(wordCommands(fixture).reason(byId('word-link')), /editable paragraph/);
+    assert.equal(editor.querySelector('h2').textContent, 'Second title');
+    assert.equal(fixture.status(), 'dirty');
+    assert.deepEqual(saves, []);
+});
+
+test('Word commands navigate read-only headings, footnotes and comment threads', async t => {
+    const data = { ...reviewable, canEdit: false, canReview: false, paragraphs: [
+        { ...plain.paragraphs[0], style: 'heading1' },
+        paragraph(1, [run('Second', null)], 'Protected'), paragraph(2, [run('Notes', null)], 'Protected'),
+    ], comments: [comment('17', 1, 'Check this', 0, 3)],
+    layout: { blocks: [{}, {}, { footnotes: [{ offset: 2, number: 1, text: 'Source' }] }] } };
+    const fixture = await openWord(t, { data });
+    const { byId, window, document, editor, saves } = fixture;
+    const { items, reason } = wordCommands(fixture);
+    assert.match(reason(byId('word-link')), /read-only/);
+    assert.equal(items.find(item => item.id === 'word-edit-header').disabled, true);
+    let scrolled;
+    window.HTMLElement.prototype.scrollIntoView = function () { scrolled = this; };
+    byId('find-toggle').focus();
+    items.find(item => item.navigate && item.label === 'First').run();
+    assert.equal(document.activeElement, editor);
+    assert.equal(document.getSelection().anchorNode.parentElement.closest('h1'), editor.querySelector('h1'));
+    assert.equal(scrolled, editor.querySelector('h1'));
+    items.find(item => item.navigate && item.label === 'Footnote 1').run();
+    assert.equal(scrolled, editor.querySelector('.word-footnote'));
+    assert.equal(document.activeElement, editor.lastElementChild);
+    items.find(item => item.navigate && item.label.includes('Check this')).run();
+    assert.equal(byId('review-panel').hidden, false);
+    assert.equal(document.activeElement, reviewItem(fixture, 'comment', '17'));
+    assert.deepEqual(saves, []);
+});
+
+test('Word updates hyperlink hints and keeps selected text when the keyboard scheme changes', async t => {
+    const fixture = await openWord(t);
+    const { editor, document, window, byId } = fixture;
+    const start = textNode(fixture, editor, 'Alpha');
+    select(fixture, start, 1, start, 4);
+    const { items, suggested } = wordCommands(fixture);
+    assert.ok(suggested.includes(byId('word-link')));
+    assert.equal(items.some(item => item.id === 'word-link'), false);
+    window.CellBridgeCommands = {
+        linkShortcut: { label: 'Ctrl+Shift+K', aria: 'Control+Shift+k Meta+Shift+k' },
+        isLinkShortcut: event => event.key.toLowerCase() === 'k' && event.ctrlKey && event.shiftKey,
+    };
+    document.dispatchEvent(new window.Event('editorcommandschemechange'));
+    assert.match(byId('editor-help').textContent, /Ctrl\+Shift\+K/);
+    assert.match(byId('word-link').title, /Ctrl\+Shift\+K/);
+    assert.equal(byId('word-link').getAttribute('aria-keyshortcuts'), 'Control+Shift+k Meta+Shift+k');
+    editor.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+    assert.equal(byId('link-dialog').open, false);
+    press(fixture, editor, 'K', { ctrlKey: true, shiftKey: true });
+    assert.equal(byId('link-text').value, 'lph');
+    byId('link-cancel').click();
+    assert.equal(document.getSelection().toString(), 'lph');
+});
+
+test('links preserve formatting and selection across runs, save, edit at the caret and remove', async t => {
+    const fixture = await openWord(t);
+    const { editor, byId, document, saves, status } = fixture;
+    const link = 'https://example.test/a?b=1&c=2#section';
+    select(fixture, textNode(fixture, editor, ' Omega'), 6, textNode(fixture, editor, 'Alpha'), 0);
+    press(fixture, editor, 'k', { ctrlKey: true });
+    assert.ok(byId('link-dialog').hasAttribute('data-editor-panel'));
+    assert.equal(document.activeElement, byId('link-url'));
+    assert.equal(byId('link-text').value, 'Alpha Omega');
+    assert.equal(byId('link-open').hasAttribute('href'), false);
+    byId('link-url').value = link;
+    byId('link-apply').click();
+    assert.equal(document.activeElement, editor);
+    assert.equal(document.getSelection().toString(), 'Alpha Omega');
+    assert.equal(editor.querySelector('.word-link').textContent, 'Alpha Omega');
+    assert.equal(editor.querySelector('a'), null);
+    assert.equal(status(), 'dirty');
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs[0].runs, [
+        run('Alpha', 0, { ...typography, link }), run(' Omega', 1, { link }),
+    ]);
+
+    select(fixture, textNode(fixture, editor, ' Omega'), 2);
+    byId('word-link').click();
+    assert.equal(byId('link-text').value, 'Alpha Omega');
+    assert.equal(byId('link-url').value, link);
+    assert.equal(byId('link-open').href, link);
+    assert.equal(byId('link-open').target, '_blank');
+    assert.equal(byId('link-open').rel, 'noopener noreferrer');
+    const updated = 'http://example.test/new';
+    byId('link-url').value = updated;
+    byId('link-apply').click();
+    assert.ok(document.getSelection().isCollapsed);
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[1].body.paragraphs[0].runs, [
+        run('Alpha', 0, { ...typography, link: updated }), run(' Omega', 1, { link: updated }),
+    ]);
+    byId('word-link').click();
+    byId('link-remove').click();
+    assert.equal(editor.querySelector('.word-link'), null);
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[2].body.paragraphs[0].runs, [
+        run('Alpha', 0, { ...typography, link: null }), run(' Omega', 1, { link: null }),
+    ]);
+    byId('undo').click();
+    assert.equal(editor.querySelector('.word-link').title, updated);
+    byId('redo').click();
+    assert.equal(status(), 'saved');
+});
+
+test('link insertion validates URLs, inserts literal text and undoes in one step', async t => {
+    const fixture = await openWord(t, { data: plain });
+    const { editor, byId, status, saves } = fixture;
+    select(fixture, textNode(fixture, editor, 'First'), 2);
+    press(fixture, editor, 'k', { metaKey: true });
+    byId('link-text').value = '<img src=x>';
+    for (const address of ['', 'javascript:alert(1)', '//example.test', 'https:///bad', 'https://a b', 'https://a\\b',
+        'https://user:pass@example.test', 'https://@example.test', 'https://bad%zz', 'https://example.test/' + 'a'.repeat(4096)]) {
+        byId('link-url').value = address;
+        byId('link-apply').click();
+        assert.ok(byId('link-error').textContent);
+        assert.ok(byId('link-dialog').open);
+        assert.equal(status(), 'saved');
+    }
+    const link = 'https://example.test/@path';
+    byId('link-url').value = link;
+    byId('link-apply').click();
+    assert.equal(editor.querySelector('img, a'), null);
+    assert.equal(editor.firstElementChild.textContent, 'Fi<img src=x>rst');
+    assert.equal(editor.querySelector('.word-link').textContent, '<img src=x>');
+    await saveShortcut(fixture);
+    assert.equal(saves[0].body.paragraphs[0].runs[1].link, link);
+    byId('word-link').click();
+    assert.equal(byId('link-text').value, '<img src=x>');
+    byId('link-text').value = 'New label';
+    byId('link-apply').click();
+    assert.equal(editor.querySelector('.word-link').textContent, 'New label');
+    press(fixture, editor, 'z', { ctrlKey: true });
+    assert.equal(editor.querySelector('.word-link').textContent, '<img src=x>');
+    press(fixture, editor, 'z', { ctrlKey: true });
+    assert.equal(editor.firstElementChild.textContent, 'First');
+    assert.equal(editor.querySelector('.word-link'), null);
+});
+
+test('superscript and subscript exclude one another and survive reload, typing and unrelated edits with links', async t => {
+    const link = 'https://example.test/doc';
+    const data = { ...plain, paragraphs: [paragraph(0, [run('First', 0, { link })]), plain.paragraphs[1]] };
+    const fixture = await openWord(t, { data });
+    const { editor, byId, saves } = fixture;
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 0, first, 5);
+    byId('subscript').click();
+    assert.equal(editor.querySelector('sub').textContent, 'First');
+    byId('superscript').click();
+    assert.equal(editor.querySelector('sub'), null);
+    assert.equal(byId('subscript').getAttribute('aria-pressed'), 'false');
+    assert.equal(byId('superscript').getAttribute('aria-pressed'), 'true');
+    byId('undo').click();
+    assert.equal(editor.querySelector('sub').textContent, 'First');
+    byId('redo').click();
+    await saveShortcut(fixture);
+    const linked = { link, verticalAlign: 'superscript' };
+    assert.deepEqual(saves[0].body.paragraphs[0].runs, [run('First', 0, linked)]);
+    const reloaded = await openWord(t, { data: { ...plain, paragraphs: saves[0].body.paragraphs } });
+    assert.equal(reloaded.editor.querySelector('.word-link sup').textContent, 'First');
+    await typeText(reloaded, textNode(reloaded, reloaded.editor, 'Second'), 3, '!');
+    await saveShortcut(reloaded);
+    assert.deepEqual(reloaded.saves[0].body.paragraphs[0].runs, [run('First', 0, linked)]);
+    await typeText(reloaded, textNode(reloaded, reloaded.editor, 'First'), 2, '!');
+    await saveShortcut(reloaded);
+    assert.deepEqual(reloaded.saves[1].body.paragraphs[0].runs, [run('Fi!rst', 0, linked)]);
+    reloaded.byId('clear-format').click();
+    assert.equal(reloaded.editor.querySelector('sup'), null);
+    await saveShortcut(reloaded);
+    assert.deepEqual(reloaded.saves[2].body.paragraphs[0].runs, [run('Fi!rst', 0, { link, verticalAlign: null })]);
+});
+
+test('link panel defers peer refresh, restores the selection on Escape and reloads the peer link', async t => {
+    const link = 'https://example.test/peer';
+    const fresh = { ...collaborative, version: 'peer-link',
+        paragraphs: [paragraph(0, [run('First', 0, { link })]), plain.paragraphs[1]] };
+    const fixture = await openWord(t, { data: collaborative, fresh });
+    const { editor, byId, document, reads, status } = fixture;
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 1, first, 3);
+    byId('word-link').click();
+    await fixture.advance(5000, fresh.version);
+    assert.equal(reads.length, 1);
+    press(fixture, byId('link-url'), 'Escape');
+    assert.equal(byId('link-dialog').open, false);
+    assert.equal(document.activeElement, editor);
+    assert.equal(document.getSelection().toString(), 'ir');
+    await fixture.advance(5000, fresh.version);
+    assert.equal(reads.length, 2);
+    assert.equal(status(), 'saved');
+    assert.equal(editor.querySelector('.word-link').title, link);
+});
+
+test('Format painter copies caret marks once, preserving target links, run origins, selection and list layout', async t => {
+    const format = { ...typography, bold: true, strike: true, highlight: 'yellow', verticalAlign: 'superscript' };
+    const link = 'https://example.test/target';
+    const source = paragraph(0, [run('First', 0, { ...format, link: 'https://example.test/source' })]);
+    const target = { ...paragraph(1, [
+        run('Sec', 0, { italic: true }), run('ond', 1, { link, underline: true, verticalAlign: 'subscript' }),
+    ]), list: 'ordered', align: 'right', lineSpacing: 1.5 };
+    const fixture = await openWord(t, { data: { ...plain, paragraphs: [source, target] } });
+    const { editor, byId, document, saves, status, window } = fixture;
+    const painter = byId('format-painter');
+    const release = () => editor.dispatchEvent(new window.PointerEvent('pointerup', { bubbles: true, button: 0 }));
+    select(fixture, textNode(fixture, editor, 'First'), 2);
+    painter.click();
+    assert.equal(painter.getAttribute('aria-pressed'), 'true');
+    assert.match(byId('format-painter-hint').textContent, /Enter.*Esc/);
+    const start = textNode(fixture, editor, 'Sec');
+    const end = textNode(fixture, editor, 'ond');
+    select(fixture, start, 1);
+    release();
+    select(fixture, end, 2, start, 1);
+    assert.equal(status(), 'saved');
+    release();
+    assert.equal(painter.getAttribute('aria-pressed'), 'false');
+    assert.equal(byId('format-painter-hint').textContent, '');
+    const selection = document.getSelection();
+    assert.equal(selection.toString(), 'econ');
+    assert.equal(selection.anchorNode, selection.getRangeAt(0).endContainer);
+    assert.equal(selection.focusNode, selection.getRangeAt(0).startContainer);
+    assert.equal(status(), 'dirty');
+    byId('undo').click();
+    assert.equal(status(), 'saved');
+    byId('redo').click();
+    select(fixture, textNode(fixture, editor, 'S'), 0, textNode(fixture, editor, 'S'), 1);
+    release();
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs, [source, { ...target, runs: [
+        run('S', 0, { italic: true }), run('ec', 0, format), run('on', 1, { ...format, link }),
+        run('d', 1, { link, underline: true, verticalAlign: 'subscript' }),
+    ] }]);
+    const reloaded = await openWord(t, { data: { ...plain, paragraphs: saves[0].body.paragraphs } });
+    const paintedLink = reloaded.editor.lastElementChild.querySelector('.word-link');
+    assert.equal(paintedLink.title, link);
+    assert.equal(paintedLink.querySelector('strong s sup').textContent, 'on');
+});
+
+test('Format painter samples the first selected character, clears absent marks and accepts Enter or Escape', async t => {
+    const source = paragraph(0, [run('Fi', 0), run('rst', 1, { bold: true })]);
+    const target = { ...paragraph(1, [run('Second', 0, { ...typography, highlight: 'red', italic: true })]), style: 'quote' };
+    const fixture = await openWord(t, { data: { ...plain, paragraphs: [source, target] } });
+    const { editor, document, byId, saves, status } = fixture;
+    const painter = byId('format-painter');
+    const second = textNode(fixture, editor, 'Second');
+    for (const key of ['Escape', 'Enter']) {
+        select(fixture, textNode(fixture, editor, 'rst'), 3, textNode(fixture, editor, 'Fi'), 1);
+        painter.focus();
+        painter.click();
+        assert.equal(document.activeElement, editor);
+        assert.equal(document.getSelection().toString(), 'irst');
+        select(fixture, second, 0, second, 6);
+        assert.equal(status(), 'saved');
+        press(fixture, editor, key);
+        assert.equal(painter.getAttribute('aria-pressed'), 'false');
+        assert.equal(document.getSelection().toString(), 'Second');
+    }
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs, [source, { ...target, runs: [run('Second', 0, { highlight: 'none' })] }]);
+});
+
+test('Format painter disarms across protected content, review drafts and mode changes', async t => {
+    const fixture = await openWord(t);
+    const { editor, byId, status } = fixture;
+    const painter = byId('format-painter');
+    const alpha = textNode(fixture, editor, 'Alpha');
+    const next = textNode(fixture, editor, 'Next paragraph');
+    select(fixture, alpha, 2);
+    painter.click();
+    select(fixture, alpha, 2, next, 3);
+    assert.equal(painter.disabled, true);
+    assert.equal(painter.getAttribute('aria-pressed'), 'false');
+    select(fixture, next, 0, next, 4);
+    painter.click();
+    byId('add-comment').click();
+    assert.equal(painter.disabled, true);
+    assert.equal(painter.getAttribute('aria-pressed'), 'false');
+    byId('review-cancel').click();
+    assert.equal(painter.disabled, false);
+    painter.click();
+    change(fixture, byId('review-mode'), 'suggesting');
+    assert.equal(painter.disabled, true);
+    assert.equal(painter.getAttribute('aria-pressed'), 'false');
+    assert.equal(status(), 'saved');
+    const readOnly = await openWord(t, { data: { ...imported, canEdit: false } });
+    assert.equal(readOnly.byId('format-painter').disabled, true);
+});
+
 test('the toolbar shows Normal defaults without adding direct formatting', async t => {
     const fixture = await openWord(t, { data: plain });
     const { editor, byId, document, saves, status } = fixture;
     const font = byId('font-family');
     const size = byId('font-size');
     assert.equal(document.querySelector('.library-link').getAttribute('href'), '/custom/library');
-    const tools = [...byId('tools').querySelectorAll('button, select')];
-    assert.equal(tools[tools.indexOf(font) + 1], size);
-    assert.equal(tools[tools.indexOf(size) + 1].dataset.mark, 'bold');
-    assert.equal(byId('style-name').textContent, 'Normal');
-    assert.equal(font.selectedOptions[0].textContent, 'Aptos (style)');
-    assert.equal(size.selectedOptions[0].textContent, '12 pt (style)');
+    assert.equal(byId('style-normal').getAttribute('aria-pressed'), 'true');
+    assert.equal(font.dataset.source, 'inherited');
+    assert.equal(size.dataset.source, 'inherited');
+    assert.equal(font.selectedOptions[0].textContent, 'Aptos');
+    assert.equal(size.selectedOptions[0].textContent, '12 pt');
     assert.equal(status(), 'saved');
 
     const node = textNode(fixture, editor.firstElementChild, 'First');
     select(fixture, node, 0, node, 5);
+    font.focus();
+    assert.equal(document.activeElement, font);
     change(fixture, font, 'Aptos');
+    size.focus();
     change(fixture, size, '12');
     assert.equal(font.dataset.source, 'explicit');
     assert.equal(size.dataset.source, 'explicit');
@@ -1330,69 +2069,413 @@ test('the toolbar shows Normal defaults without adding direct formatting', async
     assert.deepEqual(saves[1].body.paragraphs, plain.paragraphs);
 });
 
-test('style keyboard navigation previews without changing text and commits to the selected paragraph', async t => {
-    const fixture = await openWord(t, { data: plain });
+const documentStyles = [
+    { id: 'Normal', name: 'Normal', align: 'left', canApply: true, editable: true,
+        paragraph: { font: 'Carlito', size: 11, color: '#213740', after: 5.25 } },
+    { id: 'Lead', name: 'Section introduction', align: 'left', canApply: true, editable: true,
+        paragraph: { font: 'Carlito', size: 12, color: '#4C646C', keepNext: true, keepLines: true } },
+    { id: 'Note', name: 'Project note', align: 'left', canApply: true, editable: true,
+        paragraph: { font: 'Carlito', size: 10.5, color: '#16313C', fill: '#DFEFE9', before: 5, after: 5,
+            lineHeight: 260 / 240, leftBorder: { width: 2.5, color: '#12665E', space: 8 } } },
+    { id: 'Locked', name: 'Locked', canApply: false, editable: false },
+    { id: 'Header', name: 'Header', align: 'left', canApply: false, editable: true,
+        paragraph: { bold: true, size: 8.5, bottom: { width: 1, color: '#CCDAD6', space: 6 } } },
+];
+
+function styledDocument(ids = ['Note', 'Normal'], styles = documentStyles) {
+    return { ...plain, layout: { styles, blocks: ids.map(styleId => ({
+        paragraph: { ...styles.find(style => style.id === styleId).paragraph, styleId, canApplyStyle: true },
+    })) } };
+}
+
+test('native style gallery applies exact document IDs to a mixed selection and restores it through undo', async t => {
+    const fixture = await openWord(t, { data: styledDocument(), history: true,
+        styleResponse: () => styledDocument(['Lead', 'Lead']) });
+    const { editor, document, byId, saves } = fixture;
+    const gallery = byId('word-style-gallery');
+    const trigger = byId('word-style-expand');
+    const selected = () => gallery.querySelector('[aria-pressed=true]')?.dataset.style;
+    assert.equal(selected(), 'Note');
+    assert.equal(trigger.getAttribute('aria-description'), 'Current style: Project note');
+    assert.equal(gallery.querySelectorAll('[data-style]').length, documentStyles.length);
+    assert.equal(gallery.querySelector('[data-style="Note"] span').style.borderLeftWidth, '2.5pt');
+    assert.equal(gallery.querySelector('[data-style="Header"]').disabled, true);
+    assert.equal(gallery.querySelector('[data-edit-style="Header"]').disabled, false);
+    assert.equal(gallery.querySelector('[data-edit-style="Locked"]').disabled, true);
+    select(fixture, textNode(fixture, editor.firstElementChild, 'First'), 2,
+        textNode(fixture, editor.lastElementChild, 'Second'), 3);
+    assert.equal(selected(), undefined);
+    assert.equal(byId('word-style-edit').disabled, true);
+    trigger.click();
+    assert.equal(document.activeElement, byId('style-normal'));
+    press(fixture, document.activeElement, 'End');
+    assert.equal(document.activeElement.dataset.editStyle, 'Header');
+    press(fixture, document.activeElement, 'Home');
+    press(fixture, gallery.querySelector('[data-style="Normal"]'), 'ArrowRight');
+    assert.equal(document.activeElement.dataset.style, 'Lead');
+    document.activeElement.click();
+    await setImmediate();
+    assert.deepEqual(saves[0].body, { version: 'revision-1', styleEdit: { kind: 'applyStyle', id: 'Lead', sources: [0, 1] } });
+    assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+    assert.equal(selected(), 'Lead');
+    assert.equal(document.activeElement, editor);
+    assert.equal(document.getSelection().toString().replaceAll('\n', ''), 'rstSec');
+    assert.equal(editor.firstElementChild.style.fontSize, '12pt');
+    assert.equal(editor.firstElementChild.style.breakInside, 'avoid');
+    assert.equal(editor.firstElementChild.style.breakAfter, 'avoid');
+    byId('undo').click();
+    await setImmediate();
+    assert.equal(saves[1].body.restore, 'proof-2');
+    assert.equal(selected(), undefined);
+    assert.equal(editor.firstElementChild.style.borderLeftWidth, '2.5pt');
+    byId('redo').click();
+    await setImmediate();
+    assert.equal(selected(), 'Lead');
+});
+
+test('a custom style can enter and leave the document outline without changing its text or appearance', async t => {
+    const styles = structuredClone(documentStyles);
+    styles[2].canEditOutlineLevel = true;
+    const fixture = await openWord(t, { data: styledDocument(undefined, styles), history: true,
+        styleResponse: edit => {
+            const updated = structuredClone(styles);
+            updated[2].paragraph.outlineLevel = edit.properties.outlineLevel || null;
+            return styledDocument(undefined, updated);
+        } });
+    const { editor, byId, document, saves } = fixture;
+    const text = editor.firstElementChild.textContent;
+    const level = document.querySelector('#word-style-fields [name="outlineLevel"]');
+    const heading = () => byId('outline').querySelector('[data-level="4"] button');
+    for (const [before, after] of [['0', '4'], ['4', '0']]) {
+        byId('word-style-edit').click();
+        assert.equal(level.parentElement.hidden, false);
+        assert.equal(level.value, before);
+        level.value = after;
+        level.dispatchEvent(new fixture.window.Event('input', { bubbles: true }));
+        byId('object-apply').click();
+        await setImmediate();
+        assert.deepEqual(saves.at(-1).body.styleEdit, { kind: 'updateStyle', id: 'Note',
+            properties: { outlineLevel: Number(after) } });
+        assert.equal(heading()?.textContent, after === '4' ? text : undefined);
+        assert.equal(editor.firstElementChild.textContent, text);
+        assert.equal(editor.firstElementChild.style.fontSize, '10.5pt');
+    }
+});
+
+test('native style definition uses a nonmodal draft, sparse properties and refreshed previews', async t => {
+    const styles = structuredClone(documentStyles);
+    Object.assign(styles[2].paragraph, { size: 13.5, italic: true, keepLines: true, after: 6.25,
+        leftBorder: { width: 2.5, color: '#334455', space: 8 } });
+    const fixture = await openWord(t, { data: styledDocument(), history: true,
+        styleResponse: () => styledDocument(['Note', 'Normal'], styles) });
+    const { window, byId, document, saves, editor, status } = fixture;
+    const edit = byId('word-style-edit');
+    const dialog = byId('object-dialog');
+    const fields = byId('word-style-fields');
+    const field = name => fields.querySelector('[name="' + name + '"]');
+    edit.click();
+    assert.ok(dialog.open && dialog.hasAttribute('data-editor-panel'));
+    assert.equal(editor.getAttribute('contenteditable'), 'true');
+    assert.equal(document.activeElement, field('font'));
+    assert.ok(field('outlineLevel').disabled && field('outlineLevel').parentElement.hidden);
+    assert.equal(field('size').value, '10.5');
+    assert.equal(field('leftSpace').value, '8');
+    assert.equal(field('fill').value, '#dfefe9');
+    assert.equal(byId('object-apply').disabled, true);
+    field('size').value = '13.5';
+    field('italic').click();
+    field('keepLines').click();
+    field('after').value = '6.25';
+    field('leftColor').value = '#334455';
+    field('leftColor').dispatchEvent(new window.Event('input', { bubbles: true }));
+    assert.equal(status(), 'dirty');
+    assert.equal(byId('word-style-preview').style.fontStyle, 'italic');
+    assert.equal(editor.firstElementChild.style.fontSize, '10.5pt');
+    press(fixture, field('font'), 'Escape');
+    assert.ok(dialog.open);
+    assert.equal(document.activeElement, byId('object-cancel'));
+    byId('object-apply').click();
+    await setImmediate();
+    assert.deepEqual(saves[0].body, { version: 'revision-1', styleEdit: { kind: 'updateStyle', id: 'Note',
+        properties: { size: 13.5, italic: true, keepLines: true, afterTwips: 125,
+            leftBorder: { width: 2.5, color: '#334455', space: 8 } } } });
+    assert.equal(dialog.open, false);
+    assert.equal(status(), 'saved');
+    assert.equal(document.activeElement, edit);
+    assert.equal(editor.firstElementChild.style.fontSize, '13.5pt');
+    assert.equal(document.querySelector('[data-style="Note"] span').style.fontStyle, 'italic');
+    byId('undo').click();
+    await setImmediate();
+    assert.equal(editor.firstElementChild.style.fontSize, '10.5pt');
+    assert.equal(document.querySelector('[data-style="Note"] span').style.fontStyle, '');
+});
+
+test('editing a different native definition keeps the selected paragraph and flushes typing separately', async t => {
+    const fixture = await openWord(t, { data: styledDocument(), history: true, styleResponse: () => ({}) });
+    const { window, editor, byId, document, saves } = fixture;
+    await typeText(fixture, textNode(fixture, editor.firstElementChild, 'First'), 0, 'New ');
+    byId('word-style-expand').click();
+    document.querySelector('[data-edit-style="Header"]').click();
+    const fields = byId('word-style-fields');
+    const field = name => fields.querySelector('[name="' + name + '"]');
+    assert.equal(byId('object-title').textContent, 'Edit style · Header');
+    assert.equal(field('bottomWidth').value, '1');
+    assert.equal(field('bottomSpace').value, '6');
+    field('bold').click();
+    field('pageBreakBefore').click();
+    field('bottomWidth').value = '0';
+    field('lineRule').value = 'exact';
+    field('lineRule').dispatchEvent(new window.Event('input', { bubbles: true }));
+    field('line').value = '14.5';
+    byId('object-apply').click();
+    await setImmediate();
+    assert.equal(saves.length, 2);
+    assert.equal(saves[0].body.paragraphs[0].runs.map(r => r.text).join(''), 'New First');
+    assert.equal(saves[1].token, 'token-2');
+    assert.deepEqual(saves[1].body, { version: 'revision-2', styleEdit: { kind: 'updateStyle', id: 'Header',
+        properties: { bold: false, pageBreakBefore: true, lineRule: 'exact', lineTwips: 290, bottomBorder: { width: 0 } } } });
+    assert.equal(document.querySelector('#word-style-gallery [aria-pressed=true]').dataset.style, 'Note');
+    assert.equal(editor.firstElementChild.textContent, 'New First');
+});
+
+test('native styles respect paragraph eligibility, write permissions and read-only mode', async t => {
+    const data = styledDocument();
+    data.layout.blocks[0].paragraph.canApplyStyle = false;
+    const fixture = await openWord(t, { data });
+    const { byId, document, saves } = fixture;
+    assert.equal(byId('style-normal').disabled, true);
+    assert.equal(byId('word-style-edit').disabled, false);
+    change(fixture, byId('review-mode'), 'viewing');
+    await setImmediate();
+    assert.equal(byId('word-style-edit').disabled, true);
+    assert.equal(byId('word-style-expand').disabled, true);
+    assert.equal(document.querySelector('#word-style-gallery button:enabled'), null);
+    assert.deepEqual(saves, []);
+    const locked = await openWord(t, { data: { ...styledDocument(), canWrite: false } });
+    assert.equal(locked.byId('word-style-edit').disabled, true);
+    assert.equal(locked.byId('style-normal').disabled, true);
+});
+
+test('native style apply remaps a shifted paragraph after typing and submits the latest history proof', async t => {
+    const data = { ...styledDocument(), history: 'previous-proof' };
+    const fixture = await openWord(t, { data, history: true, styleResponse: () => ({}) });
+    const { editor, document, saves } = fixture;
+    select(fixture, textNode(fixture, editor, 'First'), 5);
+    press(fixture, editor, 'Enter');
+    select(fixture, textNode(fixture, editor, 'Second'), 3);
+    document.querySelector('[data-style="Lead"]').click();
+    await setImmediate();
+    assert.equal(saves[0].body.paragraphs.length, 3);
+    assert.deepEqual(saves[1], { token: 'token-2', body: { version: 'revision-2', history: 'proof-2',
+        styleEdit: { kind: 'applyStyle', id: 'Lead', sources: [2] } } });
+});
+
+test('native style wheel scrolls one compact preview and leaves the expanded grid to scroll vertically', async t => {
+    const { window, byId } = await openWord(t, { data: styledDocument(), phone: true });
+    const gallery = byId('word-style-gallery');
+    const buttons = gallery.querySelectorAll('[data-style]');
+    Object.defineProperties(gallery, { scrollWidth: { value: 480 }, clientWidth: { value: 96 } });
+    Object.defineProperty(buttons[1], 'offsetLeft', { value: 96 });
+    const wheel = () => gallery.dispatchEvent(new window.WheelEvent('wheel', { deltaY: 40, cancelable: true }));
+    assert.equal(wheel(), false);
+    assert.equal(gallery.scrollLeft, 96);
+    byId('word-style-expand').click();
+    assert.equal(wheel(), true);
+    assert.equal(gallery.scrollLeft, 96);
+    assert.equal(gallery.querySelector('[data-edit-style="Note"]').hidden, false);
+});
+
+test('native style palette separates apply and edit, preserving the selected text and exact ID', async t => {
+    const fixture = await openWord(t, { data: styledDocument(), styleResponse: () => styledDocument(['Lead', 'Normal']) });
+    const { editor, window, document, byId, saves } = fixture;
+    window.eval(await readFile(new URL('editor-commands.js', assets), 'utf8'));
+    const query = () => {
+        document.querySelector('.editor-command-trigger').click();
+        const input = document.querySelector('.editor-command-input');
+        input.value = 'section introduction';
+        input.dispatchEvent(new window.Event('input', { bubbles: true }));
+        return [...document.querySelectorAll('#editor-command-results [role="option"]')];
+    };
+    select(fixture, textNode(fixture, editor, 'First'), 1, textNode(fixture, editor, 'First'), 4);
+    const results = query();
+    assert.equal(results.length, 2);
+    results.find(item => item.textContent.startsWith('Apply')).click();
+    await setImmediate();
+    assert.deepEqual(saves[0].body.styleEdit, { kind: 'applyStyle', id: 'Lead', sources: [0] });
+    assert.equal(document.getSelection().toString(), 'irs');
+    const next = query();
+    assert.equal(next.length, 2);
+    next.find(item => item.textContent.startsWith('Edit')).click();
+    assert.equal(byId('object-title').textContent, 'Edit style · Section introduction');
+    assert.equal(saves.length, 1);
+});
+
+test('native style commands open the requested definition and preserve a rejected draft', async t => {
+    const fixture = await openWord(t, { data: styledDocument(), beforeSave: () =>
+        Response.json({ error: 'The style is locked.' }, { status: 422 }) });
+    const { byId, document, window, saves } = fixture;
+    const commands = wordCommands(fixture).items.filter(item => item.label === 'Edit Section introduction style');
+    assert.equal(commands.length, 1);
+    commands[0].run();
+    const dialog = byId('object-dialog');
+    assert.equal(byId('object-title').textContent, 'Edit style · Section introduction');
+    const size = byId('word-style-size');
+    size.value = '0';
+    size.dispatchEvent(new window.Event('input', { bubbles: true }));
+    byId('object-apply').click();
+    assert.equal(document.activeElement, size);
+    assert.equal(saves.length, 0);
+    size.value = '14';
+    size.dispatchEvent(new window.Event('input', { bubbles: true }));
+    byId('object-apply').click();
+    await setImmediate();
+    assert.equal(saves[0].body.styleEdit.id, 'Lead');
+    assert.deepEqual(saves[0].body.styleEdit.properties, { size: 14 });
+    assert.equal(byId('object-error').textContent, 'The style is locked.');
+    assert.equal(dialog.open, true);
+    assert.equal(size.value, '14');
+    byId('object-cancel').click();
+    assert.equal(dialog.open, false);
+    assert.equal(byId('word-style-fields').disabled, true);
+});
+
+test('native style gallery never applies to a stale caret while browsing a protected paragraph', async t => {
+    const data = styledDocument();
+    data.paragraphs = [data.paragraphs[0], paragraph(1, [run('Protected caption', null)], 'Protected')];
+    data.layout.blocks[1].paragraph.canApplyStyle = false;
+    const fixture = await openWord(t, { data });
+    const { editor, byId, document, saves } = fixture;
+    editor.lastElementChild.focus();
+    byId('word-style-expand').click();
+    assert.equal(document.activeElement.dataset.editStyle, 'Normal');
+    assert.equal(byId('style-normal').getAttribute('aria-pressed'), 'true');
+    assert.equal(document.querySelector('[data-style="Lead"]').disabled, true);
+    press(fixture, document.activeElement, 'Escape');
+    editor.focus();
+    assert.equal(document.querySelector('[data-style="Lead"]').disabled, false);
+    assert.equal(saves.length, 0);
+});
+
+test('style gallery keyboard navigation preserves selection and applies the focused preview', async t => {
+    const fixture = await openWord(t, { data: plain, phone: true });
     const { editor, document, byId, status, saves } = fixture;
-    const trigger = byId('paragraph-style');
-    const options = byId('style-options');
+    const trigger = byId('word-style-expand');
+    const gallery = byId('word-style-gallery');
+    const normal = byId('style-normal');
+    const toolbar = byId('tools');
+    assert.equal(trigger.getAttribute('aria-controls'), gallery.id);
     const node = textNode(fixture, editor.lastElementChild, 'Second');
     select(fixture, node, 1, node, 5);
     press(fixture, editor, 'F10', { altKey: true });
-    assert.equal(document.activeElement, trigger);
-    press(fixture, trigger, ' ');
+    assert.ok(toolbar.contains(document.activeElement));
+    trigger.focus();
+    press(fixture, trigger, 'ArrowDown');
     assert.equal(trigger.getAttribute('aria-expanded'), 'true');
-    assert.deepEqual([...options.children].map(option => option.textContent), ['Normal', 'Heading 1', 'Heading 2', 'Heading 3', 'Quote']);
-    press(fixture, trigger, 'End');
-    assert.equal(trigger.getAttribute('aria-activedescendant'), 'style-quote');
-    press(fixture, trigger, 'Escape');
-    assert.equal(options.hidden, true);
+    assert.equal(document.activeElement, normal);
+    press(fixture, normal, 'End');
+    assert.equal(document.activeElement, byId('style-quote'));
+    press(fixture, document.activeElement, 'Escape');
+    assert.equal(trigger.getAttribute('aria-expanded'), 'false');
     assert.equal(document.activeElement, trigger);
     assert.equal(status(), 'saved');
-    press(fixture, trigger, 'ArrowDown');
-    press(fixture, trigger, 'Home');
-    press(fixture, trigger, 'ArrowDown');
-    assert.equal(trigger.getAttribute('aria-activedescendant'), 'style-heading1');
-    assert.equal(options.querySelector('[aria-selected=true]').id, 'style-normal');
-    press(fixture, trigger, 'Enter');
-    assert.equal(options.hidden, true);
-    assert.equal(trigger.hasAttribute('aria-activedescendant'), false);
+    press(fixture, trigger, 'Escape');
+    assert.equal(document.activeElement, editor);
+    assert.equal(document.getSelection().toString(), 'econ');
+    normal.focus();
+    press(fixture, normal, 'ArrowRight');
+    assert.equal(document.activeElement, byId('style-heading1'));
+    assert.equal(gallery.querySelector('[aria-pressed=true]'), normal);
+    assert.equal(document.activeElement.tabIndex, 0);
+    document.activeElement.click();
+    assert.equal(trigger.getAttribute('aria-expanded'), 'false');
     assert.equal(document.activeElement, editor);
     assert.equal(document.getSelection().toString(), 'econ');
     assert.equal(editor.lastElementChild.tagName, 'H1');
-    assert.equal(options.querySelector('[aria-selected=true]').id, 'style-heading1');
-    assert.equal(byId('font-size').selectedOptions[0].textContent, '21 pt (style)');
+    assert.equal(gallery.querySelector('[aria-pressed=true]').id, 'style-heading1');
+    assert.equal(byId('font-size').selectedOptions[0].textContent, '21 pt');
     await saveShortcut(fixture);
     assert.deepEqual(saves[0].body.paragraphs, [plain.paragraphs[0], { ...plain.paragraphs[1], style: 'heading1' }]);
+});
+
+test('expansion uses the same five gallery buttons and closes when editing is disabled', async t => {
+    const fixture = await openWord(t, { data: plain });
+    const { byId, document, editor } = fixture;
+    const gallery = byId('word-style-gallery');
+    const trigger = byId('word-style-expand');
+    const buttons = [...gallery.querySelectorAll('button')];
+    assert.equal(gallery.hidden, false);
+    assert.deepEqual(buttons.map(button => button.textContent), ['Normal', 'Heading 1', 'Heading 2', 'Heading 3', 'Quote']);
+    assert.equal(gallery.querySelector('[aria-pressed="true"]'), buttons[0]);
+
+    const node = textNode(fixture, editor.lastElementChild, 'Second');
+    select(fixture, node, 1, node, 5);
+    buttons[1].click();
+    assert.equal(document.activeElement, editor);
+    assert.equal(document.getSelection().toString(), 'econ');
+    assert.equal(editor.lastElementChild.tagName, 'H1');
+    assert.equal(gallery.querySelector('[aria-pressed="true"]'), buttons[1]);
+    assert.equal(trigger.getAttribute('aria-description'), 'Current style: Heading 1');
+
+    trigger.click();
+    assert.equal(gallery.hasAttribute('data-expanded'), true);
+    assert.equal(document.activeElement, buttons[1]);
+    assert.deepEqual([...gallery.querySelectorAll('button')], buttons);
+    buttons[3].click();
+    assert.equal(editor.lastElementChild.tagName, 'H3');
+    assert.equal(gallery.querySelector('[aria-pressed="true"]'), buttons[3]);
+    assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+    assert.equal(document.activeElement, editor);
+    assert.equal(trigger.getAttribute('aria-description'), 'Current style: Heading 3');
+
+    await saveShortcut(fixture);
+    trigger.click();
+    change(fixture, byId('review-mode'), 'viewing');
+    await setImmediate();
+    assert.equal(trigger.disabled, true);
+    assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+    assert.ok(buttons.every(button => button.disabled));
+});
+
+test('Alt+F10 and Escape work without the shared toolbar script', async t => {
+    const fixture = await openWord(t, { data: plain, loadToolbar: false });
+    const { editor, document, byId } = fixture;
+    const node = textNode(fixture, editor.lastElementChild, 'Second');
+    select(fixture, node, 1, node, 5);
+    press(fixture, editor, 'F10', { altKey: true });
+    assert.equal(document.activeElement, byId('style-normal'));
+    press(fixture, document.activeElement, 'Escape');
+    assert.equal(document.activeElement, editor);
+    assert.equal(document.getSelection().toString(), 'econ');
 });
 
 test('pointer activation preserves the selection, respects mixed styles and closes on outside interaction', async t => {
     const fixture = await openWord(t, { data: plain });
     const { editor, window, document, byId } = fixture;
-    const trigger = byId('paragraph-style');
-    const options = byId('style-options');
+    const trigger = byId('word-style-expand');
+    const gallery = byId('word-style-gallery');
     trigger.click();
     document.body.dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch' }));
-    assert.equal(options.hidden, true);
+    assert.equal(trigger.getAttribute('aria-expanded'), 'false');
     trigger.click();
     byId('font-family').focus();
-    assert.equal(options.hidden, true);
+    assert.equal(trigger.getAttribute('aria-expanded'), 'false');
     for (const [style, size] of [['heading2', 17], ['heading3', 14]]) {
         trigger.click();
         byId('style-' + style).firstElementChild.click();
-        assert.equal(byId('font-size').selectedOptions[0].textContent, `${size} pt (style)`);
+        assert.equal(byId('font-size').selectedOptions[0].textContent, `${size} pt`);
     }
     select(fixture, textNode(fixture, editor.firstElementChild, 'First'), 2,
         textNode(fixture, editor.lastElementChild, 'Second'), 3);
-    assert.equal(byId('style-name').textContent, 'Mixed styles');
+    assert.equal(trigger.getAttribute('aria-description'), 'Mixed styles');
     assert.equal(byId('font-size').dataset.source, 'mixed');
     assert.equal(byId('font-family').dataset.source, 'inherited');
     change(fixture, byId('font-size'), '');
     assert.equal(byId('font-size').selectedOptions[0].textContent, 'Mixed');
     trigger.click();
-    assert.equal(options.querySelector('[aria-selected=true]'), null);
+    assert.equal(gallery.querySelector('[aria-pressed=true]'), null);
     byId('style-quote').click();
     assert.equal(editor.querySelectorAll('blockquote').length, 2);
-    assert.equal(byId('font-size').selectedOptions[0].textContent, '12 pt (style)');
+    assert.equal(byId('font-size').selectedOptions[0].textContent, '12 pt');
     assert.equal(document.getSelection().toString().replaceAll('\n', ''), 'rstSec');
 });
 
@@ -1402,7 +2485,7 @@ test('style samples use the same typography as the document', async t => {
     sheet.textContent = await readFile(new URL('word.css', assets), 'utf8');
     document.head.append(sheet);
     for (const style of ['normal', 'heading1', 'heading2', 'heading3', 'quote']) {
-        byId('paragraph-style').click();
+        byId('word-style-expand').click();
         const sample = byId('style-' + style).firstElementChild;
         const preview = window.getComputedStyle(sample);
         sample.click();
@@ -1411,6 +2494,30 @@ test('style samples use the same typography as the document', async t => {
             assert.equal(preview[property], applied[property], `${style} ${property}`);
         }
     }
+});
+
+test('font controls and color stripe reflect the imported paragraph style and direct overrides', async t => {
+    const fixture = await openWord(t, { data: {
+        ...plain,
+        layout: { blocks: [{ paragraph: { font: 'Carlito', size: 10.5, color: '#334455' } }, {}] },
+    } });
+    const { editor, byId } = fixture;
+    const font = byId('font-family');
+    const size = byId('font-size');
+    const color = byId('text-color');
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 0, first, 5);
+    assert.equal(font.selectedOptions[0].textContent, 'Carlito');
+    assert.equal(size.selectedOptions[0].textContent, '10.5 pt');
+    assert.equal(color.value, '#334455');
+    change(fixture, font, 'Aptos');
+    assert.equal(font.dataset.source, 'explicit');
+    change(fixture, font, '');
+    assert.equal(font.selectedOptions[0].textContent, 'Carlito');
+    select(fixture, textNode(fixture, editor, 'First'), 1, textNode(fixture, editor, 'Second'), 3);
+    assert.equal(font.dataset.source, 'mixed');
+    assert.equal(size.dataset.source, 'mixed');
+    assert.equal(color.parentElement.hasAttribute('data-mixed'), true);
 });
 
 test('the font controls distinguish custom values, inherited values and mixed selections', async t => {
@@ -1443,7 +2550,7 @@ test('the highlight palette supports keyboard navigation without changing the ba
     press(fixture, trigger, ' ');
     assert.equal(trigger.getAttribute('aria-expanded'), 'true');
     assert.deepEqual([...options.children].map(option => option.getAttribute('aria-label') ?? option.textContent), [
-        'Yellow', 'Green', 'Cyan', 'Magenta', 'Red', 'Blue', 'Dark yellow', 'Light gray', 'No color',
+        'Yellow', 'Green', 'Cyan', 'Magenta', 'Red', 'Blue', 'Dark yellow', 'Light gray', 'Black', 'No color',
     ]);
     press(fixture, trigger, 'Home');
     press(fixture, trigger, 'ArrowDown');
@@ -1474,6 +2581,31 @@ test('the highlight palette supports keyboard navigation without changing the ba
     assert.deepEqual(saves[0].body.paragraphs, [
         paragraph(0, [run('F', 0), run('irs', 0, { highlight: 'green' }), run('t', 0)]), plain.paragraphs[1],
     ]);
+});
+
+test('No color removes a black highlight and stays distinguishable through save and undo', async t => {
+    const original = paragraph(0, [run('First', 0, { highlight: 'black' })]);
+    const fixture = await openWord(t, { data: { ...plain, paragraphs: [original] } });
+    const { editor, byId, document, saves } = fixture;
+    const text = textNode(fixture, editor, 'First');
+    const trigger = byId('text-highlight');
+    select(fixture, text, 0, text, 5);
+    assert.equal(trigger.dataset.value, 'black');
+    assert.equal(byId('highlight-black').getAttribute('aria-selected'), 'true');
+    assert.equal(editor.querySelector('[style*="background-color"]').style.backgroundColor, 'rgb(0, 0, 0)');
+
+    trigger.click();
+    byId('highlight-none').click();
+    assert.equal(trigger.dataset.value, 'none');
+    assert.equal(trigger.style.getPropertyValue('--highlight-color'), '');
+    assert.equal(byId('highlight-none').getAttribute('aria-selected'), 'true');
+    assert.equal(byId('highlight-black').getAttribute('aria-selected'), 'false');
+    assert.equal(editor.querySelector('[style*="background-color"]'), null);
+    assert.equal(document.getSelection().toString(), 'First');
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs, [paragraph(0, [run('First', 0, { highlight: 'none' })])]);
+    press(fixture, editor, 'z', { ctrlKey: true });
+    assert.equal(byId('highlight-black').getAttribute('aria-selected'), 'true');
 });
 
 test('clear formatting clears mixed highlights and keeps imported line spacing and protected metadata', async t => {
@@ -1523,6 +2655,59 @@ test('clear formatting clears mixed highlights and keeps imported line spacing a
     select(fixture, textNode(fixture, editor, 'Next'), 2);
     assert.equal(byId('text-highlight').disabled, false);
     assert.equal(byId('line-spacing').disabled, false);
+});
+
+test('the eraser applies Normal to complete paragraphs and clears only selected text at the edges', async t => {
+    const paragraphs = [
+        { ...paragraph(0, [run('First', 0, { bold: true })]), style: 'heading1' },
+        { ...paragraph(1, [run('Second', 0, { italic: true })]), style: 'heading2', align: 'center', lineSpacing: 1.5 },
+        { ...paragraph(2, [run('Third', 0, { highlight: 'yellow' })]), style: 'quote' },
+    ];
+    const fixture = await openWord(t, { data: { ...plain, paragraphs } });
+    const { byId, editor, document, saves } = fixture;
+    select(fixture, textNode(fixture, editor, 'Third'), 2, textNode(fixture, editor, 'First'), 2);
+    byId('clear-format').click();
+    assert.deepEqual([...editor.children].map(block => block.tagName), ['H1', 'P', 'BLOCKQUOTE']);
+    assert.equal(editor.firstElementChild.querySelector('strong').textContent, 'Fi');
+    assert.equal(editor.lastElementChild.querySelector('[style*="background-color"]').textContent, 'ird');
+    assert.equal(document.getSelection().toString().replaceAll('\n', ''), 'rstSecondTh');
+    assert.equal(document.getSelection().anchorNode.textContent, 'Th');
+    press(fixture, editor, 'z', { ctrlKey: true });
+    assert.deepEqual([...editor.children].map(block => block.tagName), ['H1', 'H2', 'BLOCKQUOTE']);
+    assert.equal(editor.querySelector('em').textContent, 'Second');
+    press(fixture, editor, 'z', { ctrlKey: true, shiftKey: true });
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs, [
+        { ...paragraphs[0], runs: [run('Fi', 0, { bold: true }), run('rst', 0)] },
+        { ...paragraphs[1], style: 'normal', runs: [run('Second', 0)] },
+        { ...paragraphs[2], runs: [run('Th', 0, { highlight: 'none' }), run('ird', 0, { highlight: 'yellow' })] },
+    ]);
+});
+
+test('Ctrl+Space keeps the heading style while the eraser at a caret resets the paragraph', async t => {
+    const heading = { ...paragraph(0, [run('First', 0, { bold: true })]), style: 'heading1' };
+    const fixture = await openWord(t, { data: {
+        ...plain,
+        paragraphs: [heading, plain.paragraphs[1]],
+        layout: { blocks: [{ paragraph: { size: 28, bold: true, left: 18 } }, {}] },
+    } });
+    const { byId, editor, document, saves } = fixture;
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 0, first, 5);
+    press(fixture, editor, ' ', { ctrlKey: true });
+    assert.equal(editor.firstElementChild.tagName, 'H1');
+    assert.equal(editor.firstElementChild.style.fontSize, '28pt');
+    assert.equal(editor.querySelector('strong'), null);
+    press(fixture, editor, 'z', { ctrlKey: true });
+    select(fixture, textNode(fixture, editor, 'First'), 2);
+    byId('clear-format').click();
+    assert.equal(editor.firstElementChild.tagName, 'P');
+    assert.equal(editor.firstElementChild.style.fontSize, '');
+    assert.equal(editor.firstElementChild.style.marginLeft, '18pt');
+    assert.equal(editor.querySelector('strong'), null);
+    assert.equal(document.getSelection().anchorOffset, 2);
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs, [plain.paragraphs[0], plain.paragraphs[1]]);
 });
 
 test('Word renders every named highlight, including colors outside the palette', async t => {
@@ -1652,6 +2837,7 @@ test('line spacing applies across a mixed selection and splits preserve the new 
     press(fixture, trigger, 'ArrowDown');
     assert.equal(trigger.getAttribute('aria-activedescendant'), 'spacing-single');
     assert.equal(byId('spacing-options').querySelector('[aria-selected="true"]'), null);
+    assert.equal(byId('spacing-value').closest('[hidden]'), null);
     press(fixture, trigger, 'End');
     press(fixture, trigger, 'Escape');
     assert.equal(status(), 'saved');
@@ -1661,6 +2847,7 @@ test('line spacing applies across a mixed selection and splits preserve the new 
     assert.equal(document.activeElement, editor);
     assert.equal(document.getSelection().toString().replaceAll('\n', ''), 'rstSec');
     assert.equal(byId('spacing-value').textContent, '1.15');
+    assert.equal(byId('spacing-options').querySelector('[aria-selected="true"]').id, 'spacing-1-15');
     assert.deepEqual([...editor.children].map(block => block.style.lineHeight), ['1.15', '1.15']);
     press(fixture, editor, 'z', { ctrlKey: true });
     assert.equal(status(), 'saved');
@@ -1675,6 +2862,162 @@ test('line spacing applies across a mixed selection and splits preserve the new 
         { ...paragraph(null, [run('rst', null, { highlight: 'darkYellow' })]), lineSpacing: 1.15 },
         { ...second, lineSpacing: 1.15 },
     ]);
+});
+
+test('the line spacing menu reports inherited values and can restore them after a direct override', async t => {
+    const data = {
+        ...plain,
+        layout: { blocks: [{ paragraph: { lineHeight: 1.15 } }, { paragraph: { exactLineHeight: 17 } }] }
+    };
+    const fixture = await openWord(t, { data });
+    const { editor, byId, saves } = fixture;
+    const first = textNode(fixture, editor, 'First');
+    const second = textNode(fixture, editor, 'Second');
+    select(fixture, first, 1);
+    assert.equal(byId('spacing-value').textContent, '1.15 from style');
+    select(fixture, second, 1);
+    assert.equal(byId('spacing-value').textContent, 'Exactly 17 pt from style');
+    select(fixture, first, 1, second, 2);
+    assert.equal(byId('spacing-value').textContent, 'Mixed');
+    byId('line-spacing').click();
+    byId('spacing-double').click();
+    await saveShortcut(fixture);
+    assert.equal(byId('spacing-value').textContent, '2');
+    byId('line-spacing').click();
+    byId('spacing-style').click();
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[1].body.paragraphs.map(p => p.lineRule), ['inherit', 'inherit']);
+    assert.equal(byId('spacing-value').textContent, 'Mixed');
+});
+
+test('page break actions split styled text at the caret and survive save, undo and redo', async t => {
+    const first = { ...plain.paragraphs[0], settings: { afterTwips: 160 }, lineRule: 'exact', lineTwips: 370,
+        runs: [run('First', 0, { bold: true, highlight: 'yellow' })] };
+    const fixture = await openWord(t, { data: {
+        ...plain, paragraphs: [first, plain.paragraphs[1]],
+        layout: { blocks: [{ paragraph: { font: 'Georgia', inherited: { left: 12 } } }, {}] },
+    } });
+    const { editor, byId, saves, document } = fixture;
+    select(fixture, textNode(fixture, editor, 'First'), 2);
+    press(fixture, editor, 'Enter', { metaKey: true });
+    const blocks = () => [...editor.querySelectorAll(':scope > p')];
+    assert.deepEqual(blocks().map(block => block.textContent), ['Fi', 'rst', 'Second']);
+    assert.equal(blocks()[1].style.marginLeft, '12pt');
+    assert.match(blocks()[1].style.fontFamily, /Georgia/);
+    assert.equal(blocks()[1].querySelector('strong').textContent, 'rst');
+    assert.equal(blocks()[1].hasAttribute('data-page-start'), true);
+    assert.equal(document.getSelection().anchorOffset, 0);
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs[1], {
+        ...paragraph(null, [run('rst', null, { bold: true, highlight: 'yellow' })]),
+        splitFrom: 0, lineRule: 'exact', lineTwips: 370, settings: { afterTwips: 160, pageBreakBefore: true },
+    });
+
+    press(fixture, editor, 'z', { ctrlKey: true });
+    assert.deepEqual(blocks().map(block => block.textContent), ['First', 'Second']);
+    await saveShortcut(fixture);
+    assert.equal(saves[1].body.paragraphs.length, 2);
+    press(fixture, editor, 'z', { ctrlKey: true, shiftKey: true });
+    assert.equal(blocks()[1].hasAttribute('data-page-start'), true);
+    await saveShortcut(fixture);
+    assert.equal(saves[2].body.paragraphs[1].splitFrom, 0);
+
+    select(fixture, textNode(fixture, editor, 'rst'), 1);
+    byId('line-spacing').click();
+    byId('paragraph-settings').click();
+    assert.equal(byId('paragraph-page-break').value, 'true');
+    change(fixture, byId('paragraph-page-break'), 'style');
+    byId('paragraph-apply').click();
+    assert.equal(blocks()[1].hasAttribute('data-page-start'), false);
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[3].body.paragraphs[1].settings, { afterTwips: 160 });
+
+    select(fixture, textNode(fixture, editor, 'Second'), 0);
+    byId('insert-page-break').click();
+    assert.deepEqual(blocks().map(block => block.textContent), ['Fi', 'rst', '', 'Second']);
+    assert.equal(blocks()[3].hasAttribute('data-page-start'), true);
+});
+
+test('paragraph settings edit only chosen fields in a mixed selection and restore style values', async t => {
+    const inherited = { before: 6, after: 3, left: 12, right: 4, breakBefore: true };
+    const first = {
+        ...plain.paragraphs[0], lineSpacing: 1.75, settings: { beforeTwips: 200, leftTwips: -60, pageBreakBefore: false },
+    };
+    const second = { ...plain.paragraphs[1], lineRule: 'exact', lineTwips: 420, settings: { leftTwips: 240 } };
+    const fixture = await openWord(t, { data: {
+        ...plain, paragraphs: [first, second], layout: { blocks: [
+            { paragraph: { ...inherited, before: 10, left: -3, breakBefore: false, minimumLineHeight: 16, inherited } },
+            { paragraph: { left: 12, exactLineHeight: 18, inherited: { left: 8 } } },
+        ] },
+    } });
+    const { editor, byId, saves, document } = fixture;
+    select(fixture, textNode(fixture, editor, 'Second'), 3, textNode(fixture, editor, 'First'), 1);
+    byId('line-spacing').click();
+    press(fixture, byId('line-spacing'), 'Tab');
+    assert.equal(document.activeElement, byId('paragraph-settings'));
+    byId('paragraph-settings').click();
+    assert.equal(byId('paragraph-before').placeholder, 'Mixed');
+    assert.equal(byId('paragraph-left').placeholder, 'Mixed');
+    assert.equal(byId('paragraph-line-rule').value, 'mixed');
+    change(fixture, byId('paragraph-right'), '8.5');
+    change(fixture, byId('paragraph-line-rule'), 'atLeast');
+    change(fixture, byId('paragraph-line-value'), '26.25');
+    byId('paragraph-apply').click();
+    assert.equal(document.getSelection().toString().replaceAll('\n', ''), 'irstSec');
+    assert.equal(editor.firstElementChild.style.marginRight, '8.5pt', editor.firstElementChild.outerHTML);
+    assert.ok(editor.firstElementChild.hasAttribute('data-minimum-spacing'));
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs.map(p => p.settings), [
+        { ...first.settings, rightTwips: 170 }, { ...second.settings, rightTwips: 170 },
+    ]);
+    assert.deepEqual(saves[0].body.paragraphs.map(p => [p.lineRule, p.lineTwips]), [['atLeast', 525], ['atLeast', 525]]);
+
+    byId('line-spacing').click();
+    byId('paragraph-settings').click();
+    byId('paragraph-reset').click();
+    byId('paragraph-apply').click();
+    assert.equal(editor.firstElementChild.style.marginTop, '6pt');
+    assert.equal(editor.firstElementChild.style.marginLeft, '12pt');
+    assert.equal(editor.firstElementChild.style.marginRight, '4pt');
+    assert.equal(editor.firstElementChild.style.getPropertyValue('--word-minimum-line-height'), '16pt');
+    assert.equal(editor.firstElementChild.hasAttribute('data-page-start'), true);
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[1].body.paragraphs.map(p => [p.lineRule, p.settings]), [['inherit', {}], ['inherit', {}]]);
+
+    press(fixture, editor, 'z', { ctrlKey: true });
+    assert.equal(editor.firstElementChild.style.marginRight, '8.5pt');
+    press(fixture, editor, 'z', { ctrlKey: true, shiftKey: true });
+    assert.equal(editor.firstElementChild.style.marginRight, '4pt');
+});
+
+test('indent buttons use each paragraph width and layout controls respect protected content and modes', async t => {
+    const fixture = await openWord(t, { data: {
+        ...reviewable, paragraphs: [...plain.paragraphs, { ...imported.paragraphs[1], source: 2 }, paragraph(3, [run('Third', 0)])],
+        layout: { blocks: [{ paragraph: { left: 12 } }, { paragraph: { left: 6 } }, {}, {}] },
+    } });
+    const { editor, byId, saves } = fixture;
+    select(fixture, textNode(fixture, editor, 'First'), 1, textNode(fixture, editor, 'Second'), 3);
+    byId('increase-indent').click();
+    assert.deepEqual([...editor.querySelectorAll(':scope > p')].slice(0, 2).map(p => p.style.marginLeft), ['30pt', '24pt']);
+    byId('decrease-indent').click();
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs.slice(0, 2).map(p => p.settings), [{ leftTwips: 240 }, { leftTwips: 120 }]);
+
+    select(fixture, textNode(fixture, editor, 'First'), 2, textNode(fixture, editor, 'Third'), 3);
+    for (const id of ['line-spacing', 'insert-page-break', 'increase-indent', 'decrease-indent', 'word-link', 'superscript', 'subscript']) {
+        assert.equal(byId(id).disabled, true, id);
+    }
+    select(fixture, textNode(fixture, editor, 'First'), 2);
+    for (const mode of ['viewing', 'suggesting']) {
+        change(fixture, byId('review-mode'), mode);
+        assert.equal(byId('insert-page-break').disabled, true);
+        assert.equal(byId('increase-indent').disabled, true);
+        for (const id of ['word-link', 'superscript', 'subscript']) assert.equal(byId(id).disabled, true);
+        editor.dispatchEvent(new fixture.window.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+        assert.equal(byId('link-dialog').open, false);
+    }
+    press(fixture, editor, 'Enter', { ctrlKey: true });
+    assert.equal(editor.querySelector('[data-page-start]'), null);
 });
 
 test('Word preserves inherited, imported automatic, exact, and minimum spacing across save, undo and redo', async t => {
@@ -1696,16 +3039,20 @@ test('Word preserves inherited, imported automatic, exact, and minimum spacing a
     const exact = textNode(fixture, editor, 'Exact');
     const minimum = textNode(fixture, editor, 'Minimum');
     for (const [node, label, description] of [
-        [first, 'Inherited', 'Line spacing inherited from the paragraph style'],
+        [first, '1.35 in browser', '1.35 in browser'],
         [second, '1.75', 'Imported line spacing, 1.75 lines'],
-        [exact, 'Exact', 'Imported line spacing, exactly 24.25 pt'],
-        [minimum, 'At least', 'Imported line spacing, at least 24.25 pt'],
+        [exact, 'Exactly 24.25 pt', 'Imported line spacing, exactly 24.25 pt'],
+        [minimum, 'At least 24.25 pt', 'Imported line spacing, at least 24.25 pt'],
     ]) {
         select(fixture, node, 1);
         assert.equal(spacingValue.textContent, label);
+        assert.equal(trigger.hasAttribute('data-inherited'), node === first);
         assert.equal(trigger.getAttribute('aria-description'), description);
-        assert.equal(trigger.title, description);
-        assert.equal(byId('spacing-options').querySelector('[aria-selected="true"]'), null);
+        assert.equal(trigger.title, node === first ? 'Line spacing: ' + description : description);
+        trigger.click();
+        assert.equal(spacingValue.closest('[hidden]'), null);
+        assert.equal(byId('spacing-options').querySelector('[aria-selected="true"]'), node === first ? byId('spacing-style') : null);
+        press(fixture, trigger, 'Escape');
     }
     select(fixture, exact, 0, minimum, 7);
     assert.equal(spacingValue.textContent, 'Mixed');
@@ -1801,21 +3148,20 @@ test('a toolbar popup defers peer refresh and the refreshed selection reports th
     assert.equal(byId('spacing-value').textContent, '1.5');
 });
 
-test('idle autosave pauses during composition and reports Autosaved', { timeout: 5000 }, async t => {
-    const started = Promise.withResolvers();
-    const fixture = await openWord(t, { data: plain, beforeSave: started.resolve });
-    const { editor, window, byId, saves, status } = fixture;
-    await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+test('Word autosaves the composed text after composition ends', async t => {
+    const fixture = await openWord(t, { data: collaborative });
+    const { editor, window, byId, saves } = fixture;
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 5);
     editor.dispatchEvent(new window.CompositionEvent('compositionstart', { bubbles: true }));
+    await typeText(fixture, first, 5, '語', { isComposing: true });
     hidePage(fixture);
-    await setImmediate();
+    await fixture.advance(1500);
     assert.equal(saves.length, 0);
-    editor.dispatchEvent(new window.CompositionEvent('compositionend', { bubbles: true }));
-    await started.promise;
-    await setImmediate();
+    editor.dispatchEvent(new window.CompositionEvent('compositionend', { bubbles: true, data: '語' }));
+    await fixture.advance(1500);
     assert.equal(saves.length, 1);
-    assert.equal(saves[0].body.paragraphs[0].runs[0].text, 'First!');
-    assert.equal(status(), 'saved');
+    assert.equal(saves[0].body.paragraphs[0].runs[0].text, 'First語');
     assert.equal(byId('save-status').textContent, 'Autosaved');
 });
 
@@ -1863,7 +3209,8 @@ test('ordinary imported text is editable and retains its font, size, color and s
     assert.equal(next.hasAttribute('data-protected'), false);
     assert.equal(protectedBlock.getAttribute('contenteditable'), 'false');
     assert.equal(protectedBlock.textContent, 'Preserved table cell');
-    assert.equal(byId('protected-note').hidden, false);
+    assert.equal(byId('protected-note'), null);
+    assert.ok(protectedBlock.title);
 
     const text = textNode(fixture, ordinary, 'Alpha');
     assert.equal(text.parentElement.closest('[style*="font-family"]').style.fontFamily.replaceAll('"', ''), 'Calibri');
@@ -1886,6 +3233,68 @@ test('ordinary imported text is editable and retains its font, size, color and s
             ],
         },
     });
+});
+
+test('phone header keeps the same controls and document when moving the outline', async t => {
+    const data = {
+        ...imported,
+        paragraphs: [{ ...paragraph(0, [run('Heading', 0)]), style: 'heading1' }, ...imported.paragraphs.slice(1)],
+    };
+    const fixture = await openWord(t, { data });
+    const { editor, byId, document, resizeHeader } = fixture;
+    const outline = byId('outline');
+    const summary = outline.querySelector('summary');
+    const headingButton = outline.querySelector('button');
+    const mode = byId('review-mode');
+    const tools = byId('tools');
+    const modeRow = mode.parentElement;
+    const comment = byId('add-comment');
+    const review = byId('review-toggle');
+
+    mode.focus();
+    resizeHeader(true);
+    assert.equal(document.activeElement, mode);
+    assert.equal(outline.parentElement, byId('word-outline-slot'));
+    assert.equal(outline.open, false);
+    assert.ok(byId('editor-chrome').contains(outline));
+    assert.equal(mode.parentElement, modeRow);
+    assert.ok(modeRow.contains(comment));
+    assert.ok(modeRow.contains(review));
+    for (const value of ['suggesting', 'viewing']) {
+        change(fixture, mode, value);
+        await setImmediate();
+        assert.equal(document.body.dataset.mode, value);
+        assert.equal(byId('style-normal').closest('[hidden]'), null);
+        assert.equal(byId('style-normal').disabled, true);
+        assert.equal(byId('word-insert-table').disabled, true);
+        assert.equal(byId('zoom').closest('[hidden]'), null);
+        assert.equal(byId('print').closest('[hidden]'), null);
+        assert.equal(comment.disabled, value === 'viewing');
+    }
+    change(fixture, mode, 'editing');
+    assert.equal(byId('style-normal').disabled, false);
+    assert.equal(byId('word-insert-table').disabled, false);
+
+    outline.open = true;
+    headingButton.focus();
+    press(fixture, headingButton, 'Escape');
+    assert.equal(document.activeElement, summary);
+    assert.equal(outline.open, false);
+    outline.open = true;
+    const heading = editor.querySelector('h1');
+    let scrolled = false;
+    heading.scrollIntoView = () => { scrolled = true; };
+    headingButton.click();
+    assert.equal(outline.open, false);
+    assert.equal(scrolled, true);
+    assert.equal(document.getSelection().anchorNode.parentElement.closest('h1'), heading);
+
+    resizeHeader(false);
+    assert.equal(outline.parentElement, byId('workspace'));
+    assert.equal(outline.open, true);
+    assert.equal(outline.querySelector('button'), headingButton);
+    assert.equal(document.activeElement, editor);
+    assert.equal(document.querySelector('.masthead #review-mode'), mode);
 });
 
 test('ordinary typing updates the word count and outline without scanning all blocks', async t => {
@@ -2098,8 +3507,9 @@ test('a stale Word save merges disjoint paragraphs once and replaces stale undo 
     const fixture = await openWord(t, {
         data: mergeable, fresh: remote, beforeSave: number => number === 1 ? conflictResponse() : retry.promise,
     });
-    const { editor, byId, reads, saves, status } = fixture;
+    const { editor, byId, document, reads, saves, status } = fixture;
     await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+    select(fixture, textNode(fixture, editor, 'First!'), 4, textNode(fixture, editor, 'First!'), 1);
     await saveShortcut(fixture);
 
     assert.equal(status(), 'saving');
@@ -2121,6 +3531,9 @@ test('a stale Word save merges disjoint paragraphs once and replaces stale undo 
     assert.equal(editor.getAttribute('contenteditable'), 'true');
     assert.equal(editor.firstElementChild.textContent, 'First!');
     assert.equal(editor.lastElementChild.querySelector('strong').textContent, 'Remote second');
+    assert.equal(document.getSelection().toString(), 'irs');
+    assert.equal(document.getSelection().anchorOffset, 4);
+    assert.equal(document.getSelection().focusOffset, 1);
     assert.equal(byId('undo').disabled, true);
     assert.equal(byId('redo').disabled, true);
 
@@ -2275,6 +3688,8 @@ test('a stale Word save rejects an unsafe fresh document', async t => {
         ['overlapping text edit', { paragraphs: [paragraph(0, [run('Remote first', 0)]), remote.paragraphs[1]] }],
         ['overlapping formatting edit', { paragraphs: [paragraph(0, [run('First', 0, { bold: true })]), remote.paragraphs[1]] }],
         ['overlapping highlight edit', { paragraphs: [paragraph(0, [run('First', 0, { highlight: 'yellow' })]), remote.paragraphs[1]] }],
+        ['overlapping link edit', { paragraphs: [paragraph(0, [run('First', 0, { link: 'https://example.test' })]), remote.paragraphs[1]] }],
+        ['overlapping script edit', { paragraphs: [paragraph(0, [run('First', 0, { verticalAlign: 'subscript' })]), remote.paragraphs[1]] }],
         ['overlapping spacing edit', { paragraphs: [{ ...plain.paragraphs[0], lineSpacing: 2 }, remote.paragraphs[1]] }],
         ['inserted paragraph', { paragraphs: [...remote.paragraphs, paragraph(2, [run('Inserted', 0)])] }],
         ['moved paragraph', { paragraphs: [paragraph(0, [run('Second', 0)]), paragraph(1, [run('First', 0)])] }],
@@ -2497,38 +3912,212 @@ function objectField({ byId, window }, id, value) {
     field.dispatchEvent(new window.Event('input', { bubbles: true }));
 }
 
-test('table text applies after flushing an inserted paragraph and uses the remapped source', async t => {
+function updateTableText({ source, text }, current) {
+    const layout = structuredClone(current.layout);
+    layout.blocks[source].table.rows[0].cells[0].paragraphs[0].runs = [run(text, null)];
+    const paragraphs = current.paragraphs.map(item => item.source === source
+        ? { ...item, runs: [run(text + '\nProtected cell\n', null)] } : item);
+    return { layout, paragraphs };
+}
+
+async function saveTableText(fixture, text) {
+    fixture.editor.querySelector('[data-object-edit="text"]').click();
+    objectField(fixture, 'word-cell-text', text);
+    press(fixture, fixture.byId('word-cell-text'), 'Enter');
+    await setImmediate();
+    assert.equal(fixture.byId('word-cell-edit').hidden, true, fixture.byId('word-cell-error').textContent);
+}
+
+test('Undo and Redo cross saved typing, a table edit and a comment protecting the last editable paragraph', async t => {
     const fixture = await openWord(t, {
-        data: objectDocument,
-        objectResponse({ source, text }, current) {
-            const layout = structuredClone(current.layout);
-            layout.blocks[source].table.rows[0].cells[0].paragraphs[0].runs = [run(text, null)];
-            const paragraphs = current.paragraphs.map(item => item.source === source
-                ? { ...item, runs: [run(text + '\nProtected cell\n', null)] } : item);
-            return { layout, paragraphs };
-        },
+        data: objectDocument, history: true, objectResponse: updateTableText,
+        reviewResponse: ({ text }, current) => ({
+            canEdit: false, comments: [comment('1', 0, text, 0, 7)],
+            paragraphs: [paragraph(0, current.paragraphs[0].runs, 'Reviewed.'), ...current.paragraphs.slice(1)],
+        }),
     });
+    const { editor, byId, saves, window } = fixture;
+    const cell = () => editor.querySelector('[data-object-edit="text"]');
+    await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+    await saveTableText(fixture, 'New cell');
+    await typeText(fixture, textNode(fixture, editor, 'First!'), 6, '?');
+    byId('add-comment').click();
+    draftText(fixture, 'Check this');
+    await submitReview(fixture);
+    assert.ok(editor.querySelector('[data-comment-id]'));
+    assert.equal(editor.contentEditable ?? editor.getAttribute('contenteditable'), 'false');
+    assert.equal(byId('undo').disabled, false);
+    byId('undo').click();
+    await setImmediate();
+    assert.equal(editor.querySelector('[data-comment-id]'), null);
+    assert.equal(editor.firstElementChild.textContent, 'First!?');
+    press(fixture, editor, 'z', { metaKey: true });
+    assert.equal(editor.firstElementChild.textContent, 'First!');
+    assert.equal(saves.length, 5);
+    press(fixture, editor, 'z', { ctrlKey: true });
+    await setImmediate();
+    assert.equal(cell().textContent, 'Editable cell');
+    byId('undo').click();
+    assert.equal(editor.firstElementChild.textContent, 'First');
+    assert.equal(byId('undo').disabled, true);
+    byId('redo').click();
+    assert.equal(editor.firstElementChild.textContent, 'First!');
+    press(fixture, editor, 'z', { shiftKey: true, metaKey: true });
+    await setImmediate();
+    assert.equal(cell().textContent, 'New cell');
+    press(fixture, editor, 'y', { ctrlKey: true });
+    assert.equal(editor.firstElementChild.textContent, 'First!?');
+    const redo = new window.InputEvent('beforeinput', { inputType: 'historyRedo', cancelable: true, bubbles: true });
+    assert.equal(editor.dispatchEvent(redo), false);
+    await setImmediate();
+    assert.ok(editor.querySelector('[data-comment-id]'));
+    assert.equal(byId('redo').disabled, true);
+    assert.deepEqual(saves.map(({ body }) => body.restore), [
+        undefined, undefined, undefined, undefined, 'proof-5', undefined, 'proof-3', 'proof-8', undefined, 'proof-6',
+    ]);
+    for (const [index, { body, token }] of saves.entries()) {
+        assert.equal(body.version, `revision-${index + 1}`);
+        assert.equal(token, `token-${index + 1}`);
+        assert.equal(body.history, index < 2 ? undefined : `proof-${index + 1}`);
+        if (body.restore) assert.deepEqual(Object.keys(body), ['version', 'history', 'restore']);
+    }
+});
+
+test('a conflict on restore keeps the current table and blocks further writes', async t => {
+    const fixture = await openWord(t, {
+        data: objectDocument, history: true, objectResponse: updateTableText,
+        beforeSave: number => number === 2 ? conflictResponse() : undefined,
+    });
+    const { editor, byId, saves } = fixture;
+    await saveTableText(fixture, 'Before conflict');
+    byId('undo').click();
+    await setImmediate();
+    assert.equal(saves[1].body.restore, 'proof-2');
+    assert.match(editor.textContent, /Before conflict/);
+    assert.equal(byId('undo').disabled, true);
+    assert.equal(byId('redo').disabled, true);
+    assert.equal(byId('save-status').textContent, 'Reload required');
+    press(fixture, editor, 'z', { ctrlKey: true });
+    await setImmediate();
+    assert.equal(saves.length, 2);
+});
+
+test('a failed paragraph flush leaves the local undo visible and never sends the table restore', async t => {
+    const fixture = await openWord(t, {
+        data: objectDocument, history: true, objectResponse: updateTableText,
+        beforeSave: number => number === 3 ? conflictResponse() : undefined,
+    });
+    const { editor, byId, saves } = fixture;
+    await saveTableText(fixture, 'Keep this table');
+    await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+    await saveShortcut(fixture);
+    byId('undo').click();
+    byId('undo').click();
+    await setImmediate();
+    assert.equal(saves.length, 3);
+    assert.equal(saves[2].body.history, 'proof-3');
+    assert.equal(saves[2].body.paragraphs[0].runs[0].text, 'First');
+    assert.equal(editor.firstElementChild.textContent, 'First');
+    assert.match(editor.textContent, /Keep this table/);
+    assert.equal(byId('save-status').textContent, 'Reload required');
+    assert.equal(byId('copy-text').hidden, false);
+});
+
+test('a new table change replaces abandoned local redo and new typing replaces server redo', async t => {
+    const fixture = await openWord(t, { data: objectDocument, history: true, objectResponse: updateTableText });
+    const { editor, byId, saves } = fixture;
+    await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+    await saveShortcut(fixture);
+    select(fixture, textNode(fixture, editor, 'First!'), 0);
+    press(fixture, editor, 'Enter', { ctrlKey: true });
+    byId('undo').click();
+    await saveTableText(fixture, 'Replacement');
+    press(fixture, editor.querySelector('[data-object-edit="text"]'), 'z', { ctrlKey: true });
+    await setImmediate();
+    assert.equal(editor.firstElementChild.textContent, 'First!');
+    byId('undo').click();
+    assert.equal(editor.firstElementChild.textContent, 'First');
+    byId('redo').click();
+    byId('redo').click();
+    await setImmediate();
+    assert.match(editor.textContent, /Replacement/);
+    byId('undo').click();
+    await setImmediate();
+    assert.equal(byId('redo').disabled, false);
+    await typeText(fixture, textNode(fixture, editor, 'First!'), 6, '?');
+    assert.equal(byId('redo').disabled, true);
+    assert.equal(saves.length, 5);
+});
+
+test('a server reset during the paragraph flush cancels an older restore', async t => {
+    const fixture = await openWord(t, {
+        data: objectDocument, history: true, objectResponse: updateTableText,
+        beforeSave: (number, { body }) => number === 3 ? Response.json({
+            ...objectDocument, version: 'reset', paragraphs: JSON.parse(body).paragraphs, historyReset: true,
+        }) : undefined,
+    });
+    const { editor, byId, saves } = fixture;
+    await saveTableText(fixture, 'Before reset');
+    await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+    await saveShortcut(fixture);
+    byId('undo').click();
+    byId('undo').click();
+    await setImmediate();
+    assert.equal(saves.length, 3);
+    assert.equal(byId('save-status').textContent, 'Saved');
+    assert.equal(byId('undo').disabled, true);
+    assert.equal(byId('redo').disabled, false);
+    assert.match(editor.textContent, /Before reset/);
+});
+
+test('viewing, pending peer updates and a peer refresh prevent server undo', async t => {
+    const fixture = await openWord(t, {
+        data: { ...objectDocument, presenceScope: collaborative.presenceScope }, history: true,
+        objectResponse: updateTableText, fresh: peerRevision,
+    });
+    const { editor, byId, saves } = fixture;
+    await saveTableText(fixture, 'Local');
+    change(fixture, byId('review-mode'), 'viewing');
+    assert.equal(byId('undo').disabled, true);
+    change(fixture, byId('review-mode'), 'editing');
+    assert.equal(byId('undo').disabled, false);
+    byId('add-comment').click();
+    draftText(fixture, 'Keep draft');
+    await fixture.advance(5000, peerRevision.version);
+    assert.equal(byId('review-text').value, 'Keep draft');
+    byId('review-cancel').click();
+    assert.equal(byId('undo').disabled, true);
+    press(fixture, editor, 'z', { ctrlKey: true });
+    await fixture.advance(5000, peerRevision.version);
+    assert.match(editor.textContent, /Remote first paragraph/);
+    assert.equal(byId('undo').disabled, true);
+    assert.equal(saves.length, 1);
+});
+
+test('table text applies after flushing an inserted paragraph and uses the remapped source', async t => {
+    const fixture = await openWord(t, { data: objectDocument, objectResponse: updateTableText });
     const { editor, byId, document, saves } = fixture;
     select(fixture, textNode(fixture, editor, 'First'), 5);
     press(fixture, editor, 'Enter');
     const target = editor.querySelector('[data-object-edit="text"]');
     assert.equal(target.tabIndex, 0);
-    assert.equal(target.getAttribute('aria-haspopup'), 'dialog');
+    assert.equal(target.getAttribute('aria-haspopup'), null);
     target.focus();
     press(fixture, target, ' ');
-    assert.equal(byId('object-dialog').open, true);
-    assert.equal(document.activeElement, byId('object-text'));
-    assert.equal(byId('object-text').value, 'Editable cell');
-    assert.equal(byId('object-apply').disabled, true);
+    assert.equal(byId('object-dialog').open, false);
+    assert.equal(byId('word-cell-edit').parentElement, target.closest('td'));
+    assert.equal(document.activeElement, byId('word-cell-text'));
+    assert.equal(byId('word-cell-text').value, 'Editable cell');
+    assert.equal(byId('word-cell-apply').disabled, true);
 
-    objectField(fixture, 'object-text', 'Updated <cell>\nSecond line');
-    byId('object-apply').click();
+    objectField(fixture, 'word-cell-text', 'Updated <cell>\nSecond line');
+    press(fixture, byId('word-cell-text'), 'Enter');
     await setImmediate();
     assert.deepEqual(saves[1], {
         token: 'token-2',
         body: { version: 'revision-2', objectEdit: { source: 2, tableParagraph: 0, text: 'Updated <cell>\nSecond line' } },
     });
-    assert.equal(byId('object-dialog').open, false, byId('object-error').textContent);
+    assert.equal(byId('word-cell-edit').hidden, true, byId('word-cell-error').textContent);
     assert.equal(editor.querySelector('[data-object-edit="text"]').textContent, 'Updated <cell>\nSecond line');
     assert.equal(document.activeElement, editor.querySelector('[data-object-edit="text"]'));
     assert.equal(byId('object-edit-status').textContent, 'Table text saved.');
@@ -2577,7 +4166,7 @@ test('inline picture properties lock proportions, validate sizes, and target tab
     assert.equal(editor.querySelector('img[data-object-edit]:not([data-table-paragraph])').style.aspectRatio, '144/90');
 });
 
-test('Word exposes only eligible object actions in Editing and requires explicit draft discard', async t => {
+test('Word exposes only eligible object actions and preserves drafts on click-away and Back', async t => {
     const data = { ...objectDocument, paragraphs: objectDocument.paragraphs.slice(1) };
     const fixture = await openWord(t, { data });
     const { editor, byId, document, window, saves } = fixture;
@@ -2594,14 +4183,16 @@ test('Word exposes only eligible object actions in Editing and requires explicit
     change(fixture, byId('review-mode'), 'editing');
     assert.equal(targets().length, 3);
     targets()[0].click();
-    objectField(fixture, 'object-text', 'Unapplied draft');
-    assert.equal(byId('object-cancel').textContent, 'Discard changes');
-    dialog.dispatchEvent(new window.Event('cancel', { cancelable: true }));
-    assert.equal(dialog.open, true);
-    assert.equal(byId('object-text').value, 'Unapplied draft');
+    objectField(fixture, 'word-cell-text', 'Unapplied draft');
+    const outside = document.querySelector('.library-link');
+    assert.equal(outside.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true })), false);
+    assert.match(byId('word-cell-error').textContent, /before going back/);
+    editor.querySelectorAll('td p')[1].click();
+    assert.equal(byId('word-cell-edit').hidden, false);
+    assert.equal(byId('word-cell-text').value, 'Unapplied draft');
     assert.equal(window.dispatchEvent(new window.Event('beforeunload', { cancelable: true })), false);
-    byId('object-cancel').click();
-    assert.equal(dialog.open, false);
+    press(fixture, byId('word-cell-text'), 'Escape');
+    assert.equal(byId('word-cell-edit').hidden, true);
     assert.equal(document.activeElement, targets()[0]);
     assert.equal(targets()[0].textContent, 'Editable cell');
     assert.equal(saves.length, 0);
@@ -2613,23 +4204,29 @@ test('an object draft defers peer refresh and stays copyable after a version con
     const fixture = await openWord(t, { data, beforeSave: () => pending.promise });
     const { editor, byId, saves, reads, window } = fixture;
     editor.querySelector('[data-object-edit="text"]').click();
-    objectField(fixture, 'object-text', 'Keep this draft');
+    objectField(fixture, 'word-cell-text', 'Keep this draft');
     await fixture.advance(5000, 'peer-revision');
     assert.equal(reads.length, 1);
-    byId('object-apply').click();
+    byId('word-cell-apply').click();
     await setImmediate();
     assert.equal(saves.length, 1);
     assert.equal(saves[0].body.version, data.version);
-    assert.equal(byId('object-cancel').disabled, true);
-    byId('object-dialog').dispatchEvent(new window.Event('cancel', { cancelable: true }));
-    assert.equal(byId('object-dialog').open, true);
+    assert.equal(byId('word-cell-cancel').disabled, true);
+    press(fixture, byId('word-cell-text'), 'Escape');
+    assert.equal(byId('word-cell-edit').hidden, false);
     pending.resolve(conflictResponse());
     await setImmediate();
-    assert.equal(byId('object-dialog').open, true);
-    assert.equal(byId('object-text').value, 'Keep this draft');
-    assert.equal(byId('object-text').readOnly, false);
-    assert.equal(byId('object-apply').disabled, true);
-    assert.match(byId('object-error').textContent, /Copy your draft/);
+    assert.equal(byId('word-cell-edit').hidden, false);
+    assert.equal(byId('word-cell-text').value, 'Keep this draft');
+    assert.equal(byId('word-cell-text').readOnly, true);
+    assert.equal(byId('word-cell-apply').disabled, true);
+    assert.match(byId('word-cell-error').textContent, /Review your local edits before reopening/);
+    const recovery = byId('editor-recovery');
+    editor.ownerDocument.querySelector('[aria-controls="editor-recovery"]').click();
+    assert.equal(recovery.open, true);
+    const [local, original] = recovery.querySelectorAll('textarea');
+    assert.match(local.value, /Keep this draft/);
+    assert.match(original.value, /Editable cell/);
 });
 
 test('an object whose layout changed during the text flush needs a fresh target', async t => {
@@ -2645,14 +4242,14 @@ test('an object whose layout changed during the text flush needs a fresh target'
     const { editor, byId, saves } = fixture;
     await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
     editor.querySelector('[data-object-edit="text"]').click();
-    objectField(fixture, 'object-text', 'Keep this draft');
-    byId('object-apply').click();
+    objectField(fixture, 'word-cell-text', 'Keep this draft');
+    byId('word-cell-apply').click();
     await setImmediate();
     assert.equal(saves.length, 1);
     assert.ok(saves[0].body.paragraphs);
-    assert.equal(byId('object-dialog').open, true);
-    assert.equal(byId('object-text').value, 'Keep this draft');
-    assert.match(byId('object-error').textContent, /This object changed/);
+    assert.equal(byId('word-cell-edit').hidden, false);
+    assert.equal(byId('word-cell-text').value, 'Keep this draft');
+    assert.match(byId('word-cell-error').textContent, /This object changed/);
 });
 
 test('Word displays read-only footnotes and follows internal bookmarks without serializing them', async t => {
@@ -2698,6 +4295,63 @@ test('Word displays read-only footnotes and follows internal bookmarks without s
     });
 });
 
+test('following a bookmark or outline item focuses the read-only heading without changing the editable paragraph', async t => {
+    const data = {
+        ...plain,
+        paragraphs: [
+            paragraph(0, [run('Editable', 0)]),
+            paragraph(1, [run('Go to schedule', null)], 'Protected'),
+            { ...paragraph(2, [run('Schedule', null)], 'Protected'), style: 'heading1' },
+        ],
+        layout: { blocks: [{}, { bookmarkLink: 2 }, { bookmark: 2, paragraph: { font: 'Carlito', size: 31 } }] },
+    };
+    const { editor, byId, window, document } = await openWord(t, { data });
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    const outline = byId('outline-items').querySelector('button');
+    const heading = editor.querySelector('h1');
+    assert.equal(outline.textContent, 'Schedule');
+    editor.querySelector('[data-word-link]').click();
+    assert.equal(document.activeElement, heading);
+    assert.equal(outline.getAttribute('aria-current'), 'location');
+    assert.equal(byId('font-size').selectedOptions[0].textContent, '31 pt');
+    assert.equal(byId('style-normal').disabled, true);
+    assert.equal(byId('style-heading1').getAttribute('aria-pressed'), 'true');
+    editor.focus();
+    assert.equal(byId('style-normal').disabled, false);
+    assert.equal(outline.hasAttribute('aria-current'), false);
+    outline.click();
+    assert.equal(document.activeElement, heading);
+    assert.equal(byId('clear-format').disabled, true);
+    assert.equal(editor.firstElementChild.textContent, 'Editable');
+});
+
+test('a bookmark with a cached page number preserves the reference text and tab through search', async t => {
+    const label = 'First ten working days';
+    const data = {
+        ...plain,
+        paragraphs: [
+            paragraph(0, [run('Editable', 0)]),
+            paragraph(1, [run(label + '\t12', null)], 'Protected'),
+            paragraph(2, [run('Schedule', null)], 'Protected'),
+        ],
+        layout: { blocks: [{}, { bookmarkLink: 2, paragraph: { dotLeader: 418 } }, { bookmark: 2 }] },
+    };
+    const fixture = await openWord(t, { data });
+    const { editor, byId, window } = fixture;
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    byId('find-toggle').click();
+    const search = byId('find-text');
+    search.value = 'ten';
+    search.dispatchEvent(new window.Event('input', { bubbles: true }));
+    const link = editor.querySelector('a.word-contents-link');
+    assert.equal(link.getAttribute('href'), '#word-bookmark-2');
+    assert.equal(link.textContent, label + '\t12');
+    assert.equal(link.firstElementChild.textContent, label);
+    assert.equal(link.querySelector('.word-contents-tab').textContent, '\t');
+    assert.equal(link.lastElementChild.textContent, '12');
+    assert.equal(link.querySelector('.find-match, .find-active').textContent, 'ten');
+});
+
 test('explicit page breaks repeat page fields and preserve tab leaders outside saved text', async t => {
     const data = {
         ...plain,
@@ -2716,4 +4370,172 @@ test('explicit page breaks repeat page fields and preserve tab leaders outside s
         ['Page 1 of 2', 'Page 2 of 2']);
     assert.equal(editor.querySelector('.word-dot-leader').textContent, 'Notes\t');
     assert.equal(editor.textContent, 'Page oneNotes\t');
+});
+
+function pasteHTML({ window, editor }, html, text = '') {
+    const event = new window.Event('paste', { bubbles: true, cancelable: true });
+    event.clipboardData = { getData: type => type === 'text/html' ? html : type === 'text/plain' ? text : '' };
+    editor.dispatchEvent(event);
+    assert.ok(event.defaultPrevented);
+}
+
+test('rich paste serializes heading, list and typography without importing clipboard markup', async t => {
+    const fixture = await openWord(t, { data: plain });
+    const { editor, saves } = fixture;
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 0, first, 5);
+    pasteHTML(fixture, `<h2 style="font-family: 'Times New Roman', serif; font-size: 24px; color: #369">Title</h2>
+        <ol><li><b>One</b></li><li><p><span style="font-size: 13.5pt; background-color: yellow; color: rgb(10, 20, 30)">Two</span></p></li></ol>
+        <ul><li><mark><i>Bullet</i></mark></li></ul>`);
+    assert.equal(editor.firstElementChild.tagName, 'H2');
+    assert.equal(editor.querySelectorAll('[data-list="ordered"]').length, 2);
+    assert.equal(editor.querySelectorAll('[data-list="bullet"]').length, 1);
+    await saveShortcut(fixture);
+    const blocks = saves[0].body.paragraphs;
+    assert.deepEqual(blocks.map(p => [p.style, p.list, p.runs.map(r => r.text).join('')]), [
+        ['heading2', null, 'Title'], ['normal', 'ordered', 'One'], ['normal', 'ordered', 'Two'],
+        ['normal', 'bullet', 'Bullet'], ['normal', null, 'Second'],
+    ]);
+    assert.deepEqual(blocks[0].runs, [run('Title', null, { font: 'Times New Roman', size: 18, color: '#336699' })]);
+    assert.deepEqual(blocks[1].runs, [run('One', null, { bold: true })]);
+    assert.deepEqual(blocks[2].runs, [run('Two', null, { size: 13.5, color: '#0a141e', highlight: 'yellow' })]);
+    assert.deepEqual(blocks[3].runs, [run('Bullet', null, { italic: true, highlight: 'yellow' })]);
+});
+
+test('pasting linked text keeps subscript and superscript but cannot inject a destination', async t => {
+    const fixture = await openWord(t, { data: plain });
+    const { editor, saves } = fixture;
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 0, first, 5);
+    pasteHTML(fixture, '<a href="https://example.test"><sup>2</sup></a>' +
+        '<span class="word-link" title="javascript:alert(1)" data-paste-link="https://example.test"><sub>3</sub></span>');
+    assert.equal(editor.querySelector('.word-link, a, [data-paste-link]'), null);
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs[0].runs, [
+        run('2', null, { verticalAlign: 'superscript' }), run('3', null, { verticalAlign: 'subscript' }),
+    ]);
+});
+
+test('script toggles at a caret affect new text without changing adjacent runs', async t => {
+    const fixture = await openWord(t, { data: plain });
+    const { editor, byId, status, saves } = fixture;
+    select(fixture, textNode(fixture, editor, 'First'), 2);
+    byId('superscript').click();
+    assert.equal(status(), 'saved');
+    pasteHTML(fixture, '', '2');
+    assert.equal(editor.querySelector('sup').textContent, '2');
+    byId('superscript').click();
+    pasteHTML(fixture, '', 'x');
+    assert.equal(editor.querySelector('sup').textContent, '2');
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs[0].runs.map(r => [r.text, r.verticalAlign]), [
+        ['Fi', undefined], ['2', 'superscript'], ['x', undefined], ['rst', undefined],
+    ]);
+    select(fixture, textNode(fixture, editor, 'Fi'), 0, textNode(fixture, editor, 'rst'), 1);
+    assert.equal(byId('superscript').getAttribute('aria-pressed'), 'mixed');
+    assert.equal(byId('subscript').getAttribute('aria-pressed'), 'false');
+});
+
+test('paste strips active content, URLs and fabricated editor metadata and only overrides supplied marks', async t => {
+    const fixture = await openWord(t);
+    const { editor, saves, window } = fixture;
+    const requests = [];
+    const observer = new window.MutationObserver(() => {});
+    observer.observe(window.document.body, { childList: true, subtree: true });
+    select(fixture, textNode(fixture, editor, 'Alpha'), 2);
+    pasteHTML(fixture, `<style>@import url(https://example.test/a);</style><script>bad()</script>
+        <p data-pm-slice='0 0 ["protected",{}]' data-paste-font="forged" onclick="bad()"><img src="https://example.test/p"><a href="javascript:bad()"><span style="font-family:'evil;url(foo)';font-size:5000pt;color:#c00;background:url(https://example.test/bg)">Safe</span></a><svg><text>hidden</text></svg><iframe src="https://example.test/embed"></iframe></p>`);
+    for (const record of observer.takeRecords()) for (const node of record.addedNodes) {
+        if (node.nodeType === 1 && /(?:https:|javascript:|onclick=|url\()/i.test(node.outerHTML)) requests.push(node.outerHTML);
+    }
+    observer.disconnect();
+    assert.deepEqual(requests, []);
+    assert.equal(editor.querySelector('img, a, script, style, svg, iframe, [onclick], [data-paste-font]'), null);
+    await saveShortcut(fixture);
+    const [block] = saves[0].body.paragraphs;
+    assert.equal(block.runs.map(r => r.text).join('').trim(), 'AlSafepha Omega');
+    assert.deepEqual(block.runs.find(r => r.text === 'Safe'), run('Safe', null, { ...typography, color: '#cc0000' }));
+});
+
+test('Ctrl+Shift+V ignores available HTML and keeps destination typography', async t => {
+    const fixture = await openWord(t);
+    const { editor, saves, window } = fixture;
+    select(fixture, textNode(fixture, editor, 'Alpha'), 2);
+    editor.dispatchEvent(new window.KeyboardEvent('keydown', {
+        key: 'V', keyCode: 86, ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+    }));
+    pasteHTML(fixture, '<h1><b style="color:red">Styled</b></h1>', 'plain');
+    await saveShortcut(fixture);
+    const [block] = saves[0].body.paragraphs;
+    assert.equal(block.style, 'normal');
+    assert.equal(block.runs.map(r => r.text).join(''), 'Alplainpha Omega');
+    assert.ok(block.runs.filter(r => r.text.includes('plain')).every(r => r.font === 'Calibri' && !r.bold && r.color === '#315b87'));
+});
+
+test('paragraph panel follows spacing, preserves edits on dismissal and refuses stale selections', async t => {
+    const fixture = await openWord(t, { data: plain });
+    const { byId, editor, document, window, saves } = fixture;
+    const panel = byId('paragraph-dialog');
+    const trigger = byId('line-spacing');
+    trigger.getBoundingClientRect = () => new window.DOMRect(80, 60, 32, 32);
+    select(fixture, textNode(fixture, editor, 'First'), 2);
+    trigger.click();
+    byId('paragraph-settings').click();
+    assert.ok(panel.matches('dialog[data-editor-panel][open]'));
+    assert.equal(panel.style.left, '80px');
+    byId('find-toggle').focus();
+    assert.equal(panel.open, false);
+    assert.equal(document.activeElement, byId('find-toggle'));
+    trigger.click();
+    byId('paragraph-settings').click();
+    change(fixture, byId('paragraph-left'), '12');
+    press(fixture, byId('paragraph-left'), 'Escape');
+    assert.equal(panel.open, true);
+    assert.equal(document.activeElement, byId('paragraph-cancel'));
+    select(fixture, textNode(fixture, editor, 'Second'), 1);
+    assert.equal(panel.open, true);
+    byId('paragraph-apply').click();
+    assert.match(byId('paragraph-error').textContent, /selection or document changed/);
+    assert.equal(byId('paragraph-left').value, '12');
+    assert.equal(editor.lastElementChild.style.marginLeft, '');
+    byId('paragraph-cancel').click();
+    assert.equal(document.activeElement, editor);
+    assert.equal(saves.length, 0);
+});
+
+test('pasting block formatting between words keeps both sides outside the heading and list', async t => {
+    const fixture = await openWord(t, { data: plain });
+    const { editor, document, saves } = fixture;
+    select(fixture, textNode(fixture, editor, 'First'), 2);
+    pasteHTML(fixture, '<h3>Topic</h3><ul><li><font face="Georgia" size="4" color="#039">Item</font></li></ul>');
+    assert.equal(document.getSelection().anchorNode.textContent, 'Item');
+    assert.equal(document.getSelection().anchorOffset, 4);
+    await saveShortcut(fixture);
+    const blocks = saves[0].body.paragraphs;
+    assert.deepEqual(blocks.map(p => [p.style, p.list, p.runs.map(r => r.text).join('')]), [
+        ['normal', null, 'Fi'], ['heading3', null, 'Topic'], ['normal', 'bullet', 'Item'],
+        ['normal', null, 'rst'], ['normal', null, 'Second'],
+    ]);
+    assert.deepEqual(blocks[2].runs, [run('Item', null, { font: 'Georgia', size: 14, color: '#003399' })]);
+});
+
+test('a pending table insert keeps its dimensions when the document caret moves', async t => {
+    const fixture = await openWord(t, { data: plain });
+    const { editor, byId, saves } = fixture;
+    select(fixture, textNode(fixture, editor, 'First'), 2);
+    byId('word-insert-table').click();
+    const rows = byId('word-table-rows');
+    rows.value = '5';
+    rows.dispatchEvent(new fixture.window.Event('input', { bubbles: true }));
+    await typeText(fixture, textNode(fixture, editor, 'Second'), 6, '!');
+    assert.equal(editor.lastElementChild.textContent, 'Second!');
+    byId('object-apply').click();
+    await setImmediate();
+    assert.equal(saves.length, 0);
+    assert.equal(rows.value, '5');
+    assert.equal(byId('object-dialog').open, true);
+    assert.match(byId('object-error').textContent, /insertion point changed/);
+    byId('object-cancel').click();
+    await saveShortcut(fixture);
+    assert.equal(saves[0].body.paragraphs[1].runs.map(r => r.text).join(''), 'Second!');
 });

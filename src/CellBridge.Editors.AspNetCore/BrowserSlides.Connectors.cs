@@ -10,6 +10,37 @@ internal static partial class BrowserSlides
         // Match the custom path limit of 16 times the local extent on either axis.
         private const int MaxConnectorAdjustment = 16 * 100_000;
 
+        private XElement CreateObjectConnector(uint id, BrowserSlideEdit edit)
+        {
+            if (edit is not { Shape: null, Text: null, Data: null, Row: 0, Column: 0, Rows: 1, Columns: 1,
+                    Target: null, ExtraProperties: null or { Count: 0 } })
+                throw new InvalidDataException("Send a connector type, optional bounds, and a stroke color.");
+            if (edit.Color is { } color && (color.Length != 7 || color[0] != '#' || !IsRgb(color[1..])))
+                throw new InvalidDataException("Use a connector stroke color in #RRGGBB format.");
+
+            var bounds = ObjectBounds(edit, new Bounds(36, 36, 144, 36));
+            var stroke = (edit.Color?[1..] ?? "4472C4").ToUpperInvariant();
+            return new XElement(P + "cxnSp",
+                new XElement(P + "nvCxnSpPr", NewObjectIdentity(id, "Connector"),
+                    new XElement(P + "cNvCxnSpPr"), new XElement(P + "nvPr")),
+                new XElement(P + "spPr", NewObjectTransform(bounds),
+                    new XElement(A + "prstGeom", new XAttribute("prst", "straightConnector1"), new XElement(A + "avLst")),
+                    new XElement(A + "ln", Emu("w", 2),
+                        new XElement(A + "solidFill", new XElement(A + "srgbClr", new XAttribute("val", stroke))),
+                        edit.Type == "lineDoubleArrow" ? new XElement(A + "headEnd", new XAttribute("type", "triangle")) : null,
+                        edit.Type != "line" ? new XElement(A + "tailEnd", new XAttribute("type", "triangle")) : null)));
+        }
+
+        private bool IsEditableStraightConnector(XElement shape, XElement drawing)
+        {
+            var properties = OnlyElement(shape, P + "spPr");
+            var preset = OnlyElement(properties, A + "prstGeom");
+            return shape.Parent?.Name == P + "spTree" && drawing.Elements().All(element => element.Name == A + "cxnSpLocks") &&
+                properties?.Element(A + "custGeom") is null &&
+                (string?)preset?.Attribute("prst") is "line" or "straightConnector1" &&
+                TryReadPresetAdjustments(preset, [], []);
+        }
+
         private bool TryReadConnector(XElement? preset, Bounds bounds, bool curved, int segments,
             out BrowserSlidePath[]? paths, ref bool incomplete)
         {

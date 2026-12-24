@@ -7,26 +7,37 @@
     <link rel="icon" href="{{assets}}/cellbridge-icon.png" type="image/png">
     <link rel="stylesheet" href="{{assets}}/slides.css">
     <link rel="stylesheet" href="{{assets}}/editor-presence.css">
+    <link rel="stylesheet" href="{{assets}}/editor-toolbar.css">
+    <link rel="stylesheet" href="{{assets}}/editor-commands.css">
+    <link rel="stylesheet" href="{{assets}}/editor-menu.css">
     <script src="{{assets}}/editor-session.js"></script>
+    <script defer src="{{assets}}/editor-toolbar.js"></script>
+    <script defer src="{{assets}}/editor-colors.js"></script>
+    <script defer src="{{assets}}/editor-commands.js"></script>
+    <script defer src="{{assets}}/editor-menu.js"></script>
+    <script defer src="{{assets}}/editor-table-picker.js"></script>
+    <script src="{{assets}}/workbook-charts.js" defer></script>
     <script src="{{assets}}/slides.js" defer></script>
 </head>
 <body data-document-id="{{documentId}}" data-api-url="{{apiUrl}}">
+    <a class="editor-skip" href="#canvas">Skip to slide</a>
     <header class="masthead">
         <a class="library-link" href="{{libraryUrl}}" aria-label="Back" title="Back">
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 5-7 7 7 7M3 12h18"/></svg>
             <span>Back</span>
         </a>
-        <div class="document-title">
-            <svg class="slides-icon" aria-hidden="true" viewBox="0 0 24 24">
+        <div class="editor-heading">
+            <svg class="editor-file-icon" aria-hidden="true" viewBox="0 0 24 24">
                 <rect x="1" y="1" width="22" height="22" rx="4" fill="currentColor" stroke="none"/>
                 <path d="M5 6h14M6 6v9h12V6m-6 9v2m-3 2 3-2 3 2" stroke="white" stroke-width="1.5"/>
             </svg>
             <h1 id="document-name">Presentation</h1>
-            <span id="save-status" role="status" data-state="loading">Loading…</span>
+            <span class="save-status" id="save-status" role="status" data-state="loading">Loading…</span>
         </div>
         <button id="find" type="button" aria-label="Find in slides" title="Find in slides (Ctrl or Cmd + F)"
                 aria-controls="find-bar" aria-expanded="false" aria-keyshortcuts="Control+f Meta+f" disabled>
-            <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></svg>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg>
+            <span>Find</span>
         </button>
         <details class="editor-presence" hidden>
             <summary aria-label="Also here"><span class="editor-presence-avatars" aria-hidden="true"></span></summary>
@@ -39,94 +50,302 @@
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 4h20M4 4v13h16V4m-8 13v4m-4 0h8M10 8l5 2.5-5 2.5z"/></svg>
             <span>Present</span>
         </button>
+        <button id="download-copy" type="button" aria-label="Download a copy" title="Download a copy (.pptx)">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+        </button>
         <button id="save" type="button" title="Save (Ctrl or Cmd + S)" aria-keyshortcuts="Control+s Meta+s" disabled>
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 3v6h7V3M7 21v-7h10v7"/></svg>
-            Save
+            <span>Save</span>
         </button>
     </header>
     <p class="editor-sync-status" role="status"></p>
-    <div class="tools" role="group" aria-label="Slide tools">
-        <div class="tool-group" role="group" aria-label="History">
-            <button type="button" id="undo" aria-label="Undo" title="Undo (Ctrl or Cmd + Z)" aria-keyshortcuts="Control+z Meta+z" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 4 3.5 9.5 9 15M4 9.5h10a6 6 0 0 1 6 6V19"/></svg>
-            </button>
-            <button type="button" id="redo" aria-label="Redo" title="Redo (Ctrl or Cmd + Shift + Z)" aria-keyshortcuts="Control+Shift+z Meta+Shift+z Control+y" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 4 5.5 5.5L15 15m5-5.5H10a6 6 0 0 0-6 6V19"/></svg>
-            </button>
+    <div class="tools editor-toolbar" data-editor="slides" role="group" aria-label="Slide tools">
+        <div class="editor-toolstrip">
+            <div class="editor-group editor-history" role="group" aria-label="History">
+                <button type="button" id="undo" class="editor-icon" aria-label="Undo" title="Undo (Ctrl or Cmd + Z)" aria-keyshortcuts="Control+z Meta+z" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 4 3.5 9.5 9 15M4 9.5h10a6 6 0 0 1 6 6V19"/></svg>
+                </button>
+                <button type="button" id="redo" class="editor-icon" aria-label="Redo" title="Redo (Ctrl or Cmd + Shift + Z)" aria-keyshortcuts="Control+Shift+z Meta+Shift+z Control+y" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 4 5.5 5.5L15 15m5-5.5H10a6 6 0 0 0-6 6V19"/></svg>
+                </button>
+            </div>
+            <div class="editor-group" role="group" aria-label="New slide options">
+                <div class="new-slide-tools">
+                    <button type="button" id="new-slide" aria-label="New slide" title="New slide" aria-keyshortcuts="Control+m Meta+m" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 5H3v14h18v-8M19 2v6m-3-3h6"/></svg>
+                        <span>New slide</span>
+                    </button>
+                    <button type="button" id="new-slide-layout" class="editor-icon" aria-label="New slide with layout" title="Choose a layout for a new slide" aria-haspopup="menu" aria-expanded="false" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                    </button>
+                </div>
+            </div>
+            <div class="editor-group" role="group" aria-label="Slide management">
+                <button type="button" id="change-slide-layout" aria-label="Change slide layout" title="Change slide layout" aria-haspopup="menu" aria-expanded="false" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1"/><path d="M3 9h18m-9 0v11"/></svg>
+                    <span>Layout</span>
+                </button>
+                <button type="button" id="duplicate-slide" class="editor-icon" aria-label="Duplicate slide" title="Duplicate this slide." disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="7" width="14" height="12" rx="1"/><path d="M7 4h13a1 1 0 0 1 1 1v10"/></svg>
+                </button>
+                <button type="button" id="delete-slide" class="editor-icon" aria-label="Delete slide" title="Delete this slide." disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M9 6V3h6v3m3 0-1 15H7L6 6m4 4v7m4-7v7"/></svg>
+                </button>
+                <button type="button" id="slide-actions" class="editor-icon" aria-label="Slide actions" title="Slide actions" aria-haspopup="menu" aria-expanded="false" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
+                </button>
+            </div>
+            <div class="editor-group" role="group" aria-label="Text formatting" id="paragraph-tools" aria-describedby="format-unavailable format-mixed">
+                <select id="font-family" aria-label="Font family" title="Font family" disabled>
+                    <option value="">Theme font</option>
+                    <option disabled hidden value="mixed">Mixed</option>
+                    <option>Aptos</option>
+                    <option>Aptos Display</option>
+                    <option>Arial</option>
+                    <option>Calibri</option>
+                    <option>Cambria</option>
+                    <option>Consolas</option>
+                    <option>Georgia</option>
+                    <option>Segoe UI</option>
+                    <option>Tahoma</option>
+                    <option>Times New Roman</option>
+                    <option>Trebuchet MS</option>
+                    <option>Verdana</option>
+                </select>
+                <label class="point-size" title="Font size in points">
+                    <input type="number" id="font-size" min="1" max="400" step="0.01" list="font-sizes"
+                           aria-label="Font size in points" placeholder="–" disabled>
+                    <span aria-hidden="true">pt</span>
+                </label>
+                <datalist id="font-sizes">
+                    <option value="12"></option>
+                    <option value="16"></option>
+                    <option value="18"></option>
+                    <option value="24"></option>
+                    <option value="28"></option>
+                    <option value="32"></option>
+                    <option value="36"></option>
+                    <option value="40"></option>
+                    <option value="48"></option>
+                    <option value="60"></option>
+                    <option value="72"></option>
+                </datalist>
+                <button class="editor-icon" type="button" id="bold" aria-label="Bold" aria-pressed="false" aria-keyshortcuts="Control+b Meta+b" title="Bold (Ctrl or Cmd + B)" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="3" d="M7 12h6.5a4 4 0 0 0 0-8H7v16h7a4 4 0 0 0 0-8"/></svg>
+                </button>
+                <button class="editor-icon" type="button" id="italic" aria-label="Italic" aria-pressed="false" aria-keyshortcuts="Control+i Meta+i" title="Italic (Ctrl or Cmd + I)" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="2.2" d="M10 4h9m-4.5 0-5 16M5 20h9"/></svg>
+                </button>
+                <button class="editor-icon" type="button" id="underline" aria-label="Underline" aria-pressed="false" aria-keyshortcuts="Control+u Meta+u" title="Underline (Ctrl or Cmd + U)" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v6a6 6 0 0 0 12 0V4M4 20h16"/></svg>
+                </button>
+                <button class="editor-icon" type="button" id="strike" aria-label="Strikethrough" aria-pressed="false" title="Strikethrough" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17.5 6.5C16.5 3.5 8 3 7 7c-.6 2.4 1.4 3.7 5 5s5.6 2.6 5 5c-1 4-9.5 3.5-10.5.5M3 12h18"/></svg>
+                </button>
+                <label class="color-picker" title="Text color">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5.5 16 6-13h1l6 13m-10.8-4h8.6"/><path class="color-stripe" d="M4 20h16" stroke-width="3"/></svg>
+                    <input type="color" id="text-color" aria-label="Text color" value="#1d2736" disabled>
+                </label>
+                <button class="editor-icon" type="button" id="bullets" data-list="bullet" aria-label="Bullets" aria-pressed="false" title="Bullets" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5h12M9 12h12M9 19h12"/><path stroke-width="3" d="M4 5h.1M4 12h.1M4 19h.1"/></svg>
+                </button>
+                <button class="editor-icon" type="button" id="numbering" data-list="number" aria-label="Numbering" aria-pressed="false" title="Numbering" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 6h11M10 12h11M10 18h11"/><path stroke-width="1.5" d="m3 5 2-1v6m-2 0h4m-4 5q0-2 2-2c2 0 2.5 2 1 3.5L3 20h4"/></svg>
+                </button>
+                <button class="editor-icon" type="button" data-align="left" aria-label="Align left" aria-pressed="false" title="Align left" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 10h11M3 15h18M3 20h11"/></svg>
+                </button>
+                <button class="editor-icon" type="button" data-align="center" aria-label="Center" aria-pressed="false" title="Center" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M6.5 10h11M3 15h18M6.5 20h11"/></svg>
+                </button>
+                <button class="editor-icon" type="button" data-align="right" aria-label="Align right" aria-pressed="false" title="Align right" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18m-11 5h11M3 15h18m-11 5h11"/></svg>
+                </button>
+                <button type="button" id="text-tools-button" class="editor-icon editor-dropdown" data-tool-panel aria-controls="text-tools"
+                        aria-label="Text layout" title="Text alignment, character spacing, wrapping and margins" aria-expanded="false" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 10h18M3 15h18M3 20h18"/></svg>
+                </button>
+                <button type="button" id="add-shape-text" title="Add text to the selected shape" hidden disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V4h12v3M9 4v16m-4 0h8m5-10v8m-4-4h8"/></svg>
+                    Add text
+                </button>
+                <span id="format-unavailable">Select an editable paragraph or table cell.</span>
+            </div>
+            <div class="editor-group" role="group" aria-label="Insert objects">
+                <button type="button" id="insert-text-box" class="editor-icon" aria-label="Text box" title="Insert a text box and start typing" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5m0-8V3m5 5h8m-4 0v9m-2 0h4"/></svg>
+                    <span class="editor-label">Text box</span>
+                </button>
+                <button type="button" id="insert-shape" class="editor-icon editor-dropdown" aria-label="Shape" title="Insert a shape" aria-haspopup="menu" aria-expanded="false" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h11v10H3z"/><path d="M13 18a4.5 4.5 0 1 0 4-6.5"/></svg>
+                    <span class="editor-label">Shape</span>
+                </button>
+                <button type="button" id="draw-on-slide" class="editor-icon editor-dropdown" aria-label="Draw on slide" title="Click to place a text box or shape, or drag to size it" aria-haspopup="menu" aria-expanded="false" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8V4h4m4 0h3M3 12v4m0 3v1h4m4-4 9-9-3-3-9 9-1 4zM15 6l3 3m-6 11h9"/></svg>
+                    <span class="editor-label">Draw on slide</span>
+                </button>
+                <button type="button" id="insert-image" class="editor-icon" aria-label="Picture" title="Insert a picture." disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1"/><circle cx="8" cy="9" r="1.5"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg>
+                    <span class="editor-label">Picture</span>
+                </button>
+                <button type="button" id="insert-table" class="editor-icon" aria-label="Table" title="Insert a table" aria-haspopup="dialog" aria-controls="table-dialog" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 5H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-7M3 10h10m-10 4.5h18M9 10v9m6-6v6M18 2v8m-4-4h8"/></svg>
+                    <span class="editor-label">Table</span>
+                </button>
+                <button id="slide-link" class="editor-icon" type="button" aria-label="Insert or edit hyperlink" title="Insert or edit hyperlink (Ctrl or Cmd + K)"
+                        aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" aria-controls="slide-link-dialog" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 15 6-6m-5-1 3.5-3.5a4.25 4.25 0 0 1 6 6L16 14m-2 2-3.5 3.5a4.25 4.25 0 0 1-6-6L8 10"/></svg>
+                </button>
+            </div>
+            <div class="editor-group" role="group" aria-label="Shape and slide colors">
+                <button type="button" class="editor-icon" data-slide-paint="shapeFill" aria-label="Shape fill" aria-haspopup="dialog" aria-controls="slide-paint-tools" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m3 11 8-8 7 7-8 8zM4 11h13M6 2l6 6M20 12q-4 5 0 6 4-1 0-6z"/><path class="paint-sample" d="M4 21h16"/></svg>
+                </button>
+                <button type="button" class="editor-icon" data-slide-paint="shapeOutline" aria-label="Shape outline" aria-haspopup="dialog" aria-controls="slide-paint-tools" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M11 4H4v13h14v-5M9 13l1-4 8-8 3 3-8 8zM16 3l3 3"/><path class="paint-sample" d="M4 21h16"/></svg>
+                </button>
+                <button type="button" id="line-style" aria-haspopup="dialog" aria-controls="line-style-dialog"
+                        title="Line width, dashes and arrowheads" hidden disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18m-5-4 5 4-5 4M3 14h6m4 0h8M3 20h3m5 0h3m5 0h2"/></svg>
+                    <span>Line style</span>
+                </button>
+                <button type="button" class="editor-icon" data-slide-paint="background" aria-label="Slide background" aria-haspopup="dialog" aria-controls="slide-paint-tools" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="1"/><path d="M3 9 9 3m-6 12 12-12M7 17 21 3M13 17l9-9m-3 9 3-3"/><path class="paint-sample" d="M4 21h16"/></svg>
+                </button>
+            </div>
+            <div class="editor-group" role="group" aria-label="Object arrangement">
+                <button type="button" id="duplicate-object" class="editor-icon" aria-label="Duplicate object" aria-keyshortcuts="Control+d Meta+d" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M5 16H3V3h13v2m-5 9.5h7m-3.5-3.5v7"/></svg>
+                    <span class="editor-label">Duplicate object</span>
+                </button>
+                <button type="button" id="object-actions" class="editor-icon editor-dropdown" aria-label="Arrange objects" title="Arrange objects" aria-haspopup="menu" aria-expanded="false" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 3 8l9 5 9-5-9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></svg>
+                    <span class="editor-label">Arrange</span>
+                </button>
+                <button type="button" id="align-objects" class="editor-icon editor-dropdown" aria-label="Align objects" title="Align objects" aria-haspopup="menu" aria-expanded="false" aria-describedby="object-selection-count" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3v18m4-15h11v4H8zm0 8h7v4H8z"/></svg>
+                    <span class="editor-label">Align</span>
+                </button>
+            </div>
+            <div class="editor-group" role="group" aria-label="Table editing">
+                <button type="button" id="table-tools-button" class="editor-icon" aria-label="Table tools" title="Table tools" data-tool-panel aria-controls="table-tools" aria-expanded="false" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 20H3V4h18v7M3 9h18M3 14h10M9 9v11m6-11v2m1 9 5-5m-6 1 2-2m2 7 2-2"/></svg>
+                </button>
+            </div>
         </div>
-        <div id="paragraph-tools" class="tool-group" role="group" aria-labelledby="format-scope" aria-describedby="format-mixed">
-            <label class="point-size" title="Font size in points">
-                <input type="number" id="font-size" min="1" max="400" step="0.01" list="font-sizes"
-                       aria-label="Font size in points" disabled>
-                <span aria-hidden="true">pt</span>
-            </label>
-            <datalist id="font-sizes">
-                <option value="12"></option>
-                <option value="16"></option>
-                <option value="18"></option>
-                <option value="24"></option>
-                <option value="28"></option>
-                <option value="32"></option>
-                <option value="36"></option>
-                <option value="40"></option>
-                <option value="48"></option>
-                <option value="60"></option>
-                <option value="72"></option>
-            </datalist>
-            <button type="button" id="bold" aria-label="Bold" aria-pressed="false" aria-keyshortcuts="Control+b Meta+b" title="Bold (Ctrl or Cmd + B)" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="3" d="M7 12h6.5a4 4 0 0 0 0-8H7v16h7a4 4 0 0 0 0-8"/></svg>
-            </button>
-            <button type="button" id="italic" aria-label="Italic" aria-pressed="false" aria-keyshortcuts="Control+i Meta+i" title="Italic (Ctrl or Cmd + I)" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="2.2" d="M10 4h9m-4.5 0-5 16M5 20h9"/></svg>
-            </button>
-            <label class="color-picker" title="Text color">
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5.5 16 6-13h1l6 13m-10.8-4h8.6"/><path class="color-stripe" d="M4 20h16" stroke-width="3"/></svg>
-                <input type="color" id="text-color" aria-label="Text color" value="#1d2736" disabled>
-            </label>
-            <button type="button" data-align="left" aria-label="Align left" aria-pressed="false" title="Align left" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 10h11M3 15h18M3 20h11"/></svg>
-            </button>
-            <button type="button" data-align="center" aria-label="Center" aria-pressed="false" title="Center" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M6.5 10h11M3 15h18M6.5 20h11"/></svg>
-            </button>
-            <button type="button" data-align="right" aria-label="Align right" aria-pressed="false" title="Align right" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18m-11 5h11M3 15h18m-11 5h11"/></svg>
-            </button>
-            <span id="format-scope">Active paragraph</span>
-            <span id="format-mixed" role="status"></span>
+        <div id="text-tools" class="editor-tool-panel" role="group" aria-label="Text layout" hidden>
+            <div class="text-options" id="paragraph-layout" role="group" aria-label="Paragraph">
+                <button type="button" data-align="just" aria-pressed="false">Justify</button>
+                <button type="button" data-align="justLow" aria-pressed="false">Justify low</button>
+                <button type="button" data-align="dist" aria-pressed="false">Distribute</button>
+                <button type="button" data-align="thaiDist" aria-pressed="false">Thai distribute</button>
+                <label for="character-spacing">Character spacing (pt)</label>
+                <input id="character-spacing" type="number" min="-4000" max="4000" step="0.01" required>
+            </div>
+            <div class="text-options" id="text-box-layout" role="group" aria-label="Text box" hidden>
+                <label for="text-anchor">Vertical alignment</label>
+                <select id="text-anchor" data-box="anchor">
+                    <option value="t">Top</option>
+                    <option value="ctr">Middle</option>
+                    <option value="b">Bottom</option>
+                    <option value="just">Justified</option>
+                    <option value="dist">Distributed</option>
+                </select>
+                <button type="button" data-box="wrap" id="text-wrap" aria-pressed="false">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 10h14a4 4 0 0 1 0 8h-5m3-3-3 3 3 3M3 18h4"/></svg>
+                    Wrap text in shape
+                </button>
+                <label>Left margin (pt)<input type="number" data-box="left" id="text-inset-left" step="any" required></label>
+                <label>Right margin (pt)<input type="number" data-box="right" id="text-inset-right" step="any" required></label>
+                <label>Top margin (pt)<input type="number" data-box="top" id="text-inset-top" step="any" required></label>
+                <label>Bottom margin (pt)<input type="number" data-box="bottom" id="text-inset-bottom" step="any" required></label>
+            </div>
         </div>
-        <button type="button" id="new-slide" title="Add a slide at the end" disabled>
-            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 5H3v14h18v-8M19 2v6m-3-3h6"/></svg>
-            New slide
+        <div id="table-tools" class="editor-tool-panel" role="group" aria-label="Table tools" hidden>
+            <div class="table-tools-header">
+                <output id="table-position" aria-live="polite"></output>
+                <button id="table-edit-cell" type="button" title="Edit table cell text on the slide (Enter or F2)">Edit cell</button>
+            </div>
+            <div class="table-tool-pair table-axis-commands" data-table-layout>
+                <div role="group" aria-label="Rows">
+                    <button type="button" data-table-command="rowBefore">Insert row above</button>
+                    <button type="button" data-table-command="rowAfter">Insert row below</button>
+                    <button type="button" data-table-command="tableDeleteRow">Delete row</button>
+                </div>
+                <div role="group" aria-label="Columns">
+                    <button type="button" data-table-command="columnBefore">Insert column left</button>
+                    <button type="button" data-table-command="columnAfter">Insert column right</button>
+                    <button type="button" data-table-command="tableDeleteColumn">Delete column</button>
+                </div>
+            </div>
+            <div class="table-tool-pair" role="group" aria-label="Merge and split cells" data-table-layout>
+                <button type="button" data-table-command="tableMerge">Merge selected cells</button>
+                <button type="button" data-table-command="tableSplit">Split cell</button>
+            </div>
+            <div class="table-tool-pair table-dimensions" data-table-layout>
+                <label>Row height (pt) <input id="table-height" type="number" min="1" max="4096" step="any" required></label>
+                <label>Column width (pt) <input id="table-width" type="number" min="1" max="4096" step="any" required></label>
+                <button type="button" data-table-command="fitRow">AutoFit row</button>
+                <button type="button" data-table-command="fitColumn">AutoFit column</button>
+            </div>
+            <div class="table-tool-pair table-colors" data-table-layout>
+                <label>Cell fill <input id="table-fill" type="color" value="#ffffff"></label>
+                <label>Cell border <input id="table-border" type="color" value="#cbd5e1"></label>
+            </div>
+            <p class="table-hint" id="cell-edit-hint">Enter saves, Shift+Enter adds a line, Tab moves between cells and Escape cancels.</p>
+            <p class="table-hint">Shift-click or use Shift + arrow keys to select multiple cells. Use the text tools to format the selection.</p>
+            <span class="table-hint" id="table-text-only" hidden>You can edit and format cell text. Layout is locked because this table shares an object ID.</span>
+            <button type="button" id="separate-table-objects" hidden disabled
+                    title="Give the other shape its own ID so you can arrange both objects independently.">Separate objects</button>
+        </div>
+    </div>
+    <dialog id="slide-paint-tools" class="slide-dialog" aria-labelledby="slide-paint-label">
+        <h2 id="slide-paint-label">Color</h2>
+        <button id="slide-paint-close" type="button" aria-label="Close color tools">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg>
         </button>
-        <select id="slide-actions" aria-label="Slide actions" disabled>
-            <option value="">Slide actions</option>
-            <option value="slideInsert">Insert after current slide</option>
-            <option value="slideDuplicate">Duplicate slide</option>
-            <option value="earlier">Move slide earlier</option>
-            <option value="later">Move slide later</option>
-            <option value="slideDelete">Delete slide</option>
-        </select>
-        <div class="authoring-tools" role="group" aria-label="Insert objects">
-            <button type="button" id="insert-shape" disabled>Shape</button>
-            <button type="button" id="insert-image" disabled>Picture</button>
-            <input id="image-file" type="file" accept="image/png,image/jpeg" hidden>
-            <button type="button" id="insert-table" disabled>Table</button>
+        <div id="slide-fill-modes" role="group" aria-label="Fill type" hidden>
+            <button type="button" id="slide-fill-solid" aria-pressed="true">Solid</button>
+            <button type="button" id="slide-fill-gradient" aria-pressed="false">Gradient</button>
         </div>
-        <select id="object-actions" aria-label="Selected object actions" disabled>
-            <option value="">Arrange</option>
-            <option value="bringForward">Bring forward</option>
-            <option value="sendBackward">Send backward</option>
-            <option value="bringToFront">Bring to front</option>
-            <option value="sendToBack">Send to back</option>
-            <option value="deleteObject">Delete object</option>
-        </select>
-        <div class="tool-group navigation" role="group" aria-label="Slide navigation">
-            <button type="button" id="previous" title="Previous slide" aria-label="Previous slide" disabled>
+        <button id="slide-paint-reset" type="button">Reset</button>
+        <div id="slide-paint-palette" class="editor-color-palette"></div>
+        <form id="slide-gradient" aria-label="Linear gradient" hidden novalidate>
+            <div class="dimension-fields">
+                <label>Angle (°)<input id="gradient-angle" type="number" min="0" step="any" required></label>
+                <label class="gradient-scale"><input id="gradient-scaled" type="checkbox">Scale with shape</label>
+            </div>
+            <div id="gradient-ramp" aria-hidden="true"></div>
+            <div class="gradient-stops">
+                <select id="gradient-stop" aria-label="Gradient stop"></select>
+                <button type="button" id="gradient-add" aria-label="Add stop" title="Add stop">+</button>
+                <button type="button" id="gradient-remove" aria-label="Remove stop" title="Remove stop">−</button>
+            </div>
+            <div class="gradient-fields">
+                <label>Color<input id="gradient-color" type="color" aria-label="Stop color"></label>
+                <label>Position (%)<input id="gradient-position" type="number" step="any" required></label>
+                <label>Opacity (%)<input id="gradient-opacity" type="number" min="0" max="100" step="any" required></label>
+            </div>
+            <div id="gradient-error" class="dialog-error" role="alert"></div>
+            <div class="dialog-actions">
+                <button type="button" id="gradient-cancel">Cancel</button>
+                <button type="submit" id="gradient-apply" value="apply">Apply gradient</button>
+            </div>
+        </form>
+    </dialog>
+    <input id="image-file" type="file" accept="image/png,image/jpeg" hidden>
+    <span id="object-selection-hint" hidden>Shift-click, Ctrl-click, Command-click, or press Shift+Space on a focused object to toggle selection.</span>
+    <div id="notice" role="alert" hidden>
+        <span id="message"></span>
+        <button type="button" id="retry">Retry</button>
+    </div>
+    <div class="slide-status" role="group" aria-label="Slide navigation">
+        <div class="navigation">
+            <button type="button" id="previous" class="editor-icon" aria-label="Previous slide" title="Previous slide" disabled>
                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg>
             </button>
             <output id="position" aria-live="polite"></output>
-            <button type="button" id="next" title="Next slide" aria-label="Next slide" disabled>
+            <button type="button" id="next" class="editor-icon" aria-label="Next slide" title="Next slide" disabled>
                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
             </button>
             <button type="button" id="exit" title="Exit presentation (Esc)">
@@ -134,6 +353,15 @@
                 Exit
             </button>
         </div>
+        <div class="selection-summary">
+            <span id="format-mixed" role="status"></span>
+            <span id="object-selection-count" role="status"></span>
+            <span id="object-command-status" role="status" aria-atomic="true"></span>
+        </div>
+        <button id="notes-toggle" type="button" aria-label="Speaker notes" title="Show or hide speaker notes" aria-expanded="false" aria-controls="notes-pane" disabled>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4h14v16H5zM8 9h8m-8 4h8m-8 4h4"/></svg>
+            Notes
+        </button>
         <select id="zoom" aria-label="Zoom" title="Zoom" disabled>
             <option value="1">Fit</option>
             <option value="1.25">125%</option>
@@ -141,10 +369,6 @@
             <option value="2">200%</option>
             <option value="3">300%</option>
         </select>
-    </div>
-    <div id="notice" role="alert" hidden>
-        <span id="message"></span>
-        <button type="button" id="retry">Retry</button>
     </div>
     <main>
         <nav id="thumbnails" aria-label="Slides"></nav>
@@ -166,72 +390,160 @@
                 <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></svg>
                 Some content on this slide is read-only or hidden. Open it in PowerPoint for the full slide.
             </p>
-            <div id="table-tools" role="group" aria-label="Table cell tools" hidden>
-                <output id="table-position" aria-live="polite"></output>
-                <button id="table-edit-cell" type="button">Edit cell</button>
-                <select id="table-actions" aria-label="Table layout actions">
-                    <option value="">Table layout</option>
-                    <option value="rowBefore">Insert row above</option>
-                    <option value="rowAfter">Insert row below</option>
-                    <option value="tableDeleteRow">Delete row</option>
-                    <option value="columnBefore">Insert column left</option>
-                    <option value="columnAfter">Insert column right</option>
-                    <option value="tableDeleteColumn">Delete column</option>
-                    <option value="tableMerge">Merge selected cells</option>
-                    <option value="tableSplit">Split cell</option>
-                </select>
-                <label>Row height <input id="table-height" type="number" min="1" max="4096" step="any"> pt</label>
-                <label>Column width <input id="table-width" type="number" min="1" max="4096" step="any"> pt</label>
-                <label>Fill <input id="table-fill" type="color" value="#ffffff"></label>
-                <label>Border <input id="table-border" type="color" value="#cbd5e1"></label>
-                <span class="table-hint">Shift-click a cell to select a range for merging.</span>
-            </div>
+            <div id="draw-hint" role="status"><span></span></div>
             <div class="stage">
                 <div id="canvas" class="slide" tabindex="-1" hidden></div>
                 <p id="empty" hidden>This presentation has no slides.</p>
             </div>
+            <section id="notes-pane" aria-labelledby="notes-heading" hidden>
+                <label id="notes-heading" for="notes-text">Speaker notes</label>
+                <textarea id="notes-text" aria-describedby="notes-status" maxlength="32767" rows="3"></textarea>
+                <p id="notes-status" role="status"></p>
+            </section>
         </section>
     </main>
+    <div id="picture-tools" role="group" aria-label="Picture tools" hidden>
+        <div id="picture-actions">
+            <button type="button" id="replace-image" aria-label="Replace picture" title="Replace with a PNG or JPEG">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4H3v16h18v-8M3 16l5-5 5 5 3-3 5 5M15 6h7l-3-3m3 3-3 3"/></svg>Replace
+            </button>
+            <button type="button" id="picture-crop" aria-label="Crop picture">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 2v16h16M2 6h16v16"/></svg>Crop
+            </button>
+            <button type="button" id="picture-alt" aria-label="Picture alt text">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM7 9h10M7 13h7M7 16h4"/></svg>Alt text
+            </button>
+        </div>
+        <textarea id="picture-alt-text" aria-label="Picture alt text" maxlength="1000" rows="2"
+                  placeholder="Describe the picture briefly" hidden></textarea>
+        <div id="picture-edit" hidden>
+            <div id="picture-preview" aria-hidden="true" hidden></div>
+            <button type="button" id="picture-reset" hidden>Reset crop</button>
+            <button type="button" id="picture-resume" hidden>Reselect picture</button>
+            <button type="button" id="picture-cancel">Cancel</button>
+            <button type="button" id="picture-apply">Apply</button>
+        </div>
+        <p id="picture-status" role="status"></p>
+    </div>
     <dialog id="shape-dialog" class="slide-dialog" aria-labelledby="shape-heading">
         <form method="dialog">
             <h2 id="shape-heading">Insert a shape</h2>
             <label>Shape
                 <select id="shape-type">
-                    <option value="textBox">Text box</option>
-                    <option value="rect">Rectangle</option>
+                    <option value="rect" selected>Rectangle</option>
                     <option value="roundRect">Rounded rectangle</option>
                     <option value="ellipse">Ellipse</option>
                     <option value="triangle">Triangle</option>
                     <option value="diamond">Diamond</option>
                     <option value="arrow">Right arrow</option>
+                    <option value="textBox">Text box</option>
                 </select>
             </label>
             <label>Text <input id="shape-text" maxlength="32767" type="text"></label>
-            <label>Fill <input id="shape-fill" type="color" value="#f0af96" disabled></label>
+            <label>Fill <input id="shape-fill" type="color" value="#f0af96"></label>
             <div class="dialog-actions">
-                <button type="submit" value="cancel" formnovalidate>Cancel</button>
+                <button type="button" value="cancel">Cancel</button>
                 <button type="submit" value="apply">Insert</button>
+            </div>
+        </form>
+    </dialog>
+    <dialog id="slide-link-dialog" class="slide-dialog" aria-labelledby="slide-link-heading" aria-describedby="slide-link-hint">
+        <form method="dialog">
+            <h2 id="slide-link-heading">Insert hyperlink</h2>
+            <p id="slide-link-hint">The link applies to the whole object. Click it during the slideshow to open the link.</p>
+            <label>Web address
+                <input id="slide-link-url" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false"
+                       placeholder="https://example.com" required>
+            </label>
+            <div class="dialog-actions">
+                <button type="button" value="cancel">Cancel</button>
+                <button type="submit" value="apply">Apply</button>
+            </div>
+            <div class="dialog-actions" id="slide-link-actions" hidden>
+                <a id="slide-link-open" target="_blank" rel="noopener noreferrer" aria-label="Open link in a new tab">Open link</a>
+                <button type="submit" value="remove">Remove link</button>
+            </div>
+        </form>
+    </dialog>
+    <dialog id="line-style-dialog" class="slide-dialog" aria-labelledby="line-style-heading">
+        <form method="dialog">
+            <h2 id="line-style-heading">Line style</h2>
+            <svg id="line-style-sample" viewBox="-20 -20 280 40" aria-hidden="true"></svg>
+            <label>Width (pt) <input name="width" type="number" min="0" max="1584" step="any" required></label>
+            <label>Dash pattern
+                <select name="dash">
+                    <option value="">Keep custom pattern</option>
+                    <option value="solid">Solid</option>
+                    <option value="dot">Dot</option>
+                    <option value="dash">Dash</option>
+                    <option value="lgDash">Long dash</option>
+                    <option value="dashDot">Dash dot</option>
+                    <option value="lgDashDot">Long dash dot</option>
+                    <option value="lgDashDotDot">Long dash dot dot</option>
+                    <option value="sysDash">System dash</option>
+                    <option value="sysDot">System dot</option>
+                    <option value="sysDashDot">System dash dot</option>
+                    <option value="sysDashDotDot">System dash dot dot</option>
+                </select>
+            </label>
+            <div class="dimension-fields" id="line-arrowheads">
+                <label>Start arrow <select name="head"></select></label>
+                <label>End arrow <select name="tail"></select></label>
+            </div>
+            <p id="line-color-hint"></p>
+            <div class="dialog-actions">
+                <button type="button" value="cancel">Cancel</button>
+                <button type="submit" value="apply">Apply</button>
+            </div>
+        </form>
+    </dialog>
+    <dialog id="object-bounds-dialog" class="slide-dialog" aria-labelledby="object-bounds-heading">
+        <form method="dialog">
+            <h2 id="object-bounds-heading">Size and position</h2>
+            <div class="dimension-fields">
+                <label>Horizontal position (pt) <input name="x" type="number" step="any" required></label>
+                <label>Vertical position (pt) <input name="y" type="number" step="any" required></label>
+                <label>Width (pt) <input name="width" type="number" step="any" required></label>
+                <label>Height (pt) <input name="height" type="number" step="any" required></label>
+            </div>
+            <p id="grouped-size-hint" hidden>Width and height are measured in the group’s coordinates.</p>
+            <div class="dialog-actions">
+                <button type="button" value="cancel">Cancel</button>
+                <button type="submit" value="apply">Apply</button>
             </div>
         </form>
     </dialog>
     <dialog id="table-dialog" class="slide-dialog" aria-labelledby="table-heading">
         <form method="dialog">
             <h2 id="table-heading">Insert a table</h2>
-            <label>Rows <input id="table-rows" type="number" min="1" max="100" value="3" required></label>
-            <label>Columns <input id="table-columns" type="number" min="1" max="100" value="3" required></label>
+            <div class="dimension-fields editor-table-size" data-table-picker>
+                <label>Rows <input id="table-rows" type="number" min="1" max="100" value="3" required></label>
+                <label>Columns <input id="table-columns" type="number" min="1" max="100" value="3" required></label>
+            </div>
             <div class="dialog-actions">
-                <button type="submit" value="cancel" formnovalidate>Cancel</button>
+                <button type="button" value="cancel">Cancel</button>
                 <button type="submit" value="apply">Insert</button>
             </div>
         </form>
     </dialog>
-    <dialog id="cell-dialog" class="slide-dialog" aria-labelledby="cell-heading">
+    <dialog id="chart-dialog" class="slide-dialog" aria-labelledby="chart-heading" aria-describedby="chart-data-status">
         <form method="dialog">
-            <h2 id="cell-heading">Edit table cell</h2>
-            <label>Cell text <textarea id="cell-text" rows="4" maxlength="32767"></textarea></label>
+            <h2 id="chart-heading">Chart data</h2>
+            <p id="chart-data-status"></p>
+            <div class="chart-data-scroll" role="region" aria-label="Chart values" tabindex="0">
+                <table id="chart-values"></table>
+            </div>
+            <div id="chart-series-editor" role="group" aria-labelledby="chart-series-name" hidden>
+                <strong id="chart-series-name"></strong>
+                <label>Color <input type="color" id="chart-series-color"></label>
+                <label><input type="checkbox" id="chart-series-dashed"> Dashed</label>
+                <label><input type="checkbox" id="chart-series-markers"> Markers</label>
+            </div>
+            <p id="chart-point-status" role="status"></p>
             <div class="dialog-actions">
-                <button type="submit" value="cancel" formnovalidate>Cancel</button>
-                <button type="submit" value="apply">Apply</button>
+                <button id="chart-close" type="button" autofocus>Close</button>
+                <button id="chart-point-cancel" type="button" hidden>Cancel</button>
+                <button id="chart-point-apply" type="submit" value="apply" hidden>Apply</button>
             </div>
         </form>
     </dialog>

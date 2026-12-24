@@ -21,7 +21,8 @@ namespace CellBridge.WebDemo.Tests;
 
 public sealed class StandaloneEditorTests
 {
-    private const string EditorRoot = "/portal/editors";
+    private const string EditorMount = "/editors";
+    private const string EditorRoot = "/portal" + EditorMount;
     private const string AuthenticationScheme = "test-editor";
     private const string SubjectHeader = "X-Test-Subject";
     private const string Owner = "editor-owner";
@@ -55,6 +56,7 @@ public sealed class StandaloneEditorTests
 
             await AssertStatusAsync(anonymous, pagePath, anonymousStatus);
             await AssertStatusAsync(anonymous, apiPath, anonymousStatus);
+            await AssertStatusAsync(anonymous, apiPath + "/download", anonymousStatus);
             await AssertStatusAsync(owner, pagePath, ownerStatus);
             await AssertStatusAsync(owner, apiPath, ownerStatus);
             using var anonymousSave = await anonymous.PostAsJsonAsync(apiPath, new { version = "1:1" });
@@ -62,6 +64,7 @@ public sealed class StandaloneEditorTests
 
             if (!enabled)
             {
+                await AssertStatusAsync(owner, apiPath + "/download", HttpStatusCode.NotFound);
                 using var disabledSave = await owner.PostAsJsonAsync(apiPath, new { version = "1:1" });
                 Assert.Equal(HttpStatusCode.NotFound, disabledSave.StatusCode);
             }
@@ -78,14 +81,25 @@ public sealed class StandaloneEditorTests
         using var owner = CreateClient(app, Owner);
         var sample = Samples.Single(sample => sample.Route == route);
         var documents = app.Services.GetRequiredService<CellBridgeDocumentService>();
-        var id = await SeedAsync(documents, sample.DocumentName, sample.CreateDocument());
+        var original = sample.CreateDocument();
+        var id = await SeedAsync(documents, sample.DocumentName, original);
         using var page = await owner.GetAsync($"{EditorRoot}/{route}/{id:D}");
         page.EnsureSuccessStatusCode();
         Assert.Equal("text/html", page.Content.Headers.ContentType?.MediaType);
+        Assert.True(page.Headers.CacheControl is { Private: true, NoStore: true });
         var html = await page.Content.ReadAsStringAsync();
         Assert.Contains($"data-api-url=\"{EditorRoot}/api/{route}/{id:D}\"", html);
         Assert.Contains("href=\"/portal/files\"", html);
         await AssertStatusAsync(owner, "/portal/files", HttpStatusCode.OK);
+
+        var api = $"{EditorRoot}/api/{route}/{id:D}";
+        var version = (await owner.GetFromJsonAsync<JsonElement>(api)).GetProperty("version").GetString();
+        using var download = await owner.GetAsync($"{api}/download?version={version}");
+        download.EnsureSuccessStatusCode();
+        Assert.True(download.Headers.CacheControl?.NoStore);
+        Assert.Equal("attachment", download.Content.Headers.ContentDisposition?.DispositionType);
+        Assert.Equal(sample.DocumentName, download.Content.Headers.ContentDisposition?.FileNameStar);
+        Assert.Equal(original, await download.Content.ReadAsByteArrayAsync());
 
         var scriptUrl = AssetUrl(owner, html, $"{sample.AssetName}.js");
         var cssUrl = AssetUrl(owner, html, $"{sample.AssetName}.css");
@@ -95,6 +109,14 @@ public sealed class StandaloneEditorTests
         var script = await ReadJavaScriptAsync(owner, scriptUrl);
 
         await ReadJavaScriptAsync(owner, AssetUrl(owner, html, "editor-session.js"));
+        await ReadJavaScriptAsync(owner, AssetUrl(owner, html, "editor-toolbar.js"));
+        await AssertAssetAsync(owner, AssetUrl(owner, html, "editor-toolbar.css"), "text/css");
+        await ReadJavaScriptAsync(owner, AssetUrl(owner, html, "editor-commands.js"));
+        await AssertAssetAsync(owner, AssetUrl(owner, html, "editor-commands.css"), "text/css");
+        await ReadJavaScriptAsync(owner, AssetUrl(owner, html, "editor-menu.js"));
+        await AssertAssetAsync(owner, AssetUrl(owner, html, "editor-menu.css"), "text/css");
+        if (route is "word" or "slides")
+            await ReadJavaScriptAsync(owner, AssetUrl(owner, html, "editor-table-picker.js"));
         if (route == "word")
         {
             var engine = Regex.Match(script, """\bfrom\s+['"](\./word-engine\.js)['"]""");
@@ -110,6 +132,19 @@ public sealed class StandaloneEditorTests
         }
 
         await AssertStatusAsync(owner, new Uri(scriptUrl, "unknown-editor-asset.js").PathAndQuery, HttpStatusCode.NotFound);
+    }
+
+    [Fact]
+    public async Task EditorEncodesTheReturnUrlWithoutExposingTheSignedInIdentity()
+    {
+        const string subject = "signed-in<user>&\"";
+        await using var app = await StartAsync();
+        using var owner = CreateClient(app, subject);
+        var path = $"{EditorRoot}/word/{Guid.NewGuid():D}";
+        var html = await owner.GetStringAsync(path + "?returnUrl=%2Ffiles%3Fa%3D%22test%22%26b%3D2");
+        Assert.Contains("href=\"/files?a=&quot;test&quot;&amp;b=2\"", html);
+        Assert.DoesNotContain("signed-in", html);
+        Assert.DoesNotContain("test-editor-account", html);
     }
 
     [Fact]
@@ -136,6 +171,7 @@ public sealed class StandaloneEditorTests
         var edit = new { initial.Version, Paragraphs = new[] { paragraph with { Runs = [new(savedText)] } } };
 
         await AssertStatusAsync(otherUser, apiPath, HttpStatusCode.Forbidden);
+        await AssertStatusAsync(otherUser, $"{apiPath}/download?version={initial.Version}", HttpStatusCode.Forbidden);
         using var missingToken = await SaveAsync(owner, apiPath, edit, cookie);
         Assert.Equal(HttpStatusCode.BadRequest, missingToken.StatusCode);
         using var invalidToken = await SaveAsync(owner, apiPath, edit, cookie, "invalid-token");
@@ -147,6 +183,7 @@ public sealed class StandaloneEditorTests
         save.EnsureSuccessStatusCode();
         var saved = Assert.IsType<WordView>(await save.Content.ReadFromJsonAsync<WordView>());
         Assert.NotEqual(initial.Version, saved.Version);
+        await AssertStatusAsync(owner, $"{apiPath}/download?version={initial.Version}", HttpStatusCode.Conflict);
 
         var reopened = Assert.IsType<WordView>(await owner.GetFromJsonAsync<WordView>(apiPath));
         Assert.Equal(saved.Version, reopened.Version);
@@ -216,7 +253,7 @@ public sealed class StandaloneEditorTests
         app.UseAuthentication();
         app.UseAuthorization();
         app.MapGet("/files", () => Results.Ok());
-        app.MapGroup("/editors").MapCellBridgeEditors(options =>
+        app.MapGroup(EditorMount).MapCellBridgeEditors(options =>
         {
             options.LibraryPath = "/files";
             if (onlyEditor is null) return;
@@ -265,6 +302,7 @@ public sealed class StandaloneEditorTests
         using var response = await client.GetAsync(url);
         response.EnsureSuccessStatusCode();
         Assert.Equal(mediaType, response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("public, max-age=31536000, immutable", Assert.Single(response.Headers.GetValues("Cache-Control")));
         Assert.NotEmpty(await response.Content.ReadAsByteArrayAsync());
     }
 
@@ -299,7 +337,9 @@ public sealed class StandaloneEditorTests
             if (!Request.Headers.TryGetValue(SubjectHeader, out var subject))
                 return Task.FromResult(AuthenticateResult.NoResult());
 
-            var identity = new ClaimsIdentity([new Claim(CellBridgeActor.SubjectClaim, subject.ToString())], Scheme.Name);
+            var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "test-editor-account")], Scheme.Name);
+            identity.AddClaim(new Claim(CellBridgeActor.SubjectClaim, subject.ToString(), ClaimValueTypes.String,
+                ClaimsIdentity.DefaultIssuer));
             return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), Scheme.Name)));
         }
     }

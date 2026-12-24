@@ -162,7 +162,7 @@ function editorFixture(t, data, { wrapAt = Infinity, appendOrigin = false, ignor
     });
     const blocks = data.map(([text, tag, layout], key) =>
         schema.nodes.paragraph.create({ key, tag, layout }, text ? schema.text(text) : null));
-    const page = { height: 108, footer: [{ text: 'Page \f of \v', align: 'right' }] };
+    let page = { height: 108, footer: [{ text: 'Page \f of \v', align: 'right' }] };
     const plugins = [word.history(), word.pagePlugin(() => page)];
     if (appendOrigin) plugins.push(new word.Plugin({
         appendTransaction(transactions, _, state) {
@@ -197,6 +197,10 @@ function editorFixture(t, data, { wrapAt = Infinity, appendOrigin = false, ignor
     }
     return {
         paper, view, word, flush, pages, page,
+        setPage(changes) {
+            page = { ...page, ...changes };
+            view.updateState(view.state);
+        },
         resize(height) { lineHeight = height; notifyResize(); },
         resizeWidth(value) { width = value; notifyResize(); },
         notifyResize: () => notifyResize(),
@@ -218,6 +222,38 @@ test('pagination keeps headings with the next block and honors both explicit bre
     assert.deepEqual(pages(), [['A', 'B', 'C'], ['Heading', 'Subheading', 'Body'], ['Forced'], ['After marker']]);
     assert.deepEqual(footers(), ['Page 1 of 4', 'Page 2 of 4', 'Page 3 of 4', 'Page 4 of 4']);
     assert.deepEqual(frames().map(frame => frame.style.height), ['144px', '144px', '144px', '144px']);
+});
+
+test('native keepNext joins body paragraphs and can override the heading default', t => {
+    const { flush, pages } = editorFixture(t, [
+        ['A'], ['B'], ['C'], ['Lead', 'p', { paragraph: { keepNext: true } }], ['Body'],
+        ['D'], ['Heading', 'h1', { paragraph: { keepNext: false } }], ['Next'],
+    ]);
+    flush();
+    assert.deepEqual(pages(), [['A', 'B', 'C'], ['Lead', 'Body', 'D', 'Heading'], ['Next']]);
+});
+
+test('First-page stories can be blank or distinct and retain live fields and tabs across repagination', t => {
+    const { resize, flush, frames, footers, setPage } = editorFixture(t, [['A'], ['B'], ['C'], ['D'], ['E']]);
+    setPage({ differentFirstPage: true, firstHeader: [], firstFooter: [],
+        header: [{ text: 'Depot', align: 'left' }] });
+    flush();
+    assert.deepEqual(frames().map(frame => frame.querySelector('.word-header').textContent), ['', 'Depot']);
+    assert.deepEqual(footers(), ['', 'Page 2 of 2']);
+    setPage({ firstHeader: [{ text: 'Cover', align: 'center' }],
+        firstFooter: [{ text: 'Project\tPage \f of \v', align: 'left' }] });
+    flush();
+    assert.equal(frames()[0].querySelector('.word-header').textContent, 'Cover');
+    const parts = () => [...frames()[0].querySelectorAll('.word-footer .word-tabs span')].map(span => span.textContent);
+    assert.deepEqual(parts(), ['Project', 'Page 1 of 2']);
+    resize(48);
+    flush();
+    assert.deepEqual(parts(), ['Project', 'Page 1 of 3']);
+    assert.equal(footers()[2], 'Page 3 of 3');
+    setPage({ differentFirstPage: false });
+    flush();
+    assert.equal(footers()[0], 'Page 1 of 3');
+    assert.equal(frames()[0].querySelector('.word-header').textContent, 'Depot');
 });
 
 test('an oversized block extends its page and resize can bring content back', t => {

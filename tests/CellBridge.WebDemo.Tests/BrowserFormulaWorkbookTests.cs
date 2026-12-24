@@ -89,6 +89,32 @@ public sealed class BrowserFormulaWorkbookTests
     }
 
     [Fact]
+    public void IsolatedPreviewReportsRejectedFormulasOnlyOnTheirWorksheet()
+    {
+        using var workbook = CreateWorkbook();
+        BrowserChange[] changes =
+        [
+            new("Dashboard", "H1", "=6", Formula: true),
+            new("Dashboard", "H2", "=IFERROR('Data log'!H1,8)", Formula: true),
+            new("Data log", "H1", "=SUM(A1", Formula: true),
+            new("Data log", "H2", "=Dashboard!H1+1", Formula: true),
+        ];
+
+        var sheets = BrowserWorkbook.Preview(workbook, changes, isolateInvalidFormulas: true);
+        var dashboard = Assert.Single(sheets, sheet => sheet.Name == "Dashboard");
+        var log = Assert.Single(sheets, sheet => sheet.Name == "Data log");
+        Assert.Null(dashboard.InvalidFormulas);
+        Assert.NotNull(log.InvalidFormulas);
+        Assert.Equal("H1", Assert.Single(log.InvalidFormulas));
+        Verify(dashboard.Cells.ToDictionary(cell => cell.Address), "H2", "8");
+        Verify(log.Cells.ToDictionary(cell => cell.Address), "H2", "7");
+        var rejected = Assert.Single(log.Cells, cell => cell.Address == "H1");
+        Assert.Equal("#VALUE!", rejected.Value);
+        Assert.Equal("error", rejected.ResultType);
+        Assert.Null(rejected.Formula);
+    }
+
+    [Fact]
     public void EditsWorkbookFormulasAndRecalculatesTheBatchInPreviewAndAfterSave()
     {
         using var workbook = CreateWorkbook();
@@ -187,6 +213,13 @@ public sealed class BrowserFormulaWorkbookTests
         using var edited = BrowserWorkbook.Apply(workbook, changes);
         var reopened = Read(edited, "Dashboard")["C2"];
         Assert.Equal(preview, reopened);
+        Assert.False(reopened.ReadOnly);
+        edited.Position = 0;
+        using var replaced = BrowserWorkbook.Apply(edited, [new("Dashboard", "C2", "0")]);
+        using var restored = BrowserWorkbook.Apply(replaced, [new("Dashboard", "C2", reopened.Formula!, Formula: true)]);
+        Assert.Equal(reopened, Read(restored, "Dashboard")["C2"]);
+
+        edited.Position = 0;
         using var package = SpreadsheetDocument.Open(edited, false);
         var stored = FindWorksheet(package, "Dashboard").Worksheet!.Descendants<Cell>()
             .Single(cell => cell.CellReference!.Value == "C2").CellFormula!.Text;

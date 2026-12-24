@@ -65,13 +65,17 @@ internal static partial class BrowserDocumentEndpoints
             return Error(StatusCodes.Status409Conflict, $"The {format.Kind} presence scope changed. Reopen it to continue.");
 
         var peers = presence.Update(room, actor, command.TabId, command.Leave, authExpiry);
+        var sharedAccess = peers.Length == 0 ? null : await documents.PrepareSharedAccessRecheckAsync(head, ct);
         var collaborators = new List<(string Name, DateTimeOffset ExpiresAt)>();
         foreach (var tabs in peers.GroupBy(peer => peer.Tab.Subject))
         {
             foreach (var peer in tabs.OrderByDescending(peer => peer.ExpiresAt))
             {
                 if (peer.ExpiresAt <= presence.UtcNow) continue;
-                if (!(await documents.GetAccessAsync(peer.Actor, head, ct)).HasFlag(DocumentAccess.Read))
+                var peerAccess = sharedAccess is null
+                    ? await documents.GetAccessAsync(peer.Actor, head, ct)
+                    : sharedAccess(peer.Actor);
+                if (!peerAccess.HasFlag(DocumentAccess.Read))
                 {
                     presence.Remove(room, peer);
                     continue;

@@ -31,7 +31,8 @@ public sealed class WordPictureInsertTests
         Assert.Equal("First", Assert.Single(view.Paragraphs[0].Runs).Text);
         Assert.Equal("Second", Assert.Single(view.Paragraphs[2].Runs).Text);
         var picture = Assert.IsType<WordPictureLayout>(view.Layout.Blocks[1].Picture);
-        Assert.Equal(new WordPictureLayout($"data:{contentType};base64,{data}", 120.5, 65.25, Picture.Alt, "left", true), picture);
+        Assert.Equal(new WordPictureLayout($"data:{contentType};base64,{data}", 120.5, 65.25, Picture.Alt, "left", true,
+            "Picture 1", true), picture);
 
         output.Position = 0;
         using var resized = WordEditingPackage.EditObject(output, new(1, Width: 50, Alt: "Updated"));
