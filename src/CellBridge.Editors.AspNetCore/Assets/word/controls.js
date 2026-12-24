@@ -13,7 +13,8 @@ export const controls = {
     findToggle: byId('find-toggle'), findPanel: byId('find-panel'), findText: byId('find-text'),
     replaceText: byId('replace-text'), findPrev: byId('find-prev'), findNext: byId('find-next'),
     replaceOne: byId('replace-one'), replaceAll: byId('replace-all'), findClose: byId('find-close'),
-    findCount: byId('find-count'),
+    findMatchCase: byId('find-match-case'), findRegex: byId('find-regex'),
+    findCount: byId('find-count'), findMessage: byId('find-message'),
     marks: [...document.querySelectorAll('.tools [data-mark]')],
     scripts: Object.keys(verticalTags).map(byId), link: byId('word-link'),
     alignments: [...document.querySelectorAll('.tools [data-align]')],
@@ -65,6 +66,11 @@ export const references = {
     append: byId('word-contents-append'), summary: byId('word-contents-summary'),
 };
 
+export const noteEdit = {
+    button: byId('word-note'), editor: byId('word-note-edit'), label: byId('word-note-label'), text: byId('word-note-text'),
+    error: byId('word-note-error'), apply: byId('word-note-apply'), cancel: byId('word-note-cancel'), remove: byId('word-note-delete'),
+};
+
 export const captionEdit = {
     editor: byId('word-caption-edit'), prefix: byId('word-caption-prefix'), text: byId('word-caption-text'),
     number: byId('word-caption-number'), error: byId('word-caption-error'),
@@ -75,6 +81,7 @@ export const pageInputs = Object.fromEntries(pageFields.map(field => [field, byI
 export const pageStories = { headerText: byId('word-page-header'), footerText: byId('word-page-footer') };
 export const pageDistances = { headerDistance: byId('word-page-header-distance'), footerDistance: byId('word-page-footer-distance') };
 export const pageOptions = {
+    columns: byId('word-page-columns'), columnGap: byId('word-page-column-gap'),
     ...pageStories, ...pageDistances,
     differentFirstPage: byId('word-page-different-first'), footerPageNumbering: byId('word-page-footer-numbering'),
 };

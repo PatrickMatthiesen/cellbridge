@@ -237,6 +237,10 @@
                             <svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg>
                         </button>
                     </div>
+                    <button id="word-note" class="editor-icon" type="button" aria-label="Insert footnote or endnote"
+                            title="Insert footnote (Ctrl+Alt+F) or endnote (Ctrl+Alt+D)" aria-haspopup="menu" aria-expanded="false" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8h8m-8 5h10M3 19h8m3-14 3-2v7m-2 0h4m-4 6 3.5 3.5L22 16"/></svg>
+                    </button>
                     <button id="word-insert-picture" class="editor-icon" type="button" aria-label="Insert picture"
                             title="Insert a PNG or JPEG picture" aria-describedby="word-picture-help" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg>
@@ -343,7 +347,7 @@
         <p id="suggest-help">Type or delete within a paragraph. Submit with Ctrl or ⌘ + Enter. Cancel with Esc.</p>
         <div id="find-panel" role="search" aria-label="Find and replace" hidden>
             <div class="find-row">
-                <input type="text" id="find-text" aria-label="Find in document" placeholder="Find in document" autocomplete="off" spellcheck="false">
+                <input type="text" id="find-text" aria-describedby="find-message" aria-label="Find in document" placeholder="Find in document" autocomplete="off" spellcheck="false">
                 <span id="find-count" role="status"></span>
                 <button type="button" id="find-prev" title="Previous match (Shift + F3)" aria-label="Previous match" aria-keyshortcuts="Shift+F3">
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg>
@@ -356,10 +360,15 @@
                 </button>
             </div>
             <div class="find-row">
-                <input type="text" id="replace-text" aria-label="Replace with" placeholder="Replace with" autocomplete="off" spellcheck="false">
+                <input type="text" id="replace-text" aria-describedby="find-message" aria-label="Replace with" placeholder="Replace with" autocomplete="off" spellcheck="false">
                 <button type="button" id="replace-one">Replace</button>
                 <button type="button" id="replace-all">Replace all</button>
             </div>
+            <div class="find-options">
+                <label><input type="checkbox" id="find-match-case">Match case</label>
+                <label><input type="checkbox" id="find-regex">Regular expression</label>
+            </div>
+            <span id="find-message" role="status"></span>
         </div>
 
         <section class="notice" id="notice" aria-label="Document messages" hidden>
@@ -425,6 +434,15 @@
         </div>
         <p id="review-status" class="visually-hidden" role="status"></p>
         <p id="object-edit-status" class="visually-hidden" role="status"></p>
+        <p id="word-note-help" hidden>Enter saves. Escape cancels. Use one line of up to 1,024 characters.</p>
+        <span id="word-note-edit" role="group" aria-labelledby="word-note-label" contenteditable="false" title="" hidden>
+            <label id="word-note-label" for="word-note-text"></label>
+            <input id="word-note-text" type="text" autocomplete="off" aria-describedby="word-note-help word-note-error">
+            <button type="button" id="word-note-apply" title="Save note (Enter)">Save</button>
+            <button type="button" id="word-note-cancel" title="Cancel (Esc)">Cancel</button>
+            <button type="button" id="word-note-delete">Delete</button>
+            <span id="word-note-error" role="alert"></span>
+        </span>
         <p id="word-caption-help" hidden>Word controls the figure number. Tab moves between fields. Enter saves. Escape cancels.</p>
         <span id="word-caption-edit" role="group" aria-label="Figure caption" title="" hidden>
             <span class="word-caption-line">
@@ -570,6 +588,16 @@
                     </label>
                     <label>Width (pt)<input id="word-page-width" type="number" min="144" max="1584" step="any" required></label>
                     <label>Height (pt)<input id="word-page-height" type="number" min="144" max="1584" step="any" required></label>
+                    <label hidden>Columns
+                        <select id="word-page-columns">
+                            <option value="1">One</option>
+                            <option value="2">Two</option>
+                            <option value="3">Three</option>
+                        </select>
+                    </label>
+                    <label hidden>Column spacing (pt)
+                        <input id="word-page-column-gap" type="number" min="0" max="144" step="any" required>
+                    </label>
                     <label>Margins
                         <select id="word-page-margins">
                             <option value="normal">Normal</option>
@@ -776,7 +804,7 @@
                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></svg>
             </button>
         </form>
-        <button id="word-page-setup" type="button" aria-label="Page setup" title="Page size, orientation and margins"
+        <button id="word-page-setup" type="button" aria-label="Page setup" title="Page size, orientation, columns and margins"
                 aria-haspopup="dialog" aria-controls="object-dialog" aria-expanded="false" disabled>
             <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="2" width="16" height="20" rx="2"/>
                 <path d="M8 6h8v12H8z" stroke-dasharray="2 3"/></svg>
@@ -786,7 +814,11 @@
         <span id="word-story-status" role="status"></span>
         <span id="format-painter-hint" role="status"></span>
         <span id="word-table-edge" role="status"></span>
-        <button id="word-cell-layout" type="button" aria-haspopup="dialog" aria-controls="object-dialog" hidden>Table layout</button>
+        <button id="word-cell-layout" type="button" aria-label="Table layout" title="Table layout"
+                aria-haspopup="dialog" aria-controls="object-dialog" hidden>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 20H3V4h18v7M3 9h18M3 14h10M9 9v11m6-11v2m1 9 5-5m-6 1 2-2m2 7 2-2"/></svg>
+            <span>Table layout</span>
+        </button>
         <select id="zoom" aria-label="Document zoom" title="Document zoom" disabled>
             <option value="fit-width">Fit width</option>
             <option value="0.75">75%</option>

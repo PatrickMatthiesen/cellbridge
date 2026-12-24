@@ -30,6 +30,7 @@ export function useRevision(data, reviewResult) {
     setPageSize(data.layout?.page);
     const page = data.layout?.page;
     const availableOptions = ['Page size', 'orientation', 'margins'];
+    if (page?.columns) availableOptions.push('columns');
     const editablePage = pageSetupAvailable();
     for (const kind of ['header', 'footer']) {
         const first = editablePage && pageStoryTarget(page, kind, true);

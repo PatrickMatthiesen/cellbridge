@@ -28,7 +28,7 @@ function suggestSelection({ doc }, { $from, $to }) {
     for (let i = index; i <= last; i++) {
         const block = doc.child(i);
         const source = model.sourceByKey.get(block.attrs.key);
-        if (!block.isTextblock || source == null || source !== firstSource + i - index) return null;
+        if (!block.isTextblock || block.attrs.notes?.length || source == null || source !== firstSource + i - index) return null;
     }
     return { index, last };
 }

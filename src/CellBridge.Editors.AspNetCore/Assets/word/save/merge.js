@@ -1,5 +1,6 @@
 import { paragraphText } from '../document/blocks.js';
 import { directSpacing, markNames, sameParagraphSettings, sameSpacing, valueMarks } from '../document/format.js';
+import { sameNoteAnchors } from '../document/serialization.js';
 
 export function sameMergeAuthority(base, other) {
     return other && base.mergeScope === other.mergeScope && other.canEdit &&
@@ -10,7 +11,7 @@ export function sameMergeAuthority(base, other) {
 export function sameParagraphShape(a, b) {
     return a.source !== null && a.source === b.source && a.style === b.style && a.align === b.align &&
         (a.list ?? null) === (b.list ?? null) && a.readOnly === b.readOnly &&
-        (a.readOnlyReason ?? null) === (b.readOnlyReason ?? null);
+        (a.readOnlyReason ?? null) === (b.readOnlyReason ?? null) && sameNoteAnchors(a.noteAnchors, b.noteAnchors);
 }
 
 function sameRuns(a, b) {
@@ -54,6 +55,9 @@ export function mergeParagraphs(snapshot, local, base, fresh, { baseline, review
         const originalBlock = baseline.child(index);
         if (block.attrs.key !== originalBlock.attrs.key || !sameParagraphShape(edited, before) ||
             !sameParagraphShape(edited, latest)) return null;
+        // A peer can change a note body without changing its anchor or the paragraph text.
+        if (JSON.stringify(base.layout?.blocks[before.source]?.footnotes ?? []) !==
+            JSON.stringify(fresh.layout?.blocks[latest.source]?.footnotes ?? [])) return null;
         const changedLocally = !block.eq(originalBlock) || !sameSpacing(directSpacing(edited), before) ||
             !sameParagraphSettings(edited.settings, before.settings);
         const changedRemotely = !sameSpacing(before, latest) || !sameParagraphSettings(before.settings, latest.settings) ||

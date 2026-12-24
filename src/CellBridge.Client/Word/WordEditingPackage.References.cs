@@ -1,11 +1,10 @@
 using System.Globalization;
-using System.Xml;
 using System.Xml.Linq;
-using DocumentFormat.OpenXml.Packaging;
 
 namespace CellBridge.Client.Word;
 
-internal sealed record WordFootnoteLayout(int Offset, int Number, string Text);
+internal sealed record WordFootnoteLayout(int Offset, int Number, string Text, string Kind = "footnote",
+    int? Id = null, bool CanEdit = false);
 internal sealed record WordReferenceLayout(string Kind, string Text, int? Target = null, int? Page = null,
     string? Prefix = null, int? Number = null);
 
@@ -13,14 +12,11 @@ internal static partial class WordEditingPackage
 {
     private sealed partial class Document
     {
-        private readonly Dictionary<int, string?> _footnoteText = new();
-        private readonly Dictionary<int, int> _footnoteNumbers = new();
         private readonly Dictionary<string, XElement?> _bookmarks = new(StringComparer.Ordinal);
         private readonly Dictionary<XElement, int> _bookmarkDestinations = new();
         private readonly Dictionary<int, string> _bookmarkLinks = new();
-        private int _remainingFootnoteReferences = 64;
 
-        private void IndexReferences(MainDocumentPart main)
+        private void IndexReferences()
         {
             var starts = _body.Descendants(W("bookmarkStart")).Take(513).ToArray();
             if (starts.Length <= 512)
@@ -32,51 +28,11 @@ internal static partial class WordEditingPackage
                         _bookmarks[name] = null;
                 }
             }
-
-            if (main.FootnotesPart is not { } part || !_body.Descendants(W("footnoteReference")).Any())
-                return;
-            var path = PartPath(part);
-            if (!_zip.Contains(path) || _zip.PartLength(path) is <= 0 or > 512 * 1024)
-                return;
-
-            try
-            {
-                var budget = new PackageMemoryBudget(8 * 1024 * 1024);
-                var root = _zip.ReadXml(path, budget, 32).Root;
-                if (root?.Name != W("footnotes"))
-                    return;
-                var notes = root.Elements(W("footnote")).Take(257).ToArray();
-                if (notes.Length > 256)
-                    return;
-                foreach (var note in notes)
-                {
-                    if (!TryReadFootnoteId(note, out var id))
-                        continue;
-                    if (!_footnoteText.TryAdd(id, ReadFootnoteText(note)))
-                        _footnoteText[id] = null;
-                }
-            }
-            catch (Exception error) when (error is InvalidDataException or IOException or XmlException)
-            {
-                // Ignore an invalid optional part.
-            }
-        }
-
-        private string? ReadFootnoteText(XElement note)
-        {
-            if ((string?)note.Attribute(W("type")) is not (null or "normal") || HasOtherNodes(note))
-                return null;
-            var paragraphs = note.Elements().Take(9).ToArray();
-            if (paragraphs.Length > 8 || paragraphs.Any(p => p.Name != W("p") ||
-                !HasReferenceParagraphShape(p, out var runs) || runs.Any(run => !IsReferenceRun(run, "footnoteRef"))))
-                return null;
-            var text = string.Join('\n', paragraphs.Select(ReadDisplayText).Where(line => line is not null)).Trim();
-            return text.Length is > 0 and <= 1024 ? text : null;
         }
 
         private WordBlockLayout ReadReferences(XElement block, int source, string display, WordBlockLayout layout)
         {
-            if ((_bookmarks.Count == 0 && _footnoteText.Count == 0) || !HasReferenceParagraphShape(block, out var children))
+            if (!HasReferenceParagraphShape(block, out var children))
                 return layout;
             if (children is [var hyperlink, ..] && hyperlink.Name == W("hyperlink") &&
                 _bookmarkLinks.Count < 256 && (string?)hyperlink.Attribute(W("anchor")) is { } anchor &&
@@ -92,12 +48,7 @@ internal static partial class WordEditingPackage
             {
                 _bookmarkDestinations.Add(bookmark.Start, source);
             }
-            else if (_remainingFootnoteReferences > 0 && _footnoteText.Count > 0 &&
-                children.All(run => IsReferenceRun(run, "footnoteReference")))
-            {
-                return layout with { Footnotes = ReadFootnoteReferences(children, display.Length) };
-            }
-            return layout;
+            return layout with { Footnotes = ReadNoteReferences(source, block, children, display.Length) };
         }
 
         private ContentsRow? ReadContentsRow(XElement[] children, string anchor)
@@ -182,40 +133,6 @@ internal static partial class WordEditingPackage
             }
         }
 
-        private WordFootnoteLayout[]? ReadFootnoteReferences(XElement[] runs, int displayLength)
-        {
-            var references = new List<(int Offset, int Id, string Text)>();
-            var offset = 0;
-            foreach (var run in runs)
-            {
-                if (!PropertiesAllowDisplay(run, "rPr", "rStyle", null, "character"))
-                    continue;
-                foreach (var child in run.Elements().Where(e => e.Name != W("rPr")))
-                {
-                    if (child.Name == W("footnoteReference"))
-                    {
-                        if (references.Count < Math.Min(8, _remainingFootnoteReferences) &&
-                            child.Attributes().All(a => a.Name == W("id")) && TryReadFootnoteId(child, out var id) &&
-                            _footnoteText.GetValueOrDefault(id) is { } text)
-                            references.Add((offset, id, text));
-                    }
-                    else
-                        offset += child.Name == W("t") ? child.Value.Length : 1;
-                }
-            }
-            if (references.Count == 0 || offset != displayLength)
-                return null;
-            _remainingFootnoteReferences -= references.Count;
-            return references.Select(reference =>
-            {
-                _footnoteNumbers.TryAdd(reference.Id, _footnoteNumbers.Count + 1);
-                return new WordFootnoteLayout(reference.Offset, _footnoteNumbers[reference.Id], reference.Text);
-            }).ToArray();
-        }
-
-        private bool TryReadFootnoteId(XElement element, out int id) =>
-            int.TryParse((string?)element.Attribute(W("id")), NumberStyles.None, CultureInfo.InvariantCulture, out id) && id > 0;
-
         private bool HasReferenceParagraphShape(XElement paragraph, out XElement[] children)
         {
             children = paragraph.Elements().Where(e => e.Name != W("pPr")).ToArray();
@@ -225,14 +142,15 @@ internal static partial class WordEditingPackage
                     properties.Elements().All(e => e.Name.Namespace == _word && ParagraphProperties.Contains(e.Name.LocalName)));
         }
 
-        private bool IsReferenceRun(XElement run, string? marker = null) =>
+        private bool IsReferenceRun(XElement run, string? marker = null, string? otherMarker = null) =>
             run.Name == W("r") && !HasOtherNodes(run) && !run.Elements(W("rPr")).Skip(1).Any() &&
             run.Elements().All(e => e.Name.Namespace == _word && (e.Name.LocalName switch
             {
                 "rPr" => e.Elements().All(p => p.Name.Namespace == _word && !p.HasElements),
                 "t" => e.Nodes().All(node => node is XText),
                 "tab" or "cr" or "br" => !e.Nodes().Any(),
-                _ => e.Name.LocalName == marker && !e.Nodes().Any()
+                "lastRenderedPageBreak" => IsRenderedPageBreak(e),
+                _ => (e.Name.LocalName == marker || e.Name.LocalName == otherMarker) && !e.Nodes().Any()
             }));
     }
 }

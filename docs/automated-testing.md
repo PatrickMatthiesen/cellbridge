@@ -344,7 +344,12 @@ PowerPoint presentation with fresh names. Open each with **Edit in browser**.
    Press Escape, then right-click selected text in an ordinary paragraph to
    check for the browser's native menu. Put the cursor between two words and
    insert a picture. Check that the text appears on either side of the picture.
-   Undo and check that the original paragraph is back.
+   Undo and check that the original paragraph is back. Try pasting a PNG
+   and dropping a JPEG on text. Choose two columns in **Page setup** and
+   check the gap and text order on screen and in print preview. Insert a
+   footnote with Ctrl+Alt+F, save with Enter and add an endnote with
+   Ctrl+Alt+D. Edit the text before each marker. Reload and verify both
+   numbers still mark the correct words. Check the exported DOCX too.
 3. In Excel, enter `0.25` in A1, `45292` in A2 and `=A1*2` in A3. Select
    A1:A2 and apply bold, a contrasting font color and a solid fill. Apply
    **Percent** to A1 and **Date** to A2. Check for `25.00%`, `2024-01-01` and

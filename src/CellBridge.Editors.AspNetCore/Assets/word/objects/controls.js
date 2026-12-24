@@ -1,6 +1,6 @@
-import { cellWritable, drafts, objectEditsAvailable, writeBlocked } from '../access.js';
+import { cellWritable, drafts, inlineReference, objectEditsAvailable, writeBlocked } from '../access.js';
 import {
-    authoring, captionEdit, cellEdit, cellMargins, objects, pageSetup, references, styleFields, tableActions,
+    authoring, captionEdit, cellEdit, cellMargins, noteEdit, objects, pageSetup, references, styleFields, tableActions,
 } from '../controls.js';
 import { dirty } from '../save/changes.js';
 import { updateHistoryButtons } from '../save/history.js';
@@ -8,16 +8,17 @@ import { updateSaveStatus } from '../save/status.js';
 import { session, sync } from '../session.js';
 import { selectedTableCell } from '../tables/selection.js';
 import { updateMarkButtons } from '../toolbar/toolbar.js';
+import { reconnectNote } from './note-model.js';
 import { objectChanged, objectDraftHasEdits } from './values.js';
 
 export function updateObjectRecovery() {
     const pending = drafts.object;
-    if (!pending || pending.kind !== 'text' && !pending.story && pending.action !== 'caption' && !objects.dialog.open) return;
+    if (!pending || pending.kind !== 'text' && !pending.story && !inlineReference() && !objects.dialog.open) return;
     const hasEdits = pending.kind === 'insertTable' || pending.insert || objectChanged();
     const needed = hasEdits && Boolean(pending.saveFailed || session.saveBlock);
     if (!needed && !pending.recoveryVisible) return;
     pending.recoveryVisible = needed;
-    const inPanel = pending.kind !== 'text' && pending.action !== 'caption';
+    const inPanel = pending.kind !== 'text' && !inlineReference();
     session.setRecoveryNeeded(needed || Boolean(sync.failure && dirty()), needed && inPanel ? objects.dialog : undefined);
 }
 
@@ -29,6 +30,16 @@ export function updateObjectControls() {
     const { saving, stale, kind, fileSelected, image, read, action, unavailableActions } = drafts.object;
     const changed = objectChanged();
     updateObjectRecovery();
+    if (action === 'note') {
+        if (!saving) reconnectNote(drafts.object);
+        const blocked = Boolean(saving || stale || !objectEditsAvailable());
+        noteEdit.text.readOnly = blocked;
+        noteEdit.apply.disabled = blocked || !changed;
+        noteEdit.cancel.disabled = Boolean(saving);
+        noteEdit.remove.disabled = blocked || changed;
+        updateSaveStatus();
+        return;
+    }
     if (action === 'caption') {
         const blocked = Boolean(saving || stale || !objectEditsAvailable());
         for (const input of [captionEdit.prefix, captionEdit.text]) {

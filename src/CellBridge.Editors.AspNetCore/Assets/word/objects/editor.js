@@ -2,7 +2,7 @@ import { Selection, TextSelection } from '../../word-engine.js';
 import { styleCellEditor } from '../../word-tables.js';
 import { drafts, editing, objectEditsAvailable } from '../access.js';
 import {
-    authoring, byId, captionEdit, cellEdit, cellLabel, controls, editStyle, objects, pageSetup, paragraphDialog,
+    authoring, byId, captionEdit, cellEdit, cellLabel, controls, editStyle, noteEdit, objects, pageSetup, paragraphDialog,
     references, styleFields,
 } from '../controls.js';
 import { paragraphText } from '../document/blocks.js';
@@ -133,7 +133,7 @@ export function openObjectEdit(node, target, { direction, size, coords } = {}) {
 }
 
 export function closeObjectEdit(key = drafts.object.key, { focus = true, destination } = {}) {
-    const story = drafts.object.story;
+    const { story, reference } = drafts.object;
     const { kind, action, preview, tableParagraph, trigger, read, cell, rich, recoveryVisible, authoring: authored } = drafts.object;
     drafts.object = null;
     if (kind === 'upload' || kind === 'picture') {
@@ -141,7 +141,13 @@ export function closeObjectEdit(key = drafts.object.key, { focus = true, destina
         authoring.file.value = '';
         clearPicturePreview();
     }
-    if (action === 'caption') {
+    if (action === 'note') {
+        noteEdit.editor.hidden = true;
+        noteEdit.text.removeAttribute('aria-invalid');
+        noteEdit.text.value = '';
+        if (preview) trigger.replaceChildren(...preview);
+        objects.dialog.before(noteEdit.editor);
+    } else if (action === 'caption') {
         captionEdit.editor.hidden = true;
         for (const input of [captionEdit.prefix, captionEdit.text]) {
             input.removeAttribute('aria-invalid');
@@ -200,6 +206,20 @@ export function closeObjectEdit(key = drafts.object.key, { focus = true, destina
     }
     const block = reviewBlock(key);
     const dom = block && view.nodeDOM(block.pos);
+    if (action === 'note') {
+        const row = reference.id != null && dom?.querySelector(
+            `.word-footnote[data-word-note="${reference.kind}"][data-note-id="${reference.id}"]`);
+        if (row) row.focus({ preventScroll: true });
+        else if (dom?.tabIndex >= 0) dom.focus({ preventScroll: true });
+        else {
+            if (reference.id != null && block?.block.isTextblock) {
+                const caret = block.pos + 1 + Math.min(reference.offset, block.block.content.size);
+                view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, caret)));
+            }
+            view.focus();
+        }
+        return;
+    }
     const getTarget = ordinal => dom?.querySelector(`[data-object-edit="${kind}"]${ordinal == null
         ? ':not([data-table-paragraph])' : `[data-table-paragraph="${ordinal}"]`}:not([inert] *)`);
     if (destination?.direction && destination.tableParagraph == null && dom) {

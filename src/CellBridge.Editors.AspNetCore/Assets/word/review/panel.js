@@ -21,7 +21,7 @@ export function panelDraftChanged() {
 export function commentAnchor() {
     if (!drafts.comment) return;
     const target = reviewBlock(drafts.comment.key, inlineDraft() ? drafts.review.originalState.doc : view.state.doc);
-    if (!target?.block.isTextblock) return;
+    if (!target?.block.isTextblock || target.block.attrs.notes?.length) return;
     const { change, anchorText, wholeParagraph } = drafts.comment;
     const text = blockText(target.block);
     if (wholeParagraph) return { ...target, start: 0, length: text.length };

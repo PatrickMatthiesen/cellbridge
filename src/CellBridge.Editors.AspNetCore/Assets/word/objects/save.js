@@ -1,5 +1,5 @@
-import { cellWritable, drafts, objectEditsAvailable } from '../access.js';
-import { authoring, captionEdit, cellEdit, cellMargins, objects, pageOptions } from '../controls.js';
+import { cellWritable, drafts, inlineReference, objectEditsAvailable } from '../access.js';
+import { authoring, captionEdit, cellEdit, cellMargins, noteEdit, objects, pageOptions } from '../controls.js';
 import { keyForSource, model, reviewBlock } from '../document/sources.js';
 import { updateReviewControls } from '../review/controls.js';
 import { post } from '../save/api.js';
@@ -17,6 +17,7 @@ import { saveStyle } from '../toolbar/styles.js';
 import { flushObjectChanges, insertionMoved } from './anchor.js';
 import { referenceCommand, validateReference } from './contents-model.js';
 import { canRemovePicture, openObjectPanel, updateObjectControls } from './controls.js';
+import { noteNames } from './note-model.js';
 import { pageOptionLabels, pageSetupAvailable, pageStoryTarget, validatePageSetup } from './page-fields.js';
 import { sameObjectLayout } from './target.js';
 import { objectChanged, objectValues } from './values.js';
@@ -108,25 +109,32 @@ export function createObjectSaver({ closeObjectEdit }) {
         const pending = drafts.object;
         if (!pending || view.composing || pending.rich?.composing || pending.saving ||
             pending.kind === 'text' && !cellWritable(pending)) return;
+        const note = pending.action === 'note';
+        const removeNote = note && destination?.removeNote === true;
         const removing = destination?.removePicture === true;
         if (removing) {
             if (!pending.confirmRemove || !canRemovePicture(pending) || objects.confirmRemove.disabled || objectChanged()) return;
         } else if (destination?.appendRow) {
             if (!canAppendRow(pending) || objectChanged()) return;
-        } else if (pending.action === 'caption') {
-            if (pending.stale || !objectEditsAvailable() || !objectChanged()) return;
+        } else if (inlineReference()) {
+            if (pending.stale || !objectEditsAvailable()) return;
+            if (removeNote) {
+                if (pending.insert || objectChanged()) return;
+            } else if (!pending.insert && !objectChanged()) return;
         } else if ((pending.kind === 'text' ? cellEdit.apply : objects.apply).disabled) return;
         const { key, kind, layout, tableParagraph } = pending;
-        const feedback = kind === 'text' ? cellEdit.error : pending.action === 'caption' ? captionEdit.error : objects.error;
+        const feedback = kind === 'text' ? cellEdit.error : note ? noteEdit.error
+            : pending.action === 'caption' ? captionEdit.error : objects.error;
         if (pending.authoring && !pending.target && insertionMoved(pending)) {
             feedback.textContent = 'The insertion point changed. Return to the original position or reopen this panel.';
             return;
         }
-        const change = removing ? { delete: true } : pending.authoring ? authoringChange(pending) : objectValues(kind);
+        const change = removing || removeNote ? { delete: true }
+            : pending.authoring ? authoringChange(pending) : objectValues(kind);
         if (!change) return;
         if (kind === 'style' && !validateStyleChanges(pending.initial, change)) return;
         if (kind === 'pageSetup' && !validatePageSetup(change)) return;
-        if (kind === 'reference' && !validateReference(pending.action)) return;
+        if (kind === 'reference' && !removeNote && !validateReference(pending.action)) return;
         if (kind === 'picture' && !removing) {
             if (change.name === pending.initial.name) delete change.name;
             else if (!/\P{White_Space}/u.test(change.name) || change.name.length > 256 ||
@@ -190,7 +198,8 @@ export function createObjectSaver({ closeObjectEdit }) {
                 installServerRevision(data);
                 clearTableCell();
                 closeObjectEdit(keyForSource(referenceEdit.source), { focus: !destination?.blur });
-                objects.status.textContent = pending.action === 'contents'
+                objects.status.textContent = note ? noteNames[pending.reference.kind] + (change.delete ? ' deleted.' : ' saved.')
+                    : pending.action === 'contents'
                     ? change.entries.length ? 'Table of contents saved.' : 'Table of contents removed.'
                     : pending.action === 'caption' ? 'Caption saved.' : 'Contents entry saved.';
                 return;
@@ -264,6 +273,8 @@ export function createObjectSaver({ closeObjectEdit }) {
                 if (pending.story) {
                     if (!sync.failure && !session.recoveryMessage) showNotice(feedback.textContent);
                     pending.story.input.focus();
+                } else if (note) {
+                    if (!noteEdit.editor.contains(document.activeElement)) noteEdit.text.focus();
                 } else if (pending.action === 'caption') {
                     if (!captionEdit.editor.contains(document.activeElement)) captionEdit.text.focus();
                 } else if (kind === 'text') focusCellEditor();

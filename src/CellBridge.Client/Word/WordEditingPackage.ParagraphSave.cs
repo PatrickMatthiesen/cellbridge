@@ -11,7 +11,7 @@ internal static partial class WordEditingPackage
         Stream input, WordParagraphProjection[] paragraphs)
     {
         ParagraphReuse? reuse = null;
-        var package = WithProjectionDocument(input, document => document.Apply(paragraphs, value => reuse = value));
+        var package = WithProjectionDocument(input, document => document.Apply(paragraphs, value => reuse = value), LayoutMode.Paragraph);
         if (reuse is null)
             return (package, null);
         return (package, appendStructure => ReadView(package, appendStructure, reuse));

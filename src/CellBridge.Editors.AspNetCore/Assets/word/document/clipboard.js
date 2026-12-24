@@ -1,7 +1,8 @@
 import { Fragment, Slice, TextSelection } from '../../word-engine.js';
 import { canSuggest, editing } from '../access.js';
 import { replaceSuggestion } from '../review/suggestions.js';
-import { showProtectedNotice } from '../save/notice.js';
+import { showNotice, showProtectedNotice } from '../save/notice.js';
+import { sync } from '../session.js';
 import { withoutOrigin } from './commands.js';
 import { colorPattern, formatting, highlightColors, isHeading, lists, pasteFontPattern, valueMarks } from './format.js';
 import { schema } from './schema.js';
@@ -105,6 +106,11 @@ function cleanClipboardHTML(html) {
 }
 
 function pasteContent(editor, event, slice) {
+    const html = event.clipboardData?.getData('text/html');
+    if (/<(?:img|svg|picture)\b/i.test(html) && !slice.content.textBetween(0, slice.content.size).trim()) {
+        if (!sync.failure) showNotice('Copy the picture itself or drop a PNG or JPEG file into the document.');
+        return true;
+    }
     if (editing.mode === 'suggesting') {
         const text = event.clipboardData?.getData('text/plain').replace(/\r\n?/g, '\n');
         if (canSuggest() && text) replaceSuggestion(editor, text.split('\n'));
@@ -117,7 +123,7 @@ function pasteContent(editor, event, slice) {
         showProtectedNotice();
         return true;
     }
-    const plain = plainPastes.has(slice) || !event.clipboardData?.getData('text/html');
+    const plain = plainPastes.has(slice) || !html;
     const marks = withoutOrigin(state.storedMarks ?? $from.marks());
     const destination = plain ? marks : marks.filter(mark => valueMarks.includes(mark.type.name));
     const pasted = [];

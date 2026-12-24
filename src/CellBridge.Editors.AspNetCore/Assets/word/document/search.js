@@ -4,14 +4,14 @@ import { controls } from '../controls.js';
 import { view } from '../session.js';
 import { blockText } from './blocks.js';
 import { schema } from './schema.js';
+import { expandReplacement, searchRegex } from './search-regex.js';
 import { inlineEdit } from './transactions.js';
 
 export const searchKey = new PluginKey('word-search');
 
-function findMatches(doc, query, edit) {
-    if (!query) return [];
+function findLiteral(doc, { query, matchCase }, edit) {
     const literal = query.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
-    const pattern = new RegExp(literal, 'giu');
+    const pattern = new RegExp(literal, matchCase ? 'gu' : 'giu');
     const matches = [];
     function findInBlock(block, pos) {
         for (const match of blockText(block).matchAll(pattern)) {
@@ -68,7 +68,7 @@ function editedSearchMatches(tr, previous, edit) {
         if (match.from >= edit.pos) break;
         matches.push(match);
     }
-    for (const match of findMatches(tr.doc, previous.query, edit)) matches.push(match);
+    for (const match of findLiteral(tr.doc, previous, edit)) matches.push(match);
     const end = edit.pos + edit.before.nodeSize;
     for (const match of previous.matches) {
         if (match.from >= end) matches.push(mapHit(match, tr.mapping));
@@ -112,13 +112,36 @@ function updateHitDecorations(tr, previous, matches, active, edit) {
         hitDecorations(matches, active, from => newPositions.has(from) || (edit && from >= edit.pos && from < end)));
 }
 
+function emptySearch(markers) {
+    return {
+        query: '', matchCase: false, regex: false, matches: [], active: -1,
+        markers, decorations: DecorationSet.empty,
+    };
+}
+
+function watchRegex() {
+    let cancel;
+    return {
+        update(editor, before) {
+            const state = searchKey.getState(editor.state);
+            const { pending } = state;
+            if (pending === searchKey.getState(before)?.pending) return;
+            cancel?.();
+            cancel = pending && searchRegex(editor.state.doc, state, result => {
+                if (searchKey.getState(editor.state).pending !== pending) return;
+                dispatchSearch({ ...pending, result }, pending.scroll);
+            });
+        },
+        destroy() { cancel?.(); },
+    };
+}
+
 export function searchPlugin(protectedView) {
     return new Plugin({
         key: searchKey,
+        view: watchRegex,
         state: {
-            init: (_, { doc }) => ({
-                query: '', matches: [], active: -1, markers: listMarkers(doc), decorations: DecorationSet.empty,
-            }),
+            init: (_, { doc }) => emptySearch(listMarkers(doc)),
             apply(tr, previous) {
                 const action = tr.getMeta(searchKey);
                 if (!action && !tr.docChanged) return previous;
@@ -129,19 +152,32 @@ export function searchPlugin(protectedView) {
                     : edit ? previous.markers.map(tr.mapping, tr.doc) : listMarkers(tr.doc);
                 if (!query) {
                     if (!previous.query && markers === previous.markers) return previous;
-                    return { query, matches: [], active: -1, markers, decorations: DecorationSet.empty };
+                    return emptySearch(markers);
                 }
-                const rebuild = query !== previous.query || (tr.docChanged && !edit);
-                const matches = rebuild ? findMatches(tr.doc, query)
-                    : edit?.textChanged ? editedSearchMatches(tr, previous, edit) : previous.matches;
+                if (action?.direction && !previous.matches.length) return previous;
+                const matchCase = action?.matchCase ?? previous.matchCase;
+                const regex = action?.regex ?? previous.regex;
+                const old = previous.matches[previous.active];
+                const from = action?.from ?? (old ? tr.mapping.map(old.from, -1) : tr.selection.from);
+                const offset = action ? action.offset ?? 0 : old?.offset ?? 0;
+                if (regex && !action?.result && (action?.query != null || tr.docChanged)) {
+                    const pending = { from, offset, scroll: action?.scroll ?? false };
+                    return { ...emptySearch(markers), query, matchCase, regex, pending };
+                }
+                if (action?.result?.error) {
+                    return { ...emptySearch(markers), query, matchCase, regex, error: action.result.error };
+                }
+                const rebuild = Boolean(action?.result) || query !== previous.query || matchCase !== previous.matchCase ||
+                    regex !== previous.regex || (tr.docChanged && !edit);
+                let matches = previous.matches;
+                if (action?.result) matches = action.result.matches;
+                else if (rebuild) matches = findLiteral(tr.doc, { query, matchCase });
+                else if (edit?.textChanged) matches = editedSearchMatches(tr, previous, edit);
                 let active = -1;
                 if (matches.length) {
                     if (action?.direction) {
                         active = (previous.active + action.direction + matches.length) % matches.length;
                     } else {
-                        const old = previous.matches[previous.active];
-                        const from = action?.from ?? (old ? tr.mapping.map(old.from, -1) : tr.selection.from);
-                        const offset = action ? 0 : old?.offset ?? 0;
                         active = matches.findIndex(match => match.from > from ||
                             (match.from === from && (match.offset ?? 0) >= offset));
                         if (active < 0) active = 0;
@@ -149,27 +185,35 @@ export function searchPlugin(protectedView) {
                 }
                 const decorations = rebuild ? DecorationSet.create(tr.doc, hitDecorations(matches, active))
                     : updateHitDecorations(tr, previous, matches, active, edit?.textChanged ? edit : null);
-                return { query, matches, active, markers, decorations };
+                return { query, matchCase, regex, matches, active, markers, decorations };
             },
         },
         props: {
             decorations: state => searchKey.getState(state).decorations,
             nodeViews: { protected: protectedView },
-
         },
     });
 }
 
 export function updateFindControls() {
-    const { query, matches, active } = searchKey.getState(view.state);
-    controls.findCount.textContent = matches.length
-        ? (active + 1) + ' of ' + matches.length : query ? 'No matches' : '';
+    const { query, matches, active, error, pending } = searchKey.getState(view.state);
+    const regex = !controls.findPanel.hidden && controls.findRegex.checked;
+    const message = error || (regex && !query ? 'Enter a regular expression.' : '');
+    controls.findText.setAttribute('aria-invalid', String(Boolean(message)));
+    controls.findMessage.classList.toggle('error', Boolean(message));
+    const hint = regex ? 'Use $1 for a group, $& for the match and $$ for a dollar sign.' : '';
+    if (controls.findMessage.textContent !== (message || hint)) controls.findMessage.textContent = message || hint;
+    controls.findCount.textContent = pending ? 'Searching…' : matches.length
+        ? (active + 1) + ' of ' + matches.length : query && !message ? 'No matches' : '';
     controls.findPrev.disabled = controls.findNext.disabled = !matches.length;
     controls.replaceOne.disabled = !editing.canEdit || active < 0 || matches[active].readOnly;
     controls.replaceAll.disabled = !editing.canEdit || !matches.some(match => !match.readOnly);
 }
 
 export function dispatchSearch(action, scroll = true) {
+    if (action.query != null) {
+        action = { ...action, regex: controls.findRegex.checked, matchCase: controls.findMatchCase.checked, scroll };
+    }
     view.dispatch(view.state.tr.setMeta(searchKey, action));
     if (scroll) view.dom.querySelector('.find-active')?.scrollIntoView({ block: 'nearest' });
 }
@@ -200,9 +244,18 @@ export function replaceMatches(all) {
     const { matches, active } = searchKey.getState(view.state);
     const targets = all ? matches.filter(match => !match.readOnly) : [matches[active]];
     if (!targets.length || !targets[0] || targets[0].readOnly) return;
-    const value = controls.replaceText.value;
+    const template = controls.replaceText.value;
     const tr = view.state.tr;
-    for (const { from, to } of targets.slice().reverse()) {
+    let remaining = 1_000_000;
+    for (const target of targets.slice().reverse()) {
+        const { from, to } = target;
+        const value = target.captures ? expandReplacement(template, target, remaining) : template;
+        if (value === null || value.length > remaining) {
+            controls.findMessage.classList.add('error');
+            controls.findMessage.textContent = 'Replacement too large. Shorten it or replace fewer matches.';
+            return;
+        }
+        remaining -= value.length;
         if (tr.doc.textBetween(from, to) === value) continue;
         const marks = tr.doc.resolve(from).nodeAfter?.marks ?? [];
         tr.replaceWith(from, to, value ? schema.text(value, marks) : Fragment.empty);
@@ -212,7 +265,7 @@ export function replaceMatches(all) {
         return;
     }
     const from = all ? tr.selection.from : tr.mapping.map(targets[0].to, 1);
-    tr.setMeta(searchKey, { from });
+    tr.setMeta(searchKey, { from, scroll: true });
     view.dispatch(closeHistory(tr));
     view.dispatch(closeHistory(view.state.tr));
     view.dom.querySelector('.find-active')?.scrollIntoView({ block: 'nearest' });
@@ -223,9 +276,13 @@ export function bindSearch() {
         if (controls.findPanel.hidden) openFind();
         else closeFind();
     });
-    controls.findText.addEventListener('input', () => {
+    function refresh() {
         dispatchSearch({ query: controls.findText.value, from: view.state.selection.from });
-    });
+    }
+    controls.findText.addEventListener('input', refresh);
+    controls.findMatchCase.addEventListener('change', refresh);
+    controls.findRegex.addEventListener('change', refresh);
+    controls.replaceText.addEventListener('input', updateFindControls);
     controls.findPrev.addEventListener('click', () => dispatchSearch({ direction: -1 }));
     controls.findNext.addEventListener('click', () => dispatchSearch({ direction: 1 }));
     controls.replaceOne.addEventListener('click', () => replaceMatches(false));

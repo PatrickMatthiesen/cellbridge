@@ -6,8 +6,46 @@ namespace CellBridge.Client.Word;
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 [JsonNumberHandling(JsonNumberHandling.Strict)]
-internal sealed record WordReferenceEdit([property: JsonRequired] string Kind, [property: JsonRequired] int Source, string? Text = null,
-    int? Target = null, int? Page = null, string? Prefix = null, WordContentsEntry[]? Entries = null);
+internal sealed record WordReferenceEdit
+{
+    [Flags]
+    internal enum Fields { Text = 1, Target = 2, Page = 4, Prefix = 8, Entries = 16, Offset = 32, NoteId = 64 }
+
+    private Fields _provided;
+
+    [JsonConstructor]
+    public WordReferenceEdit()
+    {
+    }
+
+    internal WordReferenceEdit(string Kind, int Source, string? Text = null, int? Target = null, int? Page = null,
+        string? Prefix = null, WordContentsEntry[]? Entries = null, int? Offset = null, int? NoteId = null)
+    {
+        this.Kind = Kind;
+        this.Source = Source;
+        if (Text is not null) this.Text = Text;
+        if (Target is not null) this.Target = Target;
+        if (Page is not null) this.Page = Page;
+        if (Prefix is not null) this.Prefix = Prefix;
+        if (Entries is not null) this.Entries = Entries;
+        if (Offset is not null) this.Offset = Offset;
+        if (NoteId is not null) this.NoteId = NoteId;
+    }
+
+    [JsonRequired]
+    public string Kind { get; init; } = null!;
+    [JsonRequired]
+    public int Source { get; init; }
+    public string? Text { get; init { field = value; _provided |= Fields.Text; } }
+    public int? Target { get; init { field = value; _provided |= Fields.Target; } }
+    public int? Page { get; init { field = value; _provided |= Fields.Page; } }
+    public string? Prefix { get; init { field = value; _provided |= Fields.Prefix; } }
+    public WordContentsEntry[]? Entries { get; init { field = value; _provided |= Fields.Entries; } }
+    public int? Offset { get; init { field = value; _provided |= Fields.Offset; } }
+    public int? NoteId { get; init { field = value; _provided |= Fields.NoteId; } }
+
+    internal bool HasOnly(Fields allowed) => (_provided & ~allowed) == 0;
+}
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 [JsonNumberHandling(JsonNumberHandling.Strict)]
 internal sealed record WordContentsEntry([property: JsonRequired] int Target, [property: JsonRequired] string Text,
@@ -18,12 +56,13 @@ internal static partial class WordEditingPackage
     internal static MemoryStream EditReference(Stream input, WordReferenceEdit edit)
     {
         ReferenceValidation? validation = null;
-        var output = WithProjectionDocument(input, document => document.EditReference(edit, out validation));
+        var layout = NoteKindForEdit(edit?.Kind) is null ? LayoutMode.None : LayoutMode.NoteEdit;
+        var output = WithProjectionDocument(input, document => document.EditReference(edit, out validation), layout);
         if (validation is not { } expected)
             return output;
         try
         {
-            WithProjectionDocument(output, document => document.ValidateReferenceEdit(expected), projectSavedPackage: true);
+            WithProjectionDocument(output, document => document.ValidateReferenceEdit(expected), layout, projectSavedPackage: true);
             output.Position = 0;
             return output;
         }
@@ -34,7 +73,7 @@ internal static partial class WordEditingPackage
         }
     }
 
-    private sealed record ReferenceValidation(int BlockCount, Dictionary<int, WordReferenceLayout> Layouts);
+    private sealed record ReferenceValidation(int BlockCount, Dictionary<int, WordReferenceLayout> Layouts, NoteValidation? Note = null);
 
     private sealed partial class Document
     {
@@ -220,13 +259,20 @@ internal static partial class WordEditingPackage
             text is { Length: <= MaxReferenceText } && (allowBlank || !string.IsNullOrWhiteSpace(text)) &&
             !text.Any(character => character < ' ' || character is '\u0085' or '\u2028' or '\u2029') && IsXmlText(text);
 
-        internal MemoryStream EditReference(WordReferenceEdit edit, out ReferenceValidation? validation)
+        internal MemoryStream EditReference(WordReferenceEdit? edit, out ReferenceValidation? validation)
         {
             validation = null;
             if (_locked)
                 throw new InvalidDataException("Open this protected or signed document in Word to edit it.");
             if (_trackChanges)
                 throw new InvalidDataException("Use suggestions when Word Track Changes is on.");
+            if (edit is not null && NoteKindForEdit(edit.Kind) is { } noteKind)
+            {
+                var output = EditNote(edit, noteKind, out var note);
+                if (note is not null)
+                    validation = new(_blocks.Length, [], note);
+                return output;
+            }
             if (edit is null || edit.Page <= 0 ||
                 edit.Text is not null && !IsReferenceText(edit.Text, allowBlank: true) ||
                 edit.Prefix is not null && !IsReferenceText(edit.Prefix, allowBlank: true))
@@ -237,11 +283,12 @@ internal static partial class WordEditingPackage
             var blockCount = _blocks.Length;
             var changed = edit.Kind switch
             {
-                "editEntry" when edit.Entries is null && edit.Prefix is null && edit.Target is { } target &&
+                "editEntry" when edit.HasOnly(WordReferenceEdit.Fields.Text | WordReferenceEdit.Fields.Target | WordReferenceEdit.Fields.Page) &&
+                    edit.Target is { } target &&
                     IsReferenceText(edit.Text) => EditContentsRow(edit.Source, target, edit.Text!, edit.Page, index, expected),
-                "editCaption" when edit.Entries is null && edit.Target is null && edit.Page is null &&
+                "editCaption" when edit.HasOnly(WordReferenceEdit.Fields.Text | WordReferenceEdit.Fields.Prefix) &&
                     edit.Text is not null => EditReferenceCaption(edit.Source, edit.Text, edit.Prefix, index, expected),
-                "setContents" when edit.Text is null && edit.Target is null && edit.Page is null && edit.Prefix is null &&
+                "setContents" when edit.HasOnly(WordReferenceEdit.Fields.Entries) &&
                     edit.Entries is { } entries => SetContents(edit.Source, entries, index, expected, out blockCount),
                 _ => throw new InvalidDataException(ReferenceTargetError)
             };
@@ -255,6 +302,9 @@ internal static partial class WordEditingPackage
         internal bool ValidateReferenceEdit(ReferenceValidation validation)
         {
             Project();
+            if (validation.Note is { } note)
+                return _blocks.Length == validation.BlockCount && ValidateNoteEdit(note) ? true :
+                    throw new InvalidDataException("The saved Word note could not be verified.");
             var actual = ReadEditableReferences().Layouts;
             if (_blocks.Length != validation.BlockCount ||
                 validation.Layouts.Any(pair => actual.GetValueOrDefault(pair.Key) != pair.Value))

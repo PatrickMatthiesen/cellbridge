@@ -197,19 +197,34 @@ the reopened file before reapplying edits.
   Open **Paragraph settings** under **Line spacing** for indents, spacing
   before and after paragraphs and exact, minimum or multiple line heights.
   In **Editing**, press Ctrl+Enter or Command+Enter for a page break. Use
-  **Page setup** to change paper size, orientation, margins, header and
-  footer distances, first-page settings and footer numbering. Double-click
+  **Page setup** to change paper size, orientation, margins, columns, header
+  and footer distances, first-page settings and footer numbering. Choose
+  one, two or three equal columns and set the gap in points. On pages with
+  multiple columns the browser keeps tables together. Double-click
   a supported header or footer to edit its text in place. The editor keeps
-  supported page number fields. Use desktop Word for multiple sections
-  and more complex headers.
+  supported page number fields. Use desktop Word for documents with
+  multiple sections, unequal columns or complex headers.
+
+  Place the cursor in body text and choose **Insert footnote or endnote**.
+  Ctrl+Alt+F inserts a footnote and Ctrl+Alt+D inserts an endnote. Type
+  one line of up to 1,024 characters and press Enter to save or Escape to
+  cancel. Click an editable number or its note to change or delete it.
+  The browser shows notes under the paragraph so you can edit them in
+  place. The DOCX stores native footnotes and endnotes. Simple markers
+  follow edits to the surrounding text. Use separate paragraphs for
+  notes, web links and comments. Complex imported notes can be read-only.
 
   Select text and use the link shortcut to add or edit a web link.
   **Format painter** copies character formatting from the cursor or the
   start of the selection. Select other text to apply it. The toolbar also
   offers **Subscript** and **Superscript**.
 
-  Use the list buttons for bullets or numbering. Choose **Find** to replace
-  text. Choose **Suggesting** to type, paste or delete text across consecutive
+  Use the list buttons for bullets or numbering. In **Find and replace**,
+  choose **Match case** or **Regular expression** to narrow a search.
+  For example, find `Part (\d+)` and replace it with `Section $1` to keep
+  each number. Regex search works within individual paragraphs and needs
+  a browser that allows workers from Blob URLs.
+  Choose **Suggesting** to type, paste or delete text across consecutive
   editable paragraphs. You can also split a paragraph or join two paragraphs.
   Press Ctrl+Enter or Command+Enter to submit the tracked change. Press Escape
   to cancel the draft. In **Review**, use **Previous change** and **Next change**
@@ -223,11 +238,12 @@ the reopened file before reapplying edits.
   to read without editing.
 
   In **Editing**, put the cursor in an editable paragraph and choose
-  **Insert table** or **Insert picture**. A table or a PNG or JPEG splits
-  the paragraph at the cursor. With a selection, the object goes after the
-  selected block. Choose the table size on the grid or enter the row and
-  column counts. Select a table
-  paragraph to edit its text inline. On supported paragraphs, select text to
+  **Insert table** or **Insert picture**. You can also paste one PNG or
+  JPEG from the clipboard or drag a file onto the text. A table or picture
+  splits the paragraph at the insertion point. With a selection, the
+  toolbar inserts the object after the selected block. Choose the table
+  size on the grid or enter the row and column counts. Select a paragraph
+  in a table to edit its text inline. On supported paragraphs, select text to
   apply bold, italic, underline or strikethrough. Enter or **Apply** saves
   the edit. Shift+Enter adds a line. Escape cancels. Tab and Shift+Tab apply changes before moving to
   the next or previous editable cell. The up and down arrows move through
@@ -306,8 +322,8 @@ the reopened file before reapplying edits.
   Use **Paste values** for results only or **Paste formatting** for styles
   only. **Transpose** swaps the copied rows and columns, carries formatting
   and shifts formula references from each source cell. **Paste text** keeps
-  destination formatting. Text inputs keep the
-  browser's native context menu. Use the link shortcut to edit an HTTP
+  destination formatting. Text inputs keep the browser's native context
+  menu. Use the link shortcut to edit an HTTP
   or HTTPS link on a populated cell or link to a cell on a visible sheet.
   Press Shift+F2 to add a plain-text note to a cell. Notes save in the
   workbook. Supported imported notes are read-only.
@@ -315,19 +331,21 @@ the reopened file before reapplying edits.
   Select a range with headers and choose **Filter view**, or press Alt+Down
   on a filter arrow. **Only my view** filters one column in this tab.
   **Save in workbook** saves value choices on supported worksheet ranges
-  in the XLSX file. Choose values on another column to narrow the result.
+  in the XLSX file. Choose text, numbers, booleans or blanks. Use **Only
+  my view** for formulas and dates. Filter another column to narrow the result.
   Use **Worksheet view** to clear saved filters or remove the arrows.
 
   Open **Worksheet view** and choose **Print** or press Ctrl+P or Command+P.
   Preview the active worksheet or the selection, including cells outside
-  the screen. Choose orientation and scaling before printing.
+  the screen. Choose orientation and scaling before printing. For more
+  than 20,000 cells or 200 pages, select a smaller range.
 
   Use the heading menu to enter an exact size, fit contents, hide rows or
   columns or show them again. Drag or double-click a divider while typing
   to resize without leaving the cell. AutoFit includes your draft. The
   size saves with the edit and you can undo it separately. If a number
-  displays as `###`, double-click
-  the right edge of its column heading. Open **Worksheet view** to toggle
+  displays as `###`, double-click the right edge of its column heading.
+  Open **Worksheet view** to toggle
   gridlines or freeze the rows above and columns left of the current cell.
   Use **+** to add a sheet, double-click a tab to rename it or open the
   worksheet menu to move, duplicate or delete a supported sheet.

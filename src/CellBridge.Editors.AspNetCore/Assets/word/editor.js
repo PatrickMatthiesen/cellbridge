@@ -14,6 +14,7 @@ import { nativeProtectedSelection } from './document/selection.js';
 import { model } from './document/sources.js';
 import { paragraphEdit } from './document/transactions.js';
 import { openTableAtEdge } from './objects/editor.js';
+import { bindPictureTransfers } from './objects/picture-transfer.js';
 import { updateDocumentDetails } from './outline.js';
 import { submitSuggestion } from './review/comments.js';
 import { updateReviewControls } from './review/controls.js';
@@ -42,10 +43,15 @@ export function mountEditor(doc) {
         insertParagraph: enterParagraph, insertLineBreak,
         deleteContentBackward: joinBackward, deleteContentForward: joinForward,
     };
+    const startOfDocument = documentEdge(true);
     const shortcuts = keymap({
         Enter: enterParagraph,
         'Shift-Enter': insertLineBreak,
-        'Mod-Home': documentEdge(true),
+        // On focus ProseMirror treats a browser jump to position one as an accidental reset.
+        // Record an explicit Home on the first line. Leave wrapped lines to the browser.
+        Home: (state, dispatch, editor) => state.selection.$cursor?.index(0) === 0 &&
+            editor.endOfTextblock('up') && startOfDocument(state, dispatch),
+        'Mod-Home': startOfDocument,
         'Mod-End': documentEdge(false),
         Backspace: joinBackward,
         Delete: joinForward,
@@ -119,7 +125,6 @@ export function mountEditor(doc) {
         handleDOMEvents: {
             // ProseMirror cannot represent text positions inside a protected block.
             copy: () => Boolean(nativeProtectedSelection()),
-            drop: (_, event) => { event.preventDefault(); return true; },
             beforeinput(editor, event) {
                 if (event.inputType === 'historyUndo' || event.inputType === 'historyRedo') {
                     event.preventDefault();
@@ -165,4 +170,5 @@ export function mountEditor(doc) {
             if (searchKey.getState(state).query || transaction.getMeta(searchKey)) updateFindControls();
         },
     });
+    bindPictureTransfers();
 }

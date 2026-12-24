@@ -14,6 +14,7 @@ internal static partial class Scenarios
     private const string WordInnerNeighbor = "Inner cell unchanged";
     private const string WordInnerDiscarded = "Discard this cell draft";
     private const string WordBelowTable = "Notes below the table";
+    private const string WordFootnote = "Check the latest figures.";
 
     internal static byte[] CreateAdvancedWord()
     {
@@ -165,7 +166,26 @@ internal static partial class Scenarios
         await CheckOuterRowAsync();
 
         await CheckNestedDividerAsync();
+        await editor.GetByText(WordBelowTable, new() { Exact = true }).ClickAsync();
+        await page.Keyboard.PressAsync("ControlOrMeta+End");
+        await ChooseMenuActionAsync(page, page.Locator("#word-note"), "Insert footnote");
+        await page.Locator("#word-note-text").FillAsync(WordFootnote);
+        await SaveAsync(page, () => page.Locator("#word-note-apply").ClickAsync());
+
+        // Replacing a different number of characters must move the native marker with the text.
+        await page.Locator("#find-toggle").ClickAsync();
+        await page.Locator("#find-regex").CheckAsync();
+        await page.Locator("#find-match-case").CheckAsync();
+        await page.Locator("#find-text").FillAsync("^(Notes) below");
+        await page.Locator("#replace-text").FillAsync("Updated $1 below");
+        await SaveAsync(page, async () =>
+        {
+            await page.Locator("#replace-all").ClickAsync();
+            await page.Locator("#find-close").ClickAsync();
+            await page.Keyboard.PressAsync("ControlOrMeta+s");
+        });
         await ReloadAsync(page);
+        await Expect(editor.Locator(".word-footnote")).ToContainTextAsync(WordFootnote);
         await Expect(innerRows).ToHaveCountAsync(1);
         await Expect(firstInnerCell).ToHaveCSSAsync("padding-right", "11px");
         await Expect(target).ToHaveTextAsync(WordInnerEdited);
@@ -225,8 +245,13 @@ internal static partial class Scenarios
         var body = document.MainDocumentPart?.Document?.Body
             ?? throw new InvalidDataException("The DOCX has no document body.");
         var outerTable = body.Elements<Table>().Single();
-        if (outerTable.NextSibling<Paragraph>()?.InnerText != WordBelowTable)
+        var paragraph = outerTable.NextSibling<Paragraph>();
+        if (paragraph?.InnerText != "Updated " + WordBelowTable)
             throw new InvalidDataException("The DOCX did not preserve the new paragraph after the table.");
+        if (paragraph.Elements<Run>().Last().GetFirstChild<FootnoteReference>()?.Id?.Value is not { } id ||
+            document.MainDocumentPart.FootnotesPart?.Footnotes?.Elements<Footnote>()
+                .SingleOrDefault(note => note.Id?.Value == id)?.InnerText.Trim() != WordFootnote)
+            throw new InvalidDataException("The exported note or its marker moved away from the edited text.");
         var outerCell = outerTable.Elements<TableRow>().Single().Elements<TableCell>().Single();
         var outerBlocks = outerCell.ChildElements.Where(child => child is Paragraph or Table).ToArray();
         if (outerBlocks is not [Paragraph before, Table innerTable, Paragraph after] ||

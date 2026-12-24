@@ -13,7 +13,7 @@ import {
 } from './page-fields.js';
 import { objectChanged, objectValues } from './values.js';
 
-export function openPageSetup(anchor = pageSetup.button, story) {
+export function openPageSetup(anchor = pageSetup.button, focusField) {
     if (!editing.canEdit || writeBlocked() || drafts.object || paragraphDialog.open || view.composing || !pageSetupAvailable()) return;
     const page = model.revision.layout.page;
     for (const field of pageFields) pageInputs[field].value = page[field];
@@ -22,18 +22,19 @@ export function openPageSetup(anchor = pageSetup.button, story) {
         if (input.type === 'checkbox') input.checked = page[field] === true;
         else input.value = page[field] ?? '';
     }
-    pageSetup.fields.toggleAttribute('data-stories-only', Boolean(story));
+    const storiesOnly = Boolean(focusField && focusField !== pageOptions.columns);
+    pageSetup.fields.toggleAttribute('data-stories-only', storiesOnly);
     updatePageFields();
     drafts.object = { kind: 'pageSetup', trigger: pageSetup.button, initial: objectValues('pageSetup') };
     objects.pictureFields.hidden = authoring.tableFields.hidden = authoring.palette.hidden = authoring.uploadFields.hidden = true;
-    objects.title.textContent = story ? 'Header and footer' : 'Page setup';
+    objects.title.textContent = storiesOnly ? 'Header and footer' : 'Page setup';
     objects.error.textContent = objects.status.textContent = '';
     pageSetup.fields.hidden = false;
     pageSetup.button.setAttribute('aria-expanded', 'true');
     updateReviewControls();
     updateObjectControls();
     openObjectPanel(anchor);
-    (story ?? pageSetup.size).focus();
+    (focusField ?? pageSetup.size).focus();
 }
 
 export function bindPageSetup() {

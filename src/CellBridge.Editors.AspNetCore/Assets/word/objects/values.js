@@ -13,7 +13,8 @@ export function objectValues(kind) {
         if (story) return { ...drafts.object.initial, [story.field]: story.input.value };
         const page = Object.fromEntries(pageFields.map(field => [field, pageInputs[field].valueAsNumber]));
         for (const [field, input] of Object.entries(pageOptions)) {
-            if (!input.disabled) page[field] = input.type === 'number' ? input.valueAsNumber
+            if (!input.disabled) page[field] = field === 'columns' ? Number(input.value)
+                : input.type === 'number' ? input.valueAsNumber
                 : input.type === 'checkbox' ? input.checked : input.value;
         }
         return page;

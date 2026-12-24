@@ -53,8 +53,16 @@ export function pictureDOM(picture) {
     }];
 }
 
+function columnCount(page) {
+    return page?.columns === 2 || page?.columns === 3 ? page.columns : 1;
+}
+
 export function setPageSize(page) {
     const root = document.documentElement.style;
+    const columns = columnCount(page);
+    document.documentElement.classList.toggle('word-multicolumn', columns > 1);
+    if (columns > 1) root.setProperty('--page-columns', String(columns));
+    else root.removeProperty('--page-columns');
     // Reserve a line for a visible story outside a narrow margin. Leave room
     // for body text even when both distances approach 40% of a small page.
     function storySpace(lines, firstLines, distance) {
@@ -64,6 +72,7 @@ export function setPageSize(page) {
     for (const [name, value] of Object.entries({
         width: page?.width, height: page?.height, top: page?.top, bottom: page?.bottom,
         left: page?.left, right: page?.right, header: page?.headerDistance, footer: page?.footerDistance,
+        'column-gap': columns > 1 ? Math.max(0, Math.min(144, page.columnGap ?? 36)) : null,
         'header-space': storySpace(page?.header, page?.firstHeader, page?.headerDistance),
         'footer-space': storySpace(page?.footer, page?.firstFooter, page?.footerDistance),
     })) {
@@ -84,7 +93,7 @@ const tableSplits = new WeakMap();
 const tableFurniture = '.word-table-gap, .word-repeated-header';
 const rootGeometryProperties = ['zoom', '--zoom', '--page-width', '--page-height', '--page-top',
     '--page-bottom', '--page-left', '--page-right', '--page-header', '--page-footer',
-    '--page-header-space', '--page-footer-space'];
+    '--page-header-space', '--page-footer-space', '--page-columns', '--page-column-gap'];
 
 export function paragraphBreakBefore({ settings, layout }) {
     return settings?.pageBreakBefore ?? (layout?.paragraph?.inherited ?? layout?.paragraph)?.breakBefore ?? false;
@@ -334,7 +343,18 @@ function measureTable(table, block, offset, zoom, bodyHeight, candidates, unsafe
     return groups;
 }
 
-function measureBlocks(root, eachBlock, zoom, bodyHeight, textHeights, unsafe) {
+function pageGeometry(root, page) {
+    const style = getComputedStyle(root);
+    return {
+        height: (page?.height ?? 792) * pointsToPixels,
+        top: parseFloat(style.paddingTop) || 0,
+        bottom: parseFloat(style.paddingBottom) || 0,
+        columns: columnCount(page),
+    };
+}
+
+function measureBlocks(root, eachBlock, zoom, { height, top, bottom, columns }, textHeights, unsafe) {
+    const bodyHeight = height - top - bottom;
     const { top: origin, width } = root.getBoundingClientRect();
     const blocks = [];
     const tables = [];
@@ -356,6 +376,12 @@ function measureBlocks(root, eachBlock, zoom, bodyHeight, textHeights, unsafe) {
         if (table || !node.isTextblock && !block.marker) textOnly = false;
         if (table?.classList.contains('word-table')) {
             tables.push(table);
+            // Row spacers span the width of a table, so they cannot separate
+            // column sets. Keep tables intact and clear any old row spacers.
+            if (columns > 1) {
+                blocks.push(block);
+                return;
+            }
             const groups = () => measureTable(table, block, origin, zoom, bodyHeight, candidates, unsafe);
             // Defer row reads for intact tables until we know how much page space
             // remains. Remeasure existing breaks and split rows in natural flow.
@@ -452,13 +478,10 @@ export function contentsPageNumbers(view, page, targets, existing, proposed, hea
     for (const el of root.querySelectorAll('[id]')) el.removeAttribute('id');
     document.body.append(paper);
     try {
-        const style = getComputedStyle(root);
-        const height = (page?.height ?? 792) * pointsToPixels;
-        const top = parseFloat(style.paddingTop) || 0;
-        const bottom = parseFloat(style.paddingBottom) || 0;
+        const geometry = pageGeometry(root, page);
         const eachBlock = callback => rows.forEach(({ node, dom }, index) => callback(node, index, dom));
-        const measured = measureBlocks(root, eachBlock, 1, height - top - bottom, new WeakMap(), new Set());
-        const { gaps, splits } = paginate(measured.blocks, height, top, bottom);
+        const measured = measureBlocks(root, eachBlock, 1, geometry, new WeakMap(), new Set());
+        const { gaps, splits } = paginate(measured.blocks, geometry);
         const breaks = new Map();
         const advance = (index, count) => breaks.set(index, (breaks.get(index) ?? 0) + count);
         for (const gap of gaps) advance(gap.block.pos, 1);
@@ -539,7 +562,10 @@ function planMergedRows(block, available, height, margins, headerBudget, continu
     return { cuts, rows, extra, headerBudget };
 }
 
-function paginate(blocks, height, top, bottom) {
+function paginate(blocks, { height, top, bottom, columns }) {
+    // Measure the flow as one long column. The browser balances each page
+    // between its spanning gaps, so only page boundaries need decorations.
+    if (columns > 1) height += (columns - 1) * Math.max(0, height - top - bottom);
     const pages = [];
     const gaps = [];
     const splits = [];
@@ -978,6 +1004,28 @@ export function retainTableBreaks(oldTable, newTable) {
     }
 }
 
+function positionColumnGaps(editor, pages, gaps, zoom, { height, top, bottom }) {
+    const bounds = editor.dom.getBoundingClientRect();
+    const sizes = [];
+    let start = 0, contentTop = top;
+    // Read every balanced segment before resizing any spanner. An indivisible
+    // block can extend the page, just as in the single-column layout.
+    for (const [index, page] of pages.entries()) {
+        const gap = gaps[index] && editor.nodeDOM(gaps[index].block.pos).previousElementSibling;
+        const rect = gap?.getBoundingClientRect();
+        const end = rect ? (rect.top - bounds.top) / zoom : bounds.height / zoom - bottom;
+        const content = end - contentTop;
+        page.start = start;
+        page.height = Math.max(height, top + content + bottom);
+        if (gap) {
+            sizes.push([gap, page.height - content + pageGutter]);
+            contentTop = (rect.bottom - bounds.top) / zoom;
+            start += page.height + pageGutter;
+        }
+    }
+    for (const [gap, size] of sizes) setPixels(gap.style, 'height', size);
+}
+
 function positionGaps(editor, gaps, zoom, previous) {
     if (!gaps.length) return;
     // A wrap on the last page often leaves every earlier break untouched. The
@@ -1064,7 +1112,7 @@ export function pagePlugin(currentPage) {
                 if (delta && (!textFlow || !height || !previous)) return;
                 return { block, height, delta };
             }
-            function applyPagination({ gaps, splits }, tables, zoom) {
+            function applyPagination({ pages, gaps, splits }, tables, zoom, geometry) {
                 const blockGaps = new Map();
                 const requested = new Map();
                 const splitRows = new Map();
@@ -1092,6 +1140,10 @@ export function pagePlugin(currentPage) {
                     updateTableSplits(table, splitRows.get(table));
                 }
                 hasTableFurniture = requested.size > 0 || splitRows.size > 0;
+                if (geometry.columns > 1) {
+                    positionColumnGaps(editor, pages, gaps, zoom, geometry);
+                    return new Set();
+                }
                 const positioned = positionGaps(editor, gaps, zoom, textFlow?.gaps);
                 if (textFlow) textFlow.gaps = positioned;
                 return positionTableSplits(splitRows.keys(), zoom);
@@ -1100,8 +1152,9 @@ export function pagePlugin(currentPage) {
                 frame = null;
                 if (editor.composing || print.matches) return;
                 const page = currentPage();
+                const columns = columnCount(page);
                 const pageChanged = page !== previousPage;
-                const reuse = !needsLayout && !pageChanged && edited && measureEdit();
+                const reuse = columns === 1 && !needsLayout && !pageChanged && edited && measureEdit();
                 if (reuse?.delta === 0) {
                     edited = false;
                     return;
@@ -1112,18 +1165,15 @@ export function pagePlugin(currentPage) {
                 needsLayout = false;
                 const caret = keepCaret ? editor.coordsAtPos(selection.head) : null;
                 previousPage = page;
-                const height = (page?.height ?? 792) * pointsToPixels;
                 let pages, width;
                 let unsafe = new Set();
                 for (let attempt = 0; attempt < 3; attempt++) {
                     const { positions } = plugin.getState(editor.state);
-                    const measuring = !reuse && (positions.length || hasTableFurniture);
+                    const measuring = !reuse && (columns > 1 || positions.length || hasTableFurniture);
                     if (measuring) paper.classList.add('word-measuring');
-                    const style = getComputedStyle(editor.dom);
+                    const geometry = pageGeometry(editor.dom, page);
                     const zoom = currentZoom();
                     previousZoom = zoom;
-                    const top = parseFloat(style.paddingTop) || 0;
-                    const bottom = parseFloat(style.paddingBottom) || 0;
                     let measured;
                     if (reuse) {
                         measured = textFlow;
@@ -1131,17 +1181,17 @@ export function pagePlugin(currentPage) {
                         shiftTextBlocks(measured.blocks, editor.state.doc, editedPos, reuse.delta / zoom);
                     } else {
                         const eachBlock = callback => editor.state.doc.forEach((node, pos) => callback(node, pos, editor.nodeDOM(pos)));
-                        measured = measureBlocks(editor.dom, eachBlock, zoom, height - top - bottom, textHeights, unsafe);
-                        textFlow = measured.textOnly ? measured : null;
+                        measured = measureBlocks(editor.dom, eachBlock, zoom, geometry, textHeights, unsafe);
+                        textFlow = columns === 1 && measured.textOnly ? measured : null;
                     }
                     // paginate consumes its stack. Keep the natural paragraph bounds for the next edit.
-                    const layout = paginate(textFlow ? measured.blocks.slice() : measured.blocks, height, top, bottom);
+                    const layout = paginate(textFlow ? measured.blocks.slice() : measured.blocks, geometry);
                     if (measuring) paper.classList.remove('word-measuring');
                     pages = layout.pages;
                     width = measured.width;
                     for (const split of layout.splits) measured.candidates.delete(split.row);
                     for (const row of measured.candidates) row.classList.remove('word-split-row');
-                    const failed = applyPagination(layout, measured.tables, zoom);
+                    const failed = applyPagination(layout, measured.tables, zoom, geometry);
                     if (!failed.size) break;
                     // Some browsers redistribute merged row heights. Retry without
                     // failed merges, then without any merges. Recompute line cuts

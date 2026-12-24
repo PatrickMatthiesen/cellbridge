@@ -6,6 +6,7 @@ import { makeDocument } from './document/serialization.js';
 import { model } from './document/sources.js';
 import { mountEditor } from './editor.js';
 import { updateObjectRecovery } from './objects/controls.js';
+import { bindNotes } from './objects/notes.js';
 import { updateDocumentDetails } from './outline.js';
 import { updateReviewControls } from './review/controls.js';
 import { showPanel } from './review/panel.js';
@@ -34,6 +35,7 @@ export async function load() {
         if (model.reviewsBySource.size && !window.matchMedia('(max-width: 970px), (max-height: 420px)').matches) showPanel(true);
         updateReviewControls();
         mountEditor(model.baseline);
+        bindNotes();
         updateDocumentDetails();
         updateToolbar();
         updateFindControls();

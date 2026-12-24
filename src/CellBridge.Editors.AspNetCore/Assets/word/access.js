@@ -24,6 +24,10 @@ export function inlineDraft() {
     return drafts.review?.change.kind === 'suggest';
 }
 
+export function inlineReference() {
+    return drafts.object?.action === 'caption' || drafts.object?.action === 'note';
+}
+
 export function canSuggest() {
     return editing.mode === 'suggesting' && editing.canReview && !editing.reviewing && !sync.reconciling && !drafts.object && !writeBlocked() &&
         (!drafts.review || inlineDraft());
@@ -57,5 +61,5 @@ export function updateEditability() {
     // Keep body text editable while a panel holds a draft. Freeze it while
     // installing an object edit, which replaces the entire document.
     editing.canEdit = editing.allowEditing && editing.mode === 'editing' && !editing.reviewing && !sync.reconciling && !drafts.review &&
-        drafts.object?.kind !== 'text' && drafts.object?.action !== 'caption' && !drafts.object?.saving;
+        drafts.object?.kind !== 'text' && !inlineReference() && !drafts.object?.saving;
 }

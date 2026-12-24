@@ -700,6 +700,33 @@ test('Page setup opens above the page controls and preserves custom dimensions a
     assert.equal(button.disabled, true);
 });
 
+test('Page setup checks column width and saves only the requested layout changes', async t => {
+    const dimensions = { width: 360, height: 612, top: 72, right: 72, bottom: 72, left: 72 };
+    const page = { ...dimensions, columns: 1, columnGap: 36 };
+    const word = await openWord(t, { page, respond: ({ pageSetup }, revision) => ({
+        layout: { ...revision.layout, page: { ...revision.layout.page, ...pageSetup } },
+    }) });
+    const { byId, requests } = word;
+    word.click('word-page-setup');
+    const gap = byId('word-page-column-gap');
+    assert.ok(gap.readOnly);
+    word.input('word-page-columns', '3');
+    assert.equal(gap.readOnly, false);
+    word.input(gap.id, '60');
+    await word.submit();
+    assert.equal(requests.length, 0);
+    assert.equal(word.document.activeElement, gap);
+    word.input(gap.id, '18.5');
+    await word.submit();
+    assert.deepEqual(requests[0].pageSetup, { ...dimensions, columns: 3, columnGap: 18.5 });
+    word.click('word-page-setup');
+    assert.equal(byId('word-page-columns').value, '3');
+    assert.equal(gap.value, '18.5');
+    word.input('word-page-columns', '1');
+    await word.submit();
+    assert.deepEqual(requests[1].pageSetup, { ...dimensions, columns: 1 });
+});
+
 test('Page setup submits only changed header or footer text and preserves fields it cannot edit', async t => {
     const dimensions = { width: 612, height: 792, top: 72, right: 72, bottom: 72, left: 72 };
     const word = await openWord(t, { page: { ...dimensions, headerText: '', footerText: 'Confidential' },
@@ -1876,6 +1903,143 @@ async function waitForUpload(word) {
     for (let attempt = 0; attempt < 12 && word.byId('word-insert-picture').disabled; attempt++) await setImmediate();
 }
 
+function pictureTransfer({ editor, window }, type, data, target = editor) {
+    const event = new window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: 45, clientY: 87 });
+    event[type === 'paste' ? 'clipboardData' : 'dataTransfer'] = data;
+    assert.equal(target.dispatchEvent(event), false);
+}
+
+function pictureFile({ window }, data = uploadedPng, type = 'image/png') {
+    return new window.File([Buffer.from(data, 'base64')], 'image', { type });
+}
+
+async function finishPictureRead({ byId }) {
+    for (let attempt = 0; attempt < 12 && byId('object-edit-status').textContent === 'Loading picture…'; attempt++)
+        await setImmediate();
+    await setImmediate();
+}
+
+test('picture paste saves pending text first, inserts at the caret and supports keyboard undo', async t => {
+    let saved;
+    const word = await openWord(t, { respond(body, revision) {
+        if (body.paragraphs) return { paragraphs: body.paragraphs, history: 'text' };
+        if (body.restore) return { ...saved, history: 'restored' };
+        saved = revision;
+        return { history: 'inserted', paragraphs: [paragraph(0, 'Hi'), paragraph(1, '', true), paragraph(2, 'First')],
+            layout: { blocks: [{}, { picture: originalPicture }, {}] } };
+    } });
+    const { editor, window, document, byId, requests } = word;
+    editor.focus();
+    pictureTransfer(word, 'paste', { getData: type => type === 'text/plain' ? 'Hi' : '' });
+    pictureTransfer(word, 'paste', { items: [{ kind: 'file', getAsFile: () => pictureFile(word) }],
+        getData: () => '<img src="https://invalid.test/image">' });
+    await finishPictureRead(word);
+    assert.equal(requests[0].paragraphs[0].runs.map(r => r.text).join(''), 'HiFirst');
+    assert.deepEqual(requests[1], { version: 'v2', token: 'token-2', history: 'text',
+        pictureInsert: { source: 0, offset: 2, data: uploadedPng, alt: '', width: 500, height: 250 } });
+    assert.equal(byId('object-dialog').open, false);
+    assert.equal(document.activeElement, editor);
+    assert.equal(document.getSelection().anchorNode.textContent, 'First');
+    assert.equal(document.getSelection().anchorOffset, 0);
+    editor.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true }));
+    await setImmediate();
+    assert.equal(requests[2].restore, 'inserted');
+    assert.match(editor.textContent, /^HiFirst/);
+    assert.equal(editor.querySelector('img'), null);
+});
+
+test('a failed text save stops picture paste and keeps the original recovery controls', async t => {
+    const word = await openWord(t, { respond: () => Response.json({ error: 'Conflict' }, { status: 409 }) });
+    await insertParagraph(word);
+    pictureTransfer(word, 'paste', { files: [pictureFile(word)] });
+    await finishPictureRead(word);
+    assert.equal(word.requests.length, 1);
+    assert.ok(word.requests[0].paragraphs);
+    assert.match(word.byId('notice-text').textContent, /Copy your edits/);
+    assert.equal(word.byId('copy-text').hidden, false);
+    assert.equal(word.byId('save-status').textContent, 'Reload required');
+});
+
+test('JPEG file drops use the pointer in body text even when a table cell had focus', async t => {
+    const word = await openWord(t);
+    const { editor, document, window, requests } = word;
+    word.selectCell(0, 0);
+    const last = editor.lastElementChild;
+    const text = document.createTreeWalker(last, window.NodeFilter.SHOW_TEXT).nextNode();
+    document.elementFromPoint = () => last;
+    document.caretPositionFromPoint = (x, y) => x === 45 && y === 87 ? { offsetNode: text, offset: 3 } : null;
+    const transfer = { types: ['Files'] };
+    pictureTransfer(word, 'dragover', transfer, last);
+    assert.equal(transfer.dropEffect, 'copy');
+    const data = '/9j/2Q==';
+    pictureTransfer(word, 'drop', { files: [pictureFile(word, data, 'image/jpeg')] }, last);
+    await finishPictureRead(word);
+    assert.deepEqual(requests[0].pictureInsert, { source: 2, offset: 3, data, alt: '', width: 500, height: 250 });
+});
+
+test('picture transfers reject unsafe targets, HTML-only images, unsupported files and review modes', async t => {
+    const word = await openWord(t, { decodeImage(image) { image.naturalWidth = 8193; image.onload(); } });
+    const { editor, document, window, byId, requests } = word;
+    const file = pictureFile(word);
+    const notice = byId('notice-text');
+    editor.focus();
+    const before = editor.textContent;
+    pictureTransfer(word, 'paste', { getData: type => type === 'text/html' ? '<p><img src="https://invalid.test/"></p>' : '' });
+    assert.match(notice.textContent, /Copy the picture itself/);
+    pictureTransfer(word, 'drop', { files: [file] }, editor.querySelector('td'));
+    assert.match(notice.textContent, /editable body text/);
+    document.elementFromPoint = () => null;
+    pictureTransfer(word, 'drop', { files: [file] });
+    pictureTransfer(word, 'drop', { types: ['text/uri-list'] });
+    pictureTransfer(word, 'paste', { files: [file, file] });
+    assert.match(notice.textContent, /one PNG or JPEG/);
+    pictureTransfer(word, 'paste', { files: [new window.File([new Uint8Array(1500000)], 'large.png')] });
+    assert.match(notice.textContent, /1.4 MiB/);
+    pictureTransfer(word, 'paste', { files: [new window.File(['<svg/>'], 'fake.png', { type: 'image/png' })] });
+    await finishPictureRead(word);
+    assert.match(notice.textContent, /PNG or JPEG/);
+    pictureTransfer(word, 'paste', { files: [file] });
+    await finishPictureRead(word);
+    assert.match(notice.textContent, /8,192 pixels/);
+    for (const mode of ['suggesting', 'viewing']) {
+        word.input('review-mode', mode, 'change');
+        pictureTransfer(word, 'paste', { files: [file] });
+        assert.match(notice.textContent, /Editing mode/);
+    }
+    assert.equal(editor.textContent, before);
+    assert.equal(editor.querySelector('img'), null);
+    assert.deepEqual(requests, []);
+});
+
+test('a clipboard bitmap accompanying a table leaves table text paste in the cell editor', async t => {
+    const word = await openRichTable(t);
+    const files = [pictureFile(word)];
+    pictureTransfer(word, 'paste', { files, getData: type => type === 'text/plain' ? 'Budget' :
+        '<table><tr><td>Budget</td></tr></table>' }, word.rich);
+    assert.equal(word.rich.textContent, 'Budget');
+    pictureTransfer(word, 'paste', { files }, word.rich);
+    assert.equal(word.rich.textContent, 'Budget');
+    assert.deepEqual(word.requests, []);
+});
+
+test('moving the caret during picture decoding cancels the paste without opening a draft', async t => {
+    let decode;
+    const word = await openWord(t, { decodeImage(image) { decode = image.onload; } });
+    const { editor, window, document, byId, requests } = word;
+    editor.focus();
+    pictureTransfer(word, 'paste', { files: [pictureFile(word)] });
+    for (let attempt = 0; attempt < 12 && !decode; attempt++) await setImmediate();
+    const text = document.createTreeWalker(editor.querySelector('p'), window.NodeFilter.SHOW_TEXT).nextNode();
+    document.getSelection().collapse(text, 3);
+    document.dispatchEvent(new window.Event('selectionchange'));
+    decode();
+    await setImmediate();
+    assert.deepEqual(requests, []);
+    assert.match(byId('notice-text').textContent, /insertion point changed/);
+    assert.equal(byId('object-dialog').open, false);
+    assert.equal(document.getSelection().anchorOffset, 3);
+});
+
 test('Insert picture opens the file chooser directly, cancels cleanly and inserts a fitted image', async t => {
     const word = await openWord(t, { respond({ pictureInsert }, revision) {
         if (!pictureInsert) return;
@@ -2713,4 +2877,279 @@ test('rich table flags never grant editing for a read-only document or a hyperli
         assert.equal(byId('word-cell-rich'), null);
         assert.equal(requests.length, 0);
     }
+});
+
+function noteDocument() {
+    return {
+        paragraphs: [paragraph(0, 'A😀B'), paragraph(1, 'Notes', true)],
+        layout: { blocks: [{ canInsertNote: true }, { footnotes: [
+            { kind: 'footnote', id: 7, number: 1, offset: 2, text: 'Source', canEdit: true },
+            { kind: 'endnote', id: 7, number: 1, offset: 3, text: 'Appendix', canEdit: true },
+        ] }] },
+    };
+}
+
+function noteKey({ window, document }, key, options) {
+    const event = new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+    document.activeElement.dispatchEvent(event);
+    return event.defaultPrevented;
+}
+
+test('Note menu and palette insert at UTF-16 carets without modifying body text or intercepting native undo', async t => {
+    const word = await openWord(t, { content: noteDocument() });
+    const { editor, byId, document, window, requests } = word;
+    editor.focus();
+    const body = editor.firstElementChild;
+    document.getSelection().collapse(body.querySelector('span').firstChild, 3);
+    document.dispatchEvent(new window.Event('selectionchange'));
+    const commands = wordCommands(word).items.filter(item => item.id === 'word-insert-footnote' || item.id === 'word-insert-endnote');
+    assert.deepEqual(Array.from(commands, c => c.label), ['Insert footnote', 'Insert endnote']);
+    word.click('word-note');
+    const choices = byId('word-note-menu').querySelectorAll('[role=menuitem]');
+    assert.deepEqual(Array.from(choices, button => button.getAttribute('aria-keyshortcuts')), ['Control+Alt+F', 'Control+Alt+D']);
+    choices[1].click();
+    const input = byId('word-note-text');
+    assert.equal(document.activeElement, input);
+    assert.ok(body.contains(input));
+    assert.equal(byId('word-note-delete').hidden, true);
+    assert.equal(byId('object-dialog').open, false);
+    assert.equal(byId('word-note').disabled, true);
+    assert.equal(noteKey(word, 'z', { ctrlKey: true }), false);
+    const undo = new window.InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'historyUndo' });
+    input.dispatchEvent(undo);
+    assert.equal(undo.defaultPrevented, false);
+    word.input(input.id, 'Draft');
+    noteKey(word, 'Escape');
+    assert.equal(input.closest('.ProseMirror'), null);
+    assert.equal(body.textContent, 'A😀B');
+    assert.deepEqual(requests, []);
+    commands[0].run();
+    word.input(input.id, 'Reference');
+    noteKey(word, 'Enter');
+    await setImmediate();
+    assert.deepEqual(requests[0]?.referenceEdit, { kind: 'insertFootnote', source: 0, offset: 3, text: 'Reference' });
+});
+
+test('Note shortcuts and single-line validation respect composition and the 1,024 UTF-16 limit', async t => {
+    const word = await openWord(t, { content: noteDocument() });
+    const { editor, byId, requests } = word;
+    editor.focus();
+    for (const key of ['f', 'd']) {
+        assert.equal(noteKey(word, key, { ctrlKey: true, altKey: true }), true);
+        assert.equal(byId('word-note-label').textContent, key === 'f' ? 'Footnote' : 'Endnote');
+        if (key === 'f') noteKey(word, 'Escape');
+    }
+    for (const text of [' ', 'a\tb', 'a\u2028b', '😀'.repeat(512) + 'x']) {
+        word.input('word-note-text', text);
+        noteKey(word, 'Enter');
+        assert.equal(byId('word-note-text').getAttribute('aria-invalid'), 'true');
+        assert.equal(requests.length, 0);
+    }
+    const text = '😀'.repeat(512);
+    word.input('word-note-text', text);
+    noteKey(word, 'Enter', { isComposing: true });
+    assert.equal(requests.length, 0);
+    noteKey(word, 'Enter');
+    await setImmediate();
+    assert.deepEqual(requests[0]?.referenceEdit, { kind: 'insertEndnote', source: 0, offset: 0, text });
+});
+
+test('Note markers and text edit in place, distinguish equal IDs across kinds, delete and undo', async t => {
+    const word = await openWord(t, { content: noteDocument(), respond({ referenceEdit }) {
+        const updated = noteDocument();
+        const notes = updated.layout.blocks[1].footnotes;
+        if (referenceEdit?.kind === 'editEndnote') notes[1].text = referenceEdit.text;
+        if (referenceEdit?.kind === 'deleteFootnote') notes.shift();
+        return { ...updated, history: 'previous' };
+    } });
+    const { editor, document, byId, requests } = word;
+    const marker = editor.querySelector('sup[data-word-note="endnote"]');
+    assert.equal(marker.getAttribute('aria-label'), 'Endnote 1');
+    marker.focus();
+    noteKey(word, 'Enter');
+    const input = byId('word-note-text');
+    assert.equal(document.activeElement, input);
+    assert.ok(editor.querySelector('.word-footnote[data-word-note="endnote"]').contains(input));
+    assert.equal(input.value, 'Appendix');
+    word.input(input.id, 'Details');
+    assert.equal(byId('word-note-delete').disabled, true);
+    noteKey(word, 'Enter');
+    await setImmediate();
+    assert.deepEqual(requests[0]?.referenceEdit, { kind: 'editEndnote', source: 1, noteId: 7, text: 'Details' });
+    assert.equal(document.activeElement, editor.querySelector('.word-footnote[data-word-note="endnote"]'));
+    editor.querySelector('.word-footnote[data-word-note="footnote"]').click();
+    assert.equal(input.value, 'Source');
+    word.click('word-note-delete');
+    await setImmediate();
+    assert.deepEqual(requests[1]?.referenceEdit, { kind: 'deleteFootnote', source: 1, noteId: 7 });
+    assert.equal(editor.querySelectorAll('.word-footnote').length, 1);
+    word.click('undo');
+    await setImmediate();
+    assert.equal(requests[2]?.restore, 'previous');
+    assert.equal(editor.querySelectorAll('.word-footnote').length, 2);
+});
+
+test('Note edits flush typing and recheck remapped sources, note snapshots and permissions', async t => {
+    for (const change of ['moved', 'stale', 'readOnly']) {
+        const word = await openWord(t, { content: noteDocument(), respond({ paragraphs }, revision) {
+            if (!paragraphs) return;
+            const blocks = paragraphs.map(({ source }) => structuredClone(revision.layout.blocks[source] ?? {}));
+            if (change === 'stale') blocks[2].footnotes[0].text = 'Changed';
+            return { paragraphs: paragraphs.map((item, source) => ({ ...item, source })),
+                layout: { blocks }, canWrite: change !== 'readOnly' };
+        } });
+        await insertParagraph(word);
+        word.editor.querySelector('sup').click();
+        word.input('word-note-text', 'Updated');
+        noteKey(word, 'Enter');
+        await setImmediate();
+        assert.ok(word.requests[0]?.paragraphs);
+        if (change === 'moved') {
+            assert.deepEqual(word.requests[1], { token: 'token-2', version: 'v2',
+                referenceEdit: { kind: 'editFootnote', source: 2, noteId: 7, text: 'Updated' } });
+        } else {
+            assert.equal(word.requests.length, 1);
+            assert.equal(word.byId('word-note-text').readOnly, true);
+            assert.equal(word.byId('word-note-text').value, 'Updated');
+            assert.ok(word.editor.contains(word.byId('word-note-text')));
+            assert.match(word.byId('word-note-error').textContent, /no longer editable/);
+        }
+    }
+});
+
+test('Notes stay readable without editing permission and preserve a draft on lock and conflict', async t => {
+    for (const options of [{ canEdit: false }, { canWrite: false }, { trackChanges: true }]) {
+        const word = await openWord(t, { content: { ...noteDocument(), ...options } });
+        assert.equal(word.byId('word-note').disabled, true);
+        assert.equal(word.editor.querySelector('[data-word-note]'), null);
+        assert.match(word.editor.querySelector('.word-footnote').textContent, /Source/);
+    }
+    const word = await openWord(t, { content: noteDocument(),
+        respond: () => new Response(null, { status: word.requests.length === 1 ? 423 : 409 }) });
+    word.editor.querySelector('.word-footnote').click();
+    word.input('word-note-text', 'Draft note');
+    word.byId('word-note-text').blur();
+    await setImmediate();
+    assert.match(word.byId('word-note-error').textContent, /locked/);
+    noteKey(word, 'Enter');
+    await setImmediate();
+    assert.equal(word.byId('word-note-text').readOnly, true);
+    word.document.querySelector('.editor-recovery-action button').click();
+    const [local, original] = word.byId('editor-recovery').querySelectorAll('textarea');
+    assert.match(local.value, /Footnote 1\nDraft note/);
+    assert.match(original.value, /Footnote 1\nSource/);
+});
+
+test('Note insertion in a newly split paragraph waits for its saved source and capabilities', async t => {
+    for (const canInsertNote of [true, false]) {
+        const word = await openWord(t, { content: noteDocument(), respond({ paragraphs }, revision) {
+            if (!paragraphs) return;
+            const blocks = paragraphs.map(({ source }) => revision.layout.blocks[source] ?? { canInsertNote });
+            return { paragraphs: paragraphs.map((item, source) => ({ ...item, source })), layout: { blocks } };
+        } });
+        const { editor, byId, requests, document, window } = word;
+        editor.focus();
+        document.getSelection().collapse(editor.querySelector('span').firstChild, 1);
+        document.dispatchEvent(new window.Event('selectionchange'));
+        await insertParagraph(word);
+        assert.equal(byId('word-note').disabled, false);
+        noteKey(word, 'd', { ctrlKey: true, altKey: true });
+        assert.ok(editor.children[1].contains(byId('word-note-text')));
+        word.input('word-note-text', 'New note');
+        word.click('word-note-apply');
+        await setImmediate();
+        assert.equal(requests[0].paragraphs[1].source, null);
+        assert.equal(requests[0].paragraphs[1].runs.map(run => run.text).join(''), '😀B');
+        if (canInsertNote) {
+            assert.deepEqual(requests[1], { token: 'token-2', version: 'v2',
+                referenceEdit: { kind: 'insertEndnote', source: 1, offset: 0, text: 'New note' } });
+        } else {
+            assert.equal(requests.length, 1);
+            assert.equal(byId('word-note-text').value, 'New note');
+            assert.equal(byId('word-note-text').readOnly, true);
+            assert.match(byId('word-note-error').textContent, /no longer editable/);
+            word.click('word-note-cancel');
+            assert.equal(byId('word-note').disabled, true);
+        }
+    }
+});
+
+test('Note commands reject protected targets and unavailable notes without using a previous body caret', async t => {
+    const content = noteDocument();
+    content.layout.blocks[1].footnotes[0].canEdit = false;
+    const word = await openWord(t, { content });
+    const { editor, byId, requests } = word;
+    editor.focus();
+    const command = wordCommands(word).items.find(item => item.id === 'word-insert-footnote');
+    assert.equal(command.disabled, false);
+    editor.lastElementChild.focus();
+    assert.equal(byId('word-note').disabled, true);
+    command.run();
+    editor.querySelector('sup').click();
+    assert.equal(byId('word-note-edit').hidden, true);
+    editor.querySelector('sup[data-word-note="endnote"]').click();
+    word.click('word-note-delete');
+    await setImmediate();
+    assert.deepEqual(requests[0]?.referenceEdit, { kind: 'deleteEndnote', source: 1, noteId: 7 });
+});
+
+function editableNotes() {
+    const content = noteDocument();
+    content.paragraphs[1].readOnly = false;
+    content.paragraphs[1].noteAnchors = content.layout.blocks[1].footnotes.map(({ kind, id, offset }) => ({ kind, id, offset }));
+    content.layout.blocks[1].canInsertNote = true;
+    return content;
+}
+
+test('Note paragraphs reject unsupported link and comment drafts before accepting input', async t => {
+    const word = await openWord(t, { content: { ...editableNotes(), canReview: true } });
+    const { editor, document, window, byId, requests } = word;
+    editor.focus();
+    const select = block => {
+        document.getSelection().collapse(block.querySelector('span').firstChild, 1);
+        document.dispatchEvent(new window.Event('selectionchange'));
+    };
+    select(editor.lastElementChild);
+    assert.equal(byId('word-link').disabled, true);
+    word.click('add-comment');
+    assert.match(byId('notice-text').textContent, /comment.*without footnotes/);
+    assert.ok(byId('review-form').hidden);
+    select(editor.firstElementChild);
+    assert.equal(byId('word-link').disabled, false);
+    word.click('add-comment');
+    assert.equal(byId('review-form').hidden, false);
+    assert.deepEqual(requests, []);
+});
+
+test('A note on editable text survives a split, moves to the new source and retains its draft on conflict', async t => {
+    const word = await openWord(t, { content: editableNotes(), respond({ paragraphs }, revision) {
+        if (!paragraphs) return new Response(null, { status: 409 });
+        const blocks = paragraphs.map(paragraph => ({
+            canInsertNote: true,
+            footnotes: paragraph.noteAnchors?.map(anchor => ({
+                ...revision.layout.blocks[1].footnotes.find(note => note.kind === anchor.kind), ...anchor,
+            })),
+        }));
+        return { paragraphs: paragraphs.map((item, source) => ({ ...item, source })), layout: { blocks } };
+    } });
+    const { editor, document, window, byId, requests } = word;
+    editor.focus();
+    document.getSelection().collapse(editor.lastElementChild.querySelector('span').firstChild, 1);
+    document.dispatchEvent(new window.Event('selectionchange'));
+    await insertParagraph(word);
+    const marker = editor.lastElementChild.querySelector('sup[data-word-note="endnote"]');
+    marker.click();
+    const input = byId('word-note-text');
+    assert.equal(document.activeElement, input);
+    word.input(input.id, 'Moved note');
+    noteKey(word, 'Enter');
+    await setImmediate();
+    assert.equal(requests[0].paragraphs[2].noteAnchors[1].offset, 2);
+    assert.deepEqual(requests[1]?.referenceEdit, { kind: 'editEndnote', source: 2, noteId: 7, text: 'Moved note' });
+    assert.equal(input.readOnly, true);
+    assert.equal(input.value, 'Moved note');
+    assert.ok(editor.lastElementChild.contains(input));
+    noteKey(word, 'Escape');
+    assert.equal(input.closest('.ProseMirror'), null);
+    assert.match(editor.lastElementChild.textContent, /Appendix/);
 });

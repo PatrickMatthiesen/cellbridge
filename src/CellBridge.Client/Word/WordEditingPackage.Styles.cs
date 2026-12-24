@@ -28,7 +28,8 @@ internal static partial class WordEditingPackage
     private const int MaxStyleSpacingTwips = 31_680;
 
     internal static MemoryStream EditStyle(Stream input, WordStyleEdit edit) =>
-        WithProjectionDocument(input, document => document.EditStyle(edit));
+        WithProjectionDocument(input, document => document.EditStyle(edit),
+            edit?.Kind == "applyStyle" ? LayoutMode.Paragraph : LayoutMode.None);
 
     private static bool IsEditableStyleId(string? id) =>
         id is { Length: > 0 and <= 255 } && !string.IsNullOrWhiteSpace(id) && IsXmlText(id) &&

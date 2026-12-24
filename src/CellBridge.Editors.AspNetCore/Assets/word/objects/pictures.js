@@ -8,7 +8,7 @@ import { formatPainter } from '../toolbar/painter.js';
 import { updateObjectControls } from './controls.js';
 import { closeObjectEdit, openObjectEdit, submitDirectAuthoring } from './editor.js';
 import {
-    boundedPictureSize, formatDimension, pictureDimensions, pictureDragSize, pictureUploadLimit, readPictureData,
+    boundedPictureSize, formatDimension, pictureDragSize, readPictureFile,
     renderPicturePreview, resizePicture, updatePictureSize,
 } from './picture-fields.js';
 import { objectProjection, sameObjectLayout } from './target.js';
@@ -33,15 +33,9 @@ async function previewPicture() {
     }
     if (inserting) objects.status.textContent = 'Loading picture…';
     try {
-        if (file.size > pictureUploadLimit) throw new Error('Choose a picture under 1.4 MiB.');
-        const data = await readPictureData(file, read.signal);
+        const image = await readPictureFile(file, read.signal);
         if (!isCurrent()) return;
-        const type = data.startsWith('iVBORw0KGg') ? 'png' : data.startsWith('/9j/') ? 'jpeg' : null;
-        if (!type) throw new Error('Choose a PNG or JPEG picture.');
-        const url = `data:image/${type};base64,${data}`;
-        const dimensions = await pictureDimensions(url, read.signal);
-        if (!isCurrent()) return;
-        pending.image = { data, url, ...dimensions };
+        pending.image = image;
         renderPicturePreview(pending);
     } catch (error) {
         if (!isCurrent()) return;

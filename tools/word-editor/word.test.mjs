@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
 
@@ -280,13 +281,20 @@ const peerRevision = {
 test('Word keeps an immediate keyboard jump to the beginning after focus', async t => {
     const fixture = await openWord(t);
     const { editor, document } = fixture;
+    const first = textNode(fixture, editor, 'Alpha');
+    const selection = document.getSelection();
+    select(fixture, first, 3);
+    editor.blur();
+    editor.focus();
+    press(fixture, editor, 'Home');
+    assert.equal(selection.focusNode, first);
+    assert.equal(selection.focusOffset, 0);
     const last = textNode(fixture, editor, 'Next paragraph');
     select(fixture, last, 3);
     editor.blur();
     editor.focus();
     press(fixture, editor, 'Home', { ctrlKey: true });
-    const selection = document.getSelection();
-    assert.equal(selection.focusNode, textNode(fixture, editor, 'Alpha'));
+    assert.equal(selection.focusNode, first);
     assert.equal(selection.focusOffset, 0);
     press(fixture, editor, 'End', { ctrlKey: true });
     assert.equal(selection.focusNode, last);
@@ -3384,6 +3392,157 @@ test('ordinary typing updates the word count and outline without scanning all bl
     outline.click();
     assert.equal(scrolled, true);
     assert.equal(document.getSelection().anchorNode.parentElement.closest('h1'), heading);
+});
+
+async function openFind(t, text = 'Ab.1 ab.2 AbX3') {
+    const fixture = await openWord(t, { data: {
+        ...imported, paragraphs: [
+            paragraph(0, [run(text, 0)]),
+            paragraph(1, [run('Ab.4 ab.5', null)], 'Read-only block'),
+            paragraph(2, [run('Ab.6', 0)]),
+        ],
+    } });
+    const { window, byId } = fixture;
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    // jsdom lacks Web Workers. Execute the editor's actual Blob script in
+    // another thread so a pathological expression cannot stall this test.
+    window.Blob = Blob;
+    window.URL.createObjectURL = blob => blob;
+    window.URL.revokeObjectURL = () => {};
+    window.Worker = class {
+        constructor(blob) {
+            this.thread = new Worker(`
+                const { parentPort, workerData } = require('node:worker_threads');
+                const self = { postMessage: value => parentPort.postMessage(value) };
+                workerData.text().then(source => {
+                    eval(source);
+                    parentPort.on('message', data => self.onmessage({ data }));
+                });
+            `, { eval: true, workerData: blob });
+            this.thread.on('message', data => this.onmessage({ data }));
+            t.after(() => this.thread.terminate());
+        }
+        postMessage(data) { this.thread.postMessage(data); }
+        terminate() { this.thread.terminate(); }
+    };
+    byId('find-toggle').click();
+    return {
+        ...fixture,
+        find(query) {
+            byId('find-text').value = query;
+            byId('find-text').dispatchEvent(new window.Event('input', { bubbles: true }));
+        },
+        ready: () => t.waitFor(() => assert.notEqual(byId('find-count').textContent, 'Searching…'), { timeout: 3000 }),
+    };
+}
+
+test('Find matches case on request and treats patterns and replacement dollars literally by default', async t => {
+    const { byId, editor, find } = await openFind(t);
+    find('Ab.');
+    assert.equal(byId('find-count').textContent, '1 of 5');
+    byId('find-match-case').click();
+    assert.equal(byId('find-count').textContent, '1 of 3');
+    byId('replace-text').value = '$1$$';
+    byId('replace-all').click();
+    assert.equal(editor.children[0].textContent, '$1$$1 ab.2 AbX3');
+    assert.equal(editor.children[1].textContent, 'Ab.4 ab.5');
+    assert.equal(editor.children[2].textContent, '$1$$6');
+    byId('undo').click();
+    assert.equal(editor.children[0].textContent, 'Ab.1 ab.2 AbX3');
+    assert.equal(byId('find-count').textContent, '2 of 3');
+});
+
+test('Find regular expressions navigate protected text, expand captures per hit and undo each replace action', async t => {
+    const { byId, editor, find, ready } = await openFind(t);
+    byId('find-regex').click();
+    assert.match(byId('find-message').textContent, /Enter a regular expression/);
+    find(String.raw`\b(?<word>ab)\.(\d)`);
+    assert.equal(byId('replace-all').disabled, true);
+    await ready();
+    assert.equal(byId('find-count').textContent, '1 of 5');
+    byId('find-match-case').click();
+    await ready();
+    assert.equal(byId('find-count').textContent, '1 of 2');
+    byId('replace-text').value = '$2-$$-$<word>-$1';
+    byId('replace-one').click();
+    await ready();
+    assert.equal(editor.children[0].textContent, 'Ab.1 2-$-ab-ab AbX3');
+    assert.equal(editor.children[1].querySelector('.find-active').textContent, 'ab.5');
+    assert.equal(byId('replace-one').disabled, true);
+    assert.equal(byId('replace-all').disabled, true);
+    byId('undo').click();
+    await ready();
+    assert.equal(editor.children[0].textContent, 'Ab.1 ab.2 AbX3');
+    byId('find-match-case').click();
+    await ready();
+    byId('find-prev').click();
+    assert.equal(editor.children[2].querySelector('.find-active').textContent, 'Ab.6');
+    byId('replace-text').value = '$$1/$2/$&';
+    byId('replace-all').click();
+    await ready();
+    assert.equal(editor.children[0].textContent, '$1/1/Ab.1 $1/2/ab.2 AbX3');
+    assert.equal(editor.children[1].textContent, 'Ab.4 ab.5');
+    assert.equal(editor.children[2].textContent, '$1/6/Ab.6');
+    byId('undo').click();
+    await ready();
+    assert.equal(editor.children[0].textContent, 'Ab.1 ab.2 AbX3');
+    assert.equal(editor.children[2].textContent, 'Ab.6');
+});
+
+test('Find rejects invalid, empty, excessive and slow expressions without partial results or stale replacements', async t => {
+    const { byId, editor, find, ready } = await openFind(t, 'a'.repeat(2100) + '!');
+    byId('find-regex').click();
+    for (const [pattern, reason] of [
+        ['(', /Invalid/], ['a*', /empty text/], ['Ab|(?=!)', /empty text/],
+        ['a'.repeat(257), /256/], ['a', /2,000/], ['(a+)+$', /timed out/],
+    ]) {
+        find(pattern);
+        await ready();
+        assert.match(byId('find-message').textContent, reason);
+        assert.equal(byId('find-text').getAttribute('aria-invalid'), 'true');
+        assert.equal(byId('find-next').disabled, true);
+        assert.equal(byId('replace-all').disabled, true);
+        assert.equal(editor.querySelector('.find-match'), null);
+    }
+    find('a+');
+    await ready();
+    assert.equal(byId('find-text').getAttribute('aria-invalid'), 'false');
+    byId('replace-text').value = '$&'.repeat(500);
+    byId('replace-all').click();
+    assert.match(byId('find-message').textContent, /too large/);
+    assert.equal(editor.children[0].textContent, 'a'.repeat(2100) + '!');
+    assert.equal(editor.children[2].textContent, 'Ab.6');
+    find('a');
+    byId('find-regex').click();
+    find('Ab.6');
+    assert.equal(byId('find-count').textContent, '1 of 1');
+    assert.equal(editor.querySelector('.find-active').textContent, 'Ab.6');
+});
+
+test('Find cancels obsolete searches and keeps literal search available if workers are blocked', async t => {
+    const { window, byId, editor, find, ready } = await openFind(t);
+    const workers = [];
+    window.Worker = class {
+        constructor() { workers.push(this); }
+        postMessage() {}
+        terminate() { this.stopped = true; }
+    };
+    byId('find-regex').click();
+    find('ab');
+    await t.waitFor(() => assert.equal(workers.length, 1));
+    find('X');
+    assert.equal(workers[0].stopped, true);
+    await t.waitFor(() => assert.equal(workers.length, 2));
+    byId('find-close').click();
+    assert.equal(workers[1].stopped, true);
+    window.Worker = undefined;
+    byId('find-toggle').click();
+    await ready();
+    assert.match(byId('find-message').textContent, /unavailable/);
+    byId('find-regex').click();
+    workers[0].onmessage({ data: { matches: [] } });
+    assert.equal(byId('find-count').textContent, '1 of 1');
+    assert.equal(editor.querySelector('.find-active').textContent, 'X');
 });
 
 test('Find updates edited hits and keeps later editable and protected targets after text moves', async t => {

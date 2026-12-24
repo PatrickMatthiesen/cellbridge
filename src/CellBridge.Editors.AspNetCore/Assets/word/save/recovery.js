@@ -6,6 +6,7 @@ import { referenceTitles } from '../document/preview.js';
 import { serialize } from '../document/serialization.js';
 import { model } from '../document/sources.js';
 import { contentsPage, referenceValues } from '../objects/contents-model.js';
+import { noteNames } from '../objects/note-model.js';
 import { pageOptionLabels } from '../objects/page-fields.js';
 import { objectChanged, objectValues } from '../objects/values.js';
 import { panelDraft } from '../review/panel.js';
@@ -51,6 +52,11 @@ function recoverObjectDraft(pending) {
             ...Object.entries(values).map(([field, value]) => field + ': ' + value)].join('\n'));
     }
     if (kind === 'reference') {
+        if (action === 'note') {
+            const { reference, insert, offset } = pending;
+            const label = noteNames[reference.kind] + (insert ? ' at character ' + (offset + 1) : ' ' + reference.number);
+            return [label + '\n' + referenceValues().text, insert ? 'No original note.' : label + '\n' + initial.text];
+        }
         const describe = value => {
             if (action === 'caption') return value.prefix + pending.reference.number + value.text;
             return (value.entries ?? [value]).map(entry =>

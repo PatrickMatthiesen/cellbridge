@@ -301,7 +301,8 @@ internal static partial class BrowserDocumentEndpoints
     }
 
     private static bool HasEditableObject(WordBlockLayout block) =>
-        block.Reference is not null || block.Picture?.CanEdit == true || block.Table?.SelfAndDescendants().Any(table =>
+        block.Reference is not null || block.Picture?.CanEdit == true || block.Footnotes?.Any(note => note.CanEdit) == true ||
+        block.Table?.SelfAndDescendants().Any(table =>
             table.CanEditStructure || table.Cells().Any(cell =>
                 cell.Paragraphs.Any(p => p.CanEditText || p.Picture?.CanEdit == true))) == true;
 

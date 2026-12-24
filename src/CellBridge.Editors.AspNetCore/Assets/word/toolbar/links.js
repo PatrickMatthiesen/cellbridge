@@ -6,6 +6,7 @@ import { validLink } from '../document/format.js';
 import { schema } from '../document/schema.js';
 import { protectedFormattingTarget } from '../document/selection.js';
 import { updateHistoryButtons } from '../save/history.js';
+import { showNotice } from '../save/notice.js';
 import { view } from '../session.js';
 
 let linkTarget;
@@ -44,7 +45,13 @@ export function currentLinkTarget(state) {
 
 export function openLink(anchor) {
     const { state } = view;
-    if (!editing.canEdit || writeBlocked() || view.composing || protectedFormattingTarget(state) || !editableSelection(state).length) return;
+    if (!editing.canEdit || writeBlocked() || view.composing || protectedFormattingTarget(state)) return;
+    const blocks = editableSelection(state);
+    if (!blocks.length) return;
+    if (blocks.some(({ block }) => block.attrs.notes?.length)) {
+        showNotice('To add a link, select a paragraph without footnotes or endnotes.');
+        return;
+    }
     const { from, to, value } = linkRange(state);
     const inline = state.selection.$from.parent.isTextblock && state.selection.$from.sameParent(state.selection.$to);
     const text = inline ? state.doc.textBetween(from, to) : '';

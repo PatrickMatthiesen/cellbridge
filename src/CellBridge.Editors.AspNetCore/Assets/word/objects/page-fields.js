@@ -1,10 +1,11 @@
 import { drafts } from '../access.js';
-import { byId, objects, pageDistances, pageFields, pageInputs, pageSetup, pageStories } from '../controls.js';
+import { byId, objects, pageDistances, pageFields, pageInputs, pageOptions, pageSetup, pageStories } from '../controls.js';
 import { model } from '../document/sources.js';
 import { showNotice } from '../save/notice.js';
 import { objectValues } from './values.js';
 
 export const pageOptionLabels = {
+    columns: 'Columns', columnGap: 'Column spacing',
     headerText: 'Header', footerText: 'Footer', headerDistance: 'Header from top', footerDistance: 'Footer from bottom',
     differentFirstPage: 'Different first page', footerPageNumbering: 'Footer page numbers',
 };
@@ -34,6 +35,10 @@ export function updatePageFields(target) {
         for (const [field, value] of Object.entries(marginPresets[margins.value])) pageInputs[field].value = value;
     }
 
+    const gap = pageOptions.columnGap;
+    gap.readOnly = pageOptions.columns.value === '1';
+    if (gap.readOnly && target === pageOptions.columns) gap.value = drafts.object.initial.columnGap;
+    gap.title = gap.readOnly ? 'Choose two or three columns to adjust spacing.' : '';
     const page = objectValues('pageSetup');
     const rotated = page.width > page.height;
     orientation.value = rotated ? 'landscape' : 'portrait';
@@ -81,6 +86,18 @@ export function validatePageSetup(page) {
     }
     for (const [field, input] of Object.entries(pageStories)) {
         if (page[field] !== undefined && !validateStoryText(input, page[field])) return false;
+    }
+    if (page.columns > 1) {
+        const twips = pt => Math.round(pt * 20);
+        const usable = twips(page.width) - twips(page.left) - twips(page.right);
+        const required = twips(36) * page.columns + twips(page.columnGap) * (page.columns - 1);
+        if (!pageOptions.columnGap.validity.valid || !(required <= usable)) {
+            objects.error.textContent = !pageOptions.columnGap.validity.valid
+                ? 'Enter column spacing from 0 to 144 pt.'
+                : 'Leave at least 36 pt per column. Reduce the spacing or margins, or choose fewer columns.';
+            pageOptions.columnGap.focus();
+            return false;
+        }
     }
     return true;
 }

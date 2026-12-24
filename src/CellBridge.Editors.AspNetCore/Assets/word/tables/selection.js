@@ -1,7 +1,8 @@
 import { tableLayouts } from '../../word-tables.js';
 import { cellWritable, drafts, editing, objectEditsAvailable, writeBlocked } from '../access.js';
-import { authoring, pageSetup, references } from '../controls.js';
+import { authoring, noteEdit, pageSetup, references } from '../controls.js';
 import { model } from '../document/sources.js';
+import { canInsertNote } from '../objects/note-model.js';
 import { pageSetupAvailable } from '../objects/page-fields.js';
 import { sameObjectLayout } from '../objects/target.js';
 import { view } from '../session.js';
@@ -50,6 +51,7 @@ export function clearTableCell() {
 export function updateAuthoringToolbar() {
     const enabled = editing.canEdit && !writeBlocked() && !drafts.object;
     references.options.disabled = references.button.disabled = !enabled || !objectEditsAvailable();
+    noteEdit.button.disabled = !enabled || !canInsertNote();
     pageSetup.button.disabled = !enabled || !pageSetupAvailable();
     authoring.insertTable.disabled = authoring.insertPicture.disabled = !enabled;
     const hasCell = Boolean(selectedTableCell && view.dom.contains(selectedTableCell.cell) &&

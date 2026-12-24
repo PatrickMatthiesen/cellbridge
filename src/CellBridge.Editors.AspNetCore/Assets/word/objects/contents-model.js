@@ -1,10 +1,11 @@
 import { contentsPageNumbers } from '../../word-layout.js';
 import { drafts, objectEditsAvailable } from '../access.js';
-import { captionEdit, controls, objects, references } from '../controls.js';
+import { captionEdit, controls, noteEdit, objects, references } from '../controls.js';
 import { headingLevel, headingText } from '../document/blocks.js';
 import { model } from '../document/sources.js';
 import { dirty } from '../save/changes.js';
 import { view } from '../session.js';
+import { noteCommand, validateNote } from './note-model.js';
 
 export const maxContentsRows = 256;
 const maxReferenceText = 2048;
@@ -80,6 +81,7 @@ export function contentsLabel(label, heading) {
 
 export function referenceValues() {
     const { action } = drafts.object;
+    if (action === 'note') return { text: noteEdit.text.value };
     if (action === 'caption') return { prefix: captionEdit.prefix.value, text: captionEdit.text.value };
     const text = references.text.value;
     if (action === 'entry') return { target: Number(references.target.value), text, page: references.page.valueAsNumber };
@@ -99,6 +101,7 @@ export function validReferenceText(text) {
 }
 
 export function validateReference(action) {
+    if (action === 'note') return validateNote();
     const inputs = action === 'contents' ? references.rows.querySelectorAll('input')
         : action === 'caption' ? [captionEdit.prefix, captionEdit.text] : [references.text, references.page];
     for (const input of inputs) {
@@ -120,6 +123,7 @@ export function validateReference(action) {
 }
 
 export function referenceCommand(pending, change) {
+    if (pending.action === 'note') return noteCommand(pending, change);
     const { action, key, insert, snapshot } = pending;
     const current = referenceContext(key, action);
     const source = insert ? -1 : model.sourceByKey.get(action === 'contents' ? pending.entries[0].key : key);

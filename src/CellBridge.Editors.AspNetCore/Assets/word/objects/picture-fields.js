@@ -3,7 +3,7 @@ import { authoring, objects } from '../controls.js';
 import { model } from '../document/sources.js';
 import { updateObjectControls } from './controls.js';
 
-export const pictureUploadLimit = Math.floor(1.4 * 1024 * 1024);
+const pictureUploadLimit = Math.floor(1.4 * 1024 * 1024);
 
 export function showPicturePicker(kind) {
     const replacing = kind === 'picture';
@@ -25,7 +25,18 @@ export function clearPicturePreview() {
     authoring.pictureSize.textContent = '';
 }
 
-export function readPictureData(file, signal) {
+export function readPictureFile(file, signal = new AbortController().signal) {
+    if (file.size > pictureUploadLimit) throw new Error('Choose a picture under 1.4 MiB.');
+    return readPictureData(file, signal).then(async data => {
+        signal.throwIfAborted();
+        const type = data.startsWith('iVBORw0KGg') ? 'png' : data.startsWith('/9j/') ? 'jpeg' : null;
+        if (!type) throw new Error('Choose a PNG or JPEG picture.');
+        const url = `data:image/${type};base64,${data}`;
+        return { data, url, ...await pictureDimensions(url, signal) };
+    });
+}
+
+function readPictureData(file, signal) {
     const reader = new FileReader();
     const abort = () => reader.abort();
     signal.addEventListener('abort', abort);
@@ -37,7 +48,7 @@ export function readPictureData(file, signal) {
     }).finally(() => signal.removeEventListener('abort', abort));
 }
 
-export function pictureDimensions(url, signal) {
+function pictureDimensions(url, signal) {
     const image = new Image();
     let abort;
     return new Promise((resolve, reject) => {
@@ -51,6 +62,10 @@ export function pictureDimensions(url, signal) {
             const { naturalWidth, naturalHeight } = image;
             if (!naturalWidth || !naturalHeight) {
                 reject(new Error('This picture could not be opened.'));
+                return;
+            }
+            if (naturalWidth > 8192 || naturalHeight > 8192 || naturalWidth * naturalHeight > 16 * 1024 * 1024) {
+                reject(new Error('Choose a picture up to 8,192 pixels per side and 16,777,216 pixels in total.'));
                 return;
             }
             const page = model.revision.layout?.page;

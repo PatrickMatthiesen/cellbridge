@@ -232,7 +232,7 @@ internal static partial class WordEditingPackage
             run.ReplaceWith(left, markers, right);
         }
 
-        private (XElement Left, XElement Right) SplitTextRun(XElement run, int offset)
+        private (XElement Left, XElement Right) SplitTextRun(XElement run, int offset, bool allowNoteReferences = false)
         {
             var left = new XElement(run.Name, run.Attributes());
             var right = new XElement(run.Name, run.Attributes());
@@ -245,7 +245,8 @@ internal static partial class WordEditingPackage
                     right.Add(properties);
                     continue;
                 }
-                var length = node is XElement child ? CommentRunChildLength(child)!.Value : 0;
+                var length = node is XElement child && !(allowNoteReferences && IsNoteReference(child))
+                    ? CommentRunChildLength(child)!.Value : 0;
                 if (position >= offset)
                     right.Add(node);
                 else if (position + length <= offset)

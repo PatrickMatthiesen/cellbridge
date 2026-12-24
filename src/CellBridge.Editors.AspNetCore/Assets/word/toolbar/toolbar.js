@@ -135,8 +135,8 @@ export function updateToolbar() {
         const mark = schema.marks.verticalAlign.create({ value: button.id });
         button.setAttribute('aria-pressed', marksEnabled ? activeMark(state, mark) : 'false');
     }
-    controls.link.disabled = !layoutEnabled;
-    if (linkDialog.open && (!layoutEnabled || !currentLinkTarget(state))) closeLink(false);
+    controls.link.disabled = !layoutEnabled || blocks.some(({ block }) => block.attrs.notes?.length);
+    if (linkDialog.open && (controls.link.disabled || !currentLinkTarget(state))) closeLink(false);
     for (const button of controls.alignments) {
         button.disabled = !enabled;
         button.setAttribute('aria-pressed', String(enabled && blocks.every(({ block }) => block.attrs.align === button.dataset.align)));

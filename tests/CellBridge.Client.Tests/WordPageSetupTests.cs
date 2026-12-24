@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
 using System.Xml.Linq;
 using CellBridge.Client.Word;
 using DocumentFormat.OpenXml;
@@ -24,20 +25,23 @@ public sealed class WordPageSetupTests
               <w:pgSz w:w="12240" w:h="15840" w:code="1"/>
               <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="300" w:footer="400" w:gutter="0"/>
               <w:pgNumType w:start="5"/>
-              <w:cols w:space="720"/>
+              <w:cols w:num="2" w:space="600"/>
               <w:docGrid w:linePitch="360"/>
             </w:sectPr>
             """, stories: true);
         Assert.True(WordEditingPackage.ReadView(original).CanEditPageSetup);
 
-        using var saved = Edit(original, A4Landscape);
+        using var saved = Edit(original, A4Landscape with { Columns = 3 });
         var view = WordEditingPackage.ReadView(saved);
         Assert.True(view.CanEditPageSetup);
         Assert.Equal(A4Landscape with { Right = 72.05 }, PageSetup(view));
-        Assert.Equal(15, view.Layout.Page!.HeaderDistance);
-        Assert.Equal(20, view.Layout.Page.FooterDistance);
-        Assert.Equal("Header text", Assert.Single(view.Layout.Page.Header).Text);
-        Assert.Equal("Footer text", Assert.Single(view.Layout.Page.Footer).Text);
+        var page = Assert.IsType<WordPageLayout>(view.Layout.Page);
+        Assert.Equal(3, page.Columns);
+        Assert.Equal(30, page.ColumnGap);
+        Assert.Equal(15, page.HeaderDistance);
+        Assert.Equal(20, page.FooterDistance);
+        Assert.Equal("Header text", Assert.Single(page.Header).Text);
+        Assert.Equal("Footer text", Assert.Single(page.Footer).Text);
         Assert.Equal("Body text", Assert.Single(Assert.Single(view.Paragraphs).Runs).Text);
 
         var originalParts = ReadParts(original);
@@ -53,18 +57,87 @@ public sealed class WordPageSetupTests
         Assert.Equal("1441", (string?)savedSection.Element(W + "pgMar")!.Attribute(W + "right"));
         Assert.Equal("1", (string?)savedSection.Element(W + "pgSz")!.Attribute(W + "code"));
         Assert.Equal("01234567", (string?)savedSection.Attribute(W + "rsidSect"));
+        Assert.Equal("3", (string?)savedSection.Element(W + "cols")!.Attribute(W + "num"));
+        Assert.Equal("600", (string?)savedSection.Element(W + "cols")!.Attribute(W + "space"));
         Assert.Equal(originalSection.Elements().Select(element => element.Name), savedSection.Elements().Select(element => element.Name));
-        foreach (var node in originalSection.Elements().Where(element => element.Name != W + "pgSz" && element.Name != W + "pgMar"))
+        foreach (var node in originalSection.Elements().Where(element => element.Name.LocalName is not ("pgSz" or "pgMar" or "cols")))
             Assert.True(XNode.DeepEquals(node, savedSection.Element(node.Name)));
         AssertValid(saved);
 
         using var marginsOnly = Edit(original, WordPageSetup.Default with { Left = 64 });
-        Assert.True(XNode.DeepEquals(originalSection.Element(W + "pgSz"), ReadSection(ReadParts(marginsOnly)).Element(W + "pgSz")));
+        var marginsOnlySection = ReadSection(ReadParts(marginsOnly));
+        Assert.True(XNode.DeepEquals(originalSection.Element(W + "pgSz"), marginsOnlySection.Element(W + "pgSz")));
+        Assert.True(XNode.DeepEquals(originalSection.Element(W + "cols"), marginsOnlySection.Element(W + "cols")));
 
         using var portrait = Edit(saved, WordPageSetup.Default);
         Assert.Equal("portrait", (string?)ReadSection(ReadParts(portrait)).Element(W + "pgSz")!.Attribute(W + "orient"));
         portrait.Position = 0;
         Assert.Equal(WordPageSetup.Default, PageSetup(WordEditingPackage.ReadView(portrait)));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("<w:sectPr><w:pgNumType w:start='5'/><w:titlePg/><w:docGrid w:linePitch='360'/></w:sectPr>")]
+    public void ReopensNativeColumnsAndPageDimensionsInSchemaOrder(string section)
+    {
+        using var original = CreatePackage(Paragraph + section);
+        using var saved = Edit(original, A4Landscape with { Columns = 3, ColumnGap = 24.025 });
+        var view = WordEditingPackage.ReadView(saved);
+        Assert.True(view.CanEditPageSetup);
+        Assert.Equal(A4Landscape with { Right = 72.05 }, PageSetup(view));
+        var page = Assert.IsType<WordPageLayout>(view.Layout.Page);
+        Assert.Equal(3, page.Columns);
+        Assert.Equal(24.05, page.ColumnGap);
+
+        var properties = ReadSection(ReadParts(saved));
+        string[] names = section.Length == 0 ? ["pgSz", "pgMar", "cols"] :
+            ["pgSz", "pgMar", "pgNumType", "cols", "titlePg", "docGrid"];
+        Assert.Equal(names, properties.Elements().Select(element => element.Name.LocalName));
+        var columns = properties.Element(W + "cols")!;
+        Assert.Equal("3", (string?)columns.Attribute(W + "num"));
+        Assert.Equal("481", (string?)columns.Attribute(W + "space"));
+        Assert.Equal(section.Length != 0, page.DifferentFirstPage);
+        AssertValid(saved);
+
+        var dimensions = PageSetup(view);
+        using var unchanged = Edit(saved, dimensions);
+        Assert.Equal(saved.ToArray(), unchanged.ToArray());
+
+        using var zeroGap = Edit(saved, dimensions with { ColumnGap = 0 });
+        AssertColumns(zeroGap, 3, 0);
+        using var singleColumn = Edit(zeroGap, dimensions with { Columns = 1 });
+        AssertColumns(singleColumn, 1, 0);
+        using var twoColumns = Edit(singleColumn, dimensions with { Columns = 2 });
+        AssertColumns(twoColumns, 2, 0);
+        AssertValid(twoColumns);
+    }
+
+    [Fact]
+    public void ReadsNativeDefaultGapWhenPageSetupIsProtected()
+    {
+        using var original = CreatePackage(Paragraph + "<w:sectPr><w:cols w:num='2' w:equalWidth='true' w:sep='false'/></w:sectPr>",
+            "<w:documentProtection w:edit='readOnly' w:enforcement='1'/>");
+        var view = WordEditingPackage.ReadView(original);
+        Assert.False(view.CanEditPageSetup);
+        var page = Assert.IsType<WordPageLayout>(view.Layout.Page);
+        Assert.Equal(2, page.Columns);
+        Assert.Equal(36, page.ColumnGap);
+        Assert.Throws<InvalidDataException>(() => Edit(original, WordPageSetup.Default with { Columns = 3 }));
+    }
+
+    [Fact]
+    public void ReadsOptionalColumnSettingsAndProjectsThemAsCamelCaseJson()
+    {
+        const string dimensions = "\"width\":612,\"height\":792,\"top\":72,\"right\":72,\"bottom\":72,\"left\":72";
+        var edit = JsonSerializer.Deserialize<WordPageSetup>("{" + dimensions + ",\"columns\":2,\"columnGap\":0}",
+            JsonSerializerOptions.Web);
+        Assert.Equal(WordPageSetup.Default with { Columns = 2, ColumnGap = 0 }, edit);
+        using var original = CreatePackage(Paragraph);
+        using var saved = Edit(original, edit!);
+        var page = WordEditingPackage.ReadView(saved).Layout.Page;
+        using var json = JsonSerializer.SerializeToDocument(page, JsonSerializerOptions.Web);
+        Assert.Equal(2, json.RootElement.GetProperty("columns").GetInt32());
+        Assert.Equal(0, json.RootElement.GetProperty("columnGap").GetDouble());
     }
 
     [Theory]
@@ -76,6 +149,8 @@ public sealed class WordPageSetupTests
         var view = WordEditingPackage.ReadView(original);
         Assert.True(view.CanEditPageSetup);
         Assert.Equal(WordPageSetup.Default, PageSetup(view));
+        Assert.Equal(1, view.Layout.Page!.Columns);
+        Assert.Equal(36, view.Layout.Page.ColumnGap);
 
         using var unchanged = Edit(original, WordPageSetup.Default);
         Assert.Equal(original.ToArray(), unchanged.ToArray());
@@ -88,9 +163,16 @@ public sealed class WordPageSetupTests
     }
 
     [Theory]
-    [InlineData("<w:p><w:pPr><w:sectPr/></w:pPr></w:p><w:sectPr/>", "")]
+    [InlineData("<w:p><w:pPr><w:sectPr/></w:pPr></w:p><w:sectPr><w:cols w:num='2'/></w:sectPr>", "")]
     [InlineData("<w:p><w:pPr><w:sectPr/></w:pPr></w:p>", "")]
-    [InlineData("<w:sectPr><w:cols w:num='2'/></w:sectPr>", "")]
+    [InlineData("<w:sectPr><w:cols w:equalWidth='0'><w:col w:w='6000' w:space='720'/><w:col w:w='2640'/></w:cols></w:sectPr>", "")]
+    [InlineData("<w:sectPr><w:cols w:num='2' w:sep='true'/></w:sectPr>", "")]
+    [InlineData("<w:sectPr><w:cols w:num='2' w:space='bad'/></w:sectPr>", "")]
+    [InlineData("<w:sectPr><w:cols w:num='bad'/></w:sectPr>", "")]
+    [InlineData("<w:sectPr><w:cols w:num='4'/></w:sectPr>", "")]
+    [InlineData("<w:sectPr><w:cols w:num='2' w:unknown='1'/></w:sectPr>", "")]
+    [InlineData("<w:sectPr><w:cols w:num='2'/><w:cols w:num='3'/></w:sectPr>", "")]
+    [InlineData("<w:sectPr><w:pgMar w:left='4800' w:right='4800'/><w:cols w:num='3' w:space='720'/></w:sectPr>", "")]
     [InlineData("<w:sectPr><w:pgMar w:gutter='200'/></w:sectPr>", "")]
     [InlineData("<w:sectPr><w:pgMar w:top='-240'/></w:sectPr>", "")]
     [InlineData("<w:sectPr><w:pgSz w:w='40000' w:h='15840'/></w:sectPr>", "")]
@@ -106,7 +188,38 @@ public sealed class WordPageSetupTests
         var originalBytes = original.ToArray();
         Assert.False(WordEditingPackage.ReadView(original).CanEditPageSetup);
         Assert.Throws<InvalidDataException>(() => Edit(original, A4Landscape));
+        Assert.Throws<InvalidDataException>(() => Edit(original, A4Landscape with { Columns = 2, ColumnGap = 0 }));
         Assert.Equal(originalBytes, original.ToArray());
+    }
+
+    [Fact]
+    public void ValidatesColumnSettingsAgainstTheEffectivePageWidth()
+    {
+        using var original = CreatePackage(Paragraph);
+        var minimum = WordPageSetup.Default with { Width = 540, Columns = 3, ColumnGap = 144 };
+        Assert.True(minimum.IsValid());
+        using var atMinimum = Edit(original, minimum);
+        AssertColumns(atMinimum, 3, 144);
+
+        foreach (var invalid in new[]
+        {
+            minimum with { Columns = 0 },
+            minimum with { Columns = 4 },
+            minimum with { ColumnGap = -0.01 },
+            minimum with { ColumnGap = 144.01 },
+            minimum with { ColumnGap = double.NaN },
+            minimum with { ColumnGap = double.PositiveInfinity },
+            minimum with { Width = 539.95 },
+        })
+        {
+            Assert.False(invalid.IsValid());
+            Assert.Throws<InvalidDataException>(() => Edit(original, invalid));
+        }
+
+        var narrow = minimum with { Width = 539.95, Columns = null, ColumnGap = null };
+        Assert.Throws<InvalidDataException>(() => Edit(atMinimum, narrow));
+        using var reducedGap = Edit(atMinimum, narrow with { ColumnGap = 143.95 });
+        AssertColumns(reducedGap, 3, 143.95);
     }
 
     [Fact]
@@ -135,6 +248,16 @@ public sealed class WordPageSetupTests
     {
         var page = Assert.IsType<WordPageLayout>(view.Layout.Page);
         return new(page.Width, page.Height, page.Top, page.Right, page.Bottom, page.Left);
+    }
+
+    private static void AssertColumns(MemoryStream stream, int count, double gap)
+    {
+        stream.Position = 0;
+        var view = WordEditingPackage.ReadView(stream);
+        Assert.True(view.CanEditPageSetup);
+        var page = Assert.IsType<WordPageLayout>(view.Layout.Page);
+        Assert.Equal(count, page.Columns);
+        Assert.Equal(gap, page.ColumnGap);
     }
 
     private static MemoryStream CreatePackage(string body, string settings = "", bool stories = false)

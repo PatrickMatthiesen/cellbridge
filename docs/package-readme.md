@@ -104,7 +104,8 @@ current file changed, reload the history before deciding whether to restore.
   choose **No color**. Set paragraph line spacing to 1, 1.15, 1.5 or 2,
   or choose **Use style spacing**. Open **Paragraph settings** to adjust
   indents, spacing and exact or minimum line heights. Use **Page setup**
-  to edit dimensions, margins, a different first page and footer numbering.
+  to edit dimensions, margins, one to three equal columns, a different
+  first page and footer numbering.
   Double-click supported headers and footers to edit their text on the page.
   Edit a linked heading in place. Matching contents labels follow it on save.
   Use the table of contents button to insert or update links and browser
@@ -112,7 +113,11 @@ current file changed, reload the history before deciding whether to restore.
   entries. Use **Edit style** to change a paragraph style throughout the file.
   Set **Outline level** on a custom style to include its paragraphs as headings.
   Use the link shortcut on selected text to insert a web link. Place the cursor
-  in an editable paragraph to insert a table or picture there. Select text in a
+  in an editable paragraph to insert a table or picture there. You can
+  paste a PNG or JPEG or drop it onto text. Use **Insert footnote or endnote**
+  to add a native note. Select its number to edit it in place.
+  **Find and replace** supports case-sensitive search and regular expressions
+  within a paragraph. Regex search requires Blob workers. Select text in a
   supported table cell to apply character formatting. Drag a picture's
   corner to resize it. **Table layout** also controls alignment, cell padding,
   repeated header rows and whether a row can split across pages.
@@ -148,8 +153,8 @@ current file changed, reload the history before deciding whether to restore.
   the browser's native context menu. **Paste copied cells** carries supported
   formatting and adjusts relative references. **Paste values** and
   **Paste formatting** transfer one or the other. **Transpose** swaps rows
-  and columns. Drag a row or column
-  divider or double-click to fit the contents. If you have unsaved cell
+  and columns. Drag a row or column divider or double-click to fit
+  the contents. If you have unsaved cell
   edits, the new size saves together with them.
 - **Slides.** Open the arrow beside **New slide** for eight layouts. Use
   **Text box** to start typing or open **Shapes** to choose a shape.

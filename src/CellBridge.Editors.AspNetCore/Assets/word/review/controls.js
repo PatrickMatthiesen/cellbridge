@@ -1,4 +1,4 @@
-import { drafts, editing, editorIsEditable, inlineDraft, updateEditability } from '../access.js';
+import { drafts, editing, editorIsEditable, inlineDraft, inlineReference, updateEditability } from '../access.js';
 import { byId, controls, objectMenuId, paragraphDialog, review } from '../controls.js';
 import { updateFindControls } from '../document/search.js';
 import { updateObjectControls } from '../objects/controls.js';
@@ -30,6 +30,6 @@ export function updateReviewControls() {
     view.setProps({ editable: editorIsEditable });
     updateToolbar();
     updateFindControls();
-    if (drafts.object?.kind === 'text' || drafts.object?.action === 'caption') updateObjectControls();
+    if (drafts.object?.kind === 'text' || inlineReference()) updateObjectControls();
     else updateSaveStatus();
 }

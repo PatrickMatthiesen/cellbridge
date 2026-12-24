@@ -10,7 +10,7 @@ export function allocateKey() {
 
 export function nextParagraphAttrs(attrs, style = attrs.style) {
     const settings = directParagraphSettings({ ...attrs.settings, pageBreakBefore: null });
-    return { ...attrs, key: allocateKey(), style, layout: null, settings, settingLocks: 0, splitFromKey: null };
+    return { ...attrs, key: allocateKey(), style, layout: null, notes: null, settings, settingLocks: 0, splitFromKey: null };
 }
 
 export function originMark(key, previous = null) {
@@ -69,6 +69,11 @@ export function serializeRuns(block, saved, sources) {
     return runs;
 }
 
+export function sameNoteAnchors(left, right) {
+    return (left?.length ?? 0) === (right?.length ?? 0) && (!left?.length || left.every(({ kind, id, offset }, index) =>
+        kind === right[index].kind && id === right[index].id && offset === right[index].offset));
+}
+
 export function makeDocument(paragraphs, { revision, sourceByKey, sourceRuns }) {
     const { layout } = revision;
     const nodes = paragraphs.map(paragraph => {
@@ -80,6 +85,12 @@ export function makeDocument(paragraphs, { revision, sourceByKey, sourceRuns }) 
         };
         if (source !== null) sourceByKey.set(key, source);
         if (readOnly) return schema.nodes.protected.create({ ...attrs, runs, reason: readOnlyReason });
+        if (paragraph.noteAnchors?.length) {
+            if (!sameNoteAnchors(paragraph.noteAnchors, attrs.layout?.footnotes)) {
+                throw new Error('The note references do not match the document layout.');
+            }
+            attrs.notes = attrs.layout.footnotes;
+        }
         const content = runContent(runs, key, source !== null ? sourceRuns : null);
         return schema.nodes.paragraph.create(attrs, content);
     });
@@ -114,6 +125,9 @@ export function serialize(doc, { revision, sourceByKey, sourceRuns }) {
             source, style, align, runs, readOnly: false, list, readOnlyReason: null, ...spacing,
             ...(settings || saved?.settings ? { settings: settings ?? {} } : {}),
             ...(splitFrom !== undefined ? { splitFrom } : {}),
+            ...(block.attrs.notes?.length ? {
+                noteAnchors: block.attrs.notes.map(({ kind, id, offset }) => ({ kind, id, offset })),
+            } : {}),
         });
     });
     return paragraphs;
@@ -125,8 +139,8 @@ export function mapSavedSources(snapshot, paragraphs) {
     const runs = new Map();
     for (let index = 0; index < paragraphs.length; index++) {
         const block = snapshot.child(index);
-        const { source, readOnly, runs: saved } = paragraphs[index];
-        if (readOnly === block.isTextblock) return null;
+        const { source, readOnly, runs: saved, noteAnchors } = paragraphs[index];
+        if (readOnly === block.isTextblock || !readOnly && !sameNoteAnchors(block.attrs.notes, noteAnchors)) return null;
         if (source === null) continue;
         const { key } = block.attrs;
         blocks.set(key, source);

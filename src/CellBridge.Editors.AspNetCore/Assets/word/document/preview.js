@@ -37,6 +37,28 @@ export function blockDOM(attrs) {
     }];
 }
 
+function noteAttributes(note, key) {
+    const name = note.kind === 'endnote' ? 'Endnote' : 'Footnote';
+    const label = name + ' ' + note.number;
+    if (!objectEditsAvailable() || note.canEdit !== true || !Number.isSafeInteger(note.id)) return { 'aria-label': label };
+    return {
+        'aria-label': label, title: 'Edit ' + label.toLowerCase(), tabindex: '0', 'aria-keyshortcuts': 'Enter Space',
+        'data-word-note': note.kind, 'data-note-id': note.id, 'data-note-key': key,
+    };
+}
+
+export function noteMarker(note, key) {
+    const attrs = noteAttributes(note, key);
+    if (attrs.tabindex) attrs.role = 'button';
+    return ['sup', attrs, String(note.number)];
+}
+
+export function noteBody(note, key) {
+    const prefix = note.kind === 'endnote' ? 'Endnote ' : '';
+    return ['span', { class: 'word-footnote', role: 'note', ...noteAttributes(note, key) },
+        prefix + note.number + '. ' + note.text];
+}
+
 export function protectedDOM(node, matches = []) {
     const [tag, attrs] = blockDOM(node.attrs);
     const items = model.reviewsBySource.get(model.sourceByKey.get(node.attrs.key));
@@ -88,7 +110,7 @@ export function protectedDOM(node, matches = []) {
     }
     const footnotes = items ? [] : layout?.footnotes ?? [];
     for (const note of footnotes) {
-        point(note.offset).markers.push(['sup', { 'aria-label': 'Footnote ' + note.number }, String(note.number)]);
+        point(note.offset).markers.push(noteMarker(note, node.attrs.key));
     }
     const link = items ? null : layout?.bookmarkLink;
     const hasLink = Number.isSafeInteger(link) && link >= 0;
@@ -151,8 +173,7 @@ export function protectedDOM(node, matches = []) {
         children.splice(0, children.length, ['a', anchor, ...children]);
     }
     for (const note of footnotes) {
-        children.push(['span', { class: 'word-footnote', role: 'note', 'aria-label': 'Footnote ' + note.number },
-            note.number + '. ' + note.text]);
+        children.push(noteBody(note, node.attrs.key));
     }
     if (items) details.id = null;
     const kind = layout?.reference?.kind;

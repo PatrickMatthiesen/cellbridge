@@ -8,7 +8,7 @@ const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import
 const { outputFiles: [script] } = await build({
     stdin: {
         contents: `
-            export { pagePlugin, paragraphStyle, retainTableBreaks } from './word-layout.js';
+            export { pagePlugin, paragraphStyle, retainTableBreaks, setPageSize } from './word-layout.js';
             export { tableDOM } from './word-tables.js';
             export { DecorationSet, DOMSerializer, EditorState, EditorView, Plugin, Schema,
                 history, undo, undoDepth } from './word-engine.js';
@@ -73,8 +73,12 @@ function editorFixture(t, data, { wrapAt = Infinity, appendOrigin = false, ignor
         return lines * (parseFloat(element.style.lineHeight) || lineHeight);
     }
     function advance(element) {
-        if (element.classList.contains('word-page-gap') && paper.classList.contains('word-measuring')) return 0;
-        return height(element) + (parseFloat(element.style.marginBottom) || 0);
+        const measuring = paper.classList.contains('word-measuring');
+        const gap = element.classList.contains('word-page-gap');
+        if (gap && measuring) return 0;
+        // Model evenly balanced text between full-width spanners.
+        const columns = measuring || gap || element.matches('.word-table-wrap') ? 1 : page.columns ?? 1;
+        return height(element) / columns + (parseFloat(element.style.marginBottom) || 0);
     }
     // Simulate block and table geometry with and without page furniture.
     window.HTMLElement.prototype.getBoundingClientRect = function () {
@@ -200,6 +204,7 @@ function editorFixture(t, data, { wrapAt = Infinity, appendOrigin = false, ignor
         paper, view, word, flush, pages, page,
         setPage(changes) {
             page = { ...page, ...changes };
+            word.setPageSize(page);
             view.updateState(view.state);
         },
         resize(height) { lineHeight = height; notifyResize(); },
@@ -223,6 +228,42 @@ test('pagination keeps headings with the next block and honors both explicit bre
     assert.deepEqual(pages(), [['A', 'B', 'C'], ['Heading', 'Subheading', 'Body'], ['Forced'], ['After marker']]);
     assert.deepEqual(footers(), ['Page 1 of 4', 'Page 2 of 4', 'Page 3 of 4', 'Page 4 of 4']);
     assert.deepEqual(frames().map(frame => frame.style.height), ['144px', '144px', '144px', '144px']);
+});
+
+test('columns balance between page gaps and preserve hard breaks, page fields and undo', t => {
+    const first = [...'ABCDEFGH'];
+    const { paper, view, word, flush, setPage, pages, frames, footers } = editorFixture(t, [
+        ...first.map(text => [text]), ['Heading', 'h1'], ['Body'],
+        ['Forced', 'p', { paragraph: { breakBefore: true } }],
+        ['', 'p', { pageBreak: true }], ['After marker'],
+    ]);
+    const root = paper.ownerDocument.documentElement;
+    setPage({ columns: 2 });
+    flush();
+    assert.equal(root.style.getPropertyValue('--page-column-gap'), '36pt');
+    assert.deepEqual(pages(), [first, ['Heading', 'Body'], ['Forced'], ['After marker']]);
+    assert.deepEqual(frames().map(frame => frame.style.top), ['0px', '164px', '328px', '492px']);
+    assert.equal(paper.querySelector('.word-page-gap').style.height, '68px');
+    assert.equal(footers().at(-1), 'Page 4 of 4');
+
+    setPage({ columns: 3, columnGap: 0 });
+    flush();
+    assert.equal(root.style.getPropertyValue('--page-columns'), '3');
+    assert.equal(root.style.getPropertyValue('--page-column-gap'), '0pt');
+    assert.deepEqual(pages(), [[...first, 'Heading', 'Body'], ['Forced'], ['After marker']]);
+    view.dispatch(view.state.tr.insertText('\n'.repeat(5), 2));
+    flush();
+    assert.equal(footers().at(-1), 'Page 4 of 4');
+    assert.equal(word.undoDepth(view.state), 1);
+    assert.ok(word.undo(view.state, view.dispatch));
+    flush();
+    assert.equal(footers().at(-1), 'Page 3 of 3');
+    setPage({ columns: 1 });
+    flush();
+    assert.equal(root.style.getPropertyValue('--page-columns'), '');
+    assert.equal(root.classList.contains('word-multicolumn'), false);
+    assert.equal(footers().at(-1), 'Page 5 of 5');
+    assert.equal(word.undoDepth(view.state), 0);
 });
 
 test('native keepNext joins body paragraphs and can override the heading default', t => {
@@ -518,6 +559,23 @@ test('a header section taller than the page can break at its own row boundaries'
 
 const tableParagraph = (text, tableParagraph, options) => ({
     offset: 0, tableParagraph, runs: [{ text, bold: true }], canEditText: true, ...options,
+});
+
+test('switching columns clears and restores table splits without replacing the table', t => {
+    const paragraphs = Array.from({ length: 6 }, (_, index) => tableParagraph('Row', index));
+    const table = { columns: [1000], rows: [{ cells: [{ paragraphs }] }] };
+    const { paper, flush, frames, setPage } = editorFixture(t, [['', 'div', { table }]]);
+    flush();
+    const row = paper.querySelector('.word-split-row');
+    assert.ok(row);
+    setPage({ columns: 2 });
+    flush();
+    assert.equal(paper.querySelector('.word-split-row, .word-table-continuation, .word-row-extension'), null);
+    assert.deepEqual(frames().map(frame => frame.style.height), ['176px']);
+    setPage({ columns: 1 });
+    flush();
+    assert.equal(paper.querySelector('.word-split-row'), row);
+    assert.equal(frames().length, 2);
 });
 
 test('one tall row continues inside the original cells and repeats an inert header', t => {

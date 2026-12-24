@@ -10,12 +10,13 @@ internal sealed record WordLayout(WordPageLayout? Page, WordBlockLayout[] Blocks
 internal sealed record WordBlockLayout(WordParagraphLayout? Paragraph = null, WordTableLayout? Table = null,
     WordPictureLayout? Picture = null, WordChartLayout? Chart = null, bool PageBreak = false,
     WordFootnoteLayout[]? Footnotes = null, int? Bookmark = null, int? BookmarkLink = null,
-    WordReferenceLayout? Reference = null);
+    WordReferenceLayout? Reference = null, bool CanInsertNote = false);
 internal sealed record WordPageLayout(double Width, double Height, double Top, double Right, double Bottom, double Left,
     double HeaderDistance, double FooterDistance, WordPageLine[] Header, WordPageLine[] Footer,
     WordPageLine[] FirstHeader, WordPageLine[] FirstFooter, bool DifferentFirstPage,
     string? HeaderText = null, string? FooterText = null, string? FooterPageNumbering = null,
-    string? FirstHeaderText = null, string? FirstFooterText = null, bool FirstHeaderShared = false, bool FirstFooterShared = false);
+    string? FirstHeaderText = null, string? FirstFooterText = null, bool FirstHeaderShared = false, bool FirstFooterShared = false,
+    int Columns = WordPageSetup.DefaultColumns, double ColumnGap = WordPageSetup.DefaultColumnGap);
 internal sealed record WordPageLine(string Text, WordParagraphLayout? Paragraph, string Align);
 
 internal static partial class WordEditingPackage
@@ -35,6 +36,9 @@ internal static partial class WordEditingPackage
             var paragraph = ReadParagraphLayout(block, projection.Settings,
                 projectLineFallback: projection.LineSpacing is not null || projection.LineTwips is not null,
                 canApplyStyle: CanApplyStyleTo(projection) && HasApplicableStyle);
+            if (projection is { NoteAnchors: not null, Source: int noteSource })
+                return new(paragraph, Footnotes: ReadNoteReferences(noteSource, block,
+                    block.Elements().Where(child => child.Name != W("pPr")).ToArray(), projection.Runs.Sum(run => run.Text.Length)));
             if (!isolated || projection.Restriction != WordProjectionRestriction.UnsupportedContent)
                 return new(paragraph);
             var runs = block.Elements().Where(e => e.Name != W("pPr")).Take(2).ToArray();
@@ -91,7 +95,12 @@ internal static partial class WordEditingPackage
             var height = Points(size, "h", defaults.Height, WordPageSetup.MinSize, WordPageSetup.MaxSize);
             var maxVerticalMargin = height * WordPageSetup.MaxMarginFraction;
             var maxHorizontalMargin = width * WordPageSetup.MaxMarginFraction;
+            var right = Points(margin, "right", defaults.Right, 0, maxHorizontalMargin);
+            var left = Points(margin, "left", defaults.Left, 0, maxHorizontalMargin);
             var canEditSetup = TryGetEditablePageSetup(out _);
+            var columns = canEditSetup || !HasSectionBreaks() ? ReadPageColumns() : null;
+            if (columns is { } layout && !WordPageSetup.HasUsableColumnWidths(width, left, right, layout.Count, layout.Gap))
+                columns = null;
             var header = canEditSetup ? ReadEditablePageStory("header") : null;
             var footer = canEditSetup ? ReadEditablePageStory("footer") : null;
             var differentFirstPage = HasDifferentFirstPage;
@@ -103,17 +112,16 @@ internal static partial class WordEditingPackage
                 firstFooterShared ? footer : ReadEditablePageStory("footer", "first") : null;
             var headerLines = ReadLines(_headerPaths.Default, "hdr");
             var footerLines = ReadLines(_footerPaths.Default, "ftr");
-            return new(width, height, Points(margin, "top", defaults.Top, 0, maxVerticalMargin),
-                Points(margin, "right", defaults.Right, 0, maxHorizontalMargin),
-                Points(margin, "bottom", defaults.Bottom, 0, maxVerticalMargin),
-                Points(margin, "left", defaults.Left, 0, maxHorizontalMargin),
+            return new(width, height, Points(margin, "top", defaults.Top, 0, maxVerticalMargin), right,
+                Points(margin, "bottom", defaults.Bottom, 0, maxVerticalMargin), left,
                 Points(margin, "header", WordPageSetup.DefaultStoryDistance, 0, maxVerticalMargin),
                 Points(margin, "footer", WordPageSetup.DefaultStoryDistance, 0, maxVerticalMargin),
                 headerLines, footerLines,
                 _headerPaths.First == _headerPaths.Default ? headerLines : ReadLines(_headerPaths.First, "hdr"),
                 _footerPaths.First == _footerPaths.Default ? footerLines : ReadLines(_footerPaths.First, "ftr"),
                 differentFirstPage, header?.Text, footer?.Text, UsesDefaultPageNumbers() ? footer?.Numbering : null,
-                firstHeader?.Text, firstFooter?.Text, firstHeaderShared, firstFooterShared);
+                firstHeader?.Text, firstFooter?.Text, firstHeaderShared, firstFooterShared,
+                Columns: columns?.Count ?? WordPageSetup.DefaultColumns, ColumnGap: columns?.Gap ?? WordPageSetup.DefaultColumnGap);
 
             static bool IsShared((string? Default, string? First) paths) => paths.First is not null &&
                 string.Equals(paths.First, paths.Default, StringComparison.OrdinalIgnoreCase);

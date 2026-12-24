@@ -90,6 +90,10 @@ export function addComment() {
         showNotice('Select text within one editable paragraph to comment.');
         return;
     }
+    if ($from.parent.attrs.notes?.length) {
+        showNotice('To add a comment, select a paragraph without footnotes or endnotes.');
+        return;
+    }
     const wholeParagraph = $from.pos === $to.pos;
     const start = wholeParagraph ? 0 : $from.parentOffset;
     const length = wholeParagraph ? $from.parent.content.size : $to.pos - $from.pos;

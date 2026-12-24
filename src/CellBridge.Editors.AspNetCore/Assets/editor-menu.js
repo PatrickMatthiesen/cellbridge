@@ -159,9 +159,12 @@
         document.addEventListener('focusin', dismissOutside, { capture: true, signal });
         const strip = anchor.closest('.editor-toolstrip');
         const openedAt = strip?.scrollLeft;
+        const { scrollX, scrollY } = window;
         window.addEventListener('scroll', event => {
-            // Revealing a tool can queue a scroll event that arrives after its menu opens.
+            // Revealing a tool can queue strip and document scroll events before the click.
             if (event.target === strip && strip.scrollLeft === openedAt) return;
+            if (strip && (event.target === document || event.target === window) &&
+                window.scrollX === scrollX && window.scrollY === scrollY) return;
             if (event.target === window || event.target.contains?.(anchor)) close();
         }, { capture: true, passive: true, signal });
         window.addEventListener('resize', () => close(), { signal });

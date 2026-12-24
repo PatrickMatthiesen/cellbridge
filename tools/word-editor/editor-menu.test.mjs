@@ -194,10 +194,15 @@ test('scrolling a toolbar button into view does not dismiss the menu it just ope
     strip.append(anchor);
     strip.scrollLeft = 120;
     open();
+    document.dispatchEvent(new window.Event('scroll'));
     strip.dispatchEvent(new window.Event('scroll'));
     assert.equal(api.isOpen, true);
     strip.scrollLeft = 240;
     strip.dispatchEvent(new window.Event('scroll'));
+    assert.equal(api.isOpen, false);
+    open();
+    window.scrollY = 60;
+    document.dispatchEvent(new window.Event('scroll'));
     assert.equal(api.isOpen, false);
 });
 

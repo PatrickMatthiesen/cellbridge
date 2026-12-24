@@ -11,13 +11,19 @@ internal sealed record WordPageSetup([property: JsonRequired] double Width, [pro
     [property: JsonRequired] double Bottom, [property: JsonRequired] double Left,
     string? HeaderText = null, string? FooterText = null,
     double? HeaderDistance = null, double? FooterDistance = null, bool? DifferentFirstPage = null,
-    string? FooterPageNumbering = null, string? FirstHeaderText = null, string? FirstFooterText = null)
+    string? FooterPageNumbering = null, string? FirstHeaderText = null, string? FirstFooterText = null,
+    int? Columns = null, double? ColumnGap = null)
 {
     internal const double MinSize = 144;
     internal const double MaxSize = 1584;
     internal const double MaxMarginFraction = .4;
     internal const double DefaultStoryDistance = 36;
     internal const int MaxStoryTextLength = 512;
+    internal const int DefaultColumns = 1;
+    internal const int MaxColumns = 3;
+    internal const double DefaultColumnGap = 36;
+    internal const double MaxColumnGap = 144;
+    private const double MinColumnWidth = 36;
     internal static readonly WordPageSetup Default = new(612, 792, 72, 72, 72, 72);
 
     internal bool IsWithinBounds() =>
@@ -49,7 +55,15 @@ internal sealed record WordPageSetup([property: JsonRequired] double Width, [pro
 
     internal bool HasValidFooterPageNumbering() => FooterPageNumbering is null or "none" or "page" or "pageOfTotal";
 
-    internal bool IsValid() => HasValidDimensions() && HasValidStoryText() && HasValidFooterPageNumbering();
+    internal bool HasValidColumnSettings() => Columns is null or (>= 1 and <= MaxColumns) &&
+        ColumnGap is null or (>= 0 and <= MaxColumnGap);
+
+    internal static bool HasUsableColumnWidths(double width, double left, double right, int columns, double columnGap) =>
+        columns == 1 || Twips(width) - Twips(left) - Twips(right) >=
+            columns * Twips(MinColumnWidth) + (columns - 1) * Twips(columnGap);
+
+    internal bool IsValid() => HasValidDimensions() && HasValidStoryText() && HasValidFooterPageNumbering() &&
+        HasValidColumnSettings() && HasUsableColumnWidths(Width, Left, Right, Columns ?? DefaultColumns, ColumnGap ?? 0);
 
     internal static int Twips(double points) => (int)Math.Round(points * 20, MidpointRounding.AwayFromZero);
 
@@ -86,7 +100,9 @@ internal static partial class WordEditingPackage
             setup = WordPageSetup.Default with
             {
                 HeaderDistance = WordPageSetup.DefaultStoryDistance,
-                FooterDistance = WordPageSetup.DefaultStoryDistance
+                FooterDistance = WordPageSetup.DefaultStoryDistance,
+                Columns = WordPageSetup.DefaultColumns,
+                ColumnGap = WordPageSetup.DefaultColumnGap
             };
             if (_locked || _trackChanges || _specialPageSettings || HasSectionBreaks() ||
                 _body.Descendants().Any(element => element.Name.Namespace == _word &&
@@ -104,6 +120,8 @@ internal static partial class WordEditingPackage
                     return false;
                 lastOrder = order;
             }
+            if (ReadPageColumns() is not { } columns)
+                return false;
 
             var size = _section.Element(W("pgSz"));
             var margin = _section.Element(W("pgMar"));
@@ -113,9 +131,10 @@ internal static partial class WordEditingPackage
             setup = new(PagePoints(size, "w", defaults.Width), PagePoints(size, "h", defaults.Height),
                 PagePoints(margin, "top", defaults.Top), PagePoints(margin, "right", defaults.Right),
                 PagePoints(margin, "bottom", defaults.Bottom), PagePoints(margin, "left", defaults.Left),
-                HeaderDistance: header, FooterDistance: footer);
+                HeaderDistance: header, FooterDistance: footer, Columns: columns.Count, ColumnGap: columns.Gap);
             if (!setup.IsWithinBounds() || PagePoints(margin, "gutter", 0) != 0 ||
-                double.IsNaN(header) || double.IsNaN(footer))
+                double.IsNaN(header) || double.IsNaN(footer) ||
+                !WordPageSetup.HasUsableColumnWidths(setup.Width, setup.Left, setup.Right, columns.Count, columns.Gap))
                 return false;
             var orientation = (string?)size?.Attribute(W("orient"));
             return orientation is null || orientation == (setup.Width > setup.Height ? "landscape" : "portrait");
@@ -125,7 +144,7 @@ internal static partial class WordEditingPackage
         {
             if (element.Name.Namespace != _word)
                 return -1;
-            // This order also locates the insertion point for missing page size and margin elements.
+            // This order also locates the insertion point for missing properties.
             return element.Name.LocalName switch
             {
                 "headerReference" or "footerReference" => 0,
@@ -136,9 +155,7 @@ internal static partial class WordEditingPackage
                 "pgMar" when !element.HasElements => 5,
                 "paperSrc" => 6,
                 "pgNumType" => 7,
-                "cols" when !element.HasElements && ((string?)element.Attribute(W("num")) is null or "1") &&
-                    IsOn((string?)element.Attribute(W("equalWidth"))) &&
-                    (element.Attribute(W("sep")) is null || IsOff((string?)element.Attribute(W("sep")))) => 8,
+                "cols" => 8,
                 "formProt" when IsOff(AttributeValue(element)) => 9,
                 "vAlign" when AttributeValue(element) == "top" => 10,
                 "noEndnote" => 11,
@@ -149,6 +166,27 @@ internal static partial class WordEditingPackage
                 "docGrid" when (string?)element.Attribute(W("type")) is null or "default" => 16,
                 _ => -1,
             };
+        }
+
+        private (int Count, double Gap)? ReadPageColumns()
+        {
+            if (_section?.Element(W("cols")) is not { } columns)
+                return (WordPageSetup.DefaultColumns, WordPageSetup.DefaultColumnGap);
+            if (columns.ElementsAfterSelf(W("cols")).Any() || columns.HasElements || HasOtherNodes(columns) ||
+                columns.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration &&
+                    (attribute.Name.Namespace != _word ||
+                        attribute.Name.LocalName is not ("num" or "space" or "equalWidth" or "sep"))) ||
+                !IsOn((string?)columns.Attribute(W("equalWidth"))) ||
+                columns.Attribute(W("sep")) is { } separator && !IsOff(separator.Value))
+                return null;
+
+            var count = WordPageSetup.DefaultColumns;
+            if (columns.Attribute(W("num")) is { } number &&
+                (!int.TryParse(number.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out count) ||
+                    count is < 1 or > WordPageSetup.MaxColumns))
+                return null;
+            var gap = PagePoints(columns, "space", WordPageSetup.DefaultColumnGap);
+            return gap is >= 0 and <= WordPageSetup.MaxColumnGap ? (count, gap) : null;
         }
 
         private double PagePoints(XElement? element, string name, double fallback) =>
@@ -162,6 +200,8 @@ internal static partial class WordEditingPackage
         {
             if (!edit.HasValidDimensions())
                 throw new InvalidDataException("Choose page dimensions and margins within the browser's Word layout limits.");
+            if (!edit.HasValidColumnSettings())
+                throw new InvalidDataException("Choose 1 to 3 columns and a column gap of 0 to 144 points.");
             if (!edit.HasValidStoryText())
                 throw new InvalidDataException("Use a single line of up to 512 characters for the header or footer.");
             if (!edit.HasValidFooterPageNumbering())
@@ -169,10 +209,17 @@ internal static partial class WordEditingPackage
             if (!TryGetEditablePageSetup(out var current))
                 throw new InvalidDataException("Open this document in Word to change its page setup.");
             var rounded = edit.RoundedDimensions();
+            var columns = edit.Columns ?? current.Columns ?? WordPageSetup.DefaultColumns;
+            var columnGap = edit.ColumnGap is { } gap ? WordPageSetup.Twips(gap) / 20d :
+                current.ColumnGap ?? WordPageSetup.DefaultColumnGap;
+            if (!WordPageSetup.HasUsableColumnWidths(rounded.Width, rounded.Left, rounded.Right, columns, columnGap))
+                throw new InvalidDataException("Leave at least 36 points of usable width per column.");
             var updated = rounded with
             {
                 HeaderDistance = rounded.HeaderDistance ?? current.HeaderDistance,
-                FooterDistance = rounded.FooterDistance ?? current.FooterDistance
+                FooterDistance = rounded.FooterDistance ?? current.FooterDistance,
+                Columns = current.Columns,
+                ColumnGap = current.ColumnGap
             };
             var differentFirstPage = edit.DifferentFirstPage ?? HasDifferentFirstPage;
             if (!differentFirstPage && (edit.FirstHeaderText is not null || edit.FirstFooterText is not null))
@@ -185,17 +232,28 @@ internal static partial class WordEditingPackage
                 PlanPageStoryEdit("footer", edit.FirstFooterText, referenceType: "first", defaultText: edit.FooterText)
             ];
             var dimensionsChanged = current != updated;
+            var columnCountChanged = current.Columns != columns;
+            var columnGapChanged = current.ColumnGap != columnGap;
+            var columnsChanged = columnCountChanged || columnGapChanged;
             var firstPageChanged = differentFirstPage != HasDifferentFirstPage;
-            if (!dimensionsChanged && !firstPageChanged && stories.All(story => story is null))
+            if (!dimensionsChanged && !columnsChanged && !firstPageChanged && stories.All(story => story is null))
                 return _zip.UnchangedForEditor();
 
             var section = _section ?? new XElement(W("sectPr"));
-            var documentChanged = dimensionsChanged || firstPageChanged ||
+            var documentChanged = dimensionsChanged || columnsChanged || firstPageChanged ||
                 stories.Any(story => story?.Story.IsMissing == true);
             if (documentChanged && _section is null)
                 _body.Add(section);
             if (dimensionsChanged)
                 SetPageDimensions(section, current, updated);
+            if (columnsChanged)
+            {
+                var properties = section.Element(W("cols")) ?? InsertPageProperty(section, new XElement(W("cols")));
+                if (columnCountChanged)
+                    properties.SetAttributeValue(W("num"), columns);
+                if (columnGapChanged)
+                    properties.SetAttributeValue(W("space"), WordPageSetup.Twips(columnGap));
+            }
             if (firstPageChanged)
             {
                 if (differentFirstPage)

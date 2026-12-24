@@ -12,7 +12,7 @@ export const schema = new Schema({
         paragraph: {
             attrs: {
                 key: { default: null }, style: { default: 'normal' }, align: { default: 'left' },
-                list: { default: null },
+                list: { default: null }, notes: { default: null },
                 layout: { default: null }, lineSpacing: { default: null }, lineRule: { default: null }, lineTwips: { default: null },
                 settings: { default: null }, settingLocks: { default: 0 }, splitFromKey: { default: null },
             },

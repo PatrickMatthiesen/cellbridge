@@ -32,7 +32,7 @@ export function protectedView(node, editor, _, decorations) {
     if (node.attrs.layout?.table) bindTableResize(node, dom);
     if (isHeading(node.attrs.style)) protectedHeadings.set(dom, node);
     const activate = event => {
-        if (cellEdit.form.contains(event.target) || drafts.object) return;
+        if (cellEdit.form.contains(event.target) || event.target.closest('[data-word-note]') || drafts.object) return;
         if (event.type === 'click' && event.detail && tableSeparator(event)) return;
         const cell = authoringCell(event.target);
         if (cell) selectTableCell(node, cell);
@@ -90,7 +90,7 @@ export function protectedView(node, editor, _, decorations) {
         if (cell) selectTableCell(node, cell);
     });
     dom.addEventListener('keydown', event => {
-        if (cellEdit.form.contains(event.target) || captionEdit.editor.contains(event.target) ||
+        if (cellEdit.form.contains(event.target) || captionEdit.editor.contains(event.target) || event.target.closest('[data-word-note]') ||
             event.isComposing || event.defaultPrevented) return;
         if (node.attrs.layout?.table && handleProtectedTableKey(node, dom, event)) {
             event.preventDefault();
@@ -115,12 +115,12 @@ export function protectedView(node, editor, _, decorations) {
         // Keep ProseMirror from moving a click on the protected
         // preview to a nearby editable caret in Suggesting.
         stopEvent: event => event.type === 'keydown' || dom.dataset.wordReference === 'caption' ||
-            Boolean(event.target.closest?.('[data-word-link], .word-edit-reference, [data-object-edit], .word-picture-handle, [data-word-cell], #word-cell-edit')) ||
+            Boolean(event.target.closest?.('[data-word-link], [data-word-note], .word-edit-reference, [data-object-edit], .word-picture-handle, [data-word-cell], #word-cell-edit')) ||
             (editing.mode === 'suggesting' && event.type === 'mousedown'),
         update(newNode, newDecorations) {
             if (!newNode.eq(node)) return false;
             if (drafts.object?.action === 'caption' && drafts.object.trigger === dom) return true;
-            if (drafts.object?.kind === 'text' && dom.contains(drafts.object.trigger)) return true;
+            if ((drafts.object?.kind === 'text' || drafts.object?.action === 'note') && dom.contains(drafts.object.trigger)) return true;
             if (renderedMode !== editing.mode || renderedObjectEdits !== objectEditsAvailable() ||
                 renderedReviews !== model.reviewsBySource.get(model.sourceByKey.get(node.attrs.key))) return false;
             const nextHits = hitsOf(newDecorations);

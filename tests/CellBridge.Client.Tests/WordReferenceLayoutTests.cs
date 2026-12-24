@@ -38,12 +38,11 @@ public sealed class WordReferenceLayoutTests
         var view = WordEditingPackage.ReadView(input);
         Assert.Equal(1, view.Layout.Blocks[0].BookmarkLink);
         Assert.Equal(1, view.Layout.Blocks[1].Bookmark);
-        Assert.Equal(new WordFootnoteLayout(6, 1, "The note."), Assert.Single(view.Layout.Blocks[2].Footnotes!));
+        Assert.Equal(new WordFootnoteLayout(6, 1, "The note.", Id: 42), Assert.Single(view.Layout.Blocks[2].Footnotes!));
         Assert.Equal(new[] { "Jump", "Summary", "Before after", "Editable" },
-            view.Paragraphs.Select(p => Assert.Single(p.Runs).Text));
+            view.Paragraphs.Select(p => string.Concat(p.Runs.Select(run => run.Text))));
         Assert.True(view.Paragraphs[0].ReadOnly);
         Assert.False(view.Paragraphs[1].ReadOnly);
-        Assert.True(view.Paragraphs[2].ReadOnly);
 
         input.Position = 0;
         using var unchanged = WordEditingPackage.Apply(input, view.Paragraphs);

@@ -1,10 +1,11 @@
 import { drafts, editing, reviewNavigationBusy, writeBlocked } from '../access.js';
 import {
-    authoring, byId, controls, editStyle, pageDistances, pageOptions, pageSetup, pageStories, references, review,
+    authoring, byId, controls, editStyle, noteEdit, pageDistances, pageOptions, pageSetup, pageStories, references, review,
 } from '../controls.js';
 import { protectedPreview } from '../document/selection.js';
 import { model } from '../document/sources.js';
 import { objectCommands, referenceAction } from '../objects/menu.js';
+import { noteCommands } from '../objects/notes.js';
 import { pageOptionLabels } from '../objects/page-fields.js';
 import { openPageSetup } from '../objects/page.js';
 import { headings } from '../outline.js';
@@ -37,8 +38,10 @@ function wordCommandReason(node) {
     if (nativeStyles.has(node.dataset.style)) return nativeStyles.get(node.dataset.style).canApply
         ? 'Select editable body paragraphs outside lists and fields.' : 'This style cannot be applied.';
     if (node === references.button || node === references.options) return 'Contents editing is unavailable for this document.';
+    if (node === noteEdit.button) return 'Place the caret in an editable body paragraph that supports notes.';
     if (node === pageSetup.button) return 'Page setup is unavailable for this document.';
-    if (node === controls.link || controls.spacing.disabled && controls.tools.contains(node)) return 'Choose editable paragraph text.';
+    if (node === controls.link) return 'Choose an editable paragraph without footnotes or endnotes.';
+    if (controls.spacing.disabled && controls.tools.contains(node)) return 'Choose editable paragraph text.';
     if (node === controls.pageBreak || node === controls.increaseIndent || node === controls.decreaseIndent) {
         return 'The paragraph layout is locked.';
     }
@@ -64,7 +67,7 @@ function wordNavigation(items, origin) {
             id: 'word-footnote-' + index, label, description: note.textContent, icon: 'note', navigate: true,
             run() {
                 if (!view.dom.contains(note)) return;
-                protectedPreview(note)?.focus({ preventScroll: true });
+                (note.hasAttribute('data-word-note') ? note : protectedPreview(note))?.focus({ preventScroll: true });
                 note.scrollIntoView({ block: 'center' });
             },
         });
@@ -103,6 +106,10 @@ export function bindCommandPalette() {
         detail.reason = wordCommandReason;
         if (!view) return;
         wordNavigation(items, origin);
+        for (const command of noteCommands()) {
+            items.push({ ...command, icon: 'note', aliases: 'add reference',
+                disabled: noteEdit.button.disabled, reason: wordCommandReason(noteEdit.button) });
+        }
         for (const [index, button] of styleButtons.entries()) {
             const definition = nativeStyles.get(button.dataset.style);
             if (button === currentStyle || !definition?.editable) continue;
@@ -124,12 +131,14 @@ export function bindCommandPalette() {
             reason: wordCommandReason(controls.spacing), run: openParagraphSettings,
         });
         for (const [field, input] of Object.entries(pageOptions)) {
+            if (field === 'columnGap') continue;
             const available = model.revision.layout?.page?.[field] != null;
             const kind = field.replace(/Text$/, '');
             const label = field in pageStories ? 'Edit ' + kind : pageOptionLabels[field];
             items.push({
                 id: 'word-edit-' + kind, label, aliases: 'page setup insert change ' +
-                    (field in pageDistances ? 'distance position' : field === 'footerPageNumbering' ? 'numbering total' : 'text'),
+                    (field === 'columns' ? 'layout one two three column spacing gap'
+                        : field in pageDistances ? 'distance position' : field === 'footerPageNumbering' ? 'numbering total' : 'text'),
                 icon: 'page', submenu: true,
                 disabled: pageSetup.button.disabled || !available,
                 reason: wordCommandReason(pageSetup.button) ?? (available ? undefined : 'This setting cannot be edited here.'),
