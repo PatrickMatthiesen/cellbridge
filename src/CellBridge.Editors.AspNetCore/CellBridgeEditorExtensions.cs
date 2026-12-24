@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -22,7 +24,7 @@ public static class CellBridgeEditorExtensions
     private const string JavaScript = "text/javascript; charset=utf-8";
     private const string Css = "text/css; charset=utf-8";
     private const string Text = "text/plain; charset=utf-8";
-    private static readonly string AssetVersion = typeof(CellBridgeEditorExtensions).Module.ModuleVersionId.ToString("N");
+    private static readonly string AssetVersion = ComputeAssetVersion();
 
     public static IServiceCollection AddCellBridgeEditors(this IServiceCollection services)
     {
@@ -42,29 +44,16 @@ public static class CellBridgeEditorExtensions
         var assets = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["cellbridge-icon.png"] = "image/png",
-            ["editor-session.js"] = JavaScript,
-            ["editor-presence.css"] = Css,
-            ["editor-toolbar.css"] = Css,
-            ["editor-toolbar.js"] = JavaScript,
-            ["editor-colors.js"] = JavaScript,
-            ["editor-commands.css"] = Css,
-            ["editor-commands.js"] = JavaScript,
-            ["editor-menu.css"] = Css,
-            ["editor-menu.js"] = JavaScript,
+            ["editor.js"] = JavaScript,
+            ["editor.css"] = Css,
         };
-        if (options.EnableWord || options.EnableSlides)
-            assets["editor-table-picker.js"] = JavaScript;
         if (options.EnableWord)
         {
             MapPage(app, "word", "Word.html", libraryPath);
             assets["word.css"] = Css;
             assets["word.js"] = JavaScript;
-            assets["word-layout.js"] = JavaScript;
-            assets["word-tables.js"] = JavaScript;
-            assets["word-charts.js"] = JavaScript;
             assets["word-engine.js"] = JavaScript;
             assets["word-engine.LICENSE.txt"] = Text;
-            assets["word-workspace.js"] = JavaScript;
         }
         if (options.EnableWorkbook)
         {
@@ -72,12 +61,8 @@ public static class CellBridgeEditorExtensions
             assets["workbook.css"] = Css;
             assets["workbook.js"] = JavaScript;
             assets["workbook-client.js"] = JavaScript;
-            assets["workbook-summary.js"] = JavaScript;
-            assets["workbook-formulas.js"] = JavaScript;
             assets["workbook-client.d.ts"] = Text;
         }
-        if (options.EnableWorkbook || options.EnableSlides)
-            assets["workbook-charts.js"] = JavaScript;
         if (options.EnableSlides)
         {
             MapPage(app, "slides", "Slides.html", libraryPath);
@@ -129,6 +114,23 @@ public static class CellBridgeEditorExtensions
             context.Response.Headers.CacheControl = "private, no-store";
             return Results.Content(html, "text/html; charset=utf-8");
         }).RequireAuthorization();
+    }
+
+    private static string ComputeAssetVersion()
+    {
+        // Hash the sorted manifest once. Each entry is a NUL-terminated name
+        // followed by a fixed-length digest, independent of assembly metadata.
+        var assembly = typeof(CellBridgeEditorExtensions).Assembly;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var name in assembly.GetManifestResourceNames()
+            .Where(name => name.StartsWith(ResourcePrefix, StringComparison.Ordinal)).Order(StringComparer.Ordinal))
+        {
+            using var stream = assembly.GetManifestResourceStream(name)!;
+            hash.AppendData(Encoding.UTF8.GetBytes(name[ResourcePrefix.Length..]));
+            hash.AppendData([0]);
+            hash.AppendData(SHA256.HashData(stream));
+        }
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
     }
 
     private static Stream? OpenResource(string name) =>

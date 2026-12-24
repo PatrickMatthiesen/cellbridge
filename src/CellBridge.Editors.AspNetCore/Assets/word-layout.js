@@ -83,7 +83,8 @@ const tableBreaks = new WeakMap();
 const tableSplits = new WeakMap();
 const tableFurniture = '.word-table-gap, .word-repeated-header';
 const rootGeometryProperties = ['zoom', '--zoom', '--page-width', '--page-height', '--page-top',
-    '--page-bottom', '--page-left', '--page-right', '--page-header', '--page-footer'];
+    '--page-bottom', '--page-left', '--page-right', '--page-header', '--page-footer',
+    '--page-header-space', '--page-footer-space'];
 
 export function paragraphBreakBefore({ settings, layout }) {
     return settings?.pageBreakBefore ?? (layout?.paragraph?.inherited ?? layout?.paragraph)?.breakBefore ?? false;
@@ -338,6 +339,7 @@ function measureBlocks(root, eachBlock, zoom, bodyHeight, textHeights, unsafe) {
     const blocks = [];
     const tables = [];
     const candidates = new Set();
+    let textOnly = true;
     const viewing = document.body.dataset.mode === 'viewing';
     eachBlock((node, pos, dom) => {
         const rect = dom.getBoundingClientRect();
@@ -351,6 +353,7 @@ function measureBlocks(root, eachBlock, zoom, bodyHeight, textHeights, unsafe) {
                 viewing && dom.hasAttribute('data-deleted-break'),
         };
         const table = node.attrs.layout?.table && dom.firstElementChild;
+        if (table || !node.isTextblock && !block.marker) textOnly = false;
         if (table?.classList.contains('word-table')) {
             tables.push(table);
             const groups = () => measureTable(table, block, origin, zoom, bodyHeight, candidates, unsafe);
@@ -369,7 +372,22 @@ function measureBlocks(root, eachBlock, zoom, bodyHeight, textHeights, unsafe) {
     for (const row of candidates) {
         if (!row.classList.contains('word-split-row')) row.classList.add('word-split-row');
     }
-    return { blocks, tables, width, candidates };
+    return { blocks, tables, width, candidates, textOnly };
+}
+
+// Inline edits leave paragraph margins and break rules intact. When the editor
+// grew or shrank by exactly the edited paragraph's height change, the remaining
+// paragraphs move together. Refresh positions even before the edit, since earlier
+// typing that didn't wrap may have changed document offsets without paginating.
+function shiftTextBlocks(blocks, doc, editedPos, delta) {
+    let shift = 0;
+    doc.forEach((node, pos, index) => {
+        const block = blocks[index];
+        block.pos = pos;
+        block.top += shift;
+        if (pos === editedPos) shift = delta;
+        block.bottom += shift;
+    });
 }
 
 export function contentsIndent(level) {
@@ -960,14 +978,20 @@ export function retainTableBreaks(oldTable, newTable) {
     }
 }
 
-function positionGaps(editor, gaps, zoom) {
+function positionGaps(editor, gaps, zoom, previous) {
     if (!gaps.length) return;
+    // A wrap on the last page often leaves every earlier break untouched. The
+    // cached blocks survive offset remapping, but a replaced widget needs sizing.
+    if (previous?.length === gaps.length && gaps.every(({ block, space }, index) =>
+        previous[index].block === block && previous[index].space === space &&
+        previous[index].element === editor.nodeDOM(block.pos).previousElementSibling)) return previous;
     const origin = editor.dom.getBoundingClientRect().top;
     const sizes = [];
     let existingShift = 0;
-    for (const { block, space, element, splitShift } of gaps) {
+    for (const entry of gaps) {
+        const { block, space, splitShift } = entry;
         const target = block.row ?? editor.nodeDOM(block.pos);
-        const gap = element ?? target.previousElementSibling;
+        const gap = entry.element ??= target.previousElementSibling;
         const shiftedTop = (target.getBoundingClientRect().top - origin) / zoom;
         const contribution = shiftedTop - block.top - existingShift - splitShift;
         existingShift += contribution;
@@ -980,6 +1004,7 @@ function positionGaps(editor, gaps, zoom) {
         setPixels(gap.style, 'height', Math.max(1, size));
         if (gap.tagName !== 'TR') setPixels(gap.style, 'margin-bottom', Math.min(0, size - 1));
     }
+    return gaps;
 }
 
 // Page furniture stays outside the editable DOM. Gap widgets only change the
@@ -1021,12 +1046,23 @@ export function pagePlugin(currentPage) {
             let editedPos;
             let needsLayout = true;
             let editorBounds;
+            let previousZoom;
+            let textFlow;
             let hasTableFurniture = false;
             const textHeights = new WeakMap();
             const frames = [];
-            function sameEditorSize() {
-                const { width, height } = editor.dom.getBoundingClientRect();
-                return width === editorBounds?.width && height === editorBounds?.height;
+            const currentZoom = () => editor.dom.currentCSSZoom ?? (parseFloat(getComputedStyle(paper).zoom) || 1);
+            function measureEdit() {
+                const bounds = editor.dom.getBoundingClientRect();
+                if (bounds.width !== editorBounds.width || currentZoom() !== previousZoom) return;
+                const block = editor.nodeDOM(editedPos);
+                const previous = textHeights.get(block);
+                if (previous === undefined) return;
+                const height = block.getBoundingClientRect().height;
+                const delta = height - previous;
+                if (delta !== bounds.height - editorBounds.height) return;
+                if (delta && (!textFlow || !height || !previous)) return;
+                return { block, height, delta };
             }
             function applyPagination({ gaps, splits }, tables, zoom) {
                 const blockGaps = new Map();
@@ -1056,7 +1092,8 @@ export function pagePlugin(currentPage) {
                     updateTableSplits(table, splitRows.get(table));
                 }
                 hasTableFurniture = requested.size > 0 || splitRows.size > 0;
-                positionGaps(editor, gaps, zoom);
+                const positioned = positionGaps(editor, gaps, zoom, textFlow?.gaps);
+                if (textFlow) textFlow.gaps = positioned;
                 return positionTableSplits(splitRows.keys(), zoom);
             }
             function draw() {
@@ -1064,12 +1101,10 @@ export function pagePlugin(currentPage) {
                 if (editor.composing || print.matches) return;
                 const page = currentPage();
                 const pageChanged = page !== previousPage;
-                if (!needsLayout && !pageChanged && edited && sameEditorSize()) {
-                    const block = editor.nodeDOM(editedPos);
-                    if (block && textHeights.get(block) === block.getBoundingClientRect().height) {
-                        edited = false;
-                        return;
-                    }
+                const reuse = !needsLayout && !pageChanged && edited && measureEdit();
+                if (reuse?.delta === 0) {
+                    edited = false;
+                    return;
                 }
                 const { selection } = editor.state;
                 const keepCaret = edited && editor.editable && editor.hasFocus() && selection.empty;
@@ -1077,26 +1112,36 @@ export function pagePlugin(currentPage) {
                 needsLayout = false;
                 const caret = keepCaret ? editor.coordsAtPos(selection.head) : null;
                 previousPage = page;
-                const style = getComputedStyle(editor.dom);
-                const zoom = editor.dom.currentCSSZoom ?? (parseFloat(getComputedStyle(paper).zoom) || 1);
                 const height = (page?.height ?? 792) * pointsToPixels;
-                const top = parseFloat(style.paddingTop) || 0;
-                const bottom = parseFloat(style.paddingBottom) || 0;
                 let pages, width;
                 let unsafe = new Set();
                 for (let attempt = 0; attempt < 3; attempt++) {
                     const { positions } = plugin.getState(editor.state);
-                    const measuring = positions.length || hasTableFurniture;
+                    const measuring = !reuse && (positions.length || hasTableFurniture);
                     if (measuring) paper.classList.add('word-measuring');
-                    const eachBlock = callback => editor.state.doc.forEach((node, pos) => callback(node, pos, editor.nodeDOM(pos)));
-                    const measured = measureBlocks(editor.dom, eachBlock, zoom, height - top - bottom, textHeights, unsafe);
-                    const layout = paginate(measured.blocks, height, top, bottom);
+                    const style = getComputedStyle(editor.dom);
+                    const zoom = currentZoom();
+                    previousZoom = zoom;
+                    const top = parseFloat(style.paddingTop) || 0;
+                    const bottom = parseFloat(style.paddingBottom) || 0;
+                    let measured;
+                    if (reuse) {
+                        measured = textFlow;
+                        textHeights.set(reuse.block, reuse.height);
+                        shiftTextBlocks(measured.blocks, editor.state.doc, editedPos, reuse.delta / zoom);
+                    } else {
+                        const eachBlock = callback => editor.state.doc.forEach((node, pos) => callback(node, pos, editor.nodeDOM(pos)));
+                        measured = measureBlocks(editor.dom, eachBlock, zoom, height - top - bottom, textHeights, unsafe);
+                        textFlow = measured.textOnly ? measured : null;
+                    }
+                    // paginate consumes its stack. Keep the natural paragraph bounds for the next edit.
+                    const layout = paginate(textFlow ? measured.blocks.slice() : measured.blocks, height, top, bottom);
                     if (measuring) paper.classList.remove('word-measuring');
                     pages = layout.pages;
                     width = measured.width;
-                    const failed = applyPagination(layout, measured.tables, zoom);
                     for (const split of layout.splits) measured.candidates.delete(split.row);
                     for (const row of measured.candidates) row.classList.remove('word-split-row');
+                    const failed = applyPagination(layout, measured.tables, zoom);
                     if (!failed.size) break;
                     // Some browsers redistribute merged row heights. Retry without
                     // failed merges, then without any merges. Recompute line cuts
@@ -1146,7 +1191,10 @@ export function pagePlugin(currentPage) {
                 schedule();
             }
             const observer = new ResizeObserver(() => {
-                if (!sameEditorSize()) invalidate();
+                // A pending draw already checks the editor width and height.
+                if (frame != null) return;
+                const { width, height } = editor.dom.getBoundingClientRect();
+                if (width !== editorBounds?.width || height !== editorBounds?.height) invalidate();
             });
             observer.observe(editor.dom);
             const root = document.documentElement;

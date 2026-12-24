@@ -609,8 +609,7 @@ internal static partial class BrowserFormula
         internal bool PerCellLimit { get; } = perCellLimit;
     }
 
-    private readonly record struct FormulaCell(uint Sheet, CellAddress Address);
-    private readonly record struct ParsedFormula(Expression Expression, bool CanAuthor);
+    private readonly record struct ParsedFormula(Expression Expression, bool CanAuthor, bool Reusable = true);
 
     internal sealed partial class Calculator
     {
@@ -653,6 +652,11 @@ internal static partial class BrowserFormula
             var cell = new FormulaCell(sheet, address);
             if (_formulas.TryGetValue(cell, out var cached))
                 return cached;
+            if (FindPrevious(cell) is { } previous)
+            {
+                _workbook.GetWorksheet(sheet);
+                return (true, previous.Result, false, previous.CanAuthor);
+            }
             if (ReadFormula(cell, _workbook.GetWorksheet(sheet), text) is not { } formula)
             {
                 _formulas[cell] = default;
@@ -664,10 +668,11 @@ internal static partial class BrowserFormula
             try
             {
                 Step(0, text!.Length);
-                return (!fixedImportedResult, EvaluateFormula(cell, formula, 0), fixedImportedResult, formula.CanAuthor);
+                return (!fixedImportedResult, EvaluateFormula(cell, formula, 0, text.Length), fixedImportedResult, formula.CanAuthor);
             }
             catch (CalculationLimitException limit)
             {
+                CalculationExceededLimit();
                 // Later grid cells may finish dependencies that used this cell's allowance.
                 canRetry = limit.PerCellLimit && _expandedDependency;
                 return (!fixedImportedResult, null, fixedImportedResult, formula.CanAuthor);
@@ -726,9 +731,9 @@ internal static partial class BrowserFormula
                 return null;
             if (worksheet.IsOrdinaryFormula(cell.Address, allowXmlSpace: true))
                 return ReadImportedFallback(text) is { } fallback
-                    ? new ParsedFormula(fallback, CanAuthor: false) : ReadSupportedFormula(cell, text);
+                    ? new ParsedFormula(fallback, CanAuthor: false, Reusable: false) : ReadSupportedFormula(cell, text);
             if (worksheet.IsOrdinaryFormula(cell.Address, allowXmlSpace: true, allowCalculateAlways: true))
-                return ReadSupportedFormula(cell, text);
+                return ReadSupportedFormula(cell, text) is { } formula ? formula with { Reusable = false } : null;
 
             // Validate the source syntax as well as the translated formula at the follower.
             return text is not null && worksheet.SharedFormulaTemplateForCalculation(cell.Address) is { } template &&
@@ -751,21 +756,28 @@ internal static partial class BrowserFormula
             }
         }
 
-        private CalculationValue? EvaluateFormula(FormulaCell cell, ParsedFormula formula, int depth)
+        private CalculationValue? EvaluateFormula(FormulaCell cell, ParsedFormula formula, int depth, int textLength)
         {
             if (!_active.Add(cell))
                 return null;
             var previousCell = _currentCell;
+            var previousTrace = _trace;
+            var trace = _canTrack ? new FormulaTrace(this, depth, textLength) { Reusable = formula.Reusable } : null;
             _currentCell = cell;
+            _trace = trace;
             var expression = formula.Expression;
             _formulaStack?.Add((cell, expression));
             try
             {
+                FormulaEvaluated.Value?.Invoke(cell.Sheet, cell.Address.ToString());
                 var result = Evaluate(expression, depth + 1);
                 if (_checkingCycle)
                     return result;
                 var fixedImportedResult = expression is ImportedFallback;
-                return (_formulas[cell] = (!fixedImportedResult, result?.Type == ExcelCellType.Blank ? Zero : result,
+                result = result?.Type == ExcelCellType.Blank ? Zero : result;
+                if (trace is not null)
+                    CompleteTrace(cell, trace, result, formula.CanAuthor);
+                return (_formulas[cell] = (!fixedImportedResult, result,
                     fixedImportedResult, formula.CanAuthor)).Result;
             }
             finally
@@ -773,28 +785,40 @@ internal static partial class BrowserFormula
                 if (_formulaStack is { } stack)
                     stack.RemoveAt(stack.Count - 1);
                 _currentCell = previousCell;
+                _trace = previousTrace;
                 _active.Remove(cell);
             }
         }
 
-        private CalculationValue? Resolve(FormulaCell cell, int depth)
+        private CalculationValue? Resolve(FormulaCell cell, int depth, bool trackCell = true)
         {
             Step(depth);
+            if (trackCell)
+                _trace?.AddCell(cell);
             if (_workbook.InvalidPreviewFormulas(cell.Sheet)?.Contains(cell.Address) == true)
             {
                 _nonScalarReferences++;
+                ObserveReference(cell, depth);
                 return ValueError;
             }
             if (!_checkingCycle && _formulas.TryGetValue(cell, out var formula))
             {
                 _nonScalarReferences++;
+                ObserveReference(cell, depth);
                 return formula.Result;
+            }
+            if (FindPrevious(cell) is { } previous)
+            {
+                _nonScalarReferences++;
+                _trace?.Reference(depth, previous.Cost);
+                return previous.Result;
             }
             if (_scalars.TryGetValue(cell, out var scalar))
                 return scalar;
             if (_active.Contains(cell))
             {
                 _nonScalarReferences++;
+                ObserveReference(cell, depth);
                 return ResolveCycle(cell, depth);
             }
             var address = cell.Address;
@@ -802,6 +826,7 @@ internal static partial class BrowserFormula
             if (worksheet.IsCalculatedCell(address))
             {
                 _nonScalarReferences++;
+                ObserveReference(cell, depth);
                 return null;
             }
             var value = worksheet.Value(address);
@@ -816,10 +841,17 @@ internal static partial class BrowserFormula
                 };
             _nonScalarReferences++;
             _expandedDependency = true;
-            Step(depth, Math.Min(value.RawValue?.Length ?? 0, MaxImportedStoredFormulaLength));
+            var textLength = Math.Min(value.RawValue?.Length ?? 0, MaxImportedStoredFormulaLength);
+            Step(depth, textLength, track: false);
             if (ReadFormula(cell, worksheet, value.RawValue) is { } parsed &&
                 (!_checkingCycle || parsed.Expression is not ImportedFallback))
-                return EvaluateFormula(cell, parsed, depth);
+            {
+                var result = EvaluateFormula(cell, parsed, depth, textLength);
+                ObserveReference(cell, depth);
+                return result;
+            }
+            _trace?.Step(depth, textLength);
+            ObserveReference(cell, depth);
             if (!_checkingCycle)
                 _formulas[cell] = default;
             return null;
@@ -1073,6 +1105,7 @@ internal static partial class BrowserFormula
             if (_scalarAggregates.TryGetValue(key, out var cached) &&
                 _remaining >= cached.Steps && _budget.CanTake(cached.Steps))
             {
+                _trace?.AddRange(target);
                 Step(depth, cached.Steps);
                 return cached.Result;
             }
@@ -1142,6 +1175,7 @@ internal static partial class BrowserFormula
 
         private IEnumerable<CalculationValue?> AggregateRangeValues(WorkbookRange target, int depth, bool includeMissing = false)
         {
+            _trace?.AddRange(target);
             var worksheet = _workbook.GetWorksheet(target.Sheet);
             var cells = target.Cells;
             if (!includeMissing && !worksheet.IntersectsCalculatedRange(cells))
@@ -1149,17 +1183,17 @@ internal static partial class BrowserFormula
                 // Charge for scanning worksheet rows as well as resolving stored cells.
                 Step(depth, 1 + (cells.End.Row - cells.Start.Row) / 32);
                 foreach (var address in worksheet.Addresses(cells))
-                    yield return Resolve(new FormulaCell(target.Sheet, address), depth);
+                    yield return Resolve(new FormulaCell(target.Sheet, address), depth, trackCell: false);
                 yield break;
             }
 
             // A missing cell in an array or data table can have an unavailable calculated result.
             for (var row = cells.Start.Row; row <= cells.End.Row; row++)
                 for (var column = cells.Start.Column; column <= cells.End.Column; column++)
-                    yield return Resolve(new FormulaCell(target.Sheet, new CellAddress(row, column)), depth);
+                    yield return Resolve(new FormulaCell(target.Sheet, new CellAddress(row, column)), depth, trackCell: false);
         }
 
-        private void Step(int depth, int units = 1)
+        private void Step(int depth, int units = 1, bool track = true)
         {
             _remaining -= units;
             if (depth > MaxEvaluationDepth)
@@ -1168,6 +1202,8 @@ internal static partial class BrowserFormula
                 throw new CalculationLimitException(perCellLimit: true);
             if (!_budget.Take(units))
                 throw new CalculationLimitException();
+            if (track)
+                _trace?.Step(depth, units);
         }
     }
 

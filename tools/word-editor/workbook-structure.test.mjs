@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
-const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const [markup, ...scripts] = await Promise.all([
-    'Workbook.html', 'editor-toolbar.js', 'workbook-client.js', 'workbook-summary.js', 'workbook-charts.js', 'editor-session.js',
+    'Workbook.html', 'editor-toolbar.js', 'workbook-client.js', 'workbook-charts.js', 'editor-session.js',
     'editor-menu.js', 'workbook.js',
-].map(name => readFile(new URL(name, assets), 'utf8')));
+].map(readAsset));
 const id = '19e24826-d120-4747-9e4b-c67676760c17';
 const sheetName = 'Sales figures';
 const tableRange = { startRow: 2, startColumn: 2, endRow: 4, endColumn: 3 };
@@ -1557,7 +1556,7 @@ test('palette worksheet commands protect pending names and use the selected shee
 test('palette focus and command discovery leave a pending formula untouched', async t => {
     const workbook = await openWorkbook(t, view());
     const { document, window, element, grid } = workbook;
-    window.eval(await readFile(new URL('editor-commands.js', assets), 'utf8'));
+    window.eval(await readAsset('editor-commands.js'));
     workbook.edit('=A2+7');
     document.querySelector('.editor-command-trigger').focus();
     document.querySelector('.editor-command-trigger').click();
@@ -1635,7 +1634,7 @@ test('cell notes on empty cells use single commands, preserve whitespace and fol
 test('note search opens one action and drafts stay with the original cell', async t => {
     const workbook = await openWorkbook(t, noteView(1, { A1: 'Original note' }));
     const { window, document, element, dialog } = workbook;
-    window.eval(await readFile(new URL('editor-commands.js', assets), 'utf8'));
+    window.eval(await readAsset('editor-commands.js'));
     document.querySelector('.editor-command-trigger').click();
     const search = document.querySelector('.editor-command-input');
     search.value = 'note';
@@ -2668,7 +2667,7 @@ test('table actions are searchable and send one cell for a selected table range'
     initial.sheets[0].layout.tables[0].calculatedColumns = [3];
     const workbook = await openWorkbook(t, initial, headerView(2));
     const { document, element, window, requests } = workbook;
-    window.eval(await readFile(new URL('editor-commands.js', assets), 'utf8'));
+    window.eval(await readAsset('editor-commands.js'));
     const input = element('editor-command-panel').querySelector('[role="combobox"]');
     const search = text => {
         input.value = text;

@@ -9,19 +9,23 @@ internal sealed record BrowserWorkbookDimension(string Sheet, bool Row, int Inde
 internal static partial class BrowserWorkbook
 {
     internal static MemoryStream Apply(Stream input, BrowserChange[]? changes, BrowserWorkbookDimension[] dimensions) =>
-        WithWorkbook(input, workbook =>
+        WithWorkbook(input, (workbook, packageKey, reuse) =>
         {
             if (workbook.BlocksPlainEdits())
                 throw InputError("Open this protected, signed, or legacy shared workbook in Excel to edit it.");
 
             var changed = false;
+            var calculator = new BrowserFormula.WorkbookCalculator(workbook, new());
+            List<BrowserFormula.FormulaCell> edits = [];
             if (changes is { Length: > 0 })
             {
-                var calculator = new BrowserFormula.WorkbookCalculator(workbook, new());
-                changed = ApplyChanges(workbook, calculator, changes, persist: true, out var valuesChanged);
+                changed = ApplyChanges(workbook, calculator, changes, persist: true, out var valuesChanged, edits);
+                StartCalculation(calculator, packageKey, edits, reuse, previewMatches: changes.All(static change => change.Format is null));
                 if (valuesChanged)
                     BrowserWorkbookCharts.RefreshCaches(workbook, calculator);
             }
+            else
+                StartCalculation(calculator, packageKey, edits: null, reuse);
 
             var sheets = workbook.VisibleWorksheets(MaxSheets).ToDictionary(sheet => sheet.Name, StringComparer.Ordinal);
             foreach (var group in dimensions.GroupBy(dimension => dimension.Sheet, StringComparer.Ordinal))
@@ -39,7 +43,7 @@ internal static partial class BrowserWorkbook
                 workbook.MarkSheetChanged(sheet.SheetId);
                 changed = true;
             }
-            return changed ? workbook.SaveForEditor() : workbook.UnchangedForEditor();
+            return changed ? SaveCalculation(workbook, calculator) : workbook.UnchangedForEditor();
         });
 }
 

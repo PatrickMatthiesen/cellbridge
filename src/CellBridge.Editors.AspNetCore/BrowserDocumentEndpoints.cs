@@ -71,9 +71,9 @@ internal static partial class BrowserDocumentEndpoints
             MapDownload(routes, slidesPath, format, "application/vnd.openxmlformats-officedocument.presentationml.presentation");
             MapPresence(routes, slidesPath, format, mount);
             MapDocument<SlidesSaveRequest, BrowserDeck>(routes, slidesPath, format, mount,
-                BrowserSlides.Read, ValidSlidesSave, (stream, edit, _) => edit.Edit is { } authoring
+                BrowserSlides.Read, ValidSlidesSave, (stream, edit, _) => (edit.Edit is { } authoring
                     ? BrowserSlides.Author(stream, authoring)
-                    : BrowserSlides.Apply(stream, edit.Changes!),
+                    : BrowserSlides.ApplyForSave(stream, edit.Changes!), null),
                 SlidesResponse);
         }
     }
@@ -98,7 +98,7 @@ internal static partial class BrowserDocumentEndpoints
 
     private static void MapDocument<TRequest, TContent>(RouteGroupBuilder routes, string pattern, DocumentFormat format, Guid? mount,
         Func<Stream, BrowserMergeScope?, TContent> read, Func<TRequest, bool> validate,
-        Func<Stream, TRequest, CellBridgeActor, MemoryStream> apply,
+        Func<Stream, TRequest, CellBridgeActor, (MemoryStream Package, Func<BrowserMergeScope?, TContent>? Read)> apply,
         Func<DocumentView, TContent, string?, HistoryResponse, IResult> respond)
         where TRequest : class, ISaveRequest
     {
@@ -118,11 +118,13 @@ internal static partial class BrowserDocumentEndpoints
                 ? await PrepareHistoryAsync(context, documents, actor, format, opened, historyRequest, mount)
                 : default;
             if (historyError is not null) return historyError;
-            using var updated = restored ?? apply(opened.Content, edit, actor);
+            var (candidate, project) = restored is null ? apply(opened.Content, edit, actor) : (restored, null);
+            using var updated = candidate;
             if (CheckPackageSize(updated.Length, format) is { } error) return error;
             updated.Position = 0;
             using var scope = mount.HasValue ? new BrowserMergeScope(opened.Package, format.Extension) : null;
-            var content = read(updated, scope);
+            // A prepared reader must validate the same serialized candidate that we pass to commit.
+            var content = project is not null ? project(scope) : read(updated, scope);
             var mergeScope = scope?.Finish();
             if (restored is not null && format.Extension != ".xlsx")
             {
@@ -295,23 +297,25 @@ internal static partial class BrowserDocumentEndpoints
             table.CanEditStructure || table.Cells().Any(cell =>
                 cell.Paragraphs.Any(p => p.CanEditText || p.Picture?.CanEdit == true))) == true;
 
-    private static MemoryStream ApplyWord(Stream stream, WordSaveRequest edit, CellBridgeActor actor) => edit switch
+    private static (MemoryStream Package, Func<BrowserMergeScope?, BrowserWordView>? Read) ApplyWord(
+        Stream stream, WordSaveRequest edit, CellBridgeActor actor) => edit switch
     {
-        { StyleEdit: { } style } => WordEditingPackage.EditStyle(stream, style),
-        { ReferenceEdit: { } reference } => WordEditingPackage.EditReference(stream, reference),
-        { TableEdit: { } table } => WordEditingPackage.EditTable(stream, table),
-        { PictureInsert: { } picture } => WordEditingPackage.InsertPicture(stream, picture),
-        { ObjectEdit: { } change } => WordEditingPackage.EditObject(stream, change),
-        { PageSetup: { } pageSetup } => WordEditingPackage.EditPageSetup(stream, pageSetup),
-        { Review: { } review } => BrowserWord.Review(stream, review, actor.Identity.DisplayName),
-        _ => BrowserWord.Apply(stream, edit.Paragraphs!)
+        { StyleEdit: { } style } => (WordEditingPackage.EditStyle(stream, style), null),
+        { ReferenceEdit: { } reference } => (WordEditingPackage.EditReference(stream, reference), null),
+        { TableEdit: { } table } => (WordEditingPackage.EditTable(stream, table), null),
+        { PictureInsert: { } picture } => BrowserWord.PreparePictureInsert(stream, picture),
+        { ObjectEdit: { } change } => (WordEditingPackage.EditObject(stream, change), null),
+        { PageSetup: { } pageSetup } => (WordEditingPackage.EditPageSetup(stream, pageSetup), null),
+        { Review: { } review } => (BrowserWord.Review(stream, review, actor.Identity.DisplayName), null),
+        _ => BrowserWord.PrepareParagraphSave(stream, edit.Paragraphs!)
     };
 
     private static bool ValidWordRevision(WordRevisionRequest edit) =>
         edit.Source >= 0 && edit.Id is { Length: > 0 } && edit.Decision is "accept" or "reject";
 
-    private static MemoryStream ApplyWordRevision(Stream stream, WordRevisionRequest edit, CellBridgeActor actor) =>
-        BrowserWord.Review(stream, new(edit.Decision!, edit.Source, edit.Id), actor.Identity.DisplayName);
+    private static (MemoryStream Package, Func<BrowserMergeScope?, BrowserWordView>? Read) ApplyWordRevision(
+        Stream stream, WordRevisionRequest edit, CellBridgeActor actor) =>
+        (BrowserWord.Review(stream, new(edit.Decision!, edit.Source, edit.Id), actor.Identity.DisplayName), null);
 
     private static IResult WordRevisions(DocumentView view, BrowserWordView document)
     {

@@ -96,6 +96,10 @@ internal static partial class BrowserSlides
     internal static MemoryStream Apply(Stream input, BrowserSlideChange[] changes) =>
         WithPackage(input, deck => deck.Apply(changes));
 
+    // The endpoint projects the serialized candidate before committing it.
+    internal static MemoryStream ApplyForSave(Stream input, BrowserSlideChange[] changes) =>
+        WithPackage(input, deck => deck.Apply(changes, validateProjection: false));
+
     private static T WithPackage<T>(Stream input, Func<Deck, T> action, bool projectSavedPackage = false)
     {
         var inputPackage = RawOfficeZip.EditorInput.Read(input, Limits.MaxPackageBytes,
@@ -221,7 +225,7 @@ internal static partial class BrowserSlides
             return result;
         }
 
-        internal MemoryStream Apply(BrowserSlideChange[] changes)
+        internal MemoryStream Apply(BrowserSlideChange[] changes, bool validateProjection = true)
         {
             if (changes is null || changes.Length > MaxChanges)
                 throw new InvalidDataException("Send at most 1,000 paragraph changes per save.");
@@ -245,6 +249,7 @@ internal static partial class BrowserSlides
                     change.Text.Length == 0 && change.Format is null)
                 {
                     EditSlide(new BrowserSlideEdit("slideInsert", Math.Max(0, _slides.Count - 1)));
+                    validateProjection = true;
                     continue;
                 }
                 if (change.Slide < 0 || change.Slide >= _slides.Count || change.Paragraph < 0 || change.Shape == 0)
@@ -259,6 +264,7 @@ internal static partial class BrowserSlides
                 if (change.Shape is Title or Body && change.Paragraph == 0 && HasVirtualShape(slide, change.Shape))
                 {
                     Materialize(slide, change.Shape, text, change.Format);
+                    validateProjection = true;
                     continue;
                 }
 
@@ -275,8 +281,8 @@ internal static partial class BrowserSlides
 
             if (_changes.Count == 0)
                 return _zip.UnchangedForEditor();
-            // Check projection limits before returning a changed package to direct callers.
-            ReadSlides(fingerprint: null);
+            if (validateProjection)
+                ReadSlides(fingerprint: null);
             return _zip.RewriteForEditor(_changes, new HashSet<string>(), Limits, _budget);
         }
 

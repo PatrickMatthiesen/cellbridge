@@ -1,14 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
-const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
-const readAsset = name => readFile(new URL(name, assets), 'utf8');
-let wordBundle;
 const id = '19e24826-d120-4747-9e4b-c67676760c17';
 const origin = 'https://cellbridge.test';
 const library = origin + '/library';
@@ -88,23 +83,13 @@ async function openEditor(t, name, data, post, { fakeTimers = false } = {}) {
         return post(requests.length);
     };
     const scripts = name === 'Workbook'
-        ? ['workbook-client.js', 'workbook-summary.js', 'editor-session.js', 'workbook.js']
-        : name === 'Slides' ? ['editor-session.js', 'slides.js'] : ['editor-session.js'];
+        ? ['workbook-client.js', 'editor-session.js', 'workbook.js']
+        : name === 'Slides' ? ['editor-session.js', 'slides.js'] : ['editor-session.js', 'word.js'];
     if (name === 'Workbook') {
         document.documentElement.style.cssText =
             '--row-height: 28px; --column-width: 126px; --cell-font: 14px; --row-header: 46px;';
     }
     for (const script of scripts) window.eval(await readAsset(script));
-    if (name === 'Word') {
-        // jsdom does not execute module scripts. Bundle Word when a Word test runs.
-        const { outputFiles: [wordScript] } = await (wordBundle ??= build({
-            entryPoints: [fileURLToPath(new URL('word.js', assets))],
-            bundle: true,
-            format: 'iife',
-            write: false,
-        }));
-        window.eval(wordScript.text);
-    }
     await setImmediate();
     const status = document.getElementById('save-status');
     assert.equal(status.textContent, 'Saved');

@@ -12,11 +12,10 @@ internal static partial class WordEditingPackage
 {
     internal static MemoryStream InsertPicture(Stream input, WordPictureInsert edit)
     {
-        var (output, index) = WithProjectionDocument(input, document => document.InsertPicture(edit), LayoutMode.PictureInsert);
+        var (output, read) = PreparePictureInsert(input, edit);
         try
         {
-            if (ReadView(output).Layout.Blocks[index].Picture is not { CanEdit: true })
-                throw new InvalidDataException("This picture cannot be edited within the browser's Word display limits.");
+            read(null);
             output.Position = 0;
             return output;
         }
@@ -25,6 +24,19 @@ internal static partial class WordEditingPackage
             output.Dispose();
             throw;
         }
+    }
+
+    internal static (MemoryStream Package, Func<Action<string?>?, WordEditingView> Read) PreparePictureInsert(
+        Stream input, WordPictureInsert edit)
+    {
+        var (package, index) = WithProjectionDocument(input, document => document.InsertPicture(edit), LayoutMode.PictureInsert);
+        return (package, appendStructure =>
+        {
+            var view = ReadView(package, appendStructure);
+            if (view.Layout.Blocks[index].Picture is not { CanEdit: true })
+                throw new InvalidDataException("This picture cannot be edited within the browser's Word display limits.");
+            return view;
+        });
     }
 
     private sealed partial class Document

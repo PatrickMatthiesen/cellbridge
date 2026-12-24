@@ -40,8 +40,8 @@ public sealed class WorkbookIntegrationTests
         Assert.Contains("id=\"cell-editor\"", html);
         Assert.Contains($"data-document-id=\"{workbook.ResourceId:D}\"", html);
         Assert.Contains($"data-api-url=\"/api/workbooks/{workbook.ResourceId:D}\"", html);
-        var scripts = Regex.Matches(html, """<script\b[^>]*\ssrc="/_cellbridge/editors/[^/"?]+/((?:editor-session|workbook(?:-client|-summary)?)\.js)"[^>]*>""");
-        Assert.Equal(new[] { "workbook-client.js", "workbook-summary.js", "editor-session.js", "workbook.js" },
+        var scripts = Regex.Matches(html, """<script\b[^>]*\ssrc="/_cellbridge/editors/[^/"?]+/((?:editor|workbook(?:-client)?)\.js)"[^>]*>""");
+        Assert.Equal(new[] { "editor.js", "workbook-client.js", "workbook.js" },
             scripts.Select(script => script.Groups[1].Value));
 
         using var anonymous = fixture.CreateClient();

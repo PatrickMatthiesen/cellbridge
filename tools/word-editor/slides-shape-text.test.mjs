@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
-const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const [html, ...scripts] = await Promise.all(['Slides.html', 'editor-session.js', 'editor-toolbar.js',
     'editor-commands.js', 'editor-menu.js', 'editor-colors.js', 'slides.js']
-    .map(name => readFile(new URL(name, assets), 'utf8')));
+    .map(readAsset));
 
 const empty = {
     id: 8, x: 10, y: 10, width: 75, height: 45, fontSize: 12, paragraphs: [], canAddText: true,

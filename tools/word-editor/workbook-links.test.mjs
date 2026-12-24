@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
-const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const [markup, ...scripts] = await Promise.all([
-    'Workbook.html', 'editor-toolbar.js', 'editor-commands.js', 'workbook-client.js', 'workbook-summary.js',
+    'Workbook.html', 'editor-toolbar.js', 'editor-commands.js', 'workbook-client.js',
     'workbook-charts.js', 'editor-session.js', 'editor-menu.js', 'workbook.js',
-].map(name => readFile(new URL(name, assets), 'utf8')));
+].map(readAsset));
 const id = '19e24826-d120-4747-9e4b-c67676760c17';
 const targetSheet = "Field log's!";
 const merge = { startRow: 4, endRow: 4, startColumn: 1, endColumn: 2 };

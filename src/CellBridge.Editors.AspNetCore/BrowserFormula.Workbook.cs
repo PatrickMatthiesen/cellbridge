@@ -52,6 +52,16 @@ internal static partial class BrowserFormula
 
         internal bool Date1904 => _workbook.Date1904;
         internal IReadOnlyList<ExcelSheet> VisibleWorksheets { get; }
+        internal bool HasInvalidPreviewFormulas => _invalidPreviewFormulas is not null;
+
+        internal void TrackCalculations(CalculationSnapshot? seed)
+        {
+            // Saving can rewrite the workbook part across the bounded metadata reader's size threshold.
+            if (_workbook.WorkbookPartLength <= MaxMetadataCharacters)
+                _calculator.TrackCalculations(seed);
+        }
+
+        internal CalculationSnapshot? Snapshot() => _calculator.Snapshot();
 
         private static int ReadIterationLimit(XElement root)
         {

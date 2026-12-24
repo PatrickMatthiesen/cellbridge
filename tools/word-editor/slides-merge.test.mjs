@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
-const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const [markup, sessionScript, toolbarScript, colorsScript, chartScript, menuScript, slidesScript] = await Promise.all(
     ['Slides.html', 'editor-session.js', 'editor-toolbar.js', 'editor-colors.js', 'workbook-charts.js', 'editor-menu.js', 'slides.js']
-        .map(name => readFile(new URL(name, assets), 'utf8')));
+        .map(readAsset));
 
 const shape = paragraphs => ({
     id: 1, x: 0, y: 0, width: 50, height: 50, fontSize: 10, bold: false, color: null,
@@ -2389,7 +2388,7 @@ test('Slides supports section rename from keyboard, menu and palette with Escape
     assert.equal(document.activeElement, byId('section-name'));
     key(document.activeElement, 'Enter');
     assert.deepEqual(requests, [get]);
-    document.defaultView.eval(await readFile(new URL('editor-commands.js', assets), 'utf8'));
+    document.defaultView.eval(await readAsset('editor-commands.js'));
     document.querySelector('.editor-command-trigger').click();
     const search = document.querySelector('.editor-command-input');
     search.value = 'Rename section';
@@ -3474,7 +3473,7 @@ test('Slides hyperlink shortcuts follow the command scheme and respect selection
     assert.ok(key(field, 'k', { metaKey: true }));
     field.dispatchEvent(new window.Event('compositionend'));
     assert.equal(dialog.open, false);
-    window.eval(await readFile(new URL('editor-commands.js', assets), 'utf8'));
+    window.eval(await readAsset('editor-commands.js'));
     const palette = byId('editor-command-panel');
     const search = palette.querySelector('[role="combobox"]');
     field.setSelectionRange(2, 6);

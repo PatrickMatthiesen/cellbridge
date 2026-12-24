@@ -108,27 +108,21 @@ public sealed class StandaloneEditorTests
         await AssertAssetAsync(owner, iconUrl, "image/png");
         var script = await ReadJavaScriptAsync(owner, scriptUrl);
 
-        await ReadJavaScriptAsync(owner, AssetUrl(owner, html, "editor-session.js"));
-        await ReadJavaScriptAsync(owner, AssetUrl(owner, html, "editor-toolbar.js"));
-        await AssertAssetAsync(owner, AssetUrl(owner, html, "editor-toolbar.css"), "text/css");
-        await ReadJavaScriptAsync(owner, AssetUrl(owner, html, "editor-commands.js"));
-        await AssertAssetAsync(owner, AssetUrl(owner, html, "editor-commands.css"), "text/css");
-        await ReadJavaScriptAsync(owner, AssetUrl(owner, html, "editor-menu.js"));
-        await AssertAssetAsync(owner, AssetUrl(owner, html, "editor-menu.css"), "text/css");
-        if (route is "word" or "slides")
-            await ReadJavaScriptAsync(owner, AssetUrl(owner, html, "editor-table-picker.js"));
+        await AssertAssetAsync(owner, AssetUrl(owner, html, "editor.js"), "text/javascript");
+        await AssertAssetAsync(owner, AssetUrl(owner, html, "editor.css"), "text/css");
+        await AssertStatusAsync(owner, new Uri(scriptUrl, $"../stale/{sample.AssetName}.js").PathAndQuery, HttpStatusCode.NotFound);
         if (route == "word")
         {
-            var engine = Regex.Match(script, """\bfrom\s+['"](\./word-engine\.js)['"]""");
-            Assert.True(engine.Success, "Word must import its embedded engine by a relative URL.");
-            var engineScript = await ReadJavaScriptAsync(owner, new Uri(scriptUrl, engine.Groups[1].Value));
+            var imports = Regex.Matches(script, """\bfrom\s*['"]([^'"]+\.js)['"]""")
+                .Select(match => match.Groups[1].Value).Distinct();
+            var engine = Assert.Single(imports);
+            Assert.Equal("./word-engine.js", engine);
+            var engineScript = await ReadJavaScriptAsync(owner, new Uri(scriptUrl, engine));
             Assert.Contains("export", engineScript);
-            foreach (var module in new[] { "word-layout.js", "word-tables.js", "word-charts.js" })
-                await ReadJavaScriptAsync(owner, new Uri(scriptUrl, module));
         }
         else if (route == "workbooks")
         {
-            await ReadJavaScriptAsync(owner, AssetUrl(owner, html, "workbook-charts.js"));
+            await AssertAssetAsync(owner, AssetUrl(owner, html, "workbook-client.js"), "text/javascript");
         }
 
         await AssertStatusAsync(owner, new Uri(scriptUrl, "unknown-editor-asset.js").PathAndQuery, HttpStatusCode.NotFound);

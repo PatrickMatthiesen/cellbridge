@@ -1,0 +1,91 @@
+import { drafts, editing, inlineDraft, writeBlocked } from './access.js';
+import { cellEdit, controls, linkDialog, paragraphDialog } from './controls.js';
+import { blockText } from './document/blocks.js';
+import { updateFindControls } from './document/search.js';
+import { makeDocument } from './document/serialization.js';
+import { model } from './document/sources.js';
+import { mountEditor } from './editor.js';
+import { updateObjectRecovery } from './objects/controls.js';
+import { updateDocumentDetails } from './outline.js';
+import { updateReviewControls } from './review/controls.js';
+import { showPanel } from './review/panel.js';
+import { suggestedBlocks, suggestionLabel } from './review/suggestions.js';
+import { request } from './save/api.js';
+import { updateHistoryButtons } from './save/history.js';
+import { setStatus, showNotice } from './save/notice.js';
+import { installPeerRevision, useRevision } from './save/revision.js';
+import { updateSaveStatus } from './save/status.js';
+import { session, sync, view } from './session.js';
+import { updateToolbar } from './toolbar/toolbar.js';
+
+let loading = false;
+
+export async function load() {
+    if (loading || view) return;
+    loading = true;
+    setStatus('loading', 'Loading…');
+    showNotice();
+    controls.loading.hidden = false;
+    try {
+        const data = await request();
+        useRevision(data);
+        model.baseline = makeDocument(data.paragraphs, model);
+        controls.workspace.hidden = false;
+        if (model.reviewsBySource.size && !window.matchMedia('(max-width: 970px), (max-height: 420px)').matches) showPanel(true);
+        updateReviewControls();
+        mountEditor(model.baseline);
+        updateDocumentDetails();
+        updateToolbar();
+        updateFindControls();
+        updateSaveStatus();
+        if (data.presenceScope) {
+            session.collaborate({
+                snapshot: () => model.revision,
+                busy: () => Boolean(drafts.review || drafts.comment || drafts.object || sync.saving || editing.reviewing || sync.reconciling || writeBlocked() ||
+                    view.composing || view.dragging || (editing.canEdit && view.state.storedMarks) ||
+                    paragraphDialog.open || linkDialog.open ||
+                    controls.tools.querySelector(':is([role="combobox"], #word-style-expand)[aria-expanded="true"]')),
+                load: signal => request({ signal }),
+                install: installPeerRevision,
+                onPeerChange(pending) {
+                    sync.peerRefreshPending = pending;
+                    updateHistoryButtons();
+                },
+            });
+        }
+    } catch (error) {
+        controls.workspace.hidden = true;
+        setStatus('error', 'Could not open');
+        showNotice(error.message, { retry: true });
+    } finally {
+        loading = false;
+        controls.loading.hidden = true;
+    }
+}
+
+export function bindSaveControls() {
+    document.addEventListener('editorsaveavailabilitychange', () => {
+        if (!view) return;
+        updateSaveStatus();
+        updateObjectRecovery();
+    });
+    controls.save.addEventListener('click', () => { view.focus(); void session.flush({ explicit: true }); });
+    controls.retry.addEventListener('click', load);
+    controls.copy.addEventListener('click', async () => {
+        const lines = [];
+        const isSuggestion = inlineDraft();
+        const tableDraft = drafts.object?.kind === 'text';
+        const label = isSuggestion && suggestionLabel();
+        if (isSuggestion) lines.push(...suggestedBlocks(view.state.doc).map(block => block.textContent));
+        else if (tableDraft) lines.push(drafts.object.rich?.state.doc.textContent ?? cellEdit.input.value);
+        else view.state.doc.forEach(block => lines.push(blockText(block)));
+        try {
+            await navigator.clipboard.writeText(lines.join('\n'));
+            const message = isSuggestion ? `Suggested ${label} copied.` : tableDraft ? 'Table draft copied.' : 'Document text copied.';
+            showNotice(message + (sync.failure?.conflict ? ' Reload the page to continue editing.' : ''), { copy: true });
+        } catch {
+            showNotice(tableDraft ? 'Select the table draft and copy it manually.'
+                : 'Clipboard access is unavailable. Select the text in the document and copy it manually.', { copy: true });
+        }
+    });
+}

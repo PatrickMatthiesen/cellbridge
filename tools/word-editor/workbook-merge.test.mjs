@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
-const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
-const readAsset = name => readFile(new URL(name, assets), 'utf8');
 const [markup, ...scripts] = await Promise.all([
-    'Workbook.html', 'workbook-client.js', 'workbook-summary.js', 'editor-session.js', 'workbook.js',
+    'Workbook.html', 'workbook-client.js', 'editor-session.js', 'workbook.js',
 ].map(readAsset));
 const id = '19e24826-d120-4747-9e4b-c67676760c17';
 

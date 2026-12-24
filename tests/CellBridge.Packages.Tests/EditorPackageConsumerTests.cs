@@ -67,7 +67,8 @@ public sealed class EditorPackageConsumerTests
         var scriptPath = await CheckPageAssetAsync($"{assetName}.js", "src", "text/javascript");
         await CheckPageAssetAsync($"{assetName}.css", "href", "text/css");
         await CheckPageAssetAsync("cellbridge-icon.png", "href", "image/png");
-        await CheckPageAssetAsync("editor-session.js", "src", "text/javascript");
+        await CheckPageAssetAsync("editor.js", "src", "text/javascript");
+        await CheckPageAssetAsync("editor.css", "href", "text/css");
 
         switch (route)
         {
@@ -76,13 +77,11 @@ public sealed class EditorPackageConsumerTests
                 Assert.True(view.RootElement.GetProperty("canReview").GetBoolean());
                 Assert.Equal(JsonValueKind.Array, view.RootElement.GetProperty("revisions").ValueKind);
                 Assert.Equal(JsonValueKind.Array, view.RootElement.GetProperty("comments").ValueKind);
-                await CheckPageAssetAsync("word-workspace.js", "src", "text/javascript");
                 var scriptUrl = new Uri(client.BaseAddress!, scriptPath);
                 await CheckAssetAsync(client, new Uri(scriptUrl, "word-engine.js").PathAndQuery, "text/javascript");
                 break;
             case "workbooks":
                 await CheckPageAssetAsync("workbook-client.js", "src", "text/javascript");
-                await CheckPageAssetAsync("workbook-summary.js", "src", "text/javascript");
                 break;
         }
 

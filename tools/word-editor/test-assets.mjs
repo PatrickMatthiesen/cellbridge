@@ -1,0 +1,19 @@
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+
+const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
+const bundles = new Map();
+
+// jsdom evaluates classic scripts. Compile each editor once per test file from
+// source so individual tests can supply the session or chart helpers they use.
+export function readAsset(name) {
+    const url = new URL(name, assets);
+    if (!['word.js', 'workbook.js', 'slides.js'].includes(name)) return readFile(url, 'utf8');
+    if (!bundles.has(name)) {
+        bundles.set(name, build({
+            entryPoints: [fileURLToPath(url)], bundle: true, format: 'iife', write: false,
+        }).then(({ outputFiles }) => outputFiles[0].text));
+    }
+    return bundles.get(name);
+}

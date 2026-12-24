@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
-const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const [markup, ...scripts] = await Promise.all([
-    'Workbook.html', 'workbook-client.js', 'workbook-summary.js', 'workbook-charts.js',
+    'Workbook.html', 'workbook-client.js', 'workbook-charts.js',
     'workbook-formulas.js', 'editor-session.js', 'workbook.js'
-].map(name => readFile(new URL(name, assets), 'utf8')));
+].map(readAsset));
 const workbookId = '19e24826-d120-4747-9e4b-c67676760c17';
 
 async function open(t, { cells = [], date1904 = false, layout, otherSheets = [], write } = {}) {
@@ -98,7 +97,7 @@ test('function suggestions support keyboard navigation and preserve the draft an
 });
 
 test('autocomplete covers the browser formula parser catalog', async t => {
-    const parser = await readFile(new URL('../BrowserFormula.cs', assets), 'utf8');
+    const parser = await readAsset('../BrowserFormula.cs');
     const mapping = parser.slice(parser.indexOf('var function = name switch'), parser.indexOf('var arguments = new List<Expression>'));
     const supported = [...mapping.matchAll(/"([A-Z][A-Z0-9]*)"/g)].map(([, name]) => name).sort();
     const page = await open(t);

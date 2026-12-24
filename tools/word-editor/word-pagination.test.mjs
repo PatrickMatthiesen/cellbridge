@@ -25,6 +25,7 @@ function editorFixture(t, data, { wrapAt = Infinity, appendOrigin = false, ignor
     const { window } = new JSDOM('<div id="paper"></div>', { runScripts: 'outside-only' });
     window.eval(script.text);
     const { document, word } = window;
+    Object.defineProperty(document, 'fonts', { value: new window.EventTarget() });
     const queue = new Map();
     let nextFrame = 0;
     window.requestAnimationFrame = callback => {
@@ -313,7 +314,65 @@ test('ordinary typing maps break and dot leader decorations and measures only th
     assert.deepEqual(measurements.filter(({ element }) => element !== view.dom).map(({ element }) => element), [block]);
 });
 
-test('wrapping, paragraph spacing, and toggling a dot leader trigger full measurement', t => {
+test('wraps reuse paragraph bounds, remap earlier typing and skip measuring unchanged page breaks', t => {
+    const { view, flush, pages, measurements, notifyResize, pendingFrames, footers } = editorFixture(t, [
+        ['A'], ['B'], ['C'], ['D'], ['E'], ['F'], ['G', 'p', { paragraph: { breakBefore: true } }], ['H'], ['I'],
+    ]);
+    flush();
+    view.dispatch(view.state.tr.insertText('x', 2));
+    flush();
+    measurements.length = 0;
+    view.dispatch(view.state.tr.insertText('\nZ', view.state.doc.content.size - 1));
+    notifyResize();
+    notifyResize();
+    assert.equal(pendingFrames(), 1);
+    assert.equal(measurements.length, 0, 'Pending edits absorb resize notifications without forcing layout');
+    flush();
+    assert.deepEqual(pages(), [['Ax', 'B', 'C', 'D'], ['E', 'F'], ['G', 'H', 'I\nZ']]);
+    assert.deepEqual(measurements.map(read => read.element), [view.dom, view.dom.lastElementChild, view.dom]);
+    const end = view.state.doc.content.size - 1;
+    for (const restore of [false, true]) {
+        measurements.length = 0;
+        view.dispatch(restore ? view.state.tr.insertText('\nZ', end - 2) : view.state.tr.delete(end - 2, end));
+        flush();
+        assert.deepEqual(measurements.map(read => read.element), [view.dom, view.dom.lastElementChild, view.dom]);
+    }
+
+    measurements.length = 0;
+    view.dispatch(view.state.tr.insertText('\nY', 3));
+    flush();
+    assert.deepEqual(pages(), [['Ax\nY', 'B', 'C'], ['D', 'E', 'F'], ['G', 'H', 'I\nZ']]);
+    assert.deepEqual(footers(), ['Page 1 of 3', 'Page 2 of 3', 'Page 3 of 3']);
+    assert.ok(measurements.every(read => !read.measuring), 'No need to hide gaps for a known height change');
+    assert.deepEqual(measurements.filter(read => read.element.tagName === 'P').map(read => read.element.textContent),
+        ['Ax\nY', 'D', 'G']);
+
+    view.dispatch(view.state.tr.delete(3, 5));
+    flush();
+    assert.deepEqual(pages(), [['Ax', 'B', 'C', 'D'], ['E', 'F'], ['G', 'H', 'I\nZ']]);
+});
+
+test('font loads, zoom and width changes invalidate cached bounds even with an edit already queued', t => {
+    const { view, flush, measurements, resizeWidth, pendingFrames } = editorFixture(t, [
+        ['A'], ['B'], ['C'], ['D'], ['E'],
+    ]);
+    const doc = view.dom.ownerDocument;
+    flush();
+    for (const change of [
+        () => doc.fonts.dispatchEvent(new doc.defaultView.Event('loadingdone')),
+        () => resizeWidth(270),
+        () => { view.dom.currentCSSZoom = 1.1; },
+    ]) {
+        measurements.length = 0;
+        view.dispatch(view.state.tr.insertText('x', 2));
+        change();
+        assert.equal(pendingFrames(), 1);
+        flush();
+        assert.equal(measurements.filter(read => read.measuring && read.element.tagName === 'P').length, 5);
+    }
+});
+
+test('a wrap concealed by minimum height, paragraph spacing, and toggling a dot leader trigger full measurement', t => {
     const fixture = editorFixture(t, [
         ['First'], ['Next'], ['Tab', 'p', { paragraph: { dotLeader: 100 } }],
     ], { wrapAt: 6 });

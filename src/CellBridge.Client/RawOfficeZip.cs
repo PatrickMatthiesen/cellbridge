@@ -14,6 +14,7 @@ internal sealed class RawOfficeZip : IDisposable
     private const uint LocalSignature = 0x04034b50;
     private static readonly Uri PackageRoot = new("https://package.invalid/");
     private readonly byte[] _bytes;
+    private readonly int _packageLength;
     private readonly ZipArchive _archive;
     private readonly int _end;
     private readonly int _directory;
@@ -94,21 +95,23 @@ internal sealed class RawOfficeZip : IDisposable
 
     internal RawOfficeZip(byte[] bytes, long maxExpandedBytes, PackageMemoryBudget budget,
         long maxPartBytes = long.MaxValue, int maxEntries = ushort.MaxValue - 1)
-        : this(bytes, maxExpandedBytes, budget, maxPartBytes, maxEntries, validateExpanded: true)
+        : this(bytes, bytes.Length, maxExpandedBytes, budget, maxPartBytes, maxEntries, validateExpanded: true)
     {
     }
 
     internal RawOfficeZip(EditorInput input, OfficePackageLimits limits, PackageMemoryBudget budget)
-        : this(input.Bytes, limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries,
+        : this(input.Bytes, input.Bytes.Length, limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries,
             validateExpanded: !input.VerifiedProjection)
     {
         _ownsValidatedEditorInput = !input.VerifiedProjection;
     }
 
-    private RawOfficeZip(byte[] bytes, long maxExpandedBytes, PackageMemoryBudget budget,
+    private RawOfficeZip(byte[] buffer, int packageLength, long maxExpandedBytes, PackageMemoryBudget budget,
         long maxPartBytes, int maxEntries, bool validateExpanded)
     {
-        _bytes = bytes;
+        _bytes = buffer;
+        _packageLength = packageLength;
+        var bytes = buffer.AsSpan(0, packageLength);
         _end = FindEnd(bytes);
         if (_end < 0)
             throw new InvalidDataException("The package ZIP directory is missing.");
@@ -123,7 +126,7 @@ internal sealed class RawOfficeZip : IDisposable
         _directory = (int)directory;
         budget.Charge(count * 640L + size * 2L + 65_536);
 
-        _archive = new ZipArchive(new MemoryStream(bytes, writable: false));
+        _archive = new ZipArchive(new MemoryStream(buffer, 0, packageLength, writable: false));
         try
         {
             if (_archive.Entries.Count != count)
@@ -132,7 +135,7 @@ internal sealed class RawOfficeZip : IDisposable
             _parts = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
             var centralOffset = _directory;
             long expanded = 0;
-            Span<byte> buffer = validateExpanded ? stackalloc byte[8192] : [];
+            Span<byte> expandedBuffer = validateExpanded ? stackalloc byte[8192] : [];
             for (var i = 0; i < count; i++)
             {
                 if (centralOffset > _end - 46 || U32(bytes, centralOffset) != DirectorySignature ||
@@ -152,7 +155,7 @@ internal sealed class RawOfficeZip : IDisposable
                 if (part.Length > maxPartBytes || part.Length > maxExpandedBytes - expanded)
                     throw new InvalidDataException("The package exceeds the expanded size limit.");
                 if (validateExpanded)
-                    ValidateExpandedSize(part, buffer, maxExpandedBytes - expanded);
+                    ValidateExpandedSize(part, expandedBuffer, maxExpandedBytes - expanded);
                 expanded += part.Length;
             }
             if (centralOffset != _end)
@@ -183,7 +186,7 @@ internal sealed class RawOfficeZip : IDisposable
             throw new InvalidDataException("The ZIP entry expanded size does not match its header.");
     }
 
-    internal int PackageBytes => _bytes.Length;
+    internal int PackageBytes => _packageLength;
     internal long ExpandedBytes { get; }
     internal IEnumerable<string> PartPaths => _parts.Keys;
     internal bool Contains(string part) => _parts.ContainsKey(part);
@@ -264,9 +267,9 @@ internal sealed class RawOfficeZip : IDisposable
 
         if (changes.Count == 0 && removed.Count == 0 && binaryAdditions.Count == 0 && replacedPart is null)
         {
-            if (_bytes.LongLength > limits.MaxPackageBytes)
+            if (_packageLength > limits.MaxPackageBytes)
                 throw new InvalidDataException("The edited file exceeds the package size limit.");
-            return _bytes.ToArray();
+            return _bytes.AsSpan(0, _packageLength).ToArray();
         }
 
         long replacedLength = 0;
@@ -297,8 +300,10 @@ internal sealed class RawOfficeZip : IDisposable
             if (replacedPart is { } replacementPart)
                 WriteBinaryPart(zip, replacementPart.Path, replacementPart.Data.Span);
         }
-        using var changedZip = new RawOfficeZip(replacements.ToArray(), limits.MaxExpandedBytes, budget,
-            limits.MaxPartBytes, limits.MaxEntries);
+        // The archive writer is closed and the buffer stays private until the replacement records are copied.
+        // Validate the written ZIP directly, excluding the unused stream capacity.
+        using var changedZip = new RawOfficeZip(replacements.GetBuffer(), (int)replacements.Length,
+            limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries, validateExpanded: true);
         var changedNames = changedZip._entries.ToDictionary(entry => entry.Name, StringComparer.OrdinalIgnoreCase);
         var added = changedZip._entries.Where(entry => !_parts.ContainsKey(entry.Name)).ToArray();
         long expanded = ExpandedBytes - replacedLength + changedZip.ExpandedBytes;
@@ -312,7 +317,7 @@ internal sealed class RawOfficeZip : IDisposable
             throw new InvalidDataException("The edited package exceeds the expanded size or ZIP32 entry limit.");
 
         var prefixLength = _localEntries.Length == 0 ? _directory : _localEntries[0].LocalOffset;
-        var endLength = _bytes.Length - _end;
+        var endLength = _packageLength - _end;
         long packageLength = (long)prefixLength + endLength;
         foreach (var entry in _entries)
         {
@@ -361,7 +366,7 @@ internal sealed class RawOfficeZip : IDisposable
         if (position != output.Length - endLength)
             throw new InvalidDataException("The edited package ZIP length does not match the calculated size.");
         var end = output.AsSpan(position);
-        _bytes.AsSpan(_end).CopyTo(end);
+        _bytes.AsSpan(_end, endLength).CopyTo(end);
         var count = checked((ushort)entryCount);
         BinaryPrimitives.WriteUInt16LittleEndian(end[8..], count);
         BinaryPrimitives.WriteUInt16LittleEndian(end[10..], count);

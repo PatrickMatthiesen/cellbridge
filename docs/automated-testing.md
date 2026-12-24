@@ -290,7 +290,13 @@ a grouped table and sections. The runner writes desktop and 390-pixel
 screenshots and downloads under `artifacts/browser-editors/authoring/`. It
 checks the downloads with Open XML validation and assertions for the edits.
 
-Run `npm ci` and `npm test` in `tools/word-editor` for JavaScript checks,
+Run `npm ci` and `npm run build` in `tools/word-editor` before building the .NET
+projects after JavaScript or CSS changes. The entry points under
+`src/CellBridge.Editors.AspNetCore/Assets/entries` assemble shared controls and
+each editor. The build writes minified files under `Assets/bundles` and rebuilds
+`word-engine.js` and its license notice. CI checks the committed outputs.
+
+Run `npm test` in the same directory for JavaScript checks,
 including toolbar interactions, browser presence, save and recovery. On a machine
 with limited memory, run the same tests one file at a time with
 `node --test --test-concurrency=1`.

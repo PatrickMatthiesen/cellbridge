@@ -486,9 +486,10 @@ The editors accept files up to 16 MiB. Word and Slides accept PNG and JPEG
 uploads up to 1.4 MiB each. Word accepts up to 2 MiB per save.
 Excel accepts up to 1,000 cell changes within 256 KiB. Slides accepts up to
 1,000 paragraph changes within 2 MiB. Complex files have further limits.
-The editor package embeds the built Word engine.
-To rebuild it, run `npm ci` and `npm run build` in
-`tools/word-editor`. Run `npm test` there to check editing and saving.
+The editor package embeds the minified editor scripts, styles and Word engine.
+After changing their sources, run `npm ci` and `npm run build` in
+`tools/word-editor`. Commit the rebuilt assets with the source changes.
+Run `npm test` there to check editing and saving.
 The [Chromium authoring tests](docs/automated-testing.md#chromium-editor-authoring-tests)
 start a disposable WebDemo site, edit all three formats and validate
 the downloads. You can also use the site for

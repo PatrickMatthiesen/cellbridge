@@ -20,7 +20,8 @@
     <InternalsVisibleTo Include="CellBridge.WebDemo.Tests" />
   </ItemGroup>
   <ItemGroup>
-    <EmbeddedResource Include="Assets/*" LogicalName="CellBridge.Editors.Assets.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Assets/*.html;Assets/*.png;Assets/*.txt;Assets/*.d.ts;Assets/word-engine.js;Assets/bundles/*"
+                      LogicalName="CellBridge.Editors.Assets.%(Filename)%(Extension)" />
     <None Update="Assets/word-engine.LICENSE.txt" Pack="true" PackagePath="word-engine.LICENSE.txt" />
   </ItemGroup>
 </Project>

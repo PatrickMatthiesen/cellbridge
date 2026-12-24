@@ -15,7 +15,8 @@ internal static partial class BrowserDocumentEndpoints
         MapDocument<WorkbookSaveRequest, BrowserSheet[]>(routes, pattern, format with
         {
             InvalidEditMessage = "Send a workbook version with cell changes or dimensions, one workbook edit, or one restore proof."
-        }, mount, BrowserWorkbook.Read, ValidWorkbookSave, ApplyWorkbook, WorkbookResponse);
+        }, mount, BrowserWorkbook.Read, ValidWorkbookSave, (stream, edit, actor) => (ApplyWorkbook(stream, edit, actor), null),
+            WorkbookResponse);
 
     private static MemoryStream ApplyWorkbook(Stream stream, WorkbookSaveRequest edit, CellBridgeActor _) =>
         edit.Edit is { } authoring ? BrowserWorkbook.Author(stream, authoring) :

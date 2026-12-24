@@ -131,7 +131,6 @@ for (const [name, firstAction] of [['Word', '.word-document-actions'], ['Workboo
         assert.equal(request.headers['X-CellBridge-CSRF'], 'csrf');
         await setImmediate();
 
-        assert.ok(page.document.querySelector('link[href$="/editor-presence.css"]'));
         const details = page.document.querySelector('.masthead > .editor-presence');
         assert.equal(details.nextElementSibling, page.document.querySelector(firstAction));
         assert.equal(details.hidden, false);

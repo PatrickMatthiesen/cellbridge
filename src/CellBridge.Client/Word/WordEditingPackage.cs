@@ -258,7 +258,8 @@ internal static partial class WordEditingPackage
 
         internal WordParagraphProjection[] Read() => Project();
 
-        private WordParagraphProjection[] Project(bool[]? restrictedGaps = null, WordBlockLayout[]? layouts = null)
+        private WordParagraphProjection[] Project(bool[]? restrictedGaps = null, WordBlockLayout[]? layouts = null,
+            ParagraphReuse? reuse = null)
         {
             var paragraphs = new WordParagraphProjection[_blocks.Length];
             var remainingRuns = MaxRuns;
@@ -270,7 +271,9 @@ internal static partial class WordEditingPackage
                 var range = ranges[index];
                 if (restrictedGaps is not null)
                     restrictedGaps[index + 1] = range.ContinuesRange;
-                var paragraph = paragraphs[index] = ProjectBlock(index, range, out var display);
+                string? display = null;
+                var paragraph = paragraphs[index] = range.Isolated && reuse?.At(index, _blocks[index]) is { } previous
+                    ? previous : ProjectBlock(index, range, out display);
                 if (layouts is not null)
                     layouts[index] = ReadBlockLayout(_blocks[index], paragraph, range.Isolated, display, ref tableBudget);
                 foreach (var run in paragraph.Runs)
@@ -745,7 +748,7 @@ internal static partial class WordEditingPackage
             return defaults?.Element(W("jc")) is { } alignment ? ProjectionAlignment(AttributeValue(alignment)) : "left";
         }
 
-        internal MemoryStream Apply(WordParagraphProjection[] paragraphs)
+        internal MemoryStream Apply(WordParagraphProjection[] paragraphs, Action<ParagraphReuse>? captureReuse = null)
         {
             if (_locked)
                 throw new InvalidDataException("Open this protected or signed document in Word to edit it.");
@@ -754,6 +757,10 @@ internal static partial class WordEditingPackage
             var restrictedGaps = new bool[_blocks.Length + 1];
             var original = Project(restrictedGaps);
             ValidateEdits(paragraphs, original, restrictedGaps);
+            var reusable = captureReuse is not null && paragraphs.Length == original.Length &&
+                _zip.PartLength(_documentPath) <= MaxReusableParagraphXmlBytes &&
+                paragraphs.Select((paragraph, index) => paragraph.Source == index).All(matches => matches)
+                ? new (XElement Block, WordParagraphProjection Projection)?[original.Length] : null;
             var references = ReadEditableReferences(original);
             var retained = paragraphs.Select(paragraph => paragraph.Source).OfType<int>().ToHashSet();
             if (references.Bookmarks.Keys.Any(source => !retained.Contains(source)))
@@ -781,7 +788,11 @@ internal static partial class WordEditingPackage
                 else
                 {
                     var bookmark = paragraph.Source is int existing ? references.Bookmarks.GetValueOrDefault(existing) : null;
-                    changed |= EditParagraph(element, paragraph, before, bookmark);
+                    if (EditParagraph(element, paragraph, before, bookmark))
+                        changed = true;
+                    else if (reusable is not null && before is { Source: int sameSource } &&
+                        element.Elements().All(child => child.Name == W("pPr") || child.Name == W("r")))
+                        reusable[sameSource] = (element, before);
                     if (bookmark is not null && before is not null)
                     {
                         var oldText = string.Concat(before.Runs.Select(run => run.Text)).Trim();
@@ -806,10 +817,13 @@ internal static partial class WordEditingPackage
             changed |= RemoveUntil(ref next, _section);
             if (headingEdits.Count > 0)
                 changed |= RefreshContentsLabels(references, headingEdits);
-            if (!changed)
-                return _zip.UnchangedForEditor();
-            SaveNumbering();
-            return SaveDocumentForEditor();
+            if (changed)
+                SaveNumbering();
+            var package = changed ? SaveDocumentForEditor() : _zip.UnchangedForEditor();
+            if (reusable is not null && headingEdits.Count == 0 && _listEdits.Count == 0 &&
+                (!changed || _changes.Count == 1) && reusable.Any(item => item.HasValue))
+                captureReuse!(new ParagraphReuse(_documentPath, reusable));
+            return package;
         }
 
         private static bool RemoveUntil(ref XElement? next, XElement? boundary)

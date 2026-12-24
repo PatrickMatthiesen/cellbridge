@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Xml;
@@ -56,17 +57,27 @@ internal static partial class BrowserWorkbook
         Array.ConvertAll(Enum.GetNames<ExcelCellType>(), JsonNamingPolicy.CamelCase.ConvertName);
 
     public static BrowserSheet[] Read(Stream input, BrowserMergeScope? scope = null) =>
-        WithWorkbook(input, workbook => Project(workbook, new(workbook, new()), scope),
-            projectSavedPackage: true);
+        WithWorkbook(input, (workbook, packageKey, reuse) =>
+        {
+            var calculator = new BrowserFormula.WorkbookCalculator(workbook, new());
+            StartCalculation(calculator, packageKey, edits: null, reuse);
+            var result = Project(workbook, calculator, scope);
+            BrowserFormula.CalculationCache.Store(packageKey, calculator.Snapshot());
+            return result;
+        }, projectSavedPackage: true);
 
     internal static BrowserSheet[] Preview(Stream input, BrowserChange[] changes, bool calculatedOnly = false,
         bool isolateInvalidFormulas = false) =>
-        WithWorkbook(input, workbook =>
+        WithWorkbook(input, (workbook, packageKey, reuse) =>
         {
             var calculator = new BrowserFormula.WorkbookCalculator(workbook, new());
-            ApplyChanges(workbook, calculator, changes, persist: false, out var valuesChanged, isolateInvalidFormulas);
-            return Project(workbook, calculator, scope: null, preview: true, valuesChanged: valuesChanged,
+            List<BrowserFormula.FormulaCell> edits = [];
+            ApplyChanges(workbook, calculator, changes, persist: false, out var valuesChanged, edits, isolateInvalidFormulas);
+            var key = StartCalculation(calculator, packageKey, edits, reuse);
+            var result = Project(workbook, calculator, scope: null, preview: true, valuesChanged: valuesChanged,
                 calculatedOnly: calculatedOnly);
+            BrowserFormula.CalculationCache.Store(key, calculator.Snapshot());
+            return result;
         });
 
     private static BrowserSheet[] Project(ExcelPackage workbook,
@@ -318,18 +329,21 @@ internal static partial class BrowserWorkbook
     };
 
     public static MemoryStream Apply(Stream input, BrowserChange[] changes) =>
-        WithWorkbook(input, workbook =>
+        WithWorkbook(input, (workbook, packageKey, reuse) =>
         {
             var calculator = new BrowserFormula.WorkbookCalculator(workbook, new());
-            if (!ApplyChanges(workbook, calculator, changes, persist: true, out var valuesChanged))
+            List<BrowserFormula.FormulaCell> edits = [];
+            if (!ApplyChanges(workbook, calculator, changes, persist: true, out var valuesChanged, edits))
                 return workbook.UnchangedForEditor();
+            StartCalculation(calculator, packageKey, edits, reuse, previewMatches: changes.All(static change => change.Format is null));
             if (valuesChanged)
                 BrowserWorkbookCharts.RefreshCaches(workbook, calculator);
-            return workbook.SaveForEditor();
+            return SaveCalculation(workbook, calculator);
         });
 
     private static bool ApplyChanges(ExcelPackage workbook, BrowserFormula.WorkbookCalculator calculator,
-        BrowserChange[] changes, bool persist, out bool valuesChanged, bool isolateInvalidFormulas = false)
+        BrowserChange[] changes, bool persist, out bool valuesChanged, List<BrowserFormula.FormulaCell> effectiveEdits,
+        bool isolateInvalidFormulas = false)
     {
         valuesChanged = false;
         if (changes is null || changes.Length > MaxChanges)
@@ -450,7 +464,12 @@ internal static partial class BrowserWorkbook
                 workbook.MarkSheetChanged(sheetId);
                 if (changedCells.Count > 0)
                     workbook.PruneCalculationChain(sheetId, changedCells);
+                foreach (var address in styles.Keys)
+                    if (!changedCells.Contains(address))
+                        effectiveEdits.Add(new(sheetId, address));
             }
+            foreach (var address in changedCells)
+                effectiveEdits.Add(new(sheetId, address));
             valuesChanged |= changedCells.Count > 0;
             changed = true;
         }
@@ -530,16 +549,33 @@ internal static partial class BrowserWorkbook
             ? ExcelCellValue.Number(number) : ExcelCellValue.String(value);
     }
 
-    private static T WithWorkbook<T>(Stream input, Func<ExcelPackage, T> action, bool projectSavedPackage = false)
+    private static T WithWorkbook<T>(Stream input, Func<ExcelPackage, T> action) =>
+        WithWorkbook(input, (workbook, _, _) => action(workbook), trackCalculation: false);
+
+    private static T WithWorkbook<T>(Stream input, Func<ExcelPackage, string, bool, T> action,
+        bool projectSavedPackage = false, bool trackCalculation = true)
     {
         try
         {
             var package = RawOfficeZip.EditorInput.Read(input, Limits.MaxPackageBytes,
                 "The workbook exceeds the browser's file size limit.", projectSavedPackage);
-            var budget = new PackageMemoryBudget(Limits.MaxSessionBytes);
-            budget.Charge(package.Bytes.LongLength + package.BufferCapacity);
-            using var workbook = new ExcelPackage(package, Limits, budget);
-            return action(workbook);
+            var key = trackCalculation ? Convert.ToHexString(SHA256.HashData(package.Bytes)) : "";
+            try
+            {
+                return Run(reuse: trackCalculation);
+            }
+            catch (BrowserFormula.RetryColdCalculation)
+            {
+                return Run(reuse: false);
+            }
+
+            T Run(bool reuse)
+            {
+                var budget = new PackageMemoryBudget(Limits.MaxSessionBytes);
+                budget.Charge(package.Bytes.LongLength + package.BufferCapacity);
+                using var workbook = new ExcelPackage(package, Limits, budget);
+                return action(workbook, key, reuse);
+            }
         }
         catch (Exception error) when (error is IOException or XmlException or ArgumentException or
             InvalidOperationException or FormatException or OverflowException or NotSupportedException)

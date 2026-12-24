@@ -1,0 +1,187 @@
+import { canRenameHeader, worksheetDialogOpen } from './actions.js';
+import { address } from './addresses.js';
+import { resetPendingCalculation } from './calculation.js';
+import { renderCharts } from './charts.js';
+import { updateControls } from './controls.js';
+import { setNotice } from './draft.js';
+import {
+    alignments, colorTools, element, filterDialog, findBar, fontInputs, grid, nameBox, numberFormat,
+    placeholder, retry, sheetNameForm, structureDialog, tabs, toolbar
+} from './elements.js';
+import { readOnlyCell } from './entries.js';
+import { refreshFilter } from './filter-view.js';
+import { indexMatches } from './find-index.js';
+import { worksheetContextAnchor } from './grid-view.js';
+import { indexWorkbook } from './index-workbook.js';
+import { appearanceIdAt, conditionalStats, paintRowLabels, renderedRows, updateRenderedCell } from './paint.js';
+import { configureStructure } from './panels.js';
+import { renderedWindow } from './render.js';
+import { session } from './session.js';
+import { refreshSheet } from './sheets.js';
+import { authoring, cursor, gesture, inputState, model, redo, submission, transfer, undo } from './state.js';
+import { showStructureMessage } from './structure-draft.js';
+
+const { documentId, apiUrl } = document.body.dataset;
+
+function canReuseViewport(data, worksheet) {
+    if (!worksheet || worksheet.name !== model.sheet?.name || !renderedWindow ||
+        data.canEdit !== model.workbook.canEdit || data.canWrite !== model.workbook.canWrite ||
+        data.sheets.length !== model.workbook.sheets.length ||
+        data.sheets.some((sheet, index) => sheet.name !== model.workbook.sheets[index].name) ||
+        gesture.dragging || gesture.fillDrag || worksheetContextAnchor || worksheetDialogOpen()) return false;
+    const previous = model.sheet;
+    const { appearances: oldStyles, ...oldLayout } = previous.layout ?? {};
+    const { appearances: newStyles, ...newLayout } = worksheet.layout ?? {};
+    if (previous.readOnly !== worksheet.readOnly || previous.date1904 !== worksheet.date1904 ||
+        JSON.stringify(oldLayout) !== JSON.stringify(newLayout) ||
+        JSON.stringify(previous.readOnlyRows) !== JSON.stringify(worksheet.readOnlyRows) ||
+        JSON.stringify([...previous.links]) !== JSON.stringify([...worksheet.links]) ||
+        JSON.stringify([...previous.notes]) !== JSON.stringify([...worksheet.notes]) ||
+        JSON.stringify([...previous.internalLinks]) !== JSON.stringify([...worksheet.internalLinks])) return false;
+
+    // A save can add or renumber styles even when only bold, fill, or a number format changed.
+    // Compare the properties painted by applyBorders once per style. updateCellContent
+    // refreshes numberCode and the editable formatting separately.
+    const signatures = new Map();
+    function signature(style) {
+        if (!style) return '';
+        if (!signatures.has(style)) {
+            const { top, right, bottom, left, indent } = style;
+            signatures.set(style, JSON.stringify([top, right, bottom, left, indent]));
+        }
+        return signatures.get(style);
+    }
+    if (signature(oldStyles?.[0]) !== signature(newStyles?.[0])) return false;
+    const sameAppearance = (row, column, key = address({ row, column })) =>
+        signature(oldStyles?.[appearanceIdAt(previous, key, row, column)]) ===
+        signature(newStyles?.[appearanceIdAt(worksheet, key, row, column)]);
+    for (const [row, { cells, merges }] of renderedRows) {
+        for (const [column, cell] of cells) {
+            const key = address({ row, column });
+            if (!sameAppearance(row, column, key) ||
+                cell.hasAttribute('aria-readonly') !== Boolean(readOnlyCell(worksheet, key) && !canRenameHeader(worksheet, key))) return false;
+        }
+        for (const { anchor, right, bottom } of merges) {
+            if (!sameAppearance(row, right) || !sameAppearance(bottom, anchor.column)) return false;
+        }
+    }
+    return true;
+}
+
+function refreshSavedCells() {
+    conditionalStats.clear();
+    indexMatches();
+    for (const [row, rendered] of renderedRows) {
+        let changed = false;
+        for (const [column, cell] of rendered.cells) {
+            if (updateRenderedCell(cell, address({ row, column }), row, column)) changed = true;
+        }
+        if (changed) paintRowLabels(rendered);
+    }
+    renderCharts();
+}
+
+export function showWorkbook(data, ownCellSave = false, view) {
+    const name = view?.sheet ?? model.sheet?.name;
+    const worksheet = data.sheets.find(worksheet => worksheet.name === name) ?? data.sheets[0];
+    if (!ownCellSave || worksheet?.name !== model.sheet?.name) {
+        cursor.filterView = undefined;
+        if (filterDialog.open) filterDialog.close();
+    }
+    const reuse = ownCellSave && canReuseViewport(data, worksheet);
+    if (reuse) {
+        worksheet.merges = model.sheet.merges;
+        worksheet.validations = model.sheet.validations;
+    }
+    model.peerRefreshPending = false;
+    model.workbook = data;
+    resetPendingCalculation();
+    model.sheet = worksheet;
+    if (view) {
+        cursor.active = view.active ?? { row: 0, column: 0 };
+        cursor.end = view.end ?? cursor.active;
+        grid.scrollTo(view.left ?? 0, view.top ?? 0);
+        cursor.selectedChart = undefined;
+    }
+    const heading = element('workbook-name');
+    if (!reuse || heading.textContent !== data.name) {
+        heading.textContent = data.name;
+        heading.title = data.name;
+        document.title = data.name + ' · CellBridge';
+    }
+    if (reuse) refreshSavedCells();
+    else refreshSheet();
+    refreshFilter();
+}
+
+export function readWorkbook(signal) {
+    return model.client.read(signal).then(indexWorkbook);
+}
+
+function busyForPeerRefresh() {
+    const focused = document.activeElement;
+    return Boolean(inputState.edit || authoring.applying || worksheetDialogOpen() || !sheetNameForm.hidden || submission.changes || submission.conflictRequiresReload || session.recoveryMessage ||
+        gesture.dragging || gesture.fillDrag || gesture.axisResize || cursor.extending || focused === nameBox || findBar.contains(focused) ||
+        element('format-tools').contains(focused) || Object.values(fontInputs).includes(focused) ||
+        Object.values(alignments).includes(focused) || focused === numberFormat ||
+        toolbar.querySelector('[aria-haspopup="menu"][aria-expanded="true"]') || colorTools.some(tool => tool.input === focused));
+}
+
+function installPeerWorkbook(data) {
+    const focused = document.activeElement;
+    const focusedTab = tabs.contains(focused) ? focused.textContent : null;
+    if (model.sheet && !data.sheets.some(worksheet => worksheet.name === model.sheet.name)) {
+        cursor.active = { row: 0, column: 0 };
+        cursor.end = cursor.active;
+        grid.scrollTo(0, 0);
+    }
+    undo.length = redo.length = 0;
+    transfer.copiedRange = undefined;
+    showWorkbook(data);
+    updateControls();
+    if (focusedTab && !focused.isConnected) {
+        const replacement = [...tabs.children].find(button => button.textContent === focusedTab);
+        (replacement ?? (model.sheet ? grid : null))?.focus({ preventScroll: true });
+    }
+}
+
+export async function load() {
+    model.loadFailed = false;
+    setNotice();
+    updateControls();
+    placeholder.textContent = 'Loading worksheet…';
+    try {
+        if (!documentId || !apiUrl) throw new Error('Open a workbook from the library.');
+        model.client = new WorkbookClient(documentId, apiUrl);
+        const data = await readWorkbook();
+        const firstLoad = !model.workbook;
+        showWorkbook(data);
+        if (firstLoad && data.presenceScope) {
+            session.collaborate({
+                snapshot: () => model.workbook,
+                busy: busyForPeerRefresh,
+                load: readWorkbook,
+                install: installPeerWorkbook,
+                onPeerChange: pending => {
+                    if (model.peerRefreshPending === pending) return;
+                    model.peerRefreshPending = pending;
+                    if (pending && structureDialog.open && authoring.target?.chartTarget) {
+                        authoring.stale = true;
+                        showStructureMessage('The workbook changed. Close this dialog and select the chart again.');
+                        configureStructure();
+                    }
+                    updateControls();
+                }
+            });
+        }
+    } catch (error) {
+        model.loadFailed = true;
+        placeholder.textContent = 'Workbook unavailable';
+        setNotice(error.message);
+    }
+    updateControls();
+}
+
+export function bindRetry() {
+    retry.addEventListener('click', load);
+}

@@ -226,6 +226,38 @@ public sealed class RawOfficeZipTests
         Assert.Equal(addition, buffer.ToArray());
     }
 
+    [Fact]
+    public void EditorRewriteAvoidsCopyingLargeReplacementZipAndProjectsItsExactLength()
+    {
+        var media = new byte[2 * 1024 * 1024];
+        new Random(17).NextBytes(media);
+        using var source = new MemoryStream(CreateRewriteArchive("document.xml"));
+        using var raw = new RawOfficeZip(ReadEditorInput(source), Limits, Budget());
+        var changes = new Dictionary<string, XDocument> { ["document.xml"] = new(new XElement("edited")) };
+        var removed = new HashSet<string>();
+        var added = (Path: "media.bin", Data: new ReadOnlyMemory<byte>(media));
+        using var warm = raw.RewriteForEditor(changes, removed, Limits, Budget(), addedPart: added);
+        var exactLimits = Limits with { MaxPackageBytes = warm.Length };
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        using var output = raw.RewriteForEditor(changes, removed, exactLimits, Budget(), addedPart: added);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        // Allow for growth of the temporary stream and the final ZIP, with room for ZIP metadata.
+        Assert.True(allocated < media.Length * 15L / 4,
+            $"Expected the rewrite to avoid a second copy of the replacement ZIP. Allocated {allocated:N0} bytes.");
+        Assert.Equal(exactLimits.MaxPackageBytes, output.Length);
+        var input = ReadEditorInput(output, projectSavedPackage: true);
+        Assert.True(input.VerifiedProjection);
+        using var projection = new RawOfficeZip(input, exactLimits, Budget());
+        Assert.Equal("edited", projection.ReadXml("document.xml", Budget()).Root!.Name.LocalName);
+        using var part = projection.OpenPart(added.Path);
+        var read = new byte[media.Length];
+        part.ReadExactly(read);
+        Assert.Equal(-1, part.ReadByte());
+        Assert.True(media.AsSpan().SequenceEqual(read));
+    }
+
     [Theory]
     [InlineData("ppt/embeddings/missing.xlsx", false)]
     [InlineData("PPT/embeddings/workbook.xlsx", false)]
