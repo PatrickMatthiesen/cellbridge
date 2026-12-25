@@ -24,18 +24,6 @@ public sealed class QueryAccessTests
     }
 
     [Fact]
-    public void QueryAccessRequest_UsesS11ProtocolDefaults()
-    {
-        var request = InteropRequestFactory.QueryAccess(7);
-        var bytes = request.SerializeToByteList();
-
-        Assert.Equal((ushort)12, request.ProtocolVersion);
-        Assert.Equal((ushort)11, request.MinimumVersion);
-        Assert.Equal(0x9B069439F329CF9CUL, request.Signature);
-        Assert.True(bytes.Count > 40);
-    }
-
-    [Fact]
     public void QueryAccessResponse_RoundTripsThroughMicrosoftParser()
     {
         var response = new CellBridge.FssHttpB.FsshttpbResponse

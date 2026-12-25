@@ -14,20 +14,36 @@ internal sealed record BrowserReviewAction(string Kind, [property: JsonRequired]
     string[]? ReplacementParagraphs = null);
 
 internal sealed record BrowserWordView(BrowserParagraph[] Paragraphs, BrowserRevision[] Revisions, BrowserComment[] Comments,
-    bool ReadOnly, bool TrackChanges, WordLayout Layout);
+    bool ReadOnly, bool TrackChanges, WordLayout Layout, bool CanEditPageSetup);
 
 internal static partial class BrowserWord
 {
-    internal static BrowserWordView ReadView(Stream input, BrowserMergeScope? scope = null)
+    internal static BrowserWordView ReadView(Stream input, BrowserMergeScope? scope = null) =>
+        ToBrowser(WordEditingPackage.ReadView(input, AppendStructure(scope)));
+
+    internal static (MemoryStream Package, Func<BrowserMergeScope?, BrowserWordView>? Read) PrepareParagraphSave(
+        Stream input, BrowserParagraph[] paragraphs)
     {
-        var view = WordEditingPackage.ReadView(input, scope is null ? null : scope.Append);
-        return new(Array.ConvertAll(view.Paragraphs, ToBrowser),
+        var (package, read) = WordEditingPackage.PrepareParagraphSave(input, Array.ConvertAll(paragraphs, ToProjection));
+        return (package, read is null ? null : scope => ToBrowser(read(AppendStructure(scope))));
+    }
+
+    internal static (MemoryStream Package, Func<BrowserMergeScope?, BrowserWordView> Read) PreparePictureInsert(
+        Stream input, WordPictureInsert edit)
+    {
+        var (package, read) = WordEditingPackage.PreparePictureInsert(input, edit);
+        return (package, scope => ToBrowser(read(AppendStructure(scope))));
+    }
+
+    private static Action<string?>? AppendStructure(BrowserMergeScope? scope) => scope is null ? null : scope.Append;
+
+    private static BrowserWordView ToBrowser(WordEditingView view) =>
+        new(Array.ConvertAll(view.Paragraphs, ToBrowser),
             Array.ConvertAll(view.Revisions, item => new BrowserRevision(item.Id, item.Source, item.Kind, item.Text,
                 item.Author, item.Date, item.Start, item.Length, item.CanReview)),
             Array.ConvertAll(view.Comments, item => new BrowserComment(item.Id, item.Source, item.ParentId, item.Text,
                 item.Author, item.Date, item.Resolved, item.Start, item.Length, item.CanReview)),
-            view.ReadOnly, view.TrackChanges, view.Layout);
-    }
+            view.ReadOnly, view.TrackChanges, view.Layout, view.CanEditPageSetup);
 
     internal static MemoryStream Review(Stream input, BrowserReviewAction action, string author) =>
         WordEditingPackage.Review(input, new(action.Kind, action.Source, action.Id, action.Text, action.Start,

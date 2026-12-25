@@ -9,9 +9,26 @@ internal sealed record BrowserSlideDrawing(string? Geometry, string? Fill, strin
     double Rotation, bool FlipHorizontal, bool FlipVertical, int? Image, BrowserSlideCrop? Crop,
     string? Dash, double[]? CustomDash, string? Head, string? Tail,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideGradient? Gradient = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlidePath[]? Paths = null);
-internal sealed record BrowserSlideCrop(double Left, double Top, double Right, double Bottom);
-internal sealed record BrowserSlideTextBox(double Left, double Top, double Right, double Bottom, string? Anchor);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlidePath[]? Paths = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? CornerRadius = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanRotate = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanCopyLine = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanEditLineStyle = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanEditPicture = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AltText = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanEditGradient = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanFlip = false);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+[JsonNumberHandling(JsonNumberHandling.Strict)]
+internal sealed record BrowserSlideCrop([property: JsonRequired] double Left, [property: JsonRequired] double Top,
+    [property: JsonRequired] double Right, [property: JsonRequired] double Bottom);
+internal sealed record BrowserSlideTextBox(double Left, double Top, double Right, double Bottom, string? Anchor,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Wrap = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? LeftInset = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? TopInset = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? RightInset = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? BottomInset = null);
 
 internal static partial class BrowserSlides
 {
@@ -19,6 +36,7 @@ internal static partial class BrowserSlides
     {
         private const long MaxProjectedImages = 8 * 1024 * 1024;
         private readonly Dictionary<ImagePart, int?> _imageIndexes = [];
+        private readonly HashSet<ImagePart> _editablePictureImages = [];
         private readonly List<string> _images = [];
         private long _remainingImageBytes = MaxProjectedImages;
 
@@ -39,7 +57,28 @@ internal static partial class BrowserSlides
         }
 
         private BrowserSlideDrawing? ReadDrawing(Slide slide, XElement shape, ShapeFormatting formatting,
-            bool includeImages, bool grouped, bool includeTextInsets, out TextInsets textInsets, ref bool incomplete)
+            bool project, bool grouped, bool includeTextInsets, out TextInsets textInsets, ref bool incomplete)
+        {
+            var drawingIncomplete = false;
+            var drawing = ReadDrawingArtwork(slide, shape, formatting, project, grouped, includeTextInsets, out textInsets,
+                ref drawingIncomplete);
+            incomplete |= drawingIncomplete;
+            if (!project || drawingIncomplete || drawing is null)
+                return drawing;
+            drawing = WithAppearanceCapabilities(slide, shape, drawing);
+            if (grouped)
+                return drawing;
+            if (shape.Name == P + "pic" && ReadEditablePicture(slide, shape) is not null)
+                drawing = drawing with { CanEditPicture = true };
+            if (drawing.Geometry == "line" && EditableStraightLineProperties(slide, shape) is { } properties)
+                return drawing with { CanCopyLine = true, CanEditLineStyle = CanEditLineStyle(properties) };
+            if (EditableShapeOutlineProperties(slide, shape, drawing) is not null)
+                drawing = drawing with { CanEditLineStyle = true };
+            return CanRotateDrawing(slide, shape, drawing) ? drawing with { CanRotate = true } : drawing;
+        }
+
+        private BrowserSlideDrawing? ReadDrawingArtwork(Slide slide, XElement shape, ShapeFormatting formatting,
+            bool project, bool grouped, bool includeTextInsets, out TextInsets textInsets, ref bool incomplete)
         {
             textInsets = default;
             var properties = shape.Element(P + "spPr");
@@ -50,7 +89,7 @@ internal static partial class BrowserSlides
             if (shape.Name == P + "pic")
             {
                 var picture = shape.Element(P + "blipFill");
-                var image = includeImages ? ReadImage(slide, picture?.Element(A + "blip")) : null;
+                var image = project ? ReadImage(slide, picture?.Element(A + "blip")) : null;
                 incomplete |= image is null || picture?.Element(A + "tile") is not null ||
                     picture?.Element(A + "blip")?.Elements().Any(element => element.Name != A + "extLst") == true;
                 var source = picture?.Element(A + "srcRect");
@@ -61,8 +100,10 @@ internal static partial class BrowserSlides
                     incomplete = true;
                     return null;
                 }
+                var description = (string?)ShapeProperties(shape)?.Attribute("descr");
                 return image is null ? null : new(null, null, null, 0, rotation, flipHorizontal, flipVertical,
-                    image, crop, null, null, null, null);
+                    image, crop, null, null, null, null,
+                    AltText: description is { Length: <= MaxPictureAltText } ? description : null);
             }
 
             XElement?[] shapeProperties = [properties, formatting.Layout?.Element(P + "spPr"),
@@ -99,21 +140,26 @@ internal static partial class BrowserSlides
             var themeLine = ThemeStyle(slide, lineRef, "lnStyleLst");
             var lineFill = FindFill(line) ?? FindFill(themeLine);
             var stroke = DrawingColor(slide, lineFill, lineRef);
-            var strokeWidth = Math.Clamp((Number(line, "w") ?? Number(themeLine, "w") ?? 12_700) / EmuPerPoint, 0, 1584);
-            var dash = (string?)(line?.Element(A + "prstDash") ?? themeLine?.Element(A + "prstDash"))?.Attribute("val");
-            var customDash = (line?.Element(A + "custDash") ?? themeLine?.Element(A + "custDash"))?
+            var strokeWidth = Math.Clamp((Number(line, "w") ?? Number(themeLine, "w") ?? 12_700) / EmuPerPoint,
+                0, MaxStrokeWidth);
+            var lineDash = line?.Elements().FirstOrDefault(IsLineDash) ?? themeLine?.Elements().FirstOrDefault(IsLineDash);
+            var dash = lineDash is not null && lineDash.Name == A + "prstDash" ? (string?)lineDash.Attribute("val") : null;
+            var customDash = lineDash is not null && lineDash.Name == A + "custDash" ? lineDash
                 .Elements(A + "ds").Take(32).SelectMany(stop => new[]
                 {
                     Math.Clamp((Number(stop, "d") ?? 0) / 100_000d, 0, 100),
                     Math.Clamp((Number(stop, "sp") ?? 0) / 100_000d, 0, 100)
-                }).ToArray();
-            var head = (string?)line?.Element(A + "headEnd")?.Attribute("type");
-            var tail = (string?)line?.Element(A + "tailEnd")?.Attribute("type");
+                }).ToArray() : null;
+            var head = (string?)(line?.Element(A + "headEnd") ?? themeLine?.Element(A + "headEnd"))?.Attribute("type");
+            var tail = (string?)(line?.Element(A + "tailEnd") ?? themeLine?.Element(A + "tailEnd"))?.Attribute("type");
             incomplete |= stroke is null && lineFill is not null && lineFill.Name != A + "noFill" ||
                 shapeProperties.Any(element => element?.Element(A + "effectLst")?.HasElements == true ||
                     element?.Element(A + "effectDag") is not null);
+            double? cornerRadius = project && geometry == "roundRect" &&
+                EditableCornerRadiusPreset(slide, shape, out var adjustment) is not null
+                ? Math.Clamp(adjustment, 0, MaxCornerAdjustment) / CornerAdjustmentPerPercent : null;
             return new(geometry, fillColor, stroke, strokeWidth, rotation, flipHorizontal, flipVertical,
-                null, null, dash, customDash, head, tail, gradient, paths);
+                null, null, dash, customDash, head, tail, gradient, paths, cornerRadius);
         }
 
         private static double Fraction(XElement? element, string name) =>
@@ -148,27 +194,32 @@ internal static partial class BrowserSlides
 
         private int? ReadImage(Slide slide, XElement? blip)
         {
-            if (slide.Part is null || (string?)blip?.Attribute(R + "embed") is not { } id ||
-                !slide.Part.TryGetPartById(id, out var part) || part is not ImagePart image)
+            if (EmbeddedImagePart(slide, (string?)blip?.Attribute(R + "embed")) is not { } image)
                 return null;
             if (_imageIndexes.TryGetValue(image, out var index))
                 return index;
 
             var length = _zip.PartLength(PartPath(image));
             var contentType = image.ContentType;
-            if (contentType is "image/png" or "image/jpeg" or "image/gif" or "image/webp" or "image/bmp" &&
-                length > 0 && length <= _remainingImageBytes)
+            if (IsPreviewImage(contentType) && length > 0 && length <= _remainingImageBytes)
             {
                 _remainingImageBytes -= length;
                 _budget.Charge(length * 4);
                 using var stream = image.GetStream(FileMode.Open, FileAccess.Read);
                 var bytes = new byte[(int)length];
                 stream.ReadExactly(bytes);
+                if (contentType == "image/png" && BrowserImage.ReadPngSize(bytes) is not null ||
+                    contentType == "image/jpeg" && BrowserImage.ReadJpegSize(bytes) is not null)
+                    _editablePictureImages.Add(image);
                 index = _images.Count;
                 _images.Add(BrowserImage.ToDataUrl(bytes, contentType));
             }
             _imageIndexes.Add(image, index);
             return index;
         }
+
+        private static ImagePart? EmbeddedImagePart(Slide slide, string? id) =>
+            id is { Length: > 0 } && slide.Part is { } source && source.TryGetPartById(id, out var part)
+                ? part as ImagePart : null;
     }
 }

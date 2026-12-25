@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 
@@ -38,6 +39,55 @@ internal static partial class ExcelFormula
     {
         "CHOOSE", "IF", "INDEX", "INDIRECT", "OFFSET", "_xlfn.XLOOKUP"
     };
+
+    internal static string RewriteWorksheetQualifiers(string formula, Func<string, string?> rename)
+    {
+        Validate(formula);
+        var previous = default(Token);
+        var copied = 0;
+        StringBuilder? result = null;
+        foreach (var token in Tokens(formula))
+        {
+            if (token.Kind == TokenKind.Sheet)
+            {
+                var name = formula.AsSpan(token.Start, token.End - token.Start - 1);
+                if (!name.Equals("#REF", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Whitespace around a 3-D separator can leave the first endpoint in its own token.
+                    if (name.IndexOfAny(':', '[', ']') >= 0 ||
+                        previous.End > previous.Start && formula[previous.Start] == ':')
+                        throw new ArgumentException("The formula has an external or 3-D worksheet reference.");
+                    var unquoted = name[0] == '\'' ? name[1..^1].ToString().Replace("''", "'", StringComparison.Ordinal)
+                        : name.ToString();
+                    if (rename(unquoted) is { } replacement)
+                    {
+                        result ??= new StringBuilder(formula.Length);
+                        result.Append(formula, copied, token.Start - copied);
+                        result.Append('\'').Append(replacement.Replace("'", "''", StringComparison.Ordinal)).Append("'!");
+                        copied = token.End;
+                    }
+                }
+            }
+            else if (token.Kind == TokenKind.Symbol && formula[token.Start] == '(' && previous.Kind == TokenKind.Name)
+            {
+                var function = formula.AsSpan(previous.Start, previous.End - previous.Start);
+                function = function[(function.LastIndexOf('.') + 1)..];
+                if (function.Equals("INDIRECT", StringComparison.OrdinalIgnoreCase) ||
+                    function.Equals("HYPERLINK", StringComparison.OrdinalIgnoreCase) ||
+                    function.Equals("SHEET", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("The formula can use a worksheet name stored as text.");
+            }
+
+            previous = token;
+        }
+
+        if (result is null)
+            return formula;
+        var rewritten = result.Append(formula, copied, formula.Length - copied).ToString();
+        if (rewritten.Length > MaxLength)
+            throw new ArgumentException("The updated formula exceeds Excel's formula length limit.");
+        return rewritten;
+    }
 
     internal static void Validate(string formula)
     {
@@ -414,7 +464,7 @@ internal static partial class ExcelFormula
                 return (null, keyword);
             }
 
-            var column = new System.Text.StringBuilder(text.Length);
+            var column = new StringBuilder(text.Length);
             for (var i = 0; i < text.Length; i++)
             {
                 if (text[i] == '\'')

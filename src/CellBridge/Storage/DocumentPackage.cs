@@ -26,6 +26,8 @@ public sealed class GraphDocumentPackageReader(
     Func<IndexedGraphScope, ExtendedId, CancellationToken, ValueTask<DataElement>> readElement,
     long maxDocumentBytes) : IDocumentPackageReader
 {
+    internal static string ScratchFilePrefix { get; } = $"cellbridge-package-{Environment.ProcessId}-";
+
     public async ValueTask<Stream> OpenReadAsync(DocumentPackage package, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDocumentBytes);
@@ -41,7 +43,7 @@ public sealed class GraphDocumentPackageReader(
             Options = FileOptions.Asynchronous | FileOptions.DeleteOnClose, BufferSize = 65536,
         };
         if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        var stream = new FileStream(Path.Combine(Path.GetTempPath(), "cellbridge-package-" + Guid.NewGuid().ToString("N")), options);
+        var stream = new FileStream(Path.Combine(Path.GetTempPath(), ScratchFilePrefix + Guid.NewGuid().ToString("N")), options);
         try
         {
             var bindings = await readBindings(package, cancellationToken);

@@ -8,12 +8,15 @@ internal sealed record WordReviewAction(string Kind, int Source, string? Id = nu
     string[]? ReplacementParagraphs = null);
 
 internal sealed record WordEditingView(WordParagraphProjection[] Paragraphs, WordTrackedChange[] Revisions, WordCommentProjection[] Comments,
-    bool ReadOnly, bool TrackChanges, WordLayout Layout);
+    bool ReadOnly, bool TrackChanges, WordLayout Layout, bool CanEditPageSetup);
 
 internal static partial class WordEditingPackage
 {
     internal static WordEditingView ReadView(Stream input, Action<string?>? appendStructure = null) =>
-        WithProjectionDocument(input, document => document.ReadView(appendStructure), LayoutMode.Display,
+        ReadView(input, appendStructure, null);
+
+    private static WordEditingView ReadView(Stream input, Action<string?>? appendStructure, ParagraphReuse? reuse) =>
+        WithProjectionDocument(input, document => document.ReadView(appendStructure, reuse), LayoutMode.Display,
             projectSavedPackage: true);
 
     internal static MemoryStream Review(Stream input, WordReviewAction action, string author) =>
@@ -34,12 +37,15 @@ internal static partial class WordEditingPackage
 
     private sealed partial class Document
     {
-        internal WordEditingView ReadView(Action<string?>? appendStructure)
+        internal WordEditingView ReadView(Action<string?>? appendStructure, ParagraphReuse? reuse)
         {
+            if (reuse?.Matches(_documentPath, _blocks.Length) != true)
+                reuse = null;
             var blocks = new WordBlockLayout[_blocks.Length];
-            var view = new WordEditingView(Project(layouts: blocks),
+            var view = new WordEditingView(Project(layouts: blocks, reuse: reuse),
                 ReadRevisions(MaxRuns, MaxText, "The document exceeds the browser's revision limit."),
-                ReadComments(), _locked, _trackChanges, new WordLayout(ReadPageLayout(), blocks));
+                ReadComments(), _locked, _trackChanges, new WordLayout(ReadPageLayout(), blocks, ReadStyles()),
+                TryGetEditablePageSetup(out _));
             if (appendStructure is not null)
                 AppendDocumentStructure(appendStructure);
             return view;
@@ -102,8 +108,11 @@ internal static partial class WordEditingPackage
         private MemoryStream SaveDocumentForEditor()
         {
             _changes[_documentPath] = _document;
-            return PackageOperation(() => _zip.RewriteForEditor(_changes, new HashSet<string>(), _limits, _budget), _packageError);
+            return SavePartsForEditor();
         }
+
+        private MemoryStream SavePartsForEditor() =>
+            PackageOperation(() => _zip.RewriteForEditor(_changes, new HashSet<string>(), _limits, _budget), _packageError);
 
         private byte[] SaveDocument()
         {

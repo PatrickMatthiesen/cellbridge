@@ -100,7 +100,13 @@ public sealed class SlidesArtworkTests
         var paragraph = Assert.Single(label.Paragraphs);
         Assert.Equal("Updated group label", paragraph.Text);
         Assert.False(paragraph.ReadOnly);
-        Assert.Equal(patch with { Bold = originalLabel.Paragraphs[0].Format!.Bold }, paragraph.Format);
+        var originalFormat = originalLabel.Paragraphs[0].Format!;
+        Assert.Equal(patch with
+        {
+            Bold = originalFormat.Bold,
+            Underline = originalFormat.Underline,
+            FontFamily = originalFormat.FontFamily
+        }, paragraph.Format);
 
         saved.Position = 0;
         originalStream.Position = 0;

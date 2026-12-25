@@ -1,0 +1,93 @@
+import { tableLayouts } from '../../word-tables.js';
+import { alignments, lists, styleTags, validLineSpacing, validParagraphSettings, validRun } from '../document/format.js';
+import { model } from '../document/sources.js';
+
+const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
+const requestEncoder = new TextEncoder();
+const api = document.body.dataset.apiUrl;
+
+function parseResponse(data) {
+    if (!data || typeof data.name !== 'string' || typeof data.canEdit !== 'boolean' ||
+        typeof data.csrfToken !== 'string' || (typeof data.version !== 'string' && !Number.isSafeInteger(data.version)) ||
+        (data.history != null && (typeof data.history !== 'string' || !data.history)) ||
+        (data.presenceScope != null && typeof data.presenceScope !== 'string') ||
+        !Array.isArray(data.paragraphs)) {
+        throw new Error('The server returned an invalid document.');
+    }
+    let lastSource = -1;
+    for (const paragraph of data.paragraphs) {
+        if (!paragraph || !Object.hasOwn(styleTags, paragraph.style) || !alignments.has(paragraph.align) ||
+            typeof paragraph.readOnly !== 'boolean' || !Array.isArray(paragraph.runs) ||
+            paragraph.runs.some(run => !validRun(run)) ||
+            (paragraph.list != null && !lists.has(paragraph.list)) ||
+            !validLineSpacing(paragraph) ||
+            !validParagraphSettings(paragraph.settings) ||
+            (paragraph.settingLocks != null && (!Number.isInteger(paragraph.settingLocks) ||
+                paragraph.settingLocks < 0 || paragraph.settingLocks > 63)) ||
+            (paragraph.readOnlyReason != null && typeof paragraph.readOnlyReason !== 'string') ||
+            (paragraph.source !== null && (!Number.isSafeInteger(paragraph.source) || paragraph.source <= lastSource))) {
+            throw new Error('The server returned an invalid document block.');
+        }
+        if (paragraph.source !== null) lastSource = paragraph.source;
+    }
+    for (const list of [data.revisions ?? [], data.comments ?? []]) {
+        if (!Array.isArray(list) || list.some(item => !item || typeof item.id !== 'string' ||
+            !Number.isSafeInteger(item.source) || !Number.isSafeInteger(item.start) || item.start < 0 ||
+            !Number.isSafeInteger(item.length) || item.length < 0 || typeof item.text !== 'string')) {
+            throw new Error('The server returned invalid review details.');
+        }
+    }
+    return data;
+}
+
+function* revisionPictures(layout) {
+    for (const block of layout?.blocks ?? []) {
+        if (block.picture) yield block.picture;
+        for (const table of tableLayouts(block.table))
+        for (const row of table.rows) {
+            for (const cell of row.cells) {
+                for (const paragraph of cell.paragraphs) {
+                    if (paragraph.picture) yield paragraph.picture;
+                }
+            }
+        }
+    }
+}
+
+function restoreRevisionPictures(data, revision, digest) {
+    const invalid = () => new Error('The server returned invalid document pictures.');
+    if (!digest || data.imageDigest !== digest) throw invalid();
+    const previous = Array.from(revisionPictures(revision.layout), picture => picture.dataUrl);
+    const pictures = Array.from(revisionPictures(data.layout));
+    if (!previous.length || pictures.length !== previous.length || pictures.some((picture, index) =>
+        picture.dataUrl !== '' || typeof previous[index] !== 'string' || !previous[index])) throw invalid();
+    pictures.forEach((picture, index) => { picture.dataUrl = previous[index]; });
+}
+
+export async function request(options, revision) {
+    const response = await fetch(api, {
+        cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' }, ...options,
+        redirect: options?.method === 'POST' ? 'manual' : 'follow',
+    });
+    const result = await response.json().catch(() => null);
+    if (response.ok && result !== null) {
+        if (result.imagesReused === true) {
+            restoreRevisionPictures(result, revision, options?.headers?.['X-CellBridge-Image-Digest']);
+        }
+        return parseResponse(result);
+    }
+    const error = typeof result?.error === 'string' ? result.error : '';
+    throw Object.assign(new Error(error || 'The server did not return a document.'), { status: response.status });
+}
+
+export async function post(writer, change, revision = model.revision) {
+    const body = JSON.stringify({ version: revision.version, history: revision.history ?? undefined, ...change });
+    if (requestEncoder.encode(body).length > MAX_REQUEST_BYTES) {
+        throw new Error('This document exceeds the 2 MiB browser save limit.');
+    }
+    const headers = { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CellBridge-CSRF': revision.csrfToken };
+    if (typeof revision.imageDigest === 'string' && /^[A-Fa-f0-9]{64}$/.test(revision.imageDigest)) {
+        headers['X-CellBridge-Image-Digest'] = revision.imageDigest;
+    }
+    return writer.post(() => request({ method: 'POST', headers, body }, revision));
+}

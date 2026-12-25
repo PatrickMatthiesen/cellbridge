@@ -1,13 +1,20 @@
-using System.Text;
+using System.Text.Json.Serialization;
 using System.Xml.Linq;
 
 namespace CellBridge.Editors.AspNetCore;
 
-internal sealed record BrowserSlideTable(BrowserSlideTableRow[] Rows, double[] Columns, bool CanEdit);
+internal sealed record BrowserSlideTable(BrowserSlideTableRow[] Rows, double[] Columns, bool CanEdit,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool TextOnly = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanSeparateObjects = false);
 internal sealed record BrowserSlideTableRow(double Height, BrowserSlideTableCell[] Cells);
 internal sealed record BrowserSlideTableCell(int Column, int RowSpan, int ColSpan, string Text, string? Fill, string? Border,
-    string? TextColor = null, bool? Bold = null, BrowserSlideTableTextRun[]? TextRuns = null, string?[]? BorderColors = null);
-internal readonly record struct BrowserSlideTableTextRun(int Start, int Length, string? Color, bool? Bold);
+    string? TextColor = null, bool? Bold = null, BrowserSlideTableTextRun[]? TextRuns = null, string?[]? BorderColors = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideFormat? Format = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideTableParagraph[]? Paragraphs = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool FormatReadOnly = false);
+internal readonly record struct BrowserSlideTableTextRun(int Start, int Length, string? Color, bool? Bold,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideFormat? Format = null);
+internal readonly record struct BrowserSlideTableParagraph(int Start, int Length, string Align);
 
 internal static partial class BrowserSlides
 {
@@ -44,6 +51,28 @@ internal static partial class BrowserSlides
             var data = OnlyElement(OnlyElement(frame, A + "graphic"), A + "graphicData");
             return (string?)data?.Attribute("uri") == TableUri && data!.Elements().Take(2).Count() == 1
                 ? data.Element(A + "tbl") : null;
+        }
+
+        private void IndexTextOnlyTables(Slide slide)
+        {
+            // Count all identities, including ones in groups and unsupported content.
+            var duplicateIdentities = slide.Tree.Descendants(P + "cNvPr").Where(identity => slide.AmbiguousIds.Contains(Id(identity)));
+            foreach (var identities in duplicateIdentities.GroupBy(Id))
+            {
+                if (identities.Key > int.MaxValue ||
+                    identities.Take(3).ToArray() is not [var first, var second] ||
+                    TopLevelShape(first) is not { } left || TopLevelShape(second) is not { } right)
+                    continue;
+
+                if (right.Name == P + "graphicFrame")
+                    (left, right) = (right, left);
+                if (left.Name == P + "graphicFrame" && right.Name == P + "sp" && NativeTable(left) is not null)
+                    slide.TextOnlyTables.Add(identities.Key, left);
+            }
+
+            XElement? TopLevelShape(XElement identity) =>
+                identity.Parent?.Parent is { } shape && shape.Parent == slide.Tree && ShapeProperties(shape) == identity
+                    ? shape : null;
         }
 
         private TableGrid? ReadTableGrid(XElement table)
@@ -142,6 +171,9 @@ internal static partial class BrowserSlides
 
             var tableProperties = native.Element(A + "tblPr");
             var style = project ? ReadTableStyle(slide, tableProperties, out incomplete) : null;
+            var textOnly = slide.TextOnlyTables.GetValueOrDefault((uint)id) == frame;
+            incomplete |= textOnly;
+            var fontSize = double.PositiveInfinity;
             var rows = project ? new BrowserSlideTableRow[grid.Rows.Length] : null;
             for (var row = 0; row < grid.Rows.Length; row++)
             {
@@ -151,10 +183,9 @@ internal static partial class BrowserSlides
                     var cell = grid.Cells[row][column];
                     var region = grid.Merges[row, column] ?? new TableRegion(row, column, 1, 1);
                     var visible = region.Row == row && region.Column == column;
-                    var text = project && visible ? new StringBuilder() : null;
+                    var text = project && visible ? new TableTextProjection() : null;
                     var heading = style?.IsHeading(row, column, grid.Rows.Length, grid.Columns.Length) == true;
                     var textColor = heading ? style!.Light : style?.Dark;
-                    List<BrowserSlideTableTextRun>? textRuns = null;
                     var body = cell.Element(A + "txBody");
                     var count = 0;
                     foreach (var paragraph in body?.Elements(A + "p") ?? [])
@@ -162,10 +193,11 @@ internal static partial class BrowserSlides
                         if (count++ != 0)
                         {
                             remainingText--;
-                            text?.Append('\n');
+                            text?.Text.Append('\n');
                         }
                         remainingText -= text is null ? ReadParagraphText(paragraph, null) :
-                            ReadTableParagraph(slide, body!, paragraph, text, heading, textColor, ref textRuns, ref incomplete);
+                            ReadTableParagraph(slide, body!, paragraph, text, heading, textColor, ref incomplete,
+                                ref fontSize);
                         if (--remainingParagraphs < 0 || remainingText < 0)
                             throw new InvalidDataException("The presentation exceeds the browser's text limit.");
                     }
@@ -188,8 +220,9 @@ internal static partial class BrowserSlides
                         if (colors.Any(color => color != border))
                             borderColors = colors;
                     }
-                    cells!.Add(new(column, region.Rows, region.Columns, text.ToString(), fill, border,
-                        textColor, heading ? true : null, textRuns?.ToArray(), borderColors));
+                    cells!.Add(new(column, region.Rows, region.Columns, text.Text.ToString(), fill, border,
+                        textColor, heading ? true : null, text.Runs?.ToArray(), borderColors, text.Format,
+                        text.MixedAlignment ? text.Paragraphs!.ToArray() : null, !CanFormatTableText(body)));
                 }
 
                 if (rows is not null)
@@ -200,10 +233,20 @@ internal static partial class BrowserSlides
 
             var columns = grid.Columns.Select(column => Number(column, "w")!.Value / EmuPerPoint).ToArray();
             var editable = CanEditTable(frame, parent);
-            return new(id, x, y, bounds.Width, bounds.Height, 18, false, null, [], null, drawing,
-                GroupMatrix: matrix, GroupPath: parent?.Path, Table: new(rows, columns, editable),
+            // Imported frames can have placeholder extents. Use the grid extent for top-level display.
+            var width = parent is null ? DisplayTableExtent(grid.Columns, "w", bounds.Width) : bounds.Width;
+            var height = parent is null ? DisplayTableExtent(grid.Rows, "h", bounds.Height) : bounds.Height;
+            var canSeparate = textOnly && editable && SeparableShapeIdentity(slide, (uint)id) is not null;
+            return new(id, x, y, width, height, double.IsFinite(fontSize) ? fontSize : 18, false, null, [], null, drawing,
+                GroupMatrix: matrix, GroupPath: parent?.Path, Table: new(rows, columns, editable, textOnly, canSeparate),
                 GroupTransform: editable && parent is not null && TryReadObjectLocks(frame, out var locks)
                     ? GroupObjectTransform(parent, locks, isTable: true) : null);
+        }
+
+        private static double DisplayTableExtent(XElement[] items, string attribute, double frameExtent)
+        {
+            var points = items.Sum(item => (long)Number(item, attribute)!.Value) / EmuPerPoint;
+            return points is > 0 and <= MaxTableEditPoints ? points : frameExtent;
         }
 
         private TableStyle? ReadTableStyle(Slide slide, XElement? properties, out bool incomplete)
@@ -252,48 +295,6 @@ internal static partial class BrowserSlides
             return color;
         }
 
-        private int ReadTableParagraph(Slide slide, XElement body, XElement paragraph, StringBuilder text,
-            bool heading, string? textColor, ref List<BrowserSlideTableTextRun>? textRuns, ref bool incomplete)
-        {
-            var offset = text.Length;
-            var paragraphProperties = paragraph.Element(A + "pPr");
-            var level = Math.Clamp(Number(paragraphProperties, "lvl") ?? 0, 0, 8);
-            var list = body.Element(A + "lstStyle");
-            var defaults = paragraphProperties?.Element(A + "defRPr");
-            var levelDefaults = list?.Element(A + $"lvl{level + 1}pPr")?.Element(A + "defRPr");
-            var listDefaults = list?.Element(A + "defPPr")?.Element(A + "defRPr");
-            var inheritedBold = (string?)defaults?.Attribute("b") ?? (string?)levelDefaults?.Attribute("b") ??
-                (string?)listDefaults?.Attribute("b");
-            var inheritedFill = FindFill(defaults) ?? FindFill(levelDefaults) ?? FindFill(listDefaults);
-            var runs = textRuns;
-            var unsupported = false;
-            var length = ReadParagraphText(paragraph, text, (run, start, count) =>
-            {
-                var properties = run.Element(A + "rPr");
-                var boldValue = (string?)properties?.Attribute("b") ?? inheritedBold;
-                bool? bold = boldValue is not null && IsOn(boldValue) != heading ? IsOn(boldValue) : null;
-                var color = TablePaint(slide, FindFill(properties) ?? inheritedFill, null, ref unsupported);
-                if (color == textColor)
-                    color = null;
-                if (bold is null && color is null)
-                    return;
-
-                runs ??= [];
-                var position = offset + start;
-                if (runs.Count > 0 && runs[^1] is var previous && previous.Start + previous.Length == position &&
-                    previous.Color == color && previous.Bold == bold)
-                    runs[^1] = previous with { Length = previous.Length + count };
-                else
-                {
-                    _budget.Charge(64);
-                    runs.Add(new(position, count, color, bold));
-                }
-            });
-            textRuns = runs;
-            incomplete |= unsupported;
-            return length;
-        }
-
         internal void EditTable(BrowserSlideEdit edit)
         {
             var slide = _slides[edit.Slide];
@@ -304,7 +305,30 @@ internal static partial class BrowserSlides
                 return;
             }
 
-            var frame = FindSlideObject(slide, edit.Shape);
+            var formatText = edit.Kind == "tableTextFormat";
+            if (formatText)
+                ValidateTableTextFormat(edit);
+
+            // Some imported tables share an ID with a text shape. An explicit table target
+            // lets us change just the frame without renumbering either object.
+            XElement? frame;
+            if (edit.SlideId is { } slideId)
+            {
+                if (slideId != slide.Id || edit.Shape is not (> 0 and { } tableId) ||
+                    edit is not { Text: null, Data: null, Target: null, ExtraProperties: null or { Count: 0 } } ||
+                    SeparableShapeIdentity(slide, (uint)tableId) is null)
+                    throw new InvalidDataException("Select an editable table on this slide.");
+                frame = slide.TextOnlyTables[(uint)tableId];
+            }
+            else
+                frame = FindSlideObject(slide, edit.Shape);
+            if (frame is null && edit.Shape is > 0 and { } id && (formatText || edit is
+                {
+                    Kind: "tableText", X: null, Y: null, Width: null, Height: null,
+                    Type: null, Data: null, Color: null, Rows: 1, Columns: 1, Target: null, Positions: null,
+                    ExtraProperties: null or { Count: 0 }
+                }))
+                frame = slide.TextOnlyTables.GetValueOrDefault((uint)id);
             if (frame?.Name != P + "graphicFrame" || !TryReadGroupParent(slide, frame, out var parent) ||
                 !CanEditTable(frame, parent) || NativeTable(frame) is not { } table ||
                 ReadTableGrid(table) is not { } grid || OnlyElement(frame, P + "xfrm") is not { } transform ||
@@ -314,6 +338,13 @@ internal static partial class BrowserSlides
 
             switch (edit.Kind)
             {
+                case "transform":
+                    if (edit is not { Width: null, Height: null, Color: null, Row: 0, Column: 0, Rows: 1, Columns: 1 } ||
+                        !TryReadSlideObjectLocks(slide, frame, out var locks))
+                        throw new InvalidDataException("Only a position can be set for this table.");
+                    if (!TransformObject(frame, locks, isTable: true, parent, edit))
+                        return;
+                    break;
                 case "tableDelete":
                     if (parent is not null)
                         throw new InvalidDataException("Open the presentation in PowerPoint to delete a table inside a group.");
@@ -330,6 +361,10 @@ internal static partial class BrowserSlides
                     break;
                 case "tableColumnWidth":
                     ResizeTableAxis(grid.Columns, transform, edit.Column, edit.Width, "w", "cx");
+                    break;
+                case "tableTextFormat":
+                    if (!EditTableCell(grid, edit))
+                        return;
                     break;
                 case "tableText":
                 case "tableMerge":
@@ -505,7 +540,7 @@ internal static partial class BrowserSlides
                 items[^1].AddAfterSelf(item);
         }
 
-        private void EditTableCell(TableGrid grid, BrowserSlideEdit edit)
+        private bool EditTableCell(TableGrid grid, BrowserSlideEdit edit)
         {
             if ((uint)edit.Row >= grid.Rows.Length || (uint)edit.Column >= grid.Columns.Length)
                 throw new InvalidDataException("Select a cell in the table.");
@@ -516,6 +551,8 @@ internal static partial class BrowserSlides
             var cell = grid.Cells[edit.Row][edit.Column];
             switch (edit.Kind)
             {
+                case "tableTextFormat":
+                    return FormatTableCells(grid, edit);
                 case "tableText":
                     ReplaceTableText(cell, edit.Text);
                     break;
@@ -532,6 +569,7 @@ internal static partial class BrowserSlides
                             WriteTableMerge(grid.Cells, new TableRegion(row, column, 1, 1));
                     break;
             }
+            return true;
         }
 
         private void MergeTableCells(TableGrid grid, BrowserSlideEdit edit)

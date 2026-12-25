@@ -68,7 +68,7 @@ public sealed class WordTableLayoutTests
         Assert.Equal([0, 4], merged.Paragraphs.Select(p => p.Offset));
         Assert.Equal("right", merged.Paragraphs[0].Align);
         Assert.True(merged.Paragraphs[0].Layout!.Italic);
-        Assert.Equal(new WordRunProjection("A🐈", Bold: true, Color: "#123456"), Assert.Single(merged.Paragraphs[0].Runs));
+        Assert.Equal(new WordRunProjection("A🐈", Bold: true, Color: "#123456", SourceRun: 0), Assert.Single(merged.Paragraphs[0].Runs));
         Assert.Equal(9, Assert.Single(table.Rows[0].Cells[1].Paragraphs).Offset);
         Assert.Equal(17, Assert.Single(Assert.Single(table.Rows[1].Cells).Paragraphs).Offset);
 

@@ -14,14 +14,15 @@ internal static partial class BrowserWorkbookTables
     private static readonly Regex R1C1Reference = new(@"\AR[0-9]*C[0-9]*\z",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
-    internal static void Apply(WorkbookPart book, WorksheetPart sheet, BrowserWorkbookEdit edit)
+    internal static void Apply(WorkbookPart book, WorksheetPart sheet, BrowserWorkbookEdit edit, IEnumerable<CellRange> validations)
     {
         if (!ExcelPlainTable.TryRange(edit.Range, out var range) ||
             !BrowserWorkbook.Grid.Contains(range.Start) || !BrowserWorkbook.Grid.Contains(range.End))
-            throw new InvalidDataException("Choose a range inside the browser grid.");
+            throw BrowserWorkbook.InputError("Choose a range inside the browser grid.");
 
         if (edit.Kind == "border")
         {
+            BrowserWorkbook.RejectValidationOverlap(validations, range);
             RejectMerges(sheet, range);
             ApplyBorders(book, sheet, range, edit.Color);
             return;
@@ -30,16 +31,20 @@ internal static partial class BrowserWorkbookTables
         var tables = ReadTableEntries(sheet);
         if (edit.Kind == "createTable")
         {
+            BrowserWorkbook.RejectValidationOverlap(validations, range);
             RejectOverlap(sheet, tables, range);
             Create(book, sheet, range, edit);
             return;
         }
 
-        var target = tables.SingleOrDefault(table => table.Range.Contains(range.Start))
-            ?? throw new InvalidDataException("Choose a cell inside an Excel table.");
+        var targets = tables.Where(table => table.Range.Contains(range.Start)).Take(2).ToArray();
+        if (targets is not [var target])
+            throw BrowserWorkbook.InputError("Choose a cell inside one Excel table.");
         switch (edit.Kind)
         {
             case "resizeTable":
+                BrowserWorkbook.RejectValidationOverlap(validations, target.Range);
+                BrowserWorkbook.RejectValidationOverlap(validations, range);
                 if (range == target.Range)
                     return;
                 RejectOverlap(sheet, tables.Where(table => table != target), range);
@@ -47,13 +52,23 @@ internal static partial class BrowserWorkbookTables
                 Resize(book, sheet, target, range);
                 break;
             case "deleteTable":
+                BrowserWorkbook.RejectValidationOverlap(validations, target.Range);
                 CheckStructure(book, sheet, target);
                 ConvertToRange(sheet, target.Part);
                 break;
+            case "renameTable":
+                if (range.Start != range.End)
+                    throw BrowserWorkbook.InputError("Choose one cell inside the Excel table to rename.");
+                RenameTable(book, sheet, target, edit.Name);
+                break;
             case "styleTable":
                 var table = Definition(target.Part);
+                var style = edit.Type is null && edit.BandedRows is not null ? null : ChooseStyle(edit.Type);
                 table.TableStyleInfo ??= new TableStyleInfo { ShowRowStripes = true };
-                table.TableStyleInfo.Name = ChooseStyle(edit.Type);
+                if (style is not null)
+                    table.TableStyleInfo.Name = style;
+                if (edit.BandedRows is { } banded)
+                    table.TableStyleInfo.ShowRowStripes = banded;
                 break;
             default:
                 throw new InvalidDataException("Choose a supported Excel table operation.");
@@ -85,7 +100,7 @@ internal static partial class BrowserWorkbookTables
         var worksheet = WorksheetRoot(sheet);
         var existing = book.WorksheetParts.SelectMany(part => part.TableDefinitionParts).Select(Definition).ToArray();
         if (existing.Length >= 128 || existing.Any(table => table.Id?.Value == uint.MaxValue))
-            throw new InvalidDataException("The workbook has reached its table limit.");
+            throw BrowserWorkbook.InputError("This workbook has reached the table limit. Remove a table before adding another.");
 
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var table in existing)
@@ -106,10 +121,8 @@ internal static partial class BrowserWorkbookTables
                 number++;
             } while (names.Contains(displayName));
         }
-        else if (displayName.Length > 255 || !TableName.IsMatch(displayName) ||
-            displayName.Equals("R", StringComparison.OrdinalIgnoreCase) || displayName.Equals("C", StringComparison.OrdinalIgnoreCase) ||
-            R1C1Reference.IsMatch(displayName) || ExcelPlainTable.TryRange(displayName, out _) || names.Contains(displayName))
-            throw new InvalidDataException("Choose a unique Excel table name that is not a cell reference.");
+        else if (!IsValidTableName(displayName) || names.Contains(displayName))
+            throw BrowserWorkbook.InputError("Choose a unique table name without spaces or cell references, or leave it blank for an automatic name.");
 
         var style = edit.Type is null ? "TableStyleMedium2" : ChooseStyle(edit.Type);
         var cells = new SheetCells(sheet);
@@ -142,6 +155,11 @@ internal static partial class BrowserWorkbookTables
         links.Count = (uint)links.ChildElements.Count;
         cells.SaveDimensions();
     }
+
+    private static bool IsValidTableName(string name) =>
+        name.Length <= 255 && TableName.IsMatch(name) &&
+        !name.Equals("R", StringComparison.OrdinalIgnoreCase) && !name.Equals("C", StringComparison.OrdinalIgnoreCase) &&
+        !R1C1Reference.IsMatch(name) && !ExcelPlainTable.TryRange(name, out _);
 
     private static void Resize(WorkbookPart book, WorksheetPart sheet, TableEntry target, CellRange range)
     {
@@ -207,20 +225,32 @@ internal static partial class BrowserWorkbookTables
             ExcelPlainTable.Read(markup, int.MaxValue) is null ||
             table.TableColumns!.Elements<TableColumn>().Any(column =>
                 column.HasChildren || column.Id?.Value > uint.MaxValue - Width(BrowserWorkbook.Grid)))
-            throw new InvalidDataException("Open this table in Excel to change its structure.");
+            throw BrowserWorkbook.InputError("Open this table in Excel to change its structure.");
 
         if (HasTableDependencies(book, sheet, target))
-            throw new InvalidDataException("Open this workbook in Excel to change a table with dependent formulas or objects.");
+            throw BrowserWorkbook.InputError("Open this workbook in Excel to change a table with dependent formulas or objects.");
     }
 
     private static bool HasTableDependencies(WorkbookPart book, WorksheetPart sheet, TableEntry target,
         Func<XElement, bool>? keepWorksheetFormula = null)
     {
         var table = Definition(target.Part);
+        var names = TableNames(table);
+        return TableDependencyNodes(book, target.Part).Any(dependency =>
+            UsesTable(dependency.Node, names, table.Id!.Value, dependency.Part == sheet, target.Range) &&
+            !(dependency.Part == sheet && keepWorksheetFormula?.Invoke(dependency.Node) == true));
+    }
+
+    private static Regex TableNames(Table table)
+    {
         var names = new[] { table.DisplayName!.Value, table.Name?.Value }.Where(name => !string.IsNullOrEmpty(name))
             .Distinct(StringComparer.OrdinalIgnoreCase).Select(name => Regex.Escape(name!));
-        var reference = new Regex(@"(?<![\w.\\])(?:" + string.Join("|", names) + @")(?![\w.\\])",
+        return new Regex(@"(?<![\w.\\])(?:" + string.Join("|", names) + @")(?![\w.\\])",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    }
+
+    private static IEnumerable<OpenXmlPart> TableDependencyParts(WorkbookPart book)
+    {
         var visited = new HashSet<Uri>();
         var pending = new Stack<OpenXmlPart>();
         pending.Push(book);
@@ -230,28 +260,36 @@ internal static partial class BrowserWorkbookTables
                 continue;
             foreach (var link in part.Parts)
                 pending.Push(link.OpenXmlPart);
-            if (part == target.Part || part is SharedStringTablePart or WorkbookStylesPart ||
+            yield return part;
+        }
+    }
+
+    private static IEnumerable<(OpenXmlPart Part, XElement Node)> TableDependencyNodes(WorkbookPart book,
+        TableDefinitionPart? excludedTable = null)
+    {
+        foreach (var part in TableDependencyParts(book))
+        {
+            if (part == excludedTable || part is SharedStringTablePart or WorkbookStylesPart ||
                 !part.ContentType.EndsWith("+xml", StringComparison.Ordinal))
                 continue;
-            using var reader = BrowserWorkbook.OpenPartReader(part, BrowserWorkbook.Limits.MaxPartBytes);
-            var sameSheet = part == sheet;
-            if (XDocument.Load(reader).Descendants().Any(node =>
-                    UsesTable(node, reference, table.Id!.Value, sameSheet, target.Range) &&
-                    !(sameSheet && keepWorksheetFormula?.Invoke(node) == true)))
-                return true;
+            XDocument document;
+            using (var reader = BrowserWorkbook.OpenPartReader(part, BrowserWorkbook.Limits.MaxPartBytes))
+                document = XDocument.Load(reader);
+            foreach (var node in document.Descendants())
+                if (IsTableFormula(node) || node.Name.LocalName is "worksheetSource" or "hyperlink" ||
+                    node.Attributes().Any(attribute => attribute.Name.LocalName == "tableId"))
+                    yield return (part, node);
         }
-        return false;
     }
+
+    private static bool IsTableFormula(XElement node) => node.Name.LocalName is
+        "f" or "formula" or "formula1" or "formula2" or "definedName" or "calculatedColumnFormula" or "totalsRowFormula";
 
     private static bool UsesTable(XElement node, Regex name, uint tableId, bool sameSheet, CellRange range)
     {
-        if (node.Attributes().Any(attribute => attribute.Name.LocalName == "tableId" &&
-                uint.TryParse(attribute.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id == tableId) ||
-            node.Name.LocalName == "worksheetSource" && node.Attribute("name") is { } source && name.IsMatch(source.Value) ||
-            node.Name.LocalName == "hyperlink" && node.Attribute("location") is { } link && name.IsMatch(link.Value))
+        if (IdentifiesTableId(node, tableId) || UsesTableNameLocation(node, name))
             return true;
-        if (node.Name.LocalName is not ("f" or "formula" or "formula1" or "formula2" or "definedName" or
-            "calculatedColumnFormula" or "totalsRowFormula"))
+        if (!IsTableFormula(node))
             return false;
         var text = node.Value;
         if (name.IsMatch(text) || text.Contains("INDIRECT(", StringComparison.OrdinalIgnoreCase))
@@ -262,6 +300,14 @@ internal static partial class BrowserWorkbookTables
             return !ExcelPlainTable.TryRange((string?)parent.Attribute("r"), out var cell) || range.Contains(cell.Start);
         return true;
     }
+
+    private static bool IdentifiesTableId(XElement node, uint tableId) =>
+        node.Attributes().Any(attribute => attribute.Name.LocalName == "tableId" &&
+            uint.TryParse(attribute.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id == tableId);
+
+    private static bool UsesTableNameLocation(XElement node, Regex name) =>
+        node.Name.LocalName == "worksheetSource" && node.Attribute("name") is { } source && name.IsMatch(source.Value) ||
+        node.Name.LocalName == "hyperlink" && node.Attribute("location") is { } link && name.IsMatch(link.Value);
 
     private static string[] ReadHeaders(WorkbookPart book, WorksheetPart sheet, SheetCells cells, CellRange range, bool hasHeader)
     {
@@ -278,7 +324,7 @@ internal static partial class BrowserWorkbookTables
                 if (cell is null)
                     continue;
                 if (cell.CellFormula is not null || cell.CellMetaIndex is not null || cell.ValueMetaIndex is not null)
-                    throw new InvalidDataException("Choose header cells with plain text or no value.");
+                    throw BrowserWorkbook.InputError("Choose header cells with plain text or no value.");
                 var text = cell.CellValue?.Text;
                 if (cell.DataType?.Value == CellValues.InlineString)
                     text = BrowserWorkbook.ReadRichText(cell.InlineString);
@@ -290,12 +336,12 @@ internal static partial class BrowserWorkbookTables
                     text = BrowserWorkbook.ReadRichText(shared[item]);
                 }
                 else if (!string.IsNullOrEmpty(text) && cell.DataType?.Value != CellValues.String)
-                    throw new InvalidDataException("Choose header cells with plain text or no value.");
+                    throw BrowserWorkbook.InputError("Choose header cells with plain text or no value.");
                 if (string.IsNullOrEmpty(text))
                     continue;
                 text = ExcelPackage.DecodeString(text);
                 if (text.Length > 255 || !used.Add(text))
-                    throw new InvalidDataException("Table headers must be unique and at most 255 characters.");
+                    throw BrowserWorkbook.InputError("Table headers must be unique and at most 255 characters.");
                 names[index] = text;
             }
         }
@@ -312,10 +358,10 @@ internal static partial class BrowserWorkbookTables
             var address = new CellAddress(row, range.Start.Column + index);
             if (worksheet.GetFirstChild<Hyperlinks>()?.Elements<Hyperlink>().Any(link =>
                     ReadRange(link.Reference).Contains(address)) == true)
-                throw new InvalidDataException("Choose table headers without blank hyperlink cells.");
+                throw BrowserWorkbook.InputError("Choose table headers without blank hyperlink cells.");
             if (worksheet.GetFirstChild<DataValidations>()?.Elements<DataValidation>().Any(rule =>
                     rule.SequenceOfReferences?.Items.Any(reference => ReadRange(reference.Value).Contains(address)) == true) == true)
-                throw new InvalidDataException("Choose table headers outside validated input cells.");
+                throw BrowserWorkbook.InputError("Choose table headers outside validated input cells.");
             var cell = cells.GetOrCreate(address);
             cell.DataType = CellValues.InlineString;
             cell.CellValue = null;
@@ -352,14 +398,14 @@ internal static partial class BrowserWorkbookTables
             ExcelPlainTable.Intersects(range, ReadRange(filter.Reference)) ||
             worksheet.GetFirstChild<SortState>() is { } sort &&
             ExcelPlainTable.Intersects(range, ReadRange(sort.Reference)))
-            throw new InvalidDataException("Choose a range outside existing tables, filters, and sort ranges.");
+            throw BrowserWorkbook.InputError("Choose a range outside existing tables, filters, and sort ranges.");
     }
 
     private static void RejectMerges(WorksheetPart sheet, CellRange range)
     {
         if (WorksheetRoot(sheet).GetFirstChild<MergeCells>()?.Elements<MergeCell>().Any(merge =>
                 ExcelPlainTable.Intersects(range, ReadRange(merge.Reference))) == true)
-            throw new InvalidDataException("Choose a range without merged cells.");
+            throw BrowserWorkbook.InputError("Choose a range without merged cells.");
     }
 
     private static void RejectCalculatedRange(SheetCells cells, CellRange range)
@@ -368,7 +414,7 @@ internal static partial class BrowserWorkbookTables
             (formula.Reference?.Value is { } reference && ExcelPlainTable.Intersects(range, ReadRange(reference)) ||
             range.Contains(entry.Key) && (formula.FormulaType?.Value is { } type && type != CellFormulaValues.Normal ||
                 formula.Text.Contains('[')))))
-            throw new InvalidDataException("Open this workbook in Excel to change a table over a calculated range.");
+            throw BrowserWorkbook.InputError("Open this workbook in Excel to change a table over a calculated range.");
     }
 
     private static CellRange ReadRange(string? reference) => ExcelPlainTable.TryRange(reference, out var range)

@@ -118,21 +118,37 @@ public sealed class BrowserTableInputTests
         AssertRejected(workbook, new("Inputs", address, value, formula));
     }
 
+    [Theory]
+    [InlineData("A3", false, "Enter a value in the table cell. Use Excel to add a table formula.")]
+    [InlineData("C2", false, "Cell C2 requires Excel. Choose an editable cell.")]
+    [InlineData("A3", true, "Cell A3: Enter a value that satisfies the cell's validation.")]
+    public void IsolatedPreviewStillRejectsFormulasInRestrictedCells(string address, bool validate, string message)
+    {
+        using var workbook = CreateWorkbook(validate);
+        var error = Assert.Throws<InvalidDataException>(() => BrowserWorkbook.Preview(workbook,
+            [new("Inputs", address, "=SUM(A2", Formula: true)], isolateInvalidFormulas: true));
+        Assert.Equal(message, error.Message);
+    }
+
     [Fact]
-    public void ValidationStillLimitsWhichTableAndWorksheetCellsCanBeEdited()
+    public void ValidationLimitsItsInputsAndKeepsCalculatedTableCellsReadOnly()
     {
         using var workbook = CreateWorkbook(validate: true);
         var sheet = BrowserWorkbook.Read(workbook)[0];
-        Assert.True(sheet.Layout.ValidatedInputsOnly);
+        Assert.NotEmpty(sheet.Layout.Validations!);
         Assert.False(Cell(sheet, "A2").ReadOnly);
-        Assert.True(Cell(sheet, "F1").ReadOnly);
+        Assert.False(Cell(sheet, "F1").ReadOnly);
         AssertRejected(workbook, new("Inputs", "A3", "11"));
-        AssertRejected(workbook, new("Inputs", "D2", "8"));
-        AssertRejected(workbook, new("Inputs", "F1", "3"));
+        AssertRejected(workbook, new("Inputs", "B2", "8"));
+        AssertRejected(workbook, new("Inputs", "B3", "8", Format: new(Bold: true), FormatOnly: true));
 
         workbook.Position = 0;
-        using var saved = BrowserWorkbook.Apply(workbook, [new("Inputs", "A3", "8")]);
-        Assert.Equal("8", Cell(BrowserWorkbook.Read(saved)[0], "A3").Value);
+        using var saved = BrowserWorkbook.Apply(workbook,
+            [new("Inputs", "A3", "8"), new("Inputs", "F1", "3"), new("Inputs", "D2", "8")]);
+        var reopened = BrowserWorkbook.Read(saved)[0];
+        Assert.Equal("8", Cell(reopened, "D2").Value);
+        Assert.Equal("8", Cell(reopened, "A3").Value);
+        Assert.Equal("3", Cell(reopened, "F1").Value);
     }
 
     [Theory]

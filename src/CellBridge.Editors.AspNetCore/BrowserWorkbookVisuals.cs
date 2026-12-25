@@ -14,11 +14,20 @@ internal static partial class BrowserWorkbookVisuals
             case "addChart":
                 AddChart(workbook, sheetId, book, sheet, worksheet, ReadRange(edit.Range), edit);
                 break;
+            case "updateChart":
+                UpdateChart(workbook, book, sheet, worksheet, edit.Chart);
+                break;
             case "deleteChart":
-                DeleteChart(sheet, worksheet, ReadTitle(edit.Name));
+                DeleteChart(sheet, worksheet, edit.Chart?.Id, edit.Name);
+                break;
+            case "positionChart":
+                PositionChart(sheet, worksheet, edit.Chart?.Id, edit.Name, ReadRange(edit.Range));
                 break;
             case "addRule":
                 AddRule(book, worksheet, ReadRange(edit.Range), edit);
+                break;
+            case "editRule" or "removeRule":
+                EditRule(workbook, sheetId, book, worksheet, edit);
                 break;
             case "clearRules":
                 ClearRules(worksheet, ReadRange(edit.Range));

@@ -24,6 +24,10 @@ internal static partial class WordEditingPackage
             throw new InvalidDataException("Choose a valid font name, point size, and RGB color.");
         if (run.Highlight is { } highlight && highlight != "inherit" && !IsHighlight(highlight))
             throw new InvalidDataException("Choose a supported Word highlight color or clear direct highlighting.");
+        if (run.Link is { } link && !IsExternalHyperlink(link))
+            throw new InvalidDataException("Choose an absolute HTTP or HTTPS hyperlink.");
+        if (run.VerticalAlign is not (null or "subscript" or "superscript"))
+            throw new InvalidDataException("Choose subscript, superscript, or clear vertical alignment.");
     }
 
     private static bool IsFontName(string font) => font.Length <= 255 && !string.IsNullOrWhiteSpace(font);
@@ -67,13 +71,14 @@ internal static partial class WordEditingPackage
 
     private sealed partial class Document
     {
-        private bool TryReadParagraphMarkers(XElement paragraph)
+        private bool TryReadParagraphMarkers(XElement paragraph, bool allowExternalHyperlinks = false, BookmarkRange? bookmark = null)
         {
             string? goBack = null;
             var closedGoBack = false;
             foreach (var child in paragraph.Elements())
             {
-                if (child.Name == W("pPr") || child.Name == W("r"))
+                if (child == bookmark?.Start || child == bookmark?.End || child.Name == W("pPr") || child.Name == W("r") ||
+                    allowExternalHyperlinks && child.Name == W("hyperlink") && IsEditableExternalHyperlink(child))
                     continue;
                 if (child.Nodes().Any())
                     return false;
@@ -81,7 +86,7 @@ internal static partial class WordEditingPackage
                     (string?)child.Attribute(W("type")) is "spellStart" or "spellEnd" or "gramStart" or "gramEnd")
                     continue;
                 var id = (string?)child.Attribute(W("id"));
-                if (goBack is null && id is { Length: > 0 } && child.Name == W("bookmarkStart") &&
+                if (bookmark is null && goBack is null && id is { Length: > 0 } && child.Name == W("bookmarkStart") &&
                     (string?)child.Attribute(W("name")) == "_GoBack" &&
                     child.Attributes().All(attribute => attribute.Name == W("id") || attribute.Name == W("name")))
                 {
@@ -114,6 +119,7 @@ internal static partial class WordEditingPackage
                 "b" or "bCs" or "i" or "iCs" or "strike" or "dstrike" => IsToggleProperty(property),
                 "vanish" or "webHidden" or "specVanish" => IsOff(AttributeValue(property)),
                 "u" => AttributeValue(property) is { Length: > 0 },
+                "vertAlign" => IsSimpleValue(property) && AttributeValue(property) is "baseline" or "subscript" or "superscript",
                 _ => Array.IndexOf(RunPropertyOrder, property.Name.LocalName) >= 0
             };
         }
@@ -177,29 +183,20 @@ internal static partial class WordEditingPackage
 
         private void WriteLineSpacing(XElement properties, int line, string rule)
         {
-            if (properties.Element(W("spacing")) is not { } spacing)
-            {
-                spacing = new XElement(W("spacing"));
-                var later = properties.Elements().FirstOrDefault(property => property.Name.Namespace == _word &&
-                    property.Name.LocalName is "ind" or "contextualSpacing" or "mirrorIndents" or "suppressOverlap" or "jc" or
-                        "textDirection" or "textAlignment" or "textboxTightWrap" or "outlineLvl" or "rPr");
-                if (later is null)
-                    properties.Add(spacing);
-                else
-                    later.AddBeforeSelf(spacing);
-            }
+            var spacing = GetOrAddLayoutProperty(properties, "spacing");
             spacing.SetAttributeValue(W("line"), line.ToString(CultureInfo.InvariantCulture));
             spacing.SetAttributeValue(W("lineRule"), rule);
         }
 
-        private bool EditRuns(XElement paragraph, WordRunProjection[] original, WordRunProjection[] after)
+        private bool EditRuns(XElement paragraph, WordRunProjection[] original, WordRunProjection[] after, BookmarkRange? bookmark = null)
         {
             var ignoreSource = after.All(run => run.SourceRun is null);
             if (MergeRuns(original, ignoreSource).SequenceEqual(MergeRuns(after, ignoreSource)))
                 return false;
 
-            var elements = paragraph.Elements().Where(child => child.Name != W("pPr")).ToArray();
+            var elements = ParagraphInlineElements(paragraph).ToArray();
             var sourceRuns = elements.Where(child => child.Name == W("r")).ToArray();
+            var sourceLinks = Array.ConvertAll(sourceRuns, run => run.Parent == paragraph ? null : run.Parent);
             var boundaries = Enumerable.Repeat(after.Length, original.Length + 1).ToArray();
             var referenced = new bool[original.Length];
             for (var index = after.Length - 1; index >= 0; index--)
@@ -213,37 +210,79 @@ internal static partial class WordEditingPackage
             boundaries[0] = 0;
 
             // Keep paragraph markers and empty source runs between the surviving runs they belonged to.
-            var markers = new List<(int Position, XElement Element)>();
+            var markers = new List<(int Position, XElement Element, int? RunIndex)>();
             var boundary = 0;
             foreach (var element in elements)
             {
                 if (element.Name == W("r"))
                 {
                     if (original[boundary].Text.Length == 0 && !referenced[boundary])
-                        markers.Add((boundaries[boundary], element));
+                        markers.Add((boundaries[boundary], element, boundary));
                     boundary++;
                 }
-                else
+                else if (element != bookmark?.Start && element != bookmark?.End)
                 {
-                    markers.Add((boundaries[boundary], element));
+                    markers.Add((boundaries[boundary], element, null));
                 }
                 element.Remove();
             }
+            paragraph.Elements(W("hyperlink")).Remove();
+            if (bookmark is not null)
+                paragraph.Add(bookmark.Start);
 
             var marker = 0;
             var usedSources = new HashSet<int>();
+            XElement? hyperlink = null;
+            XElement? currentSourceLink = null;
+            string? currentTarget = null;
             for (var index = 0; index <= after.Length; index++)
             {
                 while (marker < markers.Count && markers[marker].Position == index)
-                    paragraph.Add(markers[marker++].Element);
+                {
+                    var item = markers[marker++];
+                    AddRunElement(item.Element, item.RunIndex is int runIndex ? original[runIndex].Link : null, item.RunIndex);
+                }
                 if (index == after.Length)
                     break;
                 var run = after[index];
-                paragraph.Add(run.SourceRun is int source
+                var element = run.SourceRun is int source
                     ? CreateRun(run, original[source], sourceRuns[source], usedSources.Add(source))
-                    : CreateRun(run, null, null, keepPageBreaks: false));
+                    : CreateRun(run, null, null, keepPageBreaks: false);
+                AddRunElement(element, run.Link, run.SourceRun);
+            }
+            if (bookmark is not null)
+            {
+                if (after.Length == 0 && !paragraph.Elements(W("r")).Any())
+                {
+                    var format = Array.FindIndex(original, run => run.Text.Length != 0);
+                    if (format >= 0 && sourceRuns[format].Element(W("rPr")) is not null)
+                        paragraph.Add(CreateRun(original[format] with { Text = "" }, original[format], sourceRuns[format], keepPageBreaks: false));
+                }
+                paragraph.Add(bookmark.End);
             }
             return true;
+
+            void AddRunElement(XElement element, string? target, int? source)
+            {
+                if (target is null)
+                {
+                    hyperlink = null;
+                    paragraph.Add(element);
+                    return;
+                }
+
+                var sourceLink = source is int runIndex ? sourceLinks[runIndex] : null;
+                if (hyperlink is null || currentTarget != target || currentSourceLink != sourceLink)
+                {
+                    var originalId = source is int index && original[index].Link == target
+                        ? (string?)sourceLink?.Attribute(HyperlinkRelationshipId) : null;
+                    hyperlink = CreateExternalHyperlink(target, sourceLink, originalId);
+                    paragraph.Add(hyperlink);
+                    currentTarget = target;
+                    currentSourceLink = sourceLink;
+                }
+                hyperlink.Add(element);
+            }
         }
 
         private XElement CreateRun(WordRunProjection run, WordRunProjection? original, XElement? source, bool keepPageBreaks)
@@ -273,6 +312,8 @@ internal static partial class WordEditingPackage
                 SetRunProperty(properties, "color", run.Color is { } color ? ValueElement("color", color[1..].ToUpperInvariant()) : null);
             if (run.Highlight is { } highlight && highlight != original?.Highlight)
                 SetRunProperty(properties, "highlight", highlight == "inherit" ? null : ValueElement("highlight", highlight));
+            if (run.VerticalAlign != original?.VerticalAlign)
+                SetRunProperty(properties, "vertAlign", run.VerticalAlign is { } alignment ? ValueElement("vertAlign", alignment) : null);
 
             if (properties.Parent is null && properties.HasElements)
                 result.AddFirst(properties);

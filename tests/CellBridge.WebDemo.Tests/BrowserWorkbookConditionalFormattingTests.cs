@@ -6,7 +6,7 @@ using DocumentFormat.OpenXml.Spreadsheet;
 
 namespace CellBridge.WebDemo.Tests;
 
-public sealed class BrowserWorkbookConditionalFormattingTests
+public sealed partial class BrowserWorkbookConditionalFormattingTests
 {
     [Fact]
     public void ProjectsAtlasRulesInPriorityOrderWithoutChangingBaseFormatting()
@@ -20,10 +20,10 @@ public sealed class BrowserWorkbookConditionalFormattingTests
         var sheets = BrowserWorkbook.Read(workbook);
         var fieldLog = sheets[0];
         Assert.Collection(fieldLog.Layout.ConditionalFormats!,
-            qualifies => Assert.Equal(new(new(10, 11, 105, 11), 1, Text: "Qualifies", Color: "#155346", Fill: "#D9EDE1", Bold: true), qualifies),
-            below => Assert.Equal(new(new(10, 11, 105, 11), 2, Text: "Below", Color: "#783D2C", Fill: "#F7E5D8", Bold: false), below),
-            bar => Assert.Equal(new(new(10, 10, 105, 10), 3, DataBar: new("#9BD2C1", 10, 90)), bar),
-            equal => Assert.Equal(new(new(10, 12, 12, 13), 4, true, "He said \"yes\"", "#783D2C", "#F7E5D8", false), equal));
+            qualifies => Assert.Equal(new(new(10, 11, 105, 11), 1, Text: "Qualifies", Color: "#155346", Fill: "#D9EDE1", Bold: true, Editable: true), qualifies),
+            below => Assert.Equal(new(new(10, 11, 105, 11), 2, Text: "Below", Color: "#783D2C", Fill: "#F7E5D8", Bold: false, Editable: true), below),
+            bar => Assert.Equal(new(new(10, 10, 105, 10), 3, DataBar: new("#9BD2C1", 10, 90), Editable: true), bar),
+            equal => Assert.Equal(new(new(10, 12, 12, 13), 4, true, "He said \"yes\"", "#783D2C", "#F7E5D8", false, Editable: true), equal));
         Assert.Null(Assert.Single(fieldLog.Cells, cell => cell.Address == "K10").Format);
         Assert.Null(sheets[1].Layout.ConditionalFormats);
         Assert.DoesNotContain("conditionalFormats", JsonSerializer.Serialize(sheets[1].Layout, JsonSerializerOptions.Web));
@@ -105,11 +105,11 @@ public sealed class BrowserWorkbookConditionalFormattingTests
         var rules = BrowserWorkbook.Read(workbook)[0].Layout.ConditionalFormats!;
         Assert.Collection(rules,
             rule => Assert.Equal(new(new(1, 2, 30, 2), 1,
-                ColorScale: new(new("min", "#000000"), new("max", "#FFFFFF"), new("percentile", "#00FF00", 50))), rule),
+                ColorScale: new(new("min", "#000000"), new("max", "#FFFFFF"), new("percentile", "#00FF00", 50)), Editable: true), rule),
             rule => Assert.Equal(new(new(1, 3, 30, 3), 2,
-                ColorScale: new(new("min", "#000000"), new("max", "#FFFFFF"), new("num", "#00FF00", 10))), rule),
+                ColorScale: new(new("min", "#000000"), new("max", "#FFFFFF"), new("num", "#00FF00", 10)), Editable: true), rule),
             rule => Assert.Equal(new(new(1, 1, 30, 1), 3,
-                ColorScale: new(new("num", "#000000", -10), new("num", "#FFFFFF", 50))), rule),
+                ColorScale: new(new("num", "#000000", -10), new("num", "#FFFFFF", 50)), Editable: true), rule),
             rule => Assert.Equal(new BrowserConditionalComparison("greaterThan", 5), rule.Comparison));
 
         workbook.Position = 0;

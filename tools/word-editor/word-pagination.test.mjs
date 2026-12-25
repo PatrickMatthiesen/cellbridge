@@ -8,7 +8,7 @@ const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import
 const { outputFiles: [script] } = await build({
     stdin: {
         contents: `
-            export { pagePlugin, paragraphStyle, retainTableBreaks } from './word-layout.js';
+            export { pagePlugin, paragraphStyle, retainTableBreaks, setPageSize } from './word-layout.js';
             export { tableDOM } from './word-tables.js';
             export { DecorationSet, DOMSerializer, EditorState, EditorView, Plugin, Schema,
                 history, undo, undoDepth } from './word-engine.js';
@@ -25,6 +25,7 @@ function editorFixture(t, data, { wrapAt = Infinity, appendOrigin = false, ignor
     const { window } = new JSDOM('<div id="paper"></div>', { runScripts: 'outside-only' });
     window.eval(script.text);
     const { document, word } = window;
+    Object.defineProperty(document, 'fonts', { value: new window.EventTarget() });
     const queue = new Map();
     let nextFrame = 0;
     window.requestAnimationFrame = callback => {
@@ -72,8 +73,12 @@ function editorFixture(t, data, { wrapAt = Infinity, appendOrigin = false, ignor
         return lines * (parseFloat(element.style.lineHeight) || lineHeight);
     }
     function advance(element) {
-        if (element.classList.contains('word-page-gap') && paper.classList.contains('word-measuring')) return 0;
-        return height(element) + (parseFloat(element.style.marginBottom) || 0);
+        const measuring = paper.classList.contains('word-measuring');
+        const gap = element.classList.contains('word-page-gap');
+        if (gap && measuring) return 0;
+        // Model evenly balanced text between full-width spanners.
+        const columns = measuring || gap || element.matches('.word-table-wrap') ? 1 : page.columns ?? 1;
+        return height(element) / columns + (parseFloat(element.style.marginBottom) || 0);
     }
     // Simulate block and table geometry with and without page furniture.
     window.HTMLElement.prototype.getBoundingClientRect = function () {
@@ -162,7 +167,7 @@ function editorFixture(t, data, { wrapAt = Infinity, appendOrigin = false, ignor
     });
     const blocks = data.map(([text, tag, layout], key) =>
         schema.nodes.paragraph.create({ key, tag, layout }, text ? schema.text(text) : null));
-    const page = { height: 108, footer: [{ text: 'Page \f of \v', align: 'right' }] };
+    let page = { height: 108, footer: [{ text: 'Page \f of \v', align: 'right' }] };
     const plugins = [word.history(), word.pagePlugin(() => page)];
     if (appendOrigin) plugins.push(new word.Plugin({
         appendTransaction(transactions, _, state) {
@@ -197,6 +202,11 @@ function editorFixture(t, data, { wrapAt = Infinity, appendOrigin = false, ignor
     }
     return {
         paper, view, word, flush, pages, page,
+        setPage(changes) {
+            page = { ...page, ...changes };
+            word.setPageSize(page);
+            view.updateState(view.state);
+        },
         resize(height) { lineHeight = height; notifyResize(); },
         resizeWidth(value) { width = value; notifyResize(); },
         notifyResize: () => notifyResize(),
@@ -218,6 +228,74 @@ test('pagination keeps headings with the next block and honors both explicit bre
     assert.deepEqual(pages(), [['A', 'B', 'C'], ['Heading', 'Subheading', 'Body'], ['Forced'], ['After marker']]);
     assert.deepEqual(footers(), ['Page 1 of 4', 'Page 2 of 4', 'Page 3 of 4', 'Page 4 of 4']);
     assert.deepEqual(frames().map(frame => frame.style.height), ['144px', '144px', '144px', '144px']);
+});
+
+test('columns balance between page gaps and preserve hard breaks, page fields and undo', t => {
+    const first = [...'ABCDEFGH'];
+    const { paper, view, word, flush, setPage, pages, frames, footers } = editorFixture(t, [
+        ...first.map(text => [text]), ['Heading', 'h1'], ['Body'],
+        ['Forced', 'p', { paragraph: { breakBefore: true } }],
+        ['', 'p', { pageBreak: true }], ['After marker'],
+    ]);
+    const root = paper.ownerDocument.documentElement;
+    setPage({ columns: 2 });
+    flush();
+    assert.equal(root.style.getPropertyValue('--page-column-gap'), '36pt');
+    assert.deepEqual(pages(), [first, ['Heading', 'Body'], ['Forced'], ['After marker']]);
+    assert.deepEqual(frames().map(frame => frame.style.top), ['0px', '164px', '328px', '492px']);
+    assert.equal(paper.querySelector('.word-page-gap').style.height, '68px');
+    assert.equal(footers().at(-1), 'Page 4 of 4');
+
+    setPage({ columns: 3, columnGap: 0 });
+    flush();
+    assert.equal(root.style.getPropertyValue('--page-columns'), '3');
+    assert.equal(root.style.getPropertyValue('--page-column-gap'), '0pt');
+    assert.deepEqual(pages(), [[...first, 'Heading', 'Body'], ['Forced'], ['After marker']]);
+    view.dispatch(view.state.tr.insertText('\n'.repeat(5), 2));
+    flush();
+    assert.equal(footers().at(-1), 'Page 4 of 4');
+    assert.equal(word.undoDepth(view.state), 1);
+    assert.ok(word.undo(view.state, view.dispatch));
+    flush();
+    assert.equal(footers().at(-1), 'Page 3 of 3');
+    setPage({ columns: 1 });
+    flush();
+    assert.equal(root.style.getPropertyValue('--page-columns'), '');
+    assert.equal(root.classList.contains('word-multicolumn'), false);
+    assert.equal(footers().at(-1), 'Page 5 of 5');
+    assert.equal(word.undoDepth(view.state), 0);
+});
+
+test('native keepNext joins body paragraphs and can override the heading default', t => {
+    const { flush, pages } = editorFixture(t, [
+        ['A'], ['B'], ['C'], ['Lead', 'p', { paragraph: { keepNext: true } }], ['Body'],
+        ['D'], ['Heading', 'h1', { paragraph: { keepNext: false } }], ['Next'],
+    ]);
+    flush();
+    assert.deepEqual(pages(), [['A', 'B', 'C'], ['Lead', 'Body', 'D', 'Heading'], ['Next']]);
+});
+
+test('First-page stories can be blank or distinct and retain live fields and tabs across repagination', t => {
+    const { resize, flush, frames, footers, setPage } = editorFixture(t, [['A'], ['B'], ['C'], ['D'], ['E']]);
+    setPage({ differentFirstPage: true, firstHeader: [], firstFooter: [],
+        header: [{ text: 'Depot', align: 'left' }] });
+    flush();
+    assert.deepEqual(frames().map(frame => frame.querySelector('.word-header').textContent), ['', 'Depot']);
+    assert.deepEqual(footers(), ['', 'Page 2 of 2']);
+    setPage({ firstHeader: [{ text: 'Cover', align: 'center' }],
+        firstFooter: [{ text: 'Project\tPage \f of \v', align: 'left' }] });
+    flush();
+    assert.equal(frames()[0].querySelector('.word-header').textContent, 'Cover');
+    const parts = () => [...frames()[0].querySelectorAll('.word-footer .word-tabs span')].map(span => span.textContent);
+    assert.deepEqual(parts(), ['Project', 'Page 1 of 2']);
+    resize(48);
+    flush();
+    assert.deepEqual(parts(), ['Project', 'Page 1 of 3']);
+    assert.equal(footers()[2], 'Page 3 of 3');
+    setPage({ differentFirstPage: false });
+    flush();
+    assert.equal(footers()[0], 'Page 1 of 3');
+    assert.equal(frames()[0].querySelector('.word-header').textContent, 'Depot');
 });
 
 test('an oversized block extends its page and resize can bring content back', t => {
@@ -277,7 +355,65 @@ test('ordinary typing maps break and dot leader decorations and measures only th
     assert.deepEqual(measurements.filter(({ element }) => element !== view.dom).map(({ element }) => element), [block]);
 });
 
-test('wrapping, paragraph spacing, and toggling a dot leader trigger full measurement', t => {
+test('wraps reuse paragraph bounds, remap earlier typing and skip measuring unchanged page breaks', t => {
+    const { view, flush, pages, measurements, notifyResize, pendingFrames, footers } = editorFixture(t, [
+        ['A'], ['B'], ['C'], ['D'], ['E'], ['F'], ['G', 'p', { paragraph: { breakBefore: true } }], ['H'], ['I'],
+    ]);
+    flush();
+    view.dispatch(view.state.tr.insertText('x', 2));
+    flush();
+    measurements.length = 0;
+    view.dispatch(view.state.tr.insertText('\nZ', view.state.doc.content.size - 1));
+    notifyResize();
+    notifyResize();
+    assert.equal(pendingFrames(), 1);
+    assert.equal(measurements.length, 0, 'Pending edits absorb resize notifications without forcing layout');
+    flush();
+    assert.deepEqual(pages(), [['Ax', 'B', 'C', 'D'], ['E', 'F'], ['G', 'H', 'I\nZ']]);
+    assert.deepEqual(measurements.map(read => read.element), [view.dom, view.dom.lastElementChild, view.dom]);
+    const end = view.state.doc.content.size - 1;
+    for (const restore of [false, true]) {
+        measurements.length = 0;
+        view.dispatch(restore ? view.state.tr.insertText('\nZ', end - 2) : view.state.tr.delete(end - 2, end));
+        flush();
+        assert.deepEqual(measurements.map(read => read.element), [view.dom, view.dom.lastElementChild, view.dom]);
+    }
+
+    measurements.length = 0;
+    view.dispatch(view.state.tr.insertText('\nY', 3));
+    flush();
+    assert.deepEqual(pages(), [['Ax\nY', 'B', 'C'], ['D', 'E', 'F'], ['G', 'H', 'I\nZ']]);
+    assert.deepEqual(footers(), ['Page 1 of 3', 'Page 2 of 3', 'Page 3 of 3']);
+    assert.ok(measurements.every(read => !read.measuring), 'No need to hide gaps for a known height change');
+    assert.deepEqual(measurements.filter(read => read.element.tagName === 'P').map(read => read.element.textContent),
+        ['Ax\nY', 'D', 'G']);
+
+    view.dispatch(view.state.tr.delete(3, 5));
+    flush();
+    assert.deepEqual(pages(), [['Ax', 'B', 'C', 'D'], ['E', 'F'], ['G', 'H', 'I\nZ']]);
+});
+
+test('font loads, zoom and width changes invalidate cached bounds even with an edit already queued', t => {
+    const { view, flush, measurements, resizeWidth, pendingFrames } = editorFixture(t, [
+        ['A'], ['B'], ['C'], ['D'], ['E'],
+    ]);
+    const doc = view.dom.ownerDocument;
+    flush();
+    for (const change of [
+        () => doc.fonts.dispatchEvent(new doc.defaultView.Event('loadingdone')),
+        () => resizeWidth(270),
+        () => { view.dom.currentCSSZoom = 1.1; },
+    ]) {
+        measurements.length = 0;
+        view.dispatch(view.state.tr.insertText('x', 2));
+        change();
+        assert.equal(pendingFrames(), 1);
+        flush();
+        assert.equal(measurements.filter(read => read.measuring && read.element.tagName === 'P').length, 5);
+    }
+});
+
+test('a wrap concealed by minimum height, paragraph spacing, and toggling a dot leader trigger full measurement', t => {
     const fixture = editorFixture(t, [
         ['First'], ['Next'], ['Tab', 'p', { paragraph: { dotLeader: 100 } }],
     ], { wrapAt: 6 });
@@ -423,6 +559,23 @@ test('a header section taller than the page can break at its own row boundaries'
 
 const tableParagraph = (text, tableParagraph, options) => ({
     offset: 0, tableParagraph, runs: [{ text, bold: true }], canEditText: true, ...options,
+});
+
+test('switching columns clears and restores table splits without replacing the table', t => {
+    const paragraphs = Array.from({ length: 6 }, (_, index) => tableParagraph('Row', index));
+    const table = { columns: [1000], rows: [{ cells: [{ paragraphs }] }] };
+    const { paper, flush, frames, setPage } = editorFixture(t, [['', 'div', { table }]]);
+    flush();
+    const row = paper.querySelector('.word-split-row');
+    assert.ok(row);
+    setPage({ columns: 2 });
+    flush();
+    assert.equal(paper.querySelector('.word-split-row, .word-table-continuation, .word-row-extension'), null);
+    assert.deepEqual(frames().map(frame => frame.style.height), ['176px']);
+    setPage({ columns: 1 });
+    flush();
+    assert.equal(paper.querySelector('.word-split-row'), row);
+    assert.equal(frames().length, 2);
 });
 
 test('one tall row continues inside the original cells and repeats an inert header', t => {

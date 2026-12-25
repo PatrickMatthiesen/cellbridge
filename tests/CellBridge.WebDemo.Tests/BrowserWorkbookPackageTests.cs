@@ -1,3 +1,4 @@
+using System.Text.Json;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.ExtendedProperties;
 using DocumentFormat.OpenXml.Packaging;
@@ -7,6 +8,145 @@ namespace CellBridge.WebDemo.Tests;
 
 public sealed class BrowserWorkbookPackageTests
 {
+    [Theory]
+    [InlineData("12.0", "12")]
+    [InlineData("1E5", "100000")]
+    [InlineData("12\n", "12")]
+    public void StringLiteralPreservesTheValueInPreviewAndReopenedPackage(string value, string number)
+    {
+        using var input = CreateWorkbook();
+        BrowserChange[] changes = [new("Inputs", "A2", value, LiteralType: "string"), new("Inputs", "B2", value)];
+        var preview = BrowserWorkbook.Preview(input, changes)[0];
+        input.Position = 0;
+        using var saved = BrowserWorkbook.Apply(input, changes);
+        var reopened = BrowserWorkbook.Read(saved)[0];
+        Assert.Equal(CellValue(CellAt(preview, "A2")), CellValue(CellAt(reopened, "A2")));
+        Assert.Equal("string", CellAt(reopened, "A2").RawType);
+        Assert.Equal(value, CellAt(reopened, "A2").Value);
+        Assert.Equal("number", CellAt(reopened, "B2").RawType);
+        Assert.Equal(number, CellAt(reopened, "B2").Value);
+
+        saved.Position = 0;
+        using var document = SpreadsheetDocument.Open(saved, false);
+        var cells = document.WorkbookPart!.WorksheetParts.First().Worksheet!.Descendants<Cell>();
+        Assert.Equal(value, cells.Single(cell => cell.CellReference == "A2").InlineString!.InnerText);
+        Assert.Equal(number, cells.Single(cell => cell.CellReference == "B2").CellValue!.InnerText);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("=1+2")]
+    public void StringLiteralStoresEmptyAndFormulaLikeText(string value)
+    {
+        using var input = CreateWorkbook();
+        BrowserChange[] changes = [new("Inputs", "A2", value, LiteralType: "string")];
+        var preview = CellAt(BrowserWorkbook.Preview(input, changes)[0], "A2");
+        Assert.Equal("string", preview.RawType);
+        Assert.Equal(value, preview.Value);
+
+        input.Position = 0;
+        using var saved = BrowserWorkbook.Apply(input, changes);
+        Assert.Equal(CellValue(preview), CellValue(CellAt(BrowserWorkbook.Read(saved)[0], "A2")));
+        saved.Position = 0;
+        using var document = SpreadsheetDocument.Open(saved, false);
+        var cell = document.WorkbookPart!.WorksheetParts.First().Worksheet!.Descendants<Cell>()
+            .Single(cell => cell.CellReference == "A2");
+        Assert.Equal(CellValues.InlineString, cell.DataType!.Value);
+        Assert.Equal(value, cell.InlineString!.Text!.Text);
+        Assert.Null(cell.CellFormula);
+    }
+
+    [Theory]
+    [InlineData("0.33333333333333331", "0.3333333333333333")]
+    [InlineData("0.3333333333333333", "0.33333333333333331")]
+    [InlineData("00012.0", "12")]
+    public void NumberLiteralRetainsExactXmlEvenWhenTheExistingDoubleIsEqual(string value, string original)
+    {
+        using var input = CreateWorkbook();
+        using var initial = BrowserWorkbook.Apply(input, [new("Inputs", "A1", original, LiteralType: "number")]);
+        BrowserChange[] changes = [new("Inputs", "A1", value, LiteralType: "number"), new("Inputs", "B2", value)];
+        var preview = BrowserWorkbook.Preview(initial, changes)[0];
+        Assert.Equal("number", CellAt(preview, "A1").RawType);
+        Assert.Equal(value, CellAt(preview, "A1").Value);
+
+        initial.Position = 0;
+        using var saved = BrowserWorkbook.Apply(initial, changes);
+        var reopened = BrowserWorkbook.Read(saved)[0];
+        Assert.Equal(CellValue(CellAt(preview, "A1")), CellValue(CellAt(reopened, "A1")));
+        Assert.Equal("string", CellAt(reopened, "B2").RawType);
+        saved.Position = 0;
+        using var document = SpreadsheetDocument.Open(saved, false);
+        var cell = document.WorkbookPart!.WorksheetParts.First().Worksheet!.Descendants<Cell>()
+            .Single(cell => cell.CellReference == "A1");
+        Assert.Equal(value, cell.CellValue!.InnerText);
+    }
+
+    [Theory]
+    [InlineData("A2", "=1+2", "string", true, false)]
+    [InlineData("A2", "=1+2", "number", true, false)]
+    [InlineData("A2", "12.0", "string", false, true)]
+    [InlineData("A2", "12.0", "number", false, true)]
+    [InlineData("A2", "12.0", "text", false, false)]
+    [InlineData("A2", "", "number", false, false)]
+    [InlineData("A2", "1\n", "number", false, false)]
+    [InlineData("A2", "1\r", "number", false, false)]
+    [InlineData("A2", "1\t", "number", false, false)]
+    [InlineData("A2", "1,23", "number", false, false)]
+    [InlineData("A2", "1E308", "number", false, false)]
+    [InlineData("A2", "1E-309", "number", false, false)]
+    [InlineData("A2", "0.1234567890123456789012345678901", "number", false, false)]
+    [InlineData("C1", "12.0", "string", false, false)]
+    [InlineData("DX9999", "12.0", "number", false, false)]
+    public void LiteralTypesRespectEditModeAndCellRestrictions(string address, string value, string literalType, bool formula, bool formatOnly)
+    {
+        using var input = CreateWorkbook();
+        using (var document = SpreadsheetDocument.Open(input, true))
+            AddTable(document.WorkbookPart!.WorksheetParts.First(), 1, "DW9999:DX10000", "First", "Second");
+        input.Position = 0;
+        BrowserChange[] changes =
+        [
+            new("Inputs", "A1", "12.0", LiteralType: "string"),
+            new("Inputs", address, value, Formula: formula, Format: formatOnly ? new(Bold: true) : null,
+                FormatOnly: formatOnly, LiteralType: literalType)
+        ];
+        var apply = Assert.Throws<InvalidDataException>(() => BrowserWorkbook.Apply(input, changes));
+        input.Position = 0;
+        Assert.Equal(apply.Message, Assert.Throws<InvalidDataException>(() => BrowserWorkbook.Preview(input, changes)).Message);
+        input.Position = 0;
+        Assert.Equal("3", CellAt(BrowserWorkbook.Read(input)[0], "A1").Value);
+    }
+
+    [Fact]
+    public void TextChangesCountTowardTheSaveLimit()
+    {
+        using var input = CreateWorkbook();
+        var changes = Enumerable.Range(2, 1_001).Select(row => new BrowserChange("Inputs", $"A{row}", "1E5", LiteralType: "string")).ToArray();
+        Assert.Contains("1,000 cell changes", Assert.Throws<InvalidDataException>(() => BrowserWorkbook.Apply(input, changes)).Message);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("12")]
+    public void NumbersOutsideExcelLimitsCannotBeReplacedButCanBeFormatted(string value)
+    {
+        using var input = CreateWorkbook();
+        using (var document = SpreadsheetDocument.Open(input, true))
+            document.WorkbookPart!.WorksheetParts.First().Worksheet!.Descendants<Cell>()
+                .Single(cell => cell.CellReference == "A1").CellValue = new CellValue("1E308");
+        input.Position = 0;
+        var changes = new BrowserChange[] { new("Inputs", "B2", "edit"), new("Inputs", "A1", value) };
+        Assert.Throws<InvalidDataException>(() => BrowserWorkbook.Apply(input, changes));
+        input.Position = 0;
+        Assert.Throws<InvalidDataException>(() => BrowserWorkbook.Preview(input, changes));
+        input.Position = 0;
+        using var saved = BrowserWorkbook.Apply(input, [new("Inputs", "A1", "", Format: new(Bold: true), FormatOnly: true)]);
+        var reopened = BrowserWorkbook.Read(saved)[0];
+        var cell = CellAt(reopened, "A1");
+        Assert.Equal("1E308", cell.Value);
+        Assert.True(cell.Format?.Bold);
+        Assert.DoesNotContain(reopened.Cells, cell => cell.Address == "B2");
+    }
+
     [Fact]
     public void ReadClipsTableInputsToTheGridAndOmitsReadOnlyTables()
     {
@@ -128,10 +268,110 @@ public sealed class BrowserWorkbookPackageTests
         var saved = BrowserWorkbook.Read(edited);
 
         Assert.Equal(CellAt(saved[1], "C1"), CellAt(preview[1], "C1"));
-        Assert.Equal(CellAt(saved[1], "D1"), CellAt(preview[1], "D1"));
+        Assert.DoesNotContain(preview[1].Cells, cell => cell.Address == "D1");
         Assert.Equal("", CellAt(preview[1], "C1").Value);
-        Assert.Equal(new BrowserCell("D1", "", null, true, RawType: "blank"), CellAt(preview[1], "D1"));
+        Assert.Equal(new BrowserCell("D1", "", null, true, RawType: "blank"), CellAt(saved[1], "D1"));
         Assert.Equal(original, input.ToArray());
+    }
+
+    [Fact]
+    public void ReadCompactsStyledBlanksAndKeepsPermissionsAndSavedInputs()
+    {
+        using var input = CreateWorkbook();
+        using (var document = SpreadsheetDocument.Open(input, true))
+        {
+            var book = document.WorkbookPart!;
+            var definition = book.Workbook!.Sheets!.Elements<Sheet>().First();
+            var sheet = ((WorksheetPart)book.GetPartById(definition.Id!.Value!)).Worksheet!;
+            book.AddNewPart<WorkbookStylesPart>().Stylesheet = new Stylesheet(
+                new Fonts(new Font(), new Font(new FontName { Val = "Arial" }, new Bold()),
+                    new Font(new FontName { Val = "Calibri" }, new Italic())),
+                new Fills(new Fill(new PatternFill { PatternType = PatternValues.None })),
+                new Borders(new Border()), new CellStyleFormats(new CellFormat()),
+                new CellFormats(new CellFormat(), new CellFormat { FontId = 1U, ApplyFont = true },
+                    new CellFormat { FontId = 2U, ApplyFont = true }));
+            sheet.GetFirstChild<MergeCells>()!.Append(new MergeCell { Reference = "A2:I2" });
+            var data = sheet.GetFirstChild<SheetData>()!;
+            var row = AddGridRow(data, 2, column => column is >= 18 and <= 25 ? 2u : 1u);
+            row.Elements<Cell>().Single(cell => cell.CellReference == "Z2").CellValue = new CellValue("23");
+            row.Elements<Cell>().Single(cell => cell.CellReference == "AH2").Remove();
+            for (var index = 3; index <= 802; index++)
+                AddGridRow(data, index, _ => 1);
+        }
+
+        input.Position = 0;
+        var sheetView = BrowserWorkbook.Read(input)[0];
+        Assert.Equal(102_529, sheetView.Cells.Sum(cell => cell.Repeat ?? 1));
+        Assert.Equal(815, sheetView.Cells.Length);
+        Assert.False(CellAt(sheetView, "A2").ReadOnly);
+        Assert.Null(CellAt(sheetView, "A2").Repeat);
+        Assert.True(CellAt(sheetView, "B2").ReadOnly);
+        Assert.Equal(8, CellAt(sheetView, "B2").Repeat);
+        Assert.Equal(new BrowserReadOnlyRange(2, 1, 2, 9), sheetView.Layout.Merges[1]);
+        var editable = CellAt(sheetView, "J2");
+        Assert.Equal(8, editable.Repeat);
+        Assert.False(editable.ReadOnly);
+        Assert.True(editable.Format?.Bold);
+        var italic = CellAt(sheetView, "R2");
+        Assert.True(italic.Format?.Italic);
+        Assert.Equal(8, italic.Repeat);
+        Assert.Equal(1u, editable.AppearanceId);
+        Assert.Equal(2u, italic.AppearanceId);
+        Assert.Equal("23", CellAt(sheetView, "Z2").Value);
+        Assert.Null(CellAt(sheetView, "AA2").Repeat);
+        Assert.Null(CellAt(sheetView, "AG2").Repeat);
+        Assert.DoesNotContain(sheetView.Cells, cell => cell.Address == "AH2");
+        Assert.Equal(128, CellAt(sheetView, "A3").Repeat);
+
+        var response = JsonSerializer.SerializeToElement(BrowserWorkbookSheetResponse.Create(sheetView), JsonSerializerOptions.Web);
+        var responseCells = response.GetProperty("cells").EnumerateArray().ToArray();
+        var compact = Assert.Single(responseCells, cell => cell.GetProperty("address").GetString() == "J2");
+        Assert.Equal(8, compact.GetProperty("repeat").GetInt32());
+        var formatId = compact.GetProperty("format").GetInt32();
+        Assert.True(response.GetProperty("cellFormats")[formatId].GetProperty("bold").GetBoolean());
+        var scalar = Assert.Single(responseCells, cell => cell.GetProperty("address").GetString() == "Z2");
+        Assert.False(scalar.TryGetProperty("repeat", out _));
+
+        BrowserChange[] changes = [new("Inputs", "K2", "7")];
+        input.Position = 0;
+        var preview = BrowserWorkbook.Preview(input, changes);
+        Assert.DoesNotContain(preview.SelectMany(sheet => sheet.Cells), cell => cell.RawType == "blank");
+        Assert.Equal("7", CellAt(preview[0], "K2").Value);
+        input.Position = 0;
+        Assert.Throws<InvalidDataException>(() => BrowserWorkbook.Apply(input, [new("Inputs", "B2", "Blocked")]));
+        input.Position = 0;
+        using var saved = BrowserWorkbook.Apply(input, changes);
+        var reopened = BrowserWorkbook.Read(saved)[0];
+        var savedInput = CellAt(reopened, "K2");
+        Assert.Equal("7", savedInput.Value);
+        Assert.False(savedInput.ReadOnly);
+        Assert.Equal(editable.Format, savedInput.Format);
+        Assert.Equal(editable.AppearanceId, savedInput.AppearanceId);
+        Assert.Null(savedInput.Repeat);
+        Assert.Equal(128, CellAt(reopened, "A3").Repeat);
+    }
+
+    [Theory]
+    [InlineData(782, false)]
+    [InlineData(1954, true)]
+    public void ReadEnforcesRecordAndPhysicalCellLimits(int rows, bool blanks)
+    {
+        using var input = new MemoryStream();
+        using (var document = SpreadsheetDocument.Create(input, SpreadsheetDocumentType.Workbook))
+        {
+            var book = document.AddWorkbookPart();
+            book.Workbook = new Workbook(new Sheets());
+            var data = AddSheet(book, 1, "Inputs").GetFirstChild<SheetData>()!;
+            data.RemoveAllChildren();
+            for (var row = 1; row <= rows; row++)
+                AddGridRow(data, row, _ => 0, blanks ? null : "1");
+        }
+        input.Position = 0;
+        Assert.Equal("This workbook has too much data for the browser grid.",
+            Assert.Throws<InvalidDataException>(() => BrowserWorkbook.Read(input)).Message);
+        input.Position = 0;
+        Assert.Equal("This workbook has too much data for the browser grid.",
+            Assert.Throws<InvalidDataException>(() => BrowserWorkbook.Preview(input, [])).Message);
     }
 
     [Fact]
@@ -219,14 +459,13 @@ public sealed class BrowserWorkbookPackageTests
     [Theory]
     [InlineData("Notes", "A1")]
     [InlineData("Summary", "A1")]
-    [InlineData("Inputs", "B1")]
     [InlineData("Inputs", "C1")]
-    public void ApplyRejectsHiddenProtectedAndMergedCells(string sheet, string address)
+    public void ApplyRejectsHiddenProtectedAndCoveredMergeCells(string sheet, string address)
     {
         using var input = CreateWorkbook(protectSummary: true);
         var sheets = BrowserWorkbook.Read(input);
-        Assert.True(CellAt(sheets[0], "B1").ReadOnly);
-        Assert.Contains(new BrowserReadOnlyRange(1, 2, 1, 3), sheets[0].ReadOnlyRanges);
+        Assert.False(CellAt(sheets[0], "B1").ReadOnly);
+        Assert.Contains(new BrowserReadOnlyRange(1, 3, 1, 3), sheets[0].ReadOnlyRanges);
         Assert.True(sheets[1].ReadOnly);
         Assert.True(CellAt(sheets[1], "A1").ReadOnly);
 
@@ -272,6 +511,21 @@ public sealed class BrowserWorkbookPackageTests
         Assert.Single(sheet.Cells, cell => cell.Address == address);
 
     private static BrowserCell CellValue(BrowserCell cell) => cell with { Format = null, AppearanceId = null };
+
+    private static Row AddGridRow(SheetData data, int index, Func<int, uint> style, string? value = null)
+    {
+        var row = data.AppendChild(new Row { RowIndex = (uint)index });
+        for (var column = 0; column < 128; column++)
+        {
+            var letter = (char)('A' + column % 26);
+            var name = column < 26 ? $"{letter}" : $"{(char)('A' + column / 26 - 1)}{letter}";
+            var cell = new Cell { CellReference = $"{name}{index}", StyleIndex = style(column + 1) };
+            if (value is not null)
+                cell.CellValue = new CellValue(value);
+            row.AppendChild(cell);
+        }
+        return row;
+    }
 
     private static MemoryStream CreateWorkbook(bool protectSummary = false, bool includeUnsupportedFormula = false)
     {

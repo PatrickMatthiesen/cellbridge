@@ -10,7 +10,7 @@ namespace CellBridge.Editor.BrowserTests;
 internal static class Program
 {
     private const string Login = "integration-writer";
-    private const string Usage = "Usage: dotnet run --project tests/CellBridge.Editor.BrowserTests -- [word|excel|slides|--serve]";
+    private const string Usage = "Usage: dotnet run --project tests/CellBridge.Editor.BrowserTests -- [word|excel|slides|--serve [--import-directory <path>]]";
 
     public static async Task<int> Main(string[] args)
     {
@@ -20,12 +20,27 @@ internal static class Program
             return 0;
         }
 
-        if (args is not ([] or ["word"] or ["excel"] or ["slides"] or ["--serve"]))
+        if (args is not ([] or ["word"] or ["excel"] or ["slides"] or ["--serve"] or ["--serve", "--import-directory", _]))
         {
             Console.Error.WriteLine(Usage);
             return 2;
         }
 
+        string[] importFiles = [];
+        if (args is ["--serve", "--import-directory", var directory])
+        {
+            try
+            {
+                importFiles = GetImportFiles(directory);
+            }
+            catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"Invalid --import-directory path '{directory}'. {exception.Message}");
+                return 2;
+            }
+        }
+
+        var mode = args.FirstOrDefault();
         using var shutdown = new CancellationTokenSource();
         ConsoleCancelEventHandler cancel = (_, eventArgs) =>
         {
@@ -35,11 +50,11 @@ internal static class Program
         Console.CancelKeyPress += cancel;
         try
         {
-            return await RunAsync(args.SingleOrDefault(), shutdown.Token);
+            return await RunAsync(mode, importFiles, shutdown.Token);
         }
         catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
         {
-            return args is ["--serve"] ? 0 : 130;
+            return mode == "--serve" ? 0 : 130;
         }
         catch (Exception exception)
         {
@@ -52,7 +67,34 @@ internal static class Program
         }
     }
 
-    private static async Task<int> RunAsync(string? mode, CancellationToken shutdown)
+    private static string[] GetImportFiles(string path)
+    {
+        var directory = new DirectoryInfo(path);
+        var ancestors = new Stack<DirectoryInfo>();
+        for (DirectoryInfo? current = directory; current is not null; current = current.Parent)
+            ancestors.Push(current);
+
+        foreach (var ancestor in ancestors)
+        {
+            var attributes = File.GetAttributes(ancestor.FullName);
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException($"Symbolic links and junctions are unsupported: '{ancestor.FullName}'.");
+            if ((attributes & FileAttributes.Directory) == 0)
+                throw new IOException($"Expected a directory at '{ancestor.FullName}'.");
+        }
+
+        return Directory.EnumerateFiles(directory.FullName, "*", new EnumerationOptions
+            {
+                AttributesToSkip = FileAttributes.ReparsePoint,
+                IgnoreInaccessible = false,
+            })
+            .Where(file => !Path.GetFileName(file).StartsWith("~$", StringComparison.Ordinal)
+                && Path.GetExtension(file).ToLowerInvariant() is ".docx" or ".xlsx" or ".pptx")
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    private static async Task<int> RunAsync(string? mode, string[] importFiles, CancellationToken shutdown)
     {
         using var startup = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
         startup.CancelAfter(TimeSpan.FromMinutes(4));
@@ -101,6 +143,9 @@ internal static class Program
         try
         {
             await BrowserRun.WriteFixturesAsync(fixtureDirectory, token);
+            if (importFiles.Length > 0)
+                CopyImportFiles(importFiles, fixtureDirectory, token);
+
             Console.WriteLine("Starting disposable WebDemo and PostgreSQL.");
             await using var application = await builder.BuildAsync(token);
             await application.StartAsync(token);
@@ -132,6 +177,25 @@ internal static class Program
         finally
         {
             Directory.Delete(fixtureDirectory, recursive: true);
+        }
+    }
+
+    private static void CopyImportFiles(string[] importFiles, string fixtureDirectory, CancellationToken cancellationToken)
+    {
+        var names = Directory.EnumerateFiles(fixtureDirectory)
+            .Select(Path.GetFileName)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in importFiles)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var name = Path.GetFileName(file);
+            if (!names.Add(name))
+            {
+                Console.WriteLine($"Skipped import '{name}' because the name is already in use.");
+                continue;
+            }
+
+            File.Copy(file, Path.Combine(fixtureDirectory, name));
         }
     }
 }

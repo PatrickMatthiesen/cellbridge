@@ -4,20 +4,25 @@ using System.Xml.Linq;
 namespace CellBridge.Client.Word;
 
 internal sealed record WordObjectEdit([property: JsonRequired] int Source, int? TableParagraph = null,
-    string? Text = null, double? Width = null, double? Height = null, string? Alt = null);
+    string? Text = null, double? Width = null, double? Height = null, string? Alt = null, string? Data = null,
+    WordRunProjection[]? Runs = null, string? Name = null, string? Alignment = null, bool Delete = false);
 
 internal static partial class WordEditingPackage
 {
-    internal static MemoryStream EditObject(Stream input, WordObjectEdit edit) =>
-        WithProjectionDocument(input, document => document.EditObject(edit),
-            LayoutMode.ObjectEdit);
+    internal static MemoryStream EditObject(Stream input, WordObjectEdit edit)
+    {
+        HashSet<(int Source, int Paragraph)>? pictures = null;
+        var output = WithProjectionDocument(input, document => document.EditObject(edit, out pictures), LayoutMode.ObjectEdit);
+        return pictures is null ? output : ValidatePictureReplacement(output, edit, pictures);
+    }
 
     private sealed partial class Document
     {
         private const string ObjectTargetError = "Choose a current Word table paragraph or inline picture that can be edited.";
 
-        internal MemoryStream EditObject(WordObjectEdit edit)
+        internal MemoryStream EditObject(WordObjectEdit edit, out HashSet<(int Source, int Paragraph)>? pictures)
         {
+            pictures = null;
             if (_locked)
                 throw new InvalidDataException("Open this protected or signed document in Word to edit it.");
             if (_trackChanges)
@@ -25,15 +30,23 @@ internal static partial class WordEditingPackage
             if ((uint)edit.Source >= (uint)_blocks.Length || edit.TableParagraph < 0)
                 throw new InvalidDataException(ObjectTargetError);
 
-            var changePicture = edit.Width is not null || edit.Height is not null || edit.Alt is not null;
-            if (edit.Text is null ? !changePicture : changePicture || edit.TableParagraph is null)
-                throw new InvalidDataException("Send either table paragraph text or inline picture properties.");
+            var changePicture = edit.Width is not null || edit.Height is not null || edit.Alt is not null ||
+                edit.Data is not null || edit.Name is not null || edit.Alignment is not null;
+            var changeTable = edit.Text is not null || edit.Runs is not null;
+            if (edit.Delete ? changePicture || changeTable || edit.TableParagraph is not null :
+                changeTable == changePicture || changeTable &&
+                (edit.TableParagraph is null || edit.Text is not null && edit.Runs is not null))
+                throw new InvalidDataException("Send table paragraph text, formatted table runs, picture properties, or a picture deletion separately.");
             if (edit.Text is { } text && (text.Length > MaxTableText || !IsXmlText(text)))
                 throw new InvalidDataException("Use valid Word table text with no more than 32,768 characters.");
             if (!ValidPictureSize(edit.Width) || !ValidPictureSize(edit.Height))
                 throw new InvalidDataException("Use picture dimensions between 1 and 1440 points.");
             if (edit.Alt is { } alt && (alt.Length > MaxPictureAltLength || !IsXmlText(alt)))
                 throw new InvalidDataException("Use valid picture alternative text with no more than 256 characters.");
+            if (edit.Name is { } name && (name.Length > MaxPictureNameLength || string.IsNullOrWhiteSpace(name) || !IsXmlText(name)))
+                throw new InvalidDataException("Use a picture name between 1 and 256 characters.");
+            if (edit.Alignment is not (null or "left" or "center" or "right"))
+                throw new InvalidDataException("Choose left, center or right Word picture alignment.");
 
             var block = _blocks[edit.Source];
             var (layout, tableBudget, remainingText, originalText) = ProjectObjectLayout(edit.Source);
@@ -42,27 +55,30 @@ internal static partial class WordEditingPackage
             if (edit.TableParagraph is { } ordinal)
             {
                 var paragraph = FindTableParagraph(layout.Table, ordinal);
-                if (paragraph is null || edit.Text is not null && !paragraph.CanEditText)
+                if (paragraph is null || edit.Text is not null && !paragraph.CanEditText ||
+                    edit.Runs is not null && !paragraph.CanEditRuns)
                     throw new InvalidDataException(ObjectTargetError);
                 target = NestedTableBlocks(block).Where(child => child.Name == W("p")).ElementAtOrDefault(ordinal)
                     ?? throw new InvalidDataException(ObjectTargetError);
                 picture = paragraph.Picture;
             }
 
-            if (edit.Text is { } replacement)
+            if (changeTable)
             {
                 var originalBudget = tableBudget;
                 TryChargeTableLayout(block, ReadDisplayText(block)!, ref originalBudget);
-                if (!ReplaceTableText(target, NormalizeLineBreaks(replacement)))
+                var changed = edit.Runs is { } runs ? ReplaceTableRuns(target, runs) :
+                    ReplaceTableText(target, NormalizeLineBreaks(edit.Text!));
+                if (!changed)
                     return _zip.UnchangedForEditor();
                 // Only this table's text and element counts changed. Reuse its original budget in document order.
                 var display = ReadDisplayText(block);
                 var remainingRuns = 1;
                 remainingText += originalText;
                 CountRun(new WordRunProjection(display ?? "Table"), ref remainingRuns, ref remainingText);
-                if (display is null ||
-                    FindTableParagraph(ReadTableLayout(block, display, ref tableBudget), edit.TableParagraph!.Value) is not { CanEditText: true })
-                    throw new InvalidDataException("The edit exceeds the browser's Word table limits.");
+                if (display is null || FindTableParagraph(ReadTableLayout(block, display, ref tableBudget),
+                    edit.TableParagraph!.Value) is not { CanEditText: true } updated || edit.Runs is not null && !updated.CanEditRuns)
+                    throw new InvalidDataException(TableSizeError);
                 KeepFollowingTableLayouts(edit.Source + 1, originalBudget, tableBudget);
             }
             else
@@ -70,6 +86,17 @@ internal static partial class WordEditingPackage
                 if (picture is not { CanEdit: true } || !_pictureLayouts.TryGetValue(target, out var indexed) ||
                     indexed.EditTarget is not { } pictureTarget)
                     throw new InvalidDataException(ObjectTargetError);
+                if (edit.Delete)
+                {
+                    if (!picture.CanDelete)
+                        throw new InvalidDataException(ObjectTargetError);
+                    return DeletePicture(pictureTarget);
+                }
+                if (edit.Data is { } data)
+                {
+                    pictures = ProjectPictureLocations(out _);
+                    return ReplacePicture(edit, pictureTarget, data);
+                }
                 if (!EditPicture(pictureTarget, edit))
                     return _zip.UnchangedForEditor();
             }
@@ -123,19 +150,45 @@ internal static partial class WordEditingPackage
 
         private static bool ValidPictureSize(double? points) => points is null or (>= 1 and <= MaxPicturePoints);
 
-        private static bool EditPicture(PictureEditTarget target, WordObjectEdit edit)
+        private bool EditPicture(PictureEditTarget target, WordObjectEdit edit)
         {
             var changed = false;
             if (edit.Width is { } width)
                 SetSize("cx", width);
             if (edit.Height is { } height)
                 SetSize("cy", height);
-            if (edit.Alt is { } alt && alt != (string?)target.Properties.Attribute("descr"))
+            if (edit.Alt is { } alt)
             {
-                target.Properties.SetAttributeValue("descr", alt);
-                changed = true;
+                SetAttribute(target.Properties, "descr", alt);
+                SetAttribute(target.PictureProperties, "descr", alt);
+            }
+            if (edit.Name is { } name)
+            {
+                // Some producers store the source filename on the nested picture.
+                if ((string?)target.PictureProperties.Attribute("name") == (string?)target.Properties.Attribute("name"))
+                    SetAttribute(target.PictureProperties, "name", name);
+                SetAttribute(target.Properties, "name", name);
+            }
+            if (edit.Alignment is { } alignment)
+            {
+                var paragraph = target.Run.Parent!;
+                var properties = paragraph.Element(W("pPr"));
+                if (ReadAlignment(properties, ParagraphStyleId(properties)) != alignment)
+                {
+                    GetOrAddLayoutProperty(properties ?? AddParagraphProperties(paragraph), "jc")
+                        .SetAttributeValue(W("val"), NativeAlignment(alignment));
+                    changed = true;
+                }
             }
             return changed;
+
+            void SetAttribute(XElement element, string attribute, string value)
+            {
+                if ((string?)element.Attribute(attribute) == value)
+                    return;
+                element.SetAttributeValue(attribute, value);
+                changed = true;
+            }
 
             void SetSize(string name, double points)
             {

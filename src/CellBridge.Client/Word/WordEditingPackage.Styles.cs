@@ -1,0 +1,351 @@
+using System.Globalization;
+using System.Text.Json.Serialization;
+using System.Xml.Linq;
+
+namespace CellBridge.Client.Word;
+
+internal sealed record WordStyleLayout(string Id, string Name, string? Align, WordParagraphLayout? Paragraph,
+    bool CanApply, bool Editable, bool CanEditOutlineLevel = false);
+
+[JsonNumberHandling(JsonNumberHandling.Strict)]
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+internal sealed record WordStyleEdit([property: JsonRequired] string Kind, [property: JsonRequired] string Id,
+    [property: JsonNumberHandling(JsonNumberHandling.Strict)] int[]? Sources = null, WordStylePropertiesEdit? Properties = null);
+
+[JsonNumberHandling(JsonNumberHandling.Strict)]
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+internal sealed record WordStylePropertiesEdit(string? Font = null, double? Size = null, bool? Bold = null, bool? Italic = null,
+    string? Color = null, string? Align = null, int? BeforeTwips = null, int? AfterTwips = null, double? LineSpacing = null,
+    string? LineRule = null, int? LineTwips = null, bool? KeepNext = null, bool? KeepLines = null, bool? PageBreakBefore = null,
+    string? Fill = null, WordStyleBorderEdit? LeftBorder = null, WordStyleBorderEdit? BottomBorder = null, int? OutlineLevel = null);
+
+[JsonNumberHandling(JsonNumberHandling.Strict)]
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+internal sealed record WordStyleBorderEdit([property: JsonRequired] double Width, string? Color = null, int? Space = null);
+
+internal static partial class WordEditingPackage
+{
+    private const int MaxStyleSpacingTwips = 31_680;
+
+    internal static MemoryStream EditStyle(Stream input, WordStyleEdit edit) =>
+        WithProjectionDocument(input, document => document.EditStyle(edit),
+            edit?.Kind == "applyStyle" ? LayoutMode.Paragraph : LayoutMode.None);
+
+    private static bool IsEditableStyleId(string? id) =>
+        id is { Length: > 0 and <= 255 } && !string.IsNullOrWhiteSpace(id) && IsXmlText(id) &&
+        !id.Any(char.IsControl) && id is not ("NoList" or "DefaultParagraphFont" or "TableNormal");
+
+    private static bool IsStyleRgb(string? color) => color is { Length: 7 } && color[0] == '#' && IsRgb(color.AsSpan(1));
+
+    private static void ValidateStyleProperties(WordStylePropertiesEdit edit)
+    {
+        if (edit == new WordStylePropertiesEdit() ||
+            edit.Font is { } font && (!IsFontName(font) || !IsXmlText(font) || font.Any(char.IsControl)) ||
+            edit.Size is double size && !IsFontSize(size) ||
+            edit.Color is { } color && !IsStyleRgb(color) ||
+            edit.Fill is { } fill && fill != "none" && !IsStyleRgb(fill) ||
+            edit.Align is not (null or "left" or "center" or "right" or "justify") ||
+            edit.OutlineLevel is < 0 or > 9 ||
+            edit.BeforeTwips is < 0 or > MaxStyleSpacingTwips || edit.AfterTwips is < 0 or > MaxStyleSpacingTwips)
+            throw new InvalidDataException("Choose supported paragraph style properties.");
+
+        var validLine = edit.LineRule switch
+        {
+            null => edit.LineTwips is null && (edit.LineSpacing is not double multiple ||
+                ToLineSpacingUnits(multiple) is >= 1 and <= MaxStyleSpacingTwips),
+            "exact" or "atLeast" => edit.LineSpacing is null && edit.LineTwips is > 0 and <= MaxStyleSpacingTwips,
+            "inherit" => edit.LineSpacing is null && edit.LineTwips is null,
+            _ => false
+        };
+        if (!validLine)
+            throw new InvalidDataException("Choose a supported line spacing for the paragraph style.");
+        ValidateBorder(edit.LeftBorder);
+        ValidateBorder(edit.BottomBorder);
+
+        static void ValidateBorder(WordStyleBorderEdit? border)
+        {
+            if (border is null or { Width: 0, Color: null, Space: null })
+                return;
+            if (!(border.Width is >= 0.25 and <= 12) || !IsStyleRgb(border.Color) || border.Space is < 0 or > 31)
+                throw new InvalidDataException("Choose a border width from 0.25 to 12 points, an RGB color and up to 31 points of spacing.");
+        }
+    }
+
+    private sealed partial class Document
+    {
+        private readonly bool _hasStylesWithEffects;
+        private bool? _hasApplicableStyle;
+        private static readonly string[] ParagraphBorderOrder = ["top", "left", "bottom", "right", "between", "bar"];
+
+        private IEnumerable<KeyValuePair<string, XElement>> ParagraphStyles() =>
+            _stylesById.Where(pair => (string?)pair.Value.Attribute(W("type")) == "paragraph")
+                .Take(1_024);
+
+        private WordStyleLayout[] ReadStyles() =>
+            ParagraphStyles().Select(pair =>
+            {
+                var (id, style) = pair;
+                var name = AttributeValue(style.Element(W("name")));
+                var reference = StyleReference(id);
+                var editable = CanEditStyleDefinition(id);
+                return new WordStyleLayout(id, string.IsNullOrWhiteSpace(name) ? id : name, ReadAlignment(null, id),
+                    ReadParagraphLayout(new XElement(W("p"), reference)),
+                    editable && !HasInheritedNumbering(reference), editable, editable && CanEditStyleOutlineLevel(id, style));
+            }).ToArray();
+
+        private bool CanEditStyleDefinition(string id) =>
+            !_locked && !_trackChanges && !_hasStylesWithEffects && _displayableDefaults && IsEditableStyleId(id) &&
+            StyleAllowsDisplay(id, "paragraph") && ReadAlignment(null, id) is not null &&
+            ReadStyleInheritance(id) is { } chain && chain.Styles.All(IsSafeStyleDefinition);
+
+        private bool CanEditStyleOutlineLevel(string id, XElement style)
+        {
+            var name = AttributeValue(style.Element(W("name")));
+            return (style.Attribute(W("default")) is not { } marker || IsOff(marker.Value)) &&
+                !id.Equals("Normal", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(name, "Normal", StringComparison.OrdinalIgnoreCase) &&
+                NativeHeadingLevel(id) is null && NativeHeadingLevel(name) is null &&
+                (style.Element(W("pPr"))?.Element(W("outlineLvl")) is not { } outline || ReadNativeOutlineLevel(outline) is not null);
+        }
+
+        private bool IsSafeStyleDefinition(XElement style) =>
+            !HasOtherNodes(style) && HasUniqueStyleChildren(style) &&
+            IsSimpleValue(style.Element(W("basedOn"))) &&
+            IsInactiveStyleFlag(style.Element(W("locked"))) && IsInactiveStyleFlag(style.Element(W("autoRedefine"))) &&
+            style.Element(W("tblPr")) is null && style.Element(W("tblStylePr")) is null &&
+            style.Element(W("trPr")) is null && style.Element(W("tcPr")) is null &&
+            IsSafeProperties(style.Element(W("pPr")), name => name is not ("pStyle" or "rPr") && ParagraphProperties.Contains(name)) &&
+            IsSafeProperties(style.Element(W("rPr")), name => name is not ("rStyle" or "oMath") && Array.IndexOf(RunPropertyOrder, name) >= 0);
+
+        private bool IsSafeProperties(XElement? properties, Func<string, bool> isSupported) =>
+            properties is null || !HasOtherNodes(properties) && HasUniqueStyleChildren(properties) &&
+            properties.Attributes().All(attribute => attribute.IsNamespaceDeclaration) &&
+            properties.Elements().All(property => property.Name.Namespace == _word && isSupported(property.Name.LocalName));
+
+        private bool IsInactiveStyleFlag(XElement? element) =>
+            element is null || !element.Nodes().Any() && IsToggleProperty(element) && IsOff(AttributeValue(element));
+
+        private static bool HasUniqueStyleChildren(XElement element) =>
+            element.Elements().GroupBy(child => child.Name).All(group => group.Count() == 1);
+
+        private bool HasApplicableStyle => (_hasApplicableStyle ??= ParagraphStyles().Any(pair =>
+            CanEditStyleDefinition(pair.Key) && !HasInheritedNumbering(StyleReference(pair.Key)))) == true;
+
+        private bool CanApplyStyleTo(WordParagraphProjection paragraph) =>
+            !paragraph.ReadOnly && paragraph.List is null && !_trackChanges;
+
+        private XElement StyleReference(string id) => new(W("pPr"), ValueElement("pStyle", id));
+
+        internal MemoryStream EditStyle(WordStyleEdit edit)
+        {
+            if (edit is null || !IsEditableStyleId(edit.Id) || !CanEditStyleDefinition(edit.Id))
+                throw new InvalidDataException("Choose an editable paragraph style in this document.");
+            return edit.Kind switch
+            {
+                "applyStyle" when edit.Properties is null && edit.Sources is { Length: > 0 and <= MaxParagraphs } sources =>
+                    ApplyParagraphStyle(edit.Id, sources),
+                "updateStyle" when edit.Sources is null && edit.Properties is { } properties =>
+                    UpdateParagraphStyle(edit.Id, properties),
+                _ => throw new InvalidDataException("Choose a supported Word style operation.")
+            };
+        }
+
+        private MemoryStream ApplyParagraphStyle(string id, int[] sources)
+        {
+            if (HasInheritedNumbering(StyleReference(id)))
+                throw new InvalidDataException("Choose a paragraph style without inherited numbering.");
+
+            var original = Project();
+            if (sources.Distinct().Count() != sources.Length ||
+                sources.Any(source => (uint)source >= (uint)original.Length || !CanApplyStyleTo(original[source])))
+                throw new InvalidDataException("Apply the style to editable body paragraphs outside lists and fields.");
+
+            var changed = false;
+            foreach (var source in sources)
+            {
+                var paragraph = _blocks[source];
+                var properties = paragraph.Element(W("pPr"));
+                if (ParagraphStyleId(properties) == id)
+                    continue;
+                properties ??= AddParagraphProperties(paragraph);
+                var style = ValueElement("pStyle", id);
+                if (properties.Element(W("pStyle")) is { } previous)
+                    previous.ReplaceWith(style);
+                else
+                    properties.AddFirst(style);
+                changed = true;
+            }
+            return changed ? SaveDocumentForEditor() : _zip.UnchangedForEditor();
+        }
+
+        private MemoryStream UpdateParagraphStyle(string id, WordStylePropertiesEdit edit)
+        {
+            ValidateStyleProperties(edit);
+            var original = _stylesById[id];
+            if (edit.OutlineLevel is not null && !CanEditStyleOutlineLevel(id, original))
+                throw new InvalidDataException("Choose a paragraph style with an editable outline level.");
+            var updated = new XElement(original);
+            WriteStyleParagraphProperties(updated, edit);
+            WriteStyleRunProperties(updated, edit);
+            if (XNode.DeepEquals(original, updated))
+                return _zip.UnchangedForEditor();
+            original.ReplaceWith(updated);
+            _changes[_stylesPath!] = _styles!;
+            return SavePartsForEditor();
+        }
+
+        private void WriteStyleParagraphProperties(XElement style, WordStylePropertiesEdit edit)
+        {
+            if (edit is { Align: null, BeforeTwips: null, AfterTwips: null, LineSpacing: null, LineRule: null,
+                KeepNext: null, KeepLines: null, PageBreakBefore: null, Fill: null, LeftBorder: null, BottomBorder: null,
+                OutlineLevel: null })
+                return;
+            var properties = style.Element(W("pPr"));
+            if (properties is null)
+            {
+                properties = new XElement(W("pPr"));
+                if (style.Element(W("rPr")) is { } runs)
+                    runs.AddBeforeSelf(properties);
+                else
+                    style.Add(properties);
+            }
+
+            if (edit.Align is { } align)
+                SetStyleParagraphValue(properties, "jc", NativeAlignment(align));
+            if (edit.KeepNext is bool keepNext)
+                SetStyleParagraphValue(properties, "keepNext", keepNext ? null : "0");
+            if (edit.KeepLines is bool keepLines)
+                SetStyleParagraphValue(properties, "keepLines", keepLines ? null : "0");
+            if (edit.PageBreakBefore is bool pageBreak)
+                SetStyleParagraphValue(properties, "pageBreakBefore", pageBreak ? null : "0");
+            if (edit.OutlineLevel is int level)
+            {
+                var nativeLevel = level == 0 ? NativeBodyOutlineLevel : level - 1;
+                SetStyleParagraphValue(properties, "outlineLvl", nativeLevel.ToString(CultureInfo.InvariantCulture));
+            }
+            if (edit.Fill is { } fill)
+            {
+                var shading = GetOrAddLayoutProperty(properties, "shd");
+                VerifyStyleLeaf(shading, "val", "color", "fill", "themeColor", "themeTint", "themeShade",
+                    "themeFill", "themeFillTint", "themeFillShade");
+                shading.ReplaceWith(fill == "none" ? ValueElement("shd", "nil") :
+                    new XElement(W("shd"), new XAttribute(W("val"), "clear"), new XAttribute(W("fill"), StyleRgb(fill))));
+            }
+            if (edit.LeftBorder is not null || edit.BottomBorder is not null)
+            {
+                var borders = GetOrAddLayoutProperty(properties, "pBdr");
+                if (!IsSafeProperties(borders, name => Array.IndexOf(ParagraphBorderOrder, name) >= 0))
+                    throw new InvalidDataException("Keep unsupported paragraph style borders unchanged.");
+                if (edit.LeftBorder is { } left)
+                    SetStyleBorder(borders, "left", left);
+                if (edit.BottomBorder is { } bottom)
+                    SetStyleBorder(borders, "bottom", bottom);
+            }
+
+            WriteStyleSpacing(style, properties, edit);
+            RemoveEmptyLayoutProperty(properties);
+        }
+
+        private void WriteStyleSpacing(XElement style, XElement properties, WordStylePropertiesEdit edit)
+        {
+            if (edit is { BeforeTwips: null, AfterTwips: null, LineSpacing: null, LineRule: null })
+                return;
+            var spacing = GetOrAddLayoutProperty(properties, "spacing");
+            VerifyStyleLeaf(spacing, "before", "after", "line", "lineRule", "beforeLines", "afterLines",
+                "beforeAutospacing", "afterAutospacing");
+            var chain = ParagraphPropertyChain(StyleReference(style.Attribute(W("styleId"))!.Value));
+            SetSide("before", edit.BeforeTwips);
+            SetSide("after", edit.AfterTwips);
+            if (edit.LineRule == "inherit")
+                ClearLineSpacing(properties);
+            else if (edit.LineSpacing is double multiple)
+                WriteLineSpacing(properties, (int)ToLineSpacingUnits(multiple), "auto");
+            else if (edit.LineTwips is int twips)
+                WriteLineSpacing(properties, twips, edit.LineRule!);
+
+            void SetSide(string side, int? twips)
+            {
+                if (twips is not int value)
+                    return;
+                var (auto, lines) = SpacingAlternatives(side);
+                var automatic = FindParagraphAttribute(chain, "spacing", auto);
+                var lineUnits = FindParagraphAttribute(chain, "spacing", lines);
+                if (automatic is not null && !IsOff(automatic.Value) ||
+                    lineUnits is not null && ReadNumber(lineUnits.Value) != 0)
+                    throw new InvalidDataException("Keep automatic and line-based style spacing unchanged.");
+                spacing.SetAttributeValue(W(side), value);
+            }
+        }
+
+        private void SetStyleParagraphValue(XElement properties, string name, string? value)
+        {
+            var property = GetOrAddLayoutProperty(properties, name);
+            VerifyStyleLeaf(property, "val");
+            property.SetAttributeValue(W("val"), value);
+        }
+
+        private void SetStyleBorder(XElement borders, string name, WordStyleBorderEdit border)
+        {
+            var replacement = ValueElement(name, border.Width == 0 ? "nil" : "single");
+            var existing = borders.Element(W(name));
+            if (existing is not null)
+                VerifyStyleLeaf(existing, "val", "sz", "space", "color", "themeColor", "themeTint", "themeShade", "shadow", "frame");
+            if (border.Width != 0)
+            {
+                replacement.SetAttributeValue(W("sz"), Math.Round(border.Width * 8, MidpointRounding.AwayFromZero));
+                replacement.SetAttributeValue(W("color"), StyleRgb(border.Color!));
+                replacement.SetAttributeValue(W("space"), border.Space?.ToString(CultureInfo.InvariantCulture) ??
+                    (string?)existing?.Attribute(W("space")));
+                replacement.SetAttributeValue(W("shadow"), (string?)existing?.Attribute(W("shadow")));
+                replacement.SetAttributeValue(W("frame"), (string?)existing?.Attribute(W("frame")));
+            }
+            if (existing is not null)
+                existing.ReplaceWith(replacement);
+            else if (borders.Elements().FirstOrDefault(element => Array.IndexOf(ParagraphBorderOrder, element.Name.LocalName) >
+                Array.IndexOf(ParagraphBorderOrder, name)) is { } later)
+                later.AddBeforeSelf(replacement);
+            else
+                borders.Add(replacement);
+        }
+
+        private void WriteStyleRunProperties(XElement style, WordStylePropertiesEdit edit)
+        {
+            if (edit is { Font: null, Size: null, Bold: null, Italic: null, Color: null })
+                return;
+            var properties = style.Element(W("rPr")) ?? new XElement(W("rPr"));
+            if (edit.Font is { } font)
+            {
+                if (properties.Element(W("rFonts")) is { } fonts)
+                    VerifyStyleLeaf(fonts, "ascii", "hAnsi", "eastAsia", "cs", "asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme", "hint");
+                WriteFont(properties, font);
+            }
+            if (edit.Size is double size)
+                SetValue("sz", ValueElement("sz", Math.Round(size * 2, MidpointRounding.AwayFromZero)
+                    .ToString(CultureInfo.InvariantCulture)));
+            if (edit.Bold is bool bold)
+                SetValue("b", Toggle("b", bold, hasSource: true)!);
+            if (edit.Italic is bool italic)
+                SetValue("i", Toggle("i", italic, hasSource: true)!);
+            if (edit.Color is { } color)
+                SetValue("color", ValueElement("color", StyleRgb(color)), "themeColor", "themeTint", "themeShade");
+            if (properties.Parent is null)
+                style.Add(properties);
+
+            void SetValue(string name, XElement value, params string[] otherAttributes)
+            {
+                if (properties.Element(W(name)) is { } existing)
+                    VerifyStyleLeaf(existing, ["val", .. otherAttributes]);
+                SetRunProperty(properties, name, value);
+            }
+        }
+
+        private void VerifyStyleLeaf(XElement element, params string[] attributes)
+        {
+            if (element.Nodes().Any() || element.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration &&
+                (attribute.Name.Namespace != _word || !attributes.Contains(attribute.Name.LocalName, StringComparer.Ordinal))))
+                throw new InvalidDataException("Keep unsupported paragraph style properties unchanged.");
+        }
+
+        private static string StyleRgb(string color) => color[1..].ToUpperInvariant();
+    }
+}

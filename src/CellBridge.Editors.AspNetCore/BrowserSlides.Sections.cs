@@ -7,7 +7,36 @@ internal static partial class BrowserSlides
     private sealed partial class Deck
     {
         private const string SectionExtensionUri = "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}";
+        private const int MaxSectionNameLength = 256;
         private sealed record SlideSections(XElement[] SlideReferences, XElement? OnlySlideList);
+
+        private void RenameSlideSection(BrowserSlideEdit edit)
+        {
+            if (edit is not { SlideId: { } slideId, Text: { Length: <= MaxSectionNameLength } name, Shape: null,
+                    X: null, Y: null, Width: null, Height: null, Type: null, Data: null, Color: null, Row: 0,
+                    Column: 0, Rows: 1, Columns: 1, Target: null, Positions: null, ChartPoint: null, CornerRadius: null,
+                    Rotation: null, TableFormat: null, ChartLabel: null, LineStyle: null, TextBox: null,
+                    ExtraProperties: null or { Count: 0 } })
+                throw new InvalidDataException("Send a slide ID and a section name to rename a section.");
+            if (string.IsNullOrWhiteSpace(name) || name.AsSpan().IndexOfAny('\r', '\n', '\t') >= 0)
+                throw new InvalidDataException("Use a single line of text for the section name.");
+            VerifyTextCharacters(name);
+            if ((uint)edit.Slide >= (uint)_slides.Count || _slides[edit.Slide].Id != slideId)
+                throw new InvalidDataException("The selected slide does not match the section rename.");
+
+            var reference = ReadSlideSections()?.SlideReferences[edit.Slide];
+            if (!CanRenameSlideSection(reference) || Id(reference) != slideId)
+                throw new InvalidDataException("Choose a slide in an existing PowerPoint section.");
+
+            var section = reference!.Parent!.Parent!;
+            if ((string?)section.Attribute("name") == name)
+                return;
+            section.SetAttributeValue("name", name);
+            MarkChanged(_presentationPath);
+        }
+
+        private bool CanRenameSlideSection(XElement? reference) =>
+            !_locked && reference?.Parent?.Parent?.Attribute("id") is not null;
 
         private SlideSections? ReadSlideSections() =>
             TryReadSlideSections(out var sections) ? sections : throw InvalidSlideSections();
@@ -71,11 +100,10 @@ internal static partial class BrowserSlides
                 return null;
 
             // A section name may appear on every thumbnail. Bound the repeated display text.
-            const int maxLength = 256;
-            if (name.Length <= maxLength)
+            if (name.Length <= MaxSectionNameLength)
                 return name;
 
-            var end = char.IsHighSurrogate(name[maxLength - 1]) ? maxLength - 1 : maxLength;
+            var end = char.IsHighSurrogate(name[MaxSectionNameLength - 1]) ? MaxSectionNameLength - 1 : MaxSectionNameLength;
             return name[..end] + "…";
         }
 

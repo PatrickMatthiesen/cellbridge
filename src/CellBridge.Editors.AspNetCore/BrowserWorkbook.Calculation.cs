@@ -1,0 +1,63 @@
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using CellBridge.Client.Excel;
+using static CellBridge.Editors.AspNetCore.BrowserFormula;
+
+namespace CellBridge.Editors.AspNetCore;
+
+internal static partial class BrowserWorkbook
+{
+    private static string? StartCalculation(WorkbookCalculator calculator, string packageKey, List<FormulaCell>? edits,
+        bool reuse, bool previewMatches = true)
+    {
+        if (calculator.HasInvalidPreviewFormulas || edits is { Count: > 4_096 })
+            return null;
+
+        if (edits is not { Count: > 0 })
+        {
+            calculator.TrackCalculations(reuse ? CalculationCache.Find(packageKey) : null);
+            return packageKey;
+        }
+
+        if (!previewMatches)
+        {
+            calculator.TrackCalculations(reuse ? CalculationCache.Find(packageKey)?.Invalidate(edits) : null);
+            return null;
+        }
+
+        // Hash normalized final cell values so repeated edits can share results only within the same base package.
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> fields = stackalloc byte[20];
+        foreach (var (sheet, address) in edits.OrderBy(static cell => cell.Sheet).ThenBy(static cell => cell.Address))
+        {
+            var value = calculator.GetWorksheet(sheet).Value(address);
+            BinaryPrimitives.WriteUInt32LittleEndian(fields, sheet);
+            BinaryPrimitives.WriteInt32LittleEndian(fields[4..], address.Row);
+            BinaryPrimitives.WriteInt32LittleEndian(fields[8..], address.Column);
+            BinaryPrimitives.WriteInt32LittleEndian(fields[12..], (int)value.Type);
+            BinaryPrimitives.WriteInt32LittleEndian(fields[16..], value.RawValue?.Length ?? -1);
+            hash.AppendData(fields);
+            hash.AppendData(MemoryMarshal.AsBytes(value.RawValue.AsSpan()));
+        }
+        var key = packageKey + Convert.ToHexString(hash.GetHashAndReset());
+        var seed = reuse ? CalculationCache.Find(key) ?? CalculationCache.Find(packageKey)?.Invalidate(edits) : null;
+        calculator.TrackCalculations(seed);
+        return key;
+    }
+
+    private static MemoryStream SaveCalculation(ExcelPackage workbook, WorkbookCalculator calculator)
+    {
+        var output = workbook.SaveForEditor();
+        // Transfer validated cell calculations to the exact output without retaining the package.
+        if (calculator.Snapshot() is { } snapshot)
+        {
+            var position = output.Position;
+            output.Position = 0;
+            var key = Convert.ToHexString(SHA256.HashData(output));
+            output.Position = position;
+            CalculationCache.Store(key, snapshot);
+        }
+        return output;
+    }
+}

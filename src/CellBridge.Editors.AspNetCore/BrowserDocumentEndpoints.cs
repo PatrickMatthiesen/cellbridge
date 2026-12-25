@@ -31,89 +31,119 @@ internal static partial class BrowserDocumentEndpoints
         if (workbook)
         {
             const string workbookPath = "/api/workbooks/{id:guid}";
+            const string mediaType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
             var previewFormat = new DocumentFormat("workbook", ".xlsx", "Excel", 256 * 1024, "256 KiB",
                 "Send a workbook version and 1 to 1000 valid cell changes.");
             var format = previewFormat with
             {
-                InvalidEditMessage = "Send a workbook version and 1 to 1000 valid cell changes or one workbook edit."
+                InvalidEditMessage = "Send a workbook version and either 1 to 1000 valid cell changes, one workbook edit, or one restore proof."
             };
             MapWorkbookOperations(routes, workbookPath + "/operations", format);
+            MapDownload(routes, workbookPath, format, mediaType);
+            MapVersions<BrowserSheet[]>(routes, workbookPath, format, mediaType, BrowserWorkbook.Read, WorkbookResponse);
             routes.MapPost(workbookPath + "/preview", (Guid id, HttpContext context, CellBridgeDocumentService documents,
                 IAntiforgery antiforgery) => RunAsync(context, id, previewFormat,
                     actor => WithCurrentDocumentAsync<WorkbookSaveRequest>(context, id, actor, documents, antiforgery,
-                        previewFormat, edit => edit.Edit is null && ValidWorkbookChanges(edit), PreviewWorkbook)));
+                        previewFormat, ValidWorkbookPreview, PreviewWorkbook)));
             MapPresence(routes, workbookPath, format, mount);
-            MapDocument<WorkbookSaveRequest, BrowserSheet[]>(routes, workbookPath, format, mount,
-                BrowserWorkbook.Read, ValidWorkbookSave, (stream, edit, _) => edit.Edit is { } authoring
-                    ? BrowserWorkbook.Author(stream, authoring)
-                    : BrowserWorkbook.Apply(stream, edit.Changes!),
-                (view, sheets, _) => Results.Json(new
-                {
-                    name = view.Name,
-                    version = view.Version,
-                    mergeScope = view.MergeScope,
-                    presenceScope = view.PresenceScope,
-                    canWrite = view.CanWrite,
-                    canEdit = view.CanWrite,
-                    sheets = sheets.Select(BrowserWorkbookSheetResponse.Create),
-                    csrfToken = view.CsrfToken,
-                }, JsonSerializerOptions.Web));
+            MapWorkbook(routes, workbookPath, format, mount);
         }
 
         if (word)
         {
             const string wordPath = "/api/word/{id:guid}";
+            const string mediaType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
             var format = new DocumentFormat("document", ".docx", "Word", 2 * 1024 * 1024, "2 MiB",
-                "Send a document version with paragraphs, one review action or one table or picture edit.");
+                "Send a document version with paragraphs, one review action, one object edit, one page setup, or one restore proof.");
             MapPresence(routes, wordPath, format, mount);
+            MapDownload(routes, wordPath, format, mediaType);
+            MapVersions<BrowserWordView>(routes, wordPath, format, mediaType, BrowserWord.ReadView, WordResponse);
             MapDocument<WordSaveRequest, BrowserWordView>(routes, wordPath, format, mount,
                 BrowserWord.ReadView, ValidWordSave, ApplyWord,
                 WordResponse);
             MapDocument<WordRevisionRequest, BrowserWordView>(routes, wordPath + "/revisions",
                 format with { InvalidEditMessage = "Send a document version, source, revision ID and decision to accept or reject." },
-                null, BrowserWord.ReadView, ValidWordRevision, ApplyWordRevision, (view, document, _) => WordRevisions(view, document));
+                null, BrowserWord.ReadView, ValidWordRevision, ApplyWordRevision, (view, document, _, _) => WordRevisions(view, document));
         }
 
         if (slides)
         {
             const string slidesPath = "/api/slides/{id:guid}";
+            const string mediaType = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
             var format = new DocumentFormat("presentation", ".pptx", "PowerPoint", 2 * 1024 * 1024, "2 MiB",
-                "Send a presentation version and 1 to 1000 valid paragraph changes or one presentation edit.");
+                "Send a presentation version and either 1 to 1000 valid paragraph changes, one presentation edit, or one restore proof.");
             MapSlideOperations(routes, slidesPath + "/operations", format);
+            MapDownload(routes, slidesPath, format, mediaType);
+            MapVersions<BrowserDeck>(routes, slidesPath, format, mediaType, BrowserSlides.Read, SlidesResponse);
             MapPresence(routes, slidesPath, format, mount);
             MapDocument<SlidesSaveRequest, BrowserDeck>(routes, slidesPath, format, mount,
-                BrowserSlides.Read, ValidSlidesSave, (stream, edit, _) => edit.Edit is { } authoring
+                BrowserSlides.Read, ValidSlidesSave, (stream, edit, _) => (edit.Edit is { } authoring
                     ? BrowserSlides.Author(stream, authoring)
-                    : BrowserSlides.Apply(stream, edit.Changes!),
+                    : BrowserSlides.ApplyForSave(stream, edit.Changes!), null),
                 SlidesResponse);
         }
     }
 
+    private static void MapDownload(RouteGroupBuilder routes, string pattern, DocumentFormat format, string mediaType)
+    {
+        routes.MapGet(pattern + "/download", (Guid id, HttpContext context, CellBridgeDocumentService documents) =>
+            RunAsync(context, id, format, actor => WithOpenDocumentAsync(context, id, actor, documents, format,
+                expectedVersion: null, operations: false,
+                (opened, _) => Task.FromResult(DownloadPackage(context, format, mediaType, opened)))));
+    }
+
+    private static IResult DownloadPackage(HttpContext context, DocumentFormat format, string mediaType, DocumentDownload opened)
+    {
+        // A reader may download the exact revision they see.
+        if (context.Request.Query["version"] != Version(opened.Package)) return Stale(format);
+
+        var input = BrowserPackageInput.TryRead(opened.Content, MaxPackageBytes, context.RequestAborted);
+        if (input is null) return PackageTooLarge(format);
+        context.Response.Headers.XContentTypeOptions = "nosniff";
+        context.Response.Headers.ContentSecurityPolicy = "sandbox; default-src 'none'";
+        return Results.File(input.Value.Bytes, mediaType, Path.GetFileName(opened.Current.Path));
+    }
+
     private static void MapDocument<TRequest, TContent>(RouteGroupBuilder routes, string pattern, DocumentFormat format, Guid? mount,
         Func<Stream, BrowserMergeScope?, TContent> read, Func<TRequest, bool> validate,
-        Func<Stream, TRequest, CellBridgeActor, MemoryStream> apply, Func<DocumentView, TContent, string?, IResult> respond)
+        Func<Stream, TRequest, CellBridgeActor, (MemoryStream Package, Func<BrowserMergeScope?, TContent>? Read)> apply,
+        Func<DocumentView, TContent, string?, HistoryResponse, IResult> respond)
         where TRequest : class, ISaveRequest
     {
         routes.MapGet(pattern, (Guid id, HttpContext context, CellBridgeDocumentService documents,
             IAntiforgery antiforgery) => RunAsync(context, id, format,
-                actor => ReadAsync(context, id, actor, documents, antiforgery, format, read, respond, mount)));
+                actor => ReadAsync(context, id, actor, documents, antiforgery, format, read,
+                    (view, content, digest) => respond(view, content, digest, default), mount)));
         routes.MapPost(pattern, (Guid id, HttpContext context, CellBridgeDocumentService documents,
             IAntiforgery antiforgery) => RunAsync(context, id, format,
                 actor => WithCurrentDocumentAsync(context, id, actor, documents, antiforgery, format, validate,
-                    (opened, edit) => SaveAsync(context, actor, antiforgery, opened, edit))));
+                    (opened, edit) => SaveAsync(context, documents, actor, antiforgery, opened, edit))));
 
-        async Task<IResult> SaveAsync(HttpContext context, CellBridgeActor actor, IAntiforgery antiforgery,
-            DocumentDownload opened, TRequest edit)
+        async Task<IResult> SaveAsync(HttpContext context, CellBridgeDocumentService documents, CellBridgeActor actor,
+            IAntiforgery antiforgery, DocumentDownload opened, TRequest edit)
         {
-            using var updated = apply(opened.Content, edit, actor);
+            var (restored, history, historyError) = edit is IHistorySaveRequest historyRequest
+                ? await PrepareHistoryAsync(context, documents, actor, format, opened, historyRequest, mount)
+                : default;
+            if (historyError is not null) return historyError;
+            var (candidate, project) = restored is null ? apply(opened.Content, edit, actor) : (restored, null);
+            using var updated = candidate;
             if (CheckPackageSize(updated.Length, format) is { } error) return error;
             updated.Position = 0;
             using var scope = mount.HasValue ? new BrowserMergeScope(opened.Package, format.Extension) : null;
-            var content = read(updated, scope);
+            // A prepared reader must validate the same serialized candidate that we pass to commit.
+            var content = project is not null ? project(scope) : read(updated, scope);
             var mergeScope = scope?.Finish();
+            if (restored is not null && format.Extension != ".xlsx")
+            {
+                var latest = await documents.GetDocumentMetadataAsync(opened.Package.ResourceId, actor, context.RequestAborted);
+                if (latest.Package != opened.Package || latest.Security.AuthorizationPolicy != opened.Current.Security.AuthorizationPolicy)
+                    return Stale(format);
+            }
             var saved = await CommitPackageAsync(context, actor, opened.Package, updated);
-            return respond(View(context, antiforgery, opened.Current.Path, saved, actor, true, mergeScope, mount),
-                content, ReadImageDigestHeader(context.Request));
+            var view = View(context, antiforgery, opened.Current.Path, saved, actor, true, mergeScope, mount);
+            return respond(view, content, ReadImageDigestHeader(context.Request),
+                history?.Complete(saved, view.Version, opened.Package.RevisionNumber, edit.Version!) ?? default);
         }
     }
 
@@ -191,7 +221,8 @@ internal static partial class BrowserDocumentEndpoints
 
     private static Task<IResult> PreviewWorkbook(DocumentDownload opened, WorkbookSaveRequest request)
     {
-        var sheets = BrowserWorkbook.Preview(opened.Content, request.Changes!);
+        var sheets = BrowserWorkbook.Preview(opened.Content, request.Changes!, calculatedOnly: true,
+            isolateInvalidFormulas: request.IsolateInvalidFormulas);
         return Task.FromResult(Results.Json(new
         {
             request.Version,
@@ -200,7 +231,8 @@ internal static partial class BrowserDocumentEndpoints
                 sheet.Name,
                 cells = sheet.Cells.Where(cell => cell.Calculated)
                     .Select(cell => new { cell.Address, cell.Value, cell.ResultType }),
-                sheet.Charts
+                sheet.Charts,
+                sheet.InvalidFormulas
             })
         }, JsonSerializerOptions.Web));
     }
@@ -245,17 +277,6 @@ internal static partial class BrowserDocumentEndpoints
         }
     }
 
-    private static bool ValidWorkbookSave(WorkbookSaveRequest edit) =>
-        edit.Edit is { } authoring
-            ? edit.Changes is null && ValidEditKind(authoring.Kind) &&
-                authoring.Sheet is { Length: > 0 and <= 31 } && authoring.Range is { Length: <= 32 }
-            : ValidWorkbookChanges(edit);
-
-    private static bool ValidWorkbookChanges(WorkbookSaveRequest edit) =>
-        edit.Changes is { Length: > 0 and <= MaxChanges } changes &&
-        !Array.Exists(changes, change => change is null || change.Sheet is not { Length: > 0 and <= 31 } ||
-            change.Address is not { Length: > 0 and <= 16 } || change.Value is not { Length: <= 32_767 });
-
     private static async Task ValidateAntiforgeryAsync(HttpContext context, IAntiforgery antiforgery)
     {
         var headers = context.Request.Headers;
@@ -280,24 +301,30 @@ internal static partial class BrowserDocumentEndpoints
     }
 
     private static bool HasEditableObject(WordBlockLayout block) =>
-        block.Picture?.CanEdit == true || block.Table?.SelfAndDescendants().Any(table =>
+        block.Reference is not null || block.Picture?.CanEdit == true || block.Footnotes?.Any(note => note.CanEdit) == true ||
+        block.Table?.SelfAndDescendants().Any(table =>
             table.CanEditStructure || table.Cells().Any(cell =>
                 cell.Paragraphs.Any(p => p.CanEditText || p.Picture?.CanEdit == true))) == true;
 
-    private static MemoryStream ApplyWord(Stream stream, WordSaveRequest edit, CellBridgeActor actor) => edit switch
+    private static (MemoryStream Package, Func<BrowserMergeScope?, BrowserWordView>? Read) ApplyWord(
+        Stream stream, WordSaveRequest edit, CellBridgeActor actor) => edit switch
     {
-        { TableEdit: { } table } => WordEditingPackage.EditTable(stream, table),
-        { PictureInsert: { } picture } => WordEditingPackage.InsertPicture(stream, picture),
-        { ObjectEdit: { } change } => WordEditingPackage.EditObject(stream, change),
-        { Review: { } review } => BrowserWord.Review(stream, review, actor.Identity.DisplayName),
-        _ => BrowserWord.Apply(stream, edit.Paragraphs!)
+        { StyleEdit: { } style } => (WordEditingPackage.EditStyle(stream, style), null),
+        { ReferenceEdit: { } reference } => (WordEditingPackage.EditReference(stream, reference), null),
+        { TableEdit: { } table } => (WordEditingPackage.EditTable(stream, table), null),
+        { PictureInsert: { } picture } => BrowserWord.PreparePictureInsert(stream, picture),
+        { ObjectEdit: { } change } => (WordEditingPackage.EditObject(stream, change), null),
+        { PageSetup: { } pageSetup } => (WordEditingPackage.EditPageSetup(stream, pageSetup), null),
+        { Review: { } review } => (BrowserWord.Review(stream, review, actor.Identity.DisplayName), null),
+        _ => BrowserWord.PrepareParagraphSave(stream, edit.Paragraphs!)
     };
 
     private static bool ValidWordRevision(WordRevisionRequest edit) =>
         edit.Source >= 0 && edit.Id is { Length: > 0 } && edit.Decision is "accept" or "reject";
 
-    private static MemoryStream ApplyWordRevision(Stream stream, WordRevisionRequest edit, CellBridgeActor actor) =>
-        BrowserWord.Review(stream, new(edit.Decision!, edit.Source, edit.Id), actor.Identity.DisplayName);
+    private static (MemoryStream Package, Func<BrowserMergeScope?, BrowserWordView>? Read) ApplyWordRevision(
+        Stream stream, WordRevisionRequest edit, CellBridgeActor actor) =>
+        (BrowserWord.Review(stream, new(edit.Decision!, edit.Source, edit.Id), actor.Identity.DisplayName), null);
 
     private static IResult WordRevisions(DocumentView view, BrowserWordView document)
     {
@@ -314,6 +341,17 @@ internal static partial class BrowserDocumentEndpoints
 
     private static bool ValidWordSave(WordSaveRequest edit) => edit switch
     {
+        { Restore.ValueKind: not JsonValueKind.Undefined } => edit.Paragraphs is null && edit.Review is null &&
+            edit.ObjectEdit is null && edit.TableEdit is null && edit.PictureInsert is null && edit.PageSetup is null &&
+            edit.ReferenceEdit is null && edit.StyleEdit is null && edit.ExtraProperties is null,
+        { StyleEdit: { } style } => edit.Paragraphs is null && edit.Review is null && edit.ObjectEdit is null &&
+            edit.TableEdit is null && edit.PictureInsert is null && edit.PageSetup is null && edit.ReferenceEdit is null &&
+            edit.ExtraProperties is null && ValidEditKind(style.Kind) && !string.IsNullOrEmpty(style.Id),
+        { ReferenceEdit: { } reference } => edit.Paragraphs is null && edit.Review is null && edit.ObjectEdit is null &&
+            edit.TableEdit is null && edit.PictureInsert is null && edit.PageSetup is null && edit.ExtraProperties is null &&
+            ValidEditKind(reference.Kind) && (reference.Kind == "setContents" ? reference.Source >= -1 : reference.Source >= 0),
+        { PageSetup: { } pageSetup } => edit.Paragraphs is null && edit.Review is null && edit.ObjectEdit is null &&
+            edit.TableEdit is null && edit.PictureInsert is null && edit.ExtraProperties is null && pageSetup.IsValid(),
         { Paragraphs: { } paragraphs, Review: null, ObjectEdit: null, TableEdit: null, PictureInsert: null } =>
             !Array.Exists(paragraphs, paragraph => paragraph is null || paragraph.Style is null ||
                 paragraph.Align is null || paragraph.Runs is null || Array.Exists(paragraph.Runs, run => run?.Text is null)),
@@ -322,7 +360,8 @@ internal static partial class BrowserDocumentEndpoints
             review.Kind is "accept" or "reject" or "editInsertion" or "suggest" or "comment" or "reply" or
                 "resolve" or "reopen" or "deleteComment",
         { Paragraphs: null, Review: null, ObjectEdit: { } change, TableEdit: null, PictureInsert: null } =>
-            change.Source >= 0 && change.TableParagraph is not < 0,
+            change.Source >= 0 && change.TableParagraph is not < 0 &&
+            (change.Runs is null || !Array.Exists(change.Runs, run => run?.Text is null)),
         { Paragraphs: null, Review: null, ObjectEdit: null, TableEdit: { } table, PictureInsert: null } =>
             ValidEditKind(table.Kind) && (table.Kind == "insert" ? table.Source >= -1 : table.Source >= 0),
         { Paragraphs: null, Review: null, ObjectEdit: null, TableEdit: null, PictureInsert: { } picture } =>
@@ -331,11 +370,13 @@ internal static partial class BrowserDocumentEndpoints
     };
 
     private static bool ValidSlidesSave(SlidesSaveRequest edit) =>
-        edit.Edit is { } authoring
-            ? edit.Changes is null && ValidEditKind(authoring.Kind) && authoring.Slide >= 0
-            : edit.Changes is { Length: > 0 and <= MaxChanges } changes &&
-                !Array.Exists(changes, change => change is null || change.Slide < 0 ||
-                    change.Shape < -2 || change.Paragraph < 0 || change.Text is null);
+        edit.Restore.ValueKind != JsonValueKind.Undefined
+            ? edit.Edit is null && edit.Changes is null && edit.ExtraProperties is null
+            : edit.Edit is { } authoring
+                ? edit.Changes is null && ValidEditKind(authoring.Kind) && authoring.Slide >= 0
+                : edit.Changes is { Length: > 0 and <= MaxChanges } changes &&
+                    !Array.Exists(changes, change => change is null || change.Slide < 0 ||
+                        change.Shape < -2 || change.Paragraph < 0 || change.Text is null);
 
     private static bool ValidEditKind(string? kind) =>
         kind is { Length: > 0 and <= 32 } && !string.IsNullOrWhiteSpace(kind);
@@ -366,9 +407,14 @@ internal static partial class BrowserDocumentEndpoints
         {
             return Error(StatusCodes.Status400BadRequest, $"The {format.Kind} request body is invalid.");
         }
-        catch (InvalidDataException error) when (error.InnerException is BrowserWorkbook.FormulaEditException)
+        catch (InvalidDataException error) when (error.InnerException is BrowserWorkbook.FormulaEditException formula)
         {
-            return Error(StatusCodes.Status422UnprocessableEntity, error.Message);
+            return Results.Json(new { error = formula.Message, formula.Sheet, address = formula.Address.ToString() },
+                JsonSerializerOptions.Web, statusCode: StatusCodes.Status422UnprocessableEntity);
+        }
+        catch (InvalidDataException error) when (error.InnerException is BrowserWorkbook.InputException)
+        {
+            return Error(StatusCodes.Status422UnprocessableEntity, error.InnerException.Message);
         }
         catch (InvalidDataException)
         {
@@ -472,10 +518,28 @@ internal static partial class BrowserDocumentEndpoints
         string? Version { get; }
     }
 
-    private sealed record WorkbookSaveRequest(string? Version, BrowserChange[]? Changes, BrowserWorkbookEdit? Edit) : ISaveRequest;
     private sealed record WordSaveRequest(string? Version, BrowserParagraph[]? Paragraphs, BrowserReviewAction? Review,
-        WordObjectEdit? ObjectEdit, WordTableEdit? TableEdit, WordPictureInsert? PictureInsert) : ISaveRequest;
+        WordObjectEdit? ObjectEdit, WordTableEdit? TableEdit, WordPictureInsert? PictureInsert, WordPageSetup? PageSetup,
+        WordReferenceEdit? ReferenceEdit, WordStyleEdit? StyleEdit, JsonElement History, JsonElement Restore) : IHistorySaveRequest
+    {
+        [JsonExtensionData]
+        public Dictionary<string, JsonElement>? ExtraProperties { get; init; }
+
+        HistoryMode IHistorySaveRequest.Mode =>
+            Review is not null || ObjectEdit is not null || TableEdit is not null || PictureInsert is not null ||
+                PageSetup is not null || ReferenceEdit is not null || StyleEdit is not null
+                ? HistoryMode.Record : HistoryMode.Continue;
+    }
+
     private sealed record WordRevisionRequest(string? Version, [property: JsonRequired] int Source, string? Id,
         string? Decision) : ISaveRequest;
-    private sealed record SlidesSaveRequest(string? Version, BrowserSlideChange[]? Changes, BrowserSlideEdit? Edit) : ISaveRequest;
+
+    private sealed record SlidesSaveRequest(string? Version, BrowserSlideChange[]? Changes, BrowserSlideEdit? Edit,
+        JsonElement History, JsonElement Restore) : IHistorySaveRequest
+    {
+        [JsonExtensionData]
+        public Dictionary<string, JsonElement>? ExtraProperties { get; init; }
+
+        HistoryMode IHistorySaveRequest.Mode => Edit is not null ? HistoryMode.Record : HistoryMode.Continue;
+    }
 }

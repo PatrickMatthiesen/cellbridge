@@ -7,7 +7,9 @@ namespace CellBridge.Editors.AspNetCore;
 internal static partial class BrowserFormula
 {
     private const int MaxFormulaLength = 1_024;
+    private const int MaxImportedFormulaLength = 1_536;
     private const int MaxExpressions = 128;
+    private const int MaxImportedExpressions = 192;
     private const int MaxParseDepth = 32;
     private const int MaxLookupTextLength = 255;
     private const int MaxSignificantDigits = 15;
@@ -26,7 +28,7 @@ internal static partial class BrowserFormula
     // Inside a formula a lookup of a blank compares as blank and counts as numeric zero.
     private static readonly ExcelCellValue LookupBlank = new(ExcelCellType.Blank, null);
 
-    private readonly struct CalculationValue(ExcelCellValue? cellValue, double number = 0)
+    internal readonly struct CalculationValue(ExcelCellValue? cellValue, double number = 0)
     {
         internal ExcelCellType Type => cellValue?.Type ?? ExcelCellType.Number;
         internal string? RawValue => cellValue?.RawValue;
@@ -45,10 +47,13 @@ internal static partial class BrowserFormula
     private enum Function
     {
         Sum, Min, Max, Average, Count, If, Round, Vlookup, IfError, CountIf, CountIfs, AverageIf, AverageIfs,
-        SumIf, SumIfs, Date, Year, Month, Day, Concatenate, Trim, Xlookup, Index, Match, And, Or, Not
+        SumIf, SumIfs, Date, Year, Month, Day, Concatenate, Trim, Xlookup, Index, Match, And, Or, Not,
+        Floor, Ceiling, RoundUp, RoundDown, Abs, IsError, SumProduct, TextJoin, Mod, Sqrt, Power, Log,
+        Log10, Int, Choose
     }
     private abstract record Expression;
     private sealed record Constant(CalculationValue Value) : Expression;
+    private sealed record ImportedFallback(CalculationValue Value) : Expression;
     private sealed record Omitted : Expression;
     private sealed record Reference(CellAddress Address, string? Sheet = null) : Expression;
     private sealed record Range(CellRange Cells, string? Sheet) : Expression;
@@ -78,13 +83,14 @@ internal static partial class BrowserFormula
         return stored.Length <= MaxStoredFormulaLength ? stored : null;
     }
 
-    private sealed class Parser(string text, bool storeTableSelectors = false)
+    private sealed class Parser(string text, bool storeTableSelectors = false, int maxExpressions = MaxExpressions)
     {
         private int _position;
         private int _expressions;
         private StringBuilder? _stored;
         private int _copied;
         internal int ThisRowStorageOverhead { get; private set; }
+        internal int ExpressionCount => _expressions;
 
         internal string ParseForStorage()
         {
@@ -100,9 +106,37 @@ internal static partial class BrowserFormula
             return Peek() == '\0' && _position == text.Length ? result : throw new InvalidFormulaException();
         }
 
+        internal ImportedFallback? ParseImportedFallback()
+        {
+            if (!TakeCall("IFERROR") || !TakeCall("__xludf.DUMMYFUNCTION"))
+                return null;
+            _expressions = 3; // The two calls and the fallback literal.
+            do
+            {
+                if (++_expressions > maxExpressions || Peek() != '"')
+                    throw new InvalidFormulaException();
+                ReadStringLiteral(discard: true);
+            } while (Take('&'));
+            Require(')');
+            Require(',');
+            var value = Peek() == '"' ? CalculationValue.String(ReadStringLiteral()) : ReadNumber(allowSign: true).Value;
+            Require(')');
+            Peek();
+            return _position == text.Length ? new ImportedFallback(value) : throw new InvalidFormulaException();
+        }
+
+        private bool TakeCall(string name)
+        {
+            Peek();
+            if (!text.AsSpan(_position).StartsWith(name, StringComparison.OrdinalIgnoreCase))
+                return false;
+            _position += name.Length;
+            return Take('(');
+        }
+
         private Expression ReadExpression(int minPrecedence, int depth)
         {
-            if (depth > MaxParseDepth || ++_expressions > MaxExpressions)
+            if (depth > MaxParseDepth || ++_expressions > maxExpressions)
                 throw new InvalidFormulaException();
             Expression left;
             if (Peek() is '+' or '-')
@@ -139,11 +173,16 @@ internal static partial class BrowserFormula
             if (char.IsAsciiDigit(first) || first == '.')
                 return ReadNumber();
             if (first == '"')
-                return ReadString();
+                return new Constant(CalculationValue.String(ReadStringLiteral()));
             if (first == '\'')
                 return ReadQuotedSheetReference();
             if (first == '[')
                 return ReadStructuredReference(table: null);
+            if (first == '#' && text.AsSpan(_position).StartsWith("#REF!", StringComparison.OrdinalIgnoreCase))
+            {
+                _position += 5;
+                return new Constant(ReferenceError);
+            }
             if (char.IsLetter(first) || first == '_')
                 return ReadIdentifier(depth);
             return ReadReference(ReadAddress());
@@ -323,9 +362,11 @@ internal static partial class BrowserFormula
             throw new InvalidFormulaException();
         }
 
-        private Constant ReadNumber()
+        private Constant ReadNumber(bool allowSign = false)
         {
             var start = _position;
+            if (allowSign && _position < text.Length && text[_position] is '+' or '-')
+                _position++;
             ReadDigits();
             if (_position < text.Length && text[_position] == '.')
             {
@@ -343,22 +384,22 @@ internal static partial class BrowserFormula
                 ? new Constant(CalculationValue.Numeric(number)) : throw new InvalidFormulaException();
         }
 
-        private Constant ReadString()
+        private string ReadStringLiteral(bool discard = false)
         {
             _position++;
-            var result = new StringBuilder();
+            var result = discard ? null : new StringBuilder();
             while (_position < text.Length)
             {
                 var next = text[_position++];
                 if (next == '"')
                 {
                     if (_position == text.Length || text[_position] != '"')
-                        return new Constant(CalculationValue.String(result.ToString()));
+                        return result?.ToString() ?? "";
                     _position++;
                 }
                 if (char.IsControl(next))
                     break;
-                result.Append(next);
+                result?.Append(next);
             }
             throw new InvalidFormulaException();
         }
@@ -373,7 +414,21 @@ internal static partial class BrowserFormula
                 "AVERAGE" => Function.Average,
                 "COUNT" => Function.Count,
                 "IF" => Function.If,
+                "CHOOSE" => Function.Choose,
                 "ROUND" => Function.Round,
+                "ROUNDUP" => Function.RoundUp,
+                "ROUNDDOWN" => Function.RoundDown,
+                "FLOOR" => Function.Floor,
+                "CEILING" => Function.Ceiling,
+                "ABS" => Function.Abs,
+                "MOD" => Function.Mod,
+                "SQRT" => Function.Sqrt,
+                "POWER" => Function.Power,
+                "LOG" => Function.Log,
+                "LOG10" => Function.Log10,
+                "INT" => Function.Int,
+                "ISERROR" => Function.IsError,
+                "SUMPRODUCT" => Function.SumProduct,
                 "VLOOKUP" => Function.Vlookup,
                 "XLOOKUP" or "_XLFN.XLOOKUP" => Function.Xlookup,
                 "INDEX" => Function.Index,
@@ -393,6 +448,7 @@ internal static partial class BrowserFormula
                 "SUMIF" => Function.SumIf,
                 "SUMIFS" => Function.SumIfs,
                 "CONCATENATE" => Function.Concatenate,
+                "TEXTJOIN" or "_XLFN.TEXTJOIN" => Function.TextJoin,
                 "TRIM" => Function.Trim,
                 _ => throw new InvalidFormulaException()
             };
@@ -407,7 +463,9 @@ internal static partial class BrowserFormula
 
                 arguments.Add(function switch
                 {
-                    Function.Round when arguments.Count < 2 => new Constant(Zero),
+                    Function.Round or Function.RoundUp or Function.RoundDown or Function.Floor or Function.Ceiling
+                        when arguments.Count < 2 => new Constant(Zero),
+                    Function.Log when arguments.Count == 1 => new Omitted(),
                     Function.Vlookup when arguments.Count is 0 or 2 => new Constant(Zero),
                     Function.Xlookup when arguments.Count == 0 || arguments.Count >= 3 => new Omitted(),
                     Function.Index when arguments.Count is 1 or 2 => new Omitted(),
@@ -418,12 +476,17 @@ internal static partial class BrowserFormula
             var validArguments = function switch
             {
                 Function.If => arguments.Count is 2 or 3,
-                Function.Round or Function.IfError or Function.CountIf => arguments.Count == 2,
+                Function.Choose => arguments.Count is >= 2 and <= 255,
+                Function.Log => arguments.Count is 1 or 2,
+                Function.Round or Function.RoundUp or Function.RoundDown or Function.Floor or Function.Ceiling
+                    or Function.Mod or Function.Power or Function.IfError or Function.CountIf => arguments.Count == 2,
                 Function.AverageIf or Function.SumIf => arguments.Count is 2 or 3,
                 Function.CountIfs => arguments.Count >= 2 && arguments.Count % 2 == 0,
                 Function.AverageIfs or Function.SumIfs => arguments.Count >= 3 && arguments.Count % 2 == 1,
                 Function.Date => arguments.Count == 3,
-                Function.Year or Function.Month or Function.Day or Function.Trim or Function.Not => arguments.Count == 1,
+                Function.TextJoin => arguments.Count is >= 3 and <= 254,
+                Function.Year or Function.Month or Function.Day or Function.Trim or Function.Not or Function.Abs
+                    or Function.IsError or Function.Sqrt or Function.Log10 or Function.Int => arguments.Count == 1,
                 Function.Vlookup => arguments.Count == 4 &&
                     arguments[3] is Constant { Value: { Type: ExcelCellType.Number, Number: 0 }
                         or { Type: ExcelCellType.Boolean, RawValue: "0" } },
@@ -494,7 +557,7 @@ internal static partial class BrowserFormula
 
         private char Peek()
         {
-            while (_position < text.Length && text[_position] == ' ')
+            while (_position < text.Length && text[_position] is ' ' or '\t' or '\r' or '\n')
                 _position++;
             return _position == text.Length ? '\0' : text[_position];
         }
@@ -530,6 +593,10 @@ internal static partial class BrowserFormula
     {
         private int _remaining = 2_000_000;
 
+        internal bool HasSteps => CanTake(1);
+
+        internal bool CanTake(int units) => _remaining >= units;
+
         internal bool Take(int units)
         {
             _remaining -= units;
@@ -537,119 +604,231 @@ internal static partial class BrowserFormula
         }
     }
 
-    private sealed class CalculationLimitException : Exception;
+    private sealed class CalculationLimitException(bool perCellLimit = false) : Exception
+    {
+        internal bool PerCellLimit { get; } = perCellLimit;
+    }
 
-    private readonly record struct FormulaCell(uint Sheet, CellAddress Address);
+    private readonly record struct ParsedFormula(Expression Expression, bool CanAuthor, bool Reusable = true);
 
     internal sealed partial class Calculator
     {
         private const int MaxStepsPerCell = 100_000;
         private const int MaxEvaluationDepth = 128;
         private const int MaxParsedFormulas = 256;
+        private const int MaxCachedScalarAggregates = 256;
+        private const int MinCachedAggregateSteps = 32;
         private readonly WorkbookCalculator _workbook;
         private readonly CalculationBudget _budget;
-        private readonly Dictionary<string, Expression?> _parsed = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, ParsedFormula?> _parsed = new(StringComparer.Ordinal);
         private readonly Queue<string> _parseOrder = new();
-        private readonly Dictionary<FormulaCell, (bool Supported, CalculationValue? Result)> _formulas = [];
+        private readonly Dictionary<FormulaCell, (bool Supported, CalculationValue? Result, bool FixedImportedResult, bool CanAuthor)>
+            _formulas = [];
         private readonly Dictionary<FormulaCell, CalculationValue?> _scalars = [];
+        private readonly Dictionary<(Function Function, WorkbookRange Range), (CalculationValue? Result, int Steps)>
+            _scalarAggregates = [];
         private readonly HashSet<FormulaCell> _active = [];
         private FormulaCell _currentCell;
         private uint _sheet => _currentCell.Sheet;
         private int _remaining;
+        private int _nonScalarReferences;
+        private bool _expandedDependency;
 
-        internal Calculator(WorkbookCalculator workbook, CalculationBudget budget)
+        internal Calculator(WorkbookCalculator workbook, CalculationBudget budget, int iterationLimit)
         {
             _workbook = workbook;
             _budget = budget;
+            _iterationLimit = iterationLimit;
+            if (iterationLimit > 0)
+                _formulaStack = [];
         }
 
-        internal (bool Supported, ExcelCellValue? Result) Calculate(uint sheet, CellAddress address, string? text)
+        internal (bool Supported, CalculationValue? Result, bool FixedImportedResult, bool CanAuthor) Calculate(
+            uint sheet, CellAddress address, string? text, out bool canRetry)
         {
+            canRetry = false;
+            if (_workbook.InvalidPreviewFormulas(sheet)?.Contains(address) == true)
+                return (true, ValueError, false, true);
             var cell = new FormulaCell(sheet, address);
             if (_formulas.TryGetValue(cell, out var cached))
-                return (cached.Supported, cached.Result?.ToCellValue());
-            var formula = ReadFormula(cell, _workbook.GetWorksheet(sheet), text);
-            if (formula is null)
+                return cached;
+            if (FindPrevious(cell) is { } previous)
             {
-                _formulas[cell] = (false, null);
-                return (false, null);
+                _workbook.GetWorksheet(sheet);
+                return (true, previous.Result, false, previous.CanAuthor);
             }
+            if (ReadFormula(cell, _workbook.GetWorksheet(sheet), text) is not { } formula)
+            {
+                _formulas[cell] = default;
+                return default;
+            }
+            var fixedImportedResult = formula.Expression is ImportedFallback;
             _remaining = MaxStepsPerCell;
+            _expandedDependency = false;
             try
             {
                 Step(0, text!.Length);
-                return (true, EvaluateFormula(cell, formula, 0)?.ToCellValue());
+                return (!fixedImportedResult, EvaluateFormula(cell, formula, 0, text.Length), fixedImportedResult, formula.CanAuthor);
             }
-            catch (CalculationLimitException)
+            catch (CalculationLimitException limit)
             {
-                // Retry a dependency at its own grid address, with a fresh per-cell allowance.
-                return (true, null);
+                CalculationExceededLimit();
+                // Later grid cells may finish dependencies that used this cell's allowance.
+                canRetry = limit.PerCellLimit && _expandedDependency;
+                return (!fixedImportedResult, null, fixedImportedResult, formula.CanAuthor);
             }
         }
 
-        // Cache syntax only. Reference validation still uses each formula's sheet and address.
-        private Expression? Parse(string? text)
+        internal CalculationValue? Retry(uint sheet, CellAddress address, string text)
         {
-            if (text is not { Length: > 0 and <= MaxStoredFormulaLength })
+            if (_formulas.TryGetValue(new FormulaCell(sheet, address), out var cached))
+                return cached.Result;
+            return _budget.HasSteps ? Calculate(sheet, address, text, out _).Result : null;
+        }
+
+        // Cache syntax only. Reference validation still uses each formula's sheet and address.
+        private ParsedFormula? Parse(string? text)
+        {
+            if (text is not { Length: > 0 and <= MaxImportedStoredFormulaLength })
                 return null;
-            if (_parsed.TryGetValue(text, out var expression))
-                return expression;
+            // New edits include the leading equals sign.
+            var imported = text[0] != '=';
+            if (!imported && text.Length > MaxStoredFormulaLength)
+                return null;
+            if (_parsed.TryGetValue(text, out var parsed))
+                return parsed;
 
             try
             {
                 var displayed = DisplayFormula(text);
-                var parser = new Parser(displayed);
-                expression = parser.Parse();
-                if (displayed.Length - parser.ThisRowStorageOverhead > MaxFormulaLength)
-                    expression = null;
+                var parser = new Parser(displayed, maxExpressions: imported ? MaxImportedExpressions : MaxExpressions);
+                var expression = parser.Parse();
+                var length = displayed.Length - parser.ThisRowStorageOverhead;
+                if (length <= (imported ? MaxImportedFormulaLength : MaxFormulaLength))
+                {
+                    // Projection adds an equals sign to stored text. Undo submits the displayed formula.
+                    var equalsSignLength = imported ? 1 : 0;
+                    parsed = new ParsedFormula(expression, parser.ExpressionCount <= MaxExpressions &&
+                        length + equalsSignLength <= MaxFormulaLength &&
+                        displayed.Length + equalsSignLength <= MaxStoredFormulaLength);
+                }
             }
             catch (InvalidFormulaException)
             {
-                expression = null;
+                parsed = null;
             }
 
             if (_parsed.Count == MaxParsedFormulas)
                 _parsed.Remove(_parseOrder.Dequeue());
-            _parsed.Add(text, expression);
+            _parsed.Add(text, parsed);
             _parseOrder.Enqueue(text);
-            return expression;
+            return parsed;
         }
 
-        private Expression? ReadFormula(FormulaCell cell, ExcelWorksheet worksheet, string? text) =>
-            worksheet.IsOrdinaryFormula(cell.Address) && !worksheet.IsCalculatedCell(cell.Address)
-                ? ReadSupportedFormula(cell, text) : null;
+        private ParsedFormula? ReadFormula(FormulaCell cell, ExcelWorksheet worksheet, string? text)
+        {
+            if (worksheet.IsCalculatedCell(cell.Address))
+                return null;
+            if (worksheet.IsOrdinaryFormula(cell.Address, allowXmlSpace: true))
+                return ReadImportedFallback(text) is { } fallback
+                    ? new ParsedFormula(fallback, CanAuthor: false, Reusable: false) : ReadSupportedFormula(cell, text);
+            if (worksheet.IsOrdinaryFormula(cell.Address, allowXmlSpace: true, allowCalculateAlways: true))
+                return ReadSupportedFormula(cell, text) is { } formula ? formula with { Reusable = false } : null;
 
-        private CalculationValue? EvaluateFormula(FormulaCell cell, Expression expression, int depth)
+            // Validate the source syntax as well as the translated formula at the follower.
+            return text is not null && worksheet.SharedFormulaTemplateForCalculation(cell.Address) is { } template &&
+                Parse(template) is not null ? ReadSupportedFormula(cell, text) : null;
+        }
+
+        private static Expression? ReadImportedFallback(string? text)
+        {
+            // Only inspect the stored formula. Ordinary formula parsing and authoring never recognize this export wrapper.
+            if (text is not { Length: > 0 and <= MaxImportedFormulaLength } ||
+                !text.AsSpan().TrimStart().StartsWith("IFERROR", StringComparison.OrdinalIgnoreCase))
+                return null;
+            try
+            {
+                return new Parser(text, maxExpressions: MaxImportedExpressions).ParseImportedFallback();
+            }
+            catch (InvalidFormulaException)
+            {
+                return null;
+            }
+        }
+
+        private CalculationValue? EvaluateFormula(FormulaCell cell, ParsedFormula formula, int depth, int textLength)
         {
             if (!_active.Add(cell))
                 return null;
             var previousCell = _currentCell;
+            var previousTrace = _trace;
+            var trace = _canTrack ? new FormulaTrace(this, depth, textLength) { Reusable = formula.Reusable } : null;
             _currentCell = cell;
+            _trace = trace;
+            var expression = formula.Expression;
+            _formulaStack?.Add((cell, expression));
             try
             {
+                FormulaEvaluated.Value?.Invoke(cell.Sheet, cell.Address.ToString());
                 var result = Evaluate(expression, depth + 1);
-                return (_formulas[cell] = (true, result?.Type == ExcelCellType.Blank ? Zero : result)).Result;
+                if (_checkingCycle)
+                    return result;
+                var fixedImportedResult = expression is ImportedFallback;
+                result = result?.Type == ExcelCellType.Blank ? Zero : result;
+                if (trace is not null)
+                    CompleteTrace(cell, trace, result, formula.CanAuthor);
+                return (_formulas[cell] = (!fixedImportedResult, result,
+                    fixedImportedResult, formula.CanAuthor)).Result;
             }
             finally
             {
+                if (_formulaStack is { } stack)
+                    stack.RemoveAt(stack.Count - 1);
                 _currentCell = previousCell;
+                _trace = previousTrace;
                 _active.Remove(cell);
             }
         }
 
-        private CalculationValue? Resolve(FormulaCell cell, int depth)
+        private CalculationValue? Resolve(FormulaCell cell, int depth, bool trackCell = true)
         {
             Step(depth);
-            if (_formulas.TryGetValue(cell, out var formula))
+            if (trackCell)
+                _trace?.AddCell(cell);
+            if (_workbook.InvalidPreviewFormulas(cell.Sheet)?.Contains(cell.Address) == true)
+            {
+                _nonScalarReferences++;
+                ObserveReference(cell, depth);
+                return ValueError;
+            }
+            if (!_checkingCycle && _formulas.TryGetValue(cell, out var formula))
+            {
+                _nonScalarReferences++;
+                ObserveReference(cell, depth);
                 return formula.Result;
+            }
+            if (FindPrevious(cell) is { } previous)
+            {
+                _nonScalarReferences++;
+                _trace?.Reference(depth, previous.Cost);
+                return previous.Result;
+            }
             if (_scalars.TryGetValue(cell, out var scalar))
                 return scalar;
             if (_active.Contains(cell))
-                return null;
+            {
+                _nonScalarReferences++;
+                ObserveReference(cell, depth);
+                return ResolveCycle(cell, depth);
+            }
             var address = cell.Address;
             var worksheet = _workbook.GetWorksheet(cell.Sheet);
             if (worksheet.IsCalculatedCell(address))
+            {
+                _nonScalarReferences++;
+                ObserveReference(cell, depth);
                 return null;
+            }
             var value = worksheet.Value(address);
             if (value.Type == ExcelCellType.Blank)
                 return new CalculationValue(value);
@@ -660,10 +839,21 @@ internal static partial class BrowserFormula
                     ExcelCellType.Number => TryFiniteNumber(value.RawValue.AsSpan(), out var number) ? Number(number) : null,
                     _ => new CalculationValue(value)
                 };
-            Step(depth, Math.Min(value.RawValue?.Length ?? 0, MaxStoredFormulaLength));
-            if (ReadFormula(cell, worksheet, value.RawValue) is { } expression)
-                return EvaluateFormula(cell, expression, depth);
-            _formulas[cell] = (false, null);
+            _nonScalarReferences++;
+            _expandedDependency = true;
+            var textLength = Math.Min(value.RawValue?.Length ?? 0, MaxImportedStoredFormulaLength);
+            Step(depth, textLength, track: false);
+            if (ReadFormula(cell, worksheet, value.RawValue) is { } parsed &&
+                (!_checkingCycle || parsed.Expression is not ImportedFallback))
+            {
+                var result = EvaluateFormula(cell, parsed, depth, textLength);
+                ObserveReference(cell, depth);
+                return result;
+            }
+            _trace?.Step(depth, textLength);
+            ObserveReference(cell, depth);
+            if (!_checkingCycle)
+                _formulas[cell] = default;
             return null;
         }
 
@@ -673,12 +863,17 @@ internal static partial class BrowserFormula
             return expression switch
             {
                 Constant literal => literal.Value,
+                ImportedFallback fallback => fallback.Value,
                 Reference or Name or StructuredReference => FindRange(_currentCell, expression) is { } target
                     ? Resolve(new FormulaCell(target.Sheet, target.Cells.Start), depth + 1) : null,
                 Unary unary => EvaluateUnary(unary, depth + 1),
                 Binary binary => EvaluateBinary(binary, depth + 1),
                 Call { Function: Function.If } conditional => EvaluateIf(conditional.Arguments, depth + 1),
-                Call { Function: Function.Round } round => EvaluateRound(round.Arguments, depth + 1),
+                Call { Function: Function.Choose } choice => EvaluateChoose(choice.Arguments, depth + 1),
+                Call { Function: Function.Round or Function.RoundUp or Function.RoundDown or Function.Floor
+                    or Function.Ceiling or Function.Abs or Function.IsError or Function.Mod or Function.Sqrt or Function.Power
+                    or Function.Log or Function.Log10 or Function.Int } scalar => EvaluateScalarFunction(scalar, depth + 1),
+                Call { Function: Function.SumProduct } product => EvaluateSumProduct(product.Arguments, depth + 1),
                 Call { Function: Function.Vlookup } lookup => EvaluateVlookup(lookup.Arguments, depth + 1),
                 Call { Function: Function.Xlookup or Function.Match } lookup => EvaluateLookup(lookup, depth + 1),
                 Call { Function: Function.Index } index => EvaluateIndex(index.Arguments, depth + 1),
@@ -689,6 +884,7 @@ internal static partial class BrowserFormula
                     or Function.SumIf or Function.SumIfs } conditional =>
                     EvaluateConditionalAggregate(conditional, depth + 1),
                 Call { Function: Function.Concatenate or Function.Trim } text => EvaluateText(text, depth + 1),
+                Call { Function: Function.TextJoin } text => EvaluateTextJoin(text.Arguments, depth + 1),
                 Call aggregate => EvaluateAggregate(aggregate, depth + 1),
                 _ => null
             };
@@ -731,9 +927,7 @@ internal static partial class BrowserFormula
                 Operator.Subtract => Number(a - b),
                 Operator.Multiply => Number(a * b),
                 Operator.Divide => b == 0 ? DivisionError : Number(a / b),
-                Operator.Power when a == 0 && b == 0 => NumberError,
-                Operator.Power when a == 0 && b < 0 => DivisionError,
-                Operator.Power => Number(Math.Pow(a, b)),
+                Operator.Power => Power(a, b),
                 _ => throw new InvalidOperationException("Unknown arithmetic operator.")
             };
         }
@@ -750,18 +944,56 @@ internal static partial class BrowserFormula
             return arguments.Length == 3 ? Evaluate(arguments[2], depth) : CalculationValue.Boolean(false);
         }
 
-        private CalculationValue? EvaluateRound(Expression[] arguments, int depth)
+        private CalculationValue? EvaluateChoose(Expression[] arguments, int depth)
         {
             var result = Evaluate(arguments[0], depth);
+            if (result is not { } index || index.Type == ExcelCellType.Error)
+                return result;
+            if (!TryNumericValue(index, out var position))
+                return ValueError;
+
+            position = Math.Truncate(position);
+            return position >= 1 && position < arguments.Length ? Evaluate(arguments[(int)position], depth) : ValueError;
+        }
+
+        private CalculationValue? EvaluateScalarFunction(Call call, int depth)
+        {
+            var arguments = call.Arguments;
+            var result = Evaluate(arguments[0], depth);
+            if (call.Function == Function.IsError)
+                return result is { } tested ? CalculationValue.Boolean(tested.Type == ExcelCellType.Error) : null;
             if (result is not { } value || value.Type == ExcelCellType.Error)
                 return result;
             if (!TryNumericValue(value, out var number))
                 return ValueError;
+            if (arguments.Length == 1 || arguments[1] is Omitted)
+            {
+                return call.Function switch
+                {
+                    Function.Abs => Number(Math.Abs(number)),
+                    Function.Sqrt => Number(Math.Sqrt(number)),
+                    Function.Log or Function.Log10 => Number(Math.Log10(number)),
+                    Function.Int => Number(Math.Floor(number)),
+                    _ => throw new InvalidOperationException("Unknown unary scalar function.")
+                };
+            }
 
             result = Evaluate(arguments[1], depth);
-            if (result is not { } digits || digits.Type == ExcelCellType.Error)
+            if (result is not { } second || second.Type == ExcelCellType.Error)
                 return result;
-            return TryNumericValue(digits, out var places) ? Round(number, Math.Truncate(places)) : ValueError;
+            if (!TryNumericValue(second, out var parameter))
+                return ValueError;
+            return call.Function switch
+            {
+                Function.Floor or Function.Ceiling => RoundToMultiple(number, parameter, call.Function),
+                Function.Round or Function.RoundUp or Function.RoundDown => Round(number, Math.Truncate(parameter), call.Function),
+                Function.Mod => Mod(number, parameter),
+                Function.Power => Power(number, parameter),
+                Function.Log when number <= 0 || parameter <= 0 => NumberError,
+                Function.Log when parameter == 1 => DivisionError,
+                Function.Log => Number(Math.Log(number, parameter)),
+                _ => throw new InvalidOperationException("Unknown binary scalar function.")
+            };
         }
 
         private CalculationValue? EvaluateVlookup(Expression[] arguments, int depth)
@@ -866,12 +1098,38 @@ internal static partial class BrowserFormula
 
         private CalculationValue? EvaluateAggregate(Call call, int depth)
         {
+            if (_checkingCycle || call.Arguments is not [var argument] || FindRange(_sheet, argument) is not { } target)
+                return CalculateAggregate(call, depth);
+
+            var key = (call.Function, target);
+            if (_scalarAggregates.TryGetValue(key, out var cached) &&
+                _remaining >= cached.Steps && _budget.CanTake(cached.Steps))
+            {
+                _trace?.AddRange(target);
+                Step(depth, cached.Steps);
+                return cached.Result;
+            }
+
+            var before = _remaining;
+            var nonScalarReferences = _nonScalarReferences;
+            var result = CalculateAggregate(call, depth, target);
+            var steps = before - _remaining;
+            // Only reuse a completed scan that read scalars. Formula dependencies can rely on the current stack.
+            // Charge the original cost on a hit so range reuse cannot change which requests exhaust their allowances.
+            if (_nonScalarReferences == nonScalarReferences && steps >= MinCachedAggregateSteps &&
+                _scalarAggregates.Count < MaxCachedScalarAggregates)
+                _scalarAggregates.TryAdd(key, (result, steps));
+            return result;
+        }
+
+        private CalculationValue? CalculateAggregate(Call call, int depth, WorkbookRange? singleRange = null)
+        {
             var count = 0;
             var total = 0d;
             var extreme = 0d;
             foreach (var argument in call.Arguments)
             {
-                if (FindRange(_sheet, argument) is { } target)
+                if ((singleRange ?? FindRange(_sheet, argument)) is { } target)
                 {
                     foreach (var value in AggregateRangeValues(target, depth))
                         if (!Accumulate(value, isReference: true, out var failure))
@@ -915,39 +1173,78 @@ internal static partial class BrowserFormula
             }
         }
 
-        private IEnumerable<CalculationValue?> AggregateRangeValues(WorkbookRange target, int depth)
+        private IEnumerable<CalculationValue?> AggregateRangeValues(WorkbookRange target, int depth, bool includeMissing = false)
         {
+            _trace?.AddRange(target);
             var worksheet = _workbook.GetWorksheet(target.Sheet);
             var cells = target.Cells;
-            if (!worksheet.IntersectsCalculatedRange(cells))
+            if (!includeMissing && !worksheet.IntersectsCalculatedRange(cells))
             {
                 // Charge for scanning worksheet rows as well as resolving stored cells.
                 Step(depth, 1 + (cells.End.Row - cells.Start.Row) / 32);
                 foreach (var address in worksheet.Addresses(cells))
-                    yield return Resolve(new FormulaCell(target.Sheet, address), depth);
+                    yield return Resolve(new FormulaCell(target.Sheet, address), depth, trackCell: false);
                 yield break;
             }
 
             // A missing cell in an array or data table can have an unavailable calculated result.
             for (var row = cells.Start.Row; row <= cells.End.Row; row++)
                 for (var column = cells.Start.Column; column <= cells.End.Column; column++)
-                    yield return Resolve(new FormulaCell(target.Sheet, new CellAddress(row, column)), depth);
+                    yield return Resolve(new FormulaCell(target.Sheet, new CellAddress(row, column)), depth, trackCell: false);
         }
 
-        private void Step(int depth, int units = 1)
+        private void Step(int depth, int units = 1, bool track = true)
         {
             _remaining -= units;
-            if (depth > MaxEvaluationDepth || _remaining < 0 || !_budget.Take(units))
+            if (depth > MaxEvaluationDepth)
                 throw new CalculationLimitException();
+            if (_remaining < 0)
+                throw new CalculationLimitException(perCellLimit: true);
+            if (!_budget.Take(units))
+                throw new CalculationLimitException();
+            if (track)
+                _trace?.Step(depth, units);
         }
     }
 
-    private static CalculationValue Round(double number, double places)
+    private static CalculationValue Mod(double number, double divisor)
+    {
+        if (divisor == 0)
+            return DivisionError;
+        // Excel limits MOD by the size of the quotient, even when the remainder is small.
+        if (Math.Abs(number / divisor) >= 1_125_900_000_000d)
+            return NumberError;
+
+        var remainder = number % divisor;
+        if (remainder != 0 && (remainder < 0) != (divisor < 0))
+        {
+            remainder += divisor;
+            if (remainder == divisor)
+                return Zero;
+        }
+        return double.IsSubnormal(remainder) ? NumberError : Number(remainder);
+    }
+
+    private static CalculationValue Power(double number, double exponent)
+    {
+        if (number == 0 && exponent <= 0)
+            return exponent == 0 ? NumberError : DivisionError;
+
+        // Excel accepts negative bases for odd roots when the reciprocal rounds to an odd integer.
+        if (number < 0 && !double.IsInteger(exponent) &&
+            int.TryParse(DisplayNumber(1 / exponent), NumberStyles.Float, CultureInfo.InvariantCulture, out var degree) &&
+            degree % 2 != 0)
+            return Number(-Math.Pow(-number, exponent));
+
+        return Number(Math.Pow(number, exponent));
+    }
+
+    private static CalculationValue Round(double number, double places, Function function)
     {
         if (number == 0)
             return Zero;
 
-        // Round the decimal digits Excel exposes so binary noise does not move a midpoint.
+        // Use the decimal digits Excel exposes so binary noise does not change the rounding decision.
         var representation = Math.Abs(number).ToString("E14", CultureInfo.InvariantCulture).AsSpan();
         var exponentMarker = representation.IndexOf('E');
         var exponent = int.Parse(representation[(exponentMarker + 1)..], CultureInfo.InvariantCulture) -
@@ -957,7 +1254,7 @@ internal static partial class BrowserFormula
         if (discard < 0)
             return Number(number);
         if (discard > MaxSignificantDigits)
-            return Zero;
+            return function == Function.RoundUp ? Number(Math.CopySign(Math.Pow(10, -places), number)) : Zero;
 
         var significand = 0UL;
         foreach (var digit in representation[..exponentMarker])
@@ -968,10 +1265,43 @@ internal static partial class BrowserFormula
             divisor *= 10;
 
         var rounded = significand / divisor;
-        if (significand % divisor * 2 >= divisor)
+        var remainder = significand % divisor;
+        if (function == Function.Round && remainder * 2 >= divisor || function == Function.RoundUp && remainder != 0)
             rounded++;
         var roundedNumber = double.Parse(FormattableString.Invariant($"{rounded}E{-(int)places}"), CultureInfo.InvariantCulture);
         return Number(Math.CopySign(roundedNumber, number));
+    }
+
+    private static CalculationValue RoundToMultiple(double number, double significance, Function function)
+    {
+        if (number == 0)
+            return Zero;
+        if (significance == 0)
+            return function == Function.Ceiling ? Zero : DivisionError;
+        if (number > 0 && significance < 0)
+            return NumberError;
+
+        var magnitude = Math.Abs(significance);
+        var quotient = Math.Abs(number) / magnitude;
+        // At this magnitude the quotient has no representable fractional part.
+        if (quotient >= 4_503_599_627_370_496d)
+            return Number(number);
+
+        // Confirm apparent multiples by comparing their 15 significant decimal digits.
+        // This distinguishes binary rounding noise from a genuine remainder near a multiple.
+        var nearest = Math.Round(quotient);
+        if (quotient == nearest && nearest != 0)
+            return Number(number);
+        if (nearest != 0 && Math.Abs(quotient - nearest) <= quotient * 1E-14)
+        {
+            var displayed = DisplayNumber(Math.Abs(number));
+            if (displayed == DisplayNumber(nearest * magnitude))
+                return Number(Math.CopySign(double.Parse(displayed, CultureInfo.InvariantCulture), number));
+        }
+
+        var awayFromZero = function == Function.Ceiling ? number > 0 || significance < 0 : number < 0 && significance > 0;
+        var multiple = awayFromZero ? Math.Max(1, Math.Ceiling(quotient)) : Math.Floor(quotient);
+        return Number(Math.CopySign(multiple * magnitude, number));
     }
 
     private static CalculationValue Compare(Operator operation, CalculationValue left, CalculationValue right)

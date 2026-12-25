@@ -5,7 +5,8 @@ namespace CellBridge.Client.Word;
 
 internal sealed record WordTableEdit([property: JsonRequired] string Kind, [property: JsonRequired] int Source,
     int Row = 0, int Column = 0, int Rows = 1, int Columns = 1, double? Size = null, string? Color = null,
-    int? TableIndex = null);
+    int? TableIndex = null, int? Offset = null, bool? Enabled = null, string? Align = null,
+    WordTableMarginsEdit? Margins = null);
 
 internal static partial class WordEditingPackage
 {
@@ -54,7 +55,7 @@ internal static partial class WordEditingPackage
         private bool CanEditTableProperties(XElement table, XElement? properties)
         {
             var grid = table.Element(W("tblGrid"));
-            return UniqueTableProperties(properties, "tblW", "tblLayout", "bidiVisual") &&
+            return UniqueTableProperties(properties, "tblW", "tblLayout", "bidiVisual", "jc", "tblCellMar") &&
                 (properties?.Element(W("bidiVisual")) is not { } direction || IsOff(AttributeValue(direction))) &&
                 (grid is null || !HasOtherNodes(grid) && grid.Elements().All(column =>
                     column.Name == W("gridCol") && !column.Nodes().Any()));
@@ -72,7 +73,7 @@ internal static partial class WordEditingPackage
                 throw new InvalidDataException("Use suggestions when Word Track Changes is on.");
             if (edit.Kind == "insert" && edit.TableIndex is null)
                 return InsertTable(edit);
-            if (edit.Kind == "insert" || edit.TableIndex < 0 ||
+            if (edit.Kind == "insert" || edit.Offset is not null || edit.TableIndex < 0 ||
                 (uint)edit.Source >= (uint)_blocks.Length || _blocks[edit.Source].Name != W("tbl") ||
                 InTableEditRange(edit.Source) || InTableEditRange(edit.Source + 1))
                 throw new InvalidDataException(TableTargetError);
@@ -148,14 +149,22 @@ internal static partial class WordEditingPackage
                     else
                         rowProperties.Add(height);
                     break;
+                case "rowHeader" or "rowCantSplit":
+                    SetTableRowFlag(grid, table, edit);
+                    break;
                 case "columnWidth":
                     ResizeTableColumn(grid, table, edit);
                     break;
+                case "tableAlign":
+                    SetTableAlignment(target, edit.Align);
+                    break;
                 case "cellPadding":
-                    if (edit.Size is not (>= 0 and <= MaxTableTwips / 20d))
-                        throw new InvalidDataException("Use Word table cell padding between 0 and 1584 points.");
-                    var padding = (int)Math.Round(edit.Size.Value * 20, MidpointRounding.AwayFromZero);
-                    SetTableProperty(TableProperties(target, "tblPr"), NewTableCellMargins(padding, padding), TablePropertyOrder);
+                    var padding = TableMarginTwips(edit.Size) ?? throw new InvalidDataException(TableMarginError);
+                    SetTableMargins(TableProperties(target, "tblPr"), "tblCellMar", TablePropertyOrder,
+                        new WordTablePadding(padding, padding, padding, padding));
+                    break;
+                case "cellVerticalAlign" or "cellMargins":
+                    SetTableCellLayout(grid, CellAt(grid, edit).Owner, edit);
                     break;
                 case "fill" or "border":
                     FormatTableCell(grid, CellAt(grid, edit).Owner, edit);
@@ -176,11 +185,12 @@ internal static partial class WordEditingPackage
         {
             if (edit.Source < -1 || edit.Source >= _blocks.Length)
                 throw new InvalidDataException(TableTargetError);
-            var gap = edit.Source == -1 ? _blocks.Length : edit.Source + 1;
-            if (InTableEditRange(gap))
-                throw new InvalidDataException("Choose a position outside Word fields, annotations and permission ranges.");
             if (_blocks.Length >= MaxParagraphs)
                 throw new InvalidDataException(TableSizeError);
+            var (gap, continuation) = edit.Offset is int offset ? LocateCaretInsertion(edit.Source, offset)
+                : (edit.Source == -1 ? _blocks.Length : edit.Source + 1, null);
+            if (InTableEditRange(gap))
+                throw new InvalidDataException("Choose a position outside Word fields, annotations and permission ranges.");
 
             var table = NewTable(edit, DefaultTableWidth);
             var budget = new TableLayoutBudget();
@@ -195,17 +205,18 @@ internal static partial class WordEditingPackage
                 if (index < gap && range.Isolated && _blocks[index].Name == W("tbl") && display is not null)
                     TryChargeTableLayout(_blocks[index], display, ref budget);
             }
+            if (continuation is not null)
+            {
+                var paragraph = ReadParagraph(gap + 1, continuation) ?? throw new InvalidDataException(CaretInsertionError);
+                foreach (var run in paragraph.Runs)
+                    CountRun(run, ref remainingRuns, ref remainingText);
+            }
             if (remainingRuns == 0)
                 throw new InvalidDataException(TableSizeError);
             var originalBudget = budget;
             ValidateTableEdit(table, ref budget, remainingText);
             KeepFollowingTableLayouts(gap, originalBudget, budget);
-            if (gap < _blocks.Length)
-                _blocks[gap].AddBeforeSelf(table);
-            else if (_section is not null)
-                _section.AddBeforeSelf(table);
-            else
-                _body.Add(table);
+            PlaceInsertedBlock(gap, table, continuation);
             return SaveDocumentForEditor();
         }
 
@@ -300,9 +311,26 @@ internal static partial class WordEditingPackage
             if (index < grid.Rows.Length && grid.Cells[index].Any(cell => cell.Owner.Row < index))
                 throw new InvalidDataException(TableMergeError);
 
-            var row = new XElement(W("tr"), table.Columns.Select(width => NewTableCell(width)));
-            if (index < table.Rows.Length && table.Rows.Take(index + 1).All(source => source.Header))
-                row.AddFirst(new XElement(W("trPr"), new XElement(W("tblHeader"))));
+            var headerRows = table.Rows.TakeWhile(row => row.Header).Count();
+            var header = index < headerRows;
+            var bands = header ? null : ReadTableRowBands(grid, headerRows);
+            var templateRow = Math.Min(index, (bands?.End ?? grid.Rows.Length) - 1);
+            var row = new XElement(W("tr"), Enumerable.Range(0, grid.Columns).Select(column =>
+                NewFormattedTableCell(grid.At(templateRow, column), table.Columns[column])));
+            var properties = grid.Rows[templateRow].Element(W("trPr"));
+            if (properties?.Element(W("cantSplit")) is { } cantSplit && !cantSplit.Nodes().Any() && IsToggleProperty(cantSplit))
+                TableProperties(row, "trPr").Add(new XElement(cantSplit));
+            // Inserting within the repeating group keeps its existing headers contiguous.
+            if (header)
+                TableProperties(row, "trPr").Add(new XElement(W("tblHeader")));
+            if (properties?.Element(W("jc")) is { } alignment && IsSimpleValue(alignment))
+                TableProperties(row, "trPr").Add(new XElement(alignment));
+            if (bands is not null)
+            {
+                SetTableRowShading(row, bands.At(index));
+                for (var following = index; following < bands.End; following++)
+                    SetTableRowShading(grid.Rows[following], bands.At(following + 1));
+            }
             if (index == grid.Rows.Length)
                 grid.Rows[^1].AddAfterSelf(row);
             else
@@ -338,7 +366,8 @@ internal static partial class WordEditingPackage
 
             for (var row = 0; row < grid.Rows.Length; row++)
             {
-                var cell = NewTableCell(width);
+                var template = grid.At(row, Math.Min(index, grid.Columns - 1));
+                var cell = NewFormattedTableCell(template, width);
                 if (index == grid.Columns)
                     grid.Cells[row][^1].Element.AddAfterSelf(cell);
                 else

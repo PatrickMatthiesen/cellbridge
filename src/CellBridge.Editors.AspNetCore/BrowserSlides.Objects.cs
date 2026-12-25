@@ -14,22 +14,81 @@ internal static partial class BrowserSlides
         internal void EditObject(BrowserSlideEdit edit)
         {
             var slide = _slides[edit.Slide];
+            if (edit.Kind == "moveObjects")
+            {
+                MoveObjects(slide, edit);
+                return;
+            }
+
+            if (edit.Kind == "copyObject")
+            {
+                CopyObject(slide, edit);
+                return;
+            }
+
+            if (edit.Kind is "shapeFill" or "shapeOutline" or "background")
+            {
+                EditObjectPaint(slide, edit);
+                return;
+            }
+
+            if (edit.Kind is "shapeGradient" or "flip")
+            {
+                EditDrawingAppearance(slide, edit);
+                return;
+            }
+
+            if (edit.Kind == "lineStyle")
+            {
+                EditLineStyle(slide, edit);
+                return;
+            }
+
+            if (edit.Kind is "setHyperlink" or "removeHyperlink")
+            {
+                EditObjectHyperlink(slide, edit);
+                return;
+            }
+
+            if (edit.Kind == "cornerRadius")
+            {
+                EditCornerRadius(slide, edit);
+                return;
+            }
+
+            if (edit.Kind == "rotate")
+            {
+                RotateObject(slide, edit);
+                return;
+            }
+
             if (edit.Kind is "insertShape" or "insertImage")
             {
                 var id = NextObjectId(slide);
                 var shape = edit.Kind == "insertShape" ? CreateObjectShape(id, edit) : CreateObjectPicture(slide, id, edit);
-                if (slide.Tree.Element(P + "extLst") is { } extension)
-                    extension.AddBeforeSelf(shape);
-                else
-                    slide.Tree.Add(shape);
-                MarkChanged(slide.Path);
+                AppendObject(slide, shape);
                 return;
             }
 
             var target = FindSlideObject(slide, edit.Shape);
+            if (target?.Name == P + "graphicFrame" && IsChartFrame(target))
+            {
+                switch (edit.Kind)
+                {
+                    case "transform":
+                        TransformChart(slide, target, edit);
+                        break;
+                    case "deleteObject":
+                        DeleteChart(slide, target, edit);
+                        break;
+                    default:
+                        throw new InvalidDataException(ObjectTargetError);
+                }
+                return;
+            }
             if (target is null || !TryReadGroupParent(slide, target, out var parent) ||
                 parent is not null && edit.Kind != "transform" ||
-                !TryReadObjectLocks(target, out var locks))
+                !TryReadSlideObjectLocks(slide, target, out var locks))
                 throw new InvalidDataException(ObjectTargetError);
             var isTable = target.Name == P + "graphicFrame";
             if (isTable && (NativeTable(target) is not { } table ||
@@ -47,16 +106,71 @@ internal static partial class BrowserSlides
                 MarkChanged(slide.Path);
         }
 
-        private static uint NextObjectId(Slide slide)
+        private void MoveObjects(Slide slide, BrowserSlideEdit edit)
+        {
+            if (edit is not { Positions: { Length: >= 2 and <= 64 } positions, Shape: null, X: null, Y: null,
+                    Width: null, Height: null, Type: null, Text: null, Data: null, Color: null, Row: 0, Column: 0,
+                    Rows: 1, Columns: 1, Target: null, ExtraProperties: null or { Count: 0 } })
+                throw new InvalidDataException("Send only a slide and 2 to 64 object positions for a multi-object move.");
+
+            var ids = new HashSet<int>();
+            var moves = new List<(XAttribute Current, XAttribute Updated)>();
+            foreach (var position in positions)
+            {
+                if (position is null || !ids.Add(position.Shape))
+                    throw new InvalidDataException("Send one position per object.");
+                var target = FindSlideObject(slide, position.Shape);
+                if (target is null || target.Parent != slide.Tree ||
+                    !TryReadSlideObjectLocks(slide, target, out var locks))
+                    throw new InvalidDataException(ObjectTargetError);
+                var isTable = target.Name == P + "graphicFrame";
+                if (isTable && NativeTable(target) is null)
+                    throw new InvalidDataException(ObjectTargetError);
+                if (HasObjectLock(locks, "noMove"))
+                    throw new InvalidDataException("The object does not permit that move.");
+
+                var (transform, before) = ReadObjectTransform(target, isTable);
+                var after = ValidateObjectBounds(before with { X = position.X, Y = position.Y },
+                    IsSupportedStraightLine(target));
+                var offset = transform.Element(A + "off")!;
+                var currentX = offset.Attribute("x")!;
+                var currentY = offset.Attribute("y")!;
+                var x = Emu("x", after.X);
+                var y = Emu("y", after.Y);
+                if ((int)currentX != (long)x)
+                    moves.Add((currentX, x));
+                if ((int)currentY != (long)y)
+                    moves.Add((currentY, y));
+            }
+
+            foreach (var (current, updated) in moves)
+                current.Value = updated.Value;
+            if (moves.Count > 0)
+                MarkChanged(slide.Path);
+        }
+
+        private void AppendObject(Slide slide, XElement shape)
+        {
+            if (slide.Tree.Element(P + "extLst") is { } extension)
+                extension.AddBeforeSelf(shape);
+            else
+                slide.Tree.Add(shape);
+            MarkChanged(slide.Path);
+        }
+
+        private static uint NextObjectId(Slide slide, uint excludedId = 0)
         {
             uint id = 2;
-            while (slide.Ids.Contains(id))
+            while (id == excludedId || slide.Ids.Contains(id))
                 id++;
             return id;
         }
 
         private XElement CreateObjectShape(uint id, BrowserSlideEdit edit)
         {
+            if (IsLineInsertType(edit.Type))
+                return CreateObjectConnector(id, edit);
+
             var isTextBox = edit.Type == "textBox";
             var preset = edit.Type switch
             {
@@ -96,6 +210,7 @@ internal static partial class BrowserSlides
         {
             var (bytes, extension, contentType, pixelWidth, pixelHeight) = BrowserImage.DecodeBase64(
                 edit.Data, MaxObjectImageBytes, _budget, "Use a base64-encoded PNG or JPEG up to 2 MiB and 16,777,216 pixels.");
+            CheckPictureBudget(bytes.Length);
             var scale = Math.Min(240d / pixelWidth, 160d / pixelHeight);
             var ratio = (double)pixelWidth / pixelHeight;
             var bounds = ObjectBounds(edit, new Bounds(36, 36,
@@ -122,16 +237,30 @@ internal static partial class BrowserSlides
             new(A + "xfrm", new XElement(A + "off", Emu("x", bounds.X), Emu("y", bounds.Y)),
                 new XElement(A + "ext", Emu("cx", bounds.Width), Emu("cy", bounds.Height)));
 
-        private Bounds ObjectBounds(BrowserSlideEdit edit, Bounds defaults)
+        private Bounds ObjectBounds(BrowserSlideEdit edit, Bounds defaults, bool allowFlatLine = false) =>
+            ValidateObjectBounds(new Bounds(edit.X ?? defaults.X, edit.Y ?? defaults.Y,
+                edit.Width ?? defaults.Width, edit.Height ?? defaults.Height),
+                allowFlatLine || edit.Kind == "insertShape" && IsLineInsertType(edit.Type));
+
+        private Bounds ValidateObjectBounds(Bounds bounds, bool allowFlatLine = false)
         {
-            var bounds = new Bounds(edit.X ?? defaults.X, edit.Y ?? defaults.Y,
-                edit.Width ?? defaults.Width, edit.Height ?? defaults.Height);
             if (!ValidCoordinate(bounds.X, isExtent: false) || !ValidCoordinate(bounds.Y, isExtent: false) ||
-                !ValidCoordinate(bounds.Width, isExtent: true) || !ValidCoordinate(bounds.Height, isExtent: true) ||
+                !ValidObjectExtents(bounds.Width, bounds.Height, allowFlatLine) ||
                 Math.Max(Math.Abs(bounds.X) + bounds.Width, Math.Abs(bounds.Y) + bounds.Height) >
                     Math.Max(_width, _height) * 64)
-                throw new InvalidDataException("Use finite coordinates and positive object dimensions within the browser's slide limits.");
+                throw new InvalidDataException(allowFlatLine
+                    ? "Use finite coordinates and nonnegative line dimensions with at least one positive dimension within the browser's slide limits."
+                    : "Use finite coordinates and positive object dimensions within the browser's slide limits.");
             return bounds;
+        }
+
+        private static bool ValidObjectExtents(double width, double height, bool allowFlatLine)
+        {
+            var minimum = allowFlatLine ? 0 : 1;
+            var cx = Math.Round(width * EmuPerPoint);
+            var cy = Math.Round(height * EmuPerPoint);
+            return width >= 0 && height >= 0 && cx >= minimum && cx <= int.MaxValue &&
+                cy >= minimum && cy <= int.MaxValue && (cx > 0 || cy > 0);
         }
 
         private static bool ValidCoordinate(double value, bool isExtent)
@@ -149,7 +278,30 @@ internal static partial class BrowserSlides
             return identity?.Parent?.Parent is { } shape && ShapeProperties(shape) == identity ? shape : null;
         }
 
-        private bool TryReadObjectLocks(XElement shape, out XElement? locks)
+        private bool TryReadSlideObjectLocks(Slide slide, XElement shape, out XElement? locks)
+        {
+            var field = ReadGalleryField(slide, shape);
+            if (!TryReadObjectLocks(shape, out locks, field))
+                return false;
+            if (field is null)
+                return true;
+
+            var formatting = ShapeLayout(slide, shape, grouped: false);
+            var inherited = InheritedLocks(formatting.Layout).Concat(InheritedLocks(formatting.Master)).ToArray();
+            if (inherited.Length > 0)
+            {
+                locks = locks is null ? new XElement(A + "spLocks") : new XElement(locks);
+                foreach (var name in new[] { "noSelect", "noDelete", "noMove", "noResize", "noChangeAspect" })
+                    if (inherited.Any(element => HasObjectLock(element, name)))
+                        locks.SetAttributeValue(name, "1");
+            }
+            return !HasObjectLock(locks, "noSelect");
+
+            IEnumerable<XElement> InheritedLocks(XElement? source) =>
+                source?.Element(P + "nvSpPr")?.Element(P + "cNvSpPr")?.Elements(A + "spLocks") ?? [];
+        }
+
+        private bool TryReadObjectLocks(XElement shape, out XElement? locks, XElement? galleryField = null)
         {
             locks = null;
             if (shape.Name.Namespace != P || IsHidden(shape) ||
@@ -159,6 +311,7 @@ internal static partial class BrowserSlides
             {
                 "sp" => ("nvSpPr", "cNvSpPr", "spLocks"),
                 "pic" => ("nvPicPr", "cNvPicPr", "picLocks"),
+                "cxnSp" => ("nvCxnSpPr", "cNvCxnSpPr", "cxnSpLocks"),
                 "graphicFrame" => ("nvGraphicFramePr", "cNvGraphicFramePr", "graphicFrameLocks"),
                 _ => ("", "", "")
             };
@@ -168,7 +321,11 @@ internal static partial class BrowserSlides
             var isTable = shape.Name == P + "graphicFrame";
             if (OnlyElement(properties, P + "nvPr") is not { } nonVisual ||
                 OnlyElement(properties, P + drawingName) is not { } drawing ||
-                nonVisual.Elements().Any(element => !isTable || element.Name != P + "extLst"))
+                nonVisual.Elements().Any(element => element != galleryField && (!isTable || element.Name != P + "extLst")))
+                return false;
+            if (shape.Name == P + "cxnSp" && !IsEditableStraightConnector(shape, drawing))
+                return false;
+            if (shape.Name == P + "sp" && HasStraightLinePreset(shape) && !IsSupportedStraightLine(shape))
                 return false;
             locks = OnlyElement(drawing, A + locksName);
             return (locks is not null || drawing.Element(A + locksName) is null) && !HasObjectLock(locks, "noSelect");
@@ -177,7 +334,7 @@ internal static partial class BrowserSlides
         private static bool HasObjectLock(XElement? locks, string name) =>
             (string?)locks?.Attribute(name) is { } value && value is not ("0" or "false" or "off");
 
-        private BrowserSlideGroupTransform? GroupObjectTransform(GroupFrame parent, XElement? locks, bool isTable)
+        private BrowserSlideTransform? GroupObjectTransform(GroupFrame parent, XElement? locks, bool isTable)
         {
             if (_locked || parent.Locked || Math.Abs(parent.Transform.Determinant) < 1e-8)
                 return null;
@@ -187,16 +344,34 @@ internal static partial class BrowserSlides
             return move ? new(move, resize) : null;
         }
 
+        private XElement? ObjectTransform(XElement shape, bool isTable) =>
+            isTable ? OnlyElement(shape, P + "xfrm") : OnlyElement(OnlyElement(shape, P + "spPr"), A + "xfrm");
+
+        private (XElement Transform, Bounds Bounds) ReadObjectTransform(XElement shape, bool isTable)
+        {
+            var transform = ObjectTransform(shape, isTable);
+            if (!HasValidOrientation(transform) || ReadBounds(transform, IsSupportedStraightLine(shape)) is not { } bounds)
+                throw new InvalidDataException(ObjectTargetError);
+            return (transform!, bounds);
+        }
+
         private bool TransformObject(XElement shape, XElement? locks, bool isTable, GroupFrame? parent, BrowserSlideEdit edit)
         {
-            var transform = isTable ? OnlyElement(shape, P + "xfrm") : OnlyElement(OnlyElement(shape, P + "spPr"), A + "xfrm");
-            if (!HasValidOrientation(transform) || ReadBounds(transform) is not { } before ||
-                edit.X is null && edit.Y is null && edit.Width is null && edit.Height is null)
+            if (edit.X is null && edit.Y is null && edit.Width is null && edit.Height is null)
                 throw new InvalidDataException(ObjectTargetError);
 
-            var after = parent is null ? ObjectBounds(edit, before) :
-                GroupObjectBounds(edit, transform, before, parent, locks, isTable);
-            var offset = transform!.Element(A + "off")!;
+            var (transform, before) = ReadObjectTransform(shape, isTable);
+            var allowFlatLine = IsSupportedStraightLine(shape);
+            var after = parent is null ? ObjectBounds(edit, before, allowFlatLine) :
+                GroupObjectBounds(edit, transform, before, parent, locks, isTable, allowFlatLine);
+            return SetObjectBounds(transform, before, after, canMove: !HasObjectLock(locks, "noMove"),
+                canResize: !isTable && !HasObjectLock(locks, "noResize"), canChangeAspect: !HasObjectLock(locks, "noChangeAspect"));
+        }
+
+        private bool SetObjectBounds(XElement transform, Bounds before, Bounds after, bool canMove, bool canResize,
+            bool canChangeAspect = true)
+        {
+            var offset = transform.Element(A + "off")!;
             var extent = transform.Element(A + "ext")!;
             var x = Emu("x", after.X);
             var y = Emu("y", after.Y);
@@ -204,9 +379,7 @@ internal static partial class BrowserSlides
             var height = Emu("cy", after.Height);
             var moves = (long)x != (int)offset.Attribute("x")! || (long)y != (int)offset.Attribute("y")!;
             var resizes = (long)width != (int)extent.Attribute("cx")! || (long)height != (int)extent.Attribute("cy")!;
-            if (moves && HasObjectLock(locks, "noMove") ||
-                resizes && (isTable || HasObjectLock(locks, "noResize") ||
-                    HasObjectLock(locks, "noChangeAspect") && ChangesObjectAspect(before, width, height)))
+            if (moves && !canMove || resizes && (!canResize || !canChangeAspect && ChangesObjectAspect(before, width, height)))
                 throw new InvalidDataException("The object does not permit that move or resize.");
             if (moves)
             {
@@ -222,7 +395,7 @@ internal static partial class BrowserSlides
         }
 
         private Bounds GroupObjectBounds(BrowserSlideEdit edit, XElement? transform, Bounds before, GroupFrame parent,
-            XElement? locks, bool isTable)
+            XElement? locks, bool isTable, bool allowFlatLine)
         {
             if (GroupObjectTransform(parent, locks, isTable) is not { } allowed ||
                 ReadGroupedShapeTransform(transform, before, parent) is not { } world)
@@ -230,7 +403,7 @@ internal static partial class BrowserSlides
 
             var width = edit.Width ?? before.Width;
             var height = edit.Height ?? before.Height;
-            if (!ValidCoordinate(width, isExtent: true) || !ValidCoordinate(height, isExtent: true))
+            if (!ValidObjectExtents(width, height, allowFlatLine))
                 throw new InvalidDataException(ObjectTargetError);
             width = Math.Round(width * EmuPerPoint) / EmuPerPoint;
             height = Math.Round(height * EmuPerPoint) / EmuPerPoint;
@@ -263,18 +436,20 @@ internal static partial class BrowserSlides
 
         private static bool ChangesObjectAspect(Bounds before, XAttribute width, XAttribute height)
         {
+            var cx = (long)width;
+            var cy = (long)height;
+            if (before.Width == 0 || before.Height == 0 || cx == 0 || cy == 0)
+                return (before.Width == 0) != (cx == 0) || (before.Height == 0) != (cy == 0);
+
             // Allow rounding to the nearest EMU on each requested dimension.
-            var expectedWidth = (long)height * before.Width / before.Height;
-            return Math.Abs((long)width - expectedWidth) > 0.5 * (1 + before.Width / before.Height);
+            var expectedWidth = cy * before.Width / before.Height;
+            return Math.Abs(cx - expectedWidth) > 0.5 * (1 + before.Width / before.Height);
         }
 
         private bool DeleteObject(Slide slide, XElement shape, XElement? locks, bool isTable)
         {
             var id = Id(ShapeProperties(shape));
-            if (isTable || HasObjectLock(locks, "noDelete") ||
-                slide.Tree.Document!.Descendants().Any(element =>
-                    uint.TryParse((string?)element.Attribute("spid"), out var target) && target == id ||
-                    (element.Name == A + "stCxn" || element.Name == A + "endCxn") && Id(element) == id))
+            if (isTable || HasObjectLock(locks, "noDelete") || HasObjectReferences(slide, id))
                 throw new InvalidDataException("The object cannot be deleted here because of its type, locks, or slide references.");
 
             // Keep the relationship and its part because other markup may also reference them.
@@ -285,6 +460,11 @@ internal static partial class BrowserSlides
             slide.Shapes.Remove(id);
             return true;
         }
+
+        private bool HasObjectReferences(Slide slide, uint id) =>
+            slide.Tree.Document!.Descendants().Any(element =>
+                uint.TryParse((string?)element.Attribute("spid"), out var target) && target == id ||
+                (element.Name == A + "stCxn" || element.Name == A + "endCxn") && Id(element) == id);
 
         private bool ReorderObject(Slide slide, XElement shape, XElement? locks, string kind)
         {

@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Text.Json;
 using System.Xml.Linq;
 using CellBridge.Client.PowerPoint;
 using DocumentFormat.OpenXml;
@@ -266,6 +267,108 @@ public sealed class SlidesManagementTests
         Assert.Contains("invalid or ambiguous slide sections", error.Message);
     }
 
+    [Fact]
+    public void RenamesNativeSectionForAllMembersAndPreservesPresentationMarkup()
+    {
+        using var source = SectionedDeck(2, 1);
+        var slides = ReadDeck(source).Slides;
+        Assert.All(slides, slide => Assert.True(slide.CanRenameSection));
+        var edit = JsonSerializer.Deserialize<BrowserSlideEdit>(
+            $$"""{"kind":"renameSection","slide":1,"slideId":{{slides[1].SlideId}},"text":"Décisions & follow-up"}""",
+            JsonSerializerOptions.Web)!;
+        using var renamed = Edit(source, edit);
+        var after = ReadDeck(renamed).Slides;
+        Assert.Equal(slides.Select(slide => slide.SlideId), after.Select(slide => slide.SlideId));
+        Assert.Equal(new[] { edit.Text, edit.Text, SectionName(1) }, after.Select(slide => slide.SectionName));
+
+        using var unchanged = Edit(renamed, edit);
+        Assert.Equal(renamed.ToArray(), unchanged.ToArray());
+
+        source.Position = 0;
+        renamed.Position = 0;
+        using (var originalPackage = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true))
+        using (var renamedPackage = new ZipArchive(renamed, ZipArchiveMode.Read, leaveOpen: true))
+        {
+            Assert.Equal(originalPackage.Entries.Select(entry => entry.FullName).Order(),
+                renamedPackage.Entries.Select(entry => entry.FullName).Order());
+            foreach (var original in originalPackage.Entries)
+            {
+                using var originalPart = original.Open();
+                using var renamedPart = renamedPackage.GetEntry(original.FullName)!.Open();
+                if (original.FullName == "ppt/presentation.xml")
+                {
+                    var expected = XDocument.Load(originalPart);
+                    expected.Descendants(Presentation2010 + "section").First().SetAttributeValue("name", edit.Text);
+                    Assert.True(XNode.DeepEquals(expected, XDocument.Load(renamedPart)));
+                }
+                else
+                {
+                    using var originalBytes = new MemoryStream();
+                    using var renamedBytes = new MemoryStream();
+                    originalPart.CopyTo(originalBytes);
+                    renamedPart.CopyTo(renamedBytes);
+                    Assert.Equal(originalBytes.ToArray(), renamedBytes.ToArray());
+                }
+            }
+        }
+
+        renamed.Position = 0;
+        using var native = PresentationDocument.Open(renamed, false);
+        Assert.Empty(new OpenXmlValidator(FileFormatVersions.Office2013).Validate(native));
+    }
+
+    [Fact]
+    public void RejectsInvalidSectionNamesAndCommandFields()
+    {
+        using var source = SectionedDeck(2, 1);
+        var ids = SlideIds(source);
+        var original = source.ToArray();
+        var edit = new BrowserSlideEdit("renameSection", 0, SlideId: ids[0], Text: "Review");
+        foreach (var invalid in new[] { null, "", "  ", "Review\nchanges", "Review\rchanges", "Review\tchanges", "\u0001",
+                     new string('a', 257) })
+            Assert.Throws<InvalidDataException>(() => Edit(source, edit with { Text = invalid }));
+        Assert.Throws<InvalidDataException>(() => Edit(source, edit with { SlideId = null }));
+        Assert.Throws<InvalidDataException>(() => Edit(source, edit with { SlideId = ids[1] }));
+        Assert.Throws<InvalidDataException>(() => Edit(source, edit with { Slide = -1 }));
+        Assert.Throws<InvalidDataException>(() => Edit(source, edit with { Slide = ids.Length }));
+        Assert.Throws<InvalidDataException>(() => Edit(source, edit with { Shape = 2 }));
+        var extra = JsonSerializer.Deserialize<BrowserSlideEdit>(
+            $$"""{"kind":"renameSection","slide":0,"slideId":{{ids[0]}},"text":"Review","sectionId":"untrusted"}""",
+            JsonSerializerOptions.Web)!;
+        Assert.Throws<InvalidDataException>(() => Edit(source, extra));
+        Assert.Equal(original, source.ToArray());
+    }
+
+    [Theory]
+    [InlineData("no sections")]
+    [InlineData("no section identity")]
+    [InlineData("protected")]
+    public void RejectsSectionRenameWhenTheNativeSectionCannotBeEdited(string problem)
+    {
+        using var source = SectionedDeck(1);
+        EditPresentationXml(source, root =>
+        {
+            var section = root.Descendants(Presentation2010 + "section").Single();
+            switch (problem)
+            {
+                case "no sections":
+                    section.Parent!.Parent!.Remove();
+                    break;
+                case "no section identity":
+                    section.Attribute("id")!.Remove();
+                    break;
+                case "protected":
+                    root.Element(Presentation + "extLst")!.AddBeforeSelf(new XElement(Presentation + "modifyVerifier"));
+                    break;
+            }
+        });
+        var slide = Assert.Single(ReadDeck(source).Slides);
+        Assert.False(slide.CanRenameSection);
+        var original = source.ToArray();
+        Assert.Throws<InvalidDataException>(() => Edit(source, new("renameSection", 0, SlideId: slide.SlideId, Text: "Review")));
+        Assert.Equal(original, source.ToArray());
+    }
+
     [Theory]
     [InlineData("duplicate membership")]
     [InlineData("missing membership")]
@@ -338,6 +441,10 @@ public sealed class SlidesManagementTests
         Assert.True(deck.SlideManagementReadOnly);
         Assert.Equal(3, deck.Slides.Length);
         Assert.All(deck.Slides, slide => Assert.Null(slide.SectionName));
+        Assert.All(deck.Slides, slide => Assert.False(slide.CanRenameSection));
+        var rename = new BrowserSlideEdit("renameSection", 0, SlideId: deck.Slides[0].SlideId, Text: "Review");
+        var renameError = Assert.Throws<InvalidDataException>(() => Edit(source, rename));
+        Assert.Contains("invalid or ambiguous slide sections", renameError.Message);
         source.Position = 0;
         var appendError = Assert.Throws<InvalidDataException>(() => BrowserSlides.Apply(source, [new(3, 0, 0, "")]));
         Assert.Contains("invalid or ambiguous slide sections", appendError.Message);

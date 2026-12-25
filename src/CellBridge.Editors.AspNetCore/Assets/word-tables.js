@@ -6,8 +6,13 @@ const headingTags = new Map([
 const marks = [['bold', 'strong'], ['italic', 'em'], ['underline', 'u'], ['strike', 's']];
 const alignments = new Set(['left', 'center', 'right', 'justify']);
 const verticalAlignments = new Set(['top', 'middle', 'bottom']);
+const objectMenuShortcuts = 'Shift+F10 ContextMenu';
 const borderStyles = new Set(['solid', 'double', 'dotted', 'dashed']);
 const sides = ['top', 'right', 'bottom', 'left'];
+const fontProperties = ['fontFamily', 'fontSize', 'fontStyle', 'fontWeight', 'fontStretch', 'fontVariant',
+    'fontKerning', 'fontFeatureSettings', 'fontVariationSettings', 'letterSpacing', 'wordSpacing'];
+const lineProperties = ['lineHeight', 'textIndent', 'textAlign', 'textTransform', 'direction',
+    'unicodeBidi', 'tabSize', 'whiteSpace', 'overflowWrap', 'wordBreak'];
 const highlightColors = new Map([
     ['black', '#000000'], ['blue', '#0000ff'], ['cyan', '#00ffff'], ['green', '#00ff00'],
     ['magenta', '#ff00ff'], ['red', '#ff0000'], ['yellow', '#ffff00'], ['white', '#ffffff'],
@@ -20,10 +25,10 @@ const between = (value, min, max) => Number.isFinite(value) && value >= min && v
 const twips = value => between(value, 0, 31_680) ? `${value / 20}pt` : null;
 const css = styles => styles.filter(Boolean).join(';') || null;
 
-function widthStyle(width) {
+function widthStyle(width, fitContainer = false) {
     if (width?.unit === 'twips' && width.value > 0) {
         const points = twips(width.value);
-        if (points) return `width:${points}`;
+        if (points) return fitContainer ? `width:min(100%, ${points})` : `width:${points}`;
     }
     if (width?.unit === 'percent' && between(width.value, 0, 100)) return `width:${width.value}%`;
     return null;
@@ -78,7 +83,8 @@ function objectEditAttributes(kind, tableParagraph, description) {
     const preview = description.trim().slice(0, 80);
     return {
         'data-object-edit': kind, 'data-table-paragraph': tableParagraph ?? null,
-        role: 'button', tabindex: '0', title, 'aria-haspopup': 'dialog',
+        role: 'button', tabindex: '0', title, 'aria-haspopup': kind === 'picture' ? 'dialog' : null,
+        'aria-keyshortcuts': objectMenuShortcuts,
         'aria-label': preview ? `${title} for ${preview}` : title,
     };
 }
@@ -99,6 +105,69 @@ export function* tableLayouts(table) {
         for (const cell of row.cells)
             for (const nested of cell.nestedTables ?? [])
                 yield* tableLayouts(nested.table);
+}
+
+export function styleCellEditor(input, paragraph) {
+    const { ownerDocument } = paragraph;
+    const window = ownerDocument.defaultView;
+    const style = window.getComputedStyle(paragraph);
+    const { NodeFilter } = window;
+    const text = ownerDocument.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT).nextNode();
+    const run = text ? window.getComputedStyle(text.parentElement) : style;
+    // The textarea has one font. Use the first run for font and the paragraph for line layout.
+    for (const property of [...fontProperties, 'color']) input.style[property] = run[property] || style[property];
+    for (const property of [...lineProperties, 'backgroundColor']) input.style[property] = style[property];
+    for (const side of ['Top', 'Right', 'Bottom', 'Left']) {
+        input.form.style[`margin${side}`] = style[`margin${side}`];
+        input.style[`padding${side}`] = style[`padding${side}`];
+        for (const property of ['Width', 'Style', 'Color']) {
+            const name = `border${side}${property}`;
+            input.style[name] = style[name];
+        }
+    }
+}
+
+export function atTextareaLineBoundary(input, backward) {
+    const offset = input.selectionStart;
+    if (offset !== input.selectionEnd) return false;
+    const { value, ownerDocument } = input;
+    const edge = backward ? 0 : value.length;
+    if (offset === edge) return true;
+    const between = backward ? value.slice(0, offset) : value.slice(offset);
+    if (between.includes('\n')) return false;
+
+    // Textarea contents do not expose DOM ranges. Measure soft wraps with the
+    // rendered width (excluding any scrollbar) and the same text styles.
+    const style = ownerDocument.defaultView.getComputedStyle(input);
+    const width = input.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+    if (!(width > 0) || input.wrap === 'off') return true;
+    const mirror = ownerDocument.createElement('div');
+    Object.assign(mirror.style, {
+        position: 'fixed', visibility: 'hidden', pointerEvents: 'none', inset: '0 auto auto 0',
+        boxSizing: 'content-box', width: `${width}px`, margin: '0', padding: '0', border: '0',
+    });
+    for (const property of [...fontProperties, ...lineProperties]) {
+        mirror.style[property] = style[property];
+    }
+    // A terminal newline needs a measurable final line.
+    const text = ownerDocument.createTextNode(value.endsWith('\n') ? `${value}\u200b` : value);
+    mirror.append(text);
+    input.parentElement.append(mirror);
+    try {
+        const range = ownerDocument.createRange();
+        const topAt = offset => {
+            range.setStart(text, offset);
+            range.collapse(true);
+            // A soft wrap can return both the previous line's end and this line's start.
+            const rects = range.getClientRects();
+            return rects[rects.length - 1]?.top;
+        };
+        const caret = topAt(offset);
+        const boundary = topAt(edge);
+        return caret != null && boundary != null && Math.abs(caret - boundary) < 1;
+    } finally {
+        mirror.remove();
+    }
 }
 
 export function tableDOM(table, matches = [], editable = false) {
@@ -165,7 +234,9 @@ export function tableDOM(table, matches = [], editable = false) {
     }
 
     function renderTable(layout) {
-        const styles = [widthStyle(layout.width)];
+        // A fixed nested width can enlarge an auto-sized parent before max-width
+        // takes effect. Constrain it while the browser sizes the parent columns.
+        const styles = [widthStyle(layout.width, layout !== table && layout.fixedLayout)];
         if (layout.fixedLayout === true) styles.push('table-layout:fixed');
         if (layout.align === 'center') styles.push('margin-left:auto', 'margin-right:auto');
         if (layout.align === 'right') styles.push('margin-left:auto');
@@ -187,15 +258,19 @@ export function tableDOM(table, matches = [], editable = false) {
             return ['tr', { 'data-word-cant-split': row.cantSplit === true ? '' : null,
                 style: height ? `height:${height}` : null }, ...row.cells.map(cell => {
                 const attrs = cellAttributes(cell, header);
+                // Readers and writers use the same grid coordinates for shared selections.
+                while (occupiedUntil[column] > rowIndex) column++;
+                attrs['data-row'] = rowIndex;
+                attrs['data-column'] = column;
+                const width = attrs.colspan ?? 1;
+                for (let offset = 0; offset < width; offset++)
+                    occupiedUntil[column + offset] = rowIndex + (attrs.rowspan ?? 1);
+                column += width;
                 if (canEditStructure) {
-                    while (occupiedUntil[column] > rowIndex) column++;
                     const hasObjectEdit = cell.paragraphs.some(p => p.tableParagraph != null &&
                         (p.canEditText === true || p.picture?.canEdit === true));
                     Object.assign(attrs, { 'data-word-cell': '', 'data-table-index': tableIndex,
-                        'data-row': rowIndex, 'data-column': column, tabindex: hasObjectEdit ? -1 : 0 });
-                    for (let offset = 0; offset < cell.colSpan; offset++)
-                        occupiedUntil[column + offset] = rowIndex + cell.rowSpan;
-                    column += cell.colSpan;
+                        tabindex: hasObjectEdit ? -1 : 0, 'aria-keyshortcuts': objectMenuShortcuts });
                 }
                 return [header ? 'th' : 'td', attrs, ...cellContent(cell)];
             })];

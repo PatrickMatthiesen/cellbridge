@@ -106,6 +106,20 @@ public sealed partial class CellBridgeDocumentService
         return current is null ? DocumentAccess.None : Access(admitted, current);
     }
 
+    // Share a metadata recheck within one presence poll. Async authorities and legacy
+    // evaluators retain their individual access checks and metadata reads.
+    internal async ValueTask<Func<CellBridgeActor, DocumentAccess>?> PrepareSharedAccessRecheckAsync(
+        DocumentHead observed, CancellationToken cancellationToken)
+    {
+        if (_externalAuthorization is not null || _access is not null) return null;
+
+        var current = await RevalidateReadStateAsync(observed, cancellationToken);
+        if (current is null || current.LifecycleGeneration != observed.LifecycleGeneration)
+            return _ => DocumentAccess.None;
+
+        return actor => Access(actor, current);
+    }
+
     internal DocumentAccess ExecutionAccess(CellBridgeActor actor, CellExecution execution) =>
         _externalAuthorization is null ? Access(actor, execution.State) :
         execution.ResponseActor is { } admitted ? Access(admitted, execution.State) : DocumentAccess.None;

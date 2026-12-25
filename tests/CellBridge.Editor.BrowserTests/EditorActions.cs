@@ -1,9 +1,38 @@
 using Microsoft.Playwright;
+using static Microsoft.Playwright.Assertions;
 
 namespace CellBridge.Editor.BrowserTests;
 
 internal static partial class Scenarios
 {
+    internal static ILocator Toolbar(IPage page) => page.Locator(".editor-toolbar[data-editor]");
+
+    internal static ILocator Toolstrip(IPage page) => Toolbar(page).Locator(":scope > .editor-toolstrip");
+
+    internal static async Task ChooseMenuActionAsync(IPage page, ILocator trigger, string actionName)
+    {
+        await Expect(trigger).ToBeVisibleAsync();
+        await Expect(trigger).ToBeEnabledAsync();
+        await trigger.ClickAsync();
+        var item = page.GetByRole(AriaRole.Menu).GetByRole(AriaRole.Menuitem, new() { Name = actionName, Exact = true });
+        await Expect(item).ToBeVisibleAsync();
+        await item.ClickAsync();
+    }
+
+    internal static async Task<ILocator> OpenToolPanelAsync(IPage page, ILocator trigger)
+    {
+        await Expect(trigger).ToBeVisibleAsync();
+        await Expect(trigger).ToBeEnabledAsync();
+        var panelId = await trigger.GetAttributeAsync("aria-controls")
+            ?? throw new InvalidOperationException("The tool panel button lacks aria-controls.");
+        var panel = page.Locator($"#{panelId}");
+        if (await trigger.GetAttributeAsync("aria-expanded") != "true")
+            await trigger.ClickAsync();
+        await Expect(trigger).ToHaveAttributeAsync("aria-expanded", "true");
+        await Expect(panel).ToBeVisibleAsync();
+        return panel;
+    }
+
     internal static async Task SaveAsync(IPage page, Func<Task> action)
     {
         var api = await page.Locator("body").GetAttributeAsync("data-api-url")
@@ -16,6 +45,19 @@ internal static partial class Scenarios
 
         await response.FinishedAsync();
         await WaitForEditorAsync(page);
+    }
+
+    internal static async Task ExpectUnloadWarningAsync(IPage page, bool expected)
+    {
+        var result = await page.WaitForFunctionAsync(
+            """
+            expected => {
+                const event = new Event('beforeunload', { cancelable: true });
+                const canceled = !window.dispatchEvent(event);
+                return canceled === expected;
+            }
+            """, expected);
+        await result.DisposeAsync();
     }
 
     internal static async Task ReloadAsync(IPage page)

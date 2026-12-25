@@ -19,7 +19,7 @@ internal static partial class BrowserWorkbookVisuals
     {
         var points = range.End.Row - range.Start.Row;
         var seriesCount = range.End.Column - range.Start.Column;
-        if (edit.Type is not ("column" or "line" or "pie"))
+        if (edit.Type is not ("bar" or "column" or "line" or "pie"))
             throw new InvalidDataException("This chart type is not supported.");
         if (points is < 1 or > BrowserWorkbookCharts.MaxPoints || seriesCount is < 1 or > BrowserWorkbookCharts.MaxSeries ||
             edit.Type == "pie" && seriesCount != 1)
@@ -30,7 +30,9 @@ internal static partial class BrowserWorkbookVisuals
         if (drawing.Elements().Count() >= BrowserWorkbookCharts.MaxAnchorsPerDrawing || charts.Length >= BrowserWorkbookCharts.MaxCharts)
             throw new InvalidDataException("This worksheet drawing has reached the browser's chart or object limit.");
 
-        var titles = charts.Select(chart => chart.Title).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var titles = charts.Select(chart => chart.Part).Distinct().Select(part =>
+            BrowserWorkbookCharts.ReadTitle(ReadPart(part, C + "chartSpace").Element(C + "chart")?
+                .Element(C + "title")?.Element(C + "tx"))).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var title = edit.Name is null or "" ? "Chart" : ReadTitle(edit.Name);
         if (edit.Name is null or "")
         {
@@ -40,20 +42,20 @@ internal static partial class BrowserWorkbookVisuals
         else if (titles.Contains(title))
             throw new InvalidDataException("Choose a chart title that is unique on this worksheet.");
 
-        var cells = ReadChartCells(worksheet, range);
         var calculator = new Lazy<BrowserFormula.WorkbookCalculator>(() => new(workbook, new()));
         var shared = new Lazy<S.SharedStringItem[]>(() =>
             book.SharedStringTablePart?.SharedStringTable?.Elements<S.SharedStringItem>().ToArray() ?? []);
+        var readSource = ChartSourceReader(workbook, sheetId, worksheet, range, calculator, shared);
         var relationship = book.GetIdOfPart(sheet);
         var names = book.Workbook?.Sheets?.Elements<S.Sheet>().Where(item => item.Id?.Value == relationship).Take(2).ToArray();
         var sheetName = names is [var entry] ? entry.Name?.Value : null;
         if (sheetName is not { Length: > 0 and <= 31 } || sheetName.IndexOfAny(['[', ']', ':', '*', '?', '/', '\\']) >= 0)
             throw new InvalidDataException("The selected worksheet has an invalid name for a chart reference.");
 
-        var sheetReference = "'" + sheetName.Replace("'", "''", StringComparison.Ordinal) + "'!";
+        var sheetReference = ChartSheetReference(sheetName);
         var firstDataRow = range.Start.Row + 1;
         var labels = Enumerable.Range(firstDataRow, points)
-            .Select(row => ChartLabel(ReadSource(new(row, range.Start.Column)))).ToArray();
+            .Select(row => ChartLabel(readSource(new(row, range.Start.Column)))).ToArray();
         var series = new List<XElement>(seriesCount);
         var hasNumbers = false;
         for (var index = 0; index < seriesCount; index++)
@@ -61,11 +63,11 @@ internal static partial class BrowserWorkbookVisuals
             var column = range.Start.Column + index + 1;
             var header = new CellAddress(range.Start.Row, column);
             var values = Enumerable.Range(firstDataRow, points)
-                .Select(row => ChartNumber(ReadSource(new(row, column)))).ToArray();
+                .Select(row => ChartNumber(readSource(new(row, column)))).ToArray();
             hasNumbers |= values.Any(value => value is not null);
             series.Add(new XElement(C + "ser", Valued("idx", index), Valued("order", index),
                 new XElement(C + "tx", Reference("str", sheetReference + Absolute(header),
-                    [ChartLabel(ReadSource(header))])),
+                    [ChartLabel(readSource(header))])),
                 new XElement(C + "cat", Reference("str", RangeReference(range.Start.Column), labels)),
                 new XElement(C + "val", Reference("num", RangeReference(column), values))));
         }
@@ -95,8 +97,14 @@ internal static partial class BrowserWorkbookVisuals
 
         string RangeReference(int column) =>
             sheetReference + Absolute(new(firstDataRow, column)) + ":" + Absolute(new(range.End.Row, column));
+    }
 
-        (string? Value, S.CellValues? Type) ReadSource(CellAddress address)
+    private static Func<CellAddress, (string? Value, S.CellValues? Type)> ChartSourceReader(ExcelPackage workbook,
+        uint sheetId, S.Worksheet worksheet, CellRange range, Lazy<BrowserFormula.WorkbookCalculator> calculator,
+        Lazy<S.SharedStringItem[]> shared)
+    {
+        var cells = ReadChartCells(worksheet, range);
+        return address =>
         {
             var cell = cells.GetValueOrDefault(address);
             if (cell?.CellFormula is { } formula)
@@ -115,41 +123,69 @@ internal static partial class BrowserWorkbookVisuals
                     return (null, null);
             }
             return ReadChartCell(cell, shared);
-        }
+        };
     }
 
-    private static void DeleteChart(WorksheetPart sheet, S.Worksheet worksheet, string title)
+    private static void DeleteChart(WorksheetPart sheet, S.Worksheet worksheet, string? id, string? title)
     {
-        var (part, drawing) = ReadDrawing(sheet, worksheet);
-        if (part is null)
-            throw new InvalidDataException("No chart has that title on this worksheet.");
-        var matches = ChartFrames(part, drawing).Where(chart => string.Equals(chart.Title, title, StringComparison.OrdinalIgnoreCase))
-            .Take(2).ToArray();
-        if (matches is not [var match])
-            throw new InvalidDataException("Choose a chart with a unique title on this worksheet.");
-        if (match.LinkedTitle || match.Anchor.Elements(Xdr + "graphicFrame").Take(2).Count() != 1 ||
-            match.Anchor.Elements().Any(child => child.Name.Namespace != Xdr ||
-                child.Name.LocalName is not ("from" or "to" or "pos" or "ext" or "graphicFrame" or "clientData")) ||
-            drawing.Descendants().Attributes().Count(attribute => attribute.Name.Namespace == R &&
-                attribute.Value == match.Relationship) != 1)
-            throw new InvalidDataException("The chart uses a linked title or shares drawing data that cannot safely be deleted.");
+        var (part, drawing, match, _) = FindChart(sheet, worksheet, id, title);
 
         match.Anchor.Remove();
         part.DeletePart(match.Relationship);
         SavePart(part, drawing);
     }
 
+    private static (DrawingsPart Part, XElement Drawing, ChartFrame Match, XElement Body) FindChart(
+        WorksheetPart sheet, S.Worksheet worksheet, string? id, string? title)
+    {
+        if (id is null)
+            title = ReadTitle(title);
+        else if (id.Length is 0 or > 400)
+            throw BrowserWorkbook.InputError("Choose a chart on this worksheet.");
+        var (part, drawing) = ReadDrawing(sheet, worksheet);
+        if (part is null || drawing.Elements().Skip(BrowserWorkbookCharts.MaxAnchorsPerDrawing).Any())
+            throw BrowserWorkbook.InputError("Choose a chart in a supported worksheet drawing.");
+
+        var roots = new Dictionary<ChartPart, XElement>();
+        XElement ReadChartPart(ChartPart chartPart)
+        {
+            if (!roots.TryGetValue(chartPart, out var root))
+            {
+                if (roots.Count == BrowserWorkbookCharts.MaxDistinctChartParts)
+                    throw new InvalidDataException("The worksheet drawing has too many chart parts.");
+                roots.Add(chartPart, root = ReadPart(chartPart, C + "chartSpace"));
+            }
+            return root;
+        }
+
+        var matches = ChartFrames(part, drawing).Where(frame => id is not null
+            ? ChartIdentifier(part, frame.Reference) == id
+            : string.Equals(BrowserWorkbookCharts.ReadTitle(ReadChartPart(frame.Part).Element(C + "chart")?
+                .Element(C + "title")?.Element(C + "tx"))?.Trim(), title, StringComparison.OrdinalIgnoreCase))
+            .Take(2).ToArray();
+        if (matches is not [var match])
+            throw BrowserWorkbook.InputError(id is null
+                ? "Choose a chart with a unique title on this worksheet."
+                : "This chart is missing or its drawing identifier is duplicated.");
+
+        var chart = ReadChartPart(match.Part);
+        if (EditableChartId(part, drawing, match.Anchor, match.Reference, match.Part) is null ||
+            BrowserWorkbookCharts.EditableChartBody(chart) is not { } body)
+            throw BrowserWorkbook.InputError("Choose an unlocked, supported chart with an unshared two-cell anchor and no linked title.");
+        return (part, drawing, match, body);
+    }
+
     private static string ReadTitle(string? title)
     {
         if (title is null || title.Trim() is not { Length: > 0 and <= BrowserWorkbookCharts.MaxLabel } cleaned)
-            throw new InvalidDataException("Enter a chart title of up to 120 characters.");
+            throw BrowserWorkbook.InputError("Enter a chart title of up to 120 characters.");
         try
         {
             return XmlConvert.VerifyXmlChars(cleaned);
         }
         catch (XmlException error)
         {
-            throw new InvalidDataException("The chart title contains invalid characters.", error);
+            throw BrowserWorkbook.InputError("The chart title contains invalid characters.", error);
         }
     }
 
@@ -166,24 +202,18 @@ internal static partial class BrowserWorkbookVisuals
         return (drawing, ReadPart(drawing, Xdr + "wsDr"));
     }
 
-    private sealed record ChartFrame(XElement Anchor, string Relationship, string? Title, bool LinkedTitle);
+    private sealed record ChartFrame(XElement Anchor, XElement Reference, ChartPart Part, string Relationship);
 
     private static IEnumerable<ChartFrame> ChartFrames(DrawingsPart drawing, XElement root)
     {
-        var cache = new Dictionary<string, (string? Title, bool Linked)>(StringComparer.Ordinal);
+        // Include nested references so an unsupported anchor cannot hide a duplicate title.
         foreach (var anchor in root.Elements())
+        foreach (var reference in anchor.Descendants(C + "chart"))
         {
-            if (anchor.Name.Namespace != Xdr || anchor.Name.LocalName is not ("twoCellAnchor" or "oneCellAnchor" or "absoluteAnchor") ||
-                anchor.Element(Xdr + "graphicFrame")?.Element(A + "graphic")?.Element(A + "graphicData")?.Element(C + "chart")
-                    ?.Attribute(R + "id")?.Value is not { } id || !drawing.TryGetPartById(id, out var part) || part is not ChartPart chart)
+            if (reference.Attribute(R + "id")?.Value is not { } id ||
+                !drawing.TryGetPartById(id, out var part) || part is not ChartPart chart)
                 continue;
-            if (!cache.TryGetValue(id, out var info))
-            {
-                var text = ReadPart(chart, C + "chartSpace").Element(C + "chart")?.Element(C + "title")?.Element(C + "tx");
-                info = (BrowserWorkbookCharts.ReadTitle(text), text?.Element(C + "strRef") is not null);
-                cache[id] = info;
-            }
-            yield return new(anchor, id, info.Title, info.Linked);
+            yield return new(anchor, reference, chart, id);
         }
     }
 
@@ -259,7 +289,7 @@ internal static partial class BrowserWorkbookVisuals
         var (value, type) = source;
         var label = type == S.CellValues.Boolean ? (value == "1" ? "TRUE" : "FALSE") : value ?? "";
         if (type == S.CellValues.Error || label.Length > BrowserWorkbookCharts.MaxLabel)
-            throw new InvalidDataException("Chart labels must contain up to 120 characters and cannot contain spreadsheet errors.");
+            throw BrowserWorkbook.InputError("Chart labels must contain up to 120 characters and cannot contain spreadsheet errors.");
         return label;
     }
 
@@ -276,7 +306,7 @@ internal static partial class BrowserWorkbookVisuals
         else if ((type is null || type == S.CellValues.Number) &&
             double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && Math.Abs(number) <= 1e100)
             return NumberText(number);
-        throw new InvalidDataException("Chart values must contain numbers or blanks.");
+        throw BrowserWorkbook.InputError("Chart values must contain numbers or blanks.");
     }
 
     private static string Absolute(CellAddress address)
@@ -286,11 +316,17 @@ internal static partial class BrowserWorkbookVisuals
         return "$" + text[..letters] + "$" + text[letters..];
     }
 
+    private static string ChartSheetReference(string sheet) =>
+        "'" + sheet.Replace("'", "''", StringComparison.Ordinal) + "'!";
+
     private static XElement Reference(string type, string formula, string?[] values) =>
         new(C + (type + "Ref"), new XElement(C + "f", formula),
             new XElement(C + (type + "Cache"), type == "num" ? new XElement(C + "formatCode", "General") : null,
-                Valued("ptCount", values.Length), values.Select((value, index) => value is null ? null :
-                    new XElement(C + "pt", new XAttribute("idx", index), new XElement(C + "v", value)))));
+                Valued("ptCount", values.Length), ChartPoints(values)));
+
+    private static IEnumerable<XElement?> ChartPoints(string?[] values) =>
+        values.Select((value, index) => value is null ? null :
+            new XElement(C + "pt", new XAttribute("idx", index), new XElement(C + "v", value)));
 
     private static XElement ChartXml(string type, string title, List<XElement> series)
     {
@@ -298,26 +334,32 @@ internal static partial class BrowserWorkbookVisuals
         const int valueId = 2;
         var line = type == "line";
         var pie = type == "pie";
+        var horizontal = type == "bar";
         var body = pie ? new XElement(C + "pieChart", Valued("varyColors", 1), series) :
-            new XElement(C + (line ? "lineChart" : "barChart"), line ? null : Valued("barDir", "col"),
+            new XElement(C + (line ? "lineChart" : "barChart"), line ? null : Valued("barDir", horizontal ? "bar" : "col"),
                 Valued("grouping", line ? "standard" : "clustered"), series,
                 Valued("axId", categoryId), Valued("axId", valueId));
         return new XElement(C + "chartSpace", new XAttribute(XNamespace.Xmlns + "c", C), new XAttribute(XNamespace.Xmlns + "a", A),
             new XElement(C + "chart",
-                new XElement(C + "title", new XElement(C + "tx",
-                    new XElement(C + "rich", new XElement(A + "bodyPr"), new XElement(A + "lstStyle"),
-                        new XElement(A + "p", new XElement(A + "r", new XElement(A + "t", title))))),
-                    Valued("overlay", 0)),
+                new XElement(C + "title", ChartTitleText(title), Valued("overlay", 0)),
                 new XElement(C + "plotArea", new XElement(C + "layout"), body,
-                    pie ? null : Axis(category: true, categoryId, valueId),
-                    pie ? null : Axis(category: false, valueId, categoryId)),
-                pie || series.Count > 1 ? new XElement(C + "legend", Valued("legendPos", "b"), Valued("overlay", 0)) : null,
+                    pie ? null : Axis(category: true, categoryId, valueId, horizontal),
+                    pie ? null : Axis(category: false, valueId, categoryId, horizontal)),
+                pie || series.Count > 1 ? ChartLegend() : null,
                 Valued("plotVisOnly", 1), Valued("dispBlanksAs", "gap")));
     }
 
-    private static XElement Axis(bool category, int id, int cross) =>
+    private static XElement ChartTitleText(string title) =>
+        new(C + "tx", new XElement(C + "rich", new XElement(A + "bodyPr"), new XElement(A + "lstStyle"),
+            new XElement(A + "p", new XElement(A + "r", new XElement(A + "t", title)))));
+
+    private static XElement ChartLegend() =>
+        new(C + "legend", Valued("legendPos", "b"), Valued("overlay", 0));
+
+    private static XElement Axis(bool category, int id, int cross, bool horizontal) =>
         new(C + (category ? "catAx" : "valAx"), Valued("axId", id),
-            new XElement(C + "scaling", Valued("orientation", "minMax")), Valued("delete", 0), Valued("axPos", category ? "b" : "l"),
+            new XElement(C + "scaling", Valued("orientation", horizontal && category ? "maxMin" : "minMax")),
+            Valued("delete", 0), Valued("axPos", horizontal ? (category ? "l" : "b") : (category ? "b" : "l")),
             category ? null : new XElement(C + "majorGridlines"), Valued("tickLblPos", "nextTo"),
             Valued("crossAx", cross), Valued("crosses", "autoZero"),
             category ? Valued("lblAlgn", "ctr") : Valued("crossBetween", "between"));

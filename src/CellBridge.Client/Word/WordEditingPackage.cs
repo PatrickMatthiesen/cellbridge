@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json.Serialization;
 using System.Xml;
 using System.Xml.Linq;
 using DocumentFormat.OpenXml;
@@ -9,9 +10,13 @@ namespace CellBridge.Client.Word;
 
 internal sealed record WordParagraphProjection(int? Source, string Style, string Align, WordRunProjection[] Runs, bool ReadOnly = false,
     string? List = null, WordProjectionRestriction? Restriction = null, double? LineSpacing = null,
-    string? LineRule = null, int? LineTwips = null);
+    string? LineRule = null, int? LineTwips = null, WordParagraphSettings? Settings = null,
+    WordParagraphSettingLocks SettingLocks = WordParagraphSettingLocks.None, int? SplitFrom = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WordNoteAnchorProjection[]? NoteAnchors = null);
 internal sealed record WordRunProjection(string Text, bool Bold = false, bool Italic = false, bool Underline = false, bool Strike = false,
-    string? Font = null, double? Size = null, string? Color = null, int? SourceRun = null, string? Highlight = null);
+    string? Font = null, double? Size = null, string? Color = null, int? SourceRun = null, string? Highlight = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Link = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? VerticalAlign = null);
 internal enum WordProjectionRestriction { Table, UnsupportedRevisions, UnsupportedContent, TrackedChanges, Comments }
 
 internal static partial class WordEditingPackage
@@ -43,13 +48,14 @@ internal static partial class WordEditingPackage
         MaxEntries = 8_192
     };
 
-    private static readonly HashSet<string> ParagraphProperties = new(StringComparer.Ordinal)
-    {
-        "pStyle", "keepNext", "keepLines", "pageBreakBefore", "widowControl", "numPr", "pBdr", "shd", "tabs",
-        "suppressLineNumbers", "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct", "topLinePunct",
+    private static readonly string[] ParagraphPropertyOrder =
+    [
+        "pStyle", "keepNext", "keepLines", "pageBreakBefore", "widowControl", "numPr", "suppressLineNumbers",
+        "pBdr", "shd", "tabs", "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct", "topLinePunct",
         "autoSpaceDE", "autoSpaceDN", "bidi", "adjustRightInd", "snapToGrid", "spacing", "ind", "contextualSpacing",
         "mirrorIndents", "suppressOverlap", "jc", "textDirection", "textAlignment", "textboxTightWrap", "outlineLvl", "rPr"
-    };
+    ];
+    private static readonly HashSet<string> ParagraphProperties = new(ParagraphPropertyOrder, StringComparer.Ordinal);
 
     private static readonly HashSet<string> RangeStarts = new(StringComparer.Ordinal)
     {
@@ -58,12 +64,12 @@ internal static partial class WordEditingPackage
     };
 
     internal static WordParagraphProjection[] Read(Stream input) =>
-        WithProjectionDocument(input, static document => document.Read(), projectSavedPackage: true);
+        WithProjectionDocument(input, static document => document.Read(), LayoutMode.Paragraph, projectSavedPackage: true);
 
     internal static MemoryStream Apply(Stream input, WordParagraphProjection[] paragraphs) =>
-        WithProjectionDocument(input, document => document.Apply(paragraphs));
+        WithProjectionDocument(input, document => document.Apply(paragraphs), LayoutMode.Paragraph);
 
-    private enum LayoutMode { None, Display, ObjectEdit, PictureInsert }
+    private enum LayoutMode { None, Display, ObjectEdit, PictureInsert, NoteEdit, Paragraph }
 
     private static T WithProjectionDocument<T>(Stream input, Func<Document, T> action,
         LayoutMode layout = LayoutMode.None, bool projectSavedPackage = false)
@@ -132,7 +138,7 @@ internal static partial class WordEditingPackage
 
     private static void CountRun(WordRunProjection run, ref int remainingRuns, ref int remainingText)
     {
-        remainingText -= run.Text.Length;
+        remainingText -= run.Text.Length + (run.Link?.Length ?? 0);
         if (--remainingRuns < 0 || remainingText < 0)
             throw new InvalidDataException("The document exceeds the browser's text or formatting limit.");
     }
@@ -157,7 +163,7 @@ internal static partial class WordEditingPackage
         private readonly Dictionary<string, XElement> _stylesById = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _idsByStyle = new(StringComparer.Ordinal);
         private readonly HashSet<string> _stylesWithHiddenFormatting = new(StringComparer.Ordinal);
-        private readonly Dictionary<(string Id, string Type), bool> _displayableStyles = new();
+        private readonly Dictionary<(string Id, string Type, bool AllowImplicitCharacterBase), bool> _displayableStyles = new();
         private readonly Dictionary<string, StyleInheritance> _styleInheritance = new(StringComparer.Ordinal);
         private readonly Dictionary<string, XDocument> _changes = new(StringComparer.OrdinalIgnoreCase);
         private string? _defaultStyleId;
@@ -203,18 +209,27 @@ internal static partial class WordEditingPackage
                 ((string?)relationship.Attribute("Type"))?.StartsWith(Relationships.NamespaceName + "/digital-signature/",
                     StringComparison.Ordinal) == true) || _types.Root!.Elements().Any(type =>
                 ((string?)type.Attribute("ContentType"))?.Contains("digital-signature", StringComparison.OrdinalIgnoreCase) == true);
-            if (main.DocumentSettingsPart is { } settingsPart)
+            var settings = main.DocumentSettingsPart is { } settingsPart
+                ? ReadXml(PartPath(settingsPart), W("settings")).Root! : null;
+            if (settings is not null)
             {
-                var settings = ReadXml(PartPath(settingsPart), W("settings"));
-                _locked |= settings.Root!.Descendants().Any(setting => setting.Name == W("writeProtection") ||
+                _locked |= settings.Descendants().Any(setting => setting.Name == W("writeProtection") ||
                     setting.Name == W("documentProtection") && !IsOff((string?)setting.Attribute(W("enforcement"))));
-                _trackChanges = settings.Root!.Descendants().Any(setting =>
+                _trackChanges = settings.Descendants().Any(setting =>
                     setting.Name == W("trackRevisions") && !IsOff(AttributeValue(setting)));
+                _specialPageSettings = settings.Descendants().Any(IsSpecialPageSetting);
+                _evenAndOddHeaders = settings.Descendants(W("evenAndOddHeaders")).Take(2).ToArray() switch
+                {
+                    [] => false,
+                    [var setting] => !IsInactivePageStoryToggle(setting),
+                    _ => true
+                };
             }
             if (main.StyleDefinitionsPart is { } stylesPart)
             {
                 _stylesPath = PartPath(stylesPart);
                 _styles = ReadXml(_stylesPath, W("styles"));
+                _hasStylesWithEffects = main.StylesWithEffectsPart is not null;
                 _displayableDefaults = !HasHiddenFormatting(_styles.Root!.Element(W("docDefaults")));
                 IndexStyles();
             }
@@ -223,11 +238,14 @@ internal static partial class WordEditingPackage
                 IndexPictureStoryPaths(package);
             if (layout is LayoutMode.Display or LayoutMode.ObjectEdit)
                 IndexPictures(main, includeDataUrls: layout == LayoutMode.Display);
+            if (layout is LayoutMode.Display or LayoutMode.NoteEdit ||
+                layout == LayoutMode.Paragraph && (main.FootnotesPart is not null || main.EndnotesPart is not null))
+                IndexNotes(main, settings);
             if (layout == LayoutMode.Display)
             {
                 IndexCharts(main);
                 IndexPageParts(main);
-                IndexReferences(main);
+                IndexReferences();
             }
         }
 
@@ -245,7 +263,8 @@ internal static partial class WordEditingPackage
 
         internal WordParagraphProjection[] Read() => Project();
 
-        private WordParagraphProjection[] Project(bool[]? restrictedGaps = null, WordBlockLayout[]? layouts = null)
+        private WordParagraphProjection[] Project(bool[]? restrictedGaps = null, WordBlockLayout[]? layouts = null,
+            ParagraphReuse? reuse = null)
         {
             var paragraphs = new WordParagraphProjection[_blocks.Length];
             var remainingRuns = MaxRuns;
@@ -257,14 +276,21 @@ internal static partial class WordEditingPackage
                 var range = ranges[index];
                 if (restrictedGaps is not null)
                     restrictedGaps[index + 1] = range.ContinuesRange;
-                var paragraph = paragraphs[index] = ProjectBlock(index, range, out var display);
+                string? display = null;
+                var paragraph = paragraphs[index] = range.Isolated && reuse?.At(index, _blocks[index]) is { } previous
+                    ? previous : ProjectBlock(index, range, out display);
                 if (layouts is not null)
-                    layouts[index] = ReadBlockLayout(_blocks[index], paragraph, range.Isolated, display, ref tableBudget);
+                {
+                    var block = _blocks[index];
+                    var blockLayout = ReadBlockLayout(block, paragraph, range.Isolated, display, ref tableBudget);
+                    layouts[index] = CanInsertNote(index, block, paragraph, blockLayout.Footnotes)
+                        ? blockLayout with { CanInsertNote = true } : blockLayout;
+                }
                 foreach (var run in paragraph.Runs)
                     CountRun(run, ref remainingRuns, ref remainingText);
             }
             if (layouts is not null)
-                ResolveBookmarkLinks(layouts);
+                ResolveBookmarkLinks(layouts, paragraphs);
             return paragraphs;
         }
 
@@ -272,7 +298,7 @@ internal static partial class WordEditingPackage
         {
             var block = _blocks[index];
             var paragraph = range.Isolated && block.Name == W("p")
-                ? ReadParagraph(index, block) ?? ReviewParagraph(index, block) : null;
+                ? ReadParagraph(index, block) ?? ReadParagraphWithNoteAnchors(index, block) ?? ReviewParagraph(index, block) : null;
             display = paragraph is null && range.CanDisplay ? ReadDisplayText(block) : null;
             return paragraph ?? ReadOnlyBlock(index, block, display);
         }
@@ -312,7 +338,16 @@ internal static partial class WordEditingPackage
                     node.Name.LocalName is "ins" or "del" or "moveFrom" or "moveTo")
                     ? WordProjectionRestriction.UnsupportedRevisions
                     : WordProjectionRestriction.UnsupportedContent;
-            return new WordParagraphProjection(index, "normal", "left",
+            // Unsupported content can retain its place in the outline.
+            var style = "normal";
+            if (!string.IsNullOrWhiteSpace(display) && block.Name == W("p") &&
+                block.Element(W("pPr")) is { } properties && HasPlainParagraphProperties(block, properties))
+            {
+                var kind = ReadStyleKind(ParagraphStyleId(properties));
+                if (kind is "heading1" or "heading2" or "heading3")
+                    style = kind;
+            }
+            return new WordParagraphProjection(index, style, "left",
                 [new WordRunProjection(display ?? (block.Name == W("tbl") ? "Table" : "Word content"))],
                 ReadOnly: true, Restriction: restriction);
         }
@@ -335,6 +370,7 @@ internal static partial class WordEditingPackage
                 return null;
             var display = text.ToString();
             return block.Name != W("tbl") && string.IsNullOrWhiteSpace(display) &&
+                !block.Elements(W("r")).Elements().Any(IsNoteReference) &&
                 !display.Contains('\f') && !display.Contains('\v') ? null : display;
         }
 
@@ -390,7 +426,8 @@ internal static partial class WordEditingPackage
         {
             foreach (var run in DisplayRuns(paragraph))
             {
-                var showRun = showText && PropertiesAllowDisplay(run, "rPr", "rStyle", null, "character");
+                var showRun = showText && PropertiesAllowDisplay(run, "rPr", "rStyle", null, "character",
+                    allowImplicitCharacterBase: true);
                 foreach (var element in run.Elements())
                 {
                     if (element.Name == W("fldChar"))
@@ -457,7 +494,7 @@ internal static partial class WordEditingPackage
             PropertiesAllowDisplay(paragraph, "pPr", "pStyle", _defaultStyleId, "paragraph");
 
         private bool PropertiesAllowDisplay(XElement element, string propertiesName, string styleName,
-            string? defaultStyleId, string styleType)
+            string? defaultStyleId, string styleType, bool allowImplicitCharacterBase = false)
         {
             var properties = element.Element(W(propertiesName));
             if (properties is null)
@@ -467,7 +504,7 @@ internal static partial class WordEditingPackage
                 return false;
             var style = properties.Element(W(styleName));
             return style is null ? StyleAllowsDisplay(defaultStyleId, styleType)
-                : AttributeValue(style) is { Length: > 0 } id && StyleAllowsDisplay(id, styleType);
+                : AttributeValue(style) is { Length: > 0 } id && StyleAllowsDisplay(id, styleType, allowImplicitCharacterBase);
         }
 
         private bool HasHiddenFormatting(XElement? properties) => properties?.Descendants().Any(element =>
@@ -475,11 +512,12 @@ internal static partial class WordEditingPackage
             element.Name.Namespace == _word && element.Name.LocalName is "vanish" or "webHidden" or "specVanish" &&
             !IsOff(AttributeValue(element))) == true;
 
-        private bool StyleAllowsDisplay(string? id, string type)
+        private bool StyleAllowsDisplay(string? id, string type, bool allowImplicitCharacterBase = false)
         {
             if (id is null)
                 return true;
-            if (_displayableStyles.TryGetValue((id, type), out var displayable))
+            var key = (id, type, allowImplicitCharacterBase);
+            if (_displayableStyles.TryGetValue(key, out var displayable))
                 return displayable;
 
             var current = id;
@@ -488,15 +526,20 @@ internal static partial class WordEditingPackage
                 if (depth == 32 || !_stylesById.TryGetValue(current, out var style) ||
                     (string?)style.Attribute(W("type")) != type || _stylesWithHiddenFormatting.Contains(current) ||
                     style.Elements(W("basedOn")).Skip(1).Any())
-                    return _displayableStyles[(id, type)] = false;
+                    return _displayableStyles[key] = false;
                 var parent = style.Element(W("basedOn"));
                 if (parent is null)
                     break;
                 if (AttributeValue(parent) is not { Length: > 0 } parentId)
-                    return _displayableStyles[(id, type)] = false;
+                    return _displayableStyles[key] = false;
+                // Some producers omit this built-in base when it would contribute no formatting.
+                if (allowImplicitCharacterBase && type == "character" && parentId == "DefaultParagraphFont" &&
+                    !_stylesById.ContainsKey(parentId) && IsSimpleValue(parent) && _displayableDefaults &&
+                    StyleAllowsDisplay(_defaultCharacterStyleId, "character"))
+                    break;
                 current = parentId;
             }
-            return _displayableStyles[(id, type)] = true;
+            return _displayableStyles[key] = true;
         }
 
         private void UpdateRanges(XElement block, ref int fieldDepth, ref int deletionRanges, ref int permissions,
@@ -537,7 +580,8 @@ internal static partial class WordEditingPackage
             }
         }
 
-        private WordParagraphProjection? ReadParagraph(int index, XElement block)
+        private WordParagraphProjection? ReadParagraph(int index, XElement block, bool allowNoteReferences = false,
+            bool excludeNoteReferenceRuns = false)
         {
             var properties = block.Element(W("pPr"));
             if (!HasPlainParagraphProperties(block, properties))
@@ -548,23 +592,32 @@ internal static partial class WordEditingPackage
             if (list is null && (hasNumbering ? !IsNumberingDisabled(properties) : HasInheritedNumbering(properties)))
                 return null;
 
-            var id = AttributeValue(properties?.Element(W("pStyle")));
-            var align = ReadAlignment(properties, id ?? _defaultStyleId);
-            if (align is null || !TryReadParagraphMarkers(block))
+            var id = ParagraphStyleId(properties);
+            var align = ReadAlignment(properties, id);
+            var bookmark = !_locked && !_trackChanges && block.Element(W("bookmarkStart")) is not null &&
+                (uint)index < (uint)_blocks.Length && _blocks[index] == block && IsReferenceParagraph(index, block, out var children)
+                ? ReadFullParagraphBookmark(children) : null;
+            if (align is null || !TryReadParagraphMarkers(block, allowExternalHyperlinks: true, bookmark))
                 return null;
 
             var runs = new List<WordRunProjection>();
-            foreach (var element in block.Elements(W("r")))
+            foreach (var element in ParagraphInlineElements(block).Where(child => child.Name == W("r")))
             {
-                if (ReadRun(element, runs.Count) is not { } run)
+                if (excludeNoteReferenceRuns && StandaloneNoteMarker(element) is not null)
+                    continue;
+                if (ReadRun(element, runs.Count, allowNoteReferences) is not { } run)
                     return null;
+                if (element.Parent is { } parent && parent != block)
+                    run = run with { Link = ReadExternalHyperlink(parent) };
                 runs.Add(run);
                 if (runs.Count > MaxRuns)
                     throw new InvalidDataException("The document exceeds the browser's formatting limit.");
             }
             var spacing = ReadLineSpacing(properties);
-            return new WordParagraphProjection(index, ReadStyleKind(id ?? _defaultStyleId), align, runs.ToArray(), _locked, list,
-                LineSpacing: spacing.Multiple, LineRule: spacing.Rule, LineTwips: spacing.Twips);
+            var (settings, settingLocks) = ReadParagraphSettings(properties);
+            return new WordParagraphProjection(index, ReadStyleKind(id), align, runs.ToArray(), _locked, list,
+                LineSpacing: spacing.Multiple, LineRule: spacing.Rule, LineTwips: spacing.Twips,
+                Settings: settings, SettingLocks: settingLocks);
         }
 
         private bool HasPlainParagraphProperties(XElement block, XElement? properties) =>
@@ -577,14 +630,15 @@ internal static partial class WordEditingPackage
                 node.Name.Namespace == _word && node.Name.LocalName is "rPrChange" or "ins" or "del" or "moveFrom" or "moveTo") != true &&
             IsSimpleValue(properties?.Element(W("pStyle"))) && IsSimpleValue(properties?.Element(W("jc")));
 
-        private WordRunProjection? ReadRun(XElement element, int index)
+        private WordRunProjection? ReadRun(XElement element, int index, bool allowNoteReferences = false)
         {
             if (HasOtherNodes(element) || element.Elements(W("rPr")).Skip(1).Any() ||
                 element.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration &&
                     (attribute.Name.Namespace != _word || attribute.Name.LocalName is not ("rsidR" or "rsidRPr"))))
                 return null;
             var properties = element.Element(W("rPr"));
-            if (!PropertiesAllowDisplay(element, "rPr", "rStyle", null, "character") ||
+            if (!PropertiesAllowDisplay(element, "rPr", "rStyle", null, "character",
+                allowImplicitCharacterBase: allowNoteReferences) ||
                 properties is not null && (HasOtherNodes(properties) || properties.HasAttributes ||
                 properties.Elements().GroupBy(property => property.Name).Any(group => group.Count() > 1) ||
                 properties.Elements().Any(property => !IsSupportedRunProperty(property))))
@@ -595,7 +649,7 @@ internal static partial class WordEditingPackage
             {
                 if (child == properties)
                     continue;
-                if (IsRenderedPageBreak(child))
+                if (IsRenderedPageBreak(child) || allowNoteReferences && IsNoteReference(child) && IsPlainNoteReference(child, out _))
                     continue;
                 if (child.Name == W("t") && child.Nodes().All(node => node is XText) &&
                     child.Attributes().All(attribute => attribute.Name == XNamespace.Xml + "space"))
@@ -611,9 +665,11 @@ internal static partial class WordEditingPackage
                     return null;
             }
             var underline = AttributeValue(properties?.Element(W("u")));
+            var verticalAlign = AttributeValue(properties?.Element(W("vertAlign")));
             return new WordRunProjection(NormalizeLineBreaks(text.ToString()), RunToggle("b"), RunToggle("i"),
                 underline is not null and not "none", RunToggle("strike") || RunToggle("dstrike"),
-                ReadFont(properties), ReadSize(properties), ReadColor(properties), index, ReadHighlight(properties));
+                ReadFont(properties), ReadSize(properties), ReadColor(properties), index, ReadHighlight(properties),
+                VerticalAlign: verticalAlign == "baseline" ? null : verticalAlign);
 
             bool RunToggle(string name) => properties?.Element(W(name)) is { } property && IsOn(AttributeValue(property));
         }
@@ -690,6 +746,8 @@ internal static partial class WordEditingPackage
 
         private string ReadStyleKind(string? id) => ReadStyleInheritance(id)?.Kind ?? KnownStyle(id) ?? "normal";
 
+        private string? ParagraphStyleId(XElement? properties) => AttributeValue(properties?.Element(W("pStyle"))) ?? _defaultStyleId;
+
         private string DefaultStyleKind => ReadStyleKind(_defaultStyleId);
 
         private string? ReadAlignment(XElement? properties, string? id)
@@ -705,7 +763,7 @@ internal static partial class WordEditingPackage
             return defaults?.Element(W("jc")) is { } alignment ? ProjectionAlignment(AttributeValue(alignment)) : "left";
         }
 
-        internal MemoryStream Apply(WordParagraphProjection[] paragraphs)
+        internal MemoryStream Apply(WordParagraphProjection[] paragraphs, Action<ParagraphReuse>? captureReuse = null)
         {
             if (_locked)
                 throw new InvalidDataException("Open this protected or signed document in Word to edit it.");
@@ -713,20 +771,50 @@ internal static partial class WordEditingPackage
                 throw new InvalidDataException("Use suggestions when Word Track Changes is on.");
             var restrictedGaps = new bool[_blocks.Length + 1];
             var original = Project(restrictedGaps);
-            ValidateEdits(paragraphs, original, restrictedGaps);
+            var noteRuns = ValidateEdits(paragraphs, original, restrictedGaps);
+            var reusable = captureReuse is not null && paragraphs.Length == original.Length &&
+                _zip.PartLength(_documentPath) <= MaxReusableParagraphXmlBytes &&
+                paragraphs.Select((paragraph, index) => paragraph.Source == index).All(matches => matches)
+                ? new (XElement Block, WordParagraphProjection Projection)?[original.Length] : null;
+            var references = ReadEditableReferences(original);
+            var retained = paragraphs.Select(paragraph => paragraph.Source).OfType<int>().ToHashSet();
+            if (references.Bookmarks.Keys.Any(source => !retained.Contains(source)))
+                throw new InvalidDataException("Keep bookmarked paragraphs in the document. You can clear or replace their text.");
+            var headingEdits = new Dictionary<string, (string Before, string After)>(StringComparer.Ordinal);
+            var splitProperties = paragraphs.Where(p => p.SplitFrom.HasValue).Select(p => p.SplitFrom!.Value)
+                .Distinct().ToDictionary(source => source, source => _blocks[source].Element(W("pPr")) is { } properties
+                    ? new XElement(properties) : null);
             var changed = false;
             var next = _body.Elements().FirstOrDefault();
             foreach (var paragraph in paragraphs)
             {
                 var before = paragraph.Source is int index ? original[index] : null;
                 var element = paragraph.Source is int source ? _blocks[source] : new XElement(W("p"));
+                if (paragraph.SplitFrom is int splitFrom)
+                {
+                    if (splitProperties[splitFrom] is { } properties)
+                        element.Add(new XElement(properties));
+                    before = original[splitFrom] with { Runs = [], NoteAnchors = null };
+                }
                 if (before?.ReadOnly == true)
                 {
                     changed |= RemoveUntil(ref next, element);
                 }
                 else
                 {
-                    changed |= EditParagraph(element, paragraph, before);
+                    var bookmark = paragraph.Source is int existing ? references.Bookmarks.GetValueOrDefault(existing) : null;
+                    if (EditParagraph(element, paragraph, before, bookmark, noteRuns))
+                        changed = true;
+                    else if (reusable is not null && before is { Source: int sameSource, NoteAnchors: null } &&
+                        element.Elements().All(child => child.Name == W("pPr") || child.Name == W("r")))
+                        reusable[sameSource] = (element, before);
+                    if (bookmark is not null && before is not null)
+                    {
+                        var oldText = string.Concat(before.Runs.Select(run => run.Text)).Trim();
+                        var newText = NormalizeLineBreaks(string.Concat(paragraph.Runs.Select(run => run.Text))).Trim();
+                        if (oldText != newText)
+                            headingEdits.Add(bookmark.Name, (oldText, newText));
+                    }
                     if (element != next)
                     {
                         if (element.Parent is not null)
@@ -742,10 +830,15 @@ internal static partial class WordEditingPackage
                 next = element.ElementsAfterSelf().FirstOrDefault();
             }
             changed |= RemoveUntil(ref next, _section);
-            if (!changed)
-                return _zip.UnchangedForEditor();
-            SaveNumbering();
-            return SaveDocumentForEditor();
+            if (headingEdits.Count > 0)
+                changed |= RefreshContentsLabels(references, headingEdits);
+            if (changed)
+                SaveNumbering();
+            var package = changed ? SaveDocumentForEditor() : _zip.UnchangedForEditor();
+            if (reusable is not null && headingEdits.Count == 0 && _listEdits.Count == 0 &&
+                (!changed || _changes.Count == 1) && reusable.Any(item => item.HasValue))
+                captureReuse!(new ParagraphReuse(_documentPath, reusable));
+            return package;
         }
 
         private static bool RemoveUntil(ref XElement? next, XElement? boundary)
@@ -760,7 +853,8 @@ internal static partial class WordEditingPackage
             return changed;
         }
 
-        private static void ValidateEdits(WordParagraphProjection[] paragraphs, WordParagraphProjection[] original, bool[] restrictedGaps)
+        private Dictionary<(string Kind, int Id), XElement>? ValidateEdits(WordParagraphProjection[] paragraphs,
+            WordParagraphProjection[] original, bool[] restrictedGaps)
         {
             if (paragraphs is null || paragraphs.Length > MaxParagraphs)
                 throw new InvalidDataException("The edit exceeds the browser's paragraph limit.");
@@ -785,6 +879,8 @@ internal static partial class WordEditingPackage
                     paragraph.Align is not ("left" or "center" or "right" or "justify"))
                     throw new InvalidDataException("Choose a supported paragraph style and alignment.");
                 ValidateLineSpacing(paragraph);
+                if (paragraph.Settings is { } settings && (settings.BeforeTwips is < 0 || settings.AfterTwips is < 0))
+                    throw new InvalidDataException("Paragraph spacing before and after must be zero or more.");
                 foreach (var run in paragraph.Runs)
                 {
                     if (run?.Text is null)
@@ -805,9 +901,13 @@ internal static partial class WordEditingPackage
                 {
                     if (paragraph.ReadOnly || !canInsert || paragraph.Runs.Any(run => run.SourceRun is not null))
                         throw new InvalidDataException("Insert new paragraphs outside read-only Word content.");
+                    if (paragraph.SplitFrom is int splitFrom && ((uint)splitFrom >= (uint)original.Length ||
+                        original[splitFrom].ReadOnly || regions[splitFrom] != region))
+                        throw new InvalidDataException("Split an editable paragraph in its original section.");
                     continue;
                 }
-                if ((uint)source >= (uint)original.Length || !used.Add(source) || regions[source] != region)
+                if ((uint)source >= (uint)original.Length || !used.Add(source) || regions[source] != region ||
+                    paragraph.SplitFrom is not null)
                     throw new InvalidDataException("Keep original paragraphs in their sections and use each source once.");
 
                 var before = original[source];
@@ -818,6 +918,7 @@ internal static partial class WordEditingPackage
                      (paragraph.LineSpacing ?? before.LineSpacing) != before.LineSpacing ||
                      (paragraph.LineRule ?? before.LineRule) != before.LineRule ||
                      (paragraph.LineTwips ?? before.LineTwips) != before.LineTwips ||
+                     (paragraph.Settings ?? before.Settings) != before.Settings ||
                      before.Runs.Length != paragraph.Runs.Length ||
                      !paragraph.Runs.Select((run, index) => run with { Highlight = run.Highlight ?? before.Runs[index].Highlight })
                          .SequenceEqual(before.Runs)))
@@ -830,9 +931,12 @@ internal static partial class WordEditingPackage
             }
             if (region != regionCount)
                 throw new InvalidDataException("Keep all read-only Word content in its original order.");
+            return _noteReferenceCount != 0 || paragraphs.Any(p => p.NoteAnchors is { Length: > 0 })
+                ? ValidateNoteAnchors(paragraphs, original, regions) : null;
         }
 
-        private bool EditParagraph(XElement element, WordParagraphProjection paragraph, WordParagraphProjection? before)
+        private bool EditParagraph(XElement element, WordParagraphProjection paragraph, WordParagraphProjection? before,
+            BookmarkRange? bookmark, Dictionary<(string Kind, int Id), XElement>? noteRuns)
         {
             var changed = false;
             var properties = element.Element(W("pPr"));
@@ -840,29 +944,18 @@ internal static partial class WordEditingPackage
             {
                 properties ??= AddParagraphProperties(element);
                 properties.Element(W("pStyle"))?.Remove();
+                if (ReadOutlineLevel(properties) is not null)
+                    properties.Element(W("outlineLvl"))?.Remove();
                 if (paragraph.Style != DefaultStyleKind || _defaultStyleId is null && _idsByStyle.ContainsKey("normal"))
                     properties.AddFirst(ValueElement("pStyle", EnsureStyle(paragraph.Style)));
                 changed = true;
             }
 
-            var styleId = AttributeValue(properties?.Element(W("pStyle"))) ?? _defaultStyleId;
+            var styleId = ParagraphStyleId(properties);
             if (paragraph.Align != (changed || before is null ? ReadAlignment(properties, styleId) : before.Align))
             {
                 properties ??= AddParagraphProperties(element);
-                var alignment = ValueElement("jc", paragraph.Align switch
-                {
-                    "justify" => "both",
-                    "left" when _word.NamespaceName == Strict => "start",
-                    "right" when _word.NamespaceName == Strict => "end",
-                    _ => paragraph.Align
-                });
-                if (properties.Element(W("jc")) is { } previous)
-                    previous.ReplaceWith(alignment);
-                else if (properties.Elements().FirstOrDefault(property => property.Name.Namespace == _word &&
-                    property.Name.LocalName is "textDirection" or "textAlignment" or "textboxTightWrap" or "outlineLvl" or "rPr") is { } later)
-                    later.AddBeforeSelf(alignment);
-                else
-                    properties.Add(alignment);
+                GetOrAddLayoutProperty(properties, "jc").ReplaceWith(ValueElement("jc", NativeAlignment(paragraph.Align)));
                 changed = true;
             }
 
@@ -873,13 +966,22 @@ internal static partial class WordEditingPackage
                 changed = true;
             }
 
+            properties = element.Element(W("pPr"));
+            if (paragraph.Settings is { } settings)
+                changed |= EditParagraphSettings(element, properties, settings);
+            properties = element.Element(W("pPr"));
+
             if (paragraph.LineRule == "inherit")
             {
+                if (before?.SettingLocks.HasFlag(WordParagraphSettingLocks.Line) == true)
+                    throw new InvalidDataException("Keep the imported line spacing unchanged.");
                 changed |= ClearLineSpacing(properties);
             }
             else if (paragraph.LineRule is { } rule && paragraph.LineTwips is int twips &&
                 (rule != before?.LineRule || twips != before?.LineTwips))
             {
+                if (before?.SettingLocks.HasFlag(WordParagraphSettingLocks.Line) == true)
+                    throw new InvalidDataException("Keep the imported line spacing unchanged.");
                 WriteLineSpacing(properties ?? AddParagraphProperties(element), twips, rule);
                 changed = true;
             }
@@ -888,6 +990,8 @@ internal static partial class WordEditingPackage
                 var line = (int)ToLineSpacingUnits(multiple);
                 if (line / LineSpacingUnitsPerLine != before?.LineSpacing)
                 {
+                    if (before?.SettingLocks.HasFlag(WordParagraphSettingLocks.Line) == true)
+                        throw new InvalidDataException("Keep the imported line spacing unchanged.");
                     WriteLineSpacing(properties ?? AddParagraphProperties(element), line, "auto");
                     changed = true;
                 }
@@ -899,7 +1003,22 @@ internal static partial class WordEditingPackage
                 Color = run.Color?.ToLowerInvariant(),
                 Highlight = run.Highlight ?? (run.SourceRun is int source ? before?.Runs[source].Highlight : null)
             }).Where(run => run.Text.Length != 0).ToArray();
-            return EditRuns(element, before?.Runs ?? [], afterRuns) || changed;
+            if (bookmark is not null && before?.Runs is { Length: > 0 } originalRuns &&
+                originalRuns.All(run => run.Text.Length == 0))
+            {
+                var template = originalRuns[0];
+                for (var index = 0; index < afterRuns.Length; index++)
+                {
+                    var run = afterRuns[index];
+                    if (run.SourceRun is null)
+                        afterRuns[index] = run == new WordRunProjection(run.Text) ? template with { Text = run.Text }
+                            : run with { SourceRun = template.SourceRun };
+                }
+            }
+            var beforeRuns = before?.Runs ?? [];
+            return (before?.NoteAnchors is not null || paragraph.NoteAnchors is { Length: > 0 }
+                ? EditRunsWithNoteAnchors(element, beforeRuns, afterRuns, before?.NoteAnchors, paragraph.NoteAnchors, noteRuns!)
+                : EditRuns(element, beforeRuns, afterRuns, bookmark)) || changed;
         }
 
         private static IEnumerable<WordRunProjection> MergeRuns(WordRunProjection[] runs, bool ignoreSource)
@@ -949,6 +1068,14 @@ internal static partial class WordEditingPackage
         private XElement TextElement(string text) => new(W("t"), new XAttribute(XNamespace.Xml + "space", "preserve"), text);
 
         private XElement ValueElement(string element, string value) => new(W(element), new XAttribute(W("val"), value));
+
+        private string NativeAlignment(string align) => align switch
+        {
+            "justify" => "both",
+            "left" when _word.NamespaceName == Strict => "start",
+            "right" when _word.NamespaceName == Strict => "end",
+            _ => align
+        };
 
         private string EnsureStyle(string kind)
         {
@@ -1013,10 +1140,8 @@ internal static partial class WordEditingPackage
         {
             var slash = _documentPath.LastIndexOf('/');
             var directory = _documentPath[..(slash + 1)];
-            var relationshipsPath = directory + "_rels/" + _documentPath[(slash + 1)..] + ".rels";
-            var relationships = _zip.Contains(relationshipsPath)
-                ? PackageOperation(() => ReadXml(relationshipsPath, Relationships + "Relationships"), _packageError)
-                : new XDocument(new XElement(Relationships + "Relationships"));
+            var relationshipsPath = MainRelationshipsPath;
+            var relationships = MainRelationships;
             var partNames = _types.Root!.Elements(ContentTypes + "Override").Select(type => (string?)type.Attribute("PartName"))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             var target = "styles.xml";

@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 using CellBridge.Client;
@@ -8,13 +10,32 @@ using DocumentFormat.OpenXml.Packaging;
 namespace CellBridge.Editors.AspNetCore;
 
 internal sealed record BrowserWorkbookChartAnchor(int Row, int Column, double X, double Y);
-internal sealed record BrowserWorkbookChartSeries(string Name, double?[] Values, string? Color, bool Dashed, bool Markers);
+internal sealed record BrowserWorkbookChartSeries(string Name, double?[] Values, string? Color, bool Dashed, bool Markers,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DataFormat = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public BrowserWorkbookChartValueLabels? ValueLabels { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public BrowserChartSource? Source { get; init; }
+    internal string? SchemeAccent { get; init; }
+}
+
+internal sealed record BrowserWorkbookChartValueLabels(string Position,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Format,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int[]? ExcludedPoints);
+
 internal sealed record BrowserWorkbookChart(BrowserWorkbookChartAnchor Start, BrowserWorkbookChartAnchor End,
     string Kind, string? Title, string[] Labels, BrowserWorkbookChartSeries[] Series, bool Legend,
     bool ReverseCategories, string? Format, double? Minimum, double? Maximum, double? MajorUnit,
     string? Background, string? Border, string? Gridline, string? TextColor)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Id { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public BrowserChartSource? CategorySource { get; init; }
     public bool UsesSavedData { get; init; } = true;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool CategoriesBetweenTicks { get; init; }
     internal BrowserWorkbookChartSources? Sources { get; init; }
     internal BrowserWorkbookChart? Saved { get; init; }
 }
@@ -37,9 +58,11 @@ internal static partial class BrowserWorkbookCharts
     internal const int MaxSeries = 6;
     internal const int MaxPoints = 128;
     internal const int MaxLabel = 120;
+    internal const int MaxProjectedPoints = 4096;
     internal const int MaxDrawingPartBytes = 256 * 1024;
-    private const int MaxDistinctChartParts = 64;
+    internal const int MaxDistinctChartParts = 64;
     private const double EmuPerPixel = 9525;
+    private static readonly BrowserWorkbookChartAnchor NoAnchor = new(0, 0, 0, 0);
 
     internal static BrowserSheet[] Refresh(BrowserSheet[] sheets)
     {
@@ -191,17 +214,26 @@ internal static partial class BrowserWorkbookCharts
             if (package.TypedWorkbook() is not { } book)
                 return result;
 
-            var chartParts = new Dictionary<string, BrowserWorkbookChart?>(StringComparer.OrdinalIgnoreCase);
+            var chartParts = new Dictionary<string, (BrowserWorkbookChart? Chart, bool Editable)>(StringComparer.OrdinalIgnoreCase);
             var remainingCharts = MaxCharts;
-            var remainingPoints = 4096;
-            foreach (var sheet in package.VisibleWorksheets(128))
+            var remainingPoints = MaxProjectedPoints;
+            var visible = package.VisibleWorksheets(128);
+            var names = visible.ToDictionary(sheet => sheet.Name, sheet => sheet.Name, StringComparer.OrdinalIgnoreCase);
+            var allowEdit = !package.BlocksPlainEdits();
+            foreach (var sheet in visible)
             {
                 if (package.TypedWorksheet(book, sheet.SheetId) is not { } worksheet || worksheet.DrawingsPart is null ||
-                    ReadRoot(worksheet, S + "worksheet")?.Element(S + "drawing") is not { } drawingRef ||
+                    ReadRoot(worksheet, S + "worksheet") is not { } sheetRoot ||
+                    sheetRoot.Element(S + "drawing") is not { } drawingRef ||
                     Related<DrawingsPart>(worksheet, drawingRef) is not { } drawing ||
                     ReadRoot(drawing, Xdr + "wsDr", MaxDrawingPartBytes) is not { } drawingRoot)
                     continue;
 
+                var editableDrawing = allowEdit && sheetRoot.Element(S + "sheetProtection") is null &&
+                    sheetRoot.Element(S + "protectedRanges") is null &&
+                    sheetRoot.Descendants(S + "drawing").Take(2).Count() == 1 &&
+                    UniqueRelated<DrawingsPart>(worksheet, drawingRef) == drawing &&
+                    !drawingRoot.Elements().Skip(MaxAnchorsPerDrawing).Any();
                 var charts = new List<BrowserWorkbookChart>();
                 foreach (var anchor in drawingRoot.Elements(Xdr + "twoCellAnchor").Take(MaxAnchorsPerDrawing))
                 {
@@ -215,21 +247,25 @@ internal static partial class BrowserWorkbookCharts
                         continue;
 
                     var path = PartPath(part);
-                    if (!chartParts.TryGetValue(path, out var chart))
+                    if (!chartParts.TryGetValue(path, out var cached))
                     {
                         if (chartParts.Count >= MaxDistinctChartParts)
                             continue;
-                        chart = ReadRoot(part, C + "chartSpace", MaxDrawingPartBytes) is { } root
-                            ? ReadChart(root, start, end, package.Date1904) : null;
-                        chartParts.Add(path, chart);
+                        var root = ReadRoot(part, C + "chartSpace", MaxDrawingPartBytes);
+                        cached = root is null ? default :
+                            (ReadChart(root, start, end, package.Date1904), EditableChartBody(root) is not null);
+                        chartParts.Add(path, cached);
                     }
-                    if (chart is null)
+                    if (cached.Chart is not { } chart)
                         continue;
 
                     var points = chart.Labels.Length * chart.Series.Length;
                     if (points > remainingPoints)
                         continue;
-                    charts.Add(chart with { Start = start, End = end });
+                    var positioned = chart with { Start = start, End = end };
+                    var id = editableDrawing && cached.Editable
+                        ? BrowserWorkbookVisuals.EditableChartId(drawing, drawingRoot, anchor, reference, part) : null;
+                    charts.Add(id is null ? positioned : AddEditableSources(positioned, id, sheet.Name, names));
                     remainingPoints -= points;
                     if (--remainingCharts == 0)
                         break;
@@ -261,6 +297,53 @@ internal static partial class BrowserWorkbookCharts
         return result;
     }
 
+    private static BrowserWorkbookChart AddEditableSources(BrowserWorkbookChart chart, string id, string owner,
+        IReadOnlyDictionary<string, string> sheetNames)
+    {
+        var series = (BrowserWorkbookChartSeries[])chart.Series.Clone();
+        var sources = chart.Sources!.Series;
+        var categories = Source(sources[0].Categories);
+        for (var index = 0; index < series.Length; index++)
+        {
+            if (categories != Source(sources[index].Categories))
+                categories = null;
+            series[index] = series[index] with { Source = Source(sources[index].Values) };
+        }
+        return chart with { Id = id, CategorySource = categories, Series = series };
+
+        BrowserChartSource? Source(BrowserWorkbookChartReference? reference) =>
+            reference is { Range: { } range } && sheetNames.TryGetValue(reference.Sheet ?? owner, out var sheet)
+                ? new(sheet, range.ToString()) : null;
+    }
+
+    internal static XElement? EditableChartBody(XElement root)
+    {
+        if (root.Element(C + "pivotSource") is not null || root.Element(C + "externalData") is not null ||
+            root.Elements(C + "protection").Elements().Any(flag => (string?)flag.Attribute("val") is not ("0" or "false")) ||
+            root.Descendants(AlternateContent).Any(element => !element.Ancestors(C + "ext").Any()) ||
+            OnlyChild(root, C + "chart") is not { } chart || OnlyChild(chart, C + "plotArea") is not { } plot ||
+            chart.Elements(C + "legend").Skip(1).Any() || chart.Elements(C + "autoTitleDeleted").Skip(1).Any() ||
+            SupportedBody(plot) is not { } body)
+            return null;
+
+        var titles = chart.Elements(C + "title").Take(2).ToArray();
+        if (titles.Length > 1 || titles is [var title] &&
+            (OnlyChild(title, C + "tx")?.Elements().Take(2).ToArray() is not [var text] ||
+                text.Name != C + "rich" && text.Name != C + "strLit"))
+            return null;
+
+        var series = body.Elements(C + "ser").Take(MaxSeries + 1).ToArray();
+        if (series.Length is 0 or > MaxSeries)
+            return null;
+        var ids = new HashSet<uint>();
+        var orders = new HashSet<uint>();
+        foreach (var item in series)
+            if (!AxisId(OnlyChild(item, C + "idx"), out var idx) || !ids.Add(idx) ||
+                !AxisId(OnlyChild(item, C + "order"), out var order) || !orders.Add(order))
+                return null;
+        return body;
+    }
+
     private static string PartPath(OpenXmlPart part) => part.Uri.OriginalString.TrimStart('/');
 
     private static T? Related<T>(OpenXmlPartContainer source, XElement reference) where T : OpenXmlPart =>
@@ -278,19 +361,32 @@ internal static partial class BrowserWorkbookCharts
         return new(row, column, x / EmuPerPixel, y / EmuPerPixel);
     }
 
-    private static BrowserWorkbookChart? ReadChart(XElement root, BrowserWorkbookChartAnchor start,
-        BrowserWorkbookChartAnchor end, bool date1904)
+    internal static BrowserWorkbookChart? ReadSlideCache(XElement root)
     {
-        var chart = root.Element(C + "chart");
-        var plot = chart?.Element(C + "plotArea");
-        if (plot is null || SupportedBody(plot) is not { } body)
+        if (root.Name != C + "chartSpace" || root.Element(C + "pivotSource") is not null ||
+            root.Descendants(AlternateContent).Any(element => !element.Ancestors(C + "ext").Any()))
             return null;
 
-        var kind = body.Name.LocalName switch
+        return ReadChart(root, NoAnchor, NoAnchor, Val(root, "date1904") is "1" or "true", slideCache: true);
+    }
+
+    private static BrowserWorkbookChart? ReadChart(XElement root, BrowserWorkbookChartAnchor start,
+        BrowserWorkbookChartAnchor end, bool date1904, bool slideCache = false)
+    {
+        var chart = slideCache ? OnlyChild(root, C + "chart") : root.Element(C + "chart");
+        var plot = slideCache ? OnlyChild(chart, C + "plotArea") : chart?.Element(C + "plotArea");
+        if (plot is null)
+            return null;
+
+        var bodies = slideCache ? SupportedSlideBodies(plot) : SupportedBody(plot) is { } body ? [body] : null;
+        if (bodies is null)
+            return null;
+
+        var kind = bodies[0].Name.LocalName switch
         {
             "lineChart" => "line",
             "pieChart" => "pie",
-            _ => Val(body, "barDir") == "col" ? "column" : "bar"
+            _ => Val(bodies[0], "barDir") == "col" ? "column" : "bar"
         };
         var valueAxis = plot.Element(C + "valAx");
         var scale = valueAxis?.Element(C + "scaling");
@@ -298,19 +394,27 @@ internal static partial class BrowserWorkbookCharts
         var categoryAxis = plot.Element(C + "dateAx") ?? plot.Element(C + "catAx");
         var categoryFormat = Format(categoryAxis);
         var series = new List<BrowserWorkbookChartSeries>();
-        var sources = new List<BrowserWorkbookChartSeriesSources>();
+        var sources = slideCache ? null : new List<BrowserWorkbookChartSeriesSources>();
         string[]? labels = null;
+        string?[]? sharedCategories = null;
         var count = 0;
-        foreach (var item in body.Elements(C + "ser").Take(MaxSeries + 1))
+        foreach (var item in bodies.SelectMany(item => item.Elements(C + "ser")).Take(MaxSeries + 1))
         {
             var valueSource = item.Element(C + "val");
             if (series.Count == MaxSeries || ReadPoints(valueSource, allowText: false) is not { } values)
                 return null;
 
             var categorySource = item.Element(C + "cat");
-            var categories = ReadPoints(categorySource, allowText: true);
+            var categories = ReadPoints(categorySource, allowText: true, allowSingleLevel: slideCache);
             if (categories is null && categorySource is not null)
                 return null;
+            if (bodies.Length > 1)
+            {
+                if (categories is null || categories.Length != values.Length ||
+                    sharedCategories is not null && !sharedCategories.SequenceEqual(categories))
+                    return null;
+                sharedCategories ??= categories;
+            }
             if (categories is not null)
             {
                 var formatted = categories.Select(point => Category(point, categoryFormat, date1904)).ToArray();
@@ -325,11 +429,18 @@ internal static partial class BrowserWorkbookCharts
             var shape = item.Element(C + "spPr");
             var line = shape?.Element(A + "ln");
             var symbol = Val(item.Element(C + "marker"), "symbol");
-            var markers = symbol is null ? Val(body, "marker") is "1" or "true" : symbol != "none";
+            var markers = symbol is null ? Val(item.Parent, "marker") is "1" or "true" : symbol != "none";
+            var dataFormat = ReadDataFormat(valueSource);
+            var paint = kind == "line" ? line : shape;
             series.Add(new(name ?? $"Series {series.Count + 1}", Array.ConvertAll(values, Number),
-                Fill(kind == "line" ? line : shape),
-                (string?)line?.Element(A + "prstDash")?.Attribute("val") is { } dash && dash != "solid", markers));
-            sources.Add(new(ReadReference(valueSource, allowText: false), ReadReference(categorySource, allowText: true),
+                Fill(paint),
+                (string?)line?.Element(A + "prstDash")?.Attribute("val") is { } dash && dash != "solid", markers,
+                dataFormat)
+            {
+                ValueLabels = ReadValueLabels(item, kind, values.Length, dataFormat),
+                SchemeAccent = slideCache && root.Element(C + "clrMapOvr") is null ? ReadSchemeAccent(paint) : null
+            });
+            sources?.Add(new(ReadReference(valueSource, allowText: false), ReadReference(categorySource, allowText: true),
                 categories?.Length ?? 0, directName is null ? ReadReference(text, allowText: true) : null, name is not null));
             count = Math.Max(count, values.Length);
         }
@@ -349,7 +460,8 @@ internal static partial class BrowserWorkbookCharts
             Fill(border), Fill(border?.Element(A + "ln")),
             Fill(valueAxis?.Element(C + "majorGridlines")?.Element(C + "spPr")?.Element(A + "ln")), Fill(axisText))
         {
-            Sources = new(sources.ToArray(), ReadReference(title, allowText: true), categoryFormat)
+            CategoriesBetweenTicks = kind == "line" && Val(valueAxis, "crossBetween") == "between",
+            Sources = sources is null ? null : new(sources.ToArray(), ReadReference(title, allowText: true), categoryFormat)
         };
     }
 
@@ -360,23 +472,78 @@ internal static partial class BrowserWorkbookCharts
 
     private static XElement? SupportedBody(XElement plot)
     {
-        var types = plot.Elements().Where(item => item.Name.Namespace == C &&
-            item.Name.LocalName.EndsWith("Chart", StringComparison.Ordinal)).Take(2).ToArray();
-        if (types is not [{ } body])
+        if (ChartBodies(plot).Take(2).ToArray() is not [var body] || !SupportedValueScale(plot))
             return null;
-        var scale = plot.Element(C + "valAx")?.Element(C + "scaling");
-        if (scale?.Element(C + "logBase") is not null || Val(scale, "orientation") == "maxMin")
-            return null;
-        return body.Name.LocalName switch
-        {
-            "lineChart" when Val(body, "grouping") is null or "standard" => body,
-            "barChart" when Val(body, "barDir") is "bar" or "col" && Val(body, "grouping") is null or "clustered" => body,
-            "pieChart" when body.Elements(C + "ser").Take(2).Count() == 1 => body,
-            _ => null
-        };
+        return IsSupportedBody(body) ? body : null;
     }
 
-    private static BrowserWorkbookChartReference? ReadReference(XElement? source, bool allowText)
+    private static IEnumerable<XElement> ChartBodies(XElement plot) =>
+        plot.Elements().Where(item => item.Name.Namespace == C &&
+            item.Name.LocalName.EndsWith("Chart", StringComparison.Ordinal));
+
+    private static bool SupportedValueScale(XElement plot)
+    {
+        var scale = plot.Element(C + "valAx")?.Element(C + "scaling");
+        return scale?.Element(C + "logBase") is null && Val(scale, "orientation") != "maxMin";
+    }
+
+    private static bool IsSupportedBody(XElement body) =>
+        body.Name.LocalName switch
+        {
+            "lineChart" => Val(body, "grouping") is null or "standard",
+            "barChart" => Val(body, "barDir") is "bar" or "col" && Val(body, "grouping") is null or "clustered",
+            "pieChart" => body.Elements(C + "ser").Take(2).Count() == 1,
+            _ => false
+        };
+
+    private static XElement[]? SupportedSlideBodies(XElement plot)
+    {
+        var bodies = ChartBodies(plot).Take(MaxSeries + 1).ToArray();
+        if (bodies.Length is 0 or > MaxSeries || !SupportedValueScale(plot) ||
+            bodies.Any(body => !IsSupportedBody(body) || !body.Elements(C + "ser").Any()) ||
+            bodies.Length > 1 && bodies.Any(body => body.Name != C + "lineChart"))
+            return null;
+
+        var axes = plot.Elements().Where(item => item.Name.Namespace == C &&
+            item.Name.LocalName.EndsWith("Ax", StringComparison.Ordinal)).Take(3).ToArray();
+        if (bodies[0].Name == C + "pieChart")
+            return axes.Length == 0 && !bodies[0].Elements(C + "axId").Any() ? bodies : null;
+
+        if (axes.Length != 2 || OnlyChild(plot, C + "valAx") is not { } value ||
+            (OnlyChild(plot, C + "dateAx") ?? OnlyChild(plot, C + "catAx")) is not { } category ||
+            !AxisId(OnlyChild(value, C + "axId"), out var valueId) ||
+            !AxisId(OnlyChild(category, C + "axId"), out var categoryId) || valueId == categoryId ||
+            !AxisId(OnlyChild(value, C + "crossAx"), out var valueCross) || valueCross != categoryId ||
+            !AxisId(OnlyChild(category, C + "crossAx"), out var categoryCross) || categoryCross != valueId)
+            return null;
+
+        uint? extraAxis = null;
+        foreach (var body in bodies)
+        {
+            var references = body.Elements(C + "axId").Take(4).ToArray();
+            if (references.Length is < 2 or > 3 || !AxisId(references[0], out var first) ||
+                !AxisId(references[1], out var second) ||
+                !((first == categoryId && second == valueId) || (first == valueId && second == categoryId)))
+                return null;
+
+            // Some PowerPoint charts have a trailing axis ID with no corresponding axis definition.
+            if (references.Length == 3)
+            {
+                if (!AxisId(references[2], out var extra) || extra == first || extra == second ||
+                    body != bodies[0] && extraAxis != extra)
+                    return null;
+                extraAxis = extra;
+            }
+            else if (extraAxis.HasValue)
+                return null;
+        }
+        return bodies;
+    }
+
+    private static bool AxisId(XElement? element, out uint id) =>
+        uint.TryParse((string?)element?.Attribute("val"), NumberStyles.None, CultureInfo.InvariantCulture, out id);
+
+    internal static BrowserWorkbookChartReference? ReadReference(XElement? source, bool allowText)
     {
         var numeric = source?.Element(C + "numRef");
         var reference = numeric ?? (allowText ? source?.Element(C + "strRef") : null);
@@ -423,19 +590,83 @@ internal static partial class BrowserWorkbookCharts
         return unsupported;
     }
 
-    private static int PointCount(CellRange range) =>
+    internal static int PointCount(CellRange range) =>
         (range.End.Row - range.Start.Row + 1) * (range.End.Column - range.Start.Column + 1);
 
-    private static string?[]? ReadPoints(XElement? source, bool allowText)
+    private static XElement? NumericCache(XElement? source) =>
+        source?.Element(C + "numRef")?.Element(C + "numCache") ?? source?.Element(C + "numLit");
+
+    private static string? ReadDataFormat(XElement? source) =>
+        OnlyChild(NumericCache(source), C + "formatCode") is { HasElements: false } format &&
+        IsSimpleFormat(format.Value) ? format.Value : null;
+
+    private static BrowserWorkbookChartValueLabels? ReadValueLabels(XElement item, string kind, int pointCount,
+        string? dataFormat)
     {
-        var cache = source?.Element(C + "numRef")?.Element(C + "numCache") ?? source?.Element(C + "numLit");
+        if (kind is not ("line" or "column"))
+            return null;
+
+        XName labelsName = C + "dLbls";
+        var series = item.Element(labelsName);
+        var body = item.Parent?.Element(labelsName);
+        var showValue = Setting("showVal");
+        if (!Enabled(showValue) || Enabled(Setting("delete")) ||
+            new[] { "showLegendKey", "showCatName", "showSerName", "showPercent", "showBubbleSize" }
+                .Any(name => Enabled(Setting(name))) ||
+            series?.Element(C + "extLst") is not null || body?.Element(C + "extLst") is not null)
+            return null;
+
+        var position = (string?)Setting("dLblPos")?.Attribute("val") ?? (kind == "line" ? "t" : "outEnd");
+        if (kind == "line" ? position is not ("b" or "t") : position != "outEnd")
+            return null;
+
+        var numFmt = Setting("numFmt");
+        var format = (string?)numFmt?.Attribute("formatCode");
+        if ((string?)numFmt?.Attribute("sourceLinked") is "1" or "true")
+            format = dataFormat ?? format;
+        if (format is not (null or "General") && !IsSimpleFormat(format))
+            return null;
+
+        // Point-specific labels may be deleted, contain custom text or use different formatting.
+        var excluded = new SortedSet<int>();
+        foreach (var point in (series?.Elements(C + "dLbl") ?? []).Concat(body?.Elements(C + "dLbl") ?? []))
+            if (Index(Val(point, "idx"), out var index) && index < pointCount)
+                excluded.Add(index);
+
+        return new(position, format, excluded.Count == 0 ? null : excluded.ToArray());
+
+        XElement? Setting(string name) => series?.Element(C + name) ?? body?.Element(C + name);
+        static bool Enabled(XElement? element) => element is not null &&
+            (string?)element.Attribute("val") is null or "1" or "true";
+    }
+
+    private static bool IsSimpleFormat(string code) =>
+        code.Length is > 0 and <= 20 && SimpleChartFormat().IsMatch(code);
+
+    // Keep this subset aligned with simpleFormat in workbook-charts.js.
+    [GeneratedRegex("""\A0(?:\.0{1,4})?(?:%|"[^"]{1,12}")?\z""")]
+    private static partial Regex SimpleChartFormat();
+
+    internal static string?[]? ReadPoints(XElement? source, bool allowText, bool allowSingleLevel = false)
+    {
+        var cache = NumericCache(source);
         if (cache is null && allowText)
             cache = source?.Element(C + "strRef")?.Element(C + "strCache") ?? source?.Element(C + "strLit");
+        var multiLevel = allowSingleLevel && source?.Element(C + "multiLvlStrRef") is not null;
+        if (multiLevel)
+        {
+            if (source!.Elements().Take(2).ToArray() is not [var reference] ||
+                OnlyChild(reference, C + "multiLvlStrCache") is not { } saved ||
+                OnlyChild(saved, C + "ptCount") is null || OnlyChild(saved, C + "lvl") is null)
+                return null;
+            cache = saved;
+        }
         if (!Index(Val(cache, "ptCount"), out var count) || count is 0 or > MaxPoints)
             return null;
 
         var result = new string?[count];
-        foreach (var point in cache!.Elements(C + "pt"))
+        var points = multiLevel ? cache!.Element(C + "lvl")! : cache!;
+        foreach (var point in points.Elements(C + "pt"))
         {
             if (!Index((string?)point.Attribute("idx"), out var index) || index >= count || result[index] is not null ||
                 point.Element(C + "v") is not { HasElements: false } value)
@@ -469,12 +700,19 @@ internal static partial class BrowserWorkbookCharts
         (string?)shape?.Element(A + "solidFill")?.Element(A + "srgbClr")?.Attribute("val") is { Length: 6 } rgb &&
         rgb.All(Uri.IsHexDigit) ? "#" + rgb : null;
 
+    private static string? ReadSchemeAccent(XElement? shape) =>
+        shape?.Element(A + "solidFill")?.Elements().Take(2).ToArray() is [var color] &&
+        color.Name == A + "schemeClr" && !color.HasElements &&
+        (string?)color.Attribute("val") is { } accent &&
+        accent is "accent1" or "accent2" or "accent3" or "accent4" or "accent5" or "accent6"
+            ? accent : null;
+
     private static string? Label(string? value) => value is { Length: > 0 and <= MaxLabel } ? value : null;
     private static string? Val(XElement? source, string name) => (string?)source?.Element(C + name)?.Attribute("val");
     private static string? Format(XElement? axis) => Label((string?)axis?.Element(C + "numFmt")?.Attribute("formatCode"));
     private static bool Index(string? value, out int index) =>
         int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out index);
-    private static double? Number(string? value) =>
+    internal static double? Number(string? value) =>
         double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) &&
         double.IsFinite(number) && Math.Abs(number) <= 1e100 ? number : null;
 }

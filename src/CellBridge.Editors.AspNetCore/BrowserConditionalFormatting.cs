@@ -17,11 +17,19 @@ internal sealed record BrowserConditionalFormat(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Italic = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserConditionalDataBar? DataBar = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserConditionalComparison? Comparison = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserConditionalColorScale? ColorScale = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserConditionalColorScale? ColorScale = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Editable = false);
 
-internal sealed record BrowserConditionalDataBar(string Color, int MinLength, int MaxLength);
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+internal sealed record BrowserConditionalEdit(uint Id, uint? Priority = null, bool? StopIfTrue = null,
+    string? Text = null, BrowserConditionalComparison? Comparison = null,
+    string? Color = null, string? Fill = null, bool? Bold = null, bool? Italic = null,
+    BrowserConditionalColorScale? ColorScale = null, BrowserConditionalDataBar? DataBar = null);
 
-internal sealed record BrowserConditionalComparison(string Operator, double First,
+internal sealed record BrowserConditionalDataBar(string Color,
+    [property: JsonRequired] int MinLength, [property: JsonRequired] int MaxLength);
+
+internal sealed record BrowserConditionalComparison(string Operator, [property: JsonRequired] double First,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? Second = null);
 
 internal sealed record BrowserConditionalColorScale(BrowserConditionalColorStop Minimum, BrowserConditionalColorStop Maximum,
@@ -36,6 +44,7 @@ internal static partial class BrowserConditionalFormatting
     internal const int MaxDifferentialFormats = 256;
     internal const int MaxDataBarCells = 4096;
     internal const int MaxColorScaleCells = 4096;
+    internal const int MaxTextFormulaLength = 512;
 
     [GeneratedRegex("""\A\s*=?\s*(?<cell>\$?[A-Za-z]{1,3}\$?[0-9]{1,7})\s*=\s*"(?<text>(?:[^"]|"")+)"\s*\z""",
         RegexOptions.NonBacktracking)]
@@ -47,8 +56,9 @@ internal static partial class BrowserConditionalFormatting
     internal static BrowserConditionalFormat[]? Read(ExcelPackage workbook, uint sheetId, CellRange grid,
         BrowserWorkbookFormats formats)
     {
-        var groups = workbook.LoadedWorksheetRoot(sheetId)?.Elements(S + "conditionalFormatting")
-            .Take(MaxRules + 1).ToArray();
+        if (workbook.LoadedWorksheetRoot(sheetId) is not { } sheet)
+            return null;
+        var groups = sheet.Elements(S + "conditionalFormatting").Take(MaxRules + 1).ToArray();
         if (groups is not { Length: > 0 and <= MaxRules })
             return null;
         var source = groups.SelectMany(group => group.Elements(S + "cfRule")).Take(MaxRules + 1).ToArray();
@@ -57,6 +67,9 @@ internal static partial class BrowserConditionalFormatting
 
         var dxfs = workbook.StylesRoot?.Element(S + "dxfs")?.Elements(S + "dxf")
             .Take(MaxDifferentialFormats).ToArray() ?? [];
+        var canEdit = sheet.Element(S + "sheetProtection") is null && sheet.Element(S + "protectedRanges") is null &&
+            !workbook.BlocksPlainEdits();
+        var priorities = canEdit ? RulePriorities(sheet, source) : null;
         var rules = new List<BrowserConditionalFormat>();
         var remainingBarCells = MaxDataBarCells;
         var remainingScaleCells = MaxColorScaleCells;
@@ -72,6 +85,8 @@ internal static partial class BrowserConditionalFormatting
             var stop = (string?)rule.Attribute("stopIfTrue") is "1" or "true";
             var children = rule.Elements().Take(3).ToArray();
             var type = (string?)rule.Attribute("type");
+            var editable = priority < int.MaxValue && priorities?.GetValueOrDefault(priority) == 1 &&
+                grid.Contains(range.Start) && grid.Contains(range.End) && CanEditRule(rule);
             if (type is "dataBar" or "colorScale")
             {
                 var area = (long)(range.End.Row - range.Start.Row + 1) * (range.End.Column - range.Start.Column + 1);
@@ -80,12 +95,14 @@ internal static partial class BrowserConditionalFormatting
                 if (type == "dataBar" && area <= remainingBarCells && ReadDataBar(children[0], formats) is { } dataBar)
                 {
                     remainingBarCells -= (int)area;
-                    rules.Add(new(display, priority, stop, DataBar: dataBar));
+                    rules.Add(new(display, priority, stop, DataBar: dataBar,
+                        Editable: editable && CanEditVisualRule(rule, children[0])));
                 }
                 if (type == "colorScale" && area <= remainingScaleCells && ReadColorScale(children[0], formats) is { } scale)
                 {
                     remainingScaleCells -= (int)area;
-                    rules.Add(new(display, priority, stop, ColorScale: scale));
+                    rules.Add(new(display, priority, stop, ColorScale: scale,
+                        Editable: editable && CanEditVisualRule(rule, children[0])));
                 }
                 continue;
             }
@@ -105,9 +122,13 @@ internal static partial class BrowserConditionalFormatting
             var fill = ReadFill(dxf?.Element(S + "fill"), formats);
             var bold = FontFlag(font?.Element(S + "b"));
             var italic = FontFlag(font?.Element(S + "i"));
-            if (stop || color is not null || fill is not null || bold is not null || italic is not null)
+            editable &= (type != "expression" || rule.Attribute("operator") is null) &&
+                children.All(formula => HasOnlyAttributes(formula)) &&
+                (rule.Attribute("dxfId") is null || dxf is not null && CanEditStyle(dxf, formats));
+            if (stop || color is not null || fill is not null || bold is not null || italic is not null || editable)
             {
-                rules.Add(new(display, priority, stop, text, color, fill, bold, italic, Comparison: comparison));
+                rules.Add(new(display, priority, stop, text, color, fill, bold, italic, Comparison: comparison,
+                    Editable: editable));
             }
         }
 
@@ -122,12 +143,7 @@ internal static partial class BrowserConditionalFormatting
 
     private static BrowserConditionalComparison? ReadComparison(string? operation, string first, XElement[] formulas)
     {
-        var required = operation switch
-        {
-            "equal" or "notEqual" or "lessThan" or "lessThanOrEqual" or "greaterThan" or "greaterThanOrEqual" => 1,
-            "between" or "notBetween" => 2,
-            _ => 0
-        };
+        var required = ComparisonArity(operation);
         if (formulas.Length != required || ReadNumber(first, formula: true) is not { } threshold)
             return null;
         if (required == 1)
@@ -136,6 +152,13 @@ internal static partial class BrowserConditionalFormatting
         return ReadNumber(ReadFormula(formulas[1]), formula: true) is { } second
             ? new(operation!, threshold, second) : null;
     }
+
+    internal static int ComparisonArity(string? operation) => operation switch
+    {
+        "equal" or "notEqual" or "lessThan" or "lessThanOrEqual" or "greaterThan" or "greaterThanOrEqual" => 1,
+        "between" or "notBetween" => 2,
+        _ => 0
+    };
 
     private static double? ReadNumber(string? text, bool formula = false)
     {
@@ -153,7 +176,7 @@ internal static partial class BrowserConditionalFormatting
 
     private static string? ReadText(string? type, string? operation, string formula, CellRange range)
     {
-        if (formula.Length > 512)
+        if (formula.Length > MaxTextFormulaLength)
             return null;
         var match = type switch
         {
@@ -208,20 +231,21 @@ internal static partial class BrowserConditionalFormatting
                 return null;
             var kind = (string?)threshold.Attribute("type");
             var value = ReadNumber((string?)threshold.Attribute("val"));
-            BrowserConditionalColorStop? stop = kind switch
-            {
-                "min" when index == 0 => new(kind, rgb),
-                "max" when index == count - 1 => new(kind, rgb),
-                "num" when value is not null => new(kind, rgb, value),
-                "percentile" when index == 1 && count == 3 && value is >= 0 and <= 100 => new(kind, rgb, value),
-                _ => null
-            };
-            if (stop is null)
+            if (!ValidColorStop(kind, value, index, count))
                 return null;
-            stops[index] = stop;
+            stops[index] = new(kind!, rgb, kind is "min" or "max" ? null : value);
         }
         return new(stops[0], stops[^1], count == 3 ? stops[1] : null);
     }
+
+    internal static bool ValidColorStop(string? kind, double? value, int index, int count) => kind switch
+    {
+        "min" => index == 0,
+        "max" => index == count - 1,
+        "num" => value is { } number && double.IsFinite(number),
+        "percentile" => index == 1 && count == 3 && value is >= 0 and <= 100,
+        _ => false
+    };
 
     private static string? ReadFill(XElement? fill, BrowserWorkbookFormats formats)
     {

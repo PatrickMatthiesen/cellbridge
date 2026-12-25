@@ -112,6 +112,26 @@ public sealed class BrowserAuthoringEndpointTests
         }
     }
 
+    [Fact]
+    public async Task TableValidationExplainsHowToCorrectTheEditWithoutChangingTheFile()
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        using var owner = await fixture.SignInAsync("authoring-owner");
+        var (id, download) = await BrowserEditorFixture.CreateDocumentAsync(owner, "Tables.xlsx", "xlsx");
+        var path = $"/api/workbooks/{id:D}";
+        var initial = await owner.GetFromJsonAsync<JsonElement>(path);
+        var version = initial.GetProperty("version").GetString();
+        var bytes = await owner.GetByteArrayAsync(download);
+        var edit = new { version, edit = new { kind = "createTable", sheet = "Sheet1", range = "C22:D23", name = "my table" } };
+        using var response = await PostEditAsync(owner, path, initial, edit);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var message = (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString();
+        Assert.Contains("without spaces", message);
+        Assert.DoesNotContain("my table", message);
+        Assert.Equal(bytes, await owner.GetByteArrayAsync(download));
+        Assert.Equal(version, (await owner.GetFromJsonAsync<JsonElement>(path)).GetProperty("version").GetString());
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -144,6 +164,10 @@ public sealed class BrowserAuthoringEndpointTests
 
         using var response = await PostEditAsync(owner, path, initial, edit);
         Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var error = (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString();
+        Assert.Equal(protectWorkbook
+            ? "Open this protected, signed, or legacy shared workbook in Excel to edit it."
+            : "Open this protected worksheet in Excel to edit it.", error);
         Assert.Equal(bytes, await owner.GetByteArrayAsync(location + "?download=true"));
     }
 

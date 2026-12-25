@@ -9,7 +9,7 @@ using Drawing = DocumentFormat.OpenXml.Drawing;
 
 namespace CellBridge.WebDemo.Tests;
 
-public sealed class WorkbookFormattingTests(Xunit.Abstractions.ITestOutputHelper output)
+public sealed partial class WorkbookFormattingTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     [Fact]
     public void ReadsImportedStylesAndDateSystem()
@@ -550,9 +550,21 @@ public sealed class WorkbookFormattingTests(Xunit.Abstractions.ITestOutputHelper
         Assert.Equal(before, source.ToArray());
     }
 
+    [Fact]
+    public void FormattingTheAnchorRetainsTheMergedRange()
+    {
+        using var source = ImportedWorkbook();
+        using var saved = BrowserWorkbook.Apply(source,
+            [new("Imported", "G1", "", Format: new(Bold: true), FormatOnly: true)]);
+        Assert.True(CellAt(BrowserWorkbook.Read(saved)[0], "G1").Format?.Bold);
+        saved.Position = 0;
+        using var document = SpreadsheetDocument.Open(saved, false);
+        var merged = document.WorkbookPart!.WorksheetParts.Single().Worksheet!.Descendants<MergeCell>().Single();
+        Assert.Equal("G1:H1", merged.Reference?.Value);
+    }
+
     [Theory]
     [InlineData("D1", false)]
-    [InlineData("G1", false)]
     [InlineData("H1", false)]
     [InlineData("A1", true)]
     public void FormattingOnlyHonorsReadOnlyCells(string address, bool protect)
@@ -653,7 +665,7 @@ public sealed class WorkbookFormattingTests(Xunit.Abstractions.ITestOutputHelper
             ApplyNumberFormat = false, ApplyFont = false, ApplyFill = false, ApplyBorder = true, ApplyAlignment = true
         };
         workbook.AddNewPart<WorkbookStylesPart>().Stylesheet = new Stylesheet(
-            new NumberingFormats(new NumberingFormat { NumberFormatId = 164U, FormatCode = "0.0000" },
+            new NumberingFormats(new NumberingFormat { NumberFormatId = 164U, FormatCode = "0.0000;[Red](0.0000)" },
                 new NumberingFormat { NumberFormatId = 185U, FormatCode = "#,##0.00" }) { Count = 2U },
             new Fonts(new Font(new FontName { Val = "Calibri" }),
                 new Font(new Bold { Val = false }, new Italic(), new Underline { Val = UnderlineValues.Double },

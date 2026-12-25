@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using CellBridge.Client.Word;
 
 namespace CellBridge.Editors.AspNetCore;
@@ -13,50 +14,39 @@ internal static partial class BrowserDocumentEndpoints
         request.Headers.TryGetValue(ImageDigestHeader, out var values) &&
         values.Count == 1 && values[0] is { Length: 64 } digest ? digest : null;
 
-    private static IResult WordResponse(DocumentView view, BrowserWordView document, string? clientDigest)
+    private static IResult WordResponse(DocumentView view, BrowserWordView document, string? clientDigest, HistoryResponse history)
     {
         var imageDigest = ImageDigest(WordImageUrls(document.Layout));
         var imagesReused = imageDigest is not null && imageDigest == clientDigest;
-        return Results.Json(new
-        {
-            name = view.Name,
-            version = view.Version,
-            mergeScope = view.MergeScope,
-            presenceScope = view.PresenceScope,
-            canWrite = view.CanWrite,
-            canEdit = view.CanWrite && !document.ReadOnly && !document.TrackChanges &&
-                (document.Paragraphs.Length == 0 || document.Paragraphs.Any(p => !p.ReadOnly) ||
-                    document.Layout.Blocks.Any(HasEditableObject)),
-            canReview = view.CanWrite && !document.ReadOnly,
-            paragraphs = document.Paragraphs,
-            layout = imagesReused ? WithoutWordImageUrls(document.Layout) : document.Layout,
-            revisions = document.Revisions,
-            comments = document.Comments,
-            trackChanges = document.TrackChanges,
-            csrfToken = view.CsrfToken,
-            imageDigest,
-            imagesReused,
-        }, JsonSerializerOptions.Web);
+        var canReview = view.CanWrite && !document.ReadOnly;
+        var canEdit = canReview && !document.TrackChanges &&
+            (document.Paragraphs.Length == 0 || document.Paragraphs.Any(p => !p.ReadOnly) ||
+                document.Layout.Blocks.Any(HasEditableObject));
+        return Results.Json(new WordDocumentResponse(view.Name, view.Version, view.MergeScope, view.PresenceScope,
+            view.CanWrite, canEdit, canReview, view.CanWrite && document.CanEditPageSetup, document.Paragraphs,
+            imagesReused ? WithoutWordImageUrls(document.Layout) : document.Layout, document.Revisions, document.Comments,
+            document.TrackChanges, view.CsrfToken, imageDigest, imagesReused, history.Token, history.Reset), JsonSerializerOptions.Web);
     }
 
-    private static IResult SlidesResponse(DocumentView view, BrowserDeck deck, string? clientDigest)
+    private static IResult SlidesResponse(DocumentView view, BrowserDeck deck, string? clientDigest, HistoryResponse history)
     {
         var imageDigest = deck.Images is { } images ? ImageDigest(images) : null;
         var imagesReused = imageDigest is not null && imageDigest == clientDigest;
-        return Results.Json(new
-        {
-            name = view.Name,
-            version = view.Version,
-            mergeScope = view.MergeScope,
-            presenceScope = view.PresenceScope,
-            canWrite = view.CanWrite,
-            canEdit = view.CanWrite && !deck.ReadOnly,
-            deck = imagesReused ? deck with { Images = null } : deck,
-            csrfToken = view.CsrfToken,
-            imageDigest,
-            imagesReused,
-        }, JsonSerializerOptions.Web);
+        return Results.Json(new SlidesDocumentResponse(view.Name, view.Version, view.MergeScope, view.PresenceScope,
+            view.CanWrite, view.CanWrite && !deck.ReadOnly, imagesReused ? deck with { Images = null } : deck,
+            view.CsrfToken, imageDigest, imagesReused, history.Token, history.Reset), JsonSerializerOptions.Web);
     }
+
+    private sealed record WordDocumentResponse(string Name, string Version, string? MergeScope, string? PresenceScope,
+        bool CanWrite, bool CanEdit, bool CanReview, bool CanEditPageSetup, BrowserParagraph[] Paragraphs, WordLayout Layout,
+        BrowserRevision[] Revisions, BrowserComment[] Comments, bool TrackChanges, string CsrfToken, string? ImageDigest, bool ImagesReused,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? History,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool HistoryReset);
+
+    private sealed record SlidesDocumentResponse(string Name, string Version, string? MergeScope, string? PresenceScope,
+        bool CanWrite, bool CanEdit, BrowserDeck Deck, string CsrfToken, string? ImageDigest, bool ImagesReused,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? History,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool HistoryReset);
 
     private static string? ImageDigest(IEnumerable<string> urls)
     {

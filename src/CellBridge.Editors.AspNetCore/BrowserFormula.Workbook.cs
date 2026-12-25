@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Xml;
 using System.Xml.Linq;
 using CellBridge.Client.Excel;
@@ -24,11 +25,11 @@ internal static partial class BrowserFormula
 
     internal sealed class WorkbookCalculator
     {
-        private const int MaxSheets = 128;
         private const int MaxRestrictedRanges = 512;
-        private const int MaxNames = 512;
+        internal const int MaxNames = 512;
         private const int MaxTables = 128;
-        private const int MaxMetadataCharacters = 256 * 1024;
+        internal const int MaxMetadataCharacters = 256 * 1024;
+        private static readonly XNamespace Mc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
         private static readonly XNamespace S = ExcelPackage.S;
         private static readonly XNamespace R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
@@ -37,24 +38,81 @@ internal static partial class BrowserFormula
         private readonly Lazy<Bindings> _bindings;
         private readonly Dictionary<string, uint> _visible;
         private readonly Dictionary<uint, ExcelWorksheet> _worksheets = [];
+        private Dictionary<uint, HashSet<CellAddress>>? _invalidPreviewFormulas;
 
         internal WorkbookCalculator(ExcelPackage workbook, CalculationBudget budget)
         {
             _workbook = workbook;
-            _calculator = new Calculator(this, budget);
-            _visible = workbook.VisibleWorksheets(MaxSheets).ToDictionary(
+            _calculator = new Calculator(this, budget, ReadIterationLimit(workbook.WorkbookRoot));
+            VisibleWorksheets = workbook.VisibleWorksheets(BrowserWorkbook.MaxSheets);
+            _visible = VisibleWorksheets.ToDictionary(
                 sheet => sheet.Name, sheet => sheet.SheetId, StringComparer.OrdinalIgnoreCase);
             _bindings = new(ReadBindings);
         }
 
         internal bool Date1904 => _workbook.Date1904;
+        internal IReadOnlyList<ExcelSheet> VisibleWorksheets { get; }
+        internal bool HasInvalidPreviewFormulas => _invalidPreviewFormulas is not null;
+
+        internal void TrackCalculations(CalculationSnapshot? seed)
+        {
+            // Saving can rewrite the workbook part across the bounded metadata reader's size threshold.
+            if (_workbook.WorkbookPartLength <= MaxMetadataCharacters)
+                _calculator.TrackCalculations(seed);
+        }
+
+        internal CalculationSnapshot? Snapshot() => _calculator.Snapshot();
+
+        private static int ReadIterationLimit(XElement root)
+        {
+            var settings = root.Elements(S + "calcPr").Take(2).ToArray();
+            if (settings is not [var calculation] || calculation.HasElements || !string.IsNullOrWhiteSpace(calculation.Value) ||
+                (string?)calculation.Attribute("iterate") is not ("1" or "true") ||
+                (string?)calculation.Attribute("calcMode") is not (null or "auto") ||
+                (string?)calculation.Attribute("refMode") is not (null or "A1") ||
+                (string?)calculation.Attribute("fullPrecision") is not (null or "1" or "true"))
+                return 0;
+            // Exact stability also satisfies any valid positive iterateDelta.
+            if (calculation.Attribute("iterateDelta") is { } delta &&
+                (!double.TryParse(delta.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var threshold) ||
+                    !double.IsFinite(threshold) || threshold <= 0))
+                return 0;
+            var count = 100u;
+            if (calculation.Attribute("iterateCount") is { } steps &&
+                (!uint.TryParse(steps.Value, NumberStyles.None, CultureInfo.InvariantCulture, out count) || count == 0))
+                return 0;
+            return (int)Math.Min(count, 100u);
+        }
 
         internal uint? FindSheet(string name) => _visible.TryGetValue(name, out var sheet) ? sheet : null;
 
-        internal (bool Supported, ExcelCellValue? Result) Calculate(uint sheet, CellAddress address, string? text) =>
-            _calculator.Calculate(sheet, address, text);
+        internal (bool Supported, ExcelCellValue? Result) Calculate(uint sheet, CellAddress address, string? text)
+        {
+            var (supported, result, _, _) = _calculator.Calculate(sheet, address, text, out _);
+            return (supported, result?.ToCellValue());
+        }
 
-        internal bool Supports(uint sheet, CellAddress address, string? text) => _calculator.Supports(sheet, address, text);
+        internal (bool Supported, string? Value, ExcelCellType? ResultType, bool FixedImportedResult, bool CanAuthor)
+            CalculateForDisplay(uint sheet, CellAddress address, string? text, out bool canRetry)
+        {
+            var (supported, result, fixedImportedResult, canAuthor) = _calculator.Calculate(sheet, address, text, out canRetry);
+            return (supported, result?.Display(), result?.Type, fixedImportedResult, canAuthor);
+        }
+
+        internal (string? Value, ExcelCellType Type)? RetryForDisplay(uint sheet, CellAddress address, string text) =>
+            _calculator.Retry(sheet, address, text) is { } result ? (result.Display(), result.Type) : null;
+
+        internal bool CanAuthor(uint sheet, CellAddress address, string? text) => _calculator.CanAuthor(sheet, address, text);
+
+        internal void IsolateInvalidPreviewFormula(uint sheet, CellAddress address)
+        {
+            var formulas = _invalidPreviewFormulas ??= [];
+            if (!formulas.TryGetValue(sheet, out var addresses))
+                formulas.Add(sheet, addresses = []);
+            addresses.Add(address);
+        }
+
+        internal IReadOnlySet<CellAddress>? InvalidPreviewFormulas(uint sheet) => _invalidPreviewFormulas?.GetValueOrDefault(sheet);
 
         internal ExcelWorksheet GetWorksheet(uint sheet)
         {
@@ -73,6 +131,14 @@ internal static partial class BrowserFormula
                 return target;
             return names.GetValueOrDefault(0u)?.GetValueOrDefault(name);
         }
+
+        internal IReadOnlyDictionary<string, string>? NamedRanges(uint sheetId) =>
+            _workbook.WorkbookRoot.Element(S + "definedNames")?.HasElements == true
+                ? _bindings.Value.NavigationNames.GetValueOrDefault(sheetId) : null;
+
+        internal IReadOnlyDictionary<string, string>? LocalNamedRanges(uint sheetId) =>
+            _workbook.WorkbookRoot.Element(S + "definedNames")?.HasElements == true
+                ? _bindings.Value.LocalNavigationNames.GetValueOrDefault(sheetId) : null;
 
         internal WorkbookRange? FindStructuredRange(uint sheet, CellAddress address, string? name, TableSection section,
             string? firstColumn, string? lastColumn)
@@ -128,6 +194,8 @@ internal static partial class BrowserFormula
         private sealed class Bindings
         {
             internal Dictionary<uint, Dictionary<string, WorkbookRange?>> Names { get; } = [];
+            internal Dictionary<uint, Dictionary<string, string>> NavigationNames { get; } = [];
+            internal Dictionary<uint, Dictionary<string, string>> LocalNavigationNames { get; } = [];
             internal Dictionary<string, TableBinding?> Tables { get; } = new(StringComparer.OrdinalIgnoreCase);
             internal Dictionary<uint, List<TableBinding>> TablesBySheet { get; } = [];
         }
@@ -144,8 +212,24 @@ internal static partial class BrowserFormula
                     return new();
 
                 var bindings = new Bindings();
-                ReadNames(root, bindings);
-                ReadTables(bindings);
+                var candidates = new List<(uint Scope, string Name)>();
+                var shadowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var uncertain = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var editable = ReadNames(root, bindings, candidates, shadowed, uncertain);
+                var tableNames = editable ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
+                if (ReadTables(bindings, tableNames) && editable)
+                    foreach (var (scope, name) in candidates)
+                    {
+                        if (bindings.Names[scope][name] is not { } range || tableNames!.Contains(name) ||
+                            (scope == 0 ? shadowed.Contains(name) : range.Sheet != scope || uncertain.Contains(name) ||
+                                bindings.Names.GetValueOrDefault(0u)?.ContainsKey(name) == true))
+                            continue;
+                        var navigation = scope == 0 ? bindings.NavigationNames : bindings.LocalNavigationNames;
+                        if (!navigation.TryGetValue(range.Sheet, out var names))
+                            navigation.Add(range.Sheet, names = new(StringComparer.OrdinalIgnoreCase));
+                        _workbook.Charge(144 + name.Length * 2L);
+                        names.Add(name, range.Cells.ToString());
+                    }
                 return bindings;
             }
             catch (Exception error) when (error is InvalidDataException or IOException or XmlException or ArgumentException or FormatException or
@@ -155,8 +239,12 @@ internal static partial class BrowserFormula
             }
         }
 
-        private void ReadNames(XElement root, Bindings bindings)
+        private bool ReadNames(XElement root, Bindings bindings, List<(uint Scope, string Name)> candidates,
+            HashSet<string> shadowed, HashSet<string> uncertain)
         {
+            var containers = root.Elements(S + "definedNames").Take(2).ToArray();
+            if (containers.Length == 0)
+                return false;
             var sheets = _workbook.ListSheets();
             var count = 0;
             foreach (var element in root.Elements(S + "definedNames").Elements(S + "definedName"))
@@ -164,7 +252,7 @@ internal static partial class BrowserFormula
                 if (++count > MaxNames)
                 {
                     bindings.Names.Clear();
-                    return;
+                    return false;
                 }
                 if ((string?)element.Attribute("name") is not { Length: > 0 and <= 255 } name ||
                     name.StartsWith("_xlnm.", StringComparison.OrdinalIgnoreCase))
@@ -172,18 +260,32 @@ internal static partial class BrowserFormula
                 var sheet = 0u;
                 if (element.Attribute("localSheetId") is { } scope)
                 {
-                    if (!int.TryParse(scope.Value, System.Globalization.NumberStyles.None,
-                            System.Globalization.CultureInfo.InvariantCulture, out var index) || index >= sheets.Count)
+                    shadowed.Add(name);
+                    if (!BrowserWorkbook.TryNameScope(scope.Value, sheets.Count, out var index))
+                    {
+                        uncertain.Add(name);
                         continue;
+                    }
                     sheet = sheets[index].SheetId;
                 }
                 if (!bindings.Names.TryGetValue(sheet, out var names))
                     bindings.Names.Add(sheet, names = new(StringComparer.OrdinalIgnoreCase));
-                var target = element.HasElements || ExcelPackage.IsTrue(element.Attribute("hidden"))
+                var target = element.HasElements || element.Attributes().Any(attribute => attribute.Name.Namespace == XNamespace.None &&
+                    attribute.Name.LocalName is "hidden" or "function" or "vbProcedure" or "xlm" or "workbookParameter" &&
+                    attribute.Value is not ("0" or "false"))
                     ? null : ReadNamedRange(element.Value);
                 if (!names.TryAdd(name, target))
                     names[name] = null;
+                if (target is not null && BrowserWorkbook.IsAddressableRangeName(name) &&
+                    element.Attributes().Where(attribute => !attribute.IsNamespaceDeclaration).All(attribute =>
+                        attribute.Name.Namespace == XNamespace.None && attribute.Name.LocalName is
+                            "name" or "localSheetId" or "comment" or "customMenu" or "description" or "help" or "statusBar" or
+                            "hidden" or "function" or "vbProcedure" or "xlm" or "workbookParameter"))
+                    candidates.Add((sheet, name));
             }
+            return containers is [var container] && !root.Elements(Mc + "AlternateContent").Any() &&
+                !container.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration) &&
+                container.Elements().All(element => element.Name == S + "definedName");
         }
 
         private WorkbookRange? ReadNamedRange(string formula)
@@ -223,7 +325,7 @@ internal static partial class BrowserFormula
                 TryAddress(address.ToString()) is { } cell && BrowserWorkbook.Grid.Contains(cell) ? cell : null;
         }
 
-        private void ReadTables(Bindings bindings)
+        private bool ReadTables(Bindings bindings, HashSet<string>? ambiguousNames)
         {
             var count = 0;
             WorkbookPart? workbook = null;
@@ -241,7 +343,7 @@ internal static partial class BrowserFormula
                 {
                     bindings.Tables.Clear();
                     bindings.TablesBySheet.Clear();
-                    return;
+                    return false;
                 }
 
                 count += references.Length;
@@ -254,11 +356,19 @@ internal static partial class BrowserFormula
                     {
                         bindings.Tables.Clear();
                         bindings.TablesBySheet.Clear();
-                        return;
+                        return false;
+                    }
+                    if (ambiguousNames is not null)
+                    {
+                        if ((string?)markup.Attribute("name") is { Length: > 0 and <= MaxTableLabelLength } name)
+                            ambiguousNames.Add(name);
+                        if ((string?)markup.Attribute("displayName") is { Length: > 0 and <= MaxTableLabelLength } displayName)
+                            ambiguousNames.Add(displayName);
                     }
                     BindTable(id, _visible.ContainsValue(id), markup, bindings);
                 }
             }
+            return true;
         }
 
         private XElement? ReadTableParts(uint id, WorksheetPart worksheet)
@@ -370,11 +480,11 @@ internal static partial class BrowserFormula
     {
         private enum ArgumentKind { Scalar, Reference, Aggregate }
 
-        internal bool Supports(uint sheet, CellAddress address, string? text) =>
-            ReadSupportedFormula(new FormulaCell(sheet, address), text) is not null;
+        internal bool CanAuthor(uint sheet, CellAddress address, string? text) =>
+            Parse(text) is { CanAuthor: true } formula && CanEvaluate(new FormulaCell(sheet, address), formula.Expression, ArgumentKind.Scalar);
 
-        private Expression? ReadSupportedFormula(FormulaCell caller, string? text) =>
-            Parse(text) is { } expression && CanEvaluate(caller, expression, ArgumentKind.Scalar) ? expression : null;
+        private ParsedFormula? ReadSupportedFormula(FormulaCell caller, string? text) =>
+            Parse(text) is { } formula && CanEvaluate(caller, formula.Expression, ArgumentKind.Scalar) ? formula : null;
 
         // Check every explicit reference, including those in branches that evaluation can skip.
         private bool CanEvaluate(FormulaCell caller, Expression expression, ArgumentKind kind)
@@ -414,11 +524,13 @@ internal static partial class BrowserFormula
         private static ArgumentKind ArgumentType(Function function, int index) => function switch
         {
             Function.Sum or Function.Average or Function.Min or Function.Max or Function.Count => ArgumentKind.Aggregate,
+            Function.SumProduct => ArgumentKind.Reference,
             Function.Vlookup when index == 1 => ArgumentKind.Reference,
             Function.Xlookup when index is 1 or 2 => ArgumentKind.Reference,
             Function.Match when index == 1 => ArgumentKind.Reference,
             Function.Index when index == 0 => ArgumentKind.Reference,
             Function.And or Function.Or => ArgumentKind.Aggregate,
+            Function.TextJoin when index >= 2 => ArgumentKind.Aggregate,
             Function.CountIf when index == 0 => ArgumentKind.Reference,
             Function.SumIf or Function.AverageIf or Function.CountIfs when index % 2 == 0 => ArgumentKind.Reference,
             Function.SumIfs or Function.AverageIfs when index == 0 || index % 2 == 1 => ArgumentKind.Reference,

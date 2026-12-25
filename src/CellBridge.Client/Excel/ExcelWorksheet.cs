@@ -4,7 +4,7 @@ using static CellBridge.Client.Excel.ExcelPackage;
 
 namespace CellBridge.Client.Excel;
 
-internal sealed class ExcelWorksheet
+internal sealed partial class ExcelWorksheet
 {
     internal static readonly XName StructureRevisionAttribute =
         XName.Get("structureRevision", "urn:cellbridge:spreadsheet:structure");
@@ -18,14 +18,17 @@ internal sealed class ExcelWorksheet
     private readonly SortedList<int, Row> _rows = [];
     private readonly (int Min, int Max, uint Style)[] _columns;
     private readonly CellRange[] _merged;
-    private readonly (CellRange Range, string Type)[] _formulaRanges;
+    private (CellRange Range, string Type)[] _formulaRanges;
     private readonly bool _protected;
     private bool _hasImplicitCoordinates;
     private (CellRange Range, uint HeaderRows)[]? _tableHeaders;
     private PlainEditingRestrictions? _plainEditing;
+    private Dictionary<uint, SharedFormula>? _calculableSharedFormulas;
 
-    private sealed record PlainEditingRestrictions(bool ReadOnly, CellRange[] Locked, CellRange[] Calculated,
-        CellRange[] Tables, uint[] ColumnStyles, ExcelPlainValidation[] Validations);
+    private sealed record PlainEditingRestrictions(bool ReadOnly, CellRange[] Hyperlinks, CellRange[] Locked,
+        CellRange[] Calculated, CellRange[] Shared, CellRange[] Tables, uint[] ColumnStyles,
+        ExcelPlainValidation[] Validations, bool CanAddHyperlink, bool CanEditDropdowns);
+    private readonly record struct SharedFormula(CellRange Range, CellAddress Address, string Text);
 
     internal ExcelWorksheet(ExcelPackage package, XElement root, string part)
     {
@@ -145,8 +148,8 @@ internal sealed class ExcelWorksheet
         internal ExcelCellValue ReadValue(bool ignoreCalculatedResult) => worksheet.Value(element, address, ignoreCalculatedResult);
         internal ExcelCellValue? FormulaCache => worksheet.FormulaCache(element);
         internal uint Style => (uint?)element.Attribute("s") ?? rowStyle ?? worksheet.ColumnStyle(address.Column);
-        internal bool IsEditable(uint style, bool allowOrdinaryFormula) =>
-            worksheet.IsPlainCellEditable(address, element, style, allowOrdinaryFormula);
+        internal bool IsEditable(uint style, bool allowOrdinaryFormula, bool allowSharedFormula = false) =>
+            worksheet.IsPlainCellEditable(address, element, style, allowOrdinaryFormula, allowSharedFormula: allowSharedFormula);
 
         internal string Reference
         {
@@ -196,17 +199,23 @@ internal sealed class ExcelWorksheet
 
         var readOnly = _root.Elements().Any(element => element.Name.Namespace != S || element.Name.LocalName is
             "sheetProtection" or "protectedRanges" or "pivotTableParts" or "extLst" or "sortState" or "customSheetViews");
-        var filters = _root.Elements(S + "autoFilter").Take(2).ToArray();
-        readOnly |= !ExcelPlainTable.IsOff(_root.Element(S + "sheetPr")?.Attribute("filterMode")) ||
-            filters.Length > 1 || filters.Any(filter => !ExcelPlainTable.IsInactiveFilter(filter));
+        ExcelPlainAutoFilter? activeFilter = null;
+        if (!readOnly)
+            readOnly = !ReadPlainAutoFilter(maxColumns, out activeFilter);
         var links = _root.Elements(S + "hyperlinks").Elements(S + "hyperlink")
             .Select(link => CellRange.Parse(Required(link, "ref"))).ToArray();
         var calculated = _formulaRanges.Where(formula => formula.Type is "array" or "dataTable")
             .Select(formula => formula.Range).ToArray();
+        // Keep shared ranges separate from calculated ranges. A shared range can contain cells without formula caches.
+        var sharedRanges = _formulaRanges.Where(formula => formula.Type == "shared").Take(maxRanges + 1)
+            .Select(formula => formula.Range).ToArray();
+        var shared = sharedRanges.Length <= maxRanges ? new Dictionary<uint, SharedFormula?>() : null;
+        readOnly |= shared is null;
         if (links.Length + _merged.Length > maxRanges || calculated.Length > maxRanges)
             throw new InvalidDataException("The worksheet has too many protected or calculated cell ranges for the browser.");
         if (_root.Elements(S + "sheetData").Count() != 1 || _data.Elements().Any(row => row.Name != S + "row"))
             throw new InvalidDataException("Open this workbook in Excel to work with its worksheet structure.");
+        var hasSpecialCells = false;
         foreach (var (row, contents) in _rows)
         {
             if (contents.Element.Elements().Any(element => element.Name != S + "c" && element.Name != S + "extLst"))
@@ -225,9 +234,30 @@ internal sealed class ExcelWorksheet
                 var type = (string?)formula?.Attribute("t");
                 if (type is not (null or "normal" or "shared" or "array" or "dataTable"))
                     throw new InvalidDataException("Open this workbook in Excel to work with its formula type.");
+                if (!hasSpecialCells)
+                    hasSpecialCells = formula is not null && !IsOrdinaryFormula(cell) ||
+                        cell.Attribute("cm") is not null || cell.Attribute("vm") is not null;
                 if (type is "array" or "dataTable" &&
                     !CellRange.Parse(Required(formula!, "ref")).Contains(new CellAddress(row, column)))
                     throw new InvalidDataException("A calculated range does not include its formula cell.");
+                if (type == "shared" && shared is not null)
+                {
+                    IndexSharedFormula(shared, cell, formula!, new CellAddress(row, column));
+                    if (shared.Count > maxRanges)
+                        shared = null;
+                }
+            }
+        }
+        if (shared is not null)
+        {
+            _package.Charge(128L * shared.Count);
+            _calculableSharedFormulas = [];
+            foreach (var (group, master) in shared)
+            {
+                if (master is { Range: var range } &&
+                    !sharedRanges.Where(other => ExcelPlainTable.Intersects(range, other)).Skip(1).Any() &&
+                    !calculated.Any(other => ExcelPlainTable.Intersects(range, other)))
+                    _calculableSharedFormulas.Add(group, master.Value);
             }
         }
 
@@ -239,18 +269,61 @@ internal sealed class ExcelWorksheet
             if (min <= maxColumns)
                 Array.Fill(columnStyles, style, min, Math.Min(max, maxColumns) - min + 1);
         }
-        var locked = new List<CellRange>(links);
+        var locked = new List<CellRange>();
         var tables = new List<CellRange>();
-        var maxLocked = maxRanges - _merged.Length;
+        var maxLocked = maxRanges - _merged.Length - links.Length;
         var unlockedFormats = 0;
         if (!readOnly)
             readOnly = !ReadConditionalRanges(locked, maxLocked, out unlockedFormats) ||
                 !ReadPlainTables(tables, locked, maxLocked - unlockedFormats);
+        if (!readOnly && activeFilter is not null)
+            readOnly = tables.Concat(_merged).Any(range => ExcelPlainTable.Intersects(range, activeFilter.Range));
         var validations = readOnly ? [] : ExcelPlainValidation.Read(_package, _root, _part);
-        _package.Charge(32L * (locked.Count + tables.Count + unlockedFormats));
-        _plainEditing = new PlainEditingRestrictions(readOnly || validations is null, locked.ToArray(), calculated,
-            tables.ToArray(), columnStyles, validations ?? []);
+        readOnly |= validations is null;
+        _package.Charge(32L * (locked.Count + links.Length + tables.Count + unlockedFormats));
+        var canEditDropdowns = !readOnly && _merged.Length == 0 && tables.Count == 0 && locked.Count == 0 &&
+            links.Length == 0 && !hasSpecialCells;
+        _plainEditing = new PlainEditingRestrictions(readOnly, links, locked.ToArray(), calculated, sharedRanges,
+            tables.ToArray(), columnStyles, validations ?? [], locked.Count + unlockedFormats < maxLocked, canEditDropdowns);
+        PlainAutoFilter = readOnly ? null : activeFilter;
     }
+
+    private static void IndexSharedFormula(Dictionary<uint, SharedFormula?> groups,
+        XElement cell, XElement formula, CellAddress address)
+    {
+        if (!TrySharedIndex(formula, out var group))
+            return;
+        var seenGroup = groups.TryGetValue(group, out var master);
+        var reference = (string?)formula.Attribute("ref");
+        var text = formula.Value;
+        if (formula.HasElements || cell.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration &&
+                attribute.Name != "r" && attribute.Name != "s" && attribute.Name != "t") ||
+            cell.Elements().Any(element => element.Name != S + "f" && element.Name != S + "v") ||
+            cell.Elements(S + "v").Skip(1).Any() ||
+            formula.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration &&
+                attribute.Name != "t" && attribute.Name != "si" && attribute.Name != "ref"))
+        {
+            groups[group] = null;
+            return;
+        }
+
+        if (seenGroup)
+        {
+            if (reference is not null || text.Length != 0 || master is null || !master.Value.Range.Contains(address))
+                groups[group] = null;
+            return;
+        }
+
+        groups[group] = reference is not null && text.Length is > 0 and <= ExcelFormula.MaxLength &&
+            !string.IsNullOrWhiteSpace(text) && text.AsSpan().TrimStart()[0] != '=' &&
+            CellRange.Parse(reference) is var range && range.Contains(address) &&
+            // These selectors can shift columns under Excel's fill semantics.
+            !ExcelFormula.StructuralReferenceToken().Matches(text).Any(token => token.Groups["selector"].Success)
+            ? new SharedFormula(range, address, text) : null;
+    }
+
+    private static bool TrySharedIndex(XElement formula, out uint group) =>
+        uint.TryParse((string?)formula.Attribute("si"), NumberStyles.Integer, CultureInfo.InvariantCulture, out group);
 
     private bool ReadPlainTables(List<CellRange> tables, List<CellRange> locked, int maxRanges)
     {
@@ -432,9 +505,17 @@ internal sealed class ExcelWorksheet
 
     internal bool PlainEditingReadOnly => _plainEditing!.ReadOnly;
 
+    internal bool CanAddPlainHyperlink => _plainEditing!.CanAddHyperlink;
+
+    internal bool CanEditDropdowns => _plainEditing is { CanEditDropdowns: true };
+
+    internal bool CanEditValidations => _plainEditing is { ReadOnly: false };
+
     internal string? StructureRevision => (string?)_root.Attribute(StructureRevisionAttribute);
 
     internal ExcelPlainValidation[] PlainValidations => _plainEditing!.Validations;
+
+    internal bool HasDataValidations => _root.Element(S + "dataValidations") is not null;
 
     internal CellRange[] PlainTables => _plainEditing!.Tables;
 
@@ -536,11 +617,14 @@ internal sealed class ExcelWorksheet
             ((int?)column.Attribute("min") ?? 0, (int?)column.Attribute("max") ?? 0,
                 (double?)column.Attribute("width"), IsTrue(column.Attribute("hidden"))));
 
-    internal IEnumerable<CellRange> PlainReadOnlyRanges(CellRange bounds)
+    internal IEnumerable<CellRange> PlainReadOnlyRanges(CellRange bounds, bool allowSharedFormulas = false)
     {
         var restrictions = _plainEditing!;
-        var merges = _merged.SelectMany(range => PlainValidation(range.Start) is null ? [range] : MergeInterior(range));
-        foreach (var range in merges.Concat(restrictions.Locked).Concat(restrictions.Calculated))
+        var shared = allowSharedFormulas && _editableSharedFormulas is { Count: > 0 } groups
+            ? restrictions.Shared.Where(range => !groups.ContainsKey(range)) : restrictions.Shared;
+        var ranges = _merged.SelectMany(MergeInterior).Concat(restrictions.Hyperlinks).Concat(restrictions.Locked)
+            .Concat(restrictions.Calculated).Concat(shared);
+        foreach (var range in ranges)
         {
             var start = new CellAddress(Math.Max(bounds.Start.Row, range.Start.Row),
                 Math.Max(bounds.Start.Column, range.Start.Column));
@@ -549,7 +633,6 @@ internal sealed class ExcelWorksheet
             if (start.Row <= end.Row && start.Column <= end.Column)
                 yield return new CellRange(start, end);
         }
-
     }
 
     private static IEnumerable<CellRange> MergeInterior(CellRange range)
@@ -561,26 +644,43 @@ internal sealed class ExcelWorksheet
             yield return new CellRange(range.Start with { Row = range.Start.Row + 1 }, range.End);
     }
 
-    internal bool IsPlainCellEditable(CellAddress address, bool allowOrdinaryFormula = false)
+    internal bool IsPlainCellEditable(CellAddress address, bool allowOrdinaryFormula = false, bool ignoreHyperlink = false,
+        bool allowSharedFormula = false)
     {
         var cell = Find(address);
-        return IsPlainCellEditable(address, cell, style: null, allowOrdinaryFormula);
+        return IsPlainCellEditable(address, cell, style: null, allowOrdinaryFormula, ignoreHyperlink, allowSharedFormula);
     }
 
-    private bool IsPlainCellEditable(CellAddress address, XElement? cell, uint? style, bool allowOrdinaryFormula)
+    private bool IsPlainCellEditable(CellAddress address, XElement? cell, uint? style, bool allowOrdinaryFormula,
+        bool ignoreHyperlink = false, bool allowSharedFormula = false)
     {
         var restrictions = _plainEditing!;
         if (restrictions.ReadOnly)
             return false;
-        var validation = PlainValidation(address);
-        if (restrictions.Validations.Length > 0 && validation is null)
-            return false;
         foreach (var range in _merged)
-            if (range.Contains(address) && (range.Start != address || validation is null))
+            if (range.Start != address && range.Contains(address))
                 return false;
-        if (Contains(restrictions.Locked, address) || Contains(restrictions.Calculated, address))
+        if ((!ignoreHyperlink && Contains(restrictions.Hyperlinks, address)) ||
+            Contains(restrictions.Locked, address) || Contains(restrictions.Calculated, address))
             return false;
+        if (Contains(restrictions.Shared, address))
+            return allowSharedFormula && EditableSharedFormula(cell, address) is not null;
 
+        return IsPlainCellContentEditable(address, cell, style, allowOrdinaryFormula);
+    }
+
+    internal CellAddress? FirstUneditableValidationCell(CellRange range, int maxCells)
+    {
+        foreach (var restricted in PlainReadOnlyRanges(range))
+            return restricted.Start;
+        foreach (var address in range.Enumerate(maxCells))
+            if (!IsPlainCellContentEditable(address, Find(address), style: null, allowOrdinaryFormula: false))
+                return address;
+        return null;
+    }
+
+    private bool IsPlainCellContentEditable(CellAddress address, XElement? cell, uint? style, bool allowOrdinaryFormula)
+    {
         var index = style ?? Style(address, cell);
         if (index != 0 && _package.Styles.CellFormat(index) is null)
             return false;
@@ -592,7 +692,8 @@ internal sealed class ExcelWorksheet
                 return false;
 
         var type = (string?)cell.Attribute("t");
-        if (validation is null && allowOrdinaryFormula && IsOrdinaryFormula(cell) && !Contains(restrictions.Tables, address))
+        if (allowOrdinaryFormula && IsOrdinaryFormula(cell) && PlainValidation(address) is null &&
+            !Contains(_plainEditing!.Tables, address))
         {
             if (type is not (null or "n" or "str" or "b" or "e"))
                 return false;
@@ -619,15 +720,26 @@ internal sealed class ExcelWorksheet
         };
     }
 
-    internal bool IsOrdinaryFormula(CellAddress address) => IsOrdinaryFormula(Find(address));
+    internal bool IsOrdinaryFormula(CellAddress address, bool allowXmlSpace = false, bool allowCalculateAlways = false) =>
+        IsOrdinaryFormula(Find(address), allowXmlSpace, allowCalculateAlways);
 
-    private static bool IsOrdinaryFormula(XElement? cell)
+    internal string? SharedFormulaTemplateForCalculation(CellAddress address) =>
+        Find(address)?.Element(S + "f") is { } formula ? SharedFormulaForCalculation(formula, address)?.Text : null;
+
+    private SharedFormula? SharedFormulaForCalculation(XElement formula, CellAddress address) =>
+        _calculableSharedFormulas is not null && (string?)formula.Attribute("t") == "shared" &&
+        TrySharedIndex(formula, out var group) && _calculableSharedFormulas.TryGetValue(group, out var master) &&
+        master.Range.Contains(address) ? master : null;
+
+    private static bool IsOrdinaryFormula(XElement? cell, bool allowXmlSpace = false, bool allowCalculateAlways = false)
     {
         if (cell?.Element(S + "f") is not { HasElements: false } formula ||
             cell.Attribute("cm") is not null || cell.Attribute("vm") is not null)
             return false;
         for (var attribute = formula.FirstAttribute; attribute is not null; attribute = attribute.NextAttribute)
-            if (!attribute.IsNamespaceDeclaration && (attribute.Name != "t" || attribute.Value != "normal"))
+            if (!attribute.IsNamespaceDeclaration && (attribute.Name != "t" || attribute.Value != "normal") &&
+                !(allowXmlSpace && attribute.Name == XNamespace.Xml + "space" && attribute.Value is "preserve" or "default") &&
+                !(allowCalculateAlways && attribute.Name == "ca" && attribute.Value is "0" or "1" or "false" or "true"))
                 return false;
         return true;
     }
@@ -661,8 +773,16 @@ internal sealed class ExcelWorksheet
         return false;
     }
 
-    internal bool IntersectsCalculatedRange(CellRange bounds) =>
-        _plainEditing!.Calculated.Any(range => ExcelPlainTable.Intersects(range, bounds));
+    internal bool IntersectsCalculatedRange(CellRange bounds)
+    {
+        if (_plainEditing is { } restrictions)
+            return restrictions.Calculated.Any(range => ExcelPlainTable.Intersects(range, bounds));
+        // Structural edits inspect chart sources before the browser projection builds editing restrictions.
+        foreach (var (range, type) in _formulaRanges)
+            if (type is ("array" or "dataTable") && ExcelPlainTable.Intersects(range, bounds))
+                return true;
+        return false;
+    }
 
     internal bool InvalidateFormulaCaches()
     {
@@ -748,9 +868,18 @@ internal sealed class ExcelWorksheet
             var text = formula.Value;
             if (text.Length == 0 && (string?)formula.Attribute("t") == "shared")
             {
+                if (SharedFormulaForCalculation(formula, address) is { } shared)
+                    return new ExcelCellValue(ExcelCellType.Formula, ExcelFormula.Translate(shared.Text, shared.Address, address));
                 if (!_sharedFormulaMasters.TryGetValue((string?)formula.Attribute("si") ?? "", out var master))
+                {
+                    if (_plainEditing is not null)
+                        return new ExcelCellValue(ExcelCellType.Formula, null);
                     throw new InvalidDataException("A shared formula has no master cell.");
-                text = ExcelFormula.Translate(master.Formula.Value, master.Address, address);
+                }
+                var template = master.Formula.Value;
+                if (_plainEditing is not null && template.Length > ExcelFormula.MaxLength)
+                    return new ExcelCellValue(ExcelCellType.Formula, null);
+                text = ExcelFormula.Translate(template, master.Address, address);
             }
             return new ExcelCellValue(ExcelCellType.Formula, text);
         }
@@ -834,7 +963,8 @@ internal sealed class ExcelWorksheet
             throw new InvalidOperationException($"Cell {address} belongs to a shared formula, array, data table, spill range, or cell metadata type.");
     }
 
-    internal HashSet<CellAddress> Apply(IReadOnlyDictionary<CellAddress, ExcelCellValue> edits, bool persist = true)
+    internal HashSet<CellAddress> Apply(IReadOnlyDictionary<CellAddress, ExcelCellValue> edits, bool persist = true,
+        IReadOnlySet<CellAddress>? exactNumbers = null)
     {
         if (_plainEditing is { Tables.Length: > 0 } restrictions &&
             edits.Any(edit => edit.Value.Type == ExcelCellType.Formula && Contains(restrictions.Tables, edit.Key)))
@@ -845,7 +975,7 @@ internal sealed class ExcelWorksheet
         foreach (var (address, value) in edits.OrderBy(pair => pair.Key))
         {
             var previous = Value(address);
-            if (Equivalent(previous, value))
+            if (exactNumbers?.Contains(address) == true ? previous == value : Equivalent(previous, value))
                 continue;
             if (persist)
                 textCountDelta += (value.Type == ExcelCellType.String ? 1 : 0) - (previous.Type == ExcelCellType.String ? 1 : 0);
@@ -856,6 +986,7 @@ internal sealed class ExcelWorksheet
             return changed;
         if (textCountDelta != 0)
             _package.AdjustTextStringCount(textCountDelta);
+        ReapplyPlainAutoFilter(changed);
         foreach (var rowIndex in changed.Select(address => address.Row).Distinct())
         {
             var row = _rows[rowIndex];

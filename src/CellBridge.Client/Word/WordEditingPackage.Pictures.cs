@@ -5,7 +5,12 @@ using DocumentFormat.OpenXml.Packaging;
 namespace CellBridge.Client.Word;
 
 internal sealed record WordPictureLayout(string DataUrl, double Width, double Height, string Alt, string Align,
-    bool CanEdit = false);
+    bool CanEdit = false, string Name = "", bool CanDelete = false)
+{
+    public string Alignment => Align;
+    public bool CanEditName => CanEdit;
+    public bool CanEditAlignment => CanEdit;
+}
 
 internal static partial class WordEditingPackage
 {
@@ -17,6 +22,7 @@ internal static partial class WordEditingPackage
         private const int MaxPictureCount = 128;
         private const int MaxTotalPicturePixels = 32 * 1024 * 1024;
         private const int MaxPictureAltLength = 256;
+        private const int MaxPictureNameLength = 256;
         private const int EmusPerPoint = 12_700;
         private const int MaxPicturePoints = 1440;
         private static readonly XNamespace WordDrawing = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
@@ -31,9 +37,10 @@ internal static partial class WordEditingPackage
 
         private readonly Dictionary<XElement, (WordPictureLayout Layout, PictureEditTarget? EditTarget)> _pictureLayouts = new();
 
-        private sealed record PictureReference(string Id, double Width, double Height, string Alt, string Align,
+        private sealed record PictureReference(string Id, double Width, double Height, string Alt, string Name, string Align,
             PictureEditTarget? EditTarget);
-        private sealed record PictureEditTarget(XElement Extent, XElement? ShapeExtent, XElement Properties);
+        private sealed record PictureEditTarget(XElement Run, XElement Extent, XElement? ShapeExtent, XElement Properties,
+            XElement PictureProperties, XAttribute Embed, bool CanDelete);
         private sealed record PictureData(string? DataUrl, int Pixels, int JsonBytes);
 
         private void IndexPictures(MainDocumentPart main, bool includeDataUrls)
@@ -72,14 +79,16 @@ internal static partial class WordEditingPackage
                     if (data is null || data.Pixels > remainingPixels)
                         continue;
                     var altLength = picture.EditTarget is null ? picture.Alt.Length : MaxPictureAltLength;
-                    var responseBytes = data.JsonBytes + altLength * 6 + 256;
+                    var nameLength = picture.EditTarget is null ? picture.Name.Length : MaxPictureNameLength;
+                    var responseBytes = data.JsonBytes + (altLength + nameLength) * 6 + 256;
                     if (responseBytes > remainingResponse)
                         continue;
 
                     remainingResponse -= responseBytes;
                     remainingPixels -= data.Pixels;
                     _pictureLayouts.Add(paragraph, (new WordPictureLayout(data.DataUrl ?? "", picture.Width, picture.Height,
-                        picture.Alt, picture.Align, picture.EditTarget is not null), picture.EditTarget));
+                        picture.Alt, picture.Align, picture.EditTarget is not null, picture.Name,
+                        picture.EditTarget?.CanDelete == true), picture.EditTarget));
                     if (_pictureLayouts.Count == MaxPictureCount)
                         return;
                 }
@@ -151,25 +160,30 @@ internal static partial class WordEditingPackage
                 blip.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration &&
                     attribute.Name != r + "embed" && attribute.Name != "cstate") ||
                 blip.Element(a + "extLst") is { } extensions && !IsPictureDpiExtension(extensions, a) ||
-                (string?)blip.Attribute(r + "embed") is not { Length: > 0 } id)
+                blip.Attribute(r + "embed") is not { Value.Length: > 0 } embed)
                 return null;
 
             var alt = ((string?)docProperties.Attribute("descr") ?? (string?)docProperties.Attribute("title") ?? "").Trim();
-            if (alt.Length > MaxPictureAltLength)
-                alt = alt[..(char.IsHighSurrogate(alt[MaxPictureAltLength - 1]) ? MaxPictureAltLength - 1 : MaxPictureAltLength)];
-            return new PictureReference(id, width, height, alt, alignment,
-                ReadPictureEditTarget(block, inline, picture, extent, docProperties, wp, a, pic));
+            var name = (string?)docProperties.Attribute("name") ?? "";
+            return new PictureReference(embed.Value, width, height, LimitPictureText(alt, MaxPictureAltLength),
+                LimitPictureText(name, MaxPictureNameLength), alignment,
+                ReadPictureEditTarget(block, run, inline, picture, extent, docProperties, pictureProperties, embed, wp, a, pic));
         }
 
-        private PictureEditTarget? ReadPictureEditTarget(XElement paragraph, XElement inline, XElement picture,
-            XElement extent, XElement properties, XNamespace wp, XNamespace a, XNamespace pic)
+        private static string LimitPictureText(string value, int limit) =>
+            value.Length <= limit ? value : value[..(char.IsHighSurrogate(value[limit - 1]) ? limit - 1 : limit)];
+
+        private PictureEditTarget? ReadPictureEditTarget(XElement paragraph, XElement run, XElement inline, XElement picture,
+            XElement extent, XElement properties, XElement pictureProperties, XAttribute embed,
+            XNamespace wp, XNamespace a, XNamespace pic)
         {
             if (_locked || _trackChanges || paragraph.Descendants().Any(PreventsTableLayout) ||
                 !HasPictureChildren(extent) || !HasPictureChildren(properties) || paragraph.Elements(W("r")).Any(run =>
                     !PropertiesAllowDisplay(run, "rPr", "rStyle", null, "character")) ||
                 !HasPlainParagraphProperties(paragraph, paragraph.Element(W("pPr"))) ||
                 inline.Descendants().Any(node => (node.Name == a + "graphicFrameLocks" || node.Name == a + "picLocks") &&
-                    node.Attribute("noResize") is { } noResize && !IsOff(noResize.Value)) ||
+                    (node.Attribute("noResize") is { } noResize && !IsOff(noResize.Value) ||
+                     node.Attribute("noSelect") is { } noSelect && !IsOff(noSelect.Value))) ||
                 inline.Element(wp + "effectExtent") is { } effect &&
                     (!HasPictureChildren(effect) || effect.Attributes().Any(attribute =>
                         !attribute.IsNamespaceDeclaration && attribute.Value != "0")) ||
@@ -179,9 +193,12 @@ internal static partial class WordEditingPackage
                 geometry.Element(a + "avLst") is { } adjustments && !IsEmptyPictureElement(adjustments))
                 return null;
 
+            var canDelete = paragraph.Parent == _body && HasPictureChildren(pictureProperties) &&
+                inline.DescendantsAndSelf().Attributes().All(attribute =>
+                    attribute.Name.Namespace != embed.Name.Namespace || attribute == embed);
             var transform = shape.Element(a + "xfrm");
             if (transform is null)
-                return new(extent, null, properties);
+                return new(run, extent, null, properties, pictureProperties, embed, canDelete);
             if (transform.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration) ||
                 !HasPictureChildren(transform, a + "off", a + "ext") ||
                 transform.Element(a + "off") is not { } offset || !HasPictureChildren(offset) ||
@@ -191,7 +208,7 @@ internal static partial class WordEditingPackage
                 (string?)shapeExtent.Attribute("cy") != (string?)extent.Attribute("cy"))
                 return null;
 
-            return new(extent, shapeExtent, properties);
+            return new(run, extent, shapeExtent, properties, pictureProperties, embed, canDelete);
         }
 
         private XElement? ReadStandalonePictureRun(XElement paragraph)

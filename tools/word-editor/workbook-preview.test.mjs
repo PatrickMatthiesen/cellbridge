@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
-const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const [markup, ...scripts] = await Promise.all([
-    'Workbook.html', 'workbook-client.js', 'workbook-summary.js', 'workbook-charts.js', 'editor-session.js', 'workbook.js',
-].map(name => readFile(new URL(name, assets), 'utf8')));
+    'Workbook.html', 'workbook-client.js', 'workbook-charts.js', 'editor-session.js',
+    'workbook-formulas.js', 'workbook.js',
+].map(readAsset));
 const id = '19e24826-d120-4747-9e4b-c67676760c17';
 const api = `/custom/workbooks/${id}/`;
 const query = '?library=team%20files';
@@ -54,7 +54,8 @@ async function open(t, initial = view()) {
     const { document } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
-    grid.style.cssText = '--row-height: 28px; --column-width: 126px; --cell-font: 14px; --row-header: 46px;';
+    document.documentElement.style.cssText =
+        '--row-height: 28px; --column-width: 126px; --cell-font: 14px; --row-header: 46px;';
     grid.scrollTo = () => { grid.scrollLeft = grid.scrollTop = 0; };
     Object.defineProperties(grid, { clientWidth: { value: 740 }, clientHeight: { value: 300 } });
     const encoding = { instances: 0, inputs: [] };
@@ -114,11 +115,222 @@ async function open(t, initial = view()) {
         },
         chartLabel: () => element('workbook-charts').querySelector('svg')?.getAttribute('aria-label'),
         cell: address => element('cell-' + address).textContent,
+        formulaResult: () => element('formula-result-status').textContent,
+        calculationHint: () => element('sheet-calculation-status').textContent,
         undo: () => key(grid, 'z', true),
         redo: () => key(grid, 'y', true),
         save: () => key(document, 's', true),
     };
 }
+
+test('one invalid formula preserves unrelated results and offers a direct route to correct it', async t => {
+    const editor = await open(t);
+    editor.select('D2');
+    editor.edit('=MONTH(C2');
+    await editor.advance();
+    assert.equal(editor.requests[0].body.isolateInvalidFormulas, true);
+    const result = preview('6');
+    result.sheets[0].cells.push({ address: 'D2', value: '#VALUE!', resultType: 'error' });
+    result.sheets[0].invalidFormulas = ['D2'];
+    editor.requests[0].respond(result);
+    await setImmediate();
+    assert.equal(editor.cell('D2'), '#VALUE!');
+    assert.equal(editor.element('cell-D2').getAttribute('aria-invalid'), 'true');
+    editor.tab('Results');
+    assert.equal(editor.cell('A1'), '6.00');
+    assert.match(editor.element('notice-text').textContent, /Inputs!D2 is missing a closing parenthesis/);
+    await editor.advance(1500);
+    editor.save();
+    await setImmediate();
+    assert.equal(editor.requests.length, 1);
+    assert.equal(editor.element('save-status').textContent, 'Fix formula');
+    editor.element('fix-formula').click();
+    assert.equal(editor.document.activeElement, editor.value);
+    assert.equal(editor.value.value, '=MONTH(C2');
+    assert.equal(editor.value.selectionStart, editor.value.value.length);
+    editor.edit('=MONTH(C2)');
+    assert.equal(editor.element('fix-formula').hidden, true);
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests.at(-1).body, { version: 'v1', changes: [
+        { sheet: 'Inputs', address: 'D2', value: '=MONTH(C2)', formula: true }
+    ] });
+});
+
+test('a rejected formula save before preview allows correcting the draft and autosaving again', async t => {
+    const editor = await open(t);
+    editor.edit('=SUM("(",');
+    editor.save();
+    await setImmediate();
+    editor.requests[0].respond({ error: 'Invalid formula', sheet: 'Inputs', address: 'A1' }, { status: 422 });
+    await setImmediate();
+    assert.match(editor.element('notice-text').textContent, /Inputs!A1 is missing a closing parenthesis/);
+    editor.edit('=SUM(1,2)');
+    await editor.advance(1500);
+    assert.equal(editor.requests.at(-1).path, api + query);
+    assert.equal(editor.requests.at(-1).body.changes[0].value, '=SUM(1,2)');
+});
+
+for (const date1904 of [false, true]) {
+    test('a typed calendar date is sent as an Excel serial for MONTH, date1904=' + date1904, async t => {
+        const initial = view();
+        initial.sheets[0] = { ...inputs, date1904 };
+        const editor = await open(t, initial);
+        editor.select('C2');
+        editor.edit('24-02-2026');
+        assert.equal(editor.cell('C2'), '2026-02-24');
+        editor.select('D2');
+        editor.edit('=MONTH(C2)');
+        editor.select('E2');
+        editor.edit('2026-02-30');
+        editor.select('F2');
+        editor.edit("'2026-02-24");
+        editor.save();
+        await setImmediate();
+        const serial = (Date.UTC(2026, 1, 24) - (date1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30))) / 86400000;
+        assert.deepEqual(editor.requests.at(-1).body.changes, [
+            { ...change('Inputs', 'C2', String(serial)), format: { numberFormat: 'date' } },
+            { ...change('Inputs', 'D2', '=MONTH(C2)'), formula: true },
+            change('Inputs', 'E2', '2026-02-30'),
+            { ...change('Inputs', 'F2', '2026-02-24'), literalType: 'string' }
+        ]);
+    });
+}
+
+test('fixed imported results remain visible and read-only during previews', async t => {
+    const fixedFormula = '=IFERROR(__xludf.DUMMYFUNCTION("opaque"&" text"),1100.0)';
+    const initial = view();
+    initial.sheets[0] = { ...inputs, cells: [
+        formulaCell('B1', '1100', { formula: fixedFormula, readOnly: true, fixedImportedResult: true }),
+    ] };
+    initial.sheets[1].cells = [
+        formulaCell('A1', '1101', { formula: '=Inputs!A1+B1' }),
+        formulaCell('B1', '1100', { formula: fixedFormula, readOnly: true, fixedImportedResult: true }),
+        formulaCell('D1', '', { formula: '=IFERROR(__xludf.DUMMYFUNCTION("opaque"),"")',
+            resultType: 'text', readOnly: true, fixedImportedResult: true }),
+    ];
+    const editor = await open(t, initial);
+    assert.equal(editor.calculationHint(), '3 imported results in this workbook do not recalculate.');
+    assert.doesNotMatch(editor.calculationHint(), /may need Excel/);
+    editor.tab('Results');
+    editor.select('B1');
+    assert.equal(editor.value.value, fixedFormula);
+    assert.equal(editor.value.readOnly, true);
+    assert.equal(editor.cell('B1'), '1100');
+    assert.match(editor.formulaResult(), /fixed imported result/);
+    editor.select('B1:C1');
+    editor.element('fill-right').click();
+    assert.match(editor.element('notice-text').textContent, /read-only cell B1/);
+    assert.equal(editor.cell('C1'), '');
+    editor.select('C1');
+    editor.edit(fixedFormula);
+    assert.match(editor.element('notice-text').textContent, /Fixed imported results are read-only/);
+    editor.cancelEdit();
+    assert.equal(editor.cell('C1'), '');
+
+    editor.tab('Inputs');
+    editor.edit('4');
+    editor.tab('Results');
+    editor.select('D1');
+    assert.equal(editor.cell('B1'), '1100');
+    assert.equal(editor.cell('D1'), '');
+    assert.match(editor.formulaResult(), /fixed imported result/);
+    assert.match(editor.calculationHint(), /preview pending/);
+    await editor.advance();
+    assert.deepEqual(editor.requests[0].body.changes, [change('Inputs', 'A1', '4')]);
+    editor.requests[0].respond(preview('1104'));
+    await setImmediate();
+    assert.equal(editor.cell('A1'), '1104');
+    assert.equal(editor.cell('B1'), '1100');
+    assert.equal(editor.cell('D1'), '');
+    assert.match(editor.formulaResult(), /fixed imported result/);
+    assert.equal(editor.calculationHint(), '3 imported results in this workbook do not recalculate.');
+});
+
+test('saved and unavailable formula results are marked before a validated input changes', async t => {
+    const initial = view();
+    initial.sheets[0] = { ...inputs, layout: { validations: [{
+        ranges: [{ startRow: 1, startColumn: 1, endRow: 1, endColumn: 1 }],
+        minimum: 0, maximum: 10, allowBlank: true
+    }] } };
+    initial.sheets[1].cells.push(
+        formulaCell('C1', '', { formula: '=C1', calculated: false, resultType: null }),
+        formulaCell('D1', '', { resultType: 'blank' }),
+        formulaCell('E1', '', { formula: '=UNSUPPORTED()', calculated: false, resultType: 'blank' })
+    );
+    const editor = await open(t, initial);
+    assert.match(editor.calculationHint(), /may need Excel/);
+    assert.equal(editor.formulaResult(), '');
+    assert.equal(editor.element('input-navigation').hidden, false);
+    assert.match(editor.value.getAttribute('aria-describedby'), /cell-state/);
+    assert.equal(editor.requests.length, 0);
+
+    editor.tab('Results');
+    editor.select('B1');
+    assert.equal(editor.cell('B1'), 'cache');
+    assert.equal(editor.value.value, '=UNSUPPORTED()');
+    assert.match(editor.formulaResult(), /saved in the workbook/);
+    assert.match(editor.value.getAttribute('aria-describedby'), /formula-result-status/);
+    assert.equal(editor.element('cell-B1').classList.contains('limited-result'), true);
+
+    editor.select('C1');
+    assert.equal(editor.cell('C1'), '=C1');
+    assert.equal(editor.value.value, '=C1');
+    assert.match(editor.formulaResult(), /unavailable/);
+    assert.equal(editor.element('cell-C1').classList.contains('limited-result'), true);
+
+    editor.select('D1');
+    assert.equal(editor.cell('D1'), '');
+    assert.equal(editor.formulaResult(), '');
+    assert.equal(editor.element('cell-D1').classList.contains('limited-result'), false);
+
+    editor.select('E1');
+    assert.equal(editor.cell('E1'), '');
+    assert.match(editor.formulaResult(), /saved in the workbook/);
+    assert.equal(editor.element('cell-E1').classList.contains('limited-result'), true);
+});
+
+test('only omitted results are marked after a usable preview, including on an initially supported sheet', async t => {
+    const initial = view();
+    initial.sheets[1].cells = [formulaCell('A1', '1'), formulaCell('B1', '1')];
+    const editor = await open(t, initial);
+    assert.equal(editor.calculationHint(), '');
+    editor.edit('5');
+    assert.match(editor.calculationHint(), /preview pending/);
+    editor.tab('Results');
+    assert.equal(editor.cell('A1'), '1');
+    assert.match(editor.formulaResult(), /Updating formula/);
+    assert.equal(editor.element('grid').classList.contains('preview-unresolved'), true);
+    await editor.advance();
+    assert.match(editor.formulaResult(), /Updating formula/);
+
+    const result = preview('');
+    result.sheets[1].cells[0].resultType = 'blank';
+    editor.requests[0].respond(result);
+    await setImmediate();
+    assert.equal(editor.cell('A1'), '');
+    assert.equal(editor.formulaResult(), '');
+    assert.equal(editor.element('cell-A1').classList.contains('limited-result'), false);
+    assert.equal(editor.element('grid').classList.contains('preview-unresolved'), false);
+    assert.match(editor.calculationHint(), /may need Excel/);
+    editor.select('B1');
+    assert.equal(editor.cell('B1'), '=Inputs!A1');
+    assert.match(editor.formulaResult(), /unavailable/);
+    assert.equal(editor.element('cell-B1').classList.contains('limited-result'), true);
+
+    editor.tab('Inputs');
+    editor.edit('6');
+    editor.tab('Results');
+    assert.equal(editor.cell('A1'), '');
+    assert.equal(editor.cell('B1'), '=Inputs!A1');
+    assert.equal(editor.element('cell-B1').classList.contains('updating-result'), false);
+    editor.undo();
+    editor.undo();
+    editor.tab('Results');
+    assert.equal(editor.cell('B1'), '1');
+    assert.equal(editor.element('cell-B1').classList.contains('limited-result'), false);
+    assert.equal(editor.calculationHint(), '');
+});
 
 test('debounced previews replace cross-sheet formula results and charts without touching an active draft', async t => {
     const initial = view();
@@ -134,7 +346,7 @@ test('debounced previews replace cross-sheet formula results and charts without 
     const cached = editor.element('cell-C1');
     const unchanged = editor.element('cell-B1');
     const row = formula.parentElement;
-    assert.equal(editor.cell('A1'), '=Inputs!A1');
+    assert.equal(editor.cell('A1'), '1.00');
     assert.equal(editor.cell('B1'), '=UNSUPPORTED()');
     assert.equal(cached.textContent, '');
     assert.match(editor.chartLabel(), /Update pending/i);
@@ -264,6 +476,111 @@ test('table previews use embedded theme colors where supplied', async t => {
         ['#FF0000', '#FF9999', '#FFCCCC']);
 });
 
+async function gridStyles({ document, element }) {
+    const style = document.createElement('style');
+    style.textContent = await readAsset('workbook.css');
+    document.head.append(style);
+    return key => document.defaultView.getComputedStyle(element('cell-' + key));
+}
+
+test('white fill hides shared gridlines on all sides and No fill restores only unfilled edges', async t => {
+    const cells = [{ address: 'C2', value: '', formula: null, readOnly: false, format: { fill: '#FFFF00' } }];
+    const editor = await open(t, { ...view(), sheets: [{ ...inputs, cells }] });
+    const { document, element } = editor;
+    const paint = await gridStyles(editor);
+    const hidden = 'rgba(0, 0, 0, 0)';
+    const line = paint('A1').borderRightColor;
+    assert.notEqual(line, hidden);
+    const edges = () => [paint('A2').borderRightColor, paint('B1').borderBottomColor,
+        paint('B2').borderRightColor, paint('B2').borderBottomColor];
+    const clear = [line, line, hidden, line];
+    assert.deepEqual(edges(), clear);
+    editor.select('B2');
+    const picker = element('fill-color');
+    picker.value = '#ffffff';
+    picker.dispatchEvent(new document.defaultView.Event('change', { bubbles: true }));
+    assert.equal(element('cell-B2').style.getPropertyValue('--cell-fill'), '#FFFFFF');
+    assert.deepEqual(edges(), Array(4).fill(hidden));
+    assert.equal(paint('A2').borderBottomColor, line);
+    assert.equal(paint('B1').borderRightColor, line);
+    element('no-fill').click();
+    assert.deepEqual(edges(), clear);
+    editor.undo();
+    assert.deepEqual(edges(), Array(4).fill(hidden));
+    editor.undo();
+    assert.deepEqual(edges(), clear);
+    editor.redo();
+    assert.deepEqual(edges(), Array(4).fill(hidden));
+});
+
+test('conditional fill preserves authored borders on both sides of shared edges', async t => {
+    const cells = [{ address: 'B2', value: 'yes', formula: null, readOnly: false, rawType: 'string', appearanceId: 1 },
+        { address: 'A2', value: 'left', formula: null, readOnly: false, appearanceId: 2 }];
+    const layout = {
+        appearances: [{}, { left: '2px dashed #008800', bottom: '3px solid #0000FF' }, { right: '1px solid #FF0000' }],
+        conditionalFormats: [{ range: { startRow: 2, endRow: 2, startColumn: 2, endColumn: 2 },
+            priority: 1, text: 'yes', fill: '#FFFFFF' }]
+    };
+    const editor = await open(t, { ...view(), sheets: [{ ...inputs, cells, layout }] });
+    const paint = await gridStyles(editor);
+    assert.equal(paint('A2').borderRightColor, 'rgb(255, 0, 0)');
+    assert.equal(paint('B2').borderLeftColor, 'rgb(0, 136, 0)');
+    assert.equal(paint('B2').borderBottomColor, 'rgb(0, 0, 255)');
+    assert.equal(paint('B1').borderBottomColor, 'rgba(0, 0, 0, 0)');
+    editor.select('B2');
+    editor.edit('no');
+    assert.equal(paint('B1').borderBottomColor, paint('A1').borderBottomColor);
+    editor.undo();
+    assert.equal(paint('B1').borderBottomColor, 'rgba(0, 0, 0, 0)');
+});
+
+test('hidden gridlines and print preview keep authored borders when a fill is cleared', async t => {
+    const cells = [{ address: 'A1', value: 'text', formula: null, readOnly: false, appearanceId: 1 },
+        { address: 'B1', value: 'white', formula: null, readOnly: false, format: { fill: '#FFFFFF' } }];
+    const layout = { showGridLines: false, appearances: [{}, { bottom: '2px solid #0000FF' }] };
+    const editor = await open(t, { ...view(), sheets: [{ ...inputs, cells, layout }] });
+    const paint = await gridStyles(editor);
+    editor.select('B1');
+    editor.element('no-fill').click();
+    assert.equal(paint('A1').borderRightColor, 'rgba(0, 0, 0, 0)');
+    assert.equal(paint('A1').borderBottomColor, 'rgb(0, 0, 255)');
+    editor.undo();
+    editor.element('print').click();
+    const printed = editor.element('print-pages').querySelector('.cell');
+    const style = editor.document.defaultView.getComputedStyle(printed);
+    assert.equal(style.borderRightColor, 'rgba(0, 0, 0, 0)');
+    assert.equal(style.borderBottomColor, 'rgb(0, 0, 255)');
+});
+
+test('merged and table fills follow visible neighbors across hidden rows and viewport changes', async t => {
+    const cells = [{ address: 'C3', value: 'merged', formula: null, readOnly: false, format: { fill: '#FFFFFF' } }];
+    const layout = {
+        frozenRows: 1, frozenColumns: 1, rowHeights: { 2: 0 },
+        merges: [{ startRow: 3, startColumn: 3, endRow: 4, endColumn: 4 },
+            { startRow: 3, startColumn: 2, endRow: 5, endColumn: 2 }],
+        tables: [{ name: 'Table', style: 'TableStyleMedium2', header: true, showRowStripes: true,
+            range: { startRow: 6, startColumn: 3, endRow: 8, endColumn: 4 } }]
+    };
+    const editor = await open(t, { ...view(), sheets: [{ ...inputs, cells, layout }] });
+    const { element } = editor;
+    const has = (key, name) => element('cell-' + key).classList.contains(name);
+    assert.ok(has('C1', 'hide-grid-bottom') && has('D1', 'hide-grid-bottom'));
+    assert.ok(has('A3', 'freeze-right'));
+    assert.ok(element('cell-C1').parentElement.classList.contains('freeze-bottom'));
+    assert.ok(has('B3', 'hide-grid-right'));
+    assert.match(element('cell-B3').style.getPropertyValue('--grid-right'), /transparent 0px 40px/);
+    assert.ok(has('C5', 'hide-grid-bottom') && has('B8', 'hide-grid-right'));
+    editor.select('A100');
+    assert.equal(element('cell-C3'), null);
+    assert.equal(has('C1', 'hide-grid-bottom'), false);
+    editor.select('C3');
+    assert.ok(has('C1', 'hide-grid-bottom'));
+    element('no-fill').click();
+    assert.equal(has('C1', 'hide-grid-bottom'), false);
+    assert.equal(has('B3', 'hide-grid-right'), false);
+    assert.equal(element('cell-B3').style.getPropertyValue('--grid-right'), '');
+});
+
 test('value and format edits reuse merged cells, rows, and labels through undo and redo', async t => {
     const cells = [{ address: 'A1', value: '3', formula: null, rawType: 'number', readOnly: false }];
     const layout = { merges: [{ startRow: 1, startColumn: 1, endRow: 2, endColumn: 2 }] };
@@ -312,14 +629,15 @@ test('value and format edits reuse merged cells, rows, and labels through undo a
     assert.equal(editor.element('selection').getAttribute('style'), selection);
 });
 
-test('a same-sheet edit clears completed results in place and undo restores the saved cache', async t => {
+test('unchanged formula results stay visible through a second edit and clear when its preview fails', async t => {
     const cells = [formulaCell('B1', '4'), cachedCell('C1', '6')];
     const editor = await open(t, { ...view(), sheets: [{ ...inputs, cells }] });
     const formula = editor.element('cell-B1');
+    const label = formula.firstElementChild;
     const cached = editor.element('cell-C1');
-    editor.find('18');
+    editor.find('12');
     editor.edit('3');
-    assert.equal(formula.textContent, '=Inputs!A1');
+    assert.equal(formula.textContent, '4');
     assert.equal(cached.textContent, '');
     await editor.advance();
     editor.requests[0].respond({ version: 'v1', sheets: [{ name: 'Inputs', cells: [
@@ -329,15 +647,34 @@ test('a same-sheet edit clears completed results in place and undo restores the 
     await setImmediate();
     assert.equal(formula.textContent, '12');
     assert.equal(cached.textContent, '18');
-    assert.equal(cached.classList.contains('match'), true);
+    assert.equal(formula.classList.contains('match'), true);
 
+    const observer = new editor.document.defaultView.MutationObserver(() => {});
+    observer.observe(label, { childList: true });
     editor.edit('4');
-    assert.equal(formula.textContent, '=Inputs!A1');
+    assert.equal(formula.textContent, '12');
+    assert.equal(observer.takeRecords().length, 0);
+    observer.disconnect();
+    assert.equal(formula.classList.contains('updating-result'), true);
+    assert.match(formula.getAttribute('aria-description'), /Updating formula. Showing the previous result/);
     assert.equal(cached.textContent, '');
-    assert.equal(cached.classList.contains('match'), false);
+    assert.equal(formula.classList.contains('match'), false);
+    assert.equal(editor.element('find-result').textContent, 'No matches');
+    editor.select('B1:C1');
+    assert.match(editor.formulaResult(), /Updating formula/);
+    assert.equal(editor.element('summary').textContent, 'Count: 1');
+    await editor.advance();
+    editor.requests[1].reject(new Error('Network failed'));
+    await setImmediate();
+    assert.equal(formula.textContent, '=Inputs!A1');
+    assert.equal(formula.classList.contains('updating-result'), false);
+    assert.equal(formula.getAttribute('aria-description'), null);
+    assert.match(editor.formulaResult(), /preview failed/);
+
     editor.undo();
     editor.undo();
     assert.equal(editor.element('cell-B1'), formula);
+    assert.equal(formula.firstElementChild, label);
     assert.equal(editor.element('cell-C1'), cached);
     assert.equal(formula.textContent, '4');
     assert.equal(cached.textContent, '6');
@@ -356,9 +693,11 @@ test('value changes and undo abort previews and ignore late responses', async t 
     editor.tab('Results');
     second.respond(preview('12'));
     await setImmediate();
-    first.respond(preview('5'));
+    first.reject(new Error('Aborted preview'));
     await setImmediate();
     assert.equal(editor.cell('A1'), '12.00');
+    assert.equal(editor.formulaResult(), '');
+    assert.doesNotMatch(editor.calculationHint(), /failed|pending|stale/);
 
     editor.undo();
     await editor.advance();
@@ -374,21 +713,6 @@ test('value changes and undo abort previews and ignore late responses', async t 
     assert.doesNotMatch(editor.chartLabel(), /pending/i);
 });
 
-test('autosave keeps a completed preview visible while waiting for the saved workbook', async t => {
-    const editor = await open(t);
-    editor.edit('5');
-    editor.tab('Results');
-    await editor.advance();
-    editor.requests[0].respond(preview('5'));
-    await setImmediate();
-    assert.equal(editor.cell('A1'), '5.00');
-    const chart = editor.element('workbook-charts').querySelector('svg');
-    await editor.advance(1300);
-    assert.equal(editor.requests[1].path, api + query);
-    assert.equal(editor.cell('A1'), '5.00');
-    assert.equal(editor.element('workbook-charts').querySelector('svg'), chart);
-});
-
 test('autosave aborts preview and queued edits use the new saved version for their next preview', async t => {
     const editor = await open(t);
     editor.edit('5');
@@ -399,6 +723,11 @@ test('autosave aborts preview and queued edits use the new saved version for the
     assert.equal(first.signal.aborted, true);
     assert.equal(save.path, api + query);
     assert.equal(save.body.version, 'v1');
+    assert.match(editor.calculationHint(), /Waiting for the workbook save to update formulas/);
+    editor.tab('Results');
+    assert.equal(editor.cell('A1'), '1.00');
+    assert.match(editor.formulaResult(), /Updating formula/);
+    editor.tab('Inputs');
     editor.edit('20');
     await editor.advance();
     assert.equal(editor.requests.length, 2);
@@ -428,6 +757,218 @@ test('format changes with existing formulas leave saved results visible and skip
     assert.doesNotMatch(editor.chartLabel(), /pending/i);
 });
 
+test('ordinary save updates formula results and conditional ranges in the scrolled viewport in place', async t => {
+    const merge = { startRow: 24, endRow: 25, startColumn: 13, endColumn: 14 };
+    const initial = { ...view(), sheets: [{ ...inputs, layout: { merges: [merge], conditionalFormats: [{
+        range: { startRow: 25, endRow: 44, startColumn: 12, endColumn: 12 }, priority: 1,
+        dataBar: { color: '#9BD2C1', minLength: 10, maxLength: 90 },
+    }] }, cells: [formulaCell('L25', '20'), formulaCell('L26', '10'), formulaCell('L44', '30'),
+        { address: 'M24', value: 'Merged', formula: null, rawType: 'string', readOnly: true }] }] };
+    const editor = await open(t, initial);
+    editor.select('N27');
+    editor.select('L24');
+    const grid = editor.element('grid');
+    const scroll = [grid.scrollLeft, grid.scrollTop];
+    assert.ok(scroll.every(offset => offset > 0));
+    const input = editor.element('cell-L24');
+    const row = input.parentElement;
+    const formula = editor.element('cell-L25');
+    const label = formula.firstElementChild;
+    const merged = editor.element('cell-M24');
+    assert.equal(formula.style.getPropertyValue('--data-bar-width'), '50%');
+    assert.equal(editor.element('cell-L44'), null);
+
+    editor.edit('5');
+    await editor.advance();
+    await editor.advance(1300);
+    const [previewRequest, saveRequest] = editor.requests;
+    assert.equal(previewRequest.signal.aborted, true);
+    editor.edit('draft', true);
+    editor.value.setSelectionRange(1, 3);
+    const saved = structuredClone(initial);
+    saved.version = 'v2';
+    saved.sheets[0].cells.push({ address: 'L24', value: '5', formula: null, rawType: 'number', readOnly: false });
+    saved.sheets[0].cells.find(cell => cell.address === 'L25').value = '30';
+    saved.sheets[0].cells.find(cell => cell.address === 'L44').value = '90';
+    saveRequest.respond(saved);
+    await setImmediate();
+
+    assert.equal(editor.element('cell-L24'), input);
+    assert.equal(input.parentElement, row);
+    assert.equal(input.textContent, '5');
+    assert.equal(editor.element('cell-L25'), formula);
+    assert.equal(formula.firstElementChild, label);
+    assert.equal(formula.textContent, '30');
+    assert.equal(formula.style.getPropertyValue('--data-bar-width'), '30%');
+    assert.equal(formula.classList.contains('limited-result'), false);
+    assert.equal(editor.element('cell-M24'), merged);
+    assert.equal(merged.getAttribute('aria-colspan'), '2');
+    assert.equal(merged.getAttribute('aria-readonly'), 'true');
+    assert.deepEqual([grid.scrollLeft, grid.scrollTop], scroll);
+    assert.equal(grid.getAttribute('aria-activedescendant'), 'cell-L24');
+    assert.equal(editor.document.activeElement, editor.value);
+    assert.equal(editor.value.value, 'draft');
+    assert.deepEqual([editor.value.selectionStart, editor.value.selectionEnd], [1, 3]);
+});
+
+test('zoom and repeated previews reuse the chart signature for a loaded snapshot', async t => {
+    const editor = await open(t);
+    editor.tab('Results');
+    const { JSON } = editor.document.defaultView;
+    const stringify = t.mock.method(JSON, 'stringify');
+    editor.element('zoom-in').click();
+    editor.element('zoom-out').click();
+    editor.tab('Inputs');
+    editor.edit('5');
+    editor.tab('Results');
+    assert.match(editor.chartLabel(), /pending/i);
+    const serialized = stringify.mock.calls.map(call => call.arguments[0]);
+    assert.equal(serialized.some(value => value?.series || value?.[0]?.series), false);
+});
+
+test('a pending edit updates the chart status in place and leaves unchanged cell layout alone on save', async t => {
+    const initial = view('1', 'v2');
+    const editor = await open(t, initial);
+    editor.tab('Results');
+    const chart = editor.element('workbook-charts').firstElementChild;
+    const graphic = chart.querySelector('svg');
+    const untouched = editor.element('cell-D4');
+    const changes = [];
+    const observer = new editor.document.defaultView.MutationObserver(records => changes.push(...records));
+    observer.observe(untouched, { subtree: true, attributes: true, childList: true });
+
+    editor.select('C1');
+    editor.edit('memo');
+    assert.match(editor.chartLabel(), /pending/i);
+    assert.ok(graphic.isConnected);
+    await editor.advance();
+    editor.requests[0].respond(preview('1', 'v2'));
+    await setImmediate();
+    assert.doesNotMatch(editor.chartLabel(), /pending/i);
+    assert.ok(graphic.isConnected);
+
+    editor.save();
+    await setImmediate();
+    const saved = view('1', 'v3');
+    saved.sheets[1].cells.push({ address: 'C1', value: 'memo', rawType: 'string', readOnly: false });
+    editor.requests[1].respond(saved);
+    await setImmediate();
+    observer.disconnect();
+    assert.equal(editor.cell('C1'), 'memo');
+    assert.equal(editor.element('workbook-charts').querySelector('svg'), graphic);
+    assert.equal(editor.element('cell-D4'), untouched);
+    assert.deepEqual(changes.map(r => r.attributeName ?? r.type), []);
+});
+
+test('saving keeps the selected chart and its focus when only a sibling chart changes', async t => {
+    const initial = view();
+    initial.sheets[1].charts.push({ ...chart(10, true), title: 'Other' });
+    const editor = await open(t, initial);
+    editor.edit('5');
+    editor.tab('Results');
+    await editor.advance();
+    const result = preview('5');
+    result.sheets[1].charts.push({ ...chart(20, false), title: 'Other' });
+    editor.requests[0].respond(result);
+    await setImmediate();
+    const layer = editor.element('workbook-charts');
+    const [total, other] = layer.children;
+    const graphic = total.querySelector('svg');
+    const select = total.querySelector('.chart-select');
+    select.click();
+    select.focus();
+
+    editor.save();
+    await setImmediate();
+    const saved = view('5', 'v2');
+    saved.sheets[1].charts.push({ ...chart(40, false), title: 'Other' });
+    editor.requests[1].respond(saved);
+    await setImmediate();
+
+    assert.equal(layer.firstElementChild, total);
+    assert.equal(total.querySelector('svg'), graphic);
+    assert.equal(editor.document.activeElement, select);
+    assert.equal(select.getAttribute('aria-pressed'), 'true');
+    assert.equal(total.querySelector('.chart-delete').disabled, false);
+    assert.notEqual(layer.lastElementChild, other);
+    assert.notEqual(layer.lastElementChild.querySelector('circle[r="3"]').getAttribute('cy'),
+        other.querySelector('circle[r="3"]').getAttribute('cy'));
+});
+
+test('a format save can add and renumber equivalent styles without rebuilding the viewport', async t => {
+    const regular = { fontSize: 11, wrap: false };
+    const initial = { ...view(), sheets: [{ ...inputs, layout: { appearances: { 0: regular } } }] };
+    const editor = await open(t, initial);
+    const cell = editor.element('cell-A1');
+    const neighbour = editor.element('cell-B1');
+    editor.element('bold').click();
+    editor.save();
+    await setImmediate();
+    const saved = structuredClone(initial);
+    saved.version = 'v2';
+    saved.sheets[0].layout.appearances[3] = { ...regular, numberCode: null };
+    saved.sheets[0].cells.push({ address: 'A1', rawType: 'blank', value: '', formula: null, readOnly: false,
+        appearanceId: 3, format: { bold: true } });
+    editor.requests[0].respond(saved);
+    await setImmediate();
+    assert.equal(editor.element('cell-A1'), cell);
+    assert.equal(cell.style.fontWeight, 'bold');
+    assert.equal(editor.element('cell-B1'), neighbour);
+    editor.undo();
+    editor.save();
+    await setImmediate();
+    editor.requests[1].respond({ ...initial, version: 'v3' });
+    await setImmediate();
+    assert.equal(editor.element('cell-A1'), cell);
+    assert.equal(cell.style.fontWeight, '');
+    assert.equal(editor.element('cell-B1'), neighbour);
+});
+
+test('a changed visible appearance is painted even when the style index stays the same', async t => {
+    const initial = { ...view(), sheets: [{ ...inputs, layout: { appearances: { 0: {}, 1: { wrap: false } } },
+        cells: [{ address: 'A1', value: 'old', formula: null, rawType: 'string', readOnly: false, appearanceId: 1 }] }] };
+    const editor = await open(t, initial);
+    editor.edit('new');
+    editor.save();
+    await setImmediate();
+    const saved = structuredClone(initial);
+    saved.version = 'v2';
+    saved.sheets[0].cells[0].value = 'new';
+    saved.sheets[0].layout.appearances[1].wrap = true;
+    editor.requests[0].respond(saved);
+    await setImmediate();
+    assert.equal(editor.cell('A1'), 'new');
+    assert.ok(editor.element('cell-A1').firstElementChild.classList.contains('wrap'));
+});
+
+test('layout or permission changes in a save response use a full grid refresh', async t => {
+    for (const change of ['layout', 'permissions']) {
+        await t.test(change, async t => {
+            const initial = { ...view(), sheets: [inputs] };
+            const editor = await open(t, initial);
+            const cell = editor.element('cell-A1');
+            editor.edit('5');
+            editor.save();
+            await setImmediate();
+            const saved = structuredClone(initial);
+            saved.version = 'v2';
+            saved.sheets[0].cells = [{ address: 'A1', value: '5', formula: null, rawType: 'number', readOnly: false }];
+            if (change === 'layout') saved.sheets[0].layout = { rowHeights: { 1: 45 } };
+            else saved.canEdit = saved.canWrite = false;
+            editor.requests[0].respond(saved);
+            await setImmediate();
+            const current = editor.element('cell-A1');
+            assert.notEqual(current, cell);
+            if (change === 'layout') assert.equal(current.style.height, '60px');
+            else {
+                assert.equal(editor.element('grid').getAttribute('aria-readonly'), 'true');
+                assert.equal(current.getAttribute('aria-readonly'), 'true');
+                assert.equal(editor.value.readOnly, true);
+            }
+        });
+    }
+});
+
 test('a new formula in a plain workbook starts preview', async t => {
     const editor = await open(t, { ...view(), sheets: [inputs] });
     editor.edit('5');
@@ -440,6 +981,15 @@ test('a new formula in a plain workbook starts preview', async t => {
     await setImmediate();
     assert.equal(editor.cell('A1'), '4');
     assert.equal(editor.value.value, '=2+2');
+
+    editor.select('B1');
+    editor.edit('1');
+    assert.equal(editor.cell('A1'), '4');
+    editor.select('A1');
+    editor.edit('=3+3');
+    assert.equal(editor.cell('A1'), '=3+3');
+    assert.equal(editor.element('cell-A1').classList.contains('updating-result'), false);
+    assert.match(editor.formulaResult(), /result pending/);
 });
 
 test('a chart alone triggers preview and network failure leaves stale charts visible', async t => {
@@ -449,25 +999,34 @@ test('a chart alone triggers preview and network failure leaves stale charts vis
     editor.edit('5');
     editor.tab('Results');
     assert.match(editor.chartLabel(), /Update pending/i);
+    assert.match(editor.calculationHint(), /preview pending/);
     await editor.advance();
     editor.requests[0].reject(new Error('Network failed'));
     await setImmediate();
     assert.match(editor.chartLabel(), /Update pending/i);
+    assert.match(editor.calculationHint(), /preview failed/);
     assert.equal(editor.element('notice').hidden, true);
 });
 
 test('a preview conflict or wrong version leaves previews stale and manual save available', async t => {
     const editor = await open(t);
     editor.edit('5');
+    editor.tab('Results');
+    assert.equal(editor.cell('A1'), '1.00');
     await editor.advance();
-    editor.requests[0].respond({ error: 'Conflict' }, { status: 409 });
+    editor.requests[0].respond(preview('5', 'wrong-version'));
     await setImmediate();
+    assert.equal(editor.cell('A1'), '=Inputs!A1');
+    assert.match(editor.formulaResult(), /preview is stale/);
+    editor.tab('Inputs');
     editor.edit('12');
-    await editor.advance();
-    editor.requests[1].respond(preview('12', 'wrong-version'));
-    await setImmediate();
     editor.tab('Results');
     assert.equal(editor.cell('A1'), '=Inputs!A1');
+    await editor.advance();
+    editor.requests[1].respond({ error: 'Conflict' }, { status: 409 });
+    await setImmediate();
+    assert.equal(editor.cell('A1'), '=Inputs!A1');
+    assert.match(editor.formulaResult(), /preview failed/);
     assert.match(editor.chartLabel(), /Update pending/i);
     assert.equal(editor.element('notice').hidden, true);
     editor.save();
@@ -478,7 +1037,33 @@ test('a preview conflict or wrong version leaves previews stale and manual save 
     request.respond(view('12', 'v2'));
     await setImmediate();
     assert.equal(editor.cell('A1'), '12.00');
+    assert.equal(editor.formulaResult(), '');
     assert.equal(editor.element('save-status').textContent, 'Saved');
+});
+
+test('a completed preview stays visible during autosave and clears on conflict', async t => {
+    const editor = await open(t);
+    editor.edit('5');
+    editor.tab('Results');
+    await editor.advance();
+    editor.requests[0].respond(preview('5'));
+    await setImmediate();
+    assert.equal(editor.cell('A1'), '5.00');
+    const charts = editor.element('workbook-charts');
+    const chart = charts.querySelector('svg');
+    assert.ok(chart);
+    await editor.advance(1299);
+    assert.equal(editor.requests.length, 1);
+    await editor.advance(1);
+    const save = editor.requests[1];
+    assert.equal(save.path, api + query);
+    assert.equal(editor.cell('A1'), '5.00');
+    assert.equal(charts.querySelector('svg'), chart);
+    save.respond({ error: 'Conflict' }, { status: 409 });
+    await editor.advance();
+    assert.equal(editor.cell('A1'), '=Inputs!A1');
+    assert.match(editor.formulaResult(), /preview is stale/);
+    assert.equal(editor.requests.length, 2);
 });
 
 test('ordinary edits reuse queued patch byte counts through formatting and history', async t => {
@@ -625,20 +1210,24 @@ test('conditional formula styles and bars use live previews, including offscreen
     ];
     const cells = [formulaCell('A1', 'Qualifies', { resultType: 'text' }),
         formulaCell('B1', '10'), formulaCell('B2', '20'), formulaCell('B20', '30'),
-        { address: 'B3', value: '9000', formula: null, rawType: 'string', readOnly: false }];
+        { address: 'B3', value: '9000', formula: null, rawType: 'string', readOnly: false },
+        { address: 'B4', value: '25', formula: null, rawType: 'number', readOnly: false }];
     const editor = await open(t, { ...view(), sheets: [{ ...inputs, cells, layout: { conditionalFormats } }] });
     const statusCell = editor.element('cell-A1');
     const second = editor.element('cell-B2');
     const length = () => second.style.getPropertyValue('--data-bar-width');
+    const literalLength = () => editor.element('cell-B4').style.getPropertyValue('--data-bar-width');
     assert.equal(editor.element('cell-B20'), null);
     assert.equal(editor.element('cell-B3').classList.contains('has-data-bar'), false);
     assert.equal(statusCell.style.getPropertyValue('--conditional-fill'), '#D9EDE1');
     assert.equal(length(), '50%');
+    assert.equal(literalLength(), '70%');
 
     editor.select('D1');
     editor.edit('change');
-    assert.equal(statusCell.classList.contains('has-conditional-fill'), false);
-    assert.equal(second.classList.contains('has-data-bar'), false);
+    assert.equal(statusCell.style.getPropertyValue('--conditional-fill'), '#D9EDE1');
+    assert.equal(length(), '50%');
+    assert.equal(literalLength(), '90%');
     await editor.advance();
     editor.requests[0].respond({ version: 'v1', sheets: [{ name: 'Inputs', cells: [
         { address: 'A1', value: 'Below', resultType: 'text' },
@@ -649,6 +1238,7 @@ test('conditional formula styles and bars use live previews, including offscreen
     await setImmediate();
     assert.equal(statusCell.style.getPropertyValue('--conditional-fill'), '#F7E5D8');
     assert.equal(length(), '30%');
+    assert.equal(literalLength(), '40%');
     assert.equal(second.style.getPropertyValue('--data-bar-color'), '#9BD2C1');
     assert.equal(editor.element('cell-B2'), second);
     assert.equal(editor.element('grid').getAttribute('aria-activedescendant'), 'cell-D1');

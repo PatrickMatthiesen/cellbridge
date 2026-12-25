@@ -25,6 +25,7 @@ internal static partial class BrowserSlides
         internal SlidePart? Part { get; } = part;
         internal HashSet<uint> Ids { get; } = [];
         internal HashSet<uint> AmbiguousIds { get; } = [];
+        internal Dictionary<uint, XElement> TextOnlyTables { get; } = [];
         internal Dictionary<uint, XElement> Shapes { get; } = [];
         internal HashSet<int> BrowserPlaceholders { get; } = [];
     }
@@ -176,6 +177,8 @@ internal static partial class BrowserSlides
                 if (id > 0 && !slide.Ids.Add(id))
                     slide.AmbiguousIds.Add(id);
             }
+            if (slide.AmbiguousIds.Count != 0)
+                IndexTextOnlyTables(slide);
             IndexShapes(tree, 0);
             return slide;
 
@@ -220,7 +223,7 @@ internal static partial class BrowserSlides
             _changes.Add(path, document);
         }
 
-        private void AppendSlide()
+        private void AppendSlide(string? layoutType, LayoutReference? anchor = null)
         {
             if (_slides.Count >= MaxSlides)
                 throw new InvalidDataException("The presentation has reached the browser's slide limit.");
@@ -233,12 +236,13 @@ internal static partial class BrowserSlides
                 _blankSlide = TemplateRoot(template, "ppt/slides/slide1.xml");
                 _blankSlide.SetAttributeValue("showMasterSp", "0");
             }
-            var path = NextPart("slides/slide", ref _nextSlideNumber);
             var root = new XElement(_blankSlide);
+            var layout = (layoutType is null ? null : AddSlideLayoutShapes(ShapeTree(root), layoutType, anchor)) ?? _appendLayout!;
+            var path = NextPart("slides/slide", ref _nextSlideNumber);
             AddPart(path, root);
             AddContentType(path, PowerPointContentType + "slide+xml");
-            AddRelationship(path, _appendLayout!.Path, "slideLayout");
-            RegisterSlide(path, root, _appendLayout);
+            AddRelationship(path, layout.Path, "slideLayout");
+            RegisterSlide(path, root, layout);
         }
 
         private LayoutReference SelectAppendLayout(RawOfficeZip template)
@@ -328,12 +332,12 @@ internal static partial class BrowserSlides
             return list;
         }
 
-        private string NextPart(string relativePrefix, ref int index)
+        private string NextPart(string relativePrefix, ref int index, string extension = "xml")
         {
             var directory = _presentationPath[..(_presentationPath.LastIndexOf('/') + 1)];
             while (true)
             {
-                var path = FormattableString.Invariant($"{directory}{relativePrefix}{index++}.xml");
+                var path = FormattableString.Invariant($"{directory}{relativePrefix}{index++}.{extension}");
                 var relationships = RelationshipsPath(path);
                 if (!_zip.Contains(path) && !_documents.ContainsKey(path) && !_zip.Contains(relationships) &&
                     !_documents.ContainsKey(relationships) && !_zip.ContainsPathPrefix(path + "/") &&
@@ -349,12 +353,21 @@ internal static partial class BrowserSlides
             return source[..index] + "_rels/" + source[index..] + ".rels";
         }
 
+        private XElement? RelationshipRoot(string path, bool create = false)
+        {
+            if (!_zip.Contains(path) && !_documents.ContainsKey(path))
+            {
+                if (!create)
+                    return null;
+                AddPart(path, new XElement(Relationships + "Relationships"));
+            }
+            return Root(path, Relationships + "Relationships");
+        }
+
         private string AddRelationship(string source, string destination, string kind)
         {
             var path = RelationshipsPath(source);
-            if (!_zip.Contains(path) && !_documents.ContainsKey(path))
-                AddPart(path, new XElement(Relationships + "Relationships"));
-            var root = Root(path, Relationships + "Relationships");
+            var root = RelationshipRoot(path, create: true)!;
             var ids = root.Elements(Relationships + "Relationship").Select(element => (string?)element.Attribute("Id"))
                 .ToHashSet(StringComparer.Ordinal);
             var index = 1;

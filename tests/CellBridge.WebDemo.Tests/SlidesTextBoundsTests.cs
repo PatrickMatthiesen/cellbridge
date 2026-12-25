@@ -27,7 +27,8 @@ public sealed class SlidesTextBoundsTests
 
         var (slide, shape) = ReadShape(source);
         Assert.False(slide.HasUnsupportedContent);
-        Assert.Equal(new BrowserSlideTextBox(51, 37, 13, 14, "ctr"), shape.TextBox);
+        Assert.Equal(new BrowserSlideTextBox(51, 37, 13, 14, "ctr", LeftInset: 1, TopInset: 2, RightInset: 3,
+            BottomInset: 4), shape.TextBox);
         Assert.Equal("M50 0 L200 100 ", Assert.Single(shape.Drawing!.Paths!).Data);
         Assert.Equal((420d, 30d, 200d, 100d), (shape.X, shape.Y, shape.Width, shape.Height));
         Assert.Equal(new BrowserSlideMatrix(-2, 0, 0, 3), shape.GroupMatrix);
@@ -48,7 +49,8 @@ public sealed class SlidesTextBoundsTests
         using var source = CreateDeck(CustomGeometry("""<a:rect l="-127000" t="0" r="w" b="1333500"/>"""), ZeroInsets);
         var (slide, shape) = ReadShape(source);
         Assert.False(slide.HasUnsupportedContent);
-        Assert.Equal(new BrowserSlideTextBox(-10, 0, 0, -5, null), shape.TextBox);
+        Assert.Equal(new BrowserSlideTextBox(-10, 0, 0, -5, null, LeftInset: 0, TopInset: 0, RightInset: 0,
+            BottomInset: 0), shape.TextBox);
     }
 
     [Theory]
@@ -64,7 +66,8 @@ public sealed class SlidesTextBoundsTests
         var (slide, shape) = ReadShape(source);
         Assert.True(slide.HasUnsupportedContent);
         Assert.Equal("M50 0 L200 100 ", Assert.Single(shape.Drawing!.Paths!).Data);
-        Assert.Equal(new BrowserSlideTextBox(7.2, 1, 7.2, 3.6, "b"), shape.TextBox);
+        Assert.Equal(new BrowserSlideTextBox(7.2, 1, 7.2, 3.6, "b", LeftInset: 7.2, TopInset: 1, RightInset: 7.2,
+            BottomInset: 3.6), shape.TextBox);
         Assert.False(Assert.Single(shape.Paragraphs).ReadOnly);
     }
 
@@ -80,7 +83,8 @@ public sealed class SlidesTextBoundsTests
             """), ZeroInsets);
         var (slide, shape) = ReadShape(source);
         Assert.Equal(incomplete, slide.HasUnsupportedContent);
-        Assert.Equal(new BrowserSlideTextBox(incomplete ? 0 : 50, 0, 0, 0, null), shape.TextBox);
+        Assert.Equal(new BrowserSlideTextBox(incomplete ? 0 : 50, 0, 0, 0, null, LeftInset: 0, TopInset: 0, RightInset: 0,
+            BottomInset: 0), shape.TextBox);
         Assert.Equal("M50 0 L200 100 ", Assert.Single(shape.Drawing!.Paths!).Data);
     }
 
@@ -136,7 +140,8 @@ public sealed class SlidesTextBoundsTests
             """), ZeroInsets);
         var (slide, shape) = ReadShape(source);
         Assert.True(slide.HasUnsupportedContent);
-        Assert.Equal(new BrowserSlideTextBox(0, 25, 25, 25, null), shape.TextBox);
+        Assert.Equal(new BrowserSlideTextBox(0, 25, 25, 25, null, LeftInset: 0, TopInset: 0, RightInset: 0,
+            BottomInset: 0), shape.TextBox);
     }
 
     [Fact]
