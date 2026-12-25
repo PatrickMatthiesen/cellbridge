@@ -38,7 +38,7 @@ public sealed class WordReferenceLayoutTests
         var view = WordEditingPackage.ReadView(input);
         Assert.Equal(1, view.Layout.Blocks[0].BookmarkLink);
         Assert.Equal(1, view.Layout.Blocks[1].Bookmark);
-        Assert.Equal(new WordFootnoteLayout(6, 1, "The note.", Id: 42), Assert.Single(view.Layout.Blocks[2].Footnotes!));
+        Assert.Equal(new WordFootnoteLayout(6, "1", "The note.", Id: 42), Assert.Single(view.Layout.Blocks[2].Footnotes!));
         Assert.Equal(new[] { "Jump", "Summary", "Before after", "Editable" },
             view.Paragraphs.Select(p => string.Concat(p.Runs.Select(run => run.Text))));
         Assert.True(view.Paragraphs[0].ReadOnly);
@@ -233,7 +233,7 @@ public sealed class WordReferenceLayoutTests
         using var repeated = Package(string.Concat(Enumerable.Repeat(paragraph, 80)), Note);
         var blocks = WordEditingPackage.ReadView(repeated).Layout.Blocks;
         Assert.Equal(64, blocks.Count(block => block.Footnotes is not null));
-        Assert.All(blocks[..64], block => Assert.Equal(1, Assert.Single(block.Footnotes!).Number));
+        Assert.All(blocks[..64], block => Assert.Equal("1", Assert.Single(block.Footnotes!).Number));
         using var malformed = Package(paragraph, "<w:footnote");
         Assert.Null(Assert.Single(WordEditingPackage.ReadView(malformed).Layout.Blocks).Footnotes);
     }

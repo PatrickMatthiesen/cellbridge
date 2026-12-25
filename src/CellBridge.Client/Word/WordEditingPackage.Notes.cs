@@ -34,7 +34,25 @@ internal static partial class WordEditingPackage
             internal bool CanAppend { get; set; } = true;
             internal Dictionary<int, XElement?> Entries { get; } = new();
             internal Dictionary<int, int> ReferenceCounts { get; } = new();
-            internal Dictionary<int, int?> Numbers { get; } = new();
+            internal Dictionary<int, int> Ordinals { get; } = new();
+            internal NoteNumbering? Numbering { get; set; }
+        }
+
+        private readonly record struct NoteNumbering(int Start, bool LowerRoman)
+        {
+            private static readonly string[] Hundreds = ["", "c", "cc", "ccc", "cd", "d", "dc", "dcc", "dccc", "cm"];
+            private static readonly string[] Tens = ["", "x", "xx", "xxx", "xl", "l", "lx", "lxx", "lxxx", "xc"];
+            private static readonly string[] Ones = ["", "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix"];
+
+            internal string? Format(int index)
+            {
+                var number = Start + index;
+                if (!LowerRoman)
+                    return number.ToString(CultureInfo.InvariantCulture);
+                if (number is < 1 or > 3999)
+                    return null;
+                return new string('m', number / 1000) + Hundreds[number / 100 % 10] + Tens[number / 10 % 10] + Ones[number % 10];
+            }
         }
 
         private sealed record NoteAnchor(NoteStory Story, XElement Marker, int Id, int Offset);
@@ -48,8 +66,8 @@ internal static partial class WordEditingPackage
         {
             IndexNotePart(_footnotes, main.FootnotesPart);
             IndexNotePart(_endnotes, main.EndnotesPart);
-            var footnoteStart = ReadNoteNumberingStart(settings, _footnotes.Kind);
-            var endnoteStart = ReadNoteNumberingStart(settings, _endnotes.Kind);
+            _footnotes.Numbering = ReadNoteNumbering(settings, _footnotes.Kind);
+            _endnotes.Numbering = ReadNoteNumbering(settings, _endnotes.Kind);
             foreach (var marker in _body.Descendants().Where(IsNoteReference))
             {
                 if (!TryReadNoteId(marker, out var id) || id <= 0)
@@ -60,12 +78,11 @@ internal static partial class WordEditingPackage
                     continue;
 
                 _noteReferenceCount++;
-                var start = story == _footnotes ? footnoteStart : endnoteStart;
-                story.Numbers.TryAdd(id, start + story.Numbers.Count);
+                story.Ordinals.TryAdd(id, story.Ordinals.Count);
             }
         }
 
-        private int? ReadNoteNumberingStart(XElement? settings, string kind)
+        private NoteNumbering? ReadNoteNumbering(XElement? settings, string kind)
         {
             var name = W(kind + "Pr");
             if (_body.Descendants(name).Any(sectionProperties => sectionProperties.Ancestors(W("sectPr")).Any() &&
@@ -73,15 +90,20 @@ internal static partial class WordEditingPackage
                     element.Name.LocalName is "numFmt" or "numStart" or "numRestart")))
                 return null;
 
+            // MS-OI29500 §2.1.306: Word defaults endnotes to lowerRoman.
+            var defaultFormat = kind == "endnote" ? "lowerRoman" : "decimal";
             var matches = settings?.Descendants(name).Take(2).ToArray();
             if (matches is null or [])
-                return 1;
+                return new(1, defaultFormat == "lowerRoman");
             if (matches is not [var properties] || properties.Parent != settings ||
-                ReadValue("numFmt", "decimal") != "decimal" || ReadValue("numRestart", "continuous") != "continuous")
+                ReadValue("numRestart", "continuous") != "continuous")
                 return null;
 
-            return ushort.TryParse(ReadValue("numStart", "1"), NumberStyles.Integer, CultureInfo.InvariantCulture,
-                out var start) ? start : null;
+            var format = ReadValue("numFmt", defaultFormat);
+            if (format is not ("decimal" or "lowerRoman") ||
+                !ushort.TryParse(ReadValue("numStart", "1"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var start))
+                return null;
+            return new(start, format == "lowerRoman");
 
             string? ReadValue(string localName, string defaultValue) =>
                 properties.Descendants(W(localName)).Take(2).ToArray() switch
@@ -193,9 +215,10 @@ internal static partial class WordEditingPackage
             {
                 if (anchor.Story.Entries.GetValueOrDefault(anchor.Id) is not { } note ||
                     ReadNoteText(anchor.Story, note) is not { } text ||
-                    !anchor.Story.Numbers.TryGetValue(anchor.Id, out var number))
+                    !anchor.Story.Ordinals.TryGetValue(anchor.Id, out var index))
                     continue;
 
+                var number = anchor.Story.Numbering?.Format(index);
                 result.Add(new(anchor.Offset, number, text, anchor.Story.Kind, anchor.Id,
                     canEdit && anchor.Story.ReferenceCounts.GetValueOrDefault(anchor.Id) == 1 &&
                     EditableNoteText(anchor.Story, note) is not null));

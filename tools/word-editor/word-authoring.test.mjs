@@ -2891,8 +2891,8 @@ function noteDocument() {
     return {
         paragraphs: [paragraph(0, 'A😀B'), paragraph(1, 'Notes', true)],
         layout: { blocks: [{ canInsertNote: true }, { footnotes: [
-            { kind: 'footnote', id: 7, number: 1, offset: 2, text: 'Source', canEdit: true },
-            { kind: 'endnote', id: 7, number: 1, offset: 3, text: 'Appendix', canEdit: true },
+            { kind: 'footnote', id: 7, number: '1', offset: 2, text: 'Source', canEdit: true },
+            { kind: 'endnote', id: 7, number: 'i', offset: 3, text: 'Appendix', canEdit: true },
         ] }] },
     };
 }
@@ -2907,13 +2907,13 @@ test('Word shows a generic editable marker when a native note number cannot be d
     const content = noteDocument();
     const [footnote, endnote] = content.layout.blocks[1].footnotes;
     footnote.number = null;
-    endnote.number = 10;
+    endnote.number = 'v';
     const word = await openWord(t, { content });
     const marker = word.editor.querySelector('sup[data-word-note="footnote"]');
     assert.equal(marker.textContent, '*');
     assert.equal(marker.getAttribute('aria-label'), 'Footnote');
     assert.deepEqual([...word.editor.querySelectorAll('.word-footnote')].map(node => node.textContent),
-        ['* Source', 'Endnote 10. Appendix']);
+        ['* Source', 'Endnote v. Appendix']);
     marker.focus();
     noteKey(word, 'Enter');
     assert.equal(word.byId('word-note-label').textContent, 'Footnote');
@@ -2989,7 +2989,7 @@ test('Note markers and text edit in place, distinguish equal IDs across kinds, d
     } });
     const { editor, document, byId, requests } = word;
     const marker = editor.querySelector('sup[data-word-note="endnote"]');
-    assert.equal(marker.getAttribute('aria-label'), 'Endnote 1');
+    assert.equal(marker.getAttribute('aria-label'), 'Endnote i');
     marker.focus();
     noteKey(word, 'Enter');
     const input = byId('word-note-text');

@@ -1765,7 +1765,7 @@ test('Word commands navigate read-only headings, footnotes and comment threads',
         { ...plain.paragraphs[0], style: 'heading1' },
         paragraph(1, [run('Second', null)], 'Protected'), paragraph(2, [run('Notes', null)], 'Protected'),
     ], comments: [comment('17', 1, 'Check this', 0, 3)],
-    layout: { blocks: [{}, {}, { footnotes: [{ offset: 2, number: 1, text: 'Source' }] }] } };
+    layout: { blocks: [{}, {}, { footnotes: [{ offset: 2, number: '1', text: 'Source' }] }] } };
     const fixture = await openWord(t, { data });
     const { byId, window, document, editor, saves } = fixture;
     const { items, reason } = wordCommands(fixture);
@@ -4424,7 +4424,7 @@ test('Word displays read-only footnotes and follows internal bookmarks without s
         layout: {
             blocks: [
                 {}, { bookmarkLink: 2 }, { bookmark: 2 },
-                { footnotes: [{ offset: 6, number: 1, text: '<img src=x> Note' }] },
+                { footnotes: [{ offset: 6, number: '1', text: '<img src=x> Note' }] },
             ],
         },
     };

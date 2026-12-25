@@ -213,9 +213,11 @@ the reopened file before reapplying edits.
   Place the cursor in body text and choose **Insert footnote or endnote**.
   Ctrl+Alt+F inserts a footnote and Ctrl+Alt+D inserts an endnote. Type
   one line of up to 1,024 characters and press Enter to save or Escape to
-  cancel. Click an editable number or its note to change or delete it.
-  The browser shows notes under the paragraph so you can edit them in
-  place. The DOCX stores native footnotes and endnotes. Simple markers
+  cancel. Click an editable marker or its note to change or delete it.
+  The browser shows notes under the paragraph and respects the starting
+  number for continuous decimal and lowercase Roman numbering. It shows
+  an asterisk when it cannot determine the marker. The DOCX keeps its
+  native footnotes, endnotes and numbering settings. Simple markers
   follow edits to the surrounding text. Use separate paragraphs for
   notes, web links and comments. Complex imported notes can be read-only.
 

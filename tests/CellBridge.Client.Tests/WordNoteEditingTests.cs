@@ -32,10 +32,10 @@ public sealed class WordNoteEditingTests
         var view = View(saved);
 
         Assert.Collection(view.Layout.Blocks[0].Footnotes!,
-            note => Assert.Equal(new(0, 1, "Earlier footnote", "footnote", 2, true), note),
-            note => Assert.Equal(new(3, 2, "First footnote", "footnote", 1, true), note),
-            note => Assert.Equal(new(4, 1, "First endnote", "endnote", 1, true), note));
-        Assert.Equal(new WordFootnoteLayout(0, 2, "Second endnote edited", "endnote", 2, true),
+            note => Assert.Equal(new(0, "1", "Earlier footnote", "footnote", 2, true), note),
+            note => Assert.Equal(new(3, "2", "First footnote", "footnote", 1, true), note),
+            note => Assert.Equal(new(4, "i", "First endnote", "endnote", 1, true), note));
+        Assert.Equal(new WordFootnoteLayout(0, "ii", "Second endnote edited", "endnote", 2, true),
             Assert.Single(view.Layout.Blocks[1].Footnotes!));
         Assert.Equal("A😀B", string.Concat(view.Paragraphs[0].Runs.Select(run => run.Text)));
 
@@ -79,9 +79,9 @@ public sealed class WordNoteEditingTests
             <w:endnotePr><w:numFmt w:val="decimal"/><w:numStart w:val="10"/><w:numRestart w:val="continuous"/></w:endnotePr>
             """;
         using var original = Package(body, footnotes, endnotes, settings);
-        var firstFootnote = new WordFootnoteLayout(4, 5, "First footnote", Id: 42, CanEdit: true);
-        var firstEndnote = new WordFootnoteLayout(4, 10, "First endnote", "endnote", 7, true);
-        var secondFootnote = new WordFootnoteLayout(4, 6, "Second footnote", Id: 1, CanEdit: true);
+        var firstFootnote = new WordFootnoteLayout(4, "5", "First footnote", Id: 42, CanEdit: true);
+        var firstEndnote = new WordFootnoteLayout(4, "10", "First endnote", "endnote", 7, true);
+        var secondFootnote = new WordFootnoteLayout(4, "6", "Second footnote", Id: 1, CanEdit: true);
         var before = View(original).Layout.Blocks;
         Assert.Equal(new[] { firstFootnote, firstEndnote }, before[0].Footnotes!);
         Assert.Equal(secondFootnote, Assert.Single(before[1].Footnotes!));
@@ -92,6 +92,22 @@ public sealed class WordNoteEditingTests
         Assert.Equal(secondFootnote, Assert.Single(after[1].Footnotes!));
         Assert.Equal(Entry(original, "word/settings.xml"), Entry(edited, "word/settings.xml"));
         AssertValid(edited);
+    }
+
+    [Theory]
+    [InlineData(null, "i")]
+    [InlineData("<w:endnotePr><w:numStart w:val='5'/></w:endnotePr>", "v")]
+    [InlineData("<w:endnotePr><w:numFmt w:val='lowerRoman'/><w:numStart w:val='49'/></w:endnotePr>", "xlix")]
+    [InlineData("<w:endnotePr><w:numStart w:val='3999'/></w:endnotePr>", "mmmcmxcix")]
+    [InlineData("<w:endnotePr><w:numStart w:val='4000'/></w:endnotePr>", null)]
+    [InlineData("<w:endnotePr><w:numFmt w:val='decimal'/></w:endnotePr>", "1")]
+    public void DisplaysEndnoteNumbersUsingWordDefaultsUnlessOverridden(string? settings, string? expected)
+    {
+        const string body = """<w:p><w:r><w:t>Body</w:t><w:endnoteReference w:id="7"/></w:r></w:p>""";
+        const string endnotes = """<w:endnote w:id="7"><w:p><w:r><w:endnoteRef/><w:t>Note</w:t></w:r></w:p></w:endnote>""";
+        using var original = Package(body, endnotes: endnotes, settings: settings);
+        var note = Assert.Single(Assert.Single(View(original).Layout.Blocks).Footnotes!);
+        Assert.Equal(expected, note.Number);
     }
 
     [Theory]
@@ -135,7 +151,7 @@ public sealed class WordNoteEditingTests
         using var edited = Edit(original, new("editFootnote", 0, "Changed", NoteId: 42));
         Assert.Equal(Entry(original, "word/document.xml"), Entry(edited, "word/document.xml"));
         Assert.Equal(Entry(original, "word/endnotes.xml"), Entry(edited, "word/endnotes.xml"));
-        Assert.Equal(new WordFootnoteLayout(7, 1, "Changed", Id: 42, CanEdit: true), View(edited).Layout.Blocks[0].Footnotes![0]);
+        Assert.Equal(new WordFootnoteLayout(7, "1", "Changed", Id: 42, CanEdit: true), View(edited).Layout.Blocks[0].Footnotes![0]);
         var oldNotes = Part(original, "word/footnotes.xml").Root!.Elements().ToArray();
         var newNotes = Part(edited, "word/footnotes.xml").Root!.Elements().ToArray();
         Assert.True(XNode.DeepEquals(oldNotes[0], newNotes[0]));
@@ -145,7 +161,7 @@ public sealed class WordNoteEditingTests
         AssertValid(edited);
 
         using var noFootnote = Edit(edited, new("deleteFootnote", 0, NoteId: 42));
-        Assert.Equal(new WordFootnoteLayout(13, 1, "Endnote", "endnote", 42, true),
+        Assert.Equal(new WordFootnoteLayout(13, "i", "Endnote", "endnote", 42, true),
             Assert.Single(View(noFootnote).Layout.Blocks[0].Footnotes!));
         Assert.True(XNode.DeepEquals(oldNotes[0], Assert.Single(Part(noFootnote, "word/footnotes.xml").Root!.Elements())));
         using var noNotes = Edit(noFootnote, new("deleteEndnote", 0, NoteId: 42));
@@ -179,8 +195,8 @@ public sealed class WordNoteEditingTests
         using var original = Package(body, footnotes, endnotes);
         var blocks = View(original).Layout.Blocks;
 
-        Assert.Equal(new WordFootnoteLayout(1, 1, "First\nSecond", Id: 1), blocks[0].Footnotes![0]);
-        var shared = new WordFootnoteLayout(1, 1, "Shared", "endnote", 1);
+        Assert.Equal(new WordFootnoteLayout(1, "1", "First\nSecond", Id: 1), blocks[0].Footnotes![0]);
+        var shared = new WordFootnoteLayout(1, "i", "Shared", "endnote", 1);
         Assert.Equal(shared, blocks[0].Footnotes![1]);
         Assert.Equal(shared, Assert.Single(blocks[1].Footnotes!));
         Assert.Throws<InvalidDataException>(() => Edit(original, new("editFootnote", 0, "Changed", NoteId: 1)));

@@ -27,8 +27,8 @@ const { outputFiles: [script] } = await build({
 });
 
 const notes = [
-    { kind: 'footnote', id: 2, number: 1, offset: 1, text: 'First', canEdit: true },
-    { kind: 'endnote', id: 2, number: 1, offset: 4, text: 'Second', canEdit: true },
+    { kind: 'footnote', id: 2, number: '1', offset: 1, text: 'First', canEdit: true },
+    { kind: 'endnote', id: 2, number: 'i', offset: 4, text: 'Second', canEdit: true },
 ];
 const anchor = ({ kind, id, offset }) => ({ kind, id, offset });
 
@@ -72,7 +72,7 @@ test('editable note widgets stay out of text and carry only native anchors throu
     const row = view.dom.firstElementChild;
     assert.equal(view.state.doc.firstChild.textContent, 'A😀BC');
     assert.equal(row.querySelector('sup').previousSibling.textContent, 'A');
-    assert.deepEqual([...row.querySelectorAll('.word-footnote')].map(node => node.textContent), ['1. First', 'Endnote 1. Second']);
+    assert.deepEqual([...row.querySelectorAll('.word-footnote')].map(node => node.textContent), ['1. First', 'Endnote i. Second']);
     const body = row.querySelector('.word-footnote');
     body.textContent = 'Draft';
     api.editing.canEdit = false;
@@ -185,7 +185,7 @@ test('typing at a marker, replacing adjacent text and deleting through a marker 
 });
 
 test('reject links and joins exceeding the native anchor limit before saving', t => {
-    const eight = Array.from({ length: 8 }, (_, i) => ({ ...notes[0], id: i + 1, number: i + 1 }));
+    const eight = Array.from({ length: 8 }, (_, i) => ({ ...notes[0], id: i + 1, number: String(i + 1) }));
     const { view } = open(t, [['Left', eight], ['Right', [notes[1]]]]);
     const original = view.state.doc;
     view.dispatch(view.state.tr.addMark(1, 3, view.state.schema.marks.link.create({ value: 'https://example.com' })));

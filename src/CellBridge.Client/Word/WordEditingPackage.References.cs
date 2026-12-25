@@ -3,7 +3,7 @@ using System.Xml.Linq;
 
 namespace CellBridge.Client.Word;
 
-internal sealed record WordFootnoteLayout(int Offset, int? Number, string Text, string Kind = "footnote",
+internal sealed record WordFootnoteLayout(int Offset, string? Number, string Text, string Kind = "footnote",
     int? Id = null, bool CanEdit = false);
 internal sealed record WordReferenceLayout(string Kind, string Text, int? Target = null, int? Page = null,
     string? Prefix = null, int? Number = null);
