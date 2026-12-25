@@ -30,7 +30,9 @@ public sealed class PowerPointPresentationTests
         var command = new PowerPointDocumentCommand(PowerPointDocumentOperation.SetShapeText, "v1", 256, 2,
             "A new title\r\nSecond line");
         var (result, updatedPackage) = PowerPointDocumentPackage.Execute(input, command, "v1", canEdit: true);
-        using var updated = Assert.IsType<MemoryStream>(updatedPackage);
+        using var updated = updatedPackage;
+        Assert.NotNull(updated);
+        Assert.False(updated.CanWrite);
         Assert.Equal(PowerPointDocumentStatus.Success, result.Status);
         Assert.Equal("v1", result.Version);
         Assert.Equal(0L, updated.Position);
@@ -113,6 +115,35 @@ public sealed class PowerPointPresentationTests
 
         model.SetShapeText(256, 2, "12345678🧪 new title\nsecond line");
         Assert.Equal(edited, model.ToArray());
+    }
+
+    [Fact]
+    public void SlideEditsUseStoredZipPartNamesRegardlessOfRelationshipTargetCase()
+    {
+        const string storedSlide = "ppt/slides/Slide1.xml";
+        const string presentationRelationships = "ppt/_rels/presentation.xml.rels";
+        const string storedRelationships = "ppt/_rels/Presentation.xml.rels";
+        var original = Rewrite(Deck(), SlideOne, _ => { }, storedSlide);
+        original = Rewrite(original, presentationRelationships, _ => { }, storedRelationships);
+
+        var model = PowerPointPresentation.Open(original);
+        model.SetShapeText(256, 2, "Edited title");
+        var edited = model.ToArray();
+        Assert.True(ContainsPart(edited, storedSlide));
+        Assert.False(ContainsPart(edited, SlideOne));
+        AssertSameZipRecord(original, edited, storedRelationships);
+
+        var next = model.AddSlide(256);
+        var expanded = model.ToArray();
+        Assert.True(ContainsPart(expanded, storedRelationships));
+        Assert.False(ContainsPart(expanded, presentationRelationships));
+        Assert.Equal("Edited title", PowerPointPresentation.Open(expanded).ReadSlide(256).Shapes[0].Text);
+
+        var baseline = PowerPointPresentation.Open(edited);
+        var latest = PowerPointPresentation.Open(expanded);
+        var merge = PowerPointPresentation.Merge(baseline, latest, new PowerPointDeleteSlide(256));
+        Assert.True(merge.Succeeded, merge.Conflict);
+        Assert.Equal(next, Assert.Single(merge.Presentation!.ListSlides()).Id);
     }
 
     [Fact]
@@ -480,7 +511,7 @@ public sealed class PowerPointPresentationTests
         return zip.GetEntry(path) is not null;
     }
 
-    private static byte[] Rewrite(byte[] package, string path, Action<XDocument> edit)
+    private static byte[] Rewrite(byte[] package, string path, Action<XDocument> edit, string? storedPath = null)
     {
         var part = Part(package, path);
         edit(part);
@@ -489,7 +520,7 @@ public sealed class PowerPointPresentationTests
         using (var zip = new ZipArchive(bytes, ZipArchiveMode.Update, leaveOpen: true))
         {
             zip.GetEntry(path)!.Delete();
-            using var stream = zip.CreateEntry(path).Open();
+            using var stream = zip.CreateEntry(storedPath ?? path).Open();
             part.Save(stream);
         }
         return bytes.ToArray();

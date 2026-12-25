@@ -1,0 +1,33 @@
+.editor-font-picker {
+    --font-arrow-size: 24px;
+    inline-size: 110px;
+    block-size: var(--editor-control-size);
+}
+
+.editor-font-picker :is(#font-family, #font-name) {
+    appearance: none;
+    inline-size: calc(100% - var(--font-arrow-size));
+    block-size: 100%;
+    padding-inline: 6px 0;
+    border: 0;
+    background: transparent;
+    text-overflow: ellipsis;
+}
+
+.editor-font-picker input::placeholder { color: var(--muted); }
+
+.editor-toolbar .editor-font-picker button {
+    inline-size: var(--font-arrow-size);
+    block-size: 100%;
+    padding: 0;
+}
+
+.editor-toolbar .editor-font-picker button svg { inline-size: 12px; block-size: 12px; }
+#font-family-menu, #font-name-menu { width: 196px; height: min(360px, 60dvh); }
+
+@media (pointer: coarse), (max-width: 780px) {
+    .editor-font-picker {
+        --font-arrow-size: var(--editor-control-size);
+        inline-size: 132px;
+    }
+}

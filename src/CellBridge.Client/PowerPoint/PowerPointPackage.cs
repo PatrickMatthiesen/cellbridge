@@ -1,7 +1,5 @@
 using System.Globalization;
-using System.IO.Compression;
 using System.Xml.Linq;
-using CellBridge.Client.Excel;
 
 namespace CellBridge.Client.PowerPoint;
 
@@ -18,11 +16,11 @@ internal sealed partial class PowerPointPackage : IDisposable
     private const string PowerPointContentType = "application/vnd.openxmlformats-officedocument.presentationml.";
     internal const int MaxTextCharacters = 1_000_000;
 
-    private static readonly ExcelWorkbookLimits Limits = new();
-    private readonly ExcelMemoryBudget _budget = new(Limits.MaxSessionBytes);
-    private readonly RawExcelZip _zip;
-    private readonly ZipArchive _entries;
-    private readonly Dictionary<string, ZipArchiveEntry> _entriesByName;
+    private static readonly OfficePackageLimits Limits = new();
+    private readonly PackageMemoryBudget _budget;
+    private readonly RawOfficeZip _zip;
+    private readonly int _maxXmlDepth;
+    private readonly bool _ownsZip;
     private readonly Dictionary<string, XDocument> _loaded = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, XDocument> _changed = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _removed = new(StringComparer.OrdinalIgnoreCase);
@@ -34,14 +32,23 @@ internal sealed partial class PowerPointPackage : IDisposable
     private sealed record Shape(uint Id, XElement Element, XElement Properties);
     internal sealed record TextTarget(string SlideIdentity, string? Identity, string? Text, string? Markup);
 
-    internal PowerPointPackage(byte[] bytes)
+    internal PowerPointPackage(byte[] bytes) : this(bytes, new PackageMemoryBudget(Limits.MaxSessionBytes))
     {
-        CheckSize(bytes);
-        _zip = new RawExcelZip(bytes, Limits.MaxExpandedBytes, _budget);
+    }
+
+    private PowerPointPackage(byte[] bytes, PackageMemoryBudget budget)
+        : this(OpenZip(bytes, budget), budget, Limits.MaxXmlDepth, ownsZip: true)
+    {
+    }
+
+    internal PowerPointPackage(RawOfficeZip zip, PackageMemoryBudget budget, int maxXmlDepth, bool ownsZip = false)
+    {
+        _zip = zip;
+        _budget = budget;
+        _maxXmlDepth = maxXmlDepth;
+        _ownsZip = ownsZip;
         try
         {
-            _entries = new ZipArchive(new MemoryStream(bytes, writable: false));
-            _entriesByName = _entries.Entries.ToDictionary(entry => entry.FullName, StringComparer.OrdinalIgnoreCase);
             PresentationPart = FindRelatedPart("", "officeDocument")
                 ?? throw new InvalidDataException("The package has no presentation relationship.");
             _presentationRelationships = RelationshipsPath(PresentationPart);
@@ -58,21 +65,29 @@ internal sealed partial class PowerPointPackage : IDisposable
         }
         catch
         {
-            _entries?.Dispose();
-            _zip.Dispose();
+            Dispose();
             throw;
         }
+    }
+
+    private static RawOfficeZip OpenZip(byte[] bytes, PackageMemoryBudget budget)
+    {
+        CheckSize(bytes);
+        return new RawOfficeZip(bytes, Limits.MaxExpandedBytes, budget);
     }
 
     internal string PresentationPart { get; }
     internal bool HasChanges => _changed.Count != 0 || _removed.Count != 0;
 
-    internal static void CheckSize(byte[] bytes) => CheckSize(bytes.LongLength);
+    private const string SizeError = "The presentation exceeds the package size limit.";
 
-    internal static void CheckSize(long length)
+    internal static byte[] ReadBytes(Stream input, CancellationToken cancellationToken) =>
+        BrowserPackageInput.Read(input, Limits.MaxPackageBytes, SizeError, cancellationToken).Bytes;
+
+    internal static void CheckSize(byte[] bytes)
     {
-        if (length > Limits.MaxPackageBytes)
-            throw new InvalidDataException("The presentation exceeds the package size limit.");
+        if (bytes.LongLength > Limits.MaxPackageBytes)
+            throw new InvalidDataException(SizeError);
     }
 
     internal bool IsReadOnly()
@@ -198,13 +213,7 @@ internal sealed partial class PowerPointPackage : IDisposable
         var paragraphs = body.Elements(A + "p").ToArray();
         if (paragraphs.Any(paragraph => paragraph.Element(A + "br") is not null))
             throw new InvalidOperationException("The text body contains soft line breaks and cannot be rewritten.");
-        if (body.Elements().Any(element => element.Name != A + "p" && element.Name != A + "bodyPr" &&
-            element.Name != A + "lstStyle") || paragraphs.Any(paragraph => paragraph.Elements().Any(element =>
-            element.Name != A + "pPr" && element.Name != A + "r" && element.Name != A + "endParaRPr")) ||
-            paragraphs.SelectMany(paragraph => paragraph.Elements(A + "r"))
-                .Any(run => run.Elements(A + "t").Count() != 1 ||
-                    run.Element(A + "t")!.HasElements || run.Elements().Any(element =>
-                        element.Name != A + "rPr" && element.Name != A + "t")))
+        if (!CanRewriteText(body))
             throw new InvalidOperationException("The text body contains fields or unsupported markup.");
 
         var lines = text.Split('\n');
@@ -244,6 +253,12 @@ internal sealed partial class PowerPointPackage : IDisposable
         return true;
     }
 
+    private static bool CanRewriteText(XElement body) => body.Elements().All(element =>
+        element.Name == A + "bodyPr" || element.Name == A + "lstStyle" || element.Name == A + "p" &&
+        element.Elements().All(child => child.Name == A + "pPr" || child.Name == A + "endParaRPr" ||
+            child.Name == A + "r" && child.Elements(A + "t").Count() == 1 && !child.Element(A + "t")!.HasElements &&
+            child.Elements().All(property => property.Name == A + "rPr" || property.Name == A + "t")));
+
     private Slide GetSlide(uint id) => _slides.TryGetValue(id, out var slide)
         ? slide : throw new KeyNotFoundException($"The presentation has no slide {id}.");
 
@@ -251,7 +266,7 @@ internal sealed partial class PowerPointPackage : IDisposable
     {
         if (!_loaded.TryGetValue(part, out var document))
         {
-            document = _zip.ReadXml(part, _budget);
+            document = _zip.ReadXml(part, _budget, _maxXmlDepth);
             _loaded.Add(part, document);
         }
 
@@ -311,9 +326,8 @@ internal sealed partial class PowerPointPackage : IDisposable
     private string ExistingTarget(string source, XElement relationship)
     {
         var target = ResolveTarget(source, relationship);
-        if (!_entriesByName.TryGetValue(target, out var entry))
-            throw new InvalidDataException($"The presentation is missing '{target}'.");
-        return entry.FullName;
+        return _zip.FindPartPath(target)
+            ?? throw new InvalidDataException($"The presentation is missing '{target}'.");
     }
 
     private static string ResolveTarget(string source, XElement relationship)
@@ -343,7 +357,7 @@ internal sealed partial class PowerPointPackage : IDisposable
 
     public void Dispose()
     {
-        _entries.Dispose();
-        _zip.Dispose();
+        if (_ownsZip)
+            _zip.Dispose();
     }
 }

@@ -78,20 +78,119 @@ app's path base in links. The package includes it in generated URLs and the
 `LibraryPath` fallback for Back. Pass a URL-encoded local `returnUrl` query
 value to choose a Back destination. Include the path base in that value too.
 
+Press Alt+Q, Alt+/ or Ctrl+Shift+P to search for commands and jump to
+headings, worksheets, named ranges or slides. The Office shortcut scheme
+uses Ctrl+K for links. Select **Modern** in the search footer for Ctrl+K
+to search and Ctrl+Shift+K to edit links. On macOS, use Command instead of
+Ctrl. The browser remembers the scheme across editors.
+
+Press Alt+F10 to reach the toolbar. Select text, a range or an object to
+enable its tools. On narrow screens, swipe or use the arrows at the ends
+of the toolbar to reach more commands. In Word and Slides, choose a table
+size on the grid or enter exact row and column counts, then choose **Insert**.
+Double-click a supported divider to fit the row or column to its contents.
+Use **Download a copy** to save and download the current file. Undo and
+Redo for structural edits use retained revisions in the current tab.
+Restoring an earlier state writes a new revision. Reloads and concurrent
+changes can end the tab's history.
+
+**Version history** lists the saved revisions retained by the document
+store, including saves made outside this tab. Choose a revision to open
+a read-only preview and download that version. Editors with write access
+can confirm **Restore this version** to add it as a new revision. If the
+current file changed, reload the history before deciding whether to restore.
+
 - **Word.** In **Editing** mode, apply text highlighting from the palette or
-  choose **No color**. Set paragraph line spacing to 1, 1.15, 1.5 or 2. Text
-  edits preserve imported exact and minimum line spacing and spacing before or
-  after paragraphs. The preview uses a fixed line height for both exact and
-  minimum spacing. Use desktop Word to adjust those settings and edit tables
-  and fields.
-- **Excel.** Apply bold, italic, font color and solid fill or remove fill on
-  editable cells. Number formats are General, Number, Percent, Currency in US
-  dollars and Date in `yyyy-mm-dd`. Number, Percent and Currency show two
-  decimal places. The grid shows raw values for unsupported number formats.
-  The file keeps those formats and styles you leave alone, such as borders
-  and patterned fills. Use desktop Excel to see and edit them.
-- **Slides.** Apply bold, italic, font size from 1 to 400 pt, text color and
-  left, center or right alignment to the active paragraph. The preview uses the
+  choose **No color**. Set paragraph line spacing to 1, 1.15, 1.5 or 2,
+  or choose **Use style spacing**. Open **Paragraph settings** to adjust
+  indents, spacing and exact or minimum line heights. Use **Page setup**
+  to edit dimensions, margins, one to three equal columns, a different
+  first page and footer numbering.
+  Double-click supported headers and footers to edit their text on the page.
+  Edit a linked heading in place. Matching contents labels follow it on save.
+  Use the table of contents button to insert or update links and browser
+  page numbers from heading styles. Open its options to reorder or customize
+  entries. Use **Edit style** to change a paragraph style throughout the file.
+  Set **Outline level** on a custom style to include its paragraphs as headings.
+  Use the link shortcut on selected text to insert a web link. Place the cursor
+  in an editable paragraph to insert a table or picture there. You can
+  paste a PNG or JPEG or drop it onto text. Use **Insert footnote or endnote**
+  to add a native note. Select its number to edit it in place.
+  **Find and replace** supports case-sensitive search and regular expressions
+  within a paragraph. Regex search requires Blob workers. Select text in a
+  supported table cell to apply character formatting. Drag a picture's
+  corner to resize it. **Table layout** also controls alignment, cell padding,
+  repeated header rows and whether a row can split across pages.
+  Right-click a supported table cell or
+  picture, or focus it and press Shift+F10, for object actions. Text editing
+  keeps the browser's native context menu. General field editing still
+  requires desktop Word.
+- **Excel.** While writing a formula, click a cell or drag a range to insert
+  a reference. Drag a row or column divider to resize it without leaving
+  the cell, or double-click to fit the contents, including your draft.
+  Open **fx** with Shift+F3 to look up a function or insert it.
+  **Edit formula** returns to an invalid formula. Unrelated results stay
+  visible while you fix it. Use **Worksheet view** to freeze panes and toggle gridlines.
+  Choose **Named ranges** beside the address box to define and edit workbook
+  or worksheet names. Use **Table tools** to rename a table, change banded
+  rows or replace a calculated column with its verified values.
+  Open **Validation options** and choose **Dropdown** on a simple worksheet to create a
+  list of allowed values. Use **Data validation** to set number limits
+  or edit list choices. **Filter view** can filter one column in the current
+  tab or save value filters in the workbook on supported worksheet ranges.
+  Choose **Print worksheet** in the header or press Ctrl+P or Command+P
+  to preview the worksheet or selection. Press
+  Shift+F2 on a cell to add a note that saves in the workbook.
+  Set font, fill, alignment, wrapping and number format on editable cells.
+  Choose **No fill** in the fill color menu to restore default gridlines
+  without clearing the rest of the formatting.
+  Choose a currency, edit a supported custom format or change decimal places
+  and the thousands separator. **Cell format options** also adjusts indentation.
+  The grid shows raw values for unsupported number formats.
+  The file keeps formats and styles you leave alone. Use **Borders** to
+  change individual edges and desktop Excel to edit patterned fills.
+  Use **Manage conditional formatting rules** to edit or remove a rule.
+  Press F2 on a supported chart to edit its title, legend, colors and data
+  ranges. Right-click a cell, heading or supported chart, or focus it and
+  press Shift+F10, for its actions. Text inputs keep
+  the browser's native context menu. **Paste copied cells** carries supported
+  formatting and adjusts relative references. **Paste values** and
+  **Paste formatting** transfer one or the other. **Transpose** swaps rows
+  and columns. Drag a row or column divider or double-click to fit
+  the contents. If you have unsaved cell
+  edits, the new size saves together with them.
+- **Slides.** Open the arrow beside **New slide** for eight layouts. Use
+  **Text box** to start typing or open **Shapes** to choose a shape.
+  Choose **Draw** beside a text box or shape to place it by clicking or dragging.
+  Use **Insert chart** to create a column, bar, line or pie chart with an
+  embedded workbook. Enter values or paste a table with series names and
+  category labels. Move or resize a supported chart with its handles. Choose
+  **Duplicate slide** on the toolbar or in the thumbnail menu. Open the
+  menu with right-click or Shift+F10. Press Ctrl+D or Command+D with a
+  thumbnail focused to duplicate its slide or with an object selected
+  to duplicate the object. **Change slide layout** keeps populated fields.
+  Drag a table by its border or adjust a rounded rectangle with its
+  diamond handle. Use the toolbar to change shape fills, linear gradients,
+  outlines and slide backgrounds. Use **Theme colors** to change the accent
+  palette across supported presentations. In **Align objects**, distribute
+  three or more selected objects evenly between the outer two.
+  Flip a supported object from its context menu.
+  Edit line widths, dash patterns and arrowheads. Crop or
+  replace a supported picture and change its alternative text. Use the
+  link shortcut to attach a web link to a supported object. Double-click
+  an editable section name to rename it. **Speaker notes** stores notes
+  in the presentation. **Presenter view** shows notes, elapsed time and
+  the next slide privately while a second window shows the current slide.
+  Edit category labels, series names, values and
+  series appearance in supported charts.
+  Supported editable charts are copied with
+  independent embedded workbooks. The browser blocks duplication for slides
+  with unsupported charts, other embedded objects or comments.
+
+  Apply bullets, numbering, bold, italic, underline, strikethrough,
+  font, size from 1 to 400 pt, text color and
+  alignment to the active paragraph or a supported table cell. Use text box
+  settings for insets, wrapping and vertical alignment. The preview uses the
   first nonempty text run's formatting for mixed paragraphs. Saves keep run
   differences for properties you leave alone and preserve omitted content such
   as pictures. If a paragraph has several text colors,
@@ -103,13 +202,22 @@ value to choose a Back destination. Include the path base in that value too.
 Visible browser editors check the stored document version about every five
 seconds. They refresh automatically after a save when there is no local draft
 or pending editor action. If the editor is busy, the update waits. The checks
-report saved versions only. Unsaved keystrokes stay in the local editor.
+report saved versions only. Position updates contain no draft text.
 
 **Also here** shows other browser users with read access to that document,
 including readers. Set a display name on the authenticated CellBridge actor
 to make that user visible. The list shows one entry per other account and
-omits missing names and names that match the account's subject ID. Desktop
-Office users do not join browser presence.
+omits missing names and names that match the account's login or subject ID.
+Choose a name to jump to the person's cursor or selection when both editors
+can locate it in the same saved version. Desktop Office users do not join
+browser presence.
+
+The browser sends numeric positions for Word body text and table cells,
+worksheet cells and ranges, and slide objects, table cells and text.
+Positions travel over a
+same-origin WebSocket at the editor API's `/presence/live` route. If a proxy
+blocks the upgrade, the regular `/presence` checks carry positions instead.
+Neither path saves cursors to the document.
 
 Browser presence lives in each host process. The host tracks up to 2,048 tabs,
 32 per document generation under an editor route and 8 per account in that

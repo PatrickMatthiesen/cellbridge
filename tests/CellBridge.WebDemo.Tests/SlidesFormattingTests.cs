@@ -18,18 +18,19 @@ public sealed class SlidesFormattingTests
         Assert.Equal(72, shape.Y);
         Assert.Equal(432, shape.Width);
         Assert.Equal(72, shape.Height);
-        Assert.Equal(new BrowserSlideFormat(true, true, 32.5, "#4f81bd", "center"), shape.Paragraphs[0].Format);
+        Assert.Equal(new BrowserSlideFormat(true, true, 32.5, "#4f81bd", "center", true, "Aptos", List: "none"), shape.Paragraphs[0].Format);
         Assert.True(shape.Paragraphs[0].Mixed);
         Assert.True(shape.Paragraphs[1].ReadOnly);
-        Assert.Equal(new BrowserSlideFormat(true, true, 32.5, "#4f81bd", "center"), shape.Paragraphs[2].Format);
+        Assert.Equal(new BrowserSlideFormat(true, true, 32.5, "#4f81bd", "center", FontFamily: "Calibri"), shape.Paragraphs[2].Format);
         Assert.Null(shape.Paragraphs[2].Mixed);
 
         using var projection = JsonDocument.Parse(JsonSerializer.Serialize(shape.Paragraphs[0], JsonSerializerOptions.Web));
         Assert.True(projection.RootElement.GetProperty("mixed").GetBoolean());
         Assert.Equal(32.5, projection.RootElement.GetProperty("format").GetProperty("fontSize").GetDouble());
-        Assert.Equal(["bold", "italic", "color", "fontSize"],
+        Assert.Equal(["bold", "italic", "color", "fontSize", "underline", "fontFamily"],
             projection.RootElement.GetProperty("mixedProperties").EnumerateArray().Select(value => value.GetString()));
-        Assert.Matches("^[0-9a-f]{64}$", projection.RootElement.GetProperty("formatFingerprint").GetString()!);
+        Assert.Equal("67b1619b72ce24475073a64400bee9e0566854bd14026c05ae305d3a827e4a02",
+            projection.RootElement.GetProperty("formatFingerprint").GetString());
 
         var change = JsonSerializer.Deserialize<BrowserSlideChange>(
             """{"slide":0,"shape":7,"paragraph":0,"text":"Original title","format":{"italic":false,"color":"#ba4321","align":"right"}}""",
@@ -38,9 +39,9 @@ public sealed class SlidesFormattingTests
         using var edited = BrowserSlides.Apply(source, [change]);
         var saved = TextShape(BrowserSlides.Read(edited));
         Assert.Equal("Original title", saved.Paragraphs[0].Text);
-        Assert.Equal(new BrowserSlideFormat(true, false, 32.5, "#ba4321", "right"), saved.Paragraphs[0].Format);
+        Assert.Equal(new BrowserSlideFormat(true, false, 32.5, "#ba4321", "right", true, "Aptos", List: "none"), saved.Paragraphs[0].Format);
         Assert.True(saved.Paragraphs[0].Mixed);
-        Assert.Equal(["bold", "fontSize"], saved.Paragraphs[0].MixedProperties!);
+        Assert.Equal(["bold", "fontSize", "underline", "fontFamily"], saved.Paragraphs[0].MixedProperties!);
         Assert.Equal(shape.Paragraphs[2].FormatFingerprint, saved.Paragraphs[2].FormatFingerprint);
         Assert.Equal((shape.X, shape.Y, shape.Width, shape.Height), (saved.X, saved.Y, saved.Width, saved.Height));
 
@@ -98,6 +99,32 @@ public sealed class SlidesFormattingTests
     }
 
     [Fact]
+    public void FingerprintsRepeatedRunPropertiesWithTheirOriginalXml()
+    {
+        using var source = new MemoryStream();
+        source.Write(SlidesTestDeck.CreateWithContent());
+        source.Position = 0;
+        using (var document = PresentationDocument.Open(source, true))
+        {
+            var body = Assert.Single(SlidesTestDeck.OrderedSlides(document)).Slide!.Descendants<P.TextBody>().Single();
+            body.ReplaceChild(new A.Paragraph("""
+                <a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                  <a:r><a:rPr b="1" i="0"/><a:t>A</a:t></a:r>
+                  <a:r><a:rPr b="1" i="0"/><a:t>B</a:t></a:r>
+                  <a:r><a:rPr i="0" b="1"/><a:t>C</a:t></a:r>
+                  <a:r xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/main"><d:rPr i="0" b="1"/><a:t>D</a:t></a:r>
+                  <a:r><a:rPr i="0" b="1"></a:rPr><a:t>E</a:t></a:r>
+                </a:p>
+                """), body.Elements<A.Paragraph>().First());
+        }
+
+        source.Position = 0;
+        var paragraph = TextShape(BrowserSlides.Read(source)).Paragraphs[0];
+        Assert.Equal("ABCDE", paragraph.Text);
+        Assert.Equal("6adba5457b45bc38232ffa7d4390f89c58668149e4ae78aa7434cb8ea36a49fb", paragraph.FormatFingerprint);
+    }
+
+    [Fact]
     public void FingerprintsAChangeThatLeavesTheFirstRunAndMixedFlagTheSame()
     {
         using var source = ImportPresentation();
@@ -113,7 +140,7 @@ public sealed class SlidesFormattingTests
 
         source.Position = 0;
         var before = TextShape(BrowserSlides.Read(source)).Paragraphs[0];
-        Assert.Equal(new BrowserSlideFormat(false, false, 24, "#ff0000", "center"), before.Format);
+        Assert.Equal(new BrowserSlideFormat(false, false, 24, "#ff0000", "center", FontFamily: "Calibri", List: "none"), before.Format);
         Assert.True(before.Mixed);
         Assert.Equal(["color", "fontSize"], before.MixedProperties!);
         source.Position = 0;
@@ -151,7 +178,7 @@ public sealed class SlidesFormattingTests
 
         source.Position = 0;
         var before = TextShape(BrowserSlides.Read(source)).Paragraphs[0];
-        Assert.Equal(["bold", "italic", "color", "fontSize"], before.MixedProperties!);
+        Assert.Equal(["bold", "italic", "color", "fontSize", "underline", "fontFamily"], before.MixedProperties!);
         source.Position = 0;
         using (var document = PresentationDocument.Open(source, true))
         {
@@ -222,7 +249,7 @@ public sealed class SlidesFormattingTests
         using var source = ImportPresentation();
         var patch = new BrowserSlideFormat(Bold: false, FontSize: 400, Align: "left");
         using var edited = BrowserSlides.Apply(source, [new(0, SlidesTestDeck.TextShapeId, 2, "", patch)]);
-        Assert.Equal(patch with { Italic = true, Color = "#4f81bd" },
+        Assert.Equal(patch with { Italic = true, Color = "#4f81bd", FontFamily = "Calibri" },
             TextShape(BrowserSlides.Read(edited)).Paragraphs[2].Format);
 
         edited.Position = 0;
@@ -294,15 +321,15 @@ public sealed class SlidesFormattingTests
         Assert.Equal(2, saved.Slides.Length);
         var title = Assert.Single(saved.Slides[0].Shapes, shape => shape.Role == -1);
         Assert.True(title.Id > 0);
-        Assert.Equal(new BrowserSlideFormat(false, false, 33.25, Align: "center"), title.Paragraphs[0].Format);
+        Assert.Equal(new BrowserSlideFormat(false, false, 33.25, Align: "center", FontFamily: "Calibri"), title.Paragraphs[0].Format);
         Assert.Equal("", title.Paragraphs[0].Text);
         var appendedBody = Assert.Single(saved.Slides[1].Shapes, shape => shape.Role == -2);
-        Assert.Equal(new BrowserSlideFormat(false, false, 24, "#123abc", "right"), appendedBody.Paragraphs[0].Format);
+        Assert.Equal(new BrowserSlideFormat(false, false, 24, "#123abc", "right", FontFamily: "Calibri"), appendedBody.Paragraphs[0].Format);
 
         edited.Position = 0;
         using var reopened = BrowserSlides.Apply(edited, [new(0, title.Id, 0, "", new(Italic: true))]);
         var updated = Assert.Single(BrowserSlides.Read(reopened).Slides[0].Shapes, shape => shape.Id == title.Id);
-        Assert.Equal(new BrowserSlideFormat(false, true, 33.25, Align: "center"), updated.Paragraphs[0].Format);
+        Assert.Equal(new BrowserSlideFormat(false, true, 33.25, Align: "center", FontFamily: "Calibri"), updated.Paragraphs[0].Format);
 
         reopened.Position = 0;
         using var document = PresentationDocument.Open(reopened, false);

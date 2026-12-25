@@ -19,9 +19,7 @@ internal static partial class WordEditingPackage
         {
             requestedParagraph = null;
             var result = new Dictionary<int, List<CommentMarker>>();
-            var ranges = new HashSet<(string Kind, string Id)>();
-            var fieldDepth = 0;
-            var deletionRanges = 0;
+            var ranges = BlockRanges;
             var markerCount = 0;
             for (var index = 0; index < _blocks.Length; index++)
             {
@@ -29,13 +27,11 @@ internal static partial class WordEditingPackage
                 var markers = block.Descendants().Where(IsCommentAnchorMarker).Take(MaxComments * 3 + 1).ToArray();
                 if (markers.Length > MaxComments * 3 - markerCount)
                     throw new InvalidDataException("The document exceeds the browser's comment anchor limit.");
-                var uncertain = fieldDepth != 0 || deletionRanges != 0;
-                UpdateRanges(block, ref fieldDepth, ref deletionRanges, ranges);
-                var paragraph = (markers.Length > 0 || index == requestedSource) && !uncertain && fieldDepth == 0 && deletionRanges == 0
+                var paragraph = (markers.Length > 0 || index == requestedSource) && ranges[index].CanDisplay
                     ? MapCommentParagraph(block) : null;
                 var suppressed = paragraph is { Length: 0 } &&
                     (paragraph.Hidden || block.Descendants().Any(IsExcludedDisplayContent));
-                if (index == requestedSource && !suppressed && !ranges.Any(range => range.Kind == "perm"))
+                if (index == requestedSource && !suppressed && !ranges[index].ContinuesPermission)
                     requestedParagraph = paragraph;
                 foreach (var marker in markers)
                 {
@@ -232,6 +228,12 @@ internal static partial class WordEditingPackage
 
         private void SplitCommentRun(XElement run, int offset, XElement[] markers)
         {
+            var (left, right) = SplitTextRun(run, offset);
+            run.ReplaceWith(left, markers, right);
+        }
+
+        private (XElement Left, XElement Right) SplitTextRun(XElement run, int offset, bool allowNoteReferences = false)
+        {
             var left = new XElement(run.Name, run.Attributes());
             var right = new XElement(run.Name, run.Attributes());
             var position = 0;
@@ -243,7 +245,8 @@ internal static partial class WordEditingPackage
                     right.Add(properties);
                     continue;
                 }
-                var length = node is XElement child ? CommentRunChildLength(child)!.Value : 0;
+                var length = node is XElement child && !(allowNoteReferences && IsNoteReference(child))
+                    ? CommentRunChildLength(child)!.Value : 0;
                 if (position >= offset)
                     right.Add(node);
                 else if (position + length <= offset)
@@ -257,7 +260,7 @@ internal static partial class WordEditingPackage
                 }
                 position += length;
             }
-            run.ReplaceWith(left, markers, right);
+            return (left, right);
         }
 
         private static XElement SplitTextElement(XElement original, string text)

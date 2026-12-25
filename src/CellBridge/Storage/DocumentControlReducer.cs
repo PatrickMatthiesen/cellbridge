@@ -11,6 +11,33 @@ namespace CellBridge.Storage.Abstractions;
 /// <summary>Current-document decisions executed under the affected document's guard. Performs no I/O.</summary>
 public static class DocumentControlReducer
 {
+    /// <summary>Applies coordination changes within an accepted publication.</summary>
+    public static ControlResult ApplyPublication(DocumentControlRead current, PreparedDocumentPublication publication)
+    {
+        var expiration = ExpireForPublication(current);
+        var active = expiration.Current;
+        var coordination = active.Coordination;
+        if (!publication.SignalBrowserSave || publication.Revision is null ||
+            publication.Receipt.ContentVersion == current.Head.ContentVersion ||
+            coordination.CoauthorTransitionPending || coordination.CoauthorClients.Length != 1 ||
+            !publication.LockAttributes.TryGetValue("ClientID", out var browserClient) ||
+            !publication.LockAttributes.TryGetValue("SchemaLockID", out var schemaId))
+            return expiration;
+
+        var coauthorClient = coordination.CoauthorClients[0];
+        if (SameClient(coauthorClient, browserClient) ||
+            !coordination.SchemaOwners.Any(lease => lease.OwnerSubject == publication.Admission.Actor.Subject &&
+                SameClient(lease.Client, browserClient) && StringComparer.OrdinalIgnoreCase.Equals(lease.Id, schemaId)))
+            return expiration;
+
+        var coauthor = coordination.SchemaOwners.FirstOrDefault(lease => SameClient(lease.Client, coauthorClient));
+        if (coauthor is null || coauthor.BrowserRefreshPending) return expiration;
+        return new(active with { Coordination = coordination with
+        {
+            SchemaOwners = coordination.SchemaOwners.Replace(coauthor, coauthor with { BrowserRefreshPending = true }),
+        } }, true);
+    }
+
     /// <summary>Captures time-driven cleanup in the same transaction as an accepted publication.</summary>
     public static ControlResult ExpireForPublication(DocumentControlRead current)
     {
@@ -170,6 +197,10 @@ public static class DocumentControlReducer
         if (response.ErrorCode == "FileUnauthorizedAccess" || response.ErrorCode == "InvalidArgument" &&
             request.Type is SubRequestType.SchemaLock or SubRequestType.ExclusiveLock or SubRequestType.Coauth)
             return new(current, false) { ErrorCode = response.ErrorCode, Response = response };
+        if (response.ErrorCode == "Success" && request.Type == SubRequestType.Coauth &&
+            request.SubRequestDataAttributes.GetValueOrDefault("CoauthRequestType") == "GetCoauthoringStatus" &&
+            command.ObservedRevision == (current.Head.LifecycleGeneration, current.Head.LatestRevisionNumber))
+            coordinator.AcknowledgeBrowserRefresh(request);
         var next = document.CaptureControl(current, coordinator.Capture());
         next = next with { Coordination = CoordinationFencing.Capture(current.Coordination, next.Coordination) };
         // Inline editor data is bounded independently of retained file history.

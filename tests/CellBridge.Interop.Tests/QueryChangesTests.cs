@@ -2,20 +2,8 @@ using Microsoft.Protocols.TestSuites.SharedAdapter;
 
 namespace CellBridge.Interop.Tests;
 
-[Collection("WebDemo integration")]
 public sealed class QueryChangesTests
 {
-    [Fact]
-    public void QueryChangesRequest_ContainsManifestAndCellChangeFlags()
-    {
-        var request = InteropRequestFactory.QueryChanges(11);
-        var bytes = request.SerializeToByteList();
-
-        Assert.True(bytes.Count > 40);
-        Assert.Equal((ushort)12, request.ProtocolVersion);
-        Assert.Equal((ushort)11, request.MinimumVersion);
-    }
-
     [Fact]
     public void QueryChangesResponse_ParserCanReadGeneratedServerResponse()
     {

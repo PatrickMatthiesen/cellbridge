@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Xml.Linq;
-using CellBridge.Client.Excel;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 
@@ -15,9 +14,9 @@ internal sealed class WordPackage : IDisposable
     private const string ContentTypesPart = "[Content_Types].xml";
     private const string Transitional = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     private const string Strict = "http://purl.oclc.org/ooxml/wordprocessingml/main";
-    private static readonly ExcelWorkbookLimits ZipLimits = new();
-    private readonly ExcelMemoryBudget _budget = new(ZipLimits.MaxSessionBytes);
-    private readonly RawExcelZip _zip;
+    private static readonly OfficePackageLimits ZipLimits = new();
+    private readonly PackageMemoryBudget _budget = new(ZipLimits.MaxSessionBytes);
+    private readonly RawOfficeZip _zip;
     private readonly string _documentPart;
     private readonly string? _stylesPart;
     private string? _commentsPart;
@@ -34,7 +33,7 @@ internal sealed class WordPackage : IDisposable
         if (bytes.LongLength > ZipLimits.MaxPackageBytes)
             throw new InvalidDataException("The Word document exceeds the package size limit.");
         _budget.Charge(bytes.LongLength);
-        _zip = new RawExcelZip(bytes, ZipLimits.MaxExpandedBytes, _budget);
+        _zip = new RawOfficeZip(bytes, ZipLimits.MaxExpandedBytes, _budget);
         try
         {
             using var stream = new MemoryStream(bytes, writable: false);

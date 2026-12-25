@@ -25,12 +25,17 @@ jobs:
           npm test
       - name: Run workbook summary tests
         run: node --test tests/CellBridge.WebDemo.Tests/workbook-summary.test.mjs
-      - name: Verify the committed editor bundle and license notice
+      - name: Verify the committed editor bundles and license notice
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git ls-files --error-unmatch src/CellBridge.Editors.AspNetCore/Assets/word-engine.js src/CellBridge.Editors.AspNetCore/Assets/word-engine.LICENSE.txt
+          assets=src/CellBridge.Editors.AspNetCore/Assets
           npm --prefix tools/word-editor run build
-          git diff --exit-code HEAD -- src/CellBridge.Editors.AspNetCore/Assets/word-engine.js src/CellBridge.Editors.AspNetCore/Assets/word-engine.LICENSE.txt
+          changes=$(git status --porcelain --untracked-files=all -- "$assets/bundles" "$assets/word-engine.js" "$assets/word-engine.LICENSE.txt")
+          if [ -n "$changes" ]; then
+            echo "Rebuild and commit the editor assets with npm --prefix tools/word-editor run build"
+            echo "$changes"
+            exit 1
+          fi
 
   cli:
     name: Installed CLI (${{ matrix.os }})

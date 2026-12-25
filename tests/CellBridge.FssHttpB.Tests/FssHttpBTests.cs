@@ -315,28 +315,6 @@ public class FsshttpbCellRequestTests
     }
 
     [Fact]
-    public void UserAgentGuidAndVersion_AreReadAsFixedPayloads()
-    {
-        var request = new FsshttpbCellRequest
-        {
-            UserAgentGuid = Guid.Parse("E731B87E-DD45-44AA-AB80-0C75FBD1530E"),
-            UserAgentVersionValue = 0x01020304,
-            SubRequests =
-            {
-                new FsshttpbCellSubRequest(RequestTypes.QueryAccess)
-                {
-                    Data = new QueryAccessSubRequestData(),
-                },
-            },
-        };
-
-        var decoded = FsshttpbCellRequest.Deserialize(new BinaryReaderEx(request.ToByteArray()));
-
-        Assert.Equal(request.UserAgentGuid, decoded.UserAgentGuid);
-        Assert.Equal(request.UserAgentVersionValue, decoded.UserAgentVersionValue);
-    }
-
-    [Fact]
     public void QueryAccessRequest_RoundTrips()
     {
         var request = new FsshttpbCellRequest

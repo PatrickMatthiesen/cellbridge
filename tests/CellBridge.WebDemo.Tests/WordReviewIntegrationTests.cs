@@ -70,6 +70,38 @@ public sealed class WordReviewIntegrationTests
     }
 
     [Fact]
+    public async Task SavesAParagraphRangeAtomicallyAndReopensItsRevisions()
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        using var owner = await fixture.SignInAsync(Owner);
+        using var original = Create("""
+            <w:p><w:r><w:t>Start first</w:t></w:r></w:p>
+            <w:p><w:r><w:t>second end</w:t></w:r></w:p>
+            """);
+        var (id, _) = await SeedAsync(fixture, original);
+        var before = await ReadAsync(owner, id);
+        var change = new { kind = "suggest", source = 0, start = 6, endSource = 1, end = 6, replacementParagraphs = new[] { "new" } };
+        using var response = await PostAsync(owner, id, before, before.CsrfToken, change);
+        var saved = await ReadResponseAsync(response);
+        Assert.NotEqual(before.Version, saved.Version);
+        Assert.Equal(4, saved.Revisions.Length);
+        Assert.All(saved.Revisions, revision => Assert.Equal(Owner, revision.Author));
+        using var stale = await PostAsync(owner, id, before, before.CsrfToken, change);
+        await AssertErrorAsync(stale, HttpStatusCode.Conflict);
+        var reopened = await ReadAsync(owner, id);
+        Assert.Equal(saved.Version, reopened.Version);
+        Assert.Equal(saved.Revisions, reopened.Revisions);
+
+        while (reopened.Revisions.FirstOrDefault() is { } target)
+        {
+            using var decision = await PostAsync(owner, id, reopened, reopened.CsrfToken,
+                new { kind = "accept", target.Source, target.Id, target.Start, target.Length });
+            reopened = await ReadResponseAsync(decision);
+        }
+        Assert.Equal("Start new end", VisibleText(Assert.Single((await ReadAsync(owner, id)).Paragraphs)));
+    }
+
+    [Fact]
     public async Task ReviewSavesRequireWriteAccessAndAntiforgery()
     {
         await using var fixture = await BrowserEditorFixture.StartAsync();

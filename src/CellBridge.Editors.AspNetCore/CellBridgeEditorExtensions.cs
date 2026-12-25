@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -22,7 +25,7 @@ public static class CellBridgeEditorExtensions
     private const string JavaScript = "text/javascript; charset=utf-8";
     private const string Css = "text/css; charset=utf-8";
     private const string Text = "text/plain; charset=utf-8";
-    private static readonly string AssetVersion = typeof(CellBridgeEditorExtensions).Module.ModuleVersionId.ToString("N");
+    private static readonly string AssetVersion = ComputeAssetVersion();
 
     public static IServiceCollection AddCellBridgeEditors(this IServiceCollection services)
     {
@@ -42,8 +45,8 @@ public static class CellBridgeEditorExtensions
         var assets = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["cellbridge-icon.png"] = "image/png",
-            ["editor-session.js"] = JavaScript,
-            ["editor-presence.css"] = Css,
+            ["editor.js"] = JavaScript,
+            ["editor.css"] = Css,
         };
         if (options.EnableWord)
         {
@@ -52,7 +55,6 @@ public static class CellBridgeEditorExtensions
             assets["word.js"] = JavaScript;
             assets["word-engine.js"] = JavaScript;
             assets["word-engine.LICENSE.txt"] = Text;
-            assets["word-workspace.js"] = JavaScript;
         }
         if (options.EnableWorkbook)
         {
@@ -60,7 +62,6 @@ public static class CellBridgeEditorExtensions
             assets["workbook.css"] = Css;
             assets["workbook.js"] = JavaScript;
             assets["workbook-client.js"] = JavaScript;
-            assets["workbook-summary.js"] = JavaScript;
             assets["workbook-client.d.ts"] = Text;
         }
         if (options.EnableSlides)
@@ -98,6 +99,14 @@ public static class CellBridgeEditorExtensions
             var routeBase = request.PathBase.Add(new PathString(pagePath[..groupEnd]));
             var assetUrl = routeBase.Add(new PathString($"{AssetPath}/{AssetVersion}")).ToUriComponent();
             var apiUrl = routeBase.Add(new PathString($"/api/{section}/{id:D}")).ToUriComponent();
+            // A historical page must never fall back to the writable endpoint.
+            if (request.Query.TryGetValue("revision", out var revisions))
+            {
+                if (revisions.Count != 1 ||
+                    !ulong.TryParse(revisions[0], NumberStyles.None, CultureInfo.InvariantCulture, out var revision) || revision == 0)
+                    return Results.BadRequest("Invalid document version.");
+                apiUrl += "/versions/" + revision.ToString(CultureInfo.InvariantCulture);
+            }
             var libraryUrl = request.PathBase.Add(libraryPath).ToUriComponent();
             if (assetUrl.StartsWith("//", StringComparison.Ordinal) || libraryUrl.StartsWith("//", StringComparison.Ordinal))
                 return Results.BadRequest();
@@ -111,8 +120,26 @@ public static class CellBridgeEditorExtensions
                 .Replace("{{assets}}", encoder.Encode(assetUrl), StringComparison.Ordinal)
                 .Replace("{{apiUrl}}", encoder.Encode(apiUrl), StringComparison.Ordinal)
                 .Replace("{{libraryUrl}}", encoder.Encode(libraryUrl), StringComparison.Ordinal);
+            context.Response.Headers.CacheControl = "private, no-store";
             return Results.Content(html, "text/html; charset=utf-8");
         }).RequireAuthorization();
+    }
+
+    private static string ComputeAssetVersion()
+    {
+        // Hash the sorted manifest once. Each entry is a NUL-terminated name
+        // followed by a fixed-length digest, independent of assembly metadata.
+        var assembly = typeof(CellBridgeEditorExtensions).Assembly;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var name in assembly.GetManifestResourceNames()
+            .Where(name => name.StartsWith(ResourcePrefix, StringComparison.Ordinal)).Order(StringComparer.Ordinal))
+        {
+            using var stream = assembly.GetManifestResourceStream(name)!;
+            hash.AppendData(Encoding.UTF8.GetBytes(name[ResourcePrefix.Length..]));
+            hash.AppendData([0]);
+            hash.AppendData(SHA256.HashData(stream));
+        }
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
     }
 
     private static Stream? OpenResource(string name) =>

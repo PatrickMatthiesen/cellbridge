@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 
@@ -6,7 +7,9 @@ namespace CellBridge.Client.Excel;
 
 internal static partial class ExcelFormula
 {
-    private enum ReferenceRewrite { Translate, Relative, Pattern }
+    internal const int MaxLength = 8192;
+
+    private enum ReferenceRewrite { Translate, StructuralCopy, Relative, Pattern }
 
     // Known dynamic-array producers are excluded because their metadata and spill ranges
     // cannot be authored by this editor.
@@ -37,9 +40,58 @@ internal static partial class ExcelFormula
         "CHOOSE", "IF", "INDEX", "INDIRECT", "OFFSET", "_xlfn.XLOOKUP"
     };
 
+    internal static string RewriteWorksheetQualifiers(string formula, Func<string, string?> rename)
+    {
+        Validate(formula);
+        var previous = default(Token);
+        var copied = 0;
+        StringBuilder? result = null;
+        foreach (var token in Tokens(formula))
+        {
+            if (token.Kind == TokenKind.Sheet)
+            {
+                var name = formula.AsSpan(token.Start, token.End - token.Start - 1);
+                if (!name.Equals("#REF", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Whitespace around a 3-D separator can leave the first endpoint in its own token.
+                    if (name.IndexOfAny(':', '[', ']') >= 0 ||
+                        previous.End > previous.Start && formula[previous.Start] == ':')
+                        throw new ArgumentException("The formula has an external or 3-D worksheet reference.");
+                    var unquoted = name[0] == '\'' ? name[1..^1].ToString().Replace("''", "'", StringComparison.Ordinal)
+                        : name.ToString();
+                    if (rename(unquoted) is { } replacement)
+                    {
+                        result ??= new StringBuilder(formula.Length);
+                        result.Append(formula, copied, token.Start - copied);
+                        result.Append('\'').Append(replacement.Replace("'", "''", StringComparison.Ordinal)).Append("'!");
+                        copied = token.End;
+                    }
+                }
+            }
+            else if (token.Kind == TokenKind.Symbol && formula[token.Start] == '(' && previous.Kind == TokenKind.Name)
+            {
+                var function = formula.AsSpan(previous.Start, previous.End - previous.Start);
+                function = function[(function.LastIndexOf('.') + 1)..];
+                if (function.Equals("INDIRECT", StringComparison.OrdinalIgnoreCase) ||
+                    function.Equals("HYPERLINK", StringComparison.OrdinalIgnoreCase) ||
+                    function.Equals("SHEET", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("The formula can use a worksheet name stored as text.");
+            }
+
+            previous = token;
+        }
+
+        if (result is null)
+            return formula;
+        var rewritten = result.Append(formula, copied, formula.Length - copied).ToString();
+        if (rewritten.Length > MaxLength)
+            throw new ArgumentException("The updated formula exceeds Excel's formula length limit.");
+        return rewritten;
+    }
+
     internal static void Validate(string formula)
     {
-        if (string.IsNullOrWhiteSpace(formula) || formula.Length > 8192 || formula.TrimStart().StartsWith('='))
+        if (string.IsNullOrWhiteSpace(formula) || formula.Length > MaxLength || formula.TrimStart().StartsWith('='))
             throw new ArgumentException("Expected invariant Excel formula text without the leading equals sign.");
         XmlConvert.VerifyXmlChars(formula);
 
@@ -412,7 +464,7 @@ internal static partial class ExcelFormula
                 return (null, keyword);
             }
 
-            var column = new System.Text.StringBuilder(text.Length);
+            var column = new StringBuilder(text.Length);
             for (var i = 0; i < text.Length; i++)
             {
                 if (text[i] == '\'')
@@ -606,11 +658,21 @@ internal static partial class ExcelFormula
             throw new ArgumentException($"Function '{name}' has an invalid number of arguments.");
     }
 
-    internal static string Translate(string formula, CellAddress master, CellAddress target)
+    internal static string Translate(string formula, CellAddress master, CellAddress target) =>
+        Translate(formula, master, target, ReferenceRewrite.Translate);
+
+    internal static string TranslateForStructure(string formula, CellAddress origin, CellAddress destination,
+        Func<string, InvalidDataException> unsupported) =>
+        Translate(formula, origin, destination, ReferenceRewrite.StructuralCopy, unsupported);
+
+    private static string Translate(string formula, CellAddress origin, CellAddress destination,
+        ReferenceRewrite rewrite, Func<string, InvalidDataException>? unsupported = null)
     {
-        if (formula.Length > 8192)
-            throw new InvalidDataException("The shared formula exceeds Excel's formula length limit.");
-        return RewriteReferences(formula, target.Row - master.Row, target.Column - master.Column, ReferenceRewrite.Translate);
+        if (formula.Length > MaxLength)
+            throw unsupported?.Invoke("formulas longer than Excel's formula limit") ??
+                new InvalidDataException("The shared formula exceeds Excel's formula length limit.");
+        return RewriteReferences(formula, destination.Row - origin.Row, destination.Column - origin.Column,
+            rewrite, unsupported: unsupported);
     }
 
     internal static string RelativeSignature(string formula, CellAddress address) =>
@@ -674,35 +736,97 @@ internal static partial class ExcelFormula
     }
 
     private static string RewriteReferences(string formula, int rowOffset, int columnOffset, ReferenceRewrite rewrite,
-        bool? fixedRow = null)
+        bool? fixedRow = null, Func<string, InvalidDataException>? unsupported = null)
     {
-        return ReferenceToken().Replace(formula, match =>
+        var structuralCopy = rewrite == ReferenceRewrite.StructuralCopy;
+        var tokens = structuralCopy ? StructuralReferenceToken() : ReferenceToken();
+        return tokens.Replace(formula, match =>
         {
-            if (match.Groups["colon"].Success)
+            if (structuralCopy)
             {
-                var kind = match.Groups["rows"].Success ? 'R' : match.Groups["columns"].Success ? 'C' : 'B';
-                return RewriteRange(match, kind, rowOffset, columnOffset, rewrite, fixedRow);
+                if (match.Groups["unsupported"].Success || match.Groups["threeD"].Success)
+                    throw unsupported!("relative formula copies with complex references");
+                if (match.Groups["sheet"].Value.AsSpan().ContainsAny('[', ']', ':'))
+                    throw unsupported!("relative formula copies with external or 3-D references");
             }
-            if (match.Groups["reference"].Success)
-                return RewriteCell(match.Value, rowOffset, columnOffset, rewrite, fixedRow);
+
+            var first = match.Groups["first"];
+            if (first.Success)
+            {
+                var prefix = match.ValueSpan[..(first.Index - match.Index)];
+                var kind = match.Groups["rows"].Success ? 'R' : match.Groups["columns"].Success ? 'C' : 'B';
+                var last = match.Groups["last"];
+                var reference = last.Success
+                    ? RewriteRange(first.Value, match.Groups["colon"].Value, last.Value, kind)
+                    : RewriteCell(first.Value);
+                return string.Concat(prefix, reference);
+            }
             if (match.Groups["broken"].Success && rewrite == ReferenceRewrite.Pattern)
                 return fixedRow is null ? ReferenceMarker : PatternToken('?', '?', '?', 0);
             return match.Value;
         });
-    }
 
-    private static string RewriteCell(string text, int rowOffset, int columnOffset, ReferenceRewrite rewrite, bool? fixedRow)
-    {
-        if (!TryCellAxes(text, out var separator, out var rowStart, out var address))
-            return text;
-        if (rewrite == ReferenceRewrite.Pattern)
-            return fixedRow is { } rowIsFixed
-                ? PatternToken('A', text[0] == '$' ? '$' : '-', rowStart != separator ? '$' : '-',
-                    rowIsFixed ? address.Row : address.Column)
-                : ReferenceMarker;
-        var column = RewriteAxis(text[..separator], columnOffset, row: false, rewrite);
-        var row = RewriteAxis(text[separator..], rowOffset, row: true, rewrite);
-        return column is null || row is null ? "#REF!" : column + row;
+        string RewriteCell(string text)
+        {
+            if (!TryCellAxes(text, out var separator, out var rowStart, out var address))
+                return text;
+            if (rewrite == ReferenceRewrite.Pattern)
+                return fixedRow is { } rowIsFixed
+                    ? PatternToken('A', text[0] == '$' ? '$' : '-', rowStart != separator ? '$' : '-',
+                        rowIsFixed ? address.Row : address.Column)
+                    : ReferenceMarker;
+            var column = RewriteAxis(text[..separator], row: false);
+            var row = RewriteAxis(text[separator..], row: true);
+            return column is null || row is null ? "#REF!" : column + row;
+        }
+
+        string RewriteRange(string first, string colon, string last, char kind)
+        {
+            if (!structuralCopy && kind != 'B' &&
+                (!IsGridEndpoint(first, kind == 'R') || !IsGridEndpoint(last, kind == 'R')))
+                return first + colon + last;
+
+            if (rewrite == ReferenceRewrite.Pattern)
+            {
+                var firstReference = RangeReference(first, kind, fixedRow);
+                var lastReference = RangeReference(last, kind, fixedRow);
+                if (firstReference is not { } start || lastReference is not { } end)
+                    return first + colon + last;
+                return fixedRow is null ? ReferenceMarker : PatternToken(kind, start.Anchor, end.Anchor, start.Coordinate, end.Coordinate);
+            }
+            return RewriteEndpoint(first, kind) + colon + RewriteEndpoint(last, kind);
+        }
+
+        string RewriteEndpoint(string endpoint, char kind)
+        {
+            if (endpoint[0] == '#')
+                return endpoint;
+            if (kind == 'B')
+                return RewriteCell(endpoint);
+            return RewriteAxis(endpoint, row: kind == 'R') ?? "#REF!";
+        }
+
+        string? RewriteAxis(string axis, bool row)
+        {
+            var offset = row ? rowOffset : columnOffset;
+            if (axis[0] == '$' || (structuralCopy && offset == 0))
+                return axis;
+            var current = AxisNumber(axis, row);
+            var limit = row ? CellAddress.LastRow : CellAddress.LastColumn;
+            if (structuralCopy && (current < 1 || current > limit))
+                return axis;
+            var number = current + offset;
+            // A NUL cannot occur in workbook XML, so it separates reference markers from literal text.
+            if (rewrite == ReferenceRewrite.Relative)
+                return string.Concat(row ? "\0R" : "\0C", number.ToString(CultureInfo.InvariantCulture), "\0");
+            if (number < 1 || number > limit)
+            {
+                if (structuralCopy)
+                    throw unsupported!("relative formula copies with references beyond the worksheet");
+                return null;
+            }
+            return row ? number.ToString(CultureInfo.InvariantCulture) : new CellAddress(1, number).ToString()[..^1];
+        }
     }
 
     private static bool TryCellAxes(ReadOnlySpan<char> text, out int separator, out int rowStart, out CellAddress address)
@@ -716,38 +840,6 @@ internal static partial class ExcelFormula
         var row = AxisNumber(text[separator..], row: true);
         address = new CellAddress(row, column);
         return column is >= 1 and <= CellAddress.LastColumn && row is >= 1 and <= CellAddress.LastRow;
-    }
-
-    private static string RewriteRange(Match match, char kind, int rowOffset, int columnOffset,
-        ReferenceRewrite rewrite, bool? fixedRow)
-    {
-        var colon = match.Groups["colon"];
-        var separator = colon.Index - match.Index;
-        var range = match.Value;
-        if (kind != 'B' && !IsGridRange(range, kind == 'R'))
-            return range;
-
-        var first = range[..separator];
-        var last = range[(separator + colon.Length)..];
-        if (rewrite == ReferenceRewrite.Pattern)
-        {
-            var firstReference = RangeReference(first, kind, fixedRow);
-            var lastReference = RangeReference(last, kind, fixedRow);
-            if (firstReference is not { } start || lastReference is not { } end)
-                return range;
-            return fixedRow is null ? ReferenceMarker : PatternToken(kind, start.Anchor, end.Anchor, start.Coordinate, end.Coordinate);
-        }
-        return RewriteEndpoint(first) + colon.Value + RewriteEndpoint(last);
-
-        string RewriteEndpoint(string endpoint)
-        {
-            if (endpoint[0] == '#')
-                return endpoint;
-            if (kind == 'B')
-                return RewriteCell(endpoint, rowOffset, columnOffset, rewrite, fixedRow);
-            var row = kind == 'R';
-            return RewriteAxis(endpoint, row ? rowOffset : columnOffset, row, rewrite) ?? "#REF!";
-        }
     }
 
     private static (char Anchor, int Coordinate)? RangeReference(string endpoint, char kind, bool? fixedRow)
@@ -770,20 +862,6 @@ internal static partial class ExcelFormula
     private static string PatternToken(char kind, char firstAnchor, char secondAnchor, int firstCoordinate, int secondCoordinate = 0) =>
         string.Create(CultureInfo.InvariantCulture,
             $"{ReferenceMarker}{kind}{firstAnchor}{secondAnchor}{firstCoordinate:D7}{secondCoordinate:D7}");
-
-    private static string? RewriteAxis(string axis, int offset, bool row, ReferenceRewrite rewrite)
-    {
-        if (axis[0] == '$')
-            return axis;
-        var number = AxisNumber(axis, row) + offset;
-        var limit = row ? CellAddress.LastRow : CellAddress.LastColumn;
-        // A NUL cannot occur in workbook XML, so it separates reference markers from literal text.
-        if (rewrite == ReferenceRewrite.Relative)
-            return string.Concat(row ? "\0R" : "\0C", number.ToString(CultureInfo.InvariantCulture), "\0");
-        if (number < 1 || number > limit)
-            return null;
-        return row ? number.ToString(CultureInfo.InvariantCulture) : new CellAddress(1, number).ToString()[..^1];
-    }
 
     private static bool IsGridRange(ReadOnlySpan<char> range, bool row)
     {
@@ -828,13 +906,34 @@ internal static partial class ExcelFormula
         | "(?:[^"]|"")*" | '(?:[^']|'')*' | \[(?:'['\[\]#@]|[^\[\]]|\[(?:'['\[\]#@]|[^\[\]])*\])*\]
         | (?<![\p{L}\p{M}\p{N}_.$\\]) [\p{L}_][\p{L}\p{M}\p{N}_.]*\s*(?=\()
         | (?<![\p{L}\p{M}\p{N}_.$\\]) (?:
-            (?:\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6}|\#REF!) (?<colon>\s*:\s*) (?:\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6}|\#REF!)
+            (?<first>\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6}|\#REF!) (?<colon>\s*:\s*) (?<last>\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6}|\#REF!)
                 (?!\s*[!(])
-            | (?<reference>\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6})
-            | (?<rows>\$?[0-9]+(?<colon>\s*:\s*)(?:\$?[0-9]+|\#REF!)|\#REF!(?<colon>\s*:\s*)\$?[0-9]+)
-            | (?<columns>\$?[A-Z]{1,3}(?<colon>\s*:\s*)(?:\$?[A-Z]{1,3}|\#REF!)|\#REF!(?<colon>\s*:\s*)\$?[A-Z]{1,3})(?!\s*[!(])
+            | (?<first>\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6})
+            | (?<rows>(?<first>\$?[0-9]+)(?<colon>\s*:\s*)(?<last>\$?[0-9]+|\#REF!)|(?<first>\#REF!)(?<colon>\s*:\s*)(?<last>\$?[0-9]+))
+            | (?<columns>(?<first>\$?[A-Z]{1,3})(?<colon>\s*:\s*)(?<last>\$?[A-Z]{1,3}|\#REF!)|(?<first>\#REF!)(?<colon>\s*:\s*)(?<last>\$?[A-Z]{1,3}))(?!\s*[!(])
             | (?<broken>\#REF!)
         ) (?![\p{L}\p{M}\p{N}_.$\\])
         """, RegexOptions.IgnorePatternWhitespace | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ReferenceToken();
+
+    // Match strings and structured references before A1 references. A bare colon,
+    // bracket or sheet separator would leave part of a reference unaccounted for.
+    [GeneratedRegex("""
+        "(?:[^"]|"")*"
+        | (?<unsupported>\[[^\[\]]+\](?=[\p{L}\p{M}\p{N}_.\\]+\s*[!\[]))
+        | (?:(?<![\p{L}\p{M}\p{N}_.$\\])(?<table>[\p{L}_\\][\p{L}\p{M}\p{N}_.\\]*))?
+            (?<selector>\[(?:'['\[\]#@]|[^'\[\]]|\[(?:'['\[\]#@]|[^'\[\]])*\])*\])
+        | \#(?:REF!|VALUE!|N/A|NUM!|NAME\?|NULL!|DIV/0!|SPILL!|CALC!|GETTING_DATA|FIELD!|BLOCKED!|UNKNOWN!|CONNECT!)
+        | (?<![\p{L}\p{M}\p{N}_.$\\]) (?<function>[\p{L}_][\p{L}\p{M}\p{N}_.]*) \s*(?=\()
+        | (?<![\p{L}\p{M}\p{N}_.$\\])
+            (?:(?<sheet>'(?:[^']|'')*'|[\p{L}\p{M}\p{N}_.]+)
+                (?<threeD>\s*:\s*(?:'(?:[^']|'')*'|[\p{L}\p{M}\p{N}_.]+))?\s*!\s*)?
+            (?:
+                (?<first>\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6})(?:(?<colon>\s*:\s*)(?<last>\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6}))?
+                | (?<rows>(?<first>\$?[1-9][0-9]{0,6})(?<colon>\s*:\s*)(?<last>\$?[1-9][0-9]{0,6}))
+                | (?<columns>(?<first>\$?[A-Z]{1,3})(?<colon>\s*:\s*)(?<last>\$?[A-Z]{1,3}))
+            ) (?![\p{L}\p{M}\p{N}_.$\\!\[])
+        | (?<unsupported>['"!\[\]:])
+        """, RegexOptions.IgnorePatternWhitespace | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    internal static partial Regex StructuralReferenceToken();
 }

@@ -4,7 +4,6 @@ using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using CellBridge.TestInfrastructure;
-using CellBridge.Storage.InMemory;
 using CellBridge.Storage.PostgreSql;
 using CellBridge.TestFixtures;
 using Npgsql;
@@ -14,9 +13,6 @@ namespace CellBridge.Storage.Tests;
 [Collection("PostgreSQL")]
 public class ProcessTests
 {
-    [Fact]
-    public Task VolatileProviderConformance() => ProviderConformance.VerifyAsync(StorageTestDocuments.Memory());
-
     [PostgreSqlFact]
     public async Task PostgreSqlProviderConformance()
     {

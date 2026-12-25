@@ -1,4 +1,4 @@
-function workbookSummary(values) {
+export function workbookSummary(values) {
     const decimal = /^[+-]?(?:(?:0|[1-9]\d*)(?:\.\d*)?|\.\d+)$/;
     let count = 0;
     let numericCount = 0;

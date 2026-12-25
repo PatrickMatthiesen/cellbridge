@@ -2,20 +2,53 @@ using System.Globalization;
 using System.Text.Json.Serialization;
 using System.Xml;
 using System.Xml.Linq;
-using CellBridge.Client.Excel;
+using CellBridge.Client;
+using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 
 namespace CellBridge.Editors.AspNetCore;
 
-internal sealed record BrowserDeck(double Width, double Height, BrowserSlide[] Slides, bool ReadOnly = false);
-internal sealed record BrowserSlide(uint SlideId, BrowserShape[] Shapes, bool HasUnsupportedContent);
+internal sealed record BrowserDeck(double Width, double Height, BrowserSlide[] Slides, bool ReadOnly = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? Images = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool SlideManagementReadOnly = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideThemePalette[]? ThemePalettes = null);
+internal sealed record BrowserSlideThemePalette(string Id, string Name, string[] Colors);
+internal sealed record BrowserSlide(uint SlideId, BrowserShape[] Shapes, bool HasUnsupportedContent,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Background = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideGradient? BackgroundGradient = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SectionName = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideNotes? Notes = null,
+    bool CanChangeLayout = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanRenameSection = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? ThemeColors = null);
+internal sealed record BrowserSlideNotes(string Text,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ReadOnly = false);
 internal sealed record BrowserShape(int Id, double X, double Y, double Width, double Height, double FontSize,
-    bool Bold, string? Color, BrowserSlideParagraph[] Paragraphs, int? Role);
+    bool Bold, string? Color, BrowserSlideParagraph[] Paragraphs, int? Role,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideDrawing? Drawing = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideTextBox? TextBox = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideMatrix? GroupMatrix = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] uint[]? GroupPath = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideTable? Table = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideTransform? GroupTransform = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserWorkbookChart? Chart = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int[]? ChartSeriesIds = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Placeholder = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideTransform? ChartTransform = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanEditLink = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Link = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideChartLabelEdits? ChartLabelEdits = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanAddText = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanEditTextBox = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideChartSeriesEdits? ChartSeriesEdits = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanDeleteChart = false);
+internal sealed record BrowserSlideTransform(bool CanMove, bool CanResize);
 internal sealed record BrowserSlideParagraph(string Text, bool ReadOnly,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideFormat? Format = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Mixed = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FormatFingerprint = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? MixedProperties = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? MixedProperties = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Typeface = null);
 internal sealed record BrowserSlideChange(int Slide, int Shape, int Paragraph, string Text,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideFormat? Format = null);
 internal sealed record BrowserSlideFormat(
@@ -24,7 +57,13 @@ internal sealed record BrowserSlideFormat(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [property: JsonNumberHandling(JsonNumberHandling.Strict)] double? FontSize = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Color = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Align = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Align = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Underline = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FontFamily = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Strike = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? List = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [property: JsonNumberHandling(JsonNumberHandling.Strict)] double? CharacterSpacing = null);
 
 internal static partial class BrowserSlides
 {
@@ -33,12 +72,15 @@ internal static partial class BrowserSlides
     private const int MaxSlides = 256;
     private const int MaxChanges = 1_000;
     private const int MaxParagraphText = 32_767;
+    private const int MaxParagraphBreaks = 256;
+    private const int MaxSaveBreaks = 4_096;
     private const int MaxText = 2 * 1024 * 1024;
+    private const int MaxShapes = 20_000;
     private const int MaxParagraphs = 20_000;
     private const double EmuPerPoint = 12_700;
     private const string TitleName = "CellBridge Title";
     private const string BodyName = "CellBridge Body";
-    private static readonly ExcelWorkbookLimits Limits = new()
+    private static readonly OfficePackageLimits Limits = new()
     {
         MaxPackageBytes = 32 * 1024 * 1024,
         MaxExpandedBytes = 64 * 1024 * 1024,
@@ -48,35 +90,38 @@ internal static partial class BrowserSlides
     };
 
     internal static BrowserDeck Read(Stream input, BrowserMergeScope? scope = null) =>
-        WithPackage(input, (_, deck) =>
+        WithPackage(input, deck =>
         {
             if (scope is not null)
                 deck.AppendMergeScope(scope);
             return deck.Project();
-        });
+        }, projectSavedPackage: true);
 
     internal static MemoryStream Apply(Stream input, BrowserSlideChange[] changes) =>
-        WithPackage(input, (bytes, deck) => new MemoryStream(deck.Apply(changes) ?? bytes));
+        WithPackage(input, deck => deck.Apply(changes));
 
-    private static T WithPackage<T>(Stream input, Func<byte[], Deck, T> action)
+    // The endpoint projects the serialized candidate before committing it.
+    internal static MemoryStream ApplyForSave(Stream input, BrowserSlideChange[] changes) =>
+        WithPackage(input, deck => deck.Apply(changes, validateProjection: false));
+
+    private static T WithPackage<T>(Stream input, Func<Deck, T> action, bool projectSavedPackage = false)
     {
-        using var buffer = new MemoryStream();
-        Span<byte> chunk = stackalloc byte[8192];
-        int read;
-        while ((read = input.Read(chunk)) != 0)
-        {
-            if (buffer.Length + read > Limits.MaxPackageBytes)
-                throw new InvalidDataException("The presentation exceeds the browser's file size limit.");
-            buffer.Write(chunk[..read]);
-        }
-
-        var bytes = buffer.ToArray();
-        var budget = new ExcelMemoryBudget(Limits.MaxSessionBytes);
-        budget.Charge(bytes.LongLength + buffer.Capacity);
+        var inputPackage = RawOfficeZip.EditorInput.Read(input, Limits.MaxPackageBytes,
+            "The presentation exceeds the browser's file size limit.", projectSavedPackage);
+        var budget = new PackageMemoryBudget(Limits.MaxSessionBytes);
+        budget.Charge(inputPackage.Bytes.LongLength + inputPackage.BufferCapacity);
         try
         {
-            using var zip = new RawExcelZip(bytes, Limits.MaxExpandedBytes, budget, Limits.MaxPartBytes, Limits.MaxEntries);
-            return action(bytes, new Deck(bytes, zip, budget));
+            using var zip = new RawOfficeZip(inputPackage, Limits, budget);
+            using var stream = new MemoryStream(inputPackage.Bytes, writable: false);
+            using var package = PresentationDocument.Open(stream, false, new OpenSettings
+            {
+                MaxCharactersInPart = Limits.MaxPartBytes,
+                MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013)
+            });
+            if (package.DocumentType != PresentationDocumentType.Presentation || package.PresentationPart is not { } main)
+                throw new InvalidDataException("Open a .pptx presentation to use the browser editor.");
+            return action(new Deck(main, zip, budget));
         }
         catch (Exception error) when (error is not InvalidDataException && error is
             (XmlException or IOException or ArgumentException or InvalidOperationException or FormatException or
@@ -96,6 +141,18 @@ internal static partial class BrowserSlides
 
     private static bool IsOn(string? value) => value is "1" or "true" or "on";
 
+    private static void VerifyTextCharacters(string text)
+    {
+        try
+        {
+            XmlConvert.VerifyXmlChars(text);
+        }
+        catch (XmlException)
+        {
+            throw new InvalidDataException("Remove unsupported control characters from the edited text.");
+        }
+    }
+
     private sealed partial class Deck
     {
         private readonly List<Slide> _slides = [];
@@ -105,46 +162,85 @@ internal static partial class BrowserSlides
 
         internal BrowserDeck Project()
         {
-            var remainingText = MaxText;
-            var remainingParagraphs = MaxParagraphs;
-            var result = new BrowserSlide[_slides.Count];
-            for (var index = 0; index < result.Length; index++)
-            {
-                var slide = _slides[index];
-                var shapes = new List<BrowserShape>();
-                var unsupported = slide.Tree.Parent!.Element(P + "bg") is not null;
-                foreach (var element in ShapeElements(slide.Tree))
-                {
-                    if (element.Name != P + "sp" || !TryReadShape(slide, element, ref remainingText,
-                        ref remainingParagraphs, out var shape, out var incomplete))
-                    {
-                        unsupported = true;
-                        continue;
-                    }
-
-                    shapes.Add(shape);
-                    unsupported |= incomplete;
-                }
-
-                if (HasVirtualShape(slide, Title))
-                    shapes.Insert(0, VirtualShape(Title));
-                if (HasVirtualShape(slide, Body))
-                    shapes.Add(VirtualShape(Body));
-                result[index] = new BrowserSlide(slide.Id, shapes.ToArray(), unsupported);
-            }
-            return new BrowserDeck(_width, _height, result, _locked);
+            using var fingerprint = new ParagraphFingerprint();
+            var validSections = TryReadSlideSections(out var sections);
+            var slides = ReadSlides(fingerprint, sections)!;
+            var slideManagementReadOnly = !validSections || slides.Length == 0 && sections is { OnlySlideList: null };
+            return new BrowserDeck(_width, _height, slides, _locked, _images.Count == 0 ? null : _images.ToArray(),
+                slideManagementReadOnly, ReadThemePalettes());
         }
 
-        internal byte[]? Apply(BrowserSlideChange[] changes)
+        private BrowserSlide[]? ReadSlides(ParagraphFingerprint? fingerprint, SlideSections? sections = null)
+        {
+            var remainingText = MaxText;
+            var remainingShapes = MaxShapes;
+            var remainingParagraphs = MaxParagraphs;
+            _remainingArtwork = MaxArtwork;
+            var result = fingerprint is null ? null : new BrowserSlide[_slides.Count];
+            using var notes = result is null || result.Length == 0 ? null : OpenNotesPackage();
+            for (var index = 0; index < _slides.Count; index++)
+            {
+                var slide = _slides[index];
+                var shapes = result is null ? null : new List<BrowserShape>();
+                var (background, gradient) = ReadBackground(slide, out var unsupported);
+                ReadTree(slide.Tree, null);
+
+                if (shapes is not null)
+                {
+                    if (HasVirtualShape(slide, Title))
+                        shapes.Insert(0, VirtualShape(Title));
+                    if (HasVirtualShape(slide, Body))
+                        shapes.Add(VirtualShape(Body));
+                    result![index] = new BrowserSlide(slide.Id, shapes.ToArray(), unsupported, background, gradient,
+                        ReadSectionName(sections?.SlideReferences[index]), ReadSpeakerNotes(notes, slide.Id),
+                        ReadLayoutChange(slide) is not null, CanRenameSlideSection(sections?.SlideReferences[index]),
+                        ReadSlideThemeColors(slide));
+                }
+
+                void ReadTree(XElement tree, GroupFrame? parent)
+                {
+                    foreach (var element in ShapeElements(tree))
+                    {
+                        if (--remainingShapes < 0)
+                            throw new InvalidDataException("The presentation exceeds the browser's shape limit.");
+                        if (IsHidden(element))
+                            continue;
+                        if (element.Name == P + "grpSp")
+                        {
+                            if (ReadGroupFrame(slide, element, parent) is not { } group)
+                            {
+                                unsupported = true;
+                                continue;
+                            }
+                            var properties = element.Element(P + "grpSpPr");
+                            unsupported |= properties?.Element(A + "effectLst")?.HasElements == true ||
+                                properties?.Element(A + "effectDag") is not null;
+                            ReadTree(element, group);
+                            continue;
+                        }
+
+                        var shape = ReadShape(slide, element, fingerprint, parent, ref remainingText,
+                            ref remainingParagraphs, out var incomplete);
+                        if (shape is not null)
+                            shapes?.Add(shape);
+                        unsupported |= incomplete;
+                    }
+                }
+            }
+            return result;
+        }
+
+        internal MemoryStream Apply(BrowserSlideChange[] changes, bool validateProjection = true)
         {
             if (changes is null || changes.Length > MaxChanges)
                 throw new InvalidDataException("Send at most 1,000 paragraph changes per save.");
             if (changes.Length == 0)
-                return null;
+                return _zip.UnchangedForEditor();
             if (_locked)
                 throw new InvalidDataException("Open this protected or signed presentation in PowerPoint to edit it.");
 
             var remainingText = MaxText;
+            var remainingBreaks = MaxSaveBreaks;
             var addresses = new HashSet<(int Slide, int Shape, int Paragraph)>();
             foreach (var change in changes)
             {
@@ -157,48 +253,47 @@ internal static partial class BrowserSlides
                 if (change.Shape == 0 && change.Slide == _slides.Count && change.Paragraph == 0 &&
                     change.Text.Length == 0 && change.Format is null)
                 {
-                    AppendSlide();
+                    EditSlide(new BrowserSlideEdit("slideInsert", Math.Max(0, _slides.Count - 1)));
+                    validateProjection = true;
                     continue;
                 }
                 if (change.Slide < 0 || change.Slide >= _slides.Count || change.Paragraph < 0 || change.Shape == 0)
                     throw new InvalidDataException("Choose a slide and an editable paragraph.");
 
-                var text = ValidateText(change.Text);
+                VerifyTextCharacters(change.Text);
+                var text = change.Text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+                var breaks = text.AsSpan().Count('\n');
+                if (breaks > MaxParagraphBreaks || (remainingBreaks -= breaks) < 0)
+                    throw new InvalidDataException("Use at most 256 line breaks per paragraph and 4,096 per save.");
                 var slide = _slides[change.Slide];
                 if (change.Shape is Title or Body && change.Paragraph == 0 && HasVirtualShape(slide, change.Shape))
                 {
                     Materialize(slide, change.Shape, text, change.Format);
+                    validateProjection = true;
                     continue;
                 }
 
                 if (change.Shape < 1 || !slide.Shapes.TryGetValue((uint)change.Shape, out var shape) ||
-                    slide.AmbiguousIds.Contains((uint)change.Shape) || IsHidden(shape) ||
-                    ShapeLayout(slide, shape).Bounds is null || shape.Element(P + "txBody") is not { } body ||
+                    EditableShapeLayout(slide, shape) is not { } formatting || shape.Element(P + "txBody") is not { } body ||
                     body.Elements(A + "p").ElementAtOrDefault(change.Paragraph) is not { } paragraph ||
-                    !CanEditBody(shape, body) || !CanEditParagraph(paragraph))
+                    !CanEditBody(shape, body) || !CanEditParagraph(paragraph, allowBreaks: true))
                     throw new InvalidDataException("Choose a slide and an editable paragraph.");
 
-                var changed = ReplaceText(paragraph, text);
-                if (ApplyFormat(paragraph, change.Format) || changed)
+                var changed = ReplaceParagraphText(paragraph, text);
+                if (ApplyFormat(paragraph, change.Format, body, formatting) || changed)
                     MarkChanged(slide.Path);
             }
 
             if (_changes.Count == 0)
-                return null;
-            _ = Project();
-            return _zip.Rewrite(_changes, new HashSet<string>(), Limits, _budget);
+                return _zip.UnchangedForEditor();
+            if (validateProjection)
+                ReadSlides(fingerprint: null);
+            return _zip.RewriteForEditor(_changes, new HashSet<string>(), Limits, _budget);
         }
 
         private static string ValidateText(string text)
         {
-            try
-            {
-                XmlConvert.VerifyXmlChars(text);
-            }
-            catch (XmlException)
-            {
-                throw new InvalidDataException("Remove unsupported control characters from the edited text.");
-            }
+            VerifyTextCharacters(text);
             if (text.Contains('\n') || text.Contains('\r'))
                 throw new InvalidDataException("Use one line of text in each edited paragraph.");
             return text;
@@ -208,7 +303,7 @@ internal static partial class BrowserSlides
 
         private bool HasVirtualShape(Slide slide, int id)
         {
-            if (slide.BrowserPlaceholders.Contains(id))
+            if (HasExplicitSlideLayout(slide.Tree) || slide.BrowserPlaceholders.Contains(id))
                 return false;
             return slide.BrowserPlaceholders.Count != 0 || !ShapeElements(slide.Tree).Any();
         }
@@ -231,8 +326,12 @@ internal static partial class BrowserSlides
             var paragraph = new XElement(A + "p", new XElement(A + "r",
                 new XElement(A + "rPr", new XAttribute("sz", (int)(placeholder.FontSize * 100)),
                     new XAttribute("b", placeholder.Bold ? "1" : "0")),
-                new XElement(A + "t", text)));
-            ApplyFormat(paragraph, format);
+                new XElement(A + "t", "")));
+            ReplaceParagraphText(paragraph, text);
+            var body = new XElement(P + "txBody",
+                new XElement(A + "bodyPr", new XAttribute("lIns", "0"), new XAttribute("tIns", "0"),
+                    new XAttribute("rIns", "0"), new XAttribute("bIns", "0")),
+                new XElement(A + "lstStyle"), paragraph);
             var shape = new XElement(P + "sp",
                 new XElement(P + "nvSpPr",
                     new XElement(P + "cNvPr", new XAttribute("id", realId), new XAttribute("name", PlaceholderName(id))),
@@ -243,10 +342,9 @@ internal static partial class BrowserSlides
                         new XElement(A + "off", Emu("x", placeholder.X), Emu("y", placeholder.Y)),
                         new XElement(A + "ext", Emu("cx", placeholder.Width), Emu("cy", placeholder.Height))),
                     new XElement(A + "prstGeom", new XAttribute("prst", "rect"), new XElement(A + "avLst"))),
-                new XElement(P + "txBody",
-                    new XElement(A + "bodyPr", new XAttribute("lIns", "0"), new XAttribute("tIns", "0"),
-                        new XAttribute("rIns", "0"), new XAttribute("bIns", "0")),
-                    new XElement(A + "lstStyle"), paragraph));
+                body);
+            if (format is not null)
+                ApplyFormat(paragraph, format, body, ShapeLayout(slide, shape, grouped: false));
             if (slide.Tree.Element(P + "extLst") is { } extension)
                 extension.AddBeforeSelf(shape);
             else

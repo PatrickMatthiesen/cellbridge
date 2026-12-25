@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json.Serialization;
 using System.Xml.Linq;
 using CellBridge.Client.Excel;
@@ -14,16 +15,56 @@ internal sealed record BrowserCellFormat(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? NumberFormat = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] uint? NumberFormatId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] uint? FillId = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FillFingerprint = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FillFingerprint = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Underline = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Strike = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Wrap = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Horizontal = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Vertical = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FontName = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonNumberHandling(JsonNumberHandling.Strict)] double? FontSize = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonNumberHandling(JsonNumberHandling.Strict)] int? Decimals = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Currency = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Grouped = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? NumberCode = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonNumberHandling(JsonNumberHandling.Strict)] int? Indent = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserBorderSide? BorderTop = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserBorderSide? BorderRight = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserBorderSide? BorderBottom = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserBorderSide? BorderLeft = null)
 {
     internal bool IsEmpty => Bold is null && Italic is null && Color is null && Fill is null && NumberFormat is null &&
-        NumberFormatId is null && FillId is null && FillFingerprint is null;
+        NumberFormatId is null && FillId is null && FillFingerprint is null &&
+        Underline is null && Strike is null && Wrap is null && Horizontal is null && Vertical is null &&
+        FontName is null && FontSize is null && Decimals is null && Currency is null && Grouped is null &&
+        NumberCode is null && Indent is null && BorderTop is null && BorderRight is null &&
+        BorderBottom is null && BorderLeft is null;
 }
 
-internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
+internal sealed record BrowserCellAppearance(
+    string? FontName = null, double? FontSize = null, bool Underline = false, bool Strike = false,
+    string? Horizontal = null, string? Vertical = null, bool Wrap = false, int Indent = 0,
+    string? Top = null, string? Right = null, string? Bottom = null, string? Left = null, string? NumberCode = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool NumberCodeEditable = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] uint? NumberFormatId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserBorderSide? BorderTop = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserBorderSide? BorderRight = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserBorderSide? BorderBottom = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserBorderSide? BorderLeft = null);
+
+internal sealed partial class BrowserWorkbookFormats(ExcelPackage workbook)
 {
-    private const string CurrencyCode = """[$$-409]#,##0.00""";
+    private const int DefaultDecimals = 2;
+    private const int MaxDecimals = 15;
+    private const int MaxIndent = 250;
     private const string DateCode = "yyyy-mm-dd";
+    private static readonly Dictionary<string, string> CurrencyPrefixes = new(StringComparer.Ordinal)
+    {
+        ["USD"] = "[$$-409]", ["EUR"] = "\"€\"", ["GBP"] = "\"£\"", ["DKK"] = "\"DKK \"",
+        ["SEK"] = "\"SEK \"", ["NOK"] = "\"NOK \"", ["JPY"] = "\"JPY \"", ["CAD"] = "\"CAD \"",
+        ["AUD"] = "\"AUD \"", ["CHF"] = "\"CHF \"", ["INR"] = "\"₹\"", ["CNY"] = "\"CNY \""
+    };
+    private static readonly Dictionary<string, string> CurrencyByPrefix = GetCurrencyByPrefix();
     private static readonly XNamespace Drawing = "http://schemas.openxmlformats.org/drawingml/2006/main";
     private static readonly string[] ThemeNames =
         ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"];
@@ -42,12 +83,15 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
         ["numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs", "cellStyles", "dxfs", "tableStyles", "colors", "extLst"];
     private static readonly string[] FontPropertyOrder =
         ["b", "i", "strike", "condense", "extend", "outline", "shadow", "u", "vertAlign", "sz", "color", "name", "family", "charset", "scheme"];
+    private static readonly string[] CellFormatPropertyOrder = ["alignment", "protection", "extLst"];
+    internal static readonly BrowserCellAppearance EmptyAppearance = new();
 
     private readonly ExcelPackage _workbook = workbook;
     private readonly Dictionary<uint, BrowserCellFormat?> _read = [];
+    private readonly Dictionary<uint, BrowserCellAppearance?> _appearance = [];
     private readonly Dictionary<uint, string> _fillFingerprints = [];
     private readonly Dictionary<(uint Style, BrowserCellFormat Format), uint> _patches = [];
-    private readonly Dictionary<string, uint> _outputNumberFormatIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Code, bool Exact), uint> _outputNumberFormatIds = [];
     private XElement? _root;
     private XElement Root => _root ??= _workbook.StylesRoot ?? new XElement(S + "styleSheet");
     private ExcelStyles Existing => _workbook.Styles;
@@ -64,11 +108,43 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
     {
         if (format is null || format.IsEmpty)
             return null;
-        if (format.NumberFormat is not (null or "general" or "number" or "percent" or "currency" or "date"))
-            throw new InvalidDataException("Choose General, Number, Percent, Currency, or Date.");
-        if (format.NumberFormatId is { } numberId &&
-            (format.NumberFormat is null or "general" || format.NumberFormat != ReadNumberFormat(numberId)))
-            throw new InvalidDataException("Choose a workbook number format ID that matches the number format.");
+        if (format.Horizontal is not (null or "general" or "left" or "center" or "right" or "justify"))
+            throw new InvalidDataException("Choose General, Left, Center, Right, or Justify for horizontal alignment.");
+        if (format.Vertical is not (null or "top" or "center" or "bottom"))
+            throw new InvalidDataException("Choose Top, Center, or Bottom for vertical alignment.");
+        if (format.Indent is < 0 or > MaxIndent)
+            throw new InvalidDataException("Use an indentation level from 0 to 250.");
+        if (format.FontName is { Length: > 0 } fontName && !IsPlainFontName(fontName))
+            throw new InvalidDataException("Use a plain font name of 1 to 128 characters.");
+        if (format.FontSize is { } size && size != 0 && !IsFontSize(size))
+            throw new InvalidDataException("Use a font size from 1 to 409 points, or 0 to reset it.");
+        if (format.NumberFormat is not (null or "general" or "number" or "percent" or "currency" or "date" or "custom"))
+            throw new InvalidDataException("Choose General, Number, Percent, Currency, Date, or Custom.");
+        if (format.NumberFormat == "custom")
+        {
+            if (!IsEditableNumberCode(format.NumberCode))
+                throw new InvalidDataException("Use a supported custom number format code of up to 64 characters.");
+            if (format.NumberFormatId is { } customId && Existing.NumberFormatCode(customId) != format.NumberCode)
+                throw new InvalidDataException("Choose a workbook number format ID that matches the custom code.");
+        }
+        else if (format.NumberCode is not null)
+            throw new InvalidDataException("Send a format code only with Custom.");
+        if (format.Decimals is { } decimals && (decimals is < 0 or > MaxDecimals ||
+            format.NumberFormat is not ("number" or "percent" or "currency")))
+            throw new InvalidDataException("Use 0 to 15 decimal places with Number, Percent, or Currency.");
+        if (format.Currency is { } currency && (format.NumberFormat != "currency" || !CurrencyPrefixes.ContainsKey(currency)))
+            throw new InvalidDataException("Choose a supported currency code with Currency.");
+        if (format.Grouped is not null && format.NumberFormat is not ("number" or "percent"))
+            throw new InvalidDataException("Use a thousands separator with Number or Percent.");
+        if (format.NumberFormat != "custom" && format.NumberFormatId is { } numberId)
+        {
+            var existing = ReadNumberStyle(numberId);
+            if (format.NumberFormat is null or "general" || format.NumberFormat != existing.Kind ||
+                format.Decimals is not null && format.Decimals != existing.Decimals ||
+                format.Grouped is not null && format.Grouped != existing.Grouped ||
+                format.Currency is not null && format.Currency != existing.Currency)
+                throw new InvalidDataException("Choose a workbook number format ID that matches the number format.");
+        }
         if (format.Fill == "unsupported")
         {
             if (format.FillId is not { } fillId || format.FillFingerprint is not { } fingerprint ||
@@ -83,9 +159,34 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
         return format with
         {
             Color = ValidateColor(format.Color),
-            Fill = format.Fill is "none" or "unsupported" ? format.Fill : ValidateColor(format.Fill)
+            Fill = format.Fill is "none" or "unsupported" ? format.Fill : ValidateColor(format.Fill),
+            BorderTop = ValidateBorderSide("top", format.BorderTop),
+            BorderRight = ValidateBorderSide("right", format.BorderRight),
+            BorderBottom = ValidateBorderSide("bottom", format.BorderBottom),
+            BorderLeft = ValidateBorderSide("left", format.BorderLeft)
         };
     }
+
+    private static bool IsPlainFontName(string name)
+    {
+        if (name.Length > 128 || char.IsWhiteSpace(name[0]) || char.IsWhiteSpace(name[^1]))
+            return false;
+        var hasLetterOrDigit = false;
+        foreach (var rune in name.EnumerateRunes())
+        {
+            if (Rune.IsLetterOrDigit(rune))
+                hasLetterOrDigit = true;
+            else if (Rune.GetUnicodeCategory(rune) is UnicodeCategory.NonSpacingMark or
+                UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark ||
+                rune.IsAscii && " ._-'&+@()".Contains((char)rune.Value))
+                continue;
+            else
+                return false;
+        }
+        return hasLetterOrDigit;
+    }
+
+    private static bool IsFontSize(double size) => size is >= 1 and <= 409;
 
     private static string? ValidateColor(string? color)
     {
@@ -105,20 +206,67 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
         var fillRecord = Existing.FillRecord(fillId);
         var fill = ReadFill(fillRecord);
         var numberId = Existing.NumberFormatId(style);
-        var numberFormat = ReadNumberFormat(numberId);
+        var number = ReadNumberStyle(numberId);
         var format = new BrowserCellFormat(
             FontFlag(font, "b") ? true : null,
             FontFlag(font, "i") ? true : null,
             ReadColor(font?.Element(S + "color")),
             fill,
-            numberFormat,
-            numberFormat is null or "custom" ? null : numberId,
+            number.Kind,
+            number.Kind is null or "custom" ? null : numberId,
             fill == "unsupported" ? fillId : null,
-            fill == "unsupported" ? ReadFillFingerprint(fillId, fillRecord!) : null);
-        _workbook.Charge(160);
+            fill == "unsupported" ? ReadFillFingerprint(fillId, fillRecord!) : null,
+            Decimals: number.Decimals == DefaultDecimals ? null : number.Decimals,
+            Currency: number.Currency);
+        _workbook.Charge(176);
         var result = format.IsEmpty ? null : format;
         _read.Add(style, result);
         return result;
+    }
+
+    internal BrowserCellAppearance? ReadAppearance(uint style)
+    {
+        if (_appearance.TryGetValue(style, out var cached))
+            return cached;
+
+        var font = Existing.Font(style);
+        var name = FontName(font);
+        var points = FontSize(font);
+        var alignment = Existing.Alignment(style);
+        var horizontal = (string?)alignment?.Attribute("horizontal");
+        var vertical = (string?)alignment?.Attribute("vertical");
+        var border = Existing.Border(style);
+        var numberId = Existing.NumberFormatId(style);
+        var number = ReadNumberStyle(numberId);
+        var numberCode = number.Kind == "custom"
+            ? Existing.NumberFormatCode(numberId)
+            : number.Grouped && number.Kind is ("number" or "percent") ? NumberCode(number) : null;
+        var editableNumberCode = number.Kind == "custom" && IsEditableNumberCode(numberCode);
+        var result = new BrowserCellAppearance(
+            name is { Length: > 0 and <= 128 } ? name : null,
+            points is { } size && IsFontSize(size) ? size : null,
+            IsUnderlined(font), FontFlag(font, "strike"),
+            horizontal switch { "left" or "right" or "center" or "justify" => horizontal, "centerContinuous" => "center", _ => null },
+            vertical is "top" or "center" or "bottom" ? vertical : null,
+            IsTrue(alignment?.Attribute("wrapText")),
+            (int)Math.Min(ReadIndent(alignment), MaxIndent),
+            ReadBorder(border, "top"), ReadBorder(border, "right"), ReadBorder(border, "bottom"), ReadBorder(border, "left"),
+            numberCode is { Length: <= MaxNumberCodeLength } ? numberCode : null,
+            editableNumberCode, editableNumberCode ? numberId : null,
+            ReadBorderSide(border, "top"), ReadBorderSide(border, "right"),
+            ReadBorderSide(border, "bottom"), ReadBorderSide(border, "left"));
+        _workbook.Charge(256 + ((result.FontName?.Length ?? 0) + (result.NumberCode?.Length ?? 0)) * 2L);
+        if (result == EmptyAppearance)
+            result = null;
+        _appearance.Add(style, result);
+        return result;
+    }
+
+    private string? ReadBorder(XElement? borders, string name)
+    {
+        var border = borders?.Element(S + name);
+        var stroke = BorderStroke((string?)border?.Attribute("style"));
+        return stroke is null ? null : stroke + " " + (ReadColor(border?.Element(S + "color")) ?? "#000000");
     }
 
     private string ReadFillFingerprint(uint id, XElement fill)
@@ -126,22 +274,27 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
         if (!_fillFingerprints.TryGetValue(id, out var fingerprint))
         {
             _workbook.Charge(192);
-            Span<bool> themeReferences = stackalloc bool[ThemeNames.Length];
-            Span<bool> indexedReferences = stackalloc bool[IndexedPalette.Length];
-            themeReferences.Clear();
-            indexedReferences.Clear();
-            foreach (var color in fill.Descendants())
-                if (color.Name.Namespace == S && color.Name.LocalName is "fgColor" or "bgColor" or "color")
-                    ResolveColor(color, themeReferences, indexedReferences);
-
-            var fillSignature = ExcelStyles.Signature(fill);
-            var definition = new XElement("fill", new XAttribute("signature", fillSignature));
-            AddColorDependencies(definition, "theme", themeReferences, _themeColors);
-            AddColorDependencies(definition, "indexed", indexedReferences, _indexedColors);
-            fingerprint = (definition.HasElements ? ExcelStyles.Signature(definition) : fillSignature).ToLowerInvariant();
+            fingerprint = ColorDependentFingerprint(fill);
             _fillFingerprints.Add(id, fingerprint);
         }
         return fingerprint;
+    }
+
+    private string ColorDependentFingerprint(XElement component)
+    {
+        Span<bool> themeReferences = stackalloc bool[ThemeNames.Length];
+        Span<bool> indexedReferences = stackalloc bool[IndexedPalette.Length];
+        themeReferences.Clear();
+        indexedReferences.Clear();
+        foreach (var color in component.Descendants())
+            if (color.Name.Namespace == S && color.Name.LocalName is "fgColor" or "bgColor" or "color")
+                ResolveColor(color, themeReferences, indexedReferences);
+
+        var signature = ExcelStyles.Signature(component);
+        var definition = new XElement(component.Name.LocalName, new XAttribute("signature", signature));
+        AddColorDependencies(definition, "theme", themeReferences, _themeColors);
+        AddColorDependencies(definition, "indexed", indexedReferences, _indexedColors);
+        return (definition.HasElements ? ExcelStyles.Signature(definition) : signature).ToLowerInvariant();
     }
 
     private static void AddColorDependencies(XElement fill, XName name, ReadOnlySpan<bool> references, WorkbookColor[]? colors)
@@ -169,32 +322,124 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
         };
     }
 
-    private string? ReadNumberFormat(uint id)
+    private readonly record struct NumberStyle(string? Kind, int? Decimals = null, string? Currency = null, bool Grouped = false);
+
+    private static Dictionary<string, string> GetCurrencyByPrefix()
+    {
+        var currencies = CurrencyPrefixes.ToDictionary(entry => entry.Value, entry => entry.Key, StringComparer.Ordinal);
+        currencies.Add("$", "USD");
+        currencies.Add("\"$\"", "USD");
+        return currencies;
+    }
+
+    private NumberStyle ReadNumberStyle(uint id)
     {
         if (Existing.NumberFormatCode(id) is { } code)
-        {
-            if (string.Equals(code, "General", StringComparison.OrdinalIgnoreCase))
-                return null;
-            if (string.Equals(code, DateCode, StringComparison.OrdinalIgnoreCase))
-                return "date";
-            return code switch
-            {
-                "0.00" or "#,##0.00" => "number",
-                "0.00%" => "percent",
-                CurrencyCode or "\"$\"#,##0.00" or "$#,##0.00" => "currency",
-                _ => "custom"
-            };
-        }
+            return ParseNumberStyle(code);
 
         return id switch
         {
-            0 => null,
-            2 or 4 => "number",
-            7 or 8 => "currency",
-            10 => "percent",
-            14 or 15 or 16 or 17 => "date",
-            _ => "custom"
+            0 => default,
+            1 => new("number", 0),
+            2 => new("number", DefaultDecimals),
+            3 => new("number", 0, Grouped: true),
+            4 => new("number", DefaultDecimals, Grouped: true),
+            7 or 8 => new("currency", DefaultDecimals, "USD", Grouped: true),
+            9 => new("percent", 0),
+            10 => new("percent", DefaultDecimals),
+            14 or 15 or 16 or 17 => new("date"),
+            _ => new("custom")
         };
+    }
+
+    private static NumberStyle ParseNumberStyle(string code)
+    {
+        if (string.Equals(code, "General", StringComparison.OrdinalIgnoreCase))
+            return default;
+        if (string.Equals(code, DateCode, StringComparison.OrdinalIgnoreCase))
+            return new("date");
+        if (code.Length > 32)
+            return new("custom");
+
+        string? currency = null;
+        ReadOnlySpan<char> pattern = code;
+        var groupIndex = code.IndexOf("#,##0", StringComparison.Ordinal);
+        if (groupIndex > 0)
+        {
+            if (!CurrencyByPrefix.TryGetValue(code[..groupIndex], out currency))
+                return new("custom");
+            pattern = pattern[groupIndex..];
+        }
+
+        var grouped = groupIndex >= 0;
+        if (!grouped && !pattern.StartsWith("0", StringComparison.Ordinal))
+            return new("custom");
+        var fraction = pattern[(grouped ? 5 : 1)..];
+        var percent = !fraction.IsEmpty && fraction[^1] == '%';
+        if (percent)
+        {
+            if (currency is not null)
+                return new("custom");
+            fraction = fraction[..^1];
+        }
+        if (!fraction.IsEmpty &&
+            (fraction.Length < 2 || fraction.Length > MaxDecimals + 1 || fraction[0] != '.' || fraction[1..].ContainsAnyExcept('0')))
+            return new("custom");
+
+        return new(currency is not null ? "currency" : percent ? "percent" : "number",
+            fraction.IsEmpty ? 0 : fraction.Length - 1, currency, grouped);
+    }
+
+    private static string NumberCode(NumberStyle style) =>
+        (style.Currency is { } currency ? CurrencyPrefixes[currency] : "") +
+        (style.Grouped ? "#,##0" : "0") +
+        (style.Decimals is int decimals && decimals > 0 ? "." + new string('0', decimals) : "") +
+        (style.Kind == "percent" ? "%" : "");
+
+    private uint? PatchNumberFormat(uint originalId, BrowserCellFormat format)
+    {
+        if (format.NumberFormat is null)
+            return null;
+        var id = format.NumberFormatId ?? (format.Decimals is not null || format.Currency is not null || format.Grouped is not null
+            ? ResolveNumberOptions(originalId, format)
+            : format.NumberFormat switch
+            {
+                "number" => 2u,
+                "percent" => 10u,
+                "currency" => ResolveCustomPreset(originalId, NumberCode(new("currency", DefaultDecimals, "USD", Grouped: true))),
+                "date" => ResolveCustomPreset(originalId, DateCode),
+                "custom" => ResolveExactNumberCode(originalId, format.NumberCode!),
+                _ => 0u
+            });
+        return id != originalId ? id : null;
+    }
+
+    private uint ResolveCustomPreset(uint originalId, string code) =>
+        Existing.NumberFormatCode(originalId) is { } original && ParseNumberStyle(original) == ParseNumberStyle(code)
+            ? originalId : AddOrReuseNumberFormat(code);
+
+    private uint ResolveNumberOptions(uint originalId, BrowserCellFormat format)
+    {
+        var original = ReadNumberStyle(originalId);
+        var sameKind = original.Kind == format.NumberFormat;
+        var currency = format.NumberFormat == "currency" ? format.Currency ?? original.Currency ?? "USD" : null;
+        var wanted = new NumberStyle(format.NumberFormat,
+            format.Decimals ?? (sameKind ? original.Decimals : null) ?? DefaultDecimals,
+            currency, format.Grouped ?? (currency is not null || sameKind && original.Grouped));
+        if (wanted == original)
+            return originalId;
+
+        var builtin = (wanted.Kind, wanted.Decimals, wanted.Grouped) switch
+        {
+            ("number", 0, false) => 1u,
+            ("number", DefaultDecimals, false) => 2u,
+            ("number", 0, true) => 3u,
+            ("number", DefaultDecimals, true) => 4u,
+            ("percent", 0, false) => 9u,
+            ("percent", DefaultDecimals, false) => 10u,
+            _ => 0u
+        };
+        return builtin != 0 && ReadNumberStyle(builtin) == wanted ? builtin : AddOrReuseNumberFormat(NumberCode(wanted));
     }
 
     internal uint Patch(uint style, BrowserCellFormat format)
@@ -202,10 +447,9 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
         if (_patches.TryGetValue((style, format), out var cached))
             return cached;
 
-        var font = Existing.Font(style);
-        var bold = format.Bold is { } b && b != FontFlag(font, "b");
-        var italic = format.Italic is { } i && i != FontFlag(font, "i");
-        var color = format.Color is { } c && !SameRgb(font?.Element(S + "color"), c);
+        var font = PatchFont(style, format);
+        var alignment = PatchAlignment(style, format);
+        var border = PatchBorder(style, format);
         var originalFillId = Existing.FillId(style);
         var sourceFill = Existing.FillRecord(originalFillId);
         var pattern = sourceFill?.Element(S + "patternFill");
@@ -218,17 +462,8 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
             _ => patternType != "solid" || ReadFill(sourceFill) == "unsupported" ||
                 !SameRgb(pattern?.Element(S + "fgColor"), format.Fill)
         };
-        var originalNumberId = Existing.NumberFormatId(style);
-        var number = format.NumberFormatId is { } wantedNumberId ? originalNumberId != wantedNumberId : format.NumberFormat switch
-        {
-            "general" => originalNumberId != 0,
-            "number" => originalNumberId != 2,
-            "percent" => originalNumberId != 10,
-            "currency" => Existing.NumberFormatCode(originalNumberId) != CurrencyCode,
-            "date" => !string.Equals(Existing.NumberFormatCode(originalNumberId), DateCode, StringComparison.OrdinalIgnoreCase),
-            _ => false
-        };
-        if (!bold && !italic && !color && !fill && !number)
+        var numberId = PatchNumberFormat(Existing.NumberFormatId(style), format);
+        if (font is null && alignment is null && border is null && !fill && numberId is null)
         {
             _patches.Add((style, format), style);
             return style;
@@ -236,45 +471,177 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
 
         EnsureDefaults();
         var xf = Clone(Existing.CellFormat(style) ?? _cellFormats!.First);
-        if (bold || italic || color)
+        if (font is not null)
+            SetComponent(xf, "fontId", "applyFont", _fonts!.AddOrReuse(font));
+        if (alignment is not null)
         {
-            var updated = Clone(font ?? _fonts!.First);
-            if (bold)
-                SetFontFlag(updated, "b", format.Bold!.Value);
-            if (italic)
-                SetFontFlag(updated, "i", format.Italic!.Value);
-            if (color)
-            {
-                var rgb = RgbElement("color", format.Color!);
-                if (updated.Element(S + "color") is { } existing)
-                    existing.ReplaceWith(rgb);
-                else
-                    InsertInOrder(updated, rgb, FontPropertyOrder);
-            }
-            SetComponent(xf, "fontId", "applyFont", _fonts!.AddOrReuse(updated));
+            ReplaceProperty(xf, "alignment", alignment, CellFormatPropertyOrder);
+            xf.SetAttributeValue("applyAlignment", "1");
         }
+        if (border is not null)
+            SetComponent(xf, "borderId", "applyBorder", _borders!.AddOrReuse(border));
         if (fill)
         {
             var id = format.FillId ?? _fills!.AddOrReuse(format.Fill == "none" ? Pattern("none") :
                 Pattern("solid", RgbElement("fgColor", format.Fill!)));
             SetComponent(xf, "fillId", "applyFill", id);
         }
-        if (number)
-        {
-            var id = format.NumberFormatId ?? (format.NumberFormat switch
-            {
-                "number" => 2u,
-                "percent" => 10u,
-                "currency" => AddOrReuseNumberFormat(CurrencyCode),
-                "date" => AddOrReuseNumberFormat(DateCode),
-                _ => 0u
-            });
-            SetComponent(xf, "numFmtId", "applyNumberFormat", id);
-        }
+        if (numberId is { } idForNumber)
+            SetComponent(xf, "numFmtId", "applyNumberFormat", idForNumber);
 
         var index = _cellFormats!.AddOrReuse(xf);
         _patches.Add((style, format), index);
         return index;
+    }
+
+    private XElement? PatchFont(uint style, BrowserCellFormat format)
+    {
+        var font = Existing.Font(style);
+        var bold = format.Bold is { } b && b != FontFlag(font, "b");
+        var italic = format.Italic is { } i && i != FontFlag(font, "i");
+        var color = format.Color is { } c && !SameRgb(font?.Element(S + "color"), c);
+        var underline = format.Underline is { } u && u != IsUnderlined(font);
+        var strike = format.Strike is { } s && s != FontFlag(font, "strike");
+
+        var inherited = format.FontName == "" || format.FontSize == 0 ? InheritedFont(style) : null;
+        var name = format.FontName switch
+        {
+            null => false,
+            "" => !SameProperty(font, inherited, "name") || !SameProperty(font, inherited, "scheme"),
+            _ => format.FontName != FontName(font)
+        };
+        var size = format.FontSize switch
+        {
+            null => false,
+            0 => !SameProperty(font, inherited, "sz"),
+            _ => format.FontSize != FontSize(font)
+        };
+        if (!bold && !italic && !color && !underline && !strike && !name && !size)
+            return null;
+
+        var source = font ?? Root.Element(S + "fonts")?.Element(S + "font");
+        var updated = source is null ? DefaultFont() : Clone(source);
+        if (bold)
+            SetFontFlag(updated, "b", format.Bold!.Value);
+        if (italic)
+            SetFontFlag(updated, "i", format.Italic!.Value);
+        if (color)
+            ReplaceProperty(updated, "color", RgbElement("color", format.Color!), FontPropertyOrder);
+        if (underline)
+            ReplaceProperty(updated, "u", format.Underline!.Value ? new XElement(S + "u") : null, FontPropertyOrder);
+        if (strike)
+            SetFontFlag(updated, "strike", format.Strike!.Value);
+        if (name && format.FontName == "")
+        {
+            RestoreFontProperty(updated, inherited, "name");
+            RestoreFontProperty(updated, inherited, "scheme");
+        }
+        else if (name)
+        {
+            SetFontValue(updated, "name", EncodeString(format.FontName!));
+            // A theme font would otherwise still take precedence over the requested name.
+            if (updated.Element(S + "scheme") is { } scheme && (string?)scheme.Attribute("val") is "major" or "minor")
+                scheme.Remove();
+        }
+        if (size && format.FontSize == 0)
+            RestoreFontProperty(updated, inherited, "sz");
+        else if (size)
+            SetFontValue(updated, "sz", format.FontSize!.Value);
+        return updated;
+    }
+
+    private XElement? PatchAlignment(uint style, BrowserCellFormat format)
+    {
+        if (format.Horizontal is null && format.Vertical is null && format.Wrap is null && format.Indent is null)
+            return null;
+        var alignment = Existing.Alignment(style);
+        var horizontal = (string?)alignment?.Attribute("horizontal");
+        var vertical = (string?)alignment?.Attribute("vertical");
+        var requestedHorizontal = format.Horizontal;
+        var changeIndent = format.Indent is { } indent && (uint)indent != ReadIndent(alignment);
+        if (format.Indent > 0 && (changeIndent || requestedHorizontal is not null))
+        {
+            switch (requestedHorizontal ?? horizontal)
+            {
+                case null or "general":
+                    requestedHorizontal = "left";
+                    break;
+                case "left" or "right" or "distributed":
+                    break;
+                default:
+                    throw new InvalidDataException("Use Left or Right horizontal alignment when setting indentation.");
+            }
+        }
+        var changeHorizontal = requestedHorizontal is not null && requestedHorizontal != (horizontal ?? "general");
+        var changeVertical = format.Vertical is { } v && v != (vertical ?? "bottom");
+        var changeWrap = format.Wrap is { } w && w != IsTrue(alignment?.Attribute("wrapText"));
+        if (!changeHorizontal && !changeVertical && !changeWrap && !changeIndent)
+            return null;
+
+        var updated = alignment is null ? new XElement(S + "alignment") : Clone(alignment);
+        if (changeHorizontal)
+            updated.SetAttributeValue("horizontal", requestedHorizontal == "general" ? null : requestedHorizontal);
+        if (changeVertical)
+            updated.SetAttributeValue("vertical", format.Vertical == "bottom" ? null : format.Vertical);
+        if (changeWrap)
+            updated.SetAttributeValue("wrapText", format.Wrap == true ? "1" : null);
+        if (changeIndent)
+            updated.SetAttributeValue("indent", format.Indent == 0 ? null : format.Indent);
+        return updated;
+    }
+
+    private static uint ReadIndent(XElement? alignment) =>
+        uint.TryParse((string?)alignment?.Attribute("indent"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var indent)
+            ? indent : 0;
+
+    private XElement? InheritedFont(uint style)
+    {
+        if (_workbook.StylesRoot is not { } styles)
+            return null;
+        var baseId = (uint?)Existing.CellFormat(style)?.Attribute("xfId") ?? 0;
+        var baseFormat = RecordAt("cellStyleXfs", baseId);
+        return baseFormat is null ? Existing.Font(0) : RecordAt("fonts", (uint?)baseFormat.Attribute("fontId") ?? 0);
+
+        XElement? RecordAt(string collection, uint index) => index <= int.MaxValue
+            ? styles.Element(S + collection)?.Elements().ElementAtOrDefault((int)index)
+            : null;
+    }
+
+    private static bool IsUnderlined(XElement? font) =>
+        font?.Element(S + "u") is { } line && (string?)line.Attribute("val") != "none";
+
+    private static string? FontName(XElement? font) =>
+        (string?)font?.Element(S + "name")?.Attribute("val") is { } name ? DecodeString(name) : null;
+
+    private static double? FontSize(XElement? font) =>
+        double.TryParse((string?)font?.Element(S + "sz")?.Attribute("val"), NumberStyles.Float,
+            CultureInfo.InvariantCulture, out var size) ? size : null;
+
+    private static bool SameProperty(XElement? left, XElement? right, string name) =>
+        XNode.DeepEquals(left?.Element(S + name), right?.Element(S + name));
+
+    private void RestoreFontProperty(XElement font, XElement? inherited, string name) =>
+        ReplaceProperty(font, name, inherited?.Element(S + name) is { } property ? Clone(property) : null, FontPropertyOrder);
+
+    private static void SetFontValue(XElement font, string name, object value)
+    {
+        if (font.Element(S + name) is { } property)
+            property.SetAttributeValue("val", value);
+        else
+            InsertInOrder(font, new XElement(S + name, new XAttribute("val", value)), FontPropertyOrder);
+    }
+
+    private static void ReplaceProperty(XElement parent, string name, XElement? value, string[] order)
+    {
+        if (parent.Element(S + name) is { } property)
+        {
+            if (value is null)
+                property.Remove();
+            else
+                property.ReplaceWith(value);
+        }
+        else if (value is not null)
+            InsertInOrder(parent, value, order);
     }
 
     internal void Save()
@@ -321,10 +688,9 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
     {
         if (_initialized)
             return;
-        var fonts = Ensure("fonts", new XElement(S + "font", new XElement(S + "sz", new XAttribute("val", 11)),
-            new XElement(S + "name", new XAttribute("val", "Calibri"))));
+        var fonts = Ensure("fonts", DefaultFont());
         var fills = Ensure("fills", Pattern("none"), Pattern("gray125"));
-        Ensure("borders", new XElement(S + "border"));
+        var borders = Ensure("borders", new XElement(S + "border"));
         Ensure("cellStyleXfs", DefaultXf());
         var cells = Ensure("cellXfs", DefaultXf(new XAttribute("xfId", 0)));
         if (_workbook.StylesRoot is null)
@@ -332,9 +698,13 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
                 new XAttribute("xfId", 0), new XAttribute("builtinId", 0)));
         _fonts = new StyleRecords(this, fonts, S + "font", 512);
         _fills = new StyleRecords(this, fills, S + "fill", 256);
+        _borders = new StyleRecords(this, borders, S + "border", 65_490);
         _cellFormats = new StyleRecords(this, cells, S + "xf", 65_490);
         _initialized = true;
     }
+
+    private static XElement DefaultFont() => new(S + "font",
+        new XElement(S + "sz", new XAttribute("val", 11)), new XElement(S + "name", new XAttribute("val", "Calibri")));
 
     private static XElement DefaultXf(XAttribute? baseStyle = null) => new(S + "xf",
         new XAttribute("numFmtId", 0), new XAttribute("fontId", 0), new XAttribute("fillId", 0),
@@ -369,23 +739,28 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
             following.AddBeforeSelf(child);
     }
 
-    private uint AddOrReuseNumberFormat(string code)
+    private uint AddOrReuseNumberFormat(string code, bool exact = false)
     {
-        if (!_outputNumberFormatIds.TryGetValue(code, out var id))
-            _outputNumberFormatIds.Add(code, id = FindOrAddNumberFormat(code));
+        var key = (code, exact);
+        if (!_outputNumberFormatIds.TryGetValue(key, out var id))
+            _outputNumberFormatIds.Add(key, id = FindOrAddNumberFormat(code, exact));
         return id;
     }
 
-    private uint FindOrAddNumberFormat(string code)
+    private uint FindOrAddNumberFormat(string code, bool exact)
     {
         var collection = Ensure("numFmts");
         _numberFormats ??= collection.Elements(S + "numFmt").ToDictionary(
             format => (uint)format.Attribute("numFmtId")!, format => Required(format, "formatCode"));
+        var wanted = ParseNumberStyle(code);
         foreach (var (existingId, existingCode) in _numberFormats)
-            if (existingId >= 164 && string.Equals(existingCode, code, StringComparison.OrdinalIgnoreCase))
+            if (existingId >= 164 && (existingCode == code ||
+                !exact && (wanted.Decimals is not null || wanted.Kind == "date") && ParseNumberStyle(existingCode) == wanted))
                 return existingId;
         if (collection.Elements().Any(element => element.Name != S + "numFmt"))
             throw new InvalidDataException("Open this stylesheet in Excel to edit its number formats.");
+        if (_numberFormats.Count >= 250)
+            throw new InvalidDataException("This workbook has reached the browser's custom number format limit.");
         var id = 164u;
         while (_numberFormats.ContainsKey(id))
             id++;
@@ -431,11 +806,32 @@ internal sealed class BrowserWorkbookFormats(ExcelPackage workbook)
         }
     }
 
-    private string? ReadColor(XElement? color)
+    internal string? ReadColor(XElement? color)
     {
         if (color is null || ResolveColor(color) is not { } rgb)
             return null;
         return "#" + Tint(rgb, (string?)color.Attribute("tint"));
+    }
+
+    internal BrowserTableThemeColors? ReadTableThemeColors(string? style)
+    {
+        var (accent, defaultRgb) = style switch
+        {
+            "TableStyleMedium2" or "TableStyleMedium9" => (4, "156082"),
+            "TableStyleMedium4" => (6, "196B24"),
+            _ => (-1, ""),
+        };
+        if (accent < 0)
+            return null;
+
+        _themeColors ??= ReadThemeColors();
+        if (_themeColors[accent].Rgb is not { } rgb || rgb == defaultRgb)
+            return null;
+
+        var light = "#" + Tint(rgb, "0.8");
+        return style == "TableStyleMedium9"
+            ? new("#" + rgb, "#" + Tint(rgb, "0.6"), light)
+            : new("#" + rgb, light);
     }
 
     private string? ResolveColor(XElement color, Span<bool> themeReferences = default, Span<bool> indexedReferences = default)

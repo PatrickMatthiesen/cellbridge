@@ -1,12 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { runInNewContext } from "node:vm";
-
-const script = new URL("../../src/CellBridge.Editors.AspNetCore/Assets/workbook-summary.js", import.meta.url);
-const context = {};
-runInNewContext(readFileSync(script, "utf8"), context, { filename: script.pathname });
-const { workbookSummary } = context;
+import { workbookSummary } from "../../src/CellBridge.Editors.AspNetCore/Assets/workbook-summary.js";
 
 test("counts nonempty values and calculates only with plain decimal entries", () => {
     function* selectedValues() {

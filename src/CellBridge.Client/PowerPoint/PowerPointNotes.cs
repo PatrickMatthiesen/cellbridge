@@ -18,6 +18,33 @@ internal sealed partial class PowerPointPackage
             text?.ToString(SaveOptions.DisableFormatting));
     }
 
+    internal (string Text, bool ReadOnly) ReadSlideNotesForEditor(uint slideId)
+    {
+        var slide = GetSlide(slideId);
+        var notes = FindRelatedPart(slide.Part, "notesSlide");
+        if (notes is null)
+        {
+            if (NotesMasterForNewSlide() is { } master)
+                NotesBody(master, "notesMaster");
+            else
+                NotesThemeForNewMaster(slide);
+            return ("", false);
+        }
+
+        CheckNotesOwner(slide.Part, notes);
+        var shape = NotesBody(notes, "notes");
+        if (shape is null)
+            NotesMasterBody(notes);
+        var body = shape?.Element(P + "txBody");
+        var locks = shape?.Element(P + "nvSpPr")?.Element(P + "cNvSpPr")?.Element(A + "spLocks");
+        var locked = (string?)locks?.Attribute("noTextEdit") is "1" or "true" or "on";
+        return (ReadText(body) ?? "", locked || body is not null && !CanRewriteText(body));
+    }
+
+    internal MemoryStream SaveNotesForEditor(OfficePackageLimits limits) => HasChanges
+        ? _zip.RewriteForEditor(_changed, _removed, limits, _budget)
+        : _zip.UnchangedForEditor();
+
     internal void SetSlideNotes(uint slideId, string text)
     {
         var slide = GetSlide(slideId);
@@ -37,9 +64,7 @@ internal sealed partial class PowerPointPackage
                 return;
 
             var tree = ShapeTree(notes, "notes");
-            var master = FindRelatedPart(notes, "notesMaster")
-                ?? throw new InvalidOperationException("The notes slide has no notes master.");
-            var placeholder = NotesBody(master, "notesMaster")?.Element(P + "nvSpPr")?
+            var placeholder = NotesMasterBody(notes)?.Element(P + "nvSpPr")?
                 .Element(P + "nvPr")?.Element(P + "ph");
             var ids = tree.Descendants(P + "cNvPr").Select(properties => ReadId(properties, "id")).ToHashSet();
             var id = 2u;
@@ -67,14 +92,7 @@ internal sealed partial class PowerPointPackage
 
     private void CreateNotes(Slide slide, string text)
     {
-        var master = FindRelatedPart(PresentationPart, "notesMaster");
-        if (master is null)
-            master = CreateNotesMaster(slide);
-        else if (_presentation.Element(P + "notesMasterIdLst")?.Element(P + "notesMasterId") is not { } reference ||
-                 !string.Equals(FindReferencedPart(PresentationPart, reference, "notesMaster"), master,
-                     StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("The presentation has an unregistered notes master.");
-
+        var master = NotesMasterForNewSlide() ?? CreateNotesMaster(slide);
         var masterBody = NotesBody(master, "notesMaster");
         var tree = EmptyShapeTree();
         tree.Add(NotesPlaceholder(2, "Slide Image Placeholder", "sldImg", null));
@@ -90,16 +108,43 @@ internal sealed partial class PowerPointPackage
         AddContentType(notes, "notesSlide");
     }
 
-    private string CreateNotesMaster(Slide slide)
+    private XElement? NotesMasterBody(string notes)
     {
-        if (_presentation.Element(P + "notesMasterIdLst")?.Elements().Any() == true)
-            throw new InvalidOperationException("The presentation has an unresolved notes master.");
+        var master = FindRelatedPart(notes, "notesMaster")
+            ?? throw new InvalidOperationException("The notes slide has no notes master.");
+        return NotesBody(master, "notesMaster");
+    }
+
+    private string? NotesMasterForNewSlide()
+    {
+        var master = FindRelatedPart(PresentationPart, "notesMaster");
+        var list = _presentation.Elements(P + "notesMasterIdLst").SingleOrDefault();
+        if (master is null && list?.HasElements != true)
+            return null;
+        var reference = list?.Elements(P + "notesMasterId").SingleOrDefault();
+        if (reference is null || master is null ||
+            !string.Equals(FindReferencedPart(PresentationPart, reference, "notesMaster"), master,
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The presentation has an unregistered notes master.");
+        return master;
+    }
+
+    private string NotesThemeForNewMaster(Slide slide)
+    {
         var layout = FindRelatedPart(slide.Part, "slideLayout");
         var master = layout is null ? null : FindRelatedPart(layout, "slideMaster");
         var theme = master is null ? null : FindRelatedPart(master, "theme");
         if (theme is null)
             throw new InvalidOperationException("The slide has no theme for a new notes master.");
+        Root(theme, A + "theme");
+        if (_zip.Contains(RelationshipsPath(theme)))
+            Root(RelationshipsPath(theme), Rel + "Relationships");
+        return theme;
+    }
 
+    private string CreateNotesMaster(Slide slide)
+    {
+        var theme = NotesThemeForNewMaster(slide);
         var themeRoot = Root(theme, A + "theme");
         var themeRelationshipsPath = RelationshipsPath(theme);
         var themeRelationships = _zip.Contains(themeRelationshipsPath)

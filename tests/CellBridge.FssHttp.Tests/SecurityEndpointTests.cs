@@ -413,7 +413,9 @@ public sealed class SecurityEndpointTests
 
     private static void DownloadDeadline(CellBridgeOptions options)
     { options.MaxConcurrentRequests = 1; options.MaxConcurrentRequestsPerSubject = 1; options.RequestTimeout = TimeSpan.FromMilliseconds(500); }
-    private static string[] PackageFiles() => Directory.GetFiles(Path.GetTempPath(), "cellbridge-package-*");
+    // Other test assemblies reconstruct packages concurrently in the same temp directory.
+    private static string[] PackageFiles() =>
+        Directory.GetFiles(Path.GetTempPath(), GraphDocumentPackageReader.ScratchFilePrefix + "*");
     private static async Task<DocumentHead> DownloadDocument(Fixture fixture)
     {
         var head = (await fixture.Service.CreateAsync("/shared/admitted.docx", fixture.DownloadBytes, TestActor.Value))!;

@@ -3,9 +3,10 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
-const script = await readFile(new URL('editor-session.js', assets), 'utf8');
+const script = await readAsset('editor-session.js');
 const templates = Object.fromEntries(await Promise.all(['Word', 'Workbook', 'Slides'].map(async name =>
     [name, await readFile(new URL(name + '.html', assets), 'utf8')])));
 const origin = 'https://cellbridge.test';
@@ -18,7 +19,7 @@ const heartbeat = (version = 'v1', canWrite = true, names = []) =>
     Response.json({ version, canWrite, collaborators: names.map(name => ({ name })) });
 
 function openSession(t, {
-    name = 'Word', initial = model, apiUrl = api,
+    name = 'Word', initial = model, apiUrl = api, presence, socket,
     respond = () => heartbeat(), load = () => version('v2', { text: 'Peer edit' }),
     save = (_, attempt) => attempt.post(() => true),
 } = {}) {
@@ -29,6 +30,7 @@ function openSession(t, {
     const { document } = window;
     window.setTimeout = setTimeout;
     window.clearTimeout = clearTimeout;
+    if (socket) window.WebSocket = socket;
     let data = initial;
     let text = data.text;
     let busy = false;
@@ -57,6 +59,7 @@ function openSession(t, {
         },
     });
     const options = {
+        presence,
         snapshot: () => data,
         busy: () => busy,
         load(signal) {
@@ -95,6 +98,111 @@ function openSession(t, {
     };
 }
 
+function liveSession(t) {
+    const sockets = [], jumps = [];
+    let head = 2;
+    class Socket {
+        static OPEN = 1;
+        readyState = Socket.OPEN;
+        sent = [];
+        constructor(url) { this.url = url; sockets.push(this); }
+        send(payload) { this.sent.push(JSON.parse(payload)); }
+        close() { this.readyState = 3; this.onclose(); }
+        receive(collaborators, version = 'v1') {
+            this.onmessage({ data: JSON.stringify({ collaborators, version }) });
+        }
+    }
+    const peer = { id: 'alice', name: 'Alice <Editor>', location: { anchor: 4, head: 5 } };
+    const page = openSession(t, {
+        socket: Socket,
+        respond: () => Response.json({ version: 'v1', canWrite: true, collaborators: [], live: true }),
+        presence: {
+            read: () => ({ anchor: head, head }),
+            describe: location => 'Paragraph ' + location.head,
+            markers: ({ head }) => [{ kind: 'caret', rect: { top: 30, bottom: 45, left: head } }],
+            jump: location => { jumps.push(location.head); return location.head === 5 || 'Finish editing first.'; },
+        },
+    });
+    const move = pos => {
+        head = pos;
+        page.document.dispatchEvent(new page.window.Event('selectionchange'));
+    };
+    return { page, sockets, jumps, move, peer };
+}
+
+test('live collaboration publishes only coordinates, combines rapid moves and jumps without writing', async t => {
+    const { page, sockets, jumps, move, peer } = liveSession(t);
+    await page.advance(0);
+    const { presenceScope, tabId } = page.posts[0].body;
+    assert.deepEqual(page.posts[0].body, { presenceScope, tabId, version: 'v1', location: { anchor: 2, head: 2 } });
+    const [ws] = sockets;
+    assert.equal(ws.url, 'wss://cellbridge.test' + api + '/presence/live');
+    ws.onopen();
+    ws.receive([]);
+    move(3);
+    await page.advance(100);
+    assert.deepEqual(ws.sent, [{ presenceScope, tabId }]);
+    ws.receive([peer]);
+    assert.deepEqual(ws.sent[1], { version: 'v1', location: { anchor: 3, head: 3 } });
+    move(8);
+    move(9);
+    await page.advance(100);
+    assert.equal(ws.sent.length, 3);
+    assert.deepEqual(ws.sent[2], { version: 'v1', location: { anchor: 9, head: 9 } });
+    const details = page.document.querySelector('.editor-presence');
+    const jump = details.querySelector('.editor-peer-jump');
+    assert.equal(jump.title, 'Jump to Alice <Editor> at Paragraph 5');
+    assert.equal(details.querySelector('editor'), null);
+    const marker = () => page.document.querySelector('.editor-peer-marker');
+    assert.equal(marker().style.left, '5px');
+    details.open = true;
+    jump.click();
+    assert.equal(details.open, false);
+    ws.receive([{ ...peer, location: { anchor: 12, head: 12 } }]);
+    assert.equal(marker().style.left, '12px');
+    details.open = true;
+    jump.click();
+    assert.deepEqual(jumps, [5, 12]);
+    assert.equal(details.open, true);
+    assert.equal(details.querySelector('[role=status]').textContent, 'Finish editing first.');
+    assert.deepEqual(page.saves, []);
+    page.visibility('hidden');
+    assert.equal(ws.readyState, 3);
+    ws.receive([peer]);
+    assert.equal(marker(), null);
+    assert.equal(details.hidden, true);
+});
+
+test('a closed socket falls back to fresh coordinates on the next access check', async t => {
+    const { page, sockets, move, peer } = liveSession(t);
+    await page.advance(0);
+    sockets[0].receive([peer]);
+    sockets[0].close();
+    move(10);
+    await page.advance(5000);
+    assert.deepEqual(page.posts[1].body.location, { anchor: 10, head: 10 });
+    assert.equal(page.document.querySelector('.editor-peer-layer'), null);
+    assert.equal(page.message, '');
+    page.edit('Save without the socket');
+    assert.equal(await page.session.flush(), true);
+    assert.deepEqual(page.saves, ['Save without the socket']);
+});
+
+test('a live update never draws another revision or replaces an unsaved draft', async t => {
+    const { page, sockets, peer } = liveSession(t);
+    await page.advance(0);
+    sockets[0].receive([peer]);
+    page.edit('Keep this');
+    sockets[0].receive([peer], 'v2');
+    assert.equal(page.document.querySelector('.editor-peer-marker'), null);
+    assert.equal(page.document.querySelector('.editor-peer-jump').disabled, true);
+    assert.equal(page.document.querySelector('.editor-peer-address').textContent, 'Different saved version');
+    await page.advance(0);
+    assert.equal(page.text, 'Keep this');
+    assert.deepEqual(page.loads, []);
+    assert.deepEqual(page.saves, []);
+});
+
 test('absent scope and a cross-origin API each leave collaboration idle', async t => {
     for (const [name, options] of [
         ['missing scope', { initial: { ...model, presenceScope: undefined } }],
@@ -113,7 +221,7 @@ test('absent scope and a cross-origin API each leave collaboration idle', async 
     }
 });
 
-for (const [name, firstAction] of [['Word', '.review-tools'], ['Workbook', '#find'], ['Slides', '#present']]) {
+for (const [name, firstAction] of [['Word', '.word-document-actions'], ['Workbook', '#find'], ['Slides', '#present']]) {
     test(name + ' discloses all collaborators and is quiet when alone', async t => {
         const names = ['Ada Lovelace', 'Grace Hopper', 'Katherine Johnson', '<jo>', 'Morgan'];
         const page = openSession(t, {
@@ -131,7 +239,6 @@ for (const [name, firstAction] of [['Word', '.review-tools'], ['Workbook', '#fin
         assert.equal(request.headers['X-CellBridge-CSRF'], 'csrf');
         await setImmediate();
 
-        assert.ok(page.document.querySelector('link[href$="/editor-presence.css"]'));
         const details = page.document.querySelector('.masthead > .editor-presence');
         assert.equal(details.nextElementSibling, page.document.querySelector(firstAction));
         assert.equal(details.hidden, false);
@@ -142,7 +249,8 @@ for (const [name, firstAction] of [['Word', '.review-tools'], ['Workbook', '#fin
         summary.click();
         assert.equal(details.open, true);
         assert.equal(details.querySelector('h2').textContent, 'Also here');
-        assert.deepEqual([...details.querySelectorAll('li')].map(item => item.textContent), names);
+        assert.deepEqual([...details.querySelectorAll('.editor-peer-name')].map(item => item.textContent), names);
+        assert.equal(details.querySelector('.editor-peer-address').textContent, 'No position shared');
         assert.equal(details.querySelector('jo'), null);
         summary.dispatchEvent(new page.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
         assert.equal(details.open, false);
@@ -246,6 +354,7 @@ test('a pending save and an uncertain save outcome each prevent refresh', async 
     outcome.reject(new TypeError('Connection lost after POST'));
     assert.equal(await flushing, false);
     assert.match(page.session.recoveryMessage, /may have saved your changes/i);
+    assert.equal(page.session.saveBlock, '');
 
     page.edit('Original');
     await page.advance(5000);
@@ -305,18 +414,7 @@ test('an initial write denial refreshes a clean editor with write controls enabl
     }
 });
 
-test('the first heartbeat refreshes an upgraded grant at the same version', async t => {
-    const readOnly = { ...model, canEdit: false, canWrite: false };
-    const writable = { ...model, canWrite: true };
-    const page = openSession(t, { initial: readOnly, load: () => writable });
-    await setImmediate();
-    assert.deepEqual(page.installs, [writable]);
-    await page.advance(5000);
-    assert.equal(page.loads.length, 1);
-    assert.equal(page.message, '');
-});
-
-test('a later heartbeat compares its grant with the view that was installed', async t => {
+test('heartbeats refresh an upgraded grant until the view is writable', async t => {
     const readOnly = { ...model, canEdit: false, canWrite: false };
     const writable = { ...model, canWrite: true };
     const page = openSession(t, {
@@ -324,6 +422,7 @@ test('a later heartbeat compares its grant with the view that was installed', as
         load: (_, count) => count === 1 ? readOnly : writable,
     });
     await setImmediate();
+    assert.equal(page.loads.length, 1);
     assert.deepEqual(page.installs, [readOnly]);
     await page.advance(5000);
     assert.deepEqual(page.installs, [readOnly, writable]);
@@ -338,8 +437,11 @@ test('an offline draft waits for a successful heartbeat before autosave resumes'
         initial: { ...model, canWrite: true },
         respond: (_, count) => count === 1 ? heartbeat() : rejoin.promise,
     });
+    const blocks = [];
+    page.document.addEventListener('editorsaveavailabilitychange', () => blocks.push(page.session.saveBlock));
     await setImmediate();
     page.connection(false);
+    assert.match(page.session.saveBlock, /offline/i);
     page.edit('Offline draft');
     await page.advance(15000);
     assert.equal(await page.session.flush(), false);
@@ -347,6 +449,7 @@ test('an offline draft waits for a successful heartbeat before autosave resumes'
     assert.equal(page.posts.length, 1);
 
     page.connection(true);
+    assert.match(page.session.saveBlock, /checking access/i);
     await page.advance(1500);
     assert.equal(page.posts.length, 2);
     assert.equal(await page.session.flush(), false);
@@ -354,6 +457,11 @@ test('an offline draft waits for a successful heartbeat before autosave resumes'
     assert.deepEqual(page.saves, []);
     rejoin.resolve(heartbeat());
     await setImmediate();
+    assert.equal(page.session.saveBlock, '');
+    assert.equal(blocks.length, 3);
+    assert.match(blocks[0], /offline/i);
+    assert.match(blocks[1], /checking access/i);
+    assert.equal(blocks[2], '');
     await page.advance(1500);
     assert.deepEqual(page.saves, ['Offline draft']);
     assert.equal(page.text, 'Offline draft');
@@ -415,6 +523,8 @@ test('a changed version on reconnect leaves the offline draft for manual save', 
     await page.advance(2000);
     assert.equal(page.posts.length, presencePosts + 1);
     assert.match(page.message, /use save/i);
+    assert.equal(page.session.saveBlock, '');
+    assert.equal(page.document.querySelector('.editor-sync-status').hasAttribute('data-save-blocked'), false);
     assert.equal(await page.session.flush(), false);
     page.document.querySelector('.library-link').click();
     await setImmediate();
@@ -707,6 +817,8 @@ test('restoring write access lets a user save their draft without automatically 
         initial: { ...model, canWrite: true },
         respond: () => heartbeat('v1', allowed),
     });
+    const blocks = [];
+    page.document.addEventListener('editorsaveavailabilitychange', () => blocks.push(page.session.saveBlock));
     await setImmediate();
     page.document.dispatchEvent(new page.window.Event('compositionstart'));
     page.edit(text);
@@ -714,6 +826,11 @@ test('restoring write access lets a user save their draft without automatically 
     await page.advance(5000);
     page.document.dispatchEvent(new page.window.Event('compositionend'));
     assert.match(page.message, /editing access changed/i);
+    assert.match(page.session.saveBlock, /editing access changed/i);
+    const warning = page.document.querySelector('.editor-sync-status').firstChild;
+    await page.advance(5000);
+    assert.equal(page.document.querySelector('.editor-sync-status').firstChild, warning);
+    assert.deepEqual(blocks, [page.session.saveBlock]);
     assert.equal(await page.session.flush(), false);
 
     page.connection(false);
@@ -722,6 +839,7 @@ test('restoring write access lets a user save their draft without automatically 
     await setImmediate();
     await page.advance(1500);
     assert.equal(page.message, '');
+    assert.equal(page.session.saveBlock, '');
     assert.deepEqual(page.saves, []);
     assert.deepEqual(page.loads, []);
     assert.equal(await page.session.flush(), true);
@@ -744,10 +862,19 @@ test('lost access, generation changes and sign-in stop presence and block writes
     ]) {
         await t.test(condition, async subtest => {
             const page = openSession(subtest, { respond, load });
+            const blocks = [];
+            page.document.addEventListener('editorsaveavailabilitychange', () => blocks.push(page.session.saveBlock));
             await setImmediate();
             assert.match(page.message, message);
+            assert.match(page.message, /^Saving is blocked\./);
+            assert.match(page.session.saveBlock, message);
+            if (condition === 'stale generation') assert.match(page.message, /editing session changed on the server/i);
             assert.deepEqual(page.installs, []);
             page.edit('Preserved draft');
+            assert.equal(await page.session.flush({ explicit: true }), false);
+            page.connection(false);
+            page.connection(true);
+            assert.deepEqual(blocks, [page.session.saveBlock]);
             await page.advance(15000);
             assert.equal(page.text, 'Preserved draft');
             assert.equal(page.posts.length, 1);

@@ -147,7 +147,6 @@ public sealed class StreamedSaveTests
         Assert.Equal(state.Package, result.State.Package);
         Assert.Equal(state.ContentVersion, result.State.ContentVersion);
         Assert.Equal(state.ModifiedUtc, result.State.ModifiedUtc);
-        Assert.Equal(state.ContentVersion, result.State.ContentVersion);
         Assert.Equal(0, result.State.Counters.SaveReceipts);
     }
 

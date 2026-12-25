@@ -38,10 +38,16 @@ public sealed class BrowserFormattingIntegrationTests
         var saved = await ReadSavedAsync(response, initial);
         var reopened = await owner.GetFromJsonAsync<JsonElement>(path);
         Assert.Equal(Version(saved), Version(reopened));
-        var cells = Assert.Single(reopened.GetProperty("sheets").EnumerateArray()).GetProperty("cells");
-        Assert.Collection(cells.EnumerateArray(),
-            cell => AssertCell(cell, "A1", "0.25", null),
-            cell => AssertCell(cell, "B1", "0.5", "=A1*2"));
+        foreach (var view in new[] { saved, reopened })
+        {
+            var sheet = Assert.Single(view.GetProperty("sheets").EnumerateArray());
+            var shared = Assert.Single(sheet.GetProperty("cellFormats").EnumerateArray());
+            Assert.True(shared.GetProperty("bold").GetBoolean());
+            Assert.Equal("percent", shared.GetProperty("numberFormat").GetString());
+            Assert.Collection(sheet.GetProperty("cells").EnumerateArray(),
+                cell => AssertCell(cell, "A1", "0.25", null),
+                cell => AssertCell(cell, "B1", "0.5", "=A1*2"));
+        }
 
         using var stream = await DownloadAsync(owner, $"{name}?download=true");
         using var document = SpreadsheetDocument.Open(stream, isEditable: false);
@@ -218,9 +224,7 @@ public sealed class BrowserFormattingIntegrationTests
         Assert.Equal(address, cell.GetProperty("address").GetString());
         Assert.Equal(value, cell.GetProperty("value").GetString());
         Assert.Equal(formula, cell.GetProperty("formula").GetString());
-        var format = cell.GetProperty("format");
-        Assert.True(format.GetProperty("bold").GetBoolean());
-        Assert.Equal("percent", format.GetProperty("numberFormat").GetString());
+        Assert.Equal(0, cell.GetProperty("format").GetInt32());
     }
 
     private static void AssertWorkbookCell(S.Cell cell, S.Stylesheet styles, string address, string value, string? formula)

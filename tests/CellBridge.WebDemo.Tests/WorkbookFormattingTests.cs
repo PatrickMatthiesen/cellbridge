@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text.Json;
 using System.Xml.Linq;
 using DocumentFormat.OpenXml;
@@ -8,7 +9,7 @@ using Drawing = DocumentFormat.OpenXml.Drawing;
 
 namespace CellBridge.WebDemo.Tests;
 
-public sealed class WorkbookFormattingTests
+public sealed partial class WorkbookFormattingTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     [Fact]
     public void ReadsImportedStylesAndDateSystem()
@@ -34,6 +35,61 @@ public sealed class WorkbookFormattingTests
         Assert.Equal("#008000", format.GetProperty("color").GetString());
         Assert.False(format.TryGetProperty("bold", out _));
         Assert.False(format.TryGetProperty("fillFingerprint", out _));
+    }
+
+    [Fact]
+    public void SharesDenseCellFormatsAndKeepsSparseCellJson()
+    {
+        using var source = ImportedWorkbook();
+        var sheet = Assert.Single(BrowserWorkbook.Read(source));
+        var first = CellAt(sheet, "A1");
+        var second = CellAt(sheet, "M1");
+        var third = CellAt(sheet, "J1");
+        var unstyled = CellAt(sheet, "A5");
+        var sparse = sheet with { Cells = [first, second, third, unstyled] };
+        var options = JsonSerializerOptions.Web;
+        var sparseBefore = JsonSerializer.SerializeToUtf8Bytes(sparse, options);
+        var sparseAfter = JsonSerializer.SerializeToUtf8Bytes(BrowserWorkbookSheetResponse.Create(sparse), options);
+        Assert.Equal(sparseBefore, sparseAfter);
+
+        var styles = new[] { first, second, third };
+        var columns = Enumerable.Range('A', 26).Select(code => ((char)code).ToString()).ToArray();
+        columns = [.. columns, .. columns.Select(column => "A" + column)];
+        var dense = sheet with
+        {
+            Cells = Enumerable.Range(0, 500 * 52).Select(index => styles[index % styles.Length] with
+            {
+                Address = columns[index % 52] + (index / 52 + 1)
+            }).ToArray()
+        };
+        var denseBefore = JsonSerializer.SerializeToUtf8Bytes(dense, options);
+        var denseAfter = JsonSerializer.SerializeToUtf8Bytes(BrowserWorkbookSheetResponse.Create(dense), options);
+        Assert.True(denseAfter.Length < denseBefore.Length * 0.75);
+        output.WriteLine($"Dense JSON {denseBefore.Length:N0} -> {denseAfter.Length:N0} bytes");
+        output.WriteLine($"Dense gzip {GzipLength(denseBefore):N0} -> {GzipLength(denseAfter):N0} bytes");
+        output.WriteLine($"Sparse JSON {sparseBefore.Length:N0} -> {sparseAfter.Length:N0} bytes");
+
+        using var json = JsonDocument.Parse(denseAfter);
+        var table = json.RootElement.GetProperty("cellFormats");
+        Assert.Equal(styles.Select(cell => cell.Format), table.Deserialize<BrowserCellFormat[]>(options));
+        var cells = json.RootElement.GetProperty("cells");
+        Assert.Equal(dense.Cells.Length, cells.GetArrayLength());
+        var index = 0;
+        foreach (var cell in cells.EnumerateArray())
+        {
+            Assert.Equal(index % styles.Length, cell.GetProperty("format").GetInt32());
+            Assert.Equal(dense.Cells[index].AppearanceId,
+                cell.TryGetProperty("appearanceId", out var appearance) ? appearance.GetUInt32() : (uint?)null);
+            index++;
+        }
+
+        static long GzipLength(byte[] bytes)
+        {
+            using var compressed = new MemoryStream();
+            using (var gzip = new GZipStream(compressed, CompressionLevel.Fastest, leaveOpen: true))
+                gzip.Write(bytes);
+            return compressed.Length;
+        }
     }
 
     [Fact]
@@ -494,9 +550,21 @@ public sealed class WorkbookFormattingTests
         Assert.Equal(before, source.ToArray());
     }
 
+    [Fact]
+    public void FormattingTheAnchorRetainsTheMergedRange()
+    {
+        using var source = ImportedWorkbook();
+        using var saved = BrowserWorkbook.Apply(source,
+            [new("Imported", "G1", "", Format: new(Bold: true), FormatOnly: true)]);
+        Assert.True(CellAt(BrowserWorkbook.Read(saved)[0], "G1").Format?.Bold);
+        saved.Position = 0;
+        using var document = SpreadsheetDocument.Open(saved, false);
+        var merged = document.WorkbookPart!.WorksheetParts.Single().Worksheet!.Descendants<MergeCell>().Single();
+        Assert.Equal("G1:H1", merged.Reference?.Value);
+    }
+
     [Theory]
     [InlineData("D1", false)]
-    [InlineData("G1", false)]
     [InlineData("H1", false)]
     [InlineData("A1", true)]
     public void FormattingOnlyHonorsReadOnlyCells(string address, bool protect)
@@ -597,7 +665,7 @@ public sealed class WorkbookFormattingTests
             ApplyNumberFormat = false, ApplyFont = false, ApplyFill = false, ApplyBorder = true, ApplyAlignment = true
         };
         workbook.AddNewPart<WorkbookStylesPart>().Stylesheet = new Stylesheet(
-            new NumberingFormats(new NumberingFormat { NumberFormatId = 164U, FormatCode = "0.0000" },
+            new NumberingFormats(new NumberingFormat { NumberFormatId = 164U, FormatCode = "0.0000;[Red](0.0000)" },
                 new NumberingFormat { NumberFormatId = 185U, FormatCode = "#,##0.00" }) { Count = 2U },
             new Fonts(new Font(new FontName { Val = "Calibri" }),
                 new Font(new Bold { Val = false }, new Italic(), new Underline { Val = UnderlineValues.Double },

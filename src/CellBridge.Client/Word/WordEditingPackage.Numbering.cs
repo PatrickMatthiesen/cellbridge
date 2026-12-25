@@ -130,15 +130,11 @@ internal static partial class WordEditingPackage
         private bool HasInheritedNumbering(XElement? properties)
         {
             var id = AttributeValue(properties?.Element(W("pStyle"))) ?? _defaultStyleId;
-            for (var depth = 0; id is not null && _stylesById.TryGetValue(id, out var style); depth++)
-            {
-                if (depth == 32)
-                    return true;
-                var inherited = style.Element(W("pPr"));
-                if (inherited?.Element(W("numPr")) is not null)
-                    return !IsNumberingDisabled(inherited);
-                id = AttributeValue(style.Element(W("basedOn")));
-            }
+            var inheritance = ReadStyleInheritance(id);
+            if (inheritance?.HasNumbering is bool inherited)
+                return inherited;
+            if (inheritance?.Truncated == true)
+                return true;
 
             var defaults = _styles?.Root?.Element(W("docDefaults"))?.Element(W("pPrDefault"))?.Element(W("pPr"));
             return defaults?.Element(W("numPr")) is not null && !IsNumberingDisabled(defaults);
@@ -287,12 +283,8 @@ internal static partial class WordEditingPackage
         {
             var slash = _documentPath.LastIndexOf('/');
             var directory = _documentPath[..(slash + 1)];
-            var relationshipsPath = directory + "_rels/" + _documentPath[(slash + 1)..] + ".rels";
-            // Style creation can already have staged edits to the same relationships part.
-            if (!_changes.TryGetValue(relationshipsPath, out var relationships))
-                relationships = _zip.Contains(relationshipsPath)
-                    ? PackageOperation(() => ReadXml(relationshipsPath, Relationships + "Relationships"), _packageError)
-                    : new XDocument(new XElement(Relationships + "Relationships"));
+            var relationshipsPath = MainRelationshipsPath;
+            var relationships = MainRelationships;
 
             var types = _types.Root!;
             var names = types.Elements(ContentTypes + "Override").Select(type => (string?)type.Attribute("PartName"))
