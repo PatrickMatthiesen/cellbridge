@@ -209,15 +209,16 @@ internal static partial class WordEditingPackage
                 ((string?)relationship.Attribute("Type"))?.StartsWith(Relationships.NamespaceName + "/digital-signature/",
                     StringComparison.Ordinal) == true) || _types.Root!.Elements().Any(type =>
                 ((string?)type.Attribute("ContentType"))?.Contains("digital-signature", StringComparison.OrdinalIgnoreCase) == true);
-            if (main.DocumentSettingsPart is { } settingsPart)
+            var settings = main.DocumentSettingsPart is { } settingsPart
+                ? ReadXml(PartPath(settingsPart), W("settings")).Root! : null;
+            if (settings is not null)
             {
-                var settings = ReadXml(PartPath(settingsPart), W("settings"));
-                _locked |= settings.Root!.Descendants().Any(setting => setting.Name == W("writeProtection") ||
+                _locked |= settings.Descendants().Any(setting => setting.Name == W("writeProtection") ||
                     setting.Name == W("documentProtection") && !IsOff((string?)setting.Attribute(W("enforcement"))));
-                _trackChanges = settings.Root!.Descendants().Any(setting =>
+                _trackChanges = settings.Descendants().Any(setting =>
                     setting.Name == W("trackRevisions") && !IsOff(AttributeValue(setting)));
-                _specialPageSettings = settings.Root!.Descendants().Any(IsSpecialPageSetting);
-                _evenAndOddHeaders = settings.Root!.Descendants(W("evenAndOddHeaders")).Take(2).ToArray() switch
+                _specialPageSettings = settings.Descendants().Any(IsSpecialPageSetting);
+                _evenAndOddHeaders = settings.Descendants(W("evenAndOddHeaders")).Take(2).ToArray() switch
                 {
                     [] => false,
                     [var setting] => !IsInactivePageStoryToggle(setting),
@@ -239,7 +240,7 @@ internal static partial class WordEditingPackage
                 IndexPictures(main, includeDataUrls: layout == LayoutMode.Display);
             if (layout is LayoutMode.Display or LayoutMode.NoteEdit ||
                 layout == LayoutMode.Paragraph && (main.FootnotesPart is not null || main.EndnotesPart is not null))
-                IndexNotes(main);
+                IndexNotes(main, settings);
             if (layout == LayoutMode.Display)
             {
                 IndexCharts(main);

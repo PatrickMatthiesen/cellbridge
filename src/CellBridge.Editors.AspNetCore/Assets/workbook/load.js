@@ -122,7 +122,8 @@ export function readWorkbook(signal) {
 
 function busyForPeerRefresh() {
     const focused = document.activeElement;
-    return Boolean(inputState.edit || authoring.applying || worksheetDialogOpen() || !sheetNameForm.hidden || submission.changes || submission.conflictRequiresReload || session.recoveryMessage ||
+    return Boolean(inputState.edit || authoring.applying || worksheetDialogOpen() || element('print-preview') ||
+        !sheetNameForm.hidden || submission.changes || submission.conflictRequiresReload || session.recoveryMessage ||
         gesture.dragging || gesture.fillDrag || gesture.axisResize || cursor.extending || focused === nameBox || findBar.contains(focused) ||
         element('format-tools').contains(focused) || Object.values(fontInputs).includes(focused) ||
         Object.values(alignments).includes(focused) || focused === numberFormat ||

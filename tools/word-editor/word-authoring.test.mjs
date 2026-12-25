@@ -2903,6 +2903,23 @@ function noteKey({ window, document }, key, options) {
     return event.defaultPrevented;
 }
 
+test('Word shows a generic editable marker when a native note number cannot be displayed', async t => {
+    const content = noteDocument();
+    const [footnote, endnote] = content.layout.blocks[1].footnotes;
+    footnote.number = null;
+    endnote.number = 10;
+    const word = await openWord(t, { content });
+    const marker = word.editor.querySelector('sup[data-word-note="footnote"]');
+    assert.equal(marker.textContent, '*');
+    assert.equal(marker.getAttribute('aria-label'), 'Footnote');
+    assert.deepEqual([...word.editor.querySelectorAll('.word-footnote')].map(node => node.textContent),
+        ['* Source', 'Endnote 10. Appendix']);
+    marker.focus();
+    noteKey(word, 'Enter');
+    assert.equal(word.byId('word-note-label').textContent, 'Footnote');
+    assert.equal(word.byId('word-note-text').value, 'Source');
+});
+
 test('Note menu and palette insert at UTF-16 carets without modifying body text or intercepting native undo', async t => {
     const word = await openWord(t, { content: noteDocument() });
     const { editor, byId, document, window, requests } = word;

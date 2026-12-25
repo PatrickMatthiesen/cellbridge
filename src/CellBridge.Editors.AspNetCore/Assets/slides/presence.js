@@ -3,6 +3,26 @@ import { busy } from './guards.js';
 import { interaction, model, selection } from './state.js';
 import { thumbnailButton } from './thumbnails.js';
 
+function savedText(paragraph) {
+    // Textarea offsets count a CRLF as a single character.
+    return (paragraph.saved ?? paragraph.text).replace(/\r\n?/g, '\n');
+}
+
+// Peers share the saved revision, but each textarea may have its own draft.
+// Preserve the common prefix and suffix. As in Word, snap positions inside
+// the changed span to its end without sending any draft text.
+function mapSelection({ anchor, head }, from, to) {
+    if (from === to) return { anchor, head };
+    let start = 0, before = from.length, after = to.length;
+    while (start < before && start < after && from[start] === to[start]) start++;
+    while (before > start && after > start && from[before - 1] === to[after - 1]) {
+        before--;
+        after--;
+    }
+    const map = offset => offset <= start ? offset : after + Math.max(0, offset - before);
+    return { anchor: map(anchor), head: map(head) };
+}
+
 function read() {
     const slide = model.index;
     const shapes = model.deck?.slides[slide]?.shapes;
@@ -16,9 +36,8 @@ function read() {
         if (selection.paragraph.initial) return { slide, shape };
         const paragraph = shapes[shape].paragraphs.indexOf(selection.paragraph);
         const { selectionStart: start, selectionEnd: end, selectionDirection } = field;
-        return selectionDirection === 'backward'
-            ? { slide, shape, paragraph, anchor: end, head: start }
-            : { slide, shape, paragraph, anchor: start, head: end };
+        const offsets = selectionDirection === 'backward' ? { anchor: end, head: start } : { anchor: start, head: end };
+        return { slide, shape, paragraph, ...mapSelection(offsets, field.value, savedText(selection.paragraph)) };
     }
 
     // Read-only paragraphs and tables have no editor fields or selection metadata.
@@ -64,8 +83,12 @@ function resolve(location) {
     }
     if (paragraph === undefined) return { object };
     const text = object.paragraphs[paragraph];
-    if (!text || head !== undefined && Math.max(anchor, head) > text.text.replace(/\r\n?/g, '\n').length) return;
-    return { object, text };
+    if (!text) return;
+    if (head === undefined) return { object, text };
+    const saved = savedText(text);
+    if (Math.max(anchor, head) > saved.length) return;
+    // The target may be on another slide with no mounted textarea yet.
+    return { object, text, offsets: mapSelection(location, saved, text.text.replace(/\r\n?/g, '\n')) };
 }
 
 function describe(location) {
@@ -149,7 +172,7 @@ function markers(location) {
     if (!element || element.hidden) return [];
     const clip = target.text ? clipTo(stage, canvas, element.parentElement, element) : clipTo(stage, canvas);
     if (location.head !== undefined) {
-        const text = textMarkers(element, fields.get(target.text), location, clip);
+        const text = textMarkers(element, fields.get(target.text), target.offsets, clip);
         if (text.length) return text;
     }
     const { left, top, right, bottom } = element.getBoundingClientRect();
@@ -182,7 +205,7 @@ export function createSlidePresence(selectSlide) {
         if (!element || element.hidden) return 'This object is unavailable on the slide.';
         const field = fields.get(target.text);
         const bounds = () => location.head === undefined ? element.getBoundingClientRect() :
-            textMarkers(element, field, location)[0]?.rect ?? element.getBoundingClientRect();
+            textMarkers(element, field, target.offsets)[0]?.rect ?? element.getBoundingClientRect();
         // Reveal the head inside nested text scrollers first, then use the stage
         // below the toolbar. Leave the local selection and focus alone.
         for (const scroller of [field, target.text && element.parentElement, stage]) {

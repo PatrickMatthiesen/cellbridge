@@ -21,12 +21,21 @@ const view = (revision = 1, value = 'Original') => ({
     } }, { name: 'Another sheet', readOnly: false, cells: [], readOnlyRanges: [] }],
 });
 
+// Node retains test cleanup hooks. Keep the fixture out of the closure and
+// release the closed jsdom window before the next test creates another grid.
+function closeAfterTest(t, window) {
+    t.after(() => {
+        window.close();
+        window = null;
+    });
+}
+
 async function openWorkbook(t, initial, ...responses) {
     const url = '/api/workbooks/' + id;
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', url), {
         url: 'https://cellbridge.test/workbook/' + id, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, Event, KeyboardEvent, PointerEvent } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -825,6 +834,29 @@ test('a worksheet name rejected by the server can be corrected inline', async t 
     assert.deepEqual(requests[2].body.edit, { kind: 'addSheet', sheet: sheetName, range: 'A1', name: sheet.name });
     assert.equal(element('sheet-name-form').hidden, true);
     assert.equal(document.activeElement.textContent, sheet.name);
+});
+
+test('print preview keeps the selected worksheet until it closes after a peer deletes the sheet', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const latest = { ...view(2), presenceScope: 'print' };
+    latest.sheets.shift();
+    latest.sheets[0].cells = cells('Replacement');
+    const workbook = await openWorkbook(t, { ...view(), presenceScope: 'print' }, latest);
+    const { element, change, requests } = workbook;
+    workbook.select('A1');
+    element('print').click();
+    change(element('print-scope'), 'selection');
+    workbook.reportPeerVersion('v2');
+    t.mock.timers.tick(5000);
+    await setImmediate();
+    change(element('print-orientation'), 'landscape');
+    assert.equal(element('print-pages').textContent, 'Original');
+    assert.equal(requests.length, 1);
+    element('print-back').click();
+    t.mock.timers.tick(5000);
+    await setImmediate();
+    assert.equal(requests.length, 2);
+    assert.equal(element('cell-A1').textContent, 'Replacement');
 });
 
 test('a peer version blocks stale row undo during refresh and clears the history token', async t => {

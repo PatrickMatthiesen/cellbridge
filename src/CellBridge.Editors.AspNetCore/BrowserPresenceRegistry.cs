@@ -99,7 +99,9 @@ internal sealed class BrowserPresenceRegistry : IDisposable
             // Renewal preserves the participant checked by in-flight reads. A timer in
             // a second tab must not take over the cursor of the tab that just moved.
             entry.ExpiresAt = expiresAt;
-            if (hasLocation)
+            // An HTTP request sent before the socket published can arrive after it.
+            // Keep renewing the lease, but let the live connection own the cursor.
+            if (hasLocation && entry.Connection?.HasPublishedPosition != true)
             {
                 var current = position?.Version == version ? position : null;
                 changed |= entry.Position != current;
@@ -190,6 +192,7 @@ internal sealed class BrowserPresenceRegistry : IDisposable
             if (!TryGetTab(connection.Room, connection.Tab, out var tabs, out var entry) ||
                 !ReferenceEquals(entry.Connection, connection) || entry.ExpiresAt <= UtcNow) return;
 
+            connection.HasPublishedPosition = true;
             var current = position.Location is not null && position.Version == version ? position : null;
             var wasActive = !tabs.Values.Any(other => other.Participant.Tab.Subject == connection.Tab.Subject &&
                 other.Activity > entry.Activity && other.ExpiresAt > UtcNow);
@@ -323,6 +326,7 @@ internal sealed class BrowserPresenceRegistry : IDisposable
 
         internal Room Room { get; } = room;
         internal Tab Tab { get; } = tab;
+        internal bool HasPublishedPosition { get; set; }
         internal Task Closed => _closed.Task;
         internal void Stop() => _closed.TrySetResult();
         internal void Signal(bool forceSnapshot = false)

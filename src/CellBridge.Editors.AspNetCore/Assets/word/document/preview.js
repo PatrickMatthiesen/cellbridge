@@ -37,9 +37,13 @@ export function blockDOM(attrs) {
     }];
 }
 
-function noteAttributes(note, key) {
+export function noteLabel(note) {
     const name = note.kind === 'endnote' ? 'Endnote' : 'Footnote';
-    const label = name + ' ' + note.number;
+    return note.number == null ? name : name + ' ' + note.number;
+}
+
+function noteAttributes(note, key) {
+    const label = noteLabel(note);
     if (!objectEditsAvailable() || note.canEdit !== true || !Number.isSafeInteger(note.id)) return { 'aria-label': label };
     return {
         'aria-label': label, title: 'Edit ' + label.toLowerCase(), tabindex: '0', 'aria-keyshortcuts': 'Enter Space',
@@ -50,13 +54,13 @@ function noteAttributes(note, key) {
 export function noteMarker(note, key) {
     const attrs = noteAttributes(note, key);
     if (attrs.tabindex) attrs.role = 'button';
-    return ['sup', attrs, String(note.number)];
+    return ['sup', attrs, String(note.number ?? '*')];
 }
 
 export function noteBody(note, key) {
     const prefix = note.kind === 'endnote' ? 'Endnote ' : '';
     return ['span', { class: 'word-footnote', role: 'note', ...noteAttributes(note, key) },
-        prefix + note.number + '. ' + note.text];
+        prefix + (note.number == null ? '* ' : note.number + '. ') + note.text];
 }
 
 export function protectedDOM(node, matches = []) {

@@ -34,7 +34,7 @@ internal static partial class WordEditingPackage
             internal bool CanAppend { get; set; } = true;
             internal Dictionary<int, XElement?> Entries { get; } = new();
             internal Dictionary<int, int> ReferenceCounts { get; } = new();
-            internal Dictionary<int, int> Numbers { get; } = new();
+            internal Dictionary<int, int?> Numbers { get; } = new();
         }
 
         private sealed record NoteAnchor(NoteStory Story, XElement Marker, int Id, int Offset);
@@ -44,10 +44,12 @@ internal static partial class WordEditingPackage
         private int _noteReferenceCount;
         private int _remainingNoteReferences = MaxNoteReferences;
 
-        private void IndexNotes(MainDocumentPart main)
+        private void IndexNotes(MainDocumentPart main, XElement? settings)
         {
             IndexNotePart(_footnotes, main.FootnotesPart);
             IndexNotePart(_endnotes, main.EndnotesPart);
+            var footnoteStart = ReadNoteNumberingStart(settings, _footnotes.Kind);
+            var endnoteStart = ReadNoteNumberingStart(settings, _endnotes.Kind);
             foreach (var marker in _body.Descendants().Where(IsNoteReference))
             {
                 if (!TryReadNoteId(marker, out var id) || id <= 0)
@@ -58,8 +60,38 @@ internal static partial class WordEditingPackage
                     continue;
 
                 _noteReferenceCount++;
-                story.Numbers.TryAdd(id, story.Numbers.Count + 1);
+                var start = story == _footnotes ? footnoteStart : endnoteStart;
+                story.Numbers.TryAdd(id, start + story.Numbers.Count);
             }
+        }
+
+        private int? ReadNoteNumberingStart(XElement? settings, string kind)
+        {
+            var name = W(kind + "Pr");
+            if (_body.Descendants(name).Any(sectionProperties => sectionProperties.Ancestors(W("sectPr")).Any() &&
+                sectionProperties.Descendants().Any(element => element.Name.Namespace == _word &&
+                    element.Name.LocalName is "numFmt" or "numStart" or "numRestart")))
+                return null;
+
+            var matches = settings?.Descendants(name).Take(2).ToArray();
+            if (matches is null or [])
+                return 1;
+            if (matches is not [var properties] || properties.Parent != settings ||
+                ReadValue("numFmt", "decimal") != "decimal" || ReadValue("numRestart", "continuous") != "continuous")
+                return null;
+
+            return ushort.TryParse(ReadValue("numStart", "1"), NumberStyles.Integer, CultureInfo.InvariantCulture,
+                out var start) ? start : null;
+
+            string? ReadValue(string localName, string defaultValue) =>
+                properties.Descendants(W(localName)).Take(2).ToArray() switch
+                {
+                    [] => defaultValue,
+                    [var element] when element.Parent == properties && !element.HasElements && !HasOtherNodes(element) &&
+                        element.Attributes().All(attribute => attribute.IsNamespaceDeclaration || attribute.Name == W("val"))
+                        => AttributeValue(element),
+                    _ => null
+                };
         }
 
         private void IndexNotePart(NoteStory story, OpenXmlPart? part)

@@ -169,6 +169,40 @@ test('orientation and scaling repaginate the same worksheet data', async t => {
     assert.equal(pages.textContent, 'LeftRight');
 });
 
+test('actual size moves overlapping cells with a chart that starts partway through B1', async t => {
+    const { get, input } = await open(t, [cell('A1', 'Left'), cell('B1', 'Start'), cell('F1', 'End')], {
+        charts: [{ start: { row: 0, column: 1, x: 20, y: 0 }, end: { row: 8, column: 5, x: 90, y: 0 },
+            kind: 'line', title: 'Sales', labels: ['East'], series: [{ name: 'Sales', values: [5] }] }],
+    });
+    get('print').click();
+    input('print-scaling', 'actual', 'change');
+    const pages = get('print-pages');
+    assert.equal(pages.childElementCount, 2);
+    assert.equal(pages.firstElementChild.textContent, 'Left');
+    const page = pages.lastElementChild;
+    assert.deepEqual([...page.querySelectorAll('.cell')].map(cell => cell.textContent), ['Start', 'End']);
+    assert.equal(page.querySelector('.workbook-chart').style.left, '20px');
+    input('print-scaling', 'width', 'change');
+    assert.equal(pages.childElementCount, 1);
+});
+
+test('a chart stays with its starting row unless their combined height exceeds the page', async t => {
+    const { get, input } = await open(t, [cell('A1', 'Above'), cell('A2', 'Start')], {
+        charts: [{ start: { row: 1, column: 0, x: 0, y: 8 }, end: { row: 37, column: 3, x: 0, y: 0 },
+            kind: 'line', title: 'Sales', labels: ['East'], series: [{ name: 'Sales', values: [5] }] }],
+    });
+    get('print').click();
+    input('print-scaling', 'actual', 'change');
+    const pages = get('print-pages');
+    assert.equal(pages.childElementCount, 2);
+    assert.equal(pages.firstElementChild.textContent, 'Above');
+    assert.equal(pages.lastElementChild.querySelector('.workbook-chart').style.top, '8px');
+    input('print-orientation', 'landscape', 'change');
+    assert.equal(pages.childElementCount, 2);
+    assert.equal(pages.firstElementChild.textContent, 'AboveStart');
+    assert.equal(pages.lastElementChild.querySelector('.workbook-chart').style.top, '0px');
+});
+
 test('print layout allows text across empty columns and grows wrapped rows before page breaks', async t => {
     const { grid, get, window } = await open(t, [
         cell('A1', 'A long unwrapped heading'), cell('D1', 'Next'),

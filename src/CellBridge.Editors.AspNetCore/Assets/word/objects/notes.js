@@ -2,6 +2,7 @@ import { Decoration, DecorationSet, Plugin } from '../../word-engine.js';
 import { drafts } from '../access.js';
 import { noteEdit, objects } from '../controls.js';
 import { blockText } from '../document/blocks.js';
+import { noteLabel } from '../document/preview.js';
 import { model, reviewBlock } from '../document/sources.js';
 import { updateReviewControls } from '../review/controls.js';
 import { dirty } from '../save/changes.js';
@@ -23,7 +24,7 @@ function openNote(block, reference, trigger) {
     };
     clearTableCell();
     text.value = reference.text;
-    label.textContent = noteNames[reference.kind] + (insert ? '' : ' ' + reference.number);
+    label.textContent = noteLabel(reference);
     remove.hidden = insert;
     remove.title = 'Delete ' + label.textContent.toLowerCase();
     objects.status.textContent = error.textContent = '';

@@ -70,10 +70,10 @@ test('Slides measures unsaved text at the current zoom and preserves it across j
     const { window, get, presence } = await open(t);
     const field = get('#canvas textarea');
     field.focus();
-    field.value = 'First\nSecond';
+    field.value = 'First\n' + field.value;
     field.dispatchEvent(new window.Event('input', { bubbles: true }));
-    field.setSelectionRange(6, 12);
-    const location = { slide: 0, shape: 0, paragraph: 0, anchor: 6, head: 12 };
+    field.setSelectionRange(8, 12);
+    const location = { slide: 0, shape: 0, paragraph: 0, anchor: 2, head: 6 };
     assert.deepEqual({ ...presence.read() }, location);
     let scale = 1;
     window.Range.prototype.getClientRects = function () {
@@ -87,6 +87,27 @@ test('Slides measures unsaved text at the current zoom and preserves it across j
     assert.equal(presence.jump({ slide: 1 }), true);
     assert.equal(presence.jump({ slide: 0 }), true);
     assert.equal(get('#canvas textarea').value, field.value);
+});
+
+test('Slides exchanges saved caret positions between peers with longer and shorter drafts', async t => {
+    const sender = await open(t);
+    const peer = await open(t);
+    const draft = (editor, value) => {
+        const field = editor.get('#canvas textarea');
+        field.focus();
+        field.value = value;
+        field.dispatchEvent(new editor.window.Event('input', { bubbles: true }));
+        field.setSelectionRange(value.length, value.length);
+    };
+    draft(sender, 'Examplexx');
+    const caret = sender.presence.read();
+    assert.deepEqual({ ...caret }, { slide: 0, shape: 0, paragraph: 0, anchor: 7, head: 7 });
+    assert.equal(peer.presence.markers(caret)[0].rect.left, 170);
+    draft(peer, 'Exple');
+    assert.equal(peer.presence.markers(caret)[0].rect.left, 150);
+    assert.equal(peer.presence.jump(caret), true);
+    assert.equal(peer.get('#canvas textarea').value, 'Exple');
+    assert.equal(peer.presence.describe({ ...caret, head: 8 }), '');
 });
 
 test('Slides follows object and cell selection and keeps cell drafts intact', async t => {

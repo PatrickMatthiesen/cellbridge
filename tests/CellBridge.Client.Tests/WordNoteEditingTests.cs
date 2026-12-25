@@ -61,6 +61,56 @@ public sealed class WordNoteEditingTests
     }
 
     [Fact]
+    public void UsesDocumentNoteNumberingStartsBeforeAndAfterEditing()
+    {
+        const string body = """
+            <w:p><w:r><w:t>Body</w:t></w:r><w:r><w:footnoteReference w:id="42"/></w:r><w:r><w:endnoteReference w:id="7"/></w:r></w:p>
+            <w:p><w:r><w:t>More</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>
+            """;
+        const string footnotes = """
+            <w:footnote w:id="1"><w:p><w:r><w:footnoteRef/><w:t>Second footnote</w:t></w:r></w:p></w:footnote>
+            <w:footnote w:id="42"><w:p><w:r><w:footnoteRef/><w:t>First footnote</w:t></w:r></w:p></w:footnote>
+            """;
+        const string endnotes = """
+            <w:endnote w:id="7"><w:p><w:r><w:endnoteRef/><w:t>First endnote</w:t></w:r></w:p></w:endnote>
+            """;
+        const string settings = """
+            <w:footnotePr><w:numStart w:val="5"/></w:footnotePr>
+            <w:endnotePr><w:numFmt w:val="decimal"/><w:numStart w:val="10"/><w:numRestart w:val="continuous"/></w:endnotePr>
+            """;
+        using var original = Package(body, footnotes, endnotes, settings);
+        var firstFootnote = new WordFootnoteLayout(4, 5, "First footnote", Id: 42, CanEdit: true);
+        var firstEndnote = new WordFootnoteLayout(4, 10, "First endnote", "endnote", 7, true);
+        var secondFootnote = new WordFootnoteLayout(4, 6, "Second footnote", Id: 1, CanEdit: true);
+        var before = View(original).Layout.Blocks;
+        Assert.Equal(new[] { firstFootnote, firstEndnote }, before[0].Footnotes!);
+        Assert.Equal(secondFootnote, Assert.Single(before[1].Footnotes!));
+
+        using var edited = Edit(original, new("editFootnote", 0, "Changed", NoteId: 42));
+        var after = View(edited).Layout.Blocks;
+        Assert.Equal(new[] { firstFootnote with { Text = "Changed" }, firstEndnote }, after[0].Footnotes!);
+        Assert.Equal(secondFootnote, Assert.Single(after[1].Footnotes!));
+        Assert.Equal(Entry(original, "word/settings.xml"), Entry(edited, "word/settings.xml"));
+        AssertValid(edited);
+    }
+
+    [Theory]
+    [InlineData("<w:numFmt w:val='upperRoman'/><w:numStart w:val='5'/>", "")]
+    [InlineData("<w:numStart w:val='5'/><w:numRestart w:val='eachPage'/>", "")]
+    [InlineData("<w:numStart w:val='5'/><w:numRestart w:val='eachSect'/>", "")]
+    [InlineData("<w:numStart w:val='65536'/>", "")]
+    [InlineData("<w:numStart w:val='5'/><w:numStart w:val='6'/>", "")]
+    [InlineData("<w:numStart w:val='5'/>", "<w:sectPr><w:footnotePr><w:numStart w:val='10'/></w:footnotePr></w:sectPr>")]
+    public void LeavesUnsupportedNoteNumberingUnspecified(string numbering, string section)
+    {
+        const string body = """<w:p><w:r><w:t>Body</w:t><w:footnoteReference w:id="42"/></w:r></w:p>""";
+        const string footnotes = """<w:footnote w:id="42"><w:p><w:r><w:footnoteRef/><w:t>Footnote</w:t></w:r></w:p></w:footnote>""";
+        using var original = Package(body + section, footnotes, settings: "<w:footnotePr>" + numbering + "</w:footnotePr>");
+        Assert.Equal(new WordFootnoteLayout(4, null, "Footnote", Id: 42, CanEdit: true),
+            Assert.Single(Assert.Single(View(original).Layout.Blocks).Footnotes!));
+    }
+
+    [Fact]
     public void EditsImportedNotesAndDeletesMixedMarkersWithoutLosingBodyContent()
     {
         const string body = """

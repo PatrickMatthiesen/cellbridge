@@ -2,11 +2,10 @@ import { drafts, inlineDraft } from '../access.js';
 import { authoring, cellEdit, objects, pageFields, pageOptions, review } from '../controls.js';
 import { blockText } from '../document/blocks.js';
 import { markNames, paragraphMeasures, valueMarks } from '../document/format.js';
-import { referenceTitles } from '../document/preview.js';
+import { noteLabel, referenceTitles } from '../document/preview.js';
 import { serialize } from '../document/serialization.js';
 import { model } from '../document/sources.js';
 import { contentsPage, referenceValues } from '../objects/contents-model.js';
-import { noteNames } from '../objects/note-model.js';
 import { pageOptionLabels } from '../objects/page-fields.js';
 import { objectChanged, objectValues } from '../objects/values.js';
 import { panelDraft } from '../review/panel.js';
@@ -54,7 +53,7 @@ function recoverObjectDraft(pending) {
     if (kind === 'reference') {
         if (action === 'note') {
             const { reference, insert, offset } = pending;
-            const label = noteNames[reference.kind] + (insert ? ' at character ' + (offset + 1) : ' ' + reference.number);
+            const label = noteLabel(reference) + (insert ? ' at character ' + (offset + 1) : '');
             return [label + '\n' + referenceValues().text, insert ? 'No original note.' : label + '\n' + initial.text];
         }
         const describe = value => {

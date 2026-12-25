@@ -147,6 +147,10 @@ public sealed class BrowserPresenceTests
         await SendLiveAsync(peerSocket, new { peerView.Version, location }, ct);
         var moved = Assert.Single(await ReadLiveSnapshotAsync(ownerSocket, ownerView.Version, ct, PeerName, location));
         Assert.Equal(joined.GetProperty("id").GetString(), moved.GetProperty("id").GetString());
+        // A slow HTTP renewal may carry the cursor from before the live connection opened.
+        using var delayed = await SendPresenceAsync(peer, path, peerView.PresenceScope, peerTab, peerView.CsrfToken,
+            version: peerView.Version, location: new { sheet = 0, row = 0, column = 0 });
+        await AssertPresenceResponseAsync(delayed, peerView.Version, canWrite: false, OwnerName);
         var polled = Assert.Single(await AssertPresenceAsync(owner, path, ownerView, ownerTab, ownerView.Version,
             canWrite: true, PeerName));
         Assert.True(JsonElement.DeepEquals(moved, polled));

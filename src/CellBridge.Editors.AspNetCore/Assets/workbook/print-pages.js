@@ -122,9 +122,23 @@ function printItems(target, range) {
 function paginate(items, start, end, size) {
     items.sort((a, b) => a[start] - b[start] || b[end] - a[end]);
     let origin = items[0][start];
-    for (const item of items) {
-        if (item[end] - origin > size) origin = item[start];
-        item[start + 'Origin'] = origin;
+    for (let i = 0; i < items.length;) {
+        // Keep overlapping spans together when they fit. Touching edges
+        // between adjacent rows or columns are still valid page breaks.
+        const first = items[i][start];
+        let extent = items[i][end];
+        let next = i + 1;
+        while (next < items.length && items[next][start] < extent) {
+            extent = Math.max(extent, items[next][end]);
+            next++;
+        }
+        if (extent - origin > size && extent - first <= size) origin = first;
+        // Oversized groups still break at individual item boundaries.
+        for (; i < next; i++) {
+            const item = items[i];
+            if (item[end] - origin > size) origin = item[start];
+            item[start + 'Origin'] = origin;
+        }
     }
 }
 
