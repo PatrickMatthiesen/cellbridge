@@ -138,6 +138,32 @@ export function createTables({ runEdit, tableResize }) {
 
     separateTableButton.addEventListener('click', separateTableObjects);
 
+    tableToolsButton.addEventListener('click', () => {
+        if (tableToolsButton.disabled) return;
+        const sidePanel = window.CellBridgeSidePanel;
+        if (!sidePanel) {
+            tableTools.hidden = !tableTools.hidden;
+            tableToolsButton.setAttribute('aria-expanded', String(!tableTools.hidden));
+            return;
+        }
+        if (sidePanel.isOpen('slides-table-tools')) {
+            sidePanel.close({ restoreFocus: true });
+            return;
+        }
+        if (sidePanel.open({
+            id: 'slides-table-tools',
+            title: 'Table properties',
+            content: tableTools,
+            onClose: () => {
+                tableTools.hidden = true;
+                tableToolsButton.setAttribute('aria-expanded', 'false');
+            },
+        })) {
+            window.CellBridgeColors?.bind(tableTools);
+            tableToolsButton.setAttribute('aria-expanded', 'true');
+        }
+    });
+
     for (const button of tableCommands) {
         button.addEventListener('click', () => { if (!button.disabled) tableAction(button.dataset.tableCommand); });
     }

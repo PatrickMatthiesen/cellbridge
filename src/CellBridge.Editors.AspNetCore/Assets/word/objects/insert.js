@@ -13,7 +13,7 @@ import { showPicturePicker } from './picture-fields.js';
 import { sameObjectLayout } from './target.js';
 import { objectChanged } from './values.js';
 
-export function openAuthoring(kind, trigger, action = '') {
+export function openAuthoring(kind, trigger, action = '', { docked = false } = {}) {
     if (!editing.canEdit || writeBlocked() || drafts.object || paragraphDialog.open || view.composing) return;
     const target = kind === 'layout' ? selectedTableCell : null;
     if (kind === 'layout' && (!target || !view.dom.contains(target.cell) ||
@@ -22,7 +22,7 @@ export function openAuthoring(kind, trigger, action = '') {
     const anchorIndex = view.state.doc.children.findIndex(block => block.attrs.key === anchor.key);
     const unavailableActions = target ? unavailableTableActions(target) : null;
     if (unavailableActions?.[action]) return;
-    showAuthoringDialog({ kind, trigger, target, ...anchor, anchorIndex, action, unavailableActions, authoring: true });
+    showAuthoringDialog({ kind, trigger, target, ...anchor, anchorIndex, action, unavailableActions, authoring: true, docked });
 }
 
 function showAuthoringDialog(pending) {
@@ -50,9 +50,16 @@ function showAuthoringDialog(pending) {
     openObjectPanel(target?.cell ?? pending.trigger);
     if (kind === 'layout') {
         focusTableLayout();
-    } else {
+    } else if (pending.docked) {
         authoring.rows.focus();
         authoring.rows.select();
+    } else {
+        const cell = authoring.grid.querySelector('.editor-size-grid [tabindex="0"]');
+        if (cell) cell.focus({ preventScroll: true });
+        else {
+            authoring.rows.focus();
+            authoring.rows.select();
+        }
     }
 }
 

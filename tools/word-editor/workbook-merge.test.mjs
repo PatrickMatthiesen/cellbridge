@@ -1728,7 +1728,7 @@ test('the fill palette distinguishes white, mixed and no fill and clears only th
     editor.select('A1:B1');
     const mixed = open();
     assert.equal(mixed.querySelector(checked), null);
-    assert.equal(mixed.querySelector('input').value, '');
+    assert.equal(mixed.querySelector('input'), null);
     mixed.querySelector('.editor-color-reset').click();
     assert.equal(editor.element('editor-color-palette'), null);
     assert.equal(document.activeElement, editor.element('grid'));

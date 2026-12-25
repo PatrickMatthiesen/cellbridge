@@ -1,5 +1,5 @@
 import { byId, chartDialog, fields, notesField, notesPane, objects, paintTools } from './dom.js';
-import { pictureDraftDirty, sizeDraft, textLayoutDraft } from './drafts.js';
+import { changedDialogFields, chartDraftDirty, paintDraftDirty, pictureDraftDirty, sizeDraft, textLayoutDraft } from './drafts.js';
 import { session } from './session.js';
 import { canEditPicture } from './shapes.js';
 import { drafts, interaction, model, notesDrafts, saveState, selection } from './state.js';
@@ -50,8 +50,17 @@ export function canOpenSlidePanel() {
     }
     const panel = document.querySelector('.slide-dialog[open]');
     if (!panel) return true;
-    panel.querySelector('input:enabled, select:enabled, textarea:enabled, button:enabled')?.focus({ preventScroll: true });
-    return false;
+    const docked = panel.hasAttribute('data-editor-sidepanel');
+    const dirtyDraft = Boolean(
+        drafts.authoring?.dialog === panel && (drafts.authoring.saving || changedDialogFields(drafts.authoring.initial)) ||
+        panel === paintTools && paintDraftDirty() ||
+        panel === chartDialog && (drafts.chart?.saving || chartDraftDirty())
+    );
+    if (!docked || dirtyDraft) {
+        panel.querySelector('input:enabled, select:enabled, textarea:enabled, button:enabled')?.focus({ preventScroll: true });
+        return false;
+    }
+    return true;
 }
 
 export function objectCommandBlocked() {

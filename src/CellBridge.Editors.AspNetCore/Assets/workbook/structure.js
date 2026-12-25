@@ -185,6 +185,11 @@ export function startStructure(kind, target = selectionTarget(), anchor) {
 }
 
 export function openStructure(kind, target = selectionTarget(), { chartTarget, anchor } = {}) {
+    if (window.CellBridgeSidePanel?.isOpen() && !authoring.applying && !structureDialog.open) {
+        window.CellBridgeSidePanel.close({ restoreFocus: false });
+    } else if (structureDialog.open && structureDialog.hasAttribute('data-editor-sidepanel') && !authoring.applying) {
+        window.CellBridgeSidePanel?.close({ restoreFocus: false });
+    }
     const cellAction = kind === 'setHyperlink' || kind === 'setNote';
     const names = kind === 'defineName' || kind === 'editName';
     if (!worksheetActionAvailable() || (!cellAction && !names && !canAuthorStructure()) || !finishSelectionEdit()) return;
@@ -236,13 +241,25 @@ export function openStructure(kind, target = selectionTarget(), { chartTarget, a
         anchor = renderedCell(cursor.active) ?? grid;
     }
     anchor ??= renderedCell(cursor.active) ?? grid;
+    const modalKinds = new Set(['deleteSheet', 'setHyperlink']);
+    const modal = modalKinds.has(kind);
+    const docked = !modal;
     updateDirectLink();
-    window.CellBridgePanel.open(structureDialog, names ? namesButton.parentElement : anchor, {
+    const opened = window.CellBridgePanel.open(structureDialog, names ? namesButton.parentElement : anchor, {
+        docked,
+        modal,
+        id: docked ? 'sheets-' + kind : undefined,
+        title: docked ? element('structure-heading').textContent : undefined,
         side: grid.contains(anchor) ? 'right' : 'bottom',
-        avoid: names || kind === 'createTable' || kind === 'renameTable' || kind === 'resizeTable'
+        avoid: !docked && !modal && (names || kind === 'createTable' || kind === 'renameTable' || kind === 'resizeTable')
             ? () => visibleRangeRect(first, last) : undefined,
         keepOpen: () => authoring.applying || structureFieldsChanged() || failedStructureCommandIsOpen()
     });
+    if (opened === false) {
+        authoring.target = undefined;
+        updateControls();
+        return;
+    }
     updateStructureDraft();
     const input = link ? link.allowWeb ? hyperlinkUrl : hyperlinkAddress :
         structureForm.querySelector('fieldset:not([hidden]) :is(input, select, textarea):enabled');
@@ -418,7 +435,8 @@ export function bindStructure() {
         updateStructureDraft();
         session.changed();
         updateControls();
-        if (window.CellBridgePanel.redirected(structureDialog) || !target) return;
+        const switchedPanel = window.CellBridgeSidePanel?.isOpen() && window.CellBridgeSidePanel.activeId !== 'sheets-' + target?.kind;
+        if (window.CellBridgePanel.redirected(structureDialog) || !target || switchedPanel) return;
         if (target.kind === 'deleteSheet') {
             (target.anchor?.isConnected ? target.anchor : tabFor(model.sheet.name))?.focus({ preventScroll: true });
             return;

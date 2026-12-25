@@ -194,51 +194,40 @@ test('Word opens the original Insert table command and applies a native Zoom cho
     assert.ok(panel.hidden);
 });
 
-test('Workbook opens a collapsed panel before invoking Insert row and respects contextual availability', async t => {
+test('Workbook discovers command-bridge actions and respects contextual availability', async t => {
     const { document, trigger, panel, input, key, query } = await setup(t, 'Workbook');
-    const structure = document.getElementById('structure');
     const tools = document.getElementById('row-column-tools');
     const insert = tools.querySelector('[data-structure-command="insertRow"]');
     const hidden = tools.querySelector('[data-structure-command="rowHeight"]');
-    const tableTools = document.getElementById('table-tools-button');
-    document.querySelector('[data-structure-command="resizeTable"]').disabled = false;
-    insert.disabled = hidden.disabled = false;
+    const resize = document.querySelector('[data-structure-command="resizeTable"]');
+    insert.disabled = true;
+    hidden.disabled = false;
     hidden.hidden = true;
-    const inserts = [];
-    let reveals = 0;
-    structure.addEventListener('click', () => reveals++);
-    insert.addEventListener('click', () => {
-        inserts.push([structure.getAttribute('aria-expanded'), tools.hidden]);
-    });
+    resize.disabled = true;
+    let inserts = 0;
+    insert.addEventListener('click', () => inserts++);
 
     trigger.click();
     assert.equal(query('insert row')[0].getAttribute('aria-disabled'), 'true');
-    structure.disabled = false;
-    await Promise.resolve();
     assert.equal(query('row height').length, 0);
     assert.equal(query('resize table')[0].getAttribute('aria-disabled'), 'true');
-    assert.equal(tableTools.disabled, true);
-    const [row] = query('insert row');
-    assert.match(row.textContent, /Insert rowRows and columns · Rows/);
-    insert.disabled = true;
     key(input, 'Enter');
-    assert.equal(reveals, 0);
-    assert.deepEqual(inserts, []);
+    assert.equal(inserts, 0);
     assert.equal(panel.hidden, false);
     insert.disabled = false;
     await Promise.resolve();
-    query('insert row');
+    const [row] = query('insert row');
+    assert.match(row.textContent, /Insert row/);
     key(input, 'Enter');
-    assert.equal(reveals, 1);
-    assert.deepEqual(inserts, [['true', false]]);
+    assert.equal(inserts, 1);
     assert.equal(panel.hidden, true);
 });
 
-test('discovers moved history and masthead actions once and renders labels as text', async t => {
+test('discovers toolbar history and masthead actions once and renders labels as text', async t => {
     const { document, trigger, query } = await setup(t, 'Word');
     const undo = document.getElementById('undo');
     undo.disabled = false;
-    assert.ok(undo.closest('.editor-heading'));
+    assert.ok(undo.closest('.editor-toolstrip'));
     const save = document.getElementById('save');
     const label = 'Save <img src=x onerror=alert(1)>';
     save.disabled = false;

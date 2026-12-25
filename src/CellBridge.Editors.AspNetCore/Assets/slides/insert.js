@@ -174,5 +174,16 @@ export function bindInsertion({ dialogs, runEdit }) {
             'Use up to 100 rows and columns and 2,500 cells per table.';
     });
 
+    function openCustomizeShape(anchor = shapeButton) {
+        if (!canOpenSlidePanel()) return;
+        byId('shape-type').value = 'rect';
+        openShapeDialog(anchor);
+    }
+
+    function openCustomTable(anchor = byId('insert-table')) {
+        openTableDialog(anchor, undefined, { docked: true });
+    }
+
     byId('insert-table').addEventListener('click', event => openTableDialog(event.currentTarget));
+    return { openCustomizeShape, openCustomTable };
 }

@@ -38,7 +38,7 @@ function updateLinkShortcut() {
 }
 
 function changeView(button, kind, range) {
-    if (button.disabled || button.closest('[hidden]') || !canOpenWorksheetAction() || !finishSelectionEdit()) return;
+    if (button.disabled || button.hidden || button.closest('[hidden]:not(.editor-command-bridges)') || !canOpenWorksheetAction() || !finishSelectionEdit()) return;
     viewToolsButton.setAttribute('aria-expanded', 'false');
     void runStructure({ kind, sheet: model.sheet.name, range });
 }
@@ -65,12 +65,9 @@ export function bindWorksheetTools() {
     for (const button of structureShortcuts) {
         button.addEventListener('click', () => {
             const kind = button.dataset.structureCommand;
-            if (button.disabled || button.closest('[hidden]')) return;
-            const panel = button.closest('.editor-tool-panel');
-            const anchor = panel ? toolbar.querySelector('[aria-controls="' + panel.id + '"]') : button;
-            if (panel) anchor.setAttribute('aria-expanded', 'false');
-            if (chartTools.contains(button) && kind !== 'addChart') openSelectedChartCommand(kind, undefined, anchor);
-            else startStructure(kind, selectionTarget(), anchor);
+            if (button.disabled || button.hidden || button.closest('[hidden]:not(.editor-command-bridges)')) return;
+            if (chartTools.contains(button) && kind !== 'addChart') openSelectedChartCommand(kind, undefined, button);
+            else startStructure(kind, selectionTarget(), button);
         });
     }
     namesButton.addEventListener('click', () => openStructure('defineName', selectionTarget(), { anchor: namesButton }));

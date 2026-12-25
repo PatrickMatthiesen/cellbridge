@@ -15,7 +15,7 @@ export const sheetNameMessage = element('sheet-name-message');
 
 export const toolbar = document.querySelector('.editor-toolbar[data-editor="workbook"]');
 
-export const structureShortcuts = [...toolbar.querySelectorAll('[data-structure-command]')];
+export const structureShortcuts = [...document.querySelectorAll('[data-structure-command]')];
 export const tableTools = element('table-tools');
 export const chartTools = element('chart-tools');
 export const tableToolsButton = element('table-tools-button');

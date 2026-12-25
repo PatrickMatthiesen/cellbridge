@@ -10,6 +10,7 @@ import { createFinder } from './slides/find.js';
 import { createGestures } from './slides/gestures.js';
 import { bindInsertion } from './slides/insert.js';
 import { bindKeyboard } from './slides/keyboard.js';
+import { bindSlidesMenubar } from './slides/menubar.js';
 import { createNavigation } from './slides/navigation.js';
 import { createSpeakerNotes } from './slides/notes.js';
 import { createObjectCommands } from './slides/object-commands.js';
@@ -77,7 +78,7 @@ const saveController = createSaveController({
 
 const slideShow = createSlideShow({ finder, selectSlide, thumbnailRail, updateControls, renderer });
 const objectClipboard = createObjectClipboard({ pictures, runEdit });
-bindInsertion({ dialogs, runEdit });
+const insertion = bindInsertion({ dialogs, runEdit });
 bindThemes(runEdit);
 const objectCommands = createObjectCommands({
     cellEditor, dialogs, gestures, objectClipboard, pictures, runEdit, selectObject, shapePaint, tables, textEditor,
@@ -87,6 +88,9 @@ const slideMenu = createSlideCommands({ objectCommands, runEdit, selectSlide, sl
 bindCommands({
     dialogs, gestures, objectClipboard, objectCommands, pictures, runEdit, selectSlide, shapePaint, slideMenu,
     thumbnailRail,
+});
+bindSlidesMenubar({
+    dialogs, gestures, insertion, objectClipboard, objectCommands, pictures, runEdit, shapePaint, slideMenu, textEditor, thumbnailRail,
 });
 bindKeyboard({
     cellEditor, dialogs, finder, gestures, moveHistory, objectClipboard, objectCommands, objectEditor, pictures,

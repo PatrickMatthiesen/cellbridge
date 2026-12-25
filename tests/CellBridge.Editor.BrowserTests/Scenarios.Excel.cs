@@ -28,10 +28,8 @@ internal static partial class Scenarios
         await SetCellAsync("BA501", ExcelFarValue);
         await Expect(page.Locator("#cell-BA501")).ToHaveTextAsync(ExcelFarValue);
         await SelectAsync("A1");
-        var rowColumnPanel = await OpenToolPanelAsync(page, page.Locator("#structure"));
-        await SaveAsync(page, () => rowColumnPanel.Locator("button[data-structure-command='insertRow']").ClickAsync());
+        await SaveAsync(page, () => ChooseMenubarActionAsync(page, "Insert", "Row"));
         await Expect(dialog).ToBeHiddenAsync();
-        await Expect(rowColumnPanel).ToBeHiddenAsync();
         await Expect(page.Locator("#grid")).ToBeFocusedAsync();
         await CheckFarCellAsync("BA502", "BA501");
         await SaveStructureHistoryAsync(page, "#undo");
@@ -44,8 +42,7 @@ internal static partial class Scenarios
         await SaveAsync(page, () => ChooseMenuActionAsync(page, columnA, "Insert column"));
         await Expect(dialog).ToBeHiddenAsync();
 
-        rowColumnPanel = await OpenToolPanelAsync(page, page.Locator("#structure"));
-        await SaveAsync(page, () => rowColumnPanel.Locator("button[data-structure-command='deleteRow']").ClickAsync());
+        await SaveAsync(page, () => ChooseMenubarActionAsync(page, "Edit", "Delete row"));
         await Expect(dialog).ToBeHiddenAsync();
         await Expect(page.Locator("#grid")).ToBeFocusedAsync();
         await CheckFarCellAsync("BB501", "BB502");
@@ -84,9 +81,8 @@ internal static partial class Scenarios
 
         await CheckToolstripFocusAsync(page);
         await Expect(address).ToHaveValueAsync("B3:B4");
-        var sort = page.Locator("#sort-ascending");
         var sortDialog = page.GetByRole(AriaRole.Dialog, new() { Name = "Sort ascending", Exact = true });
-        await sort.ClickAsync();
+        await ChooseMenubarActionAsync(page, "Data", "Sort A → Z (ascending)");
         await Expect(sortDialog.GetByRole(AriaRole.Radio, new() { Name = "Expand selection to B3:C4" })).ToBeCheckedAsync();
         await sortDialog.GetByRole(AriaRole.Radio, new() { Name = "Sort only B3:B4" }).CheckAsync();
         await sortDialog.GetByRole(AriaRole.Button, new() { Name = "Cancel", Exact = true }).ClickAsync();
@@ -94,7 +90,7 @@ internal static partial class Scenarios
         await ExpectPairsAsync("South", "42", "North", "12");
 
         await Expect(address).ToHaveValueAsync("B3:B4");
-        await sort.ClickAsync();
+        await ChooseMenubarActionAsync(page, "Data", "Sort A → Z (ascending)");
         var expand = sortDialog.GetByRole(AriaRole.Radio, new() { Name = "Expand selection to B3:C4" });
         await Expect(expand).ToBeCheckedAsync();
         await SaveAsync(page, async () =>
@@ -290,25 +286,20 @@ internal static partial class Scenarios
 
         async Task CheckResizeTableFocusAsync()
         {
-            var tableButton = page.Locator("#table-tools-button");
+            var chartQuick = page.Locator("#chart-quick-button");
             await SelectAsync("A1");
-            await Expect(tableButton).ToBeVisibleAsync();
-            await Expect(tableButton).ToBeEnabledAsync();
-            var createPanel = await OpenToolPanelAsync(page, tableButton);
-            await Expect(createPanel.Locator("[data-structure-command='createTable']")).ToBeEnabledAsync();
-            await page.Keyboard.PressAsync("Escape");
-            var inactiveSlot = await BoxAsync(tableButton);
+            await Expect(chartQuick).ToBeVisibleAsync();
+            var inactiveSlot = await BoxAsync(chartQuick);
 
             await SelectAsync("B2");
-            await Expect(tableButton).ToBeVisibleAsync();
-            await Expect(tableButton).ToBeEnabledAsync();
-            var activeSlot = await BoxAsync(tableButton);
+            await Expect(chartQuick).ToBeVisibleAsync();
+            var activeSlot = await BoxAsync(chartQuick);
             if (Math.Abs(activeSlot.X - inactiveSlot.X) > 1 || Math.Abs(activeSlot.Y - inactiveSlot.Y) > 1)
-                throw new InvalidOperationException("The Workbook Table tools button moved when selecting a table cell.");
+                throw new InvalidOperationException("The Workbook toolbar shifted when selecting a table cell.");
 
-            var panel = await OpenToolPanelAsync(page, tableButton);
-            await panel.Locator("button[data-structure-command='resizeTable']").ClickAsync();
+            await ChooseMenubarActionAsync(page, "Insert", "Table properties", "Resize table…");
             await Expect(dialog).ToBeVisibleAsync();
+            await Expect(dialog).ToHaveAttributeAsync("data-editor-sidepanel", "sheets-resizeTable");
             await page.Keyboard.PressAsync("Escape");
             await Expect(dialog).ToBeHiddenAsync();
             await Expect(page.Locator("#grid")).ToBeFocusedAsync();
@@ -327,11 +318,9 @@ internal static partial class Scenarios
             var cancel = dialog.GetByRole(AriaRole.Button, new() { Name = "Cancel", Exact = true });
             var rangeField = dialog.Locator("#structure-chart-range");
 
-            var chartButton = page.Locator("#chart-tools-button");
+            var chartButton = page.Locator("#chart-quick-button");
             await Expect(chartButton).ToBeVisibleAsync();
-            var createPanel = await OpenToolPanelAsync(page, chartButton);
-            await Expect(createPanel.Locator("[data-structure-command='addChart']")).ToBeDisabledAsync();
-            await page.Keyboard.PressAsync("Escape");
+            await Expect(chartButton).ToBeDisabledAsync();
             await Expect(chart).ToBeInViewportAsync();
             await Expect(bar.Locator("title")).ToHaveTextAsync("Amount, North: 12");
             await bar.ClickAsync();
@@ -359,13 +348,11 @@ internal static partial class Scenarios
             await Expect(valueBar).ToHaveValueAsync("Region");
             await Expect(page.Locator("#cell-editor")).ToBeHiddenAsync();
 
-            var chartPanel = await OpenToolPanelAsync(page, chartButton);
-            var deleteChart = chartPanel.Locator("button[data-structure-command='deleteChart']");
-            await Expect(deleteChart).ToBeVisibleAsync();
-            await Expect(deleteChart).ToBeEnabledAsync();
-            await Expect(deleteChart).ToHaveAccessibleNameAsync("Delete chart");
+            await page.Locator(".editor-menubar").GetByRole(AriaRole.Menuitem, new() { Name = "Insert", Exact = true }).ClickAsync();
+            var deleteChartItem = page.Locator(".editor-menu").GetByRole(AriaRole.Menuitem, new() { Name = "Delete chart", Exact = true });
+            await Expect(deleteChartItem).ToBeVisibleAsync();
+            await Expect(deleteChartItem).ToBeEnabledAsync();
             await page.Keyboard.PressAsync("Escape");
-            await Expect(chartPanel).ToBeHiddenAsync();
             await selectChart.FocusAsync();
             await SaveAsync(page, () => page.Keyboard.PressAsync("Delete"));
             await Expect(dialog).ToBeHiddenAsync();
@@ -481,19 +468,21 @@ internal static partial class Scenarios
         async Task ApplyAsync(string range, string command, Func<ILocator, Task>? configure = null)
         {
             await SelectAsync(range);
-            var opener = command switch
+            var (menu, path) = command switch
             {
-                "rowHeight" or "columnWidth" => "#structure",
-                "createTable" or "resizeTable" or "styleTable" or "renameTableHeader" or "toggleTableTotals" or "setTableColumnFormula" or "deleteTable" => "#table-tools-button",
-                "addChart" or "positionChart" or "deleteChart" => "#chart-tools-button",
-                "addRule" or "editRule" or "clearRules" => "#rule-tools-button",
-                "setDropdown" or "setValidation" => "#validation-tools-button",
-                _ => null,
+                "rowHeight" => ("Data", new[] { "Rows & columns", "Row height…" }),
+                "columnWidth" => ("Data", new[] { "Rows & columns", "Column width…" }),
+                "createTable" => ("Insert", new[] { "Table…" }),
+                "resizeTable" => ("Insert", new[] { "Table properties", "Resize table…" }),
+                "styleTable" => ("Insert", new[] { "Table properties", "Table style…" }),
+                "addChart" => ("Insert", new[] { "Chart…" }),
+                "addRule" => ("Format", new[] { "Conditional formatting", "Add rule…" }),
+                "editRule" => ("Format", new[] { "Conditional formatting", "Manage rules…" }),
+                "setDropdown" => ("Data", new[] { "Dropdown list…" }),
+                "setValidation" => ("Data", new[] { "Data validation…" }),
+                _ => throw new ArgumentOutOfRangeException(nameof(command), command, null),
             };
-            var scope = opener is not null
-                ? await OpenToolPanelAsync(page, page.Locator(opener))
-                : Toolstrip(page);
-            await scope.Locator($"button[data-structure-command='{command}']").ClickAsync();
+            await ChooseMenubarActionAsync(page, menu, path);
             await Expect(dialog).ToBeVisibleAsync();
             if (configure is not null)
                 await configure(dialog.Locator($"fieldset[data-commands~='{command}']"));
@@ -519,10 +508,10 @@ internal static partial class Scenarios
         var viewport = page.ViewportSize ?? throw new InvalidOperationException("The editor needs a viewport.");
         await page.SetViewportSizeAsync(390, 844);
         var strip = Toolstrip(page);
-        var sortAscending = strip.Locator("#sort-ascending");
-        var sortDescending = strip.Locator("#sort-descending");
-        await sortAscending.FocusAsync();
-        await sortDescending.EvaluateAsync("""
+        var sortButton = strip.Locator("#sort-button");
+        var filterView = strip.Locator("#filter-view");
+        await sortButton.FocusAsync();
+        await filterView.EvaluateAsync("""
             el => {
                 const strip = el.closest('.editor-toolstrip');
                 const right = strip.getBoundingClientRect().left + strip.clientLeft + strip.clientWidth;
@@ -530,8 +519,8 @@ internal static partial class Scenarios
             }
             """);
         var originalScroll = await page.EvaluateAsync<double[]>("() => [window.scrollX, window.scrollY]");
-        await CheckFocusAsync("Tab", sortDescending);
-        await CheckFocusAsync("Shift+Tab", sortAscending);
+        await CheckFocusAsync("Tab", filterView);
+        await CheckFocusAsync("Shift+Tab", sortButton);
         await page.SetViewportSizeAsync(viewport.Width, viewport.Height);
 
         async Task CheckFocusAsync(string key, ILocator control)

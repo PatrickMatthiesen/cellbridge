@@ -1,12 +1,17 @@
-// The numeric fields are the source of truth, including sizes larger than the preview.
+// Visual single-choice table-size picker (Rule 3) backed by the form fields.
 (() => {
     const fields = document.querySelector('.editor-table-size');
+    if (!fields) return;
+    const dialog = fields.closest('dialog');
     const [rows, columns] = fields.querySelectorAll('input[type="number"]');
+    const readout = document.createElement('p');
+    readout.className = 'editor-size-readout';
+    readout.setAttribute('aria-live', 'polite');
     const grid = document.createElement('div');
     grid.className = 'editor-size-grid';
     grid.setAttribute('role', 'grid');
     grid.setAttribute('aria-label', 'Table size');
-    fields.append(grid);
+    fields.append(readout, grid);
 
     const cells = [];
     const height = 5, width = 8;
@@ -37,12 +42,20 @@
     }
 
     function preview(row, column) {
+        readout.textContent = row > 0 && column > 0 ? `${row} × ${column} table` : 'Select table size';
         for (const { r, c, cell } of cells) {
             cell.toggleAttribute('data-filled', r <= row && c <= column);
         }
     }
 
     function sync() {
+        const popover = Boolean(dialog?.hasAttribute('data-editor-panel') && fields.hasAttribute('data-table-picker'));
+        for (const field of [rows, columns]) {
+            const label = field.closest('label');
+            if (label) label.hidden = popover;
+        }
+        const actions = dialog?.querySelector('.dialog-actions, .word-object-actions');
+        if (actions) actions.hidden = popover;
         const row = rows.valueAsNumber, column = columns.valueAsNumber;
         const selected = cells.find(item => item.r === row && item.c === column);
         grid.inert = rows.disabled || columns.disabled || rows.readOnly || columns.readOnly;
@@ -51,6 +64,9 @@
             item.cell.tabIndex = item === (selected ?? cells[0]) ? 0 : -1;
         }
         preview(selected?.r ?? 0, selected?.c ?? 0);
+        if (popover && dialog?.open && (document.activeElement === rows || document.activeElement === columns)) {
+            (selected ?? cells[0])?.cell.focus({ preventScroll: true });
+        }
     }
 
     grid.addEventListener('keydown', event => {
@@ -85,7 +101,7 @@
     });
     fields.addEventListener('input', sync);
     const observer = new MutationObserver(sync);
-    observer.observe(fields.closest('dialog'), { attributes: true, attributeFilter: ['open'] });
+    observer.observe(dialog, { attributes: true, attributeFilter: ['open', 'data-editor-panel', 'data-editor-sidepanel'] });
     observer.observe(fields, { subtree: true, attributes: true, attributeFilter: ['data-table-picker', 'disabled', 'readonly'] });
     sync();
 })();

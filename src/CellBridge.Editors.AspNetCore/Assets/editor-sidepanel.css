@@ -1,0 +1,195 @@
+:root {
+    --editor-sidepanel-width: min(312px, 100%);
+    --editor-sidepanel-top: 108px;
+}
+
+/* Desktop: push/resize the canvas beside the shared docked right side panel. */
+@media screen and (min-width: 1000px) {
+    body:not(.presenting)[data-side-panel] {
+        & > :is(main:not(:has(> .workbook)), .slide-status, #notice, .editor-sync-status),
+        & > .editor-sync-banner > .editor-sync-status,
+        & > #word-status-bar,
+        & > main > .workbook > :not(.editor-toolbar) {
+            margin-inline-end: var(--editor-sidepanel-width);
+        }
+    }
+}
+
+#editor-side-panel,
+dialog[data-editor-sidepanel] {
+    position: fixed;
+    z-index: 25;
+    inset: var(--editor-sidepanel-top, 108px) 0 0 auto;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+    width: var(--editor-sidepanel-width);
+    max-width: 100vw;
+    height: auto;
+    max-height: none;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-inline-start: 1px solid #e2e7ee;
+    border-radius: 0;
+    background: #fff;
+    color: var(--editor-ink, #1d2736);
+    font: 13px/1.4 "Segoe UI", system-ui, sans-serif;
+    box-shadow: none;
+    overflow: hidden;
+    color-scheme: light;
+}
+
+#editor-side-panel[hidden],
+.presenting #editor-side-panel,
+.presenting dialog[data-editor-sidepanel] {
+    display: none !important;
+}
+
+dialog[data-editor-sidepanel]:not([open]) {
+    display: none;
+}
+
+@media screen and (max-width: 999px) {
+    #editor-side-panel,
+    dialog[data-editor-sidepanel] {
+        box-shadow: -6px 0 24px #1522381c, -1px 0 4px #1522380c;
+    }
+}
+
+.editor-side-panel-header {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    min-block-size: 40px;
+    padding: 4px 8px 4px 14px;
+    border-block-end: 1px solid #e4e8ee;
+    background: #fff;
+}
+
+.editor-side-panel-header h2 {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    color: var(--editor-ink, #1d2736);
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: -.01em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.editor-side-panel-close {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    inline-size: 28px;
+    block-size: 28px;
+    min-inline-size: 0;
+    min-block-size: 0;
+    padding: 0;
+    border: 0;
+    border-radius: var(--editor-control-radius, 5px);
+    background: transparent;
+    color: #546376;
+    cursor: pointer;
+}
+
+.editor-side-panel-close:hover { background: var(--editor-hover, #e9edf3); color: var(--editor-ink, #1d2736); }
+.editor-side-panel-close:focus-visible { outline: 2px solid var(--editor-accent, #2058ae); outline-offset: -2px; }
+.editor-side-panel-close svg {
+    inline-size: 16px;
+    block-size: 16px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.editor-side-panel-body {
+    flex: 1 1 auto;
+    min-block-size: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: #b7c1ce transparent;
+    padding: 12px 14px max(16px, env(safe-area-inset-bottom));
+}
+
+.editor-side-panel-body:has(> .editor-side-panel-flush) {
+    padding: 0;
+}
+
+/* Docked dialogs keep their native forms and fields inside the shared side-panel chrome. */
+dialog[data-editor-sidepanel] > form,
+dialog[data-editor-sidepanel] > .editor-side-panel-content {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-block-size: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: #b7c1ce transparent;
+    padding: 12px 14px max(16px, env(safe-area-inset-bottom));
+    gap: 10px;
+}
+
+dialog[data-editor-sidepanel] > form > h2:first-child,
+dialog[data-editor-sidepanel] > form > :is(header, .object-header, .dialog-header):first-child > h2:first-child {
+    display: none;
+}
+dialog[data-editor-sidepanel] > form > :is(header, .object-header, .dialog-header):first-child:not(:has(> :not(h2))) {
+    display: none;
+}
+
+.editor-side-panel-section {
+    display: grid;
+    gap: 8px;
+    padding-block: 10px;
+    border-block-start: 1px solid #e9edf3;
+}
+
+.editor-side-panel-section:first-child {
+    padding-block-start: 0;
+    border-block-start: 0;
+}
+
+.editor-side-panel-section-title {
+    margin: 0;
+    color: #546376;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+}
+
+.editor-side-panel-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.editor-side-panel-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+@media (pointer: coarse), (max-width: 780px) {
+    .editor-side-panel-close {
+        inline-size: 40px;
+        block-size: 40px;
+    }
+}
+
+@media print {
+    #editor-side-panel,
+    dialog[data-editor-sidepanel] {
+        display: none !important;
+    }
+}

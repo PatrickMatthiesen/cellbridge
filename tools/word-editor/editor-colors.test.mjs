@@ -144,20 +144,31 @@ test('Search tools opens the shared palette without requesting a native color pi
     assert.equal(field.getAttribute('aria-expanded'), 'true');
 });
 
-test('custom hex validates, normalizes shorthand and shares deduplicated recent choices across tools', async t => {
-    const { document, find, palette, key } = await setup(t, 'Workbook');
+test('floating color popover obeys Rule 3 (swatches only, no hex input or Apply button) while docked render supports custom hex and shared recents', async t => {
+    const { window, document, find, palette, key } = await setup(t, 'Workbook');
     const font = find('#font-color'), fill = find('#fill-color');
     font.disabled = fill.disabled = false;
     font.click();
-    const hex = find('#editor-color-hex');
+    assert.equal(palette().querySelector('input'), null, 'floating popover has no text inputs');
+    assert.equal(palette().querySelector('.editor-color-custom'), null, 'floating popover has no Apply form');
+    assert.equal(palette().querySelector('[role="alert"]'), null, 'floating popover has no inline alert');
+    assert.equal(key('Escape'), false);
+    assert.equal(palette(), null);
+
+    // Docked side-panel color editors opt into custom hex entry and share recent colors.
+    const host = document.createElement('div');
+    document.body.append(host);
+    let chosen = '';
+    const { hex, use } = window.CellBridgeColors.render(host, '#000000', color => { chosen = color; }, 'docked-color', undefined, { customHex: true });
     hex.focus();
     hex.value = '#0011zz';
     assert.equal(key('Enter'), false);
     assert.equal(hex.getAttribute('aria-invalid'), 'true');
-    assert.equal(font.value, '#000000');
+    assert.equal(chosen, '');
     hex.value = 'AbC';
     assert.equal(key('Enter'), false);
-    assert.equal(font.value, '#aabbcc');
+    assert.equal(chosen, '#aabbcc');
+
     fill.click();
     find('[aria-label="Recent colors"] [data-color="#aabbcc"]').click();
     assert.equal(fill.value, '#aabbcc');
@@ -165,9 +176,11 @@ test('custom hex validates, normalizes shorthand and shares deduplicated recent 
     assert.equal(palette().querySelectorAll('[aria-label="Recent colors"] button').length, 1);
     assert.equal(document.activeElement.dataset.color, '#aabbcc');
     assert.equal(document.activeElement.getAttribute('aria-pressed'), 'true');
-    find('#editor-color-hex').value = '#123456';
-    find('.editor-color-custom button').click();
-    assert.equal(fill.value, '#123456');
+    key('Escape');
+
+    hex.value = '#123456';
+    use.click();
+    assert.equal(chosen, '#123456');
 });
 
 test('a pointer choice restores Word editor focus and can apply the fallback color to a mixed selection', async t => {
@@ -211,7 +224,6 @@ test('slide insertion swatches and custom hex stay inside CellBridgePanel and Es
     assert.equal(document.activeElement, field);
     assert.equal(dialog.open, true);
     field.click();
-    find('#editor-color-hex').focus();
     assert.equal(key('Escape'), false);
     assert.equal(palette(), null);
     assert.equal(dialog.open, true);
@@ -219,21 +231,36 @@ test('slide insertion swatches and custom hex stay inside CellBridgePanel and Es
     assert.equal(dialog.open, false);
 });
 
-test('Slides table panel stays open on palette interaction, then closes independently', async t => {
-    const { document, find, fire, key, palette } = await setup(t, 'Slides');
-    const opener = find('#table-tools-button'), field = find('#table-fill');
-    opener.disabled = false;
-    opener.click();
+test('Slides table inspector stays open on palette interaction, Escape dismisses picker before parent side panel', async t => {
+    const { window, document, find, fire, key, palette } = await setup(t, 'Slides');
+    window.eval(await read('editor-sidepanel.js'));
+    const tools = find('#table-tools'), field = find('#table-fill');
+    window.CellBridgeSidePanel.open({
+        id: 'slides-table-tools',
+        title: 'Table properties',
+        content: tools,
+    });
+    field.click();
+    assert.ok(palette());
+    assert.equal(field.getAttribute('aria-expanded'), 'true');
+    // Escape inside the nested color picker must dismiss only the picker, not the parent side panel.
+    assert.equal(key('Escape'), false);
+    assert.equal(palette(), null);
+    assert.equal(field.getAttribute('aria-expanded'), 'false');
+    assert.equal(tools.hidden, false);
+    assert.equal(window.CellBridgeSidePanel.isOpen('slides-table-tools'), true);
+
     field.click();
     const button = find('[data-color="#ff9900"]');
     fire(button, 'pointerdown');
     button.click();
     assert.equal(field.value, '#ff9900');
     assert.equal(document.activeElement, field);
-    assert.equal(find('#table-tools').hidden, false);
+    assert.equal(tools.hidden, false);
     assert.equal(palette(), null);
     assert.equal(key('Escape'), false);
-    assert.equal(find('#table-tools').hidden, true);
+    assert.equal(tools.hidden, true);
+    assert.equal(window.CellBridgeSidePanel.isOpen(), false);
 });
 
 test('disabled, read-only and newly unavailable inputs cannot apply a swatch', async t => {

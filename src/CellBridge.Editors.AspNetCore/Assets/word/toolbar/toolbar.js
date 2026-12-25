@@ -137,9 +137,23 @@ export function updateToolbar() {
     }
     controls.link.disabled = !layoutEnabled || blocks.some(({ block }) => block.attrs.notes?.length);
     if (linkDialog.open && (controls.link.disabled || !currentLinkTarget(state))) closeLink(false);
+    const alignPaths = {
+        left: 'M3 5h18M3 10h11M3 15h18M3 20h11',
+        center: 'M3 5h18M6.5 10h11M3 15h18M6.5 20h11',
+        right: 'M3 5h18m-11 5h11M3 15h18m-11 5h11',
+        justify: 'M3 5h18M3 10h18M3 15h18M3 20h18',
+    };
+    let activeAlign = 'left';
     for (const button of controls.alignments) {
         button.disabled = !enabled;
-        button.setAttribute('aria-pressed', String(enabled && blocks.every(({ block }) => block.attrs.align === button.dataset.align)));
+        const pressed = enabled && blocks.every(({ block }) => block.attrs.align === button.dataset.align);
+        button.setAttribute('aria-pressed', String(pressed));
+        if (pressed) activeAlign = button.dataset.align;
+    }
+    if (controls.alignButton) {
+        controls.alignButton.disabled = !enabled;
+        const path = controls.alignButton.querySelector('path');
+        if (path && alignPaths[activeAlign]) path.setAttribute('d', alignPaths[activeAlign]);
     }
     for (const control of [controls.font, controls.size, controls.color, controls.clear, controls.highlight]) {
         control.disabled = !marksEnabled;
@@ -187,6 +201,61 @@ export let spacingPicker;
 
 export function bindToolbarPickers() {
     bindFontPicker(controls.font, 'Use style font');
+    if (controls.alignButton) {
+        const alignIcons = {
+            left: 'M3 5h18M3 10h11M3 15h18M3 20h11',
+            center: 'M3 5h18M6.5 10h11M3 15h18M6.5 20h11',
+            right: 'M3 5h18m-11 5h11M3 15h18m-11 5h11',
+            justify: 'M3 5h18M3 10h18M3 15h18M3 20h18',
+        };
+        const makeIcon = d => {
+            const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            svg.setAttribute('viewBox', '0 0 24 24');
+            svg.setAttribute('aria-hidden', 'true');
+            const p = document.createElementNS(svg.namespaceURI, 'path');
+            p.setAttribute('d', d);
+            svg.append(p);
+            return svg;
+        };
+        const openAlignMenu = () => {
+            const menu = window.CellBridgeMenu;
+            if (!menu || controls.alignButton.disabled) return;
+            if (controls.alignButton.getAttribute('aria-expanded') === 'true') return menu.close(true);
+            controls.alignButton.setAttribute('aria-expanded', 'true');
+            menu.open({
+                id: 'word-align-menu',
+                anchor: controls.alignButton,
+                label: 'Text alignment',
+                columns: 4,
+                grid: true,
+                restoreFocusOnRun: false,
+                items: [
+                    ['left', 'Align left'], ['center', 'Center'], ['right', 'Align right'], ['justify', 'Justify'],
+                ].map(([align, label]) => {
+                    const bridge = controls.alignments.find(node => node.dataset.align === align);
+                    return {
+                        label,
+                        title: label,
+                        icon: makeIcon(alignIcons[align]),
+                        current: bridge?.getAttribute('aria-pressed') === 'true',
+                        disabled: !bridge || bridge.disabled,
+                        run: () => {
+                            changeParagraph('align', align);
+                            view.focus();
+                        },
+                    };
+                }),
+                onClose: () => controls.alignButton.setAttribute('aria-expanded', 'false'),
+            });
+        };
+        controls.alignButton.addEventListener('click', openAlignMenu);
+        controls.alignButton.addEventListener('keydown', event => {
+            if (event.key === 'ArrowDown' && !event.isComposing && !event.ctrlKey && !event.metaKey) {
+                event.preventDefault();
+                openAlignMenu();
+            }
+        });
+    }
     highlightPicker = toolbarPicker(controls.highlight, option => {
         formatCommand({ highlight: option.dataset.highlight })(view.state, view.dispatch);
     }, 4);

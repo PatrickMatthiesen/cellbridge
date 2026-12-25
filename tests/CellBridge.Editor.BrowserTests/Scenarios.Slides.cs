@@ -36,7 +36,7 @@ internal static partial class Scenarios
         await page.Locator("#shape-text").FillAsync(SlidesShapeText);
         await SaveAsync(page, () => page.Locator("#shape-dialog button[value='apply']").ClickAsync());
 
-        await SaveAsync(page, () => page.Locator("#duplicate-slide").ClickAsync());
+        await SaveAsync(page, () => ChooseMenubarActionAsync(page, "Slide", "Duplicate slide"));
         await Expect(slides).ToHaveCountAsync(2);
         await page.GetByRole(AriaRole.Button, new() { Name = "Slide 2", Exact = true }).ClickAsync();
         await Expect(shapeText).ToHaveValueAsync(SlidesShapeText);
@@ -95,30 +95,29 @@ internal static partial class Scenarios
         if (await shape.EvaluateAsync<string>("el => el.style.width") != resizedWidth)
             throw new InvalidOperationException("Redo did not restore the resized shape width.");
 
-        var tableToolsButton = page.Locator("#table-tools-button");
-        await Expect(tableToolsButton).ToBeVisibleAsync();
-        await Expect(tableToolsButton).ToBeDisabledAsync();
+        var lineStyle = page.Locator("#line-style");
+        await Expect(lineStyle).ToBeVisibleAsync();
         await page.Locator("#insert-table").ClickAsync();
         await SaveAsync(page, () => page.Locator("#table-dialog")
             .GetByRole(AriaRole.Gridcell, new() { Name = "2 rows, 3 columns" }).ClickAsync());
         await Expect(page.Locator("#table-dialog")).ToBeHiddenAsync();
         await Expect(table.GetByRole(AriaRole.Cell)).ToHaveCountAsync(6);
         await CheckRetainedObjectsAsync("adding a table");
-        // Inserting a table selects its first cell.
-        await Expect(tableToolsButton).ToBeEnabledAsync();
         await cell.ClickAsync();
-        var tablePanel = await OpenToolPanelAsync(page, tableToolsButton);
+        await ChooseMenubarActionAsync(page, "Format", "Table properties…");
+        var tablePanel = page.Locator("#table-tools");
+        await Expect(tablePanel).ToBeVisibleAsync();
         await Expect(tablePanel.Locator("#table-position")).ToHaveTextAsync("Row 2, column 3");
         await Expect(tablePanel.GetByRole(AriaRole.Button, new() { Name = "Insert row below", Exact = true })).ToBeEnabledAsync();
         await Expect(tablePanel.GetByRole(AriaRole.Button, new() { Name = "Insert column right", Exact = true })).ToBeEnabledAsync();
         await Expect(tablePanel.GetByRole(AriaRole.Button, new() { Name = "Merge selected cells", Exact = true })).ToBeDisabledAsync();
         await page.Keyboard.PressAsync("Escape");
         await Expect(tablePanel).ToBeHiddenAsync();
-        await Expect(tableToolsButton).ToBeFocusedAsync();
 
         var editCell = tablePanel.Locator("#table-edit-cell");
         var cellText = page.Locator("#canvas td #cell-text");
-        await OpenToolPanelAsync(page, tableToolsButton);
+        await ChooseMenubarActionAsync(page, "Format", "Table properties…");
+        await Expect(tablePanel).ToBeVisibleAsync();
         await editCell.ClickAsync();
         var originalText = await cellText.InputValueAsync();
         await ExpectUnloadWarningAsync(page, expected: false);
@@ -132,7 +131,8 @@ internal static partial class Scenarios
         await Expect(cellText).ToBeHiddenAsync();
         await ExpectUnloadWarningAsync(page, expected: false);
 
-        await OpenToolPanelAsync(page, tableToolsButton);
+        if (!await tablePanel.IsVisibleAsync())
+            await ChooseMenubarActionAsync(page, "Format", "Table properties…");
         await editCell.ClickAsync();
         await Expect(cellText).ToHaveValueAsync(originalText);
         await cellText.FillAsync(SlidesCellText);
@@ -141,6 +141,8 @@ internal static partial class Scenarios
         await Expect(cellText).ToBeHiddenAsync();
         await ExpectUnloadWarningAsync(page, expected: false);
         await Expect(cell).ToHaveTextAsync(SlidesCellText);
+        if (await tablePanel.IsVisibleAsync())
+            await page.Locator("#editor-side-panel-close").ClickAsync();
 
         var alignObjects = page.Locator("#align-objects");
         var selectionCount = page.Locator("#object-selection-count");
@@ -182,7 +184,7 @@ internal static partial class Scenarios
         await SaveAsync(page, () => undo.ClickAsync());
         await Expect(slides.Last).ToHaveAttributeAsync("aria-current", "true");
 
-        await SaveAsync(page, () => ChooseMenuActionAsync(page, slideActions, "Move slide earlier"));
+        await SaveAsync(page, () => ChooseMenubarActionAsync(page, "Slide", "Move slide earlier"));
         await Expect(slides.First).ToHaveAttributeAsync("aria-current", "true");
         await SaveAsync(page, () => undo.ClickAsync());
         await Expect(slides.Last).ToHaveAttributeAsync("aria-current", "true");

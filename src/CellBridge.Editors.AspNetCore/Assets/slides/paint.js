@@ -30,8 +30,10 @@ export function createShapePaint({ runEdit }) {
     function openPaintTools(kind, shape, trigger = document.activeElement, gradient = false) {
         const slide = model.deck.slides[model.index];
         if (!mayAuthor() || !slide || !canPaint(kind, shape) || !canOpenSlidePanel()) return;
-        // A new swatch trigger can run before the previous native close event.
-        if (drafts.paint && !paintTools.open) closePaintTools();
+        if (drafts.paint) closePaintTools(false);
+        else if (window.CellBridgeSidePanel?.isOpen()) {
+            if (!window.CellBridgeSidePanel.close({ restoreFocus: false })) return;
+        }
         const [label, reset, readColor] = paintChoices[kind];
         const current = readColor(shape, slide);
         const anchor = shape && canvas.contains(trigger) ? objects.get(shape) : trigger;
@@ -45,8 +47,11 @@ export function createShapePaint({ runEdit }) {
         // group member are available only when replacing an existing gradient.
         fillModes.hidden = !supportsGradient || !canStyleShape(shape) && !shape.drawing.gradient;
         showGradient(supportsGradient && (fillModes.hidden || gradient || Boolean(shape.drawing.gradient)));
-        if (anchor.matches('[data-slide-paint]')) anchor.setAttribute('aria-expanded', 'true');
+        if (anchor?.matches?.('[data-slide-paint]')) anchor.setAttribute('aria-expanded', 'true');
         window.CellBridgePanel.open(paintTools, anchor, {
+            docked: true,
+            id: 'slides-paint-' + kind,
+            title: label,
             side: canvas.contains(anchor) || rail.contains(anchor) ? 'right' : 'bottom',
             avoid: shape ? () => objects.get(shape)?.getBoundingClientRect() : undefined,
             keepOpen: paintDraftDirty,
@@ -59,13 +64,13 @@ export function createShapePaint({ runEdit }) {
         if (!drafts.paint) return;
         const { anchor } = drafts.paint;
         const hadFocus = paintTools.contains(document.activeElement);
-        if (anchor.matches('[data-slide-paint]')) anchor.setAttribute('aria-expanded', 'false');
+        if (anchor?.matches?.('[data-slide-paint]')) anchor.setAttribute('aria-expanded', 'false');
         clearGradientPreview();
         drafts.paint = undefined;
         paintTools.close();
         updateDraftWarning();
         if (restoreFocus && hadFocus) {
-            const target = anchor.isConnected && !anchor.matches(':disabled') ? anchor : canvas;
+            const target = anchor?.isConnected && !anchor.matches(':disabled') ? anchor : canvas;
             target.focus({ preventScroll: true });
         }
     }
@@ -231,11 +236,11 @@ export function createShapePaint({ runEdit }) {
     paintTools.addEventListener('close', () => {
         if (paintTools.open || !drafts.paint) return;
         const { anchor } = drafts.paint;
-        if (anchor.matches('[data-slide-paint]')) anchor.setAttribute('aria-expanded', 'false');
+        if (anchor?.matches?.('[data-slide-paint]')) anchor.setAttribute('aria-expanded', 'false');
         clearGradientPreview();
         drafts.paint = undefined;
         updateDraftWarning();
-        if (!window.CellBridgePanel.redirected(paintTools)) anchor.focus({ preventScroll: true });
+        if (!window.CellBridgePanel.redirected(paintTools) && anchor?.isConnected) anchor.focus({ preventScroll: true });
     });
 
     return { openPaintTools, closePaintTools };

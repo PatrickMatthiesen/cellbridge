@@ -224,19 +224,35 @@ export function createDialogs({ runEdit }) {
                 target.focus({ preventScroll: true });
             }
         });
-        return (anchor, command) => {
+        return (anchor, command, options = {}) => {
             if (!mayAuthor() || !anchor || !canOpenSlidePanel()) return;
+            const modal = dialog.id === 'slide-link-dialog';
+            const docked = options.docked ?? (!modal && dialog.id !== 'table-dialog');
+            if (docked && window.CellBridgeSidePanel?.isOpen()) {
+                if (!window.CellBridgeSidePanel.close({ restoreFocus: false })) return;
+            }
+            const heading = dialog.querySelector('h2')?.textContent?.trim() || 'Properties';
             drafts.authoring = { dialog, anchor, inputs, buttons, initial: values(), getEdit: submitter => getEdit(command, submitter),
                 slide: model.deck.slides[model.index], number: model.index, shape: command && selection.shape };
             message.textContent = '';
             updateAuthoringDialog();
             const draft = drafts.authoring;
-            window.CellBridgePanel.open(dialog, anchor, {
+            const opened = window.CellBridgePanel.open(dialog, anchor, {
+                docked,
+                modal,
+                id: docked ? 'slides-' + dialog.id : undefined,
+                title: docked ? heading : undefined,
                 side: canvas.contains(anchor) ? 'right' : 'bottom',
                 avoid: dialog === lineStyleDialog ? () => objects.get(draft.shape)?.getBoundingClientRect() : undefined,
                 keepOpen: () => draft.saving || changedDialogFields(draft.initial),
             });
-            inputs.find(input => !input.disabled)?.focus({ preventScroll: true });
+            if (opened === false) {
+                drafts.authoring = undefined;
+                updateDraftWarning();
+                return;
+            }
+            const gridCell = dialog.id === 'table-dialog' && !docked ? dialog.querySelector('.editor-size-grid [tabindex="0"]') : null;
+            (gridCell ?? inputs.find(input => !input.disabled))?.focus({ preventScroll: true });
         };
     }
 

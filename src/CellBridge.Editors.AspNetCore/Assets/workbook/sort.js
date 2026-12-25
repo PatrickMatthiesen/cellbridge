@@ -70,6 +70,7 @@ function sortSelection(direction) {
     configureSort();
     const header = sortHeader.checked;
     window.CellBridgePanel.open(sortDialog, direction === 1 ? sortAscending : sortDescending, {
+        modal: true,
         keepOpen: () => sortHeader.checked !== header || sortForm.elements.scope.value !== 'expanded'
     });
     const firstControl = sortScope.hidden ? (sortHeader.disabled ? sortApply : sortHeader) : sortScope.querySelector('input:checked');

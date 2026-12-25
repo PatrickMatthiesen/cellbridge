@@ -1817,7 +1817,7 @@ test('links preserve formatting and selection across runs, save, edit at the car
     const link = 'https://example.test/a?b=1&c=2#section';
     select(fixture, textNode(fixture, editor, ' Omega'), 6, textNode(fixture, editor, 'Alpha'), 0);
     press(fixture, editor, 'k', { ctrlKey: true });
-    assert.ok(byId('link-dialog').hasAttribute('data-editor-panel'));
+    assert.ok(byId('link-dialog').hasAttribute('data-editor-modal'));
     assert.equal(document.activeElement, byId('link-url'));
     assert.equal(byId('link-text').value, 'Alpha Omega');
     assert.equal(byId('link-open').hasAttribute('href'), false);
@@ -3267,7 +3267,7 @@ test('phone header keeps the same controls and document when moving the outline'
     assert.equal(outline.open, false);
     assert.ok(byId('editor-chrome').contains(outline));
     assert.equal(mode.parentElement, modeRow);
-    assert.ok(modeRow.contains(comment));
+    assert.ok(tools.contains(comment));
     assert.ok(modeRow.contains(review));
     for (const value of ['suggesting', 'viewing']) {
         change(fixture, mode, value);
@@ -3277,7 +3277,7 @@ test('phone header keeps the same controls and document when moving the outline'
         assert.equal(byId('style-normal').disabled, true);
         assert.equal(byId('word-insert-table').disabled, true);
         assert.equal(byId('zoom').closest('[hidden]'), null);
-        assert.equal(byId('print').closest('[hidden]'), null);
+        assert.equal(byId('print').disabled, false);
         assert.equal(comment.disabled, value === 'viewing');
     }
     change(fixture, mode, 'editing');

@@ -269,7 +269,7 @@ test('validation only offers workbook names and names from the sheet being valid
     }
     assert.deepEqual(sources(), ['', 'Regions', 'LocalSales']);
     await Promise.resolve();
-    assert.equal(element('validation-tools').hidden, true);
+    assert.equal(element('structure-dialog').open, false);
     workbook.select('Regional_Sales');
     assert.deepEqual(sources(), ['', 'Regions', 'LocalRates']);
 });

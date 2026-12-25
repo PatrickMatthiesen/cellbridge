@@ -144,6 +144,8 @@ export function updateDataControls() {
     fillRight.disabled = unavailable || left === right;
     const disabled = unavailable || !canSortSelection(range);
     const direct = !disabled && directTableSort(range);
+    const sortButton = element('sort-button');
+    if (sortButton) sortButton.disabled = disabled;
     for (const button of [sortAscending, sortDescending]) {
         button.disabled = disabled;
         if (direct) button.removeAttribute('aria-haspopup');
@@ -225,6 +227,11 @@ export function updateWorksheetActions() {
     const link = selectedHyperlink();
     const label = link?.label ?? 'Add link';
     hyperlinkButton.disabled = !link || authoring.applying || Boolean(submission.changes);
+    const toolbarLink = element('toolbar-link-button');
+    if (toolbarLink) {
+        toolbarLink.disabled = hyperlinkButton.disabled;
+        toolbarLink.title = label + ' (' + linkShortcut().label + ')';
+    }
     const linked = Boolean(link?.url || link?.internal);
     hyperlinkButton.classList.toggle('has-link', linked);
     updateDirectLink(structureDialog.open || hyperlinkButton.disabled ? undefined : link);
@@ -297,6 +304,12 @@ export function updateWorksheetActions() {
     if (removeAutoFilter.textContent !== removeLabel) removeAutoFilter.textContent = removeLabel;
     tableToolsButton.disabled = blocked || !visible || !!chart;
     chartToolsButton.disabled = chart ? !chartAvailable : blocked || !visible;
+    const chartQuick = element('chart-quick-button');
+    if (chartQuick) {
+        chartQuick.disabled = chart ? !(chartAvailable && chartTarget.chart.id) : !available.addChart || blocked;
+        chartQuick.toggleAttribute('data-selected', !!chart);
+        chartQuick.title = chart ? 'Edit chart' : 'Insert chart';
+    }
     tableToolsButton.toggleAttribute('data-selected', !!table);
     chartToolsButton.toggleAttribute('data-selected', !!chart);
     element('validation-tools-button').disabled = !available.setDropdown && !available.setValidation;

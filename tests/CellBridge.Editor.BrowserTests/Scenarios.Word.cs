@@ -48,16 +48,15 @@ internal static partial class Scenarios
         });
         await Expect(page.Locator("#save-status")).ToHaveAttributeAsync("data-state", "saved");
 
-        var tableLayoutTool = page.Locator("#word-table-layout");
+        var insertTableTool = page.Locator("#word-insert-table");
         await anchor.ClickAsync();
         await page.Keyboard.PressAsync("End");
         await page.Keyboard.PressAsync("Shift+Home");
         await CheckToolbarFocusPreservesSelectionAsync();
-        await Expect(tableLayoutTool).ToBeVisibleAsync();
-        await Expect(tableLayoutTool).ToBeDisabledAsync();
-        var tableLayoutSlot = await tableLayoutTool.BoundingBoxAsync()
-            ?? throw new InvalidOperationException("The Word Table layout button has no bounds.");
-        await page.Locator("#word-insert-table").ClickAsync();
+        await Expect(insertTableTool).ToBeVisibleAsync();
+        var tableToolSlot = await insertTableTool.BoundingBoxAsync()
+            ?? throw new InvalidOperationException("The Word Insert table button has no bounds.");
+        await insertTableTool.ClickAsync();
         await dialog.GetByRole(AriaRole.Gridcell, new() { Name = "2 rows, 3 columns" }).PressAsync("ArrowLeft");
         await Expect(dialog.GetByRole(AriaRole.Gridcell, new() { Name = "2 rows, 2 columns" })).ToBeFocusedAsync();
         await SaveAsync(page, () => page.Keyboard.PressAsync("Enter"));
@@ -84,15 +83,14 @@ internal static partial class Scenarios
         await InsertBeforeAsync("Insert column left", 9);
 
         await cells.First.FocusAsync();
-        await Expect(tableLayoutTool).ToBeVisibleAsync();
-        await Expect(tableLayoutTool).ToBeEnabledAsync();
-        var activeTableLayoutSlot = await tableLayoutTool.BoundingBoxAsync()
-            ?? throw new InvalidOperationException("The enabled Word Table layout button has no bounds.");
-        if (Math.Abs(activeTableLayoutSlot.X - tableLayoutSlot.X) > 1 ||
-            Math.Abs(activeTableLayoutSlot.Y - tableLayoutSlot.Y) > 1)
-            throw new InvalidOperationException("The Word Table layout button moved when a table cell was selected.");
-        await tableLayoutTool.ClickAsync();
+        var activeTableToolSlot = await insertTableTool.BoundingBoxAsync()
+            ?? throw new InvalidOperationException("The Word Insert table button has no bounds.");
+        if (Math.Abs(activeTableToolSlot.X - tableToolSlot.X) > 1 ||
+            Math.Abs(activeTableToolSlot.Y - tableToolSlot.Y) > 1)
+            throw new InvalidOperationException("The Word toolbar shifted when a table cell was selected.");
+        await ChooseMenubarActionAsync(page, "Format", "Table properties…");
         await Expect(dialog).ToBeVisibleAsync();
+        await Expect(dialog).ToHaveAttributeAsync("data-editor-sidepanel", "word-layout");
         await Expect(dialog.GetByRole(AriaRole.Button, new() { Name = "Insert row above" })).ToBeFocusedAsync();
         var width = dialog.GetByRole(AriaRole.Button, new() { Name = "Set column width" });
         await width.ClickAsync();

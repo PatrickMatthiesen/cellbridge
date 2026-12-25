@@ -2,9 +2,9 @@ import { bindVersions } from './editor-versions.js';
 
 // Each editor registers its save and draft guards before its first read.
 document.addEventListener('editorsession', ({ detail: { loadedVersion, beforeOpen } }) => {
-    const history = document.querySelector('.editor-history');
+    const masthead = document.querySelector('.masthead');
     const endpoint = document.body.dataset.apiUrl;
-    if (!history || !endpoint) return;
+    if (!masthead || !endpoint) return;
     const api = new URL(endpoint, location.href);
     if (api.origin !== location.origin || api.username || api.password) return;
     const preview = api.pathname.match(/\/versions\/(\d+)$/);
@@ -16,7 +16,9 @@ document.addEventListener('editorsession', ({ detail: { loadedVersion, beforeOpe
     button.title = 'Version history';
     button.setAttribute('aria-label', button.title);
     button.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5v5h5M3.3 10a9 9 0 1 1 1 6M12 7v5l3 2"/></svg>';
-    history.append(button);
+    const saveButton = document.getElementById('save');
+    if (saveButton?.parentElement === masthead) saveButton.before(button);
+    else masthead.append(button);
 
     let ready = !preview;
     if (preview) {

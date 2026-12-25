@@ -5,6 +5,13 @@ import { reviewBlock } from '../document/sources.js';
 import { view } from '../session.js';
 
 export function showPanel(open) {
+    if (open) {
+        if (window.CellBridgeSidePanel && !window.CellBridgeSidePanel.claimSlot('word-review', {
+            onClose: () => showPanel(false),
+        })) return;
+    } else {
+        window.CellBridgeSidePanel?.releaseSlot('word-review');
+    }
     review.panel.hidden = !open;
     review.toggle.setAttribute('aria-expanded', String(open));
 }

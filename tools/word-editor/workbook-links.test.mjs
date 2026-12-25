@@ -40,7 +40,7 @@ async function openWorkbook(t, ...responses) {
     grid.scrollTo = () => { grid.scrollLeft = grid.scrollTop = 0; };
     window.TextEncoder = TextEncoder;
     window.HTMLDialogElement.prototype.showModal = function () {
-        assert.equal(this.id, 'editor-recovery');
+        assert.ok(['editor-recovery', 'structure-dialog'].includes(this.id), this.id);
         this.open = true;
     };
     window.ResizeObserver = class { observe() {} disconnect() {} };
@@ -95,7 +95,7 @@ test('worksheet links on merged anchors use the link shortcut, menu, single-cell
         view(1), view(2, 'A4'), view(3, 'C8'), view(4), view(5, 'C8'));
     select('A4');
     assert.ok(key('k', { ctrlKey: true }));
-    assert.ok(dialog.hasAttribute('data-editor-panel'));
+    assert.ok(dialog.hasAttribute('data-editor-modal'));
     assert.equal(element('hyperlink-kind').value, 'internal');
     assert.equal(element('hyperlink-kind').disabled, true);
     assert.equal(element('hyperlink-url').disabled, true);

@@ -138,16 +138,20 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
             canAddShapeText(selection.shape) || selection.shape?.canEditTextBox === true ||
             canFlip(selection.shape) || canEditGradient(selection.shape));
         objectActions.title = enabled ? arrangeTooltip() : editingReason;
-        lineStyleButton.hidden = !canStyleOutline(selection.shape);
-        lineStyleButton.disabled = !enabled || lineStyleButton.hidden;
-        if (!lineStyleButton.hidden) {
-            const label = lineStyleButton.querySelector('span');
+        const canLineStyle = canStyleOutline(selection.shape);
+        lineStyleButton.hidden = false;
+        lineStyleButton.disabled = !enabled || !canLineStyle;
+        const lineLabel = lineStyleButton.querySelector('span');
+        if (canLineStyle) {
             const name = outlineStyleLabel(selection.shape);
-            if (label.textContent !== name) {
-                label.textContent = name;
-                lineStyleButton.title = selection.shape.drawing.geometry === 'line' ? 'Line width, dashes and arrowheads' :
-                    'Shape outline width and dash pattern';
+            if (lineLabel.textContent !== name) {
+                lineLabel.textContent = name;
             }
+            lineStyleButton.title = selection.shape.drawing.geometry === 'line' ? 'Line width, dashes and arrowheads' :
+                'Shape outline width and dash pattern';
+        } else {
+            lineLabel.textContent = 'Line style';
+            lineStyleButton.title = !enabled ? editingReason : 'Line style · Select a line or shape.';
         }
         const slide = model.deck?.slides[model.index];
         for (const button of paintButtons) {
@@ -162,8 +166,18 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
             button.style.setProperty('--paint-color', colorHex.test(current) ? current : '');
             button.toggleAttribute('data-empty', !colorHex.test(current));
         }
-        if (drafts.paint && !paintDraftDirty() && (!enabled || drafts.paint.slide !== model.deck.slides[model.index] ||
-            drafts.paint.version !== model.version || drafts.paint.shape && drafts.paint.shape !== selection.shape)) shapePaint.closePaintTools(true);
+        if (drafts.paint && !paintDraftDirty()) {
+            const sameSlide = enabled && drafts.paint.slide === model.deck.slides[model.index] && drafts.paint.version === model.version;
+            if (!sameSlide) {
+                shapePaint.closePaintTools(true);
+            } else if (drafts.paint.shape && drafts.paint.shape !== selection.shape) {
+                if (selection.shape && canPaint(drafts.paint.kind, selection.shape)) {
+                    shapePaint.openPaintTools(drafts.paint.kind, selection.shape, drafts.paint.anchor);
+                } else {
+                    shapePaint.closePaintTools(true);
+                }
+            }
+        }
         alignObjects.disabled = !enabled || !multiple || saveState.savingText;
         alignObjects.title = !enabled ? editingReason : saveState.savingText ? 'Wait for the save to finish.' :
             multiple ? 'Align selected objects or distribute three or more evenly' : selection.shape && !canSelectTogether(selection.shape) ?

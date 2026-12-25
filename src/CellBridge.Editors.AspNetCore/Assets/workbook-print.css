@@ -25,9 +25,17 @@
     #print-preview {
         position: fixed;
         inset: 0;
+        width: 100%;
+        height: 100%;
+        max-width: none;
+        max-height: none;
+        margin: 0;
+        padding: 0;
+        border: 0;
         display: flex;
         flex-direction: column;
     }
+    #print-preview::backdrop { background: transparent; }
     .print-toolbar {
         overflow: auto;
         max-height: 50dvh;

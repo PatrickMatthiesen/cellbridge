@@ -157,16 +157,17 @@ test('text layout edits direct insets, anchor and wrap separately and preserves 
     assert.deepEqual(['left', 'top', 'right', 'bottom'].map(key => get('#text-inset-' + key).value), ['6', '4', '5', '2']);
     change('#text-inset-left', '10.5');
     await setImmediate();
-    assert.equal(document.activeElement, field());
+    assert.equal(get('#text-tools').hidden, false);
     assert.deepEqual([field().selectionStart, field().selectionEnd, field().selectionDirection], [1, 4, 'backward']);
     assert.equal(get('#canvas .shape-text').style.inset, '5cqw 7cqw 3cqw 13.5cqw');
-    tools();
     change('#text-anchor', 'dist');
     await setImmediate();
-    tools();
     assert.equal(get('#text-wrap').getAttribute('aria-pressed'), 'true');
     get('#text-wrap').click();
     await setImmediate();
+    field().focus();
+    assert.equal(document.activeElement, field());
+    assert.deepEqual([field().selectionStart, field().selectionEnd, field().selectionDirection], [1, 4, 'backward']);
     assert.equal(field().wrap, 'off');
     assert.deepEqual(requests.map(request => request.edit), [{ left: 10.5 }, { anchor: 'dist' }, { wrap: false }]
         .map(textBox => ({ slide: 0, shape: 8, kind: 'textBox', textBox })));
@@ -191,7 +192,6 @@ test('paragraph spacing and justification render in both views and use text hist
     assert.equal(field().parentElement.style.letterSpacing, 'normal');
     get('#redo').click();
     for (const align of ['just', 'justLow', 'dist', 'thaiDist']) {
-        tools();
         const button = get('[data-align="' + align + '"]');
         button.click();
         assert.equal(button.getAttribute('aria-pressed'), 'true');
@@ -225,6 +225,9 @@ test('mixed spacing can be cancelled or set to the first run value without chang
     key(input, 'Escape');
     assert.equal(get('#save-status').textContent, 'Saved');
     assert.equal(input.value, '');
+    assert.equal(get('#text-tools').hidden, false);
+    key(input, 'Escape');
+    assert.equal(get('#text-tools').hidden, true);
     tools();
     change('#character-spacing', '1.55');
     get('#save').click();

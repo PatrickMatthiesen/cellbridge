@@ -26,8 +26,13 @@ export function createChartEditor({ runEdit }) {
     }
 
     function openChartPanel() {
+        const title = drafts.chartView?.shape?.chart?.title || 'Chart data';
         window.CellBridgePanel.open(chartDialog, drafts.chartView.trigger ?? canvas, {
-            side: 'right', keepOpen: () => drafts.chart?.saving || chartDraftDirty(),
+            docked: true,
+            id: 'slides-chart-data',
+            title,
+            side: 'right',
+            keepOpen: () => drafts.chart?.saving || chartDraftDirty(),
         });
     }
 

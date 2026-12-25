@@ -42,11 +42,11 @@ button:enabled:hover, select:enabled:hover { background: var(--hover); }
 :is(a, button, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 svg:where(:not(.chart-graphic)) {
     flex: none;
-    width: 18px;
-    height: 18px;
+    width: 16px;
+    height: 16px;
     fill: none;
     stroke: currentColor;
-    stroke-width: 1.8;
+    stroke-width: 1.5;
     stroke-linecap: round;
     stroke-linejoin: round;
 }
@@ -67,23 +67,9 @@ svg:where(:not(.chart-graphic)) {
     .editor-toolbar #new-slide > .editor-label { display: none; }
     .editor-toolbar #new-slide { width: var(--editor-control-size); padding-inline: 0; }
 }
-@media (max-width: 440px) {
-    .masthead .editor-heading { flex-basis: calc(100% - 144px); }
-    body .masthead :is(#present, #presenter-view) > span { display: inline; }
-    .masthead #download-copy { margin-inline-start: auto; }
-}
-@media (max-width: 600px) {
-    .masthead:has(> .editor-presence:not([hidden])) {
-        flex-wrap: wrap;
-    }
-    .masthead:has(> .editor-presence:not([hidden])) > .editor-heading {
-        flex-basis: calc(100% - 250px);
-    }
-    .masthead:has(> .editor-presence:not([hidden])) #download-copy { margin-inline-start: auto; }
-    body .masthead:has(> .editor-presence:not([hidden])) :is(#present, #presenter-view) > span { display: inline; }
-}
-@media (max-width: 480px) {
-    .masthead:has(> .editor-presence:not([hidden])) > .editor-heading { flex-basis: calc(100% - 198px); }
+@media (max-width: 520px) {
+    body .masthead #present > span { display: none; }
+    body .masthead #present { width: 34px; padding-inline: 0; }
 }
 #slide-theme-gallery .editor-menu-preview {
     aspect-ratio: 6 / 1;
@@ -166,14 +152,15 @@ svg:where(:not(.chart-graphic)) {
 .point-size { gap: 2px; padding-inline: 4px 6px; }
 .point-size:has(input:enabled):is(:hover, :focus-within) { background: var(--hover); border-color: var(--line); }
 .point-size input {
-    width: 6.4ch;
-    padding: 0 0 0 3px;
+    width: 3.8ch;
+    padding: 0 2px 0 2px;
     border: 0;
     outline: none;
     appearance: textfield;
     color: inherit;
     background: transparent;
     font: inherit;
+    text-align: right;
     font-variant-numeric: tabular-nums;
 }
 .point-size input::-webkit-inner-spin-button { appearance: none; }
@@ -219,6 +206,47 @@ svg:where(:not(.chart-graphic)) {
     stroke-width: 3px;
 }
 [data-slide-paint][data-empty] .paint-sample { stroke-dasharray: 2 2; }
+#slide-text-align-menu .editor-menu-item {
+    justify-content: center;
+    padding: 6px;
+}
+#slide-text-align-menu .editor-menu-text { display: none; }
+#slide-text-align-menu .editor-menu-check { display: none; }
+#slide-text-align-menu .editor-menu-item[aria-checked="true"] {
+    background: var(--selected);
+    color: var(--accent);
+}
+#slide-paint-tools[data-editor-sidepanel] > #slide-paint-label,
+#slide-paint-tools[data-editor-sidepanel] > #slide-paint-close {
+    display: none;
+}
+#slide-paint-tools[data-editor-sidepanel][open] {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    padding: 0;
+    width: var(--editor-sidepanel-width);
+}
+#slide-paint-tools[data-editor-sidepanel] .editor-side-panel-content {
+    gap: 8px;
+}
+#slide-paint-tools[data-editor-sidepanel] .editor-color-palette {
+    width: 100%;
+    max-width: 100%;
+    padding: 0;
+    border: 0;
+    box-shadow: none;
+}
+#slide-paint-tools[data-editor-sidepanel] .editor-color-swatches {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    gap: 4px;
+}
+#slide-paint-tools[data-editor-sidepanel] .editor-color-swatch {
+    width: 100%;
+    height: auto;
+    aspect-ratio: 1;
+}
 #slide-paint-tools[data-editor-panel], #line-style-dialog[data-editor-panel] { padding: 10px 12px 12px; }
 :is(#slide-paint-tools, #line-style-dialog) h2 { font-size: 13px; }
 :is(#slide-paint-tools, #line-style-dialog) :is(button, input, select) { border-radius: var(--editor-control-radius); }
@@ -500,6 +528,23 @@ body:has(#canvas.transforming) #picture-tools { visibility: hidden; }
     font: inherit;
     color: inherit;
     outline-color: var(--accent);
+}
+#editor-side-panel #picture-tools {
+    position: static;
+    display: grid;
+    gap: 10px;
+    width: 100%;
+    max-width: none;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+}
+#editor-side-panel #picture-alt-text {
+    width: 100%;
+    min-height: 92px;
+    margin-bottom: 0;
 }
 #picture-status:not(:empty) { max-width: 276px; padding: 3px 6px; color: var(--muted); font-size: 12px; }
 .object-frame:has(.picture-crop) { border: 0; outline: none; }
@@ -908,8 +953,8 @@ button.object-handle[data-handle="rotate"] { left: 50%; border-radius: 50%; }
 #table-tools {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    gap: 6px;
-    inline-size: min(374px, calc(100vw - 16px));
+    gap: 8px;
+    inline-size: 100%;
 }
 .table-tools-header {
     display: flex;
@@ -954,7 +999,7 @@ button.object-handle[data-handle="rotate"] { left: 50%; border-radius: 50%; }
 #text-tools {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    inline-size: min(332px, calc(100vw - 16px));
+    inline-size: 100%;
     gap: 10px;
 }
 .text-options {
@@ -1007,8 +1052,9 @@ dialog.slide-dialog[data-editor-panel] { width: min(330px, calc(100vw - 24px)); 
 #slide-link-open { display: inline-flex; align-items: center; color: #155eb3; }
 #slide-link-actions button { color: #98211b; }
 
-#line-style, #add-shape-text { color: var(--accent); background: var(--selected); }
+#line-style[aria-expanded="true"], #add-shape-text { color: var(--accent); background: var(--selected); }
 #line-style-dialog[data-editor-panel] { width: 300px; }
+dialog.slide-dialog[data-editor-sidepanel] { width: var(--editor-sidepanel-width); }
 #line-style-dialog .dimension-fields:first-of-type { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
 #line-style-sample {
     width: 100%;
@@ -1094,7 +1140,7 @@ dialog.slide-dialog[data-editor-panel] { width: min(330px, calc(100vw - 24px)); 
 }
 
 /* Presentation mode also works when the host disables the Fullscreen API. */
-.presenting :is(.masthead, .editor-skip, .editor-sync-status, .editor-recovery-action,
+.presenting :is(.masthead, .editor-menubar, .editor-skip, .editor-sync-status, .editor-recovery-action,
     #notice, #unsupported, #thumbnails, .editor-toolbar, .selection-summary, .editor-zoom, #notes-pane, #notes-toggle,
     .slide-dialog) {
     display: none !important;

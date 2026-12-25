@@ -3425,7 +3425,7 @@ test('Slides hyperlinks save pending text first, retain the text selection and s
     field.setSelectionRange(1, 5, 'backward');
     assert.ok(slideCommands(document).suggested.includes(button));
     assert.equal(key(field, 'k', { ctrlKey: true }), false);
-    assert.ok(dialog.open && dialog.hasAttribute('data-editor-panel'));
+    assert.ok(dialog.open && dialog.hasAttribute('data-editor-modal'));
     assert.equal(document.activeElement, byId('slide-link-url'));
     assert.match(dialog.textContent, /whole object/);
     assert.ok(byId('slide-link-actions').hidden);
@@ -3678,10 +3678,11 @@ test('Slides leaves navigation keys available to toolbar controls and presentati
     const { byId, key } = editor;
     const canvas = byId('canvas');
     const toolbar = editor.document.querySelector('.editor-toolbar[data-editor="slides"]');
-    assert.equal(byId('table-tools').parentElement, toolbar);
+    assert.equal(byId('table-tools').classList.contains('editor-inspector-content'), true);
+    assert.equal(toolbar.contains(byId('table-tools')), false);
     const [, second] = selectTwoObjects(editor);
-    assert.equal(key(byId('duplicate-slide'), 'ArrowRight'), true);
-    assert.equal(key(byId('duplicate-slide'), 'End'), true);
+    assert.equal(key(byId('new-slide'), 'ArrowRight'), true);
+    assert.equal(key(byId('new-slide'), 'End'), true);
     assert.equal(canvas.getAttribute('aria-label'), 'Slide 1');
     assert.ok(second.hasAttribute('data-selected'));
 
@@ -3700,7 +3701,7 @@ test('Slides keeps permanent toolbar controls in place and disables inapplicable
     const editor = await openEditor(t, [revision('v1'), withTextBox, withRect]);
     const { byId, document, fields } = editor;
 
-    for (const id of ['bold', 'object-actions', 'align-objects', 'table-tools-button']) {
+    for (const id of ['bold', 'object-actions', 'align-objects', 'line-style']) {
         assert.equal(byId(id).closest('[hidden]'), null);
         assert.equal(byId(id).disabled, true);
     }
@@ -3904,7 +3905,8 @@ test('Slides respects separate line permissions and rejects collapsing the final
     const { byId, document, key, requests } = await openEditor(t, [data, copy]);
     const line = byId('canvas').querySelector('.shape-line');
     line.focus();
-    assert.equal(byId('line-style').hidden, true);
+    assert.equal(byId('line-style').hidden, false);
+    assert.equal(byId('line-style').disabled, true);
     assert.equal(document.querySelector('[data-slide-paint="shapeOutline"]').disabled, true);
     assert.ok(line.querySelector('.line-hit'));
     slideCommands(document).command('object-bounds').run();

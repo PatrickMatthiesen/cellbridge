@@ -310,6 +310,10 @@
         let draft;
 
         function place() {
+            if (window.CellBridgeSidePanel?.isOpen('sheets-functions')) {
+                panel.style.left = panel.style.top = panel.style.maxWidth = panel.style.maxHeight = '';
+                return;
+            }
             const rect = button.getBoundingClientRect();
             const bar = button.parentElement.getBoundingClientRect();
             const viewport = window.visualViewport;
@@ -381,9 +385,12 @@
             if (panel.hidden) return;
             panel.hidden = true;
             button.setAttribute('aria-expanded', 'false');
+            if (window.CellBridgeSidePanel?.isOpen('sheets-functions')) {
+                window.CellBridgeSidePanel.close({ restoreFocus: false });
+            }
             const destination = returnTo;
             target = draft = returnTo = undefined;
-            if (restore) destination.focus({ preventScroll: true });
+            if (restore && destination?.isConnected) destination.focus({ preventScroll: true });
             position();
         }
 
@@ -392,7 +399,19 @@
             target = functionTarget();
             if (!target) return;
             returnTo = target.input ?? (document.activeElement === document.body ? button : document.activeElement);
-            panel.hidden = false;
+            if (window.CellBridgeSidePanel) {
+                window.CellBridgeSidePanel.open({
+                    id: 'sheets-functions',
+                    title: 'Formula help',
+                    content: panel,
+                    focus: false,
+                    onClose: () => {
+                        if (!panel.hidden) closePanel(false);
+                    },
+                });
+            } else {
+                panel.hidden = false;
+            }
             button.setAttribute('aria-expanded', 'true');
             position();
             const tokens = target.formula ? tokenize(target.value) : [];
@@ -436,6 +455,7 @@
         });
         for (const event of ['pointerdown', 'focusin']) {
             document.addEventListener(event, e => {
+                if (window.CellBridgeSidePanel?.isOpen('sheets-functions')) return;
                 if (!panel.hidden && !panel.contains(e.target) && !button.contains(e.target)) {
                     closePanel(e.type === 'pointerdown' && Boolean(target.input) && panel.contains(document.activeElement));
                 }
@@ -444,10 +464,11 @@
         document.addEventListener('keydown', event => {
             if (panel.hidden || event.isComposing) return;
             if (event.key === 'Escape') {
+                if (window.CellBridgeSidePanel?.isOpen('sheets-functions') && !panel.contains(event.target)) return;
                 event.preventDefault();
                 event.stopPropagation();
                 closePanel(true);
-            } else if (!panel.contains(event.target) && event.target !== button) closePanel();
+            } else if (!window.CellBridgeSidePanel?.isOpen('sheets-functions') && !panel.contains(event.target) && event.target !== button) closePanel();
         }, true);
         window.visualViewport?.addEventListener('resize', position);
         window.visualViewport?.addEventListener('scroll', position);

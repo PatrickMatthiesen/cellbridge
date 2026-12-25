@@ -13,7 +13,7 @@ import {
 } from './page-fields.js';
 import { objectChanged, objectValues } from './values.js';
 
-export function openPageSetup(anchor = pageSetup.button, focusField) {
+export function openPageSetup(anchor = pageSetup.button, focusField, presetColumns) {
     if (!editing.canEdit || writeBlocked() || drafts.object || paragraphDialog.open || view.composing || !pageSetupAvailable()) return;
     const page = model.revision.layout.page;
     for (const field of pageFields) pageInputs[field].value = page[field];
@@ -26,6 +26,10 @@ export function openPageSetup(anchor = pageSetup.button, focusField) {
     pageSetup.fields.toggleAttribute('data-stories-only', storiesOnly);
     updatePageFields();
     drafts.object = { kind: 'pageSetup', trigger: pageSetup.button, initial: objectValues('pageSetup') };
+    if (presetColumns != null && !pageOptions.columns.disabled) {
+        pageOptions.columns.value = String(presetColumns);
+        updatePageFields();
+    }
     objects.pictureFields.hidden = authoring.tableFields.hidden = authoring.palette.hidden = authoring.uploadFields.hidden = true;
     objects.title.textContent = storiesOnly ? 'Header and footer' : 'Page setup';
     objects.error.textContent = objects.status.textContent = '';

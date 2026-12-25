@@ -112,7 +112,7 @@ internal static partial class Scenarios
         await Expect(slides.First).ToHaveAttributeAsync("aria-current", "true");
         await Expect(slides.First).ToHaveAccessibleNameAsync($"Slide 1 {GroupedSlidesSection}");
         await Expect(cell).ToHaveTextAsync(OriginalGroupedCell);
-        await SaveAsync(page, () => duplicateSlide.ClickAsync());
+        await SaveAsync(page, () => ChooseMenubarActionAsync(page, "Slide", "Duplicate slide"));
         await page.SetViewportSizeAsync(viewport.Width, viewport.Height);
         await Expect(slides).ToHaveCountAsync(3);
 
@@ -120,7 +120,9 @@ internal static partial class Scenarios
         await Expect(cell).ToHaveTextAsync(OriginalGroupedCell);
         await CheckGroupedHeadingMenuAsync(page);
         await cell.ClickAsync();
-        var tablePanel = await OpenToolPanelAsync(page, page.Locator("#table-tools-button"));
+        await ChooseMenubarActionAsync(page, "Format", "Table properties…");
+        var tablePanel = page.Locator("#table-tools");
+        await Expect(tablePanel).ToBeVisibleAsync();
         await tablePanel.Locator("#table-edit-cell").ClickAsync();
         var cellText = page.Locator("#canvas td #cell-text");
         await cellText.FillAsync(EditedGroupedCell);

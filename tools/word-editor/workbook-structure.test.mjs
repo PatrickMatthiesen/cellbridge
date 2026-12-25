@@ -54,9 +54,10 @@ async function openWorkbook(t, initial, ...responses) {
         if (!this.isConnected || this.closest('[hidden], [inert]')) return [];
         return [new window.DOMRect(0, 0, 32, 32)];
     };
-    // Routine structure commands must stay non-modal.
+    // Routine structure commands must stay non-modal; blocking gates (Rule 5) may use showModal.
     window.HTMLDialogElement.prototype.showModal = function () {
-        assert.ok(['editor-recovery', 'editor-command-panel'].includes(this.id), this.id);
+        assert.ok(['editor-recovery', 'editor-command-panel', 'sort-dialog', 'print-preview', 'structure-dialog'].includes(this.id), this.id);
+        if (this.id === 'structure-dialog') assert.ok(this.hasAttribute('data-editor-modal'));
         this.open = true;
     };
     window.HTMLDialogElement.prototype.close = function () {
@@ -110,14 +111,6 @@ async function openWorkbook(t, initial, ...responses) {
         clickCommand(kind) {
             const button = document.querySelector(`[data-structure-command="${kind}"]`);
             assert.ok(button, `Missing structure command button for ${kind}`);
-            const panel = button.closest('.editor-tool-panel');
-            if (panel?.hidden) {
-                const opener = document.querySelector(`button[data-tool-panel][aria-controls="${panel.id}"]`);
-                assert.ok(opener, `Missing panel opener for #${panel.id}`);
-                assert.equal(opener.disabled, false, `Panel opener #${opener.id} is disabled`);
-                opener.click();
-                assert.equal(panel.hidden, false);
-            }
             assert.equal(button.disabled, false, `Structure command ${kind} is disabled`);
             button.click();
         },
@@ -206,11 +199,8 @@ test('View saves a single freeze origin and restores panes through worksheet his
     assert.equal(element('freeze-panes').disabled, true);
     assert.equal(element('unfreeze-panes').disabled, true);
     workbook.select('B3:C4');
-    element('view-tools-button').click();
-    assert.equal(element('view-tools').hidden, false);
     element('freeze-panes').click();
     await setImmediate();
-    assert.equal(element('view-tools').hidden, true);
     assert.deepEqual(requests[1].body, { version: 'v1', edit: { kind: 'freezePanes', sheet: sheetName, range: 'B3' } });
     assert.equal(element('unfreeze-panes').disabled, false);
     assert.ok(element('cell-A2').matches('.frozen-row > .frozen-column'));
@@ -753,7 +743,7 @@ test('tab actions add, delete, undo and redo with the correct visible worksheet 
     const deleteItem = () => document.querySelector('[role=menuitem][aria-label="Delete worksheet"]');
     deleteItem().click();
     assert.equal(workbook.dialog.open, true);
-    assert.ok(workbook.dialog.hasAttribute('data-editor-panel'));
+    assert.ok(workbook.dialog.hasAttribute('data-editor-modal'));
     assert.equal(element('structure-selection').textContent, 'Sheet1');
     assert.match(element('structure-help').textContent, /all its contents/);
     assert.equal(document.activeElement, element('structure-cancel'));
@@ -949,7 +939,7 @@ for (const [permission, modify] of [
         assert.equal(workbook.element('table-tools-button').disabled, true);
         assert.equal(workbook.element('chart-tools-button').disabled, true);
         workbook.element('structure').click();
-        assert.equal(workbook.element('row-column-tools').hidden, true);
+        assert.ok(workbook.element('row-column-tools').closest('[hidden]'));
         const shortcuts = [...workbook.document.querySelectorAll('[data-structure-command]')];
         assert.ok(shortcuts.every(button => button.disabled));
         assert.equal(workbook.element('extend').disabled, false);
@@ -1516,27 +1506,23 @@ function workbookCommands({ document, window }) {
     return { ...detail, find: label => detail.items.find(item => item.label === label) };
 }
 
-test('toolbar panels focus the first applicable action and return to their trigger on Escape', async t => {
+test('command bridges reflect contextual availability across selections', async t => {
     const initial = view();
     Object.assign(initial.sheets[0].layout, { canEditDropdowns: true, canEditValidations: true });
     const workbook = await openWorkbook(t, initial);
-    const { document, element, key } = workbook;
+    const { element } = workbook;
     for (const [range, tool, first] of [
         ['A1', 'table', 'createTable'], ['B2', 'table', 'renameTable'],
         ['A1', 'chart', null], ['B2:C4', 'chart', 'addChart'],
         ['D1', 'validation', 'setDropdown'], ['D2', 'rule', 'addRule'],
     ]) {
         workbook.select(range);
-        const trigger = element(tool + '-tools-button');
         const panel = element(tool + '-tools');
-        trigger.focus();
-        assert.equal(key('ArrowDown', {}, trigger), true);
-        assert.equal(panel.hidden, false);
-        assert.equal(document.activeElement, first ? panel.querySelector(`[data-structure-command="${first}"]`) : panel);
-        if (!first) assert.match(panel.querySelector('.selection-hint').textContent, /header row/);
-        assert.equal(key('Escape', {}, document.activeElement), true);
-        assert.equal(panel.hidden, true);
-        assert.equal(document.activeElement, trigger);
+        if (first) {
+            assert.equal(panel.querySelector(`[data-structure-command="${first}"]`).disabled, false, range + ' ' + first);
+        } else {
+            assert.equal(panel.querySelector('[data-structure-command="addChart"]').disabled, true);
+        }
         assert.equal(element('address').value, range);
     }
 });
@@ -1940,7 +1926,7 @@ test('web links use explicit actions and server history while linked cell conten
     const { document, dialog, grid, element, requests } = workbook;
     assert.equal(workbook.key('k', { ctrlKey: true }), true);
     assert.equal(document.activeElement, element('hyperlink-url'));
-    assert.ok(dialog.hasAttribute('data-editor-panel'));
+    assert.ok(dialog.hasAttribute('data-editor-modal'));
     assert.equal(element('structure-apply').disabled, true);
     workbook.input('name', webAddress);
     assert.equal(element('open-hyperlink').hasAttribute('href'), false);
@@ -2734,13 +2720,13 @@ test('table actions are searchable and send one cell for a selected table range'
     workbook.select('C3');
     workbook.key('q', { altKey: true });
     assert.equal(document.activeElement, input);
-    assert.match(search('replace calculated column').textContent, /Replace calculated column with valuesTable tools/);
-    assert.match(search('banded rows').textContent, /Hide banded rowsTable tools/);
+    assert.match(search('replace calculated column').textContent, /Replace calculated column with values/);
+    assert.match(search('banded rows').textContent, /Hide banded rows/);
     workbook.key('Escape', {}, input);
     workbook.select('B2:C4');
     workbook.key('q', { altKey: true });
     assert.match(search('replace calculated column').textContent, /Select one data cell/);
-    assert.match(search('rename table').textContent, /Rename tableTable tools/);
+    assert.match(search('rename table').textContent, /Rename table/);
     workbook.key('Enter', {}, input);
     assert.equal(document.activeElement, element('structureRenameTableName'));
     workbook.input('name', 'UpdatedTable');
@@ -2843,7 +2829,6 @@ test('table header menu edits in place and undo restores the native column', asy
     assert.equal(tableButton.hidden, false);
     assert.equal(tableButton.disabled, false);
     assert.deepEqual(enabledCommands(), ['createTable']);
-    assert.equal(tableTools.hidden, true);
     workbook.select('B3');
     assert.equal(tableButton.disabled, false);
     const tableCommands = ['renameTable', 'resizeTable', 'styleTable', 'toggleTableBandedRows'];
@@ -2854,8 +2839,6 @@ test('table header menu edits in place and undo restores the native column', asy
     assert.equal(workbook.element('value').readOnly, false);
     assert.equal(workbook.element('cell-B2').hasAttribute('aria-readonly'), false);
     assert.deepEqual(enabledCommands(), [...tableCommands, 'renameTableHeader', 'toggleTableTotals', 'deleteTable']);
-    tableButton.click();
-    assert.equal(tableTools.hidden, false);
     workbook.element('rename-table-header').click();
     assert.equal(workbook.dialog.open, false);
     const editor = workbook.element('cell-editor');
@@ -3030,7 +3013,7 @@ test('toolbar focus preserves a formula draft and the current worksheet selectio
     const editor = workbook.element('cell-editor');
     editor.value = '=SUM(A1';
     editor.dispatchEvent(new workbook.window.InputEvent('input', { inputType: 'insertText' }));
-    workbook.element('help').focus();
+    workbook.element('bold').focus();
     assert.equal(editor.hidden, false);
     assert.equal(editor.value, '=SUM(A1');
     assert.equal(workbook.element('cell-D2').textContent, '');
@@ -3269,14 +3252,11 @@ test('a reported peer revision cancels a chart drag before the refreshed workboo
     assert.equal(workbook.document.querySelector('.chart-move').disabled, false);
 });
 
-test('structure panels follow their trigger, yield focus outside and guard changed selections', async t => {
+test('structure panels open, yield focus outside and guard changed selections', async t => {
     const page = await openWorkbook(t, view(), view(2));
     const { element, document, dialog, grid } = page;
-    element('structure').getBoundingClientRect = () => new page.window.DOMRect(80, 20, 32, 32);
     page.open('rowHeight');
-    assert.ok(dialog.hasAttribute('data-editor-panel'));
-    assert.equal(dialog.style.left, '80px');
-    assert.equal(dialog.style.top, '57px');
+    assert.ok(dialog.hasAttribute('data-editor-panel') || dialog.hasAttribute('data-editor-sidepanel'));
     element('address').focus();
     assert.equal(dialog.open, false);
     assert.equal(document.activeElement, element('address'));
@@ -3323,16 +3303,15 @@ test('context panels anchor beside the clicked cell and dirty fields survive out
     assert.equal(element('cell-D2').textContent, 'Edited');
 });
 
-test('sort panel dismisses cleanly and never applies a changed selection', async t => {
+test('sort modal dismisses cleanly and never applies a changed selection', async t => {
     const page = await openWorkbook(t, scores());
-    const { element, document } = page;
+    const { element, document, window } = page;
     page.select('B2:B3');
     element('sort-ascending').click();
     const dialog = element('sort-dialog');
-    assert.ok(dialog.hasAttribute('data-editor-panel'));
-    element('address').focus();
+    assert.ok(dialog.hasAttribute('data-editor-modal'));
+    dialog.dispatchEvent(new window.MouseEvent('click', { bubbles: true, clientX: -10, clientY: -10 }));
     assert.equal(dialog.open, false);
-    assert.equal(document.activeElement, element('address'));
     element('sort-ascending').click();
     dialog.querySelector('[value="selection"]').click();
     page.select('A2:A3');
@@ -3340,7 +3319,7 @@ test('sort panel dismisses cleanly and never applies a changed selection', async
     assert.equal(element('sort-apply').disabled, true);
     element('sort-form').requestSubmit(element('sort-apply'));
     assert.equal(element('cell-B2').textContent, '20');
-    page.key('Escape');
+    page.key('Escape', {}, element('sort-cancel'));
     assert.equal(dialog.open, false);
     assert.equal(element('address').value, 'A2:A3');
 });

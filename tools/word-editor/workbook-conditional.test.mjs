@@ -104,8 +104,7 @@ test('the palette opens rules at the toolbar, selects the active cell and preser
     const search = document.querySelector('.editor-command-input');
     input(search, 'Manage conditional formatting rules');
     key(search, 'Enter');
-    assert.ok(panel.open && panel.hasAttribute('data-editor-panel'));
-    assert.equal(panel.style.top, '87px');
+    assert.ok(panel.open && (panel.hasAttribute('data-editor-sidepanel') || panel.hasAttribute('data-editor-panel')));
     assert.equal(document.activeElement, list);
     assert.deepEqual([...list.options].map(option => option.value), ['1', '2', '3', '4', '5', '6', '7']);
     assert.equal(list.value, '7');

@@ -167,12 +167,10 @@ test('worksheet AutoFilter commands save only ranges and restore arrows and sele
         layout: empty, responses: [added, replaced, empty, replaced, empty],
     });
     async function apply(id, kind, range) {
-        get('view-tools-button').click();
         assert.equal(get(id).disabled, false);
         assert.ok(get(id).textContent.includes(range));
         get(id).click();
         await setImmediate();
-        assert.equal(get('view-tools').hidden, true);
         assert.equal(document.activeElement, grid);
         assert.deepEqual(requests.at(-1).body.edit, { kind, sheet: 'Plan', range });
     }

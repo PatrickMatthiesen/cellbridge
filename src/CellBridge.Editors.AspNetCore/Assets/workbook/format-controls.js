@@ -94,6 +94,23 @@ export function updateFormatControls(resetBorder = false) {
     }
 
     formatToolsButton.disabled = disabled;
+    const percentButton = element('percent-format');
+    if (percentButton) {
+        percentButton.disabled = disabled || unsupportedCode;
+        percentButton.setAttribute('aria-pressed', String(selection.numberFormat === 'percent'));
+    }
+    const bordersButton = element('borders-button');
+    if (bordersButton) bordersButton.disabled = disabled;
+    const alignHButton = element('align-h-button');
+    if (alignHButton) {
+        alignHButton.disabled = disabled;
+        alignHButton.title = 'Horizontal alignment: ' + alignments.horizontal.selectedOptions[0]?.label;
+    }
+    const alignVButton = element('align-v-button');
+    if (alignVButton) {
+        alignVButton.disabled = disabled;
+        alignVButton.title = 'Vertical alignment: ' + alignments.vertical.selectedOptions[0]?.label;
+    }
     for (const [property, button] of Object.entries(formatToggles)) {
         button.disabled = disabled;
         button.setAttribute('aria-pressed', selection[property] === mixedFormat ? 'mixed' : selection[property]);

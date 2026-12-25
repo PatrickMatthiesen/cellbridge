@@ -353,16 +353,18 @@ import { createPresence } from './editor-presence.js';
         dialog.style.top = `${y}px`;
     }
 
-    function openPanel(dialog, anchor, { side = 'bottom', keepOpen, avoid } = {}) {
+    function openPanel(dialog, anchor, { side = 'bottom', keepOpen, avoid, docked = false, modal = false, id, title } = {}) {
         panels.get(dialog)?.dispose();
+        const useSidePanel = Boolean(!modal && docked && window.CellBridgeSidePanel);
         const listeners = new AbortController();
         const { signal } = listeners;
-        const observer = window.ResizeObserver && new ResizeObserver(position);
+        const observer = !useSidePanel && !modal && window.ResizeObserver ? new ResizeObserver(position) : undefined;
         const { left, top, maxWidth, maxHeight } = dialog.style;
         const state = { dispose, redirected: false };
         panels.set(dialog, state);
 
         function position(event) {
+            if (useSidePanel || modal) return;
             if (event?.type === 'scroll' && event.composedPath().includes(dialog)) return;
             if (dialog.open && !signal.aborted) positionPanel(dialog, anchor, side, avoid);
         }
@@ -372,8 +374,11 @@ import { createPresence } from './editor-presence.js';
             listeners.abort();
             observer?.disconnect?.();
             dialog.removeAttribute('data-editor-panel');
-            Object.assign(dialog.style, { left, top, maxWidth, maxHeight });
-            if (!dialog.style.length) dialog.removeAttribute('style');
+            dialog.removeAttribute('data-editor-modal');
+            if (!useSidePanel) {
+                Object.assign(dialog.style, { left, top, maxWidth, maxHeight });
+                if (!dialog.style.length) dialog.removeAttribute('style');
+            }
             // Later close listeners still need to know whether focus moved outside.
             if (state.redirected) window.setTimeout(() => {
                 if (panels.get(dialog) === state) panels.delete(dialog);
@@ -384,13 +389,14 @@ import { createPresence } from './editor-presence.js';
         function dismiss(event) {
             const escape = event.type === 'keydown';
             if (escape && (event.key !== 'Escape' || event.defaultPrevented || event.isComposing)) return;
+            if ((useSidePanel || modal) && escape && !dialog.contains(event.target)) return;
             if (!dialog.open) {
                 // Native close is queued. A user can already have moved to another
                 // field by the time the editor tries to restore its original focus.
                 if (event.type === 'focusin' && !dialog.contains(event.target)) state.redirected = true;
                 return;
             }
-            if (document.querySelector('dialog[open]:not([data-editor-panel])')) return;
+            if (!modal && document.querySelector('dialog[open]:not([data-editor-panel]):not([data-editor-sidepanel])')) return;
             if (!escape && (event.composedPath().includes(dialog) || keepOpen?.())) return;
             if (escape) event.preventDefault();
             state.redirected = !escape;
@@ -400,30 +406,55 @@ import { createPresence } from './editor-presence.js';
             else state.redirected = false;
         }
 
-        // Setting open directly leaves selection and focus in place until the editor focuses its field.
-        dialog.dataset.editorPanel = '';
-        dialog.open = true;
         dialog.close ??= function (value) {
             if (!this.open) return;
             if (value !== undefined) this.returnValue = value;
             this.open = false;
             this.dispatchEvent(new Event('close'));
         };
+        if (modal) {
+            dialog.removeAttribute('data-editor-panel');
+            dialog.removeAttribute('data-editor-sidepanel');
+            dialog.dataset.editorModal = '';
+            if (dialog.showModal) dialog.showModal();
+            else dialog.open = true;
+            dialog.addEventListener('click', event => {
+                if (event.target !== dialog || keepOpen?.()) return;
+                const bounds = dialog.getBoundingClientRect();
+                if (event.clientX < bounds.left || event.clientX > bounds.right ||
+                    event.clientY < bounds.top || event.clientY > bounds.bottom) {
+                    const allowed = dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+                    if (allowed && dialog.open) dialog.close();
+                }
+            }, { signal });
+        } else if (useSidePanel) {
+            if (!window.CellBridgeSidePanel.dockDialog(dialog, { id, title, canClose: () => !keepOpen?.() })) {
+                dispose();
+                return false;
+            }
+            dialog.open = true;
+        } else {
+            // Setting open directly leaves selection and focus in place until the editor focuses its field.
+            dialog.dataset.editorPanel = '';
+            dialog.open = true;
+        }
         dialog.addEventListener('close', () => {
             if (dialog.open) return; // A queued close can arrive after reopening.
             dispose();
         }, { signal });
         document.addEventListener('keydown', dismiss, { signal });
-        for (const type of ['pointerdown', 'click', 'focusin']) {
-            document.addEventListener(type, dismiss, { capture: true, signal });
+        if (!useSidePanel && !modal) {
+            for (const type of ['pointerdown', 'click', 'focusin']) {
+                document.addEventListener(type, dismiss, { capture: true, signal });
+            }
+            window.addEventListener('scroll', position, { capture: true, passive: true, signal });
+            window.addEventListener('resize', position, { signal });
+            window.visualViewport?.addEventListener('resize', position, { signal });
+            window.visualViewport?.addEventListener('scroll', position, { signal });
+            observer?.observe(dialog);
+            if (anchor instanceof Element) observer?.observe(anchor);
+            position();
         }
-        window.addEventListener('scroll', position, { capture: true, passive: true, signal });
-        window.addEventListener('resize', position, { signal });
-        window.visualViewport?.addEventListener('resize', position, { signal });
-        window.visualViewport?.addEventListener('scroll', position, { signal });
-        observer?.observe(dialog);
-        if (anchor instanceof Element) observer?.observe(anchor);
-        position();
     }
 
     window.CellBridgePanel = {

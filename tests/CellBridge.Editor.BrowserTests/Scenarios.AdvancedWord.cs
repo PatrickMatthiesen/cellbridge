@@ -168,12 +168,12 @@ internal static partial class Scenarios
         await CheckNestedDividerAsync();
         await editor.GetByText(WordBelowTable, new() { Exact = true }).ClickAsync();
         await page.Keyboard.PressAsync("ControlOrMeta+End");
-        await ChooseMenuActionAsync(page, page.Locator("#word-note"), "Insert footnote");
+        await ChooseMenubarActionAsync(page, "Insert", "Footnote");
         await page.Locator("#word-note-text").FillAsync(WordFootnote);
         await SaveAsync(page, () => page.Locator("#word-note-apply").ClickAsync());
 
         // Replacing a different number of characters must move the native marker with the text.
-        await page.Locator("#find-toggle").ClickAsync();
+        await ChooseMenubarActionAsync(page, "Edit", "Find and replace…");
         await page.Locator("#find-regex").CheckAsync();
         await page.Locator("#find-match-case").CheckAsync();
         await page.Locator("#find-text").FillAsync("^(Notes) below");

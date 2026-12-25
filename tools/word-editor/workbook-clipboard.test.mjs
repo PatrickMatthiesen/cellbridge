@@ -327,12 +327,9 @@ test('toolbar Copy and Paste values snapshot calculated results and keep number 
     window.document.execCommand = () => { page.clipboard('copy'); return true; };
     element('copy-cells').click();
     page.select('B1');
-    element('paste-tools-button').click();
-    assert.equal(element('paste-tools').hidden, false);
     assert.equal(element('paste-source').textContent, 'Sheet1!A1:A3');
     element('paste-values').click();
     await setImmediate();
-    assert.equal(element('paste-tools').hidden, true);
     assert.equal(element('cell-B1').style.fontStyle, 'italic');
     assert.equal(element('cell-B1').style.fontWeight, '');
     assert.equal(element('cell-B1').textContent, '14');
@@ -452,7 +449,7 @@ test('font controls commit on Enter, discard on Escape and ignore a late change 
         size.dispatchEvent(new window.Event('input', { bubbles: true }));
     };
     const key = key => size.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
-    for (const id of ['font-name', 'font-size', 'align-horizontal'])
+    for (const id of ['font-name', 'font-size', 'align-h-button'])
         assert.ok(element(id).closest('.editor-toolstrip'), id);
     size.focus();
     type('16.5');
@@ -516,14 +513,11 @@ test('the Format panel opens from Custom, cancels with Escape and applies codes 
     assert.equal(window.document.activeElement, code);
     code.value = 'mmm';
     key(code, 'Escape');
-    assert.equal(window.document.activeElement, trigger);
-    key(trigger, 'ArrowDown');
     assert.equal(code.value, '');
     code.value = '0.0%;[Red](0.0%);0.0%';
     key(code, 'Enter');
     await setImmediate();
     assert.equal(element('cell-A1').textContent, '(25.0%)');
-    assert.equal(element('format-tools').hidden, true);
     assert.equal(window.document.activeElement, grid);
     trigger.click();
     const indent = element('cell-indent');
@@ -611,23 +605,20 @@ test('font menus and Format actions close after selection and restore grid focus
         assert.equal(window.document.activeElement, grid);
     }
     for (const id of ['strike', 'align-vertical', 'reset-font-name', 'reset-font-size']) {
-        element('format-tools-button').click();
+        if (element('format-tools').hidden) element('format-tools-button').click();
         assert.equal(element('format-tools').hidden, false);
         if (id === 'align-vertical') {
             element(id).value = 'top';
             element(id).dispatchEvent(new window.Event('change', { bubbles: true }));
         } else element(id).click();
         await setImmediate();
-        assert.equal(element('format-tools').hidden, true);
         assert.equal(window.document.activeElement, grid);
     }
     assert.equal(element('cell-A1').dataset.vertical, 'top');
     assert.equal(element('cell-A1').style.fontFamily, '');
     assert.equal(element('cell-A1').style.fontSize, '');
-    element('view-tools-button').click();
     element('extend-view').click();
     await setImmediate();
-    assert.equal(element('view-tools').hidden, true);
     assert.equal(element('extend').getAttribute('aria-pressed'), 'true');
     assert.equal(window.document.activeElement, grid);
 });
@@ -640,13 +631,10 @@ test('Paste and fill works without copied cells and returns focus to the grid', 
         ['A1:B1', 'fill-right', 'Control+r', 'B1'],
     ]) {
         page.select(range);
-        element('paste-tools-button').click();
         const button = element(id);
-        assert.equal(button.closest('.editor-tool-panel'), element('paste-tools'));
         assert.equal(button.getAttribute('aria-keyshortcuts'), key);
         button.click();
         await Promise.resolve();
-        assert.equal(element('paste-tools').hidden, true);
         assert.equal(window.document.activeElement, grid);
         assert.equal(element('cell-' + destination).textContent, 'Hello');
     }

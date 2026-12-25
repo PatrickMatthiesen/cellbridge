@@ -260,10 +260,16 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
 
     const masthead = document.querySelector('.masthead');
     function position() {
-        if (!panel.hidden && masthead) panel.style.top = masthead.getBoundingClientRect().bottom + 'px';
+        if (panel.hidden) return;
+        const toolbar = document.querySelector('.editor-toolbar[data-editor]');
+        const anchor = toolbar?.getClientRects().length ? toolbar : masthead;
+        if (anchor) panel.style.top = Math.round(anchor.getBoundingClientRect().bottom) + 'px';
     }
 
     function show() {
+        if (window.CellBridgeSidePanel && !window.CellBridgeSidePanel.claimSlot('versions', {
+            onClose: () => close(false),
+        })) return;
         panel.hidden = false;
         button.setAttribute('aria-expanded', 'true');
         position();
@@ -271,13 +277,16 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
         if (!restoring) load(0);
     }
 
-    function close() {
+    function close(restoreFocus = true) {
         reading?.abort();
         opening?.abort();
         reading = opening = null;
         panel.hidden = true;
         button.setAttribute('aria-expanded', 'false');
-        button.focus({ preventScroll: true });
+        window.CellBridgeSidePanel?.releaseSlot('versions');
+        if (restoreFocus && button.isConnected && !button.hidden && !button.closest('[hidden]')) {
+            button.focus({ preventScroll: true });
+        }
     }
 
     if (masthead && window.ResizeObserver) new ResizeObserver(position).observe(masthead);

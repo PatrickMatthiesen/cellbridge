@@ -72,9 +72,9 @@
         return button;
     }
 
-    // Both the floating picker and the slide paint panel use the same keyboard
-    // navigation, hex validation and recent colors, with one surface at a time.
-    function render(container, current, onChoose, id = 'editor-color', reset) {
+    // Floating pickers render single-choice swatches only (Rule 3); docked side
+    // panel editors opt into custom hex entry via { customHex: true }.
+    function render(container, current, onChoose, id = 'editor-color', reset, { customHex = true } = {}) {
         container.replaceChildren();
         const swatches = [];
         if (reset) {
@@ -114,46 +114,51 @@
         group('Standard colors', standard);
         if (recent.length) group('Recent colors', recent.map(color => ['Recent', color]));
 
-        const custom = document.createElement('div');
-        custom.className = 'editor-color-custom';
-        const label = document.createElement('label');
-        label.htmlFor = id + '-hex';
-        label.textContent = 'Hex';
-        const hex = document.createElement('input');
-        hex.id = label.htmlFor;
-        hex.type = 'text';
-        hex.autocomplete = 'off';
-        hex.spellcheck = false;
-        hex.placeholder = '#RRGGBB';
-        hex.value = current.toUpperCase();
-        hex.setAttribute('aria-label', 'Hex color');
-        const use = document.createElement('button');
-        use.type = 'button';
-        use.textContent = 'Use color';
-        const error = document.createElement('div');
-        error.id = id + '-error';
-        error.className = 'editor-color-error';
-        error.setAttribute('role', 'alert');
-        hex.setAttribute('aria-describedby', error.id);
-        custom.append(label, hex, use);
-        container.append(custom, error);
+        let hex;
+        let use;
+        let applyHex;
+        if (customHex) {
+            const custom = document.createElement('div');
+            custom.className = 'editor-color-custom';
+            const label = document.createElement('label');
+            label.htmlFor = id + '-hex';
+            label.textContent = 'Hex';
+            hex = document.createElement('input');
+            hex.id = label.htmlFor;
+            hex.type = 'text';
+            hex.autocomplete = 'off';
+            hex.spellcheck = false;
+            hex.placeholder = '#RRGGBB';
+            hex.value = current.toUpperCase();
+            hex.setAttribute('aria-label', 'Hex color');
+            use = document.createElement('button');
+            use.type = 'button';
+            use.textContent = 'Use color';
+            const error = document.createElement('div');
+            error.id = id + '-error';
+            error.className = 'editor-color-error';
+            error.setAttribute('role', 'alert');
+            hex.setAttribute('aria-describedby', error.id);
+            custom.append(label, hex, use);
+            container.append(custom, error);
 
-        function applyHex() {
-            const value = hex.value.trim().replace(/^#/, '').toLowerCase();
-            if (/^(?:[\da-f]{3}|[\da-f]{6})$/.test(value)) {
-                pick('#' + (value.length === 3 ? value.replace(/./g, '$&$&') : value));
-                return;
-            }
-            hex.setAttribute('aria-invalid', 'true');
-            error.textContent = 'Enter a color like #369 or #336699.';
-            if (container === palette) position();
-            hex.focus();
+            applyHex = () => {
+                const value = hex.value.trim().replace(/^#/, '').toLowerCase();
+                if (/^(?:[\da-f]{3}|[\da-f]{6})$/.test(value)) {
+                    pick('#' + (value.length === 3 ? value.replace(/./g, '$&$&') : value));
+                    return;
+                }
+                hex.setAttribute('aria-invalid', 'true');
+                error.textContent = 'Enter a color like #369 or #336699.';
+                if (container === palette) position();
+                hex.focus();
+            };
+            hex.addEventListener('input', () => {
+                error.textContent = '';
+                hex.removeAttribute('aria-invalid');
+            });
+            use.addEventListener('click', applyHex);
         }
-        hex.addEventListener('input', () => {
-            error.textContent = '';
-            hex.removeAttribute('aria-invalid');
-        });
-        use.addEventListener('click', applyHex);
         const first = swatches.find(button => button.getAttribute('aria-pressed') === 'true') ?? swatches[0];
         first.tabIndex = 0;
         container.onclick = event => {
@@ -162,7 +167,7 @@
         container.onkeydown = event => {
             if (event.isComposing || event.altKey || event.metaKey || event.ctrlKey) return;
             const index = swatches.indexOf(event.target);
-            if (event.key === 'Enter' && event.target === hex) {
+            if (hex && event.key === 'Enter' && event.target === hex) {
                 event.preventDefault();
                 applyHex();
             } else if (index >= 0) {
@@ -182,7 +187,6 @@
         };
         return { first, hex, use };
     }
-    window.CellBridgeColors = { render };
 
     function position(event) {
         if (!active || event?.composedPath().includes(palette)) return;
@@ -217,13 +221,13 @@
         });
         const origin = input.closest('.color-picker') && document.activeElement.closest('.ProseMirror, #canvas textarea, #grid');
         const mixed = input.closest('.color-picker[data-mixed], .color-tool[data-state]:not([data-state="color"])');
-        const controls = render(palette, mixed ? '' : input.value, choose, 'editor-color', resetButton(input));
+        const controls = render(palette, mixed ? '' : input.value, choose, 'editor-color', resetButton(input), { customHex: false });
         active = { input, origin, listeners, observer, ...controls };
         palette.setAttribute('aria-label', input.getAttribute('aria-label') || input.labels[0]?.textContent.trim() || 'Choose color');
         input.setAttribute('aria-controls', palette.id);
         input.setAttribute('aria-expanded', 'true');
         // Keep focus and pointer events inside the owning panel, outside its form.
-        input.closest('dialog, .editor-tool-panel, .editor-toolbar').append(palette);
+        (input.closest('dialog, .editor-toolbar, #editor-side-panel') ?? document.body).append(palette);
         palette.showPopover?.();
         position();
         palette.scrollTop = 0;
@@ -257,13 +261,18 @@
     palette.addEventListener('keydown', event => {
         event.stopPropagation();
         if (event.key !== 'Tab' || event.isComposing || event.altKey || event.metaKey || event.ctrlKey) return;
-        if (event.shiftKey ? event.target.matches('.editor-color-swatch, .editor-color-reset') : event.target === active.use) {
+        const leaving = event.shiftKey
+            ? event.target.matches('.editor-color-swatch, .editor-color-reset')
+            : (!active.use || event.target === active.use);
+        if (leaving) {
             if (event.shiftKey) event.preventDefault();
             close(true);
         }
     });
 
-    for (const input of document.querySelectorAll(':is(.color-picker, dialog, .editor-tool-panel) input[type="color"]')) {
+    function bindInput(input) {
+        if (input.dataset.colorBound) return;
+        input.dataset.colorBound = 'true';
         input.setAttribute('aria-haspopup', 'dialog');
         input.setAttribute('aria-expanded', 'false');
         input.addEventListener('mousedown', event => {
@@ -279,5 +288,57 @@
             event.stopPropagation();
             if (!event.repeat) open(input);
         });
+    }
+
+    function openInSidePanel(input, title) {
+        if (!input || !window.CellBridgeSidePanel || !available(input)) return false;
+        close();
+        const mixed = input.closest('.color-picker[data-mixed], .color-tool[data-state]:not([data-state="color"])');
+        const host = document.createElement('div');
+        host.className = 'editor-color-palette';
+        const action = input.dataset.colorReset && document.getElementById(input.dataset.colorReset);
+        let reset;
+        if (action) {
+            reset = document.createElement('button');
+            reset.type = 'button';
+            reset.className = 'editor-color-reset';
+            reset.textContent = action.textContent.trim();
+            reset.setAttribute('aria-pressed', String(!!input.closest('.color-tool[data-state="none"]')));
+            reset.setAttribute('aria-disabled', String(action.disabled));
+            reset.tabIndex = -1;
+            reset.addEventListener('click', () => {
+                if (action.disabled) return;
+                window.CellBridgeSidePanel.close({ restoreFocus: false });
+                if (available(input)) action.click();
+            });
+        }
+        const { hex } = render(host, mixed ? '' : input.value, color => {
+            if (!available(input)) return false;
+            input.value = color;
+            for (const type of ['input', 'change']) input.dispatchEvent(new Event(type, { bubbles: true }));
+            window.CellBridgeSidePanel.close({ restoreFocus: false });
+        }, 'sidepanel-color-' + (input.id || 'picker'), reset, { customHex: true });
+        const opened = window.CellBridgeSidePanel.open({
+            id: 'custom-color-' + (input.id || 'picker'),
+            title: title || input.getAttribute('aria-label') || 'Custom color',
+            content: host,
+            restoreFocus: () => input,
+            focus: false,
+        });
+        if (opened && hex) {
+            hex.focus({ preventScroll: true });
+            hex.select();
+        }
+        return opened;
+    }
+
+    window.CellBridgeColors = {
+        render,
+        openInSidePanel,
+        bind: root => root.querySelectorAll('input[type="color"]').forEach(bindInput),
+    };
+
+    for (const input of document.querySelectorAll(':is(.color-picker, dialog, .editor-inspector-content) input[type="color"]')) {
+        bindInput(input);
     }
 })();

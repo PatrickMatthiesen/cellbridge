@@ -1,0 +1,107 @@
+.editor-menubar {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 2px;
+    block-size: 26px;
+    min-block-size: 26px;
+    padding: 0 var(--editor-gutter, 16px);
+    background: #fff;
+    border-block-end: 1px solid #e4e8ee;
+    color: var(--editor-ink, #25344a);
+    font: 13px/1 "Segoe UI", system-ui, sans-serif;
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    scrollbar-width: none;
+    user-select: none;
+}
+
+.editor-menubar::-webkit-scrollbar { display: none; }
+
+.editor-menubar > [role="menuitem"] {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    block-size: 22px;
+    min-block-size: 0;
+    min-inline-size: 0;
+    padding: 0 7px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--editor-ink, #25344a);
+    font: 450 13px/1 "Segoe UI", system-ui, sans-serif;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.editor-menubar > [role="menuitem"]:first-child { margin-inline-start: -7px; }
+
+.editor-menubar > [role="menuitem"]:hover {
+    background: var(--editor-hover, #e9edf3);
+}
+
+.editor-menubar > [role="menuitem"][aria-expanded="true"] {
+    background: var(--editor-active, color-mix(in srgb, var(--editor-accent, #2058ae) 11%, white));
+    color: var(--editor-accent, #2058ae);
+}
+
+.editor-menubar > [role="menuitem"]:focus-visible {
+    outline: 2px solid var(--editor-accent, #2058ae);
+    outline-offset: -2px;
+}
+
+.presenting .editor-menubar,
+.focused .editor-menubar {
+    display: none;
+}
+
+@media (pointer: coarse), (max-width: 780px) {
+    .editor-menubar {
+        block-size: 42px;
+        min-block-size: 42px;
+        gap: 2px;
+        padding-inline: 8px;
+    }
+    .editor-menubar > [role="menuitem"] {
+        block-size: 40px;
+        min-block-size: 40px;
+        padding-inline: 10px;
+        font-size: 13px;
+    }
+    .editor-menubar > [role="menuitem"]:first-child { margin-inline-start: 0; }
+}
+
+@media (max-width: 520px) {
+    .editor-menubar {
+        gap: 0;
+        padding-inline: 4px;
+    }
+    .editor-menubar > [role="menuitem"] {
+        padding-inline: 7px;
+        font-size: 12px;
+    }
+}
+
+@media (max-height: 460px) and (pointer: fine) {
+    .editor-menubar {
+        block-size: 26px;
+        min-block-size: 26px;
+    }
+    .editor-menubar > [role="menuitem"] {
+        block-size: 22px;
+        min-block-size: 22px;
+    }
+}
+
+@media (forced-colors: active) {
+    .editor-menubar > [role="menuitem"][aria-expanded="true"] {
+        outline: 1px solid Highlight;
+        outline-offset: -1px;
+    }
+}
+
+@media print {
+    .editor-menubar { display: none; }
+}

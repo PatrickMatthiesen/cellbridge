@@ -1,7 +1,7 @@
 import { cellFormatReason } from './cell-range.js';
 import {
     addTextButton, alignments, boxControls, byId, colorInput, fontInput, formatReason, formatTools, lists, marks,
-    mixedHint, sizeInput, spacingInput, textToolsButton,
+    mixedHint, sizeInput, slideAlignButton, spacingInput, textToolsButton,
 } from './dom.js';
 import { sizeDraft } from './drafts.js';
 import { mayAuthor } from './guards.js';
@@ -88,6 +88,18 @@ export function updateFormatControls(resetSize = false) {
             !selection.paragraph.forceFormat.has(button.id);
         button.setAttribute('aria-pressed', mixed ? 'mixed' : button.dataset.align ? format?.align === button.dataset.align :
             Boolean(format?.[button.id]));
+    }
+    if (slideAlignButton) {
+        slideAlignButton.disabled = !format;
+        const alignPaths = {
+            left: 'M3 5h18M3 10h11M3 15h18M3 20h11',
+            center: 'M3 5h18M6.5 10h11M3 15h18M6.5 20h11',
+            right: 'M3 5h18m-11 5h11M3 15h18m-11 5h11',
+            just: 'M3 5h18M3 10h18M3 15h18M3 20h18',
+        };
+        const current = alignPaths[format?.align] ? format.align : 'left';
+        const path = slideAlignButton.querySelector('svg path');
+        if (path) path.setAttribute('d', alignPaths[current]);
     }
     updateTextTools();
 }

@@ -14,9 +14,31 @@ internal static partial class Scenarios
         await Expect(trigger).ToBeVisibleAsync();
         await Expect(trigger).ToBeEnabledAsync();
         await trigger.ClickAsync();
-        var item = page.GetByRole(AriaRole.Menu).GetByRole(AriaRole.Menuitem, new() { Name = actionName, Exact = true });
+        var item = page.GetByRole(AriaRole.Menu).GetByRole(AriaRole.Menuitem, new() { Name = actionName, Exact = true })
+            .Or(page.GetByRole(AriaRole.Menu).GetByRole(AriaRole.Menuitemcheckbox, new() { Name = actionName, Exact = true }));
         await Expect(item).ToBeVisibleAsync();
         await item.ClickAsync();
+    }
+
+    internal static async Task ChooseMenubarActionAsync(IPage page, string menuLabel, params string[] path)
+    {
+        var menubar = page.Locator(".editor-menubar[role='menubar']");
+        var trigger = menubar.GetByRole(AriaRole.Menuitem, new() { Name = menuLabel, Exact = true });
+        await Expect(trigger).ToBeVisibleAsync();
+        await trigger.ClickAsync();
+        for (var i = 0; i < path.Length; i++)
+        {
+            var menu = i == 0
+                ? page.Locator(".editor-menu:not(.editor-menu-submenu)").First
+                : page.Locator(".editor-menu-submenu").Last;
+            var item = menu.GetByRole(AriaRole.Menuitem, new() { Name = path[i], Exact = true })
+                .Or(menu.GetByRole(AriaRole.Menuitemcheckbox, new() { Name = path[i], Exact = true }));
+            await Expect(item).ToBeVisibleAsync();
+            if (i < path.Length - 1)
+                await item.ClickAsync();
+            else
+                await item.ClickAsync();
+        }
     }
 
     internal static async Task<ILocator> OpenToolPanelAsync(IPage page, ILocator trigger)

@@ -32,8 +32,9 @@
     flex: none;
     align-items: center;
     gap: 4px;
-    min-height: 46px;
-    padding: 4px var(--editor-gutter);
+    min-height: 44px;
+    block-size: 44px;
+    padding: 0 var(--editor-gutter);
     background: white;
 }
 .masthead .library-link {
@@ -44,9 +45,16 @@
     color: var(--muted);
     text-decoration: none;
 }
-.masthead .library-link:hover { color: var(--editor-accent); background: var(--hover); }
+.masthead .library-link:hover { color: var(--editor-accent); background: var(--editor-hover); }
 .masthead .library-link svg { width: 16px; height: 16px; }
-.masthead :is(#find, #find-toggle, #focus-mode, #print, #download-copy) { inline-size: 30px; padding-inline: 0; }
+.masthead :is(#find, #find-toggle, #focus-mode, #print, #download-copy, #version-history) {
+    inline-size: 30px;
+    padding-inline: 0;
+}
+.masthead #version-history[aria-expanded="true"] {
+    color: var(--editor-accent);
+    background: var(--editor-active);
+}
 .masthead #download-copy[aria-busy] { cursor: progress; opacity: .6; }
 .editor-file-status {
     flex: none;
@@ -78,14 +86,14 @@
 .editor-heading {
     display: grid;
     flex: 1;
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(0, 1fr);
     align-items: center;
     min-width: 0;
     column-gap: 8px;
-    margin-inline: 5px;
+    margin-inline: 4px;
 }
 .editor-heading .editor-file-icon {
-    grid-row: 1 / span 3;
+    grid-row: 1 / span 2;
     width: 22px;
     height: 22px;
     color: var(--editor-accent);
@@ -94,18 +102,18 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 15px;
-    line-height: 20px;
+    font-size: 14.5px;
+    line-height: 19px;
     font-weight: 600;
     letter-spacing: -.015em;
 }
 .save-status {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     color: var(--muted);
-    font-size: 12px;
-    line-height: 16px;
+    font-size: 11.5px;
+    line-height: 14px;
     overflow-wrap: anywhere;
 }
 .save-status::before {
@@ -120,34 +128,14 @@
 .save-status:is([data-state="dirty"], [data-state="unsaved"]) { color: #915000; }
 .save-status[data-state="error"] { color: #b12223; }
 .editor-heading :is(h1, .save-status) { grid-column: 2; }
-.editor-heading:has(.editor-history) {
-    grid-template-columns: auto minmax(0, max-content) auto;
-    justify-content: start;
-}
-.editor-heading .editor-history {
-    grid-column: 3;
-    grid-row: 1 / span 2;
-    display: flex;
-    align-items: center;
-    gap: 1px;
-    margin-inline-start: 5px;
-    color: var(--editor-ink);
-}
-.editor-heading .editor-history button {
-    inline-size: 30px;
-    block-size: 30px;
-    padding: 0;
-}
-.editor-heading .editor-history button:hover:enabled { background: var(--editor-hover); }
-.editor-history #version-history[aria-expanded="true"] { color: var(--editor-accent); background: var(--editor-active); }
 body[data-preview-revision] .masthead #save,
 .editor-heading:has(.preview-version-label) .save-status:not([data-state="error"]) { display: none; }
 .editor-heading .preview-version-label {
     grid-column: 2;
     color: var(--editor-accent);
     font-weight: 500;
-    font-size: 12px;
-    line-height: 16px;
+    font-size: 11.5px;
+    line-height: 14px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -169,17 +157,23 @@ body[data-preview-revision] .masthead #save,
 }
 .masthead #version-return:hover { background: var(--editor-active-hover); }
 .masthead #version-return svg { fill: none; stroke: currentColor; width: 16px; height: 16px; stroke-width: 1.5; }
+
+/* Save is neutral when clean and accented only when dirty. */
 .masthead #save {
     flex: none;
-    padding-inline: 12px;
+    padding-inline: 11px;
+    border: 1px solid transparent;
     color: white;
     background: var(--editor-accent);
     font-weight: 600;
+    font-size: 13px;
 }
-.masthead #save:hover:enabled { background: color-mix(in srgb, var(--editor-accent), black 16%); }
+.masthead #save:hover:enabled { background: color-mix(in srgb, var(--editor-accent), black 14%); }
 .masthead #save:disabled {
-    color: color-mix(in srgb, var(--editor-accent), #46546a 55%);
-    background: color-mix(in srgb, var(--editor-accent) 9%, white);
+    color: #546376;
+    background: #f2f4f7;
+    border-color: #e2e7ee;
+    font-weight: 500;
     opacity: 1;
 }
 .masthead #save svg { width: 16px; height: 16px; }
@@ -224,8 +218,10 @@ body[data-preview-revision] .masthead #save,
     gap: 0;
     min-inline-size: 0;
     max-inline-size: 100%;
+    block-size: 38px;
+    min-block-size: 38px;
     padding: 0;
-    border-block: 1px solid #e2e7ee;
+    border-block-end: 1px solid #e2e7ee;
     background: var(--editor-surface);
     color: var(--editor-ink);
 }
@@ -236,11 +232,13 @@ body[data-preview-revision] .masthead #save,
     flex-wrap: nowrap;
     align-items: center;
     min-inline-size: 0;
-    padding: 4px var(--editor-gutter);
+    block-size: 100%;
+    padding: 0 var(--editor-gutter);
     overflow-x: auto;
     overscroll-behavior-inline: contain;
     scrollbar-width: none;
 }
+.editor-toolstrip::-webkit-scrollbar { display: none; }
 
 .editor-toolstrip > .editor-group {
     display: flex;
@@ -264,8 +262,7 @@ body[data-preview-revision] .masthead #save,
     pointer-events: none;
 }
 
-.editor-toolbar :is(button, select, .color-picker, .point-size),
-.editor-tool-panel :is(button, select, input) {
+.editor-toolbar :is(button, select, .color-picker, .point-size) {
     border-radius: var(--editor-control-radius);
 }
 
@@ -288,25 +285,25 @@ body[data-preview-revision] .masthead #save,
     padding: 0;
 }
 
-.editor-toolbar .color-tool .color-picker { inline-size: 26px; }
+.editor-toolbar .color-tool .color-picker { inline-size: 22px; }
 .editor-toolbar .color-tool .color-picker svg { inline-size: 12px; block-size: 12px; }
 
-.editor-toolstrip :is([data-tool-panel], .editor-dropdown) {
+.editor-toolstrip .editor-dropdown {
     min-inline-size: calc(var(--editor-control-size) + 7px);
-    gap: 5px;
+    gap: 4px;
 }
-.editor-toolstrip :is([data-tool-panel], .editor-dropdown)::after {
+.editor-toolstrip .editor-dropdown::after {
     content: "";
     flex: none;
-    inline-size: 6px;
-    block-size: 6px;
+    inline-size: 5px;
+    block-size: 5px;
     border: solid currentColor;
-    border-width: 0 1.5px 1.5px 0;
+    border-width: 0 1.4px 1.4px 0;
     transform: translateY(-1px) rotate(45deg);
+    opacity: .75;
 }
 
-.editor-toolbar :is(button, .color-picker) > svg,
-.editor-tool-panel button > svg {
+.editor-toolbar :is(button, .color-picker) > svg {
     flex: none;
     inline-size: 16px;
     block-size: 16px;
@@ -319,54 +316,49 @@ body[data-preview-revision] .masthead #save,
 
 .editor-toolbar button:enabled:hover,
 .editor-toolbar select:enabled:hover,
-.editor-toolbar .color-picker:has(input:enabled):hover,
-.editor-tool-panel button:enabled:hover { background: var(--editor-hover); }
+.editor-toolbar .color-picker:has(input:enabled):hover { background: var(--editor-hover); }
 
-/* Leave the value and chevron visible, with a field boundary on interaction. */
+/* Leave the value and chevron visible, with a quiet hover background. */
 @media (forced-colors: none) {
     #tools .editor-group > select, #word-status-bar select, select:is(#zoom, #review-mode, #number-format) {
         appearance: none;
-        padding-inline: 6px 24px;
-        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23546376' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3.5 6 4.5 4.5L12.5 6'/%3E%3C/svg%3E");
-        background-size: 14px;
-        background-position: right 6px center;
+        padding-inline: 6px 22px;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23546376' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3.5 6 4.5 4.5L12.5 6'/%3E%3C/svg%3E");
+        background-size: 13px;
+        background-position: right 5px center;
         background-repeat: no-repeat;
         border-color: transparent;
     }
     #tools .editor-group > select:enabled:is(:hover, :focus-visible),
     #word-status-bar select:enabled:is(:hover, :focus-visible),
     select:is(#zoom, #review-mode, #number-format):enabled:is(:hover, :focus-visible) {
-        border-color: var(--line);
+        border-color: transparent;
         background-color: var(--editor-hover);
     }
 }
 
-.editor-toolbar button:enabled:is([aria-pressed="true"], [aria-pressed="mixed"], [aria-expanded="true"]),
-.editor-tool-panel button:enabled:is([aria-pressed="true"], [aria-pressed="mixed"], [aria-expanded="true"]) {
+.editor-toolbar button:enabled:is([aria-pressed="true"], [aria-pressed="mixed"], [aria-expanded="true"]) {
     border-color: transparent;
     background: var(--editor-active);
     color: var(--editor-accent);
     box-shadow: none;
 }
-.editor-toolbar button:enabled[aria-pressed="mixed"],
-.editor-tool-panel button:enabled[aria-pressed="mixed"] {
-    border: 1px dashed color-mix(in srgb, var(--editor-accent) 60%, white);
+.editor-toolbar button:enabled[aria-pressed="mixed"] {
+    background: color-mix(in srgb, var(--editor-accent) 7%, white);
+    color: var(--editor-accent);
 }
-.editor-toolbar button:is([aria-pressed="true"], [aria-pressed="mixed"], [aria-expanded="true"]):hover:enabled,
-.editor-tool-panel button:is([aria-pressed="true"], [aria-pressed="mixed"], [aria-expanded="true"]):hover:enabled {
+.editor-toolbar button:is([aria-pressed="true"], [aria-pressed="mixed"], [aria-expanded="true"]):hover:enabled {
     background: var(--editor-active-hover);
 }
 
 .editor-toolbar :is(button, select, input):focus-visible,
 .editor-toolbar .color-picker:has(input:focus-visible),
-.editor-toolbar .point-size:focus-within,
-.editor-tool-panel :is(button, select, input):focus-visible,
-.editor-tool-panel:focus-visible {
+.editor-toolbar .point-size:focus-within {
     outline: 2px solid var(--editor-accent);
     outline-offset: -2px;
 }
 .editor-toolbar .color-picker input:focus-visible { outline: none; }
-.editor-toolbar :is(button, select):disabled { opacity: .46; }
+.editor-toolbar :is(button, select):disabled { opacity: .44; }
 
 /* The pair owns the background. Each half keeps its own focus outline. */
 .editor-split {
@@ -375,7 +367,7 @@ body[data-preview-revision] .masthead #save,
     align-items: center;
     border-radius: var(--editor-control-radius);
 }
-.editor-split:has(:is(button, input, select):enabled:is(:hover, :focus)) {
+.editor-split:has(:is(button, input, select):enabled:is(:hover, :focus-visible)) {
     background: var(--editor-hover);
 }
 .editor-split:has(:is(button, input, select):enabled:is(:active, [aria-expanded="true"])) {
@@ -399,34 +391,40 @@ body[data-preview-revision] .masthead #save,
     position: absolute;
     inset-block: 5px;
     inset-inline-start: 0;
-    border-inline-start: 1px solid #c3cedb;
+    border-inline-start: 1px solid #d2dbe6;
     pointer-events: none;
 }
 
-.editor-toolbar .editor-strip-scroll {
+/* Narrow-viewport overflow trigger (...) */
+.editor-toolbar .editor-overflow-trigger {
     display: none;
     flex: none;
-    inline-size: 32px;
+    align-items: center;
+    justify-content: center;
+    inline-size: var(--editor-control-size);
     block-size: var(--editor-control-size);
     min-inline-size: 0;
+    margin-inline: 2px 6px;
     padding: 0;
-    background: #e9eef6;
+    border: 0;
+    border-radius: var(--editor-control-radius);
+    background: transparent;
     color: var(--editor-ink);
 }
-
-.editor-strip-scroll::before {
-    content: "";
-    inline-size: 8px;
-    block-size: 8px;
-    border: solid currentColor;
-    border-width: 2px 2px 0 0;
-    transform: translateX(-2px) rotate(45deg);
+.editor-toolbar .editor-overflow-trigger:not([hidden]) { display: inline-flex; }
+.editor-toolbar .editor-overflow-trigger:hover { background: var(--editor-hover); }
+.editor-toolbar .editor-overflow-trigger[aria-expanded="true"] {
+    background: var(--editor-active);
+    color: var(--editor-accent);
 }
-.editor-strip-scroll[data-direction="left"]::before { transform: translateX(2px) rotate(-135deg); }
-.editor-toolbar .editor-strip-scroll:hover { background: #dfe7f2; }
-.editor-toolbar .editor-strip-scroll[aria-disabled="true"] { opacity: .45; cursor: default; }
+.editor-toolstrip [data-toolbar-clipped] {
+    opacity: 0;
+    pointer-events: none;
+}
+.editor-toolstrip > .editor-group:not(:has(> :not([hidden]):not([data-toolbar-clipped])))::before {
+    opacity: 0;
+}
 
-.editor-tool-panel,
 dialog[data-editor-panel] {
     position: fixed;
     z-index: 30;
@@ -438,18 +436,6 @@ dialog[data-editor-panel] {
     background: white;
     color: var(--editor-ink);
     box-shadow: var(--editor-popover-shadow);
-}
-
-.editor-tool-panel {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 10px;
-    inline-size: min(390px, calc(100vw - 16px));
-    padding: 10px;
-}
-
-dialog[data-editor-panel] {
     box-sizing: border-box;
     max-width: calc(100vw - 16px);
     max-height: calc(100dvh - 16px);
@@ -461,10 +447,62 @@ dialog[data-editor-panel] {
 dialog[data-editor-panel] > form { min-width: 0; gap: 9px; padding: 0; }
 dialog[data-editor-panel] h2 { font-size: 15px; }
 
+/* Rule 5: Blocking modal gates (<dialog>.showModal()). */
+dialog[data-editor-modal] {
+    box-sizing: border-box;
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    width: min(440px, calc(100vw - 24px));
+    max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 24px);
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 16px;
+    border: 1px solid var(--editor-popover-border);
+    border-radius: 12px;
+    background: white;
+    color: var(--editor-ink);
+    box-shadow: var(--editor-popover-shadow);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+dialog[data-editor-modal]::backdrop {
+    background: #15223845;
+}
+dialog[data-editor-modal] > form { min-width: 0; gap: 10px; padding: 0; }
+dialog[data-editor-modal] h2 { font-size: 15px; margin: 0; }
+
 .focused .editor-toolbar[data-editor="word"] { display: none; }
 
+/* Rule 3: Single-choice visual table-size grid popover (no visible form inputs or Apply buttons). */
+dialog[data-editor-panel]:has(.editor-table-size[data-table-picker]) {
+    width: 244px;
+    padding: 10px;
+}
+dialog[data-editor-panel]:has(.editor-table-size[data-table-picker]) > form {
+    gap: 6px;
+}
+dialog[data-editor-panel]:has(.editor-table-size[data-table-picker]) .editor-table-size[data-table-picker] > label,
+dialog[data-editor-panel]:has(.editor-table-size[data-table-picker]) .dialog-actions,
+dialog[data-editor-panel]:has(.editor-table-size[data-table-picker]) .word-object-actions,
+dialog[data-editor-panel]:has(.editor-table-size[data-table-picker]) .word-authoring-help,
+dialog[data-editor-panel]:has(.editor-table-size[data-table-picker]) .dialog-error:empty,
+dialog[data-editor-panel]:has(.editor-table-size[data-table-picker]) #object-error:empty,
+dialog[data-editor-panel]:has(.editor-table-size[data-table-picker]) #object-progress:empty {
+    display: none;
+}
+
 /* Word shares these fields with Merge cells, which uses only the number inputs. */
-.editor-table-size:not([data-table-picker]) .editor-size-grid { display: none; }
+.editor-table-size:not([data-table-picker]) :is(.editor-size-grid, .editor-size-readout) { display: none; }
+.editor-size-readout {
+    grid-column: 1 / -1;
+    margin: 0 0 2px;
+    color: #546376;
+    font-size: 12px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+}
 .editor-size-grid { grid-column: 1 / -1; }
 .editor-size-grid[inert] { opacity: .46; }
 .editor-size-grid [role="row"] {
@@ -475,7 +513,7 @@ dialog[data-editor-panel] h2 { font-size: 15px; }
 .editor-size-grid button[role="gridcell"] {
     min-width: 0;
     min-height: 0;
-    height: clamp(24px, 3.2dvh, 30px);
+    height: clamp(22px, 3dvh, 26px);
     padding: 2px;
     border: 0;
     background: transparent;
@@ -484,8 +522,8 @@ dialog[data-editor-panel] h2 { font-size: 15px; }
     content: "";
     width: 100%;
     height: 100%;
-    border: 1px solid #adbccd;
-    border-radius: 4px;
+    border: 1px solid #c2cddb;
+    border-radius: 3px;
     background: var(--editor-surface);
 }
 .editor-size-grid button[data-filled]::before {
@@ -502,31 +540,20 @@ dialog[data-editor-panel] h2 { font-size: 15px; }
 }
 
 @media (pointer: coarse), (max-width: 780px) {
-    :root { --editor-control-size: 42px; }
+    :root { --editor-control-size: 40px; }
+    .masthead { block-size: auto; min-height: 44px; padding-block: 2px; }
     .masthead #version-return { min-width: 40px; min-height: 40px; }
     .masthead :is(.library-link, button, select, summary) { min-inline-size: 40px; min-block-size: 40px; }
-    .editor-heading .editor-history button { inline-size: 42px; block-size: 42px; }
-    .editor-toolstrip { padding-inline: 8px; }
-    .editor-toolstrip > .editor-group { padding-inline: 6px; }
-    .editor-toolbar .editor-strip-scroll { inline-size: 40px; }
+    .editor-toolbar[data-editor] { block-size: auto; min-block-size: 46px; }
+    .editor-toolstrip { padding: 3px 8px; }
+    .editor-toolstrip > .editor-group { padding-inline: 5px; }
     .editor-toolbar :is(button, .color-picker) > svg { inline-size: 18px; block-size: 18px; }
-    .editor-tool-panel :is(button, select, input) { min-block-size: 40px; }
-    .editor-toolbar .color-tool .color-picker { inline-size: 36px; }
-    .editor-size-grid button[role="gridcell"] { height: 32px; }
+    .editor-toolbar .color-tool .color-picker { inline-size: 34px; }
+    .editor-size-grid button[role="gridcell"] { height: 40px; }
 }
 
-@media (max-height: 460px) {
-    .editor-size-grid button[role="gridcell"] { height: 24px; }
-}
-
-.editor-toolbar .editor-strip-scroll:not([hidden]) { display: inline-flex; }
-.editor-strip-scroll[data-direction="left"] { margin-inline-start: 4px; }
-.editor-strip-scroll[data-direction="right"] { margin-inline-end: 4px; }
-.editor-toolbar:has([data-direction="left"][aria-disabled="false"]) { --strip-left: transparent; }
-.editor-toolbar:has([data-direction="right"][aria-disabled="false"]) { --strip-right: transparent; }
-.editor-toolstrip:not(:focus-within) {
-    mask-image: linear-gradient(to right, var(--strip-left, black), black 12px,
-        black calc(100% - 12px), var(--strip-right, black));
+@media (max-height: 460px) and (pointer: fine) {
+    .editor-size-grid button[role="gridcell"] { height: 22px; }
 }
 
 @media (max-width: 970px) {
@@ -545,10 +572,10 @@ dialog[data-editor-panel] h2 { font-size: 15px; }
     }
     .masthead > button { min-width: 36px; min-height: 40px; }
     .editor-heading { column-gap: 5px; margin-inline: 2px; }
-    .editor-heading .editor-file-icon { width: 21px; height: 21px; }
+    .editor-heading .editor-file-icon { width: 20px; height: 20px; }
     .editor-heading h1 { font-size: 14px; }
     .editor-heading .save-status { font-size: 11px; }
-    .masthead #save { padding-inline: 7px; }
+    .masthead #save { padding-inline: 8px; }
 }
 @media (max-width: 520px) {
     .masthead #present > span { display: none; }
@@ -564,7 +591,7 @@ dialog[data-editor-panel] h2 { font-size: 15px; }
     }
     .masthead .editor-heading .editor-file-icon { display: none; }
     .editor-heading :is(h1, .save-status, .preview-version-label) { grid-column: 1; }
-    .masthead #save { padding-inline: 5px; }
+    .masthead #save { padding-inline: 6px; }
     .masthead:has(> .editor-presence:not([hidden])):not(:has(#present)) > #save {
         inline-size: var(--small-action-size, 40px);
         padding-inline: 0;
@@ -590,17 +617,15 @@ dialog[data-editor-panel] h2 { font-size: 15px; }
 @media (forced-colors: active) {
     .editor-size-grid button[data-filled]::before { background: Highlight; forced-color-adjust: none; }
     :root { --editor-accent: Highlight; }
-    .editor-toolbar button:enabled:is([aria-pressed="true"], [aria-pressed="mixed"], [aria-expanded="true"]),
-    .editor-tool-panel button:enabled:is([aria-pressed="true"], [aria-pressed="mixed"], [aria-expanded="true"]) {
-        border-color: Highlight;
+    .editor-toolbar button:enabled:is([aria-pressed="true"], [aria-pressed="mixed"], [aria-expanded="true"]) {
+        outline: 1px solid Highlight;
+        outline-offset: -1px;
     }
-    .editor-toolbar .editor-strip-scroll { border-color: ButtonText; }
 }
 @media print {
     .editor-file-status,
     .editor-skip,
-    .editor-toolbar[data-editor="word"],
-    .editor-tool-panel { display: none; }
+    .editor-toolbar[data-editor="word"] { display: none; }
 }
 
 /* The palette also lives inside editor panels with their own field and button sizes. */
@@ -608,7 +633,7 @@ dialog[data-editor-panel] h2 { font-size: 15px; }
 #editor-color-palette {
     position: fixed;
     inset: 0 auto auto 0;
-    z-index: 31;
+    z-index: 41;
     box-sizing: border-box;
     width: 268px;
     margin: 0;

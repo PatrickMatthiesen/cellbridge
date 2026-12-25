@@ -20,15 +20,11 @@
     const toolbar = document.querySelector('.editor-toolbar[data-editor]');
     const strip = toolbar?.querySelector(':scope > .editor-toolstrip');
     if (!strip) return;
-    const heading = document.querySelector('.editor-heading');
-    const historyGroup = strip.querySelector('.editor-history');
 
     const focusable = 'button, select, input:not([type="hidden"]), textarea, a[href], summary, [tabindex]';
     const directionKeys = ['ArrowLeft', 'ArrowRight', 'ArrowDown', 'ArrowUp', 'Home', 'End', 'PageUp', 'PageDown'];
     let previousEditor;
     let pointerInStrip = false;
-    let tabbing = false;
-    let activePanel;
 
     function visible(node) {
         return Boolean(node?.isConnected && !node.closest('[hidden], [inert]') &&
@@ -54,43 +50,113 @@
     }
 
     if (!strip.id) strip.id = 'editor-toolstrip';
-    const left = scrollButton('left', -1);
-    const right = scrollButton('right', 1);
-    strip.before(left);
-    strip.after(right);
 
-    function scrollButton(direction, step) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'editor-strip-scroll';
-        button.dataset.direction = direction;
-        button.setAttribute('aria-label', `Scroll tools ${direction}`);
-        button.setAttribute('aria-controls', strip.id);
-        button.hidden = true;
-        button.addEventListener('mousedown', event => {
-            if (event.button === 0 && editorContains(document.activeElement)) event.preventDefault();
-        });
-        button.addEventListener('click', () => {
-            if (button.hidden || button.getAttribute('aria-disabled') === 'true') return;
-            strip.scrollLeft += step * Math.ceil(strip.clientWidth * 0.8);
-            updateScrollButtons();
-        });
-        return button;
+    // Narrow-viewport overflow button ("..."). Hidden on desktop when all tools fit.
+    const overflowButton = document.createElement('button');
+    overflowButton.type = 'button';
+    overflowButton.className = 'editor-overflow-trigger';
+    overflowButton.setAttribute('aria-label', 'More tools');
+    overflowButton.title = 'More tools';
+    overflowButton.setAttribute('aria-haspopup', 'menu');
+    overflowButton.setAttribute('aria-expanded', 'false');
+    overflowButton.hidden = true;
+    overflowButton.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>';
+    strip.after(overflowButton);
+
+    function controlLabel(node) {
+        return (node.getAttribute('aria-label') || node.title || node.textContent || '').trim();
     }
 
-    function updateScrollButtons() {
-        left.setAttribute('aria-disabled', String(strip.scrollLeft < 1));
-        right.setAttribute('aria-disabled', String(strip.scrollWidth - strip.clientWidth - strip.scrollLeft < 1));
+    function clippedControls() {
+        const clip = strip.getBoundingClientRect();
+        const items = [];
+        for (const control of strip.querySelectorAll('button[type="button"], select, input[type="color"], input[type="number"]')) {
+            if (!control.isConnected || control.closest('[hidden], [inert]') || control.closest('#word-style-gallery')) continue;
+            if (!control.getClientRects().length) continue;
+            const clippedFlag = Boolean(control.closest('[data-toolbar-clipped]'));
+            if (!clippedFlag && getComputedStyle(control).visibility !== 'visible') continue;
+            const item = control.closest('.editor-split, .color-tool, .color-picker, .point-size') ?? control;
+            const rect = item.getBoundingClientRect();
+            if (rect.width === 0 || rect.height === 0) continue;
+            if (!clippedFlag && rect.right <= clip.right + 1 && rect.left >= clip.left - 1) continue;
+            const label = controlLabel(control);
+            if (!label) continue;
+            const svg = control.querySelector('svg') ?? control.closest('label')?.querySelector('svg');
+            items.push({
+                label,
+                icon: svg ?? undefined,
+                checked: control.hasAttribute('aria-pressed') ? control.getAttribute('aria-pressed') === 'true' : undefined,
+                disabled: control.matches(':disabled, [aria-disabled="true"]'),
+                run() {
+                    if (control.matches(':disabled, [aria-disabled="true"]')) return;
+                    if (control.matches('select, input[type="number"], input[type="text"]')) {
+                        revealFocus(control);
+                        focus(control);
+                    } else if (control.matches('input[type="color"]')) {
+                        revealFocus(control.closest('.color-picker') ?? control);
+                        control.click();
+                    } else {
+                        control.click();
+                    }
+                },
+            });
+        }
+        return items;
+    }
+
+    overflowButton.addEventListener('mousedown', event => {
+        if (event.button === 0) event.preventDefault();
+    });
+    overflowButton.addEventListener('click', () => {
+        const menu = window.CellBridgeMenu;
+        if (!menu || overflowButton.hidden) return;
+        if (overflowButton.getAttribute('aria-expanded') === 'true') {
+            menu.close(true);
+            return;
+        }
+        const items = clippedControls();
+        if (!items.length) return;
+        overflowButton.setAttribute('aria-expanded', 'true');
+        menu.open({
+            id: 'editor-toolbar-overflow-menu',
+            anchor: overflowButton,
+            label: 'More tools',
+            items,
+            restoreFocusOnRun: false,
+            onClose: () => overflowButton.setAttribute('aria-expanded', 'false'),
+        });
+    });
+
+    function markClipped() {
+        for (const node of strip.querySelectorAll('[data-toolbar-clipped]')) {
+            delete node.dataset.toolbarClipped;
+        }
+        if (overflowButton.hidden) return;
+        const clip = strip.getBoundingClientRect();
+        if (clip.width <= 0) return;
+        const focused = document.activeElement;
+        for (const group of strip.querySelectorAll(':scope > .editor-group')) {
+            for (const item of group.children) {
+                if (item.hidden || (focused && item.contains(focused))) continue;
+                const rect = item.getBoundingClientRect();
+                if (rect.width === 0 || rect.height === 0) continue;
+                // Hide only items partially straddling the strip edge so no half-cut icon peeks beside "...".
+                const straddlesRight = rect.left < clip.right && rect.right > clip.right - 1;
+                const straddlesLeft = rect.right > clip.left && rect.left < clip.left + 1;
+                if (straddlesRight || straddlesLeft) {
+                    item.dataset.toolbarClipped = '';
+                }
+            }
+        }
     }
 
     function fitStrip() {
-        // Compare with the whole toolbar's width before reserving space for the buttons.
         const width = toolbar.clientWidth;
-        const overflow = width > 0 && strip.scrollWidth > width;
+        const overflow = width > 0 && strip.scrollWidth > width + 1;
         const focused = document.activeElement;
-        left.hidden = right.hidden = !overflow;
-        if (overflow) updateScrollButtons();
-        else if (focused === left || focused === right) focus(firstControl(strip));
+        overflowButton.hidden = !overflow;
+        if (!overflow && focused === overflowButton) focus(firstControl(strip));
+        markClipped();
     }
 
     function revealFocus(target) {
@@ -101,131 +167,30 @@
         const after = bounds.right - visibleLeft - strip.clientWidth;
         if (before < 0) strip.scrollLeft += Math.floor(before);
         else if (after > 0) strip.scrollLeft += Math.ceil(Math.min(before, after));
+        markClipped();
     }
 
-    function returnToEditor() {
-        const target = visible(previousEditor) ? previousEditor : editorAnchor();
-        if (visible(target)) focusEditor(target);
-    }
-
-    function closePanel(restoreFocus = false) {
-        if (!activePanel) return;
-        const { trigger, panel, observer, size } = activePanel;
-        activePanel = undefined;
-        observer.disconnect();
-        size?.disconnect();
-        panel.hidden = true;
-        trigger.setAttribute('aria-expanded', 'false');
-        if (restoreFocus && available(trigger)) focus(trigger);
-    }
-
-    function positionPanel() {
-        if (!activePanel) return;
-        const { trigger, panel } = activePanel;
-        const anchor = trigger.getBoundingClientRect();
-        const clip = strip.getBoundingClientRect();
-        if (clip.width && (anchor.right <= clip.left || anchor.left >= clip.right)) {
-            const restore = insidePanel(document.activeElement);
-            closePanel();
-            if (restore) returnToEditor();
-            return;
-        }
-
-        const viewport = window.visualViewport;
-        const margin = 8;
-        const width = Math.max(0, (viewport?.width ?? (document.documentElement.clientWidth || window.innerWidth)) - 2 * margin);
-        const height = Math.max(0, (viewport?.height ?? (document.documentElement.clientHeight || window.innerHeight)) - 2 * margin);
-        const left = (viewport?.offsetLeft ?? 0) + margin;
-        const top = (viewport?.offsetTop ?? 0) + margin;
-        panel.style.maxWidth = `${width}px`;
-        panel.style.maxHeight = `${height}px`;
-        const bounds = panel.getBoundingClientRect();
-        const below = anchor.bottom + 5;
-        const above = anchor.top - bounds.height - 5;
-        const y = below + bounds.height > top + height && above >= top ? above : below;
-        panel.style.left = `${Math.max(left, Math.min(anchor.left, left + width - bounds.width))}px`;
-        panel.style.top = `${Math.max(top, Math.min(y, top + height - bounds.height))}px`;
-    }
-
-    function openPanel(trigger) {
-        if (!available(trigger) || trigger.getAttribute('aria-expanded') !== 'false') return;
-        const panel = document.getElementById(trigger.getAttribute('aria-controls'));
-        if (!panel?.matches('.editor-tool-panel[hidden]') || strip.contains(panel)) return;
-        closePanel();
-
-        function checkAvailability() {
-            if (!strip.contains(trigger) || !available(trigger) || !visible(panel) ||
-                trigger.getAttribute('aria-expanded') !== 'true' || trigger.getAttribute('aria-controls') !== panel.id) {
-                closePanel();
-            }
-        }
-
-        const observer = new MutationObserver(checkAvailability);
-        const size = typeof ResizeObserver === 'function' ? new ResizeObserver(positionPanel) : undefined;
-        activePanel = { trigger, panel, observer, size };
-        trigger.setAttribute('aria-expanded', 'true');
-        panel.hidden = false;
-        checkAvailability();
-        if (activePanel?.panel !== panel) return;
-        positionPanel();
-        if (!activePanel) return;
-        observer.observe(document.documentElement, {
-            subtree: true,
-            childList: true,
-            attributes: true,
-            attributeFilter: ['aria-controls', 'aria-disabled', 'aria-expanded', 'class', 'disabled', 'hidden', 'inert', 'style'],
-        });
-        size?.observe(panel);
-        const control = firstControl(panel);
-        if (!control && !panel.hasAttribute('tabindex')) panel.tabIndex = -1;
-        focus(control ?? panel);
-    }
-
-    function panelTrigger(target) {
-        const trigger = target.closest('button[data-tool-panel][aria-controls]');
-        return strip.contains(trigger) ? trigger : undefined;
-    }
-
-    function insidePanel(target) {
-        if (!activePanel) return false;
-        const { trigger, panel } = activePanel;
-        return trigger.contains(target) || panel.contains(target);
-    }
-
-    toolbar.addEventListener('click', event => {
-        const trigger = panelTrigger(event.target);
-        if (!trigger) return;
-        if (activePanel?.trigger === trigger) closePanel(true);
-        else openPanel(trigger);
+    // Rule 2: Clicking toolbar buttons never steals focus from the document/grid/slide.
+    strip.addEventListener('mousedown', event => {
+        if (event.button !== 0) return;
+        if (event.target.closest('input:is([type="text"], [type="number"]), select')) return;
+        if (event.target.closest('button, .color-picker')) event.preventDefault();
     });
 
     function handleToolKeys(event) {
         if (event.isComposing || document.body.classList.contains('presenting')) return;
         if (directionKeys.includes(event.key)) event.stopPropagation();
         if (event.defaultPrevented) return;
-        if (event.key === 'ArrowDown' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
-            const trigger = panelTrigger(event.target);
-            if (!trigger || !available(trigger)) return;
-            event.preventDefault();
-            if (trigger === activePanel?.trigger) focus(firstControl(activePanel.panel) ?? activePanel.panel);
-            else openPanel(trigger);
-        } else if (event.key === 'Escape') {
-            if (insidePanel(event.target)) closePanel(true);
-            else if (visible(previousEditor)) focusEditor(previousEditor);
-            else return;
+        if (event.key === 'Escape' && visible(previousEditor)) {
+            focusEditor(previousEditor);
             event.preventDefault();
             event.stopPropagation();
         }
     }
 
     toolbar.addEventListener('keydown', handleToolKeys);
-    heading?.addEventListener('keydown', event => {
-        if (historyGroup?.contains(event.target)) handleToolKeys(event);
-    });
     document.addEventListener('pointerdown', event => {
         pointerInStrip = strip.contains(event.target);
-        tabbing = false;
-        if (!insidePanel(event.target)) closePanel();
     }, true);
     for (const type of ['click', 'pointercancel']) {
         document.addEventListener(type, () => { pointerInStrip = false; }, true);
@@ -234,16 +199,11 @@
         pointerInStrip = false;
         // A touch or wheel scroll can leave the focused control outside the visible strip.
         if (!event.isComposing && event.key !== 'Escape' && event.key !== 'Tab') revealFocus(event.target);
-        if (event.key !== 'Tab' || !activePanel) return;
-        tabbing = true;
-        setTimeout(() => { tabbing = false; }, 0);
     }, true);
     document.addEventListener('focusin', event => {
         const { target, relatedTarget } = event;
-        if ((toolbar.contains(target) || historyGroup?.contains(target)) && editorContains(relatedTarget)) previousEditor = relatedTarget;
+        if (toolbar.contains(target) && editorContains(relatedTarget)) previousEditor = relatedTarget;
         revealFocus(target);
-
-        if (tabbing && !insidePanel(target)) closePanel();
     });
 
     // Let editor key handlers update selection before moving focus to the toolbar.
@@ -251,7 +211,7 @@
         const { target } = event;
         if (event.defaultPrevented || event.isComposing || !event.altKey || event.ctrlKey || event.metaKey ||
             event.shiftKey || event.key !== 'F10' || !editorContains(target) || !visible(target) ||
-            document.querySelector('dialog[open]') || document.body.classList.contains('presenting')) return;
+            document.querySelector('dialog[open]:not([data-editor-sidepanel])') || document.body.classList.contains('presenting')) return;
         const control = firstControl(strip);
         if (!control) return;
         event.preventDefault();
@@ -259,35 +219,12 @@
         focus(control);
     });
 
-    strip.addEventListener('scroll', () => {
-        updateScrollButtons();
-        positionPanel();
-    }, { passive: true });
-
-    function resize() {
-        // Keep a single pair of controls. On narrow screens the title needs the
-        // space, so Undo and Redo lead the scrollable tools instead.
-        if (heading && historyGroup) {
-            const besideTitle = window.innerWidth > 780;
-            if (besideTitle !== (historyGroup.parentElement === heading)) {
-                const focused = document.activeElement;
-                if (besideTitle) heading.append(historyGroup);
-                else strip.prepend(historyGroup);
-                if (historyGroup.contains(focused)) focus(focused);
-            }
-        }
-        fitStrip();
-        positionPanel();
-    }
-
-    window.addEventListener('resize', resize);
-    window.addEventListener('scroll', positionPanel, { passive: true });
-    window.visualViewport?.addEventListener('resize', positionPanel);
-    window.visualViewport?.addEventListener('scroll', positionPanel);
+    strip.addEventListener('scroll', markClipped, { passive: true });
+    window.addEventListener('resize', fitStrip);
     if (typeof ResizeObserver === 'function') {
-        const size = new ResizeObserver(resize);
+        const size = new ResizeObserver(fitStrip);
         size.observe(strip);
         for (const group of strip.children) size.observe(group);
     }
-    resize();
+    fitStrip();
 })();

@@ -48,6 +48,19 @@ export function createPictures({ runEdit, selectObject, selectSlide, updateContr
             draft.initial = pictureAlt.value;
         }
         drafts.picture = draft;
+        if (!draft.crop && window.CellBridgeSidePanel) {
+            window.CellBridgeSidePanel.open({
+                id: 'slides-picture-alt',
+                title: 'Picture alt text',
+                content: pictureTools,
+                canClose: () => !drafts.picture?.saving,
+                onClose: () => {
+                    if (drafts.picture) closePictureEdit(false);
+                },
+                restoreFocus: () => objects.get(selection.shape) ?? canvas,
+                focus: false,
+            });
+        }
         updateControls();
         (draft.layer?.querySelector('button') ?? pictureAlt).focus({ preventScroll: true });
     }
@@ -59,6 +72,9 @@ export function createPictures({ runEdit, selectObject, selectSlide, updateContr
         drafts.picture = undefined;
         picturePreview.replaceChildren();
         pictureAlt.value = '';
+        if (window.CellBridgeSidePanel?.isOpen('slides-picture-alt')) {
+            window.CellBridgeSidePanel.close({ restoreFocus: false });
+        }
         updateDraftWarning();
         updateControls();
         if (focus) objects.get(selection.shape)?.focus({ preventScroll: true });
@@ -76,7 +92,7 @@ export function createPictures({ runEdit, selectObject, selectSlide, updateContr
     }
 
     function positionPictureTools() {
-        if (pictureTools.hidden) return;
+        if (pictureTools.hidden || window.CellBridgeSidePanel?.isOpen('slides-picture-alt')) return;
         const bounds = stage.getBoundingClientRect();
         const anchor = objects.get(drafts.picture?.shape ?? selection.shape)?.getBoundingClientRect() ?? bounds;
         const { width, height } = pictureTools.getBoundingClientRect();

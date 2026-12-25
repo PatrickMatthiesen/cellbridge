@@ -74,7 +74,10 @@ export function openParagraphSettings() {
     updateParagraphLineField();
     paragraphCancel.textContent = 'Cancel';
     paragraphError.textContent = '';
-    window.CellBridgePanel.open(paragraphDialog, controls.spacing, { keepOpen: () => changedParagraphFields.size > 0 });
+    window.CellBridgePanel.open(paragraphDialog, controls.spacing, {
+        docked: true, id: 'word-paragraph', title: 'Paragraph settings',
+        keepOpen: () => changedParagraphFields.size > 0,
+    });
     updateHistoryButtons();
     window.addEventListener('beforeunload', warnAboutDraft);
     paragraphDialog.querySelector(':is(input, select):enabled:not([hidden] *)')?.focus();

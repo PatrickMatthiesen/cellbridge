@@ -126,8 +126,13 @@ export function updateObjectControls() {
 }
 
 export function openObjectPanel(anchor, side = 'bottom') {
+    const docked = Boolean(drafts.object && (drafts.object.docked || ['pageSetup', 'layout', 'picture', 'style', 'reference'].includes(drafts.object.kind)));
     window.CellBridgePanel.open(objects.dialog, anchor, {
-        side, keepOpen: () => Boolean(drafts.object && (drafts.object.saving || objectDraftHasEdits())),
+        side,
+        docked,
+        id: docked ? 'word-' + drafts.object.kind : undefined,
+        title: docked ? objects.title.textContent : undefined,
+        keepOpen: () => Boolean(drafts.object && (drafts.object.saving || objectDraftHasEdits())),
     });
     objects.dialog.scrollTop = 0;
     updateObjectRecovery();

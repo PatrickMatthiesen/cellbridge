@@ -212,7 +212,18 @@
     });
 
     function blocked() {
-        return document.body.classList.contains('presenting') || document.querySelector('dialog[open]:not(#editor-command-panel)');
+        return !document?.body || document.body.classList.contains('presenting') ||
+            document.querySelector('dialog[open]:not(#editor-command-panel):not([data-editor-sidepanel])');
+    }
+
+    function isBridge(node) {
+        return Boolean(node?.closest?.('.editor-command-bridges'));
+    }
+
+    function bridgeAvailable(node) {
+        return Boolean(node?.isConnected && !node.hidden &&
+            !node.closest('[hidden]:not(.editor-command-bridges)') &&
+            !node.closest('[inert], [aria-hidden="true"]'));
     }
 
     function visible(node) {
@@ -221,10 +232,11 @@
     }
 
     function reachable(node, toolPanel) {
+        if (isBridge(node)) return bridgeAvailable(node);
         if (!toolPanel?.hidden) return visible(node);
-        // Collapsed toolbar groups remain discoverable. Hidden commands inside
-        // them are distinct from visible but currently disabled commands.
-        if (!node.isConnected || !toolPanel.contains(node) || !visible(toolPanel.parentElement)) return false;
+        // Collapsed toolbar groups and docked side-panel inspectors remain discoverable.
+        if (!node.isConnected || !toolPanel.contains(node)) return false;
+        if (!toolPanel.matches('.editor-inspector-content') && !visible(toolPanel.parentElement)) return false;
         for (let part = node; part !== toolPanel; part = part.parentElement) {
             if (part.matches(concealed) || getComputedStyle(part).display === 'none') return false;
         }
@@ -322,16 +334,16 @@
         document.dispatchEvent(new CustomEvent('editorcommands', { detail }));
         const candidates = new Map();
         for (const root of [strip, heading, ...masthead.querySelectorAll('.review-tools'),
-            ...document.querySelectorAll('.sheet-actions, .editor-zoom')]) {
+            ...document.querySelectorAll('.sheet-actions, .editor-zoom, .editor-command-bridges')]) {
             for (const node of root.querySelectorAll(controls)) candidates.set(node, {});
         }
         for (const node of masthead.querySelectorAll(':scope > :is(' + controls + ')')) candidates.set(node, {});
         const more = '#zoom, #word-page-setup, #notes-toggle, #named-ranges, #hyperlink, #formula-functions, #expand-formula';
         for (const node of document.querySelectorAll(more)) candidates.set(node, {});
-        for (const opener of strip.querySelectorAll('button[data-tool-panel][aria-controls]')) {
-            if (!visible(opener)) continue;
+        for (const opener of document.querySelectorAll('.editor-command-bridges button[aria-controls], .editor-toolstrip button[aria-controls]')) {
+            if (!visible(opener) && !bridgeAvailable(opener)) continue;
             const toolPanel = document.getElementById(opener.getAttribute('aria-controls'));
-            if (toolPanel?.parentElement !== toolbar || !toolPanel.matches('.editor-tool-panel')) continue;
+            if (!toolPanel?.matches('.editor-inspector-content')) continue;
             for (const node of toolPanel.querySelectorAll(controls)) candidates.set(node, { opener, toolPanel });
         }
 
@@ -352,7 +364,7 @@
             };
             result.push({
                 ...common, id, label, aliases: aliases[id], shortcut: shortcut(node),
-                submenu: node.matches('select, input, [aria-haspopup], [data-tool-panel], [popovertarget], #insert-image'),
+                submenu: node.matches('select, input, [aria-haspopup], [popovertarget], #insert-image'),
             });
             if (!node.matches('select')) continue;
             const seen = new Set();
@@ -368,7 +380,28 @@
             }
         }
         suggestions = detail.suggested;
-        return [...result, ...detail.items].filter(item => item.label).map(item => {
+        const base = [...result, ...detail.items];
+        const byId = new Map();
+        const byLabel = new Map();
+        for (const item of base) {
+            if (item.id && !byId.has(item.id)) byId.set(item.id, item);
+            const key = item.label && normalize(item.label);
+            if (key && !byLabel.has(key)) byLabel.set(key, item);
+        }
+        const menubarItems = [];
+        for (const item of window.CellBridgeMenubar?.commands?.() ?? []) {
+            if (!item.label) continue;
+            const stripped = item.id?.replace(/^menu-/, '');
+            const existing = (item.id && byId.get(item.id)) || (stripped && byId.get(stripped)) || byLabel.get(normalize(item.label));
+            if (existing) {
+                if (item.aliases) existing.aliases = [existing.aliases, item.aliases].filter(Boolean).join(' ');
+                if (!existing.description && item.description) existing.description = item.description;
+                if (!existing.shortcut && item.shortcut) existing.shortcut = item.shortcut;
+                continue;
+            }
+            menubarItems.push(item);
+        }
+        return [...base, ...menubarItems].filter(item => item.label).map(item => {
             const title = normalize(item.label);
             const keywords = normalize([item.aliases, item.navigate && item.description,
                 item.shortcut && keyParts(item.shortcut).join('+')].filter(Boolean).join(' '));
@@ -602,7 +635,8 @@
             return;
         }
         const { node, opener, toolPanel, option } = command;
-        const ready = () => !blocked() && (!opener || visible(opener) && !disabled(opener)) &&
+        const openerReady = !opener || ((visible(opener) || bridgeAvailable(opener)) && !disabled(opener));
+        const ready = () => !blocked() && openerReady &&
             reachable(node, toolPanel) && !disabled(node) && (!option || optionAvailable(option, node));
         if (!ready()) {
             refresh();
@@ -610,12 +644,15 @@
         }
         const nativePicker = !option && node.matches('select, input');
         const opensControl = nativePicker || node.matches('[aria-haspopup], [aria-expanded], [popovertarget]');
-        close(opener || opensControl ? opener ?? node : 'origin');
+        const destination = opener && visible(opener) ? opener
+            : opensControl && visible(node) ? node
+            : 'origin';
+        close(destination);
         if (!ready()) return;
         // The real opener establishes visibility and focus before a child
         // runs. Workbook's commands also check that the panel is open.
         if (toolPanel?.hidden) opener.click();
-        if (blocked() || !visible(node) || disabled(node)) return;
+        if (blocked() || (!isBridge(node) && !visible(node)) || disabled(node)) return;
         remember(command);
         if (option) {
             if (node.selectedIndex === option.index) return;

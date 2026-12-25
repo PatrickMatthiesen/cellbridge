@@ -36,6 +36,9 @@ export function clearFilter() {
 
 export function openFilter(anchor = filterButton, column = cursor.active.column) {
     const sheet = model.sheet;
+    if (window.CellBridgeSidePanel?.isOpen() && !authoring.applying && !filterDialog.open) {
+        window.CellBridgeSidePanel.close({ restoreFocus: false });
+    }
     if (filterButton.disabled || worksheetDialogOpen() || !finishEdit() || !cursor.filterView && !hasVisibleSelection()) return;
     if (sheet !== model.sheet) return;
     let range = bounds();
@@ -83,7 +86,11 @@ export function openFilter(anchor = filterButton, column = cursor.active.column)
     }
     filterColumn.value = String(filterDraft.column);
     loadFilterValues();
-    window.CellBridgePanel.open(filterDialog, anchor);
+    window.CellBridgePanel.open(filterDialog, anchor, {
+        docked: true,
+        id: 'sheets-filter',
+        title: element('filter-heading').textContent,
+    });
     (filterSearch.hidden ? filterColumn : filterSearch).focus({ preventScroll: true });
 }
 

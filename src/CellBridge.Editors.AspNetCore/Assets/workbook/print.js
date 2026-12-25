@@ -7,7 +7,7 @@ import { printPages } from './print-pages.js';
 import { edits, model } from './state.js';
 
 function createPreview(direct) {
-    const preview = document.createElement('section');
+    const preview = document.createElement('dialog');
     preview.id = 'print-preview';
     preview.setAttribute('aria-label', 'Print preview');
     preview.innerHTML = `
@@ -66,10 +66,15 @@ function createPreview(direct) {
         pages.scrollTop = 0;
     }
     render();
-    if (direct) return;
+    if (direct) {
+        preview.open = true;
+        return;
+    }
 
     const background = [...document.body.children].filter(node => node !== preview && !node.hasAttribute('inert'));
     for (const node of background) node.setAttribute('inert', '');
+    if (preview.showModal) preview.showModal();
+    else preview.open = true;
 
     function fitPreview() {
         const paperWidth = preview.classList.contains('print-landscape') ? 297 : 210;
@@ -95,12 +100,18 @@ function createPreview(direct) {
         render();
         fitPreview();
     });
-    element('print-back').addEventListener('click', () => {
+    function closePreview() {
         observer.disconnect();
         calculation.disconnect();
+        if (preview.open) preview.close?.();
         preview.remove();
         for (const node of background) node.removeAttribute('inert');
         grid.focus({ preventScroll: true });
+    }
+    element('print-back').addEventListener('click', closePreview);
+    preview.addEventListener('cancel', event => {
+        event.preventDefault();
+        closePreview();
     });
     confirm.addEventListener('click', () => window.print());
     element('print-back').focus({ preventScroll: true });

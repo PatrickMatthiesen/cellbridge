@@ -115,10 +115,8 @@ internal static partial class Scenarios
         await CheckFormulaAsync("E3", "C3*2", "84");
 
         await SelectExcelRangeAsync(address, valueBar, "B1", tableHeader: true);
-        var rowColumnPanel = await OpenToolPanelAsync(page, page.Locator("#structure"));
-        await SaveAsync(page, () => rowColumnPanel.Locator("button[data-structure-command='insertColumn']").ClickAsync());
+        await SaveAsync(page, () => ChooseMenubarActionAsync(page, "Insert", "Column"));
         await Expect(dialog).ToBeHiddenAsync();
-        await Expect(rowColumnPanel).ToBeHiddenAsync();
         await CheckInsertedColumnAsync();
 
         await SaveStructureHistoryAsync(page, "#undo");

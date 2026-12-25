@@ -182,6 +182,9 @@ export function updateStyle(blocks, enabled, layoutEnabled) {
     galleryState = { id, writable, applicable };
     const selected = styleButtons.find(button => button.dataset.style === id);
     controls.style.disabled = !writable;
+    const labelText = selected?.textContent?.trim() || (id ? String(id) : 'Styles');
+    const labelNode = controls.style.querySelector('.gallery-label');
+    if (labelNode && labelNode.textContent !== labelText) labelNode.textContent = labelText;
     controls.style.setAttribute('aria-description', selected || id ? 'Current style: ' + (selected?.textContent ?? id) : 'Mixed styles');
     controls.style.toggleAttribute('data-mixed', !selected);
     if (native) {

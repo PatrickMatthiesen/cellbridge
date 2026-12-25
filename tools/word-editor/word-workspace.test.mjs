@@ -151,7 +151,8 @@ test('the status bar stays outside the toolbar in Focus mode and obscured page j
     assert.ok(statusBar.contains(workspace.nav));
     assert.ok(statusBar.contains(workspace.zoom));
     assert.ok(statusBar.contains(workspace.byId('word-count')));
-    assert.ok(workspace.byId('tools').contains(workspace.byId('print')));
+    assert.ok(workspace.byId('tools').contains(workspace.byId('undo')));
+    assert.ok(workspace.byId('print'));
     workspace.byId('focus-mode').click();
     assert.ok(statusBar.ownerDocument.body.classList.contains('focused'));
     assert.equal(workspace.pageNumber.disabled, false);

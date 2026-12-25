@@ -2,8 +2,9 @@ import { bindFontPicker } from '../editor-fonts.js';
 import { cellFormatReason, rangeForCells, selectedCellElement, tableEdit } from './cell-range.js';
 import {
     addTextButton, alignments, boxControls, colorInput, fields, findLines, fontInput, formatTools, lists, marks,
-    objects, previews, sizeInput, spacingInput, textTools, textToolsButton, thumbnails,
+    objects, previews, sizeInput, slideAlignButton, spacingInput, textTools, textToolsButton, thumbnails,
 } from './dom.js';
+import { bindToolbarMenu, menuIcon } from './menus.js';
 import { layoutText, layoutTextBox } from './drawing.js';
 import { selectedTextFormat, showSize, updateFormatControls, updateTextTools } from './formatting.js';
 import { canOpenSlidePanel, mayAuthor } from './guards.js';
@@ -257,10 +258,49 @@ export function createTextEditor({ moveHistory, notifyChange, runEdit, selectObj
     }
     for (const button of alignments) {
         button.addEventListener('click', () => {
-            if (!textTools.hidden) textToolsButton.click();
             applyFormat('align', button.dataset.align);
         });
     }
+    if (slideAlignButton) {
+        bindToolbarMenu(slideAlignButton, 'slide-text-align-menu', () => {
+            const activeAlign = selectedTextFormat()?.align;
+            return [
+                ['left', 'Align left', 'M3 5h18M3 10h11M3 15h18M3 20h11'],
+                ['center', 'Center', 'M3 5h18M6.5 10h11M3 15h18M6.5 20h11'],
+                ['right', 'Align right', 'M3 5h18m-11 5h11M3 15h18m-11 5h11'],
+                ['just', 'Justify', 'M3 5h18M3 10h18M3 15h18M3 20h18'],
+            ].map(([value, label, path]) => ({
+                label,
+                icon: menuIcon(path),
+                checked: activeAlign === value,
+                run: () => applyFormat('align', value),
+            }));
+        }, 4);
+    }
+    textToolsButton.addEventListener('click', () => {
+        if (textToolsButton.disabled) return;
+        const sidePanel = window.CellBridgeSidePanel;
+        if (!sidePanel) {
+            textTools.hidden = !textTools.hidden;
+            textToolsButton.setAttribute('aria-expanded', String(!textTools.hidden));
+            return;
+        }
+        if (sidePanel.isOpen('slides-text-tools')) {
+            sidePanel.close({ restoreFocus: true });
+            return;
+        }
+        if (sidePanel.open({
+            id: 'slides-text-tools',
+            title: 'Text layout',
+            content: textTools,
+            onClose: () => {
+                textTools.hidden = true;
+                textToolsButton.setAttribute('aria-expanded', 'false');
+            },
+        })) {
+            textToolsButton.setAttribute('aria-expanded', 'true');
+        }
+    });
     addTextButton.addEventListener('click', () => beginShapeText(selection.shape));
 
     function commitTextLayout(control) {
@@ -270,11 +310,13 @@ export function createTextEditor({ moveHistory, notifyChange, runEdit, selectObj
         const numeric = control.type === 'number';
         const value = numeric ? control.valueAsNumber : key === 'wrap' ? control.getAttribute('aria-pressed') !== 'true' : control.value;
         if (control === spacingInput) {
-            if (!textTools.hidden) textToolsButton.click();
-            applyFormat('characterSpacing', Math.round(value * 100) / 100);
+            const rounded = Math.round(value * 100) / 100;
+            control.defaultValue = control.value = String(rounded);
+            applyFormat('characterSpacing', rounded, false);
+            updateDraftWarning();
         } else if (shape?.canEditTextBox === true && shape.textBox && value !== textBoxValue(shape.textBox, key)) {
-            if (!textTools.hidden) textToolsButton.click();
-            (fields.get(selection.paragraph) ?? objects.get(shape)).focus({ preventScroll: true });
+            if (numeric) control.defaultValue = control.value;
+            updateDraftWarning();
             void runEdit({ kind: 'textBox', shape: shape.id, textBox: { [key]: value } });
         }
     }
@@ -294,10 +336,18 @@ export function createTextEditor({ moveHistory, notifyChange, runEdit, selectObj
         control.addEventListener('keydown', event => {
             if (event.isComposing || event.key !== 'Enter' && event.key !== 'Escape') return;
             event.preventDefault();
+            event.stopPropagation();
             if (event.key === 'Enter') commitTextLayout(control);
-            else {
+            else if (control.value !== control.defaultValue) {
                 control.value = control.defaultValue;
-                textToolsButton.click();
+                updateDraftWarning();
+            } else {
+                if (window.CellBridgeSidePanel?.isOpen('slides-text-tools')) {
+                    window.CellBridgeSidePanel.close({ restoreFocus: false });
+                } else if (!textTools.hidden) {
+                    textToolsButton.click();
+                }
+                (fields.get(selection.paragraph) ?? objects.get(selection.shape))?.focus({ preventScroll: true });
             }
         });
     }

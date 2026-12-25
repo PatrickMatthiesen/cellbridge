@@ -65,7 +65,7 @@ export function openLink(anchor) {
     linkOpen.hidden = !validLink(value);
     if (!linkOpen.hidden) linkOpen.href = value;
     controls.link.setAttribute('aria-expanded', 'true');
-    window.CellBridgePanel.open(linkDialog, anchor);
+    window.CellBridgePanel.open(linkDialog, anchor, { modal: true });
     updateHistoryButtons();
     linkUrl.focus();
     linkUrl.select();

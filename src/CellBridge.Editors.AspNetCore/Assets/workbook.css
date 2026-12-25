@@ -70,7 +70,7 @@ button:is([aria-pressed="true"], [aria-expanded="true"]):enabled { background: v
     align-items: center;
 }
 
-.formula-bar, .find-bar { padding: 5px var(--side); border-top: 1px solid #e8ebf0; }
+.formula-bar, .find-bar { padding: 0 var(--side); border-bottom: 1px solid #e2e7ee; }
 .sheets {
     overflow-x: auto;
     overscroll-behavior-x: contain;
@@ -107,59 +107,25 @@ button:is([aria-pressed="true"], [aria-expanded="true"]):enabled { background: v
 .editor-toolbar .font-entry button { inline-size: 22px; padding: 0; }
 .editor-toolbar .font-entry button svg { inline-size: 12px; block-size: 12px; }
 #font-size-menu { width: 112px; }
-#currency-button { inline-size: 54px; padding: 0; font-size: 12px; font-weight: 600; }
-.number-actions { display: grid; grid-template-columns: 1fr auto auto; gap: 4px; }
-.editor-toolbar[data-editor="workbook"] .number-actions .editor-icon { justify-content: center; }
-#number-format { width: 96px; height: var(--editor-control-size); }
-.alignment-entry { position: relative; }
-.alignment-entry svg {
-    position: absolute;
-    top: 50%;
-    left: 5px;
-    width: 16px;
-    height: 16px;
-    transform: translateY(-50%);
-    pointer-events: none;
-    stroke: currentColor;
-    stroke-width: 1.6;
-    stroke-linecap: round;
-}
-.alignment-entry:has(select:disabled) svg { opacity: .46; }
-.alignment-entry:has([value="center"]:checked) path + path { transform: translateX(3px); }
-.alignment-entry:has([value="right"]:checked) path + path { transform: translateX(6px); }
-.alignment-entry:has([value="justify"]:checked) path + path { transform: translateX(-1.2px) scaleX(1.6); }
-#align-horizontal { width: 102px; height: var(--editor-control-size); padding-inline: 26px 2px; }
-:is(#align-horizontal, #number-format):enabled { cursor: pointer; }
-:is(#align-horizontal, #number-format) option[disabled] { color: var(--muted); }
-#auto-sum svg { stroke-width: 2.2; }
-.editor-toolbar[data-editor="workbook"] .editor-tool-panel {
-    display: grid;
-    justify-items: stretch;
-    inline-size: max-content;
-    max-inline-size: min(390px, calc(100vw - 16px));
-}
-.editor-toolbar[data-editor="workbook"] .editor-tool-panel button {
-    justify-content: flex-start;
-    white-space: normal;
-    text-align: start;
-}
-.editor-toolbar[data-editor="workbook"] #table-tools { row-gap: 2px; }
-.editor-toolbar[data-editor="workbook"] #format-tools { inline-size: 350px; grid-template-columns: minmax(0, 1fr); }
+#currency-button { inline-size: auto; min-inline-size: 40px; padding-inline: 6px; font-size: 12.5px; font-weight: 600; }
+#number-format { width: 92px; height: var(--editor-control-size); font-size: 12.5px; }
+#auto-sum svg { stroke-width: 1.6; }
+#format-tools { display: grid; gap: 8px; }
 #format-tools .format-action {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: end;
     gap: 6px;
 }
-#format-tools .border-fields { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) 42px auto; }
-#format-tools .format-action button { background: var(--selected); color: #075d38; }
+#format-tools .border-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+#format-tools .border-fields #apply-border { align-self: end; height: 32px; }
+#format-tools .format-action button { background: var(--selected); color: #075d38; font-weight: 600; padding-inline: 8px; }
 #format-tools .format-action button:enabled:hover { background: #c4e9d7; }
+#format-tools > .editor-side-panel-section > button { justify-content: flex-start; border: 1px solid #e2e7ee; }
 #number-code-help, #format-error { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 #format-error { color: #a12020; }
-#format-tools #border-color { padding: 2px; }
+#format-tools #border-color { padding: 2px; height: 32px; }
 #border-color:enabled { cursor: pointer; }
-#strike { border-top-color: var(--line); }
-#reset-font-name { border-top-color: var(--line); }
 .workbook-format-field {
     display: grid;
     align-content: start;
@@ -174,33 +140,11 @@ button:is([aria-pressed="true"], [aria-expanded="true"]):enabled { background: v
     color: var(--ink);
     background: var(--editor-surface);
     border-color: var(--line);
-    font-size: 14px;
+    font-size: 13px;
 }
-@media (max-width: 350px) {
-    #format-tools .border-fields { grid-template-columns: 2fr 3fr; }
-    #format-tools #border-color { width: 42px; }
-}
-#paste-source { max-width: 190px; overflow-wrap: anywhere; padding-inline: 7px; color: var(--muted); font-size: 12px; }
-#paste-text, #fill-down { border-top-color: var(--line); }
-#paste-tools { min-inline-size: 158px; }
-#paste-tools kbd { margin-inline-start: auto; color: var(--muted); font: inherit; font-size: 12px; }
-#view-tools { min-inline-size: 178px; }
-.selection-hint { max-inline-size: 232px; padding: 4px 7px; color: var(--muted); font-size: 12px; }
-:is(#table-tools-button, #chart-tools-button)[data-selected] { color: var(--editor-accent); background: var(--editor-active); }
-#table-tools:has([data-structure-command="styleTable"]:enabled) .selection-hint,
-#chart-tools:has([data-structure-command="deleteChart"]:enabled) .selection-hint { display: none; }
-#toggle-gridlines, #set-auto-filter { border-top-color: var(--line); }
-#row-column-tools { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.worksheet-axis-tools { display: grid; }
-.worksheet-axis-tools + .worksheet-axis-tools {
-    border-inline-start: 1px solid var(--line);
-    padding-inline-start: 4px;
-}
+#chart-quick-button[data-selected] { color: var(--editor-accent); background: var(--editor-active); }
 
-#extend { display: none; }
 @media (pointer: coarse), (max-width: 780px) {
-    #extend { display: inline-flex; }
-    #extend-view { display: none; }
     .font-entry #font-size { inline-size: 72px; }
     #font-size::placeholder { font-size: inherit; }
     .editor-toolbar .font-entry button { inline-size: 36px; }
@@ -210,32 +154,7 @@ button:is([aria-pressed="true"], [aria-expanded="true"]):enabled { background: v
 }
 @media (780px < width < 1360px) and (pointer: fine) {
     .editor-toolbar[data-editor="workbook"] .editor-toolstrip { padding-inline: 12px; }
-}
-@media (780px < width < 1640px) and (pointer: fine) {
-    /* Keep the native alignment picker and reflect its value in the toolbar icon. */
-    #align-horizontal { width: 40px; padding: 0; text-indent: 45px; }
-    #align-horizontal option { text-indent: 0; }
-    .alignment-entry:has([value="mixed"]:checked) svg { stroke-dasharray: 2 3; }
-    .editor-toolbar #number-format { width: 88px; padding-inline: 4px 20px; font-size: 12px; }
-}
-/* Show labels for the less familiar actions first as the toolbar widens. */
-@media (width < 1360px) {
-    .editor-toolbar button[aria-label]:not(#extend):has(> svg + .editor-label) {
-        inline-size: var(--editor-control-size);
-        padding-inline: 0;
-    }
-    .editor-toolbar button[aria-label]:not(#extend) > svg + .editor-label { display: none; }
-}
-@media (1360px <= width < 1920px) and (pointer: fine) {
-    .editor-toolbar :is(#structure, #auto-sum, #format-tools-button, #paste-tools-button, #view-tools-button) {
-        inline-size: var(--editor-control-size);
-        padding-inline: 0;
-    }
-    :is(#structure, #auto-sum, #format-tools-button, #paste-tools-button, #view-tools-button) .editor-label { display: none; }
-}
-@media (1360px <= width < 1500px) and (pointer: fine) {
-    .editor-toolbar :is(#table-tools-button, #chart-tools-button) { inline-size: var(--editor-control-size); padding-inline: 0; }
-    :is(#table-tools-button, #chart-tools-button) .editor-label { display: none; }
+    .editor-toolbar #number-format { width: 84px; padding-inline: 4px 20px; font-size: 12px; }
 }
 
 dialog.structure-dialog[data-editor-panel] { width: min(340px, calc(100vw - 16px)); }
@@ -383,23 +302,25 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
 #filter-clear svg { width: 14px; height: 14px; }
 #filter-clear:enabled:hover { background: var(--editor-active-hover); }
 
-/* Formula bar and search */
-.formula-bar { gap: 6px; padding-block: 6px; }
-.address, .value-bar, .find-row input { border: 1px solid #d2d9e3; border-radius: 5px; background: white; }
-.name-box { display: flex; align-items: stretch; }
-.address { width: 122px; padding: 0 8px; border-radius: 5px 0 0 5px; font-variant-numeric: tabular-nums; font-weight: 600; }
-#named-ranges { padding-inline: 4px; border: 1px solid #d2d9e3; border-left: 0; border-radius: 0 5px 5px 0; }
-.name-box :focus-visible { z-index: 1; }
-.value-bar { display: flex; min-width: 0; flex: 1; align-items: flex-start; }
-.value-bar:has(textarea:focus) { outline: 2px solid var(--green); outline-offset: -1px; }
+/* Docked hairline formula bar (no floating rounded cards) */
+.formula-bar { gap: 0; padding: 0; background: white; }
+.find-row input { border: 1px solid #d2d9e3; border-radius: 5px; background: white; }
+.name-box { display: flex; align-items: stretch; border-inline-end: 1px solid #e2e7ee; }
+.address { width: 108px; height: 30px; padding: 0 8px; border: 0; border-radius: 0; background: transparent; font-variant-numeric: tabular-nums; font-weight: 600; font-size: 12.5px; }
+#named-ranges { height: 30px; padding-inline: 4px; border: 0; border-radius: 0; color: var(--muted); }
+.name-box :focus-visible { z-index: 1; outline-offset: -2px; }
+.value-bar { display: flex; min-width: 0; flex: 1; align-items: flex-start; border: 0; border-radius: 0; background: transparent; }
+.value-bar:has(textarea:focus) { outline: 0; box-shadow: inset 0 -2px var(--green); }
 #formula-functions {
-    width: 36px;
+    width: 34px;
     height: 30px;
-    border-right-color: var(--line);
-    border-radius: 4px 0 0 4px;
-    color: var(--green);
-    font: italic bold 17px/20px Georgia, serif;
+    border: 0;
+    border-inline-end: 1px solid #e2e7ee;
+    border-radius: 0;
+    color: var(--muted);
+    font: italic 600 14px/20px Georgia, serif;
 }
+#formula-functions:hover:enabled { color: var(--green); background: var(--editor-hover); }
 #function-panel {
     position: fixed;
     z-index: 8;
@@ -412,6 +333,21 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
     background: white;
     box-shadow: 0 5px 22px #1d273624;
     overflow-wrap: anywhere;
+}
+#editor-side-panel #function-panel {
+    position: static;
+    width: 100%;
+    max-width: none;
+    max-height: none;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    overflow: visible;
+}
+#editor-side-panel #function-panel #function-close,
+#editor-side-panel #function-panel #function-title {
+    display: none;
 }
 .function-heading { display: flex; align-items: center; margin: -4px -6px 6px; }
 #function-title { padding-left: 6px; }
@@ -850,9 +786,9 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
 .placeholder { display: grid; flex: 1; place-items: center; padding: 24px; color: var(--muted); }
 
 /* Worksheet navigation and selection details */
-.workbook-footer, .status-bar { padding-inline: var(--side); border-top: 1px solid var(--line); }
-.workbook-footer { position: relative; gap: 6px; background: #f6f8fa; }
-.sheet-navigation { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.workbook-footer, .status-bar { padding-inline: var(--editor-gutter, 12px); border-top: 1px solid #e2e7ee; }
+.workbook-footer { position: relative; gap: 6px; background: #f8f9fb; min-block-size: 32px; }
+.sheet-navigation { display: flex; align-items: stretch; gap: 4px; min-width: 0; max-width: 100%; }
 .workbook-footer .editor-zoom { margin-inline-start: auto; }
 .sheet-picker {
     position: relative;
@@ -860,11 +796,11 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
     flex: none;
     align-items: center;
     gap: 2px;
-    min-height: 32px;
-    padding-inline: 5px;
-    border: 1px solid var(--line);
-    border-radius: 5px;
-    background: white;
+    min-height: 28px;
+    padding-inline: 6px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
     white-space: nowrap;
 }
 .sheet-picker svg { width: 14px; height: 14px; }
@@ -876,21 +812,28 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
     opacity: 0;
     cursor: pointer;
 }
-.sheet-picker:hover { background: var(--hover); }
+.sheet-picker:hover { background: var(--editor-hover); }
 .sheet-picker:has(:focus-visible) { outline: 2px solid var(--green); outline-offset: -2px; }
-.sheets { display: flex; gap: 2px; min-width: 0; padding-block: 4px; }
+.sheets { display: flex; gap: 0; min-width: 0; padding-block: 0; }
 .sheets button {
     display: block;
     max-width: 100%;
-    height: 30px;
-    padding: 0 12px;
-    border-radius: var(--editor-control-radius);
+    height: 32px;
+    padding: 0 13px;
+    border: 0;
+    border-inline-end: 1px solid #e8ecf2;
+    border-radius: 0;
     color: var(--muted);
     overflow: hidden;
     text-overflow: ellipsis;
 }
-.sheets button[aria-pressed="true"]:enabled { background: var(--selected); color: #075d38; font-weight: 600; }
-.sheets button:focus-visible { outline-offset: -3px; }
+.sheets button[aria-pressed="true"]:enabled {
+    background: white;
+    color: #075d38;
+    font-weight: 600;
+    box-shadow: inset 0 -2px var(--green);
+}
+.sheets button:focus-visible { outline-offset: -2px; }
 .sheet-actions, .sheet-name-controls { display: flex; align-items: center; gap: 4px; }
 .sheet-actions button { min-width: 32px; padding-inline: 5px; }
 #sheet-menu svg { stroke-width: 3; }
@@ -914,10 +857,14 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
 .status-bar {
     /* A pending calculation or a selection summary shouldn't move the bottom row. */
     --status-padding: 5px;
+    display: flex;
+    align-items: center;
     min-height: calc(1lh + 1px + var(--status-padding) + max(var(--status-padding), env(safe-area-inset-bottom)));
     gap: 4px 12px;
     flex-wrap: wrap;
-    padding-block: var(--status-padding) max(var(--status-padding), env(safe-area-inset-bottom));
+    padding: var(--status-padding) var(--side) max(var(--status-padding), env(safe-area-inset-bottom));
+    border-top: 1px solid #ebeff4;
+    background: #fafbfd;
     color: var(--muted);
     font-size: 12px;
 }
@@ -943,23 +890,17 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
 #extend-help:not([hidden]) ~ #cell-state { display: none; }
 #cell-state:empty, #summary:empty { display: none; }
 #worksheet-help {
-    margin: auto;
-    padding: 20px;
-    width: min(460px, 95vw);
-    max-height: 90dvh;
-    border: 1px solid var(--line);
-    border-radius: 10px;
     color: var(--ink);
-    box-shadow: 0 10px 38px #1d273625;
-    line-height: 1.55;
+    line-height: 1.5;
+    font-size: 13px;
 }
-#worksheet-help::backdrop { background: #1d273628; }
-#worksheet-help button { position: absolute; top: 14px; right: 12px; }
-#worksheet-help h2 { margin: 0; font-size: 17px; }
-#worksheet-help section { margin-top: 14px; }
-#worksheet-help h3 { margin: 0 0 4px; font-size: 14px; }
-#worksheet-help ul { margin: 0; padding-inline-start: 18px; }
-#worksheet-help li + li { margin-top: 3px; }
+#editor-side-panel #worksheet-help > h2,
+#editor-side-panel #worksheet-help > button[popovertargetaction="hide"] { display: none; }
+#worksheet-help section { margin-top: 12px; }
+#worksheet-help section:first-of-type { margin-top: 0; }
+#worksheet-help h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+#worksheet-help ul { margin: 0; padding-inline-start: 16px; }
+#worksheet-help li + li { margin-top: 4px; }
 #worksheet-help :is(code, kbd) { color: var(--green); overflow-wrap: anywhere; }
 
 @media (max-width: 680px) {

@@ -41,32 +41,22 @@
                         <option value="suggesting">Suggesting</option>
                         <option value="viewing">Viewing</option>
                     </select>
-                    <button type="button" id="add-comment" aria-label="Add comment" title="Add comment to selection or paragraph (Ctrl or Cmd + Alt + M)" aria-keyshortcuts="Control+Alt+m Meta+Alt+m">
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19 3H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h3v3l5-3h6a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2ZM8 11h8m-4-4v8"/></svg>
-                        <span>Comment</span>
-                    </button>
                     <button type="button" id="review-toggle" title="Review" aria-controls="review-panel" aria-expanded="false" hidden>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M11 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6M17 3l4 4-10 10-5 1 1-5z"/></svg>
                         <span class="review-label">Review</span><span id="review-count"></span>
                     </button>
                 </div>
             </div>
-            <button type="button" id="find-toggle" title="Find and replace (Ctrl or Cmd + F)" aria-label="Find and replace" aria-keyshortcuts="Control+f Meta+f Control+h Meta+h" aria-controls="find-panel" aria-expanded="false" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg>
-                <span>Find</span>
-            </button>
             <button type="button" id="focus-mode" title="Focus mode" aria-label="Focus mode" disabled>
                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg>
                 <span class="focus-label">Focus</span><span class="exit-label">Exit focus</span>
-            </button>
-            <button id="download-copy" type="button" aria-label="Download a copy" title="Download a copy (.docx)">
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
             </button>
             <button id="save" type="button" title="Save (Ctrl or Cmd + S)" aria-keyshortcuts="Control+s Meta+s" disabled>
                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 3v6h7V3M7 21v-7h10v7"/></svg>
                 <span>Save</span>
             </button>
         </header>
+        <nav class="editor-menubar" role="menubar" aria-label="Document menu"></nav>
         <p class="editor-sync-status" role="status"></p>
 
         <div class="tools editor-toolbar" id="tools" role="group" aria-label="Document tools" data-editor="word">
@@ -87,9 +77,9 @@
                         <button id="style-heading3" type="button" data-style="heading3" aria-pressed="false" tabindex="-1" disabled><span>Heading 3</span></button>
                         <button id="style-quote" type="button" data-style="quote" aria-pressed="false" tabindex="-1" disabled><span>Quote</span></button>
                     </div>
-                    <button id="word-style-expand" class="editor-icon" type="button" aria-label="Expand paragraph styles" title="Expand paragraph styles"
+                    <button id="word-style-expand" type="button" aria-label="Paragraph style" title="Paragraph style"
                             aria-expanded="false" aria-controls="word-style-gallery" disabled>
-                        <span class="gallery-label" aria-hidden="true">Styles</span>
+                        <span class="gallery-label">Normal</span>
                         <svg class="chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
                     </button>
                     <button id="word-style-edit" class="editor-icon" type="button" aria-label="Edit style" title="Edit style"
@@ -144,22 +134,16 @@
                 <div class="editor-group" role="group" aria-label="Text formatting">
                     <button class="editor-icon" data-mark="bold" type="button" aria-label="Bold" aria-pressed="false" aria-keyshortcuts="Control+b Meta+b"
                             title="Bold (Ctrl or Cmd + B)" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="3" d="M7 12h6.5a4 4 0 0 0 0-8H7v16h7a4 4 0 0 0 0-8"/></svg>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="2.4" d="M7 12h6.5a4 4 0 0 0 0-8H7v16h7a4 4 0 0 0 0-8"/></svg>
                     </button>
                     <button class="editor-icon" data-mark="italic" type="button" aria-label="Italic" aria-pressed="false" aria-keyshortcuts="Control+i Meta+i" title="Italic (Ctrl or Cmd + I)" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="2.2" d="M10 4h9m-4.5 0-5 16M5 20h9"/></svg>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="1.8" d="M10 4h9m-4.5 0-5 16M5 20h9"/></svg>
                     </button>
                     <button class="editor-icon" data-mark="underline" type="button" aria-label="Underline" aria-pressed="false" aria-keyshortcuts="Control+u Meta+u" title="Underline (Ctrl or Cmd + U)" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3.5V10a6 6 0 0 0 12 0V3.5M4.5 20h15"/></svg>
                     </button>
                     <button class="editor-icon" data-mark="strike" type="button" aria-label="Strikethrough" aria-pressed="false" title="Strikethrough" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 7c-.6-4.8-10-4.5-10 .2 0 2.3 2 3.5 5 4.8 3 1.2 5 2.3 5 4.4 0 5-10 5.6-11 .2M3 12h18"/></svg>
-                    </button>
-                    <button id="subscript" class="editor-icon" type="button" aria-label="Subscript" aria-pressed="false" title="Subscript" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m3 5 9 12M12 5 3 17m12-2a3 3 0 1 1 5 2l-5 5h6"/></svg>
-                    </button>
-                    <button id="superscript" class="editor-icon" type="button" aria-label="Superscript" aria-pressed="false" title="Superscript" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m3 7 9 12M12 7 3 19M15 5a3 3 0 1 1 5 2l-5 5h6"/></svg>
                     </button>
                     <label class="color-picker" title="Text color">
                         <svg aria-hidden="true" viewBox="0 0 24 24">
@@ -188,23 +172,19 @@
                     </button>
                 </div>
                 <div class="editor-group" role="group" aria-label="Paragraph formatting">
+                    <button id="word-align-button" class="editor-icon editor-dropdown" type="button" aria-label="Alignment" title="Alignment"
+                            aria-haspopup="menu" aria-expanded="false" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 10h11M3 15h18M3 20h11"/></svg>
+                    </button>
+                    <button id="line-spacing" class="editor-icon editor-dropdown" type="button" role="combobox" aria-label="Line spacing" title="Line spacing"
+                            aria-expanded="false" aria-haspopup="listbox" aria-controls="spacing-options" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16M3 7l3-3 3 3m-6 10 3 3 3-3M12 5h9m-9 7h9m-9 7h9"/></svg>
+                    </button>
                     <button type="button" id="bullet-list" class="editor-icon" title="Bulleted list" aria-label="Bulleted list" aria-pressed="false" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5h12M9 12h12M9 19h12"/><path stroke-width="3.3" d="M3.5 5h.1m-.1 7h.1m-.1 7h.1"/></svg>
                     </button>
                     <button type="button" id="ordered-list" class="editor-icon" title="Numbered list" aria-label="Numbered list" aria-pressed="false" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 5h11M10 12h11M10 19h11"/><path stroke-width="1.5" d="M2.5 4 5 2.5v6M3 8.5h4M2.5 15a2.1 2.1 0 0 1 4.2 0c0 1.9-2.8 3.1-4.2 5.5H7"/></svg>
-                    </button>
-                    <button class="editor-icon" data-align="left" type="button" aria-label="Align left" aria-pressed="false" title="Align left" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 10h11M3 15h18M3 20h11"/></svg>
-                    </button>
-                    <button class="editor-icon" data-align="center" type="button" aria-label="Center" aria-pressed="false" title="Center text" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M6.5 10h11M3 15h18M6.5 20h11"/></svg>
-                    </button>
-                    <button class="editor-icon" data-align="right" type="button" aria-label="Align right" aria-pressed="false" title="Align right" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18m-11 5h11M3 15h18m-11 5h11"/></svg>
-                    </button>
-                    <button class="editor-icon" data-align="justify" type="button" aria-label="Justify" aria-pressed="false" title="Justify" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 10h18M3 15h18M3 20h18"/></svg>
                     </button>
                     <button id="decrease-indent" class="editor-icon" type="button" aria-label="Decrease indent" title="Decrease indent" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18M3 20h18M11 9h10m-10 6h10M7 9l-3 3 3 3"/></svg>
@@ -212,34 +192,11 @@
                     <button id="increase-indent" class="editor-icon" type="button" aria-label="Increase indent" title="Increase indent" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18M3 20h18M11 9h10m-10 6h10M4 9l3 3-3 3"/></svg>
                     </button>
-                    <button id="line-spacing" class="editor-icon editor-dropdown" type="button" role="combobox" aria-label="Line spacing" title="Line spacing"
-                            aria-expanded="false" aria-haspopup="listbox" aria-controls="spacing-options" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16M3 7l3-3 3 3m-6 10 3 3 3-3M12 5h9m-9 7h9m-9 7h9"/></svg>
-                    </button>
                 </div>
-                <div class="editor-group" role="group" aria-label="Insert and table layout">
+                <div class="editor-group" role="group" aria-label="Insert">
                     <button id="word-link" class="editor-icon" type="button" aria-label="Insert or edit link" title="Insert or edit hyperlink (Ctrl or Cmd + K)"
                             aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" aria-controls="link-dialog" aria-expanded="false" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 15 6-6m-5-1 3.5-3.5a4.25 4.25 0 0 1 6 6L16 14m-2 2-3.5 3.5a4.25 4.25 0 0 1-6-6L8 10"/></svg>
-                    </button>
-                    <button id="insert-page-break" class="editor-icon" type="button" aria-label="Insert page break"
-                            aria-keyshortcuts="Control+Enter Meta+Enter" title="Insert page break (Ctrl or ⌘ + Enter)" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 8V3h10l4 4v1M5 16v5h14v-5M3 12h3m4 0h4m4 0h3"/></svg>
-                    </button>
-                    <div class="word-contents-actions" role="group" aria-label="Table of contents">
-                        <button id="word-contents" class="editor-icon" type="button" aria-label="Insert table of contents"
-                                title="Insert a table of contents from headings (TOC)" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h10m-7 7h6m-6 7h9M20 5h1m-1 7h1m-1 7h1"/><path stroke-dasharray=".1 3" d="M16 5h2m-3 7h3m0 7h1"/></svg>
-                        </button>
-                        <button id="word-contents-options" type="button" aria-label="Table of contents options"
-                                title="Choose headings, edit labels and update page numbers" aria-haspopup="dialog"
-                                aria-controls="object-dialog" aria-expanded="false" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg>
-                        </button>
-                    </div>
-                    <button id="word-note" class="editor-icon" type="button" aria-label="Insert footnote or endnote"
-                            title="Insert footnote (Ctrl+Alt+F) or endnote (Ctrl+Alt+D)" aria-haspopup="menu" aria-expanded="false" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8h8m-8 5h10M3 19h8m3-14 3-2v7m-2 0h4m-4 6 3.5 3.5L22 16"/></svg>
                     </button>
                     <button id="word-insert-picture" class="editor-icon" type="button" aria-label="Insert picture"
                             title="Insert a PNG or JPEG picture" aria-describedby="word-picture-help" disabled>
@@ -248,17 +205,27 @@
                     <button id="word-insert-table" class="editor-icon" type="button" aria-label="Insert table" title="Insert table" aria-haspopup="dialog" aria-controls="object-dialog" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 5H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-7M3 10h10m-10 4.5h18M9 10v9m6-6v6M18 2v8m-4-4h8"/></svg>
                     </button>
-                    <button id="word-table-layout" class="editor-icon" type="button" aria-label="Table layout"
-                            aria-haspopup="dialog" aria-controls="object-dialog" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 20H3V4h18v7M3 9h18M3 14h10M9 9v11m6-11v2m1 9 5-5m-6 1 2-2m2 7 2-2"/></svg>
-                    </button>
-                </div>
-                <div class="editor-group" role="group" aria-label="Document view">
-                    <button type="button" id="print" class="editor-icon" title="Print document" aria-label="Print document" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 9V3h12v6M6 17H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2M6 14h12v7H6zM18 11.5h.5"/></svg>
+                    <button type="button" id="add-comment" class="editor-icon" aria-label="Add comment" title="Add comment to selection or paragraph (Ctrl or Cmd + Alt + M)" aria-keyshortcuts="Control+Alt+m Meta+Alt+m" disabled>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19 3H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h3v3l5-3h6a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2ZM8 11h8m-4-4v8"/></svg>
                     </button>
                 </div>
             </div>
+        </div>
+        <div class="editor-command-bridges" hidden>
+            <button type="button" id="find-toggle" title="Find and replace (Ctrl or Cmd + F)" aria-label="Find and replace" aria-keyshortcuts="Control+f Meta+f Control+h Meta+h" aria-controls="find-panel" aria-expanded="false" disabled>Find</button>
+            <button id="download-copy" type="button" aria-label="Download a copy" title="Download a copy (.docx)">Download</button>
+            <button type="button" id="print" title="Print document" aria-label="Print document">Print</button>
+            <button id="subscript" type="button" aria-label="Subscript" aria-pressed="false" disabled>Subscript</button>
+            <button id="superscript" type="button" aria-label="Superscript" aria-pressed="false" disabled>Superscript</button>
+            <button data-align="left" type="button" aria-label="Align left" aria-pressed="false" disabled>Align left</button>
+            <button data-align="center" type="button" aria-label="Center" aria-pressed="false" disabled>Center</button>
+            <button data-align="right" type="button" aria-label="Align right" aria-pressed="false" disabled>Align right</button>
+            <button data-align="justify" type="button" aria-label="Justify" aria-pressed="false" disabled>Justify</button>
+            <button id="insert-page-break" type="button" aria-label="Insert page break" aria-keyshortcuts="Control+Enter Meta+Enter" disabled>Page break</button>
+            <button id="word-contents" type="button" aria-label="Insert table of contents" disabled>Table of contents</button>
+            <button id="word-contents-options" type="button" aria-label="Table of contents options" aria-haspopup="dialog" aria-controls="object-dialog" aria-expanded="false" disabled>TOC options</button>
+            <button id="word-note" type="button" aria-label="Insert footnote or endnote" aria-haspopup="menu" aria-expanded="false" disabled>Notes</button>
+            <button id="word-table-layout" type="button" aria-label="Table layout" aria-haspopup="dialog" aria-controls="object-dialog" disabled>Table layout</button>
         </div>
         <div id="highlight-options" class="toolbar-popup" role="listbox" aria-label="Text highlight color" hidden>
             <div id="highlight-yellow" class="highlight-swatch" role="option" data-highlight="yellow" aria-label="Yellow" title="Yellow" aria-selected="false"></div>

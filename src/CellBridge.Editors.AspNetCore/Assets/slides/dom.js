@@ -13,6 +13,7 @@ export const notesField = {
 };
 
 export const formatTools = byId('paragraph-tools');
+export const slideAlignButton = byId('slide-align-button');
 export const textToolsButton = byId('text-tools-button');
 export const textTools = byId('text-tools');
 export const addTextButton = byId('add-shape-text');

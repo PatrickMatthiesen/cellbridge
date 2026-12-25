@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const script = await readFile(new URL('editor-toolbar.js', assets), 'utf8');
@@ -57,9 +58,9 @@ async function openEditor(t, name, { width = 1280, stripWidth = 320, scrollWidth
 
     window.eval(script);
 
-    const [left, right] = [...toolbar.querySelectorAll('.editor-strip-scroll')];
+    const overflow = toolbar.querySelector('.editor-overflow-trigger');
     return {
-        window, document, strip, editor, skip, left, right,
+        window, document, strip, editor, skip, overflow,
         panel: trigger => document.getElementById(trigger.getAttribute('aria-controls')),
         key(target, key, options) {
             const event = new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
@@ -103,111 +104,144 @@ for (const name of ['Word', 'Workbook', 'Slides']) {
     });
 }
 
-for (const [name, triggerSelector, panelId] of [
-    ['Workbook', '#structure', 'row-column-tools'],
-    ['Slides', '#table-tools-button', 'table-tools'],
-]) {
-    test(name + ' opens and dismisses tool panels by keyboard and pointer', async t => {
-        const { window, document, editor, strip, panel, key } = await openEditor(t, name);
-        const trigger = strip.querySelector(triggerSelector);
-        assert.equal(trigger.getAttribute('aria-controls'), panelId);
-        const tools = panel(trigger);
-        assert.equal(tools.hidden, true);
-        assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+test('shared docked side panel opens, switches exclusively, auto-hides restored content without onClose and closes on Escape', async t => {
+    const { window, document, editor, key } = await openEditor(t, 'Workbook');
+    window.eval(await readFile(new URL('editor-sidepanel.js', assets), 'utf8'));
+    const first = document.getElementById('format-tools');
+    const second = document.getElementById('worksheet-help');
+    assert.equal(first.hidden, true);
+    assert.equal(second.hidden, true);
+    const firstParent = first.parentNode;
 
-        editor.focus();
-        trigger.focus();
-        assert.equal(key(trigger, 'ArrowDown').defaultPrevented, true);
-        assert.equal(tools.hidden, false);
-        assert.equal(trigger.getAttribute('aria-expanded'), 'true');
-        assert.ok(tools.contains(document.activeElement));
+    assert.equal(window.CellBridgeSidePanel.open({
+        id: 'sheets-format',
+        title: 'Format & borders',
+        content: first,
+        restoreFocus: editor,
+    }), true);
+    assert.equal(document.body.dataset.sidePanel, 'sheets-format');
+    assert.equal(first.hidden, false);
 
-        assert.equal(key(document.activeElement, 'Escape').defaultPrevented, true);
-        assert.equal(tools.hidden, true);
-        assert.equal(trigger.getAttribute('aria-expanded'), 'false');
-        assert.equal(document.activeElement, trigger);
+    assert.equal(window.CellBridgeSidePanel.open({
+        id: 'sheets-help',
+        title: 'Worksheet help',
+        content: second,
+        restoreFocus: editor,
+    }), true);
+    // Restoring first content must automatically hide it even without an onClose callback.
+    assert.equal(first.hidden, true);
+    assert.equal(first.parentNode, firstParent);
+    assert.equal(document.body.dataset.sidePanel, 'sheets-help');
+    assert.equal(second.hidden, false);
 
-        assert.equal(key(trigger, 'Escape').defaultPrevented, true);
-        assert.equal(document.activeElement, editor);
+    assert.equal(key(document.activeElement, 'Escape').defaultPrevented, true);
+    assert.equal(second.hidden, true);
+    assert.equal(document.body.dataset.sidePanel, undefined);
+    assert.equal(document.activeElement, editor);
 
-        trigger.click();
-        assert.equal(tools.hidden, false);
-        trigger.click();
-        assert.equal(tools.hidden, true);
-        assert.equal(document.activeElement, trigger);
+    // Refusing to close a dirty active side panel must prevent CellBridgePanel.open from opening a second dialog.
+    window.eval(await readAsset('editor-session.js'));
+    assert.equal(window.CellBridgeSidePanel.open({
+        id: 'dirty-inspector',
+        title: 'Dirty Inspector',
+        content: first,
+        canClose: () => false,
+    }), true);
+    const secondDialog = document.getElementById('filter-dialog');
+    assert.equal(window.CellBridgePanel.open(secondDialog, editor, { docked: true, id: 'sheets-filter', title: 'Filter view' }), false);
+    assert.equal(secondDialog.open, false);
+    assert.equal(window.CellBridgeSidePanel.activeId, 'dirty-inspector');
+    window.CellBridgeSidePanel.close({ force: true });
+});
 
-        trigger.click();
-        editor.dispatchEvent(new window.Event('pointerdown', { bubbles: true }));
-        assert.equal(tools.hidden, true);
+test('slim menubar supports hover-glide, arrow navigation, blocks outside editor keys, preserves focus and syncs with Command Palette', async t => {
+    const { window, document, editor, key } = await openEditor(t, 'Word');
+    window.eval(await readFile(new URL('editor-menu.js', assets), 'utf8'));
+    window.eval(await readFile(new URL('editor-menubar.js', assets), 'utf8'));
+    window.eval(await readFile(new URL('editor-commands.js', assets), 'utf8'));
+    let ran = '';
+    window.CellBridgeMenubar.register([
+        { id: 'file', label: 'File', items: [{ id: 'menu-custom-export', label: 'Export bundle', shortcut: 'Control+e', run: () => { ran = 'export'; } }] },
+        { id: 'view', label: 'View', items: [{ id: 'menu-toggle-grid', label: 'Toggle guides', checked: false, run: () => { ran = 'guides'; } }] },
+    ]);
+    const fileBtn = document.getElementById('menubar-file');
+    const viewBtn = document.getElementById('menubar-view');
+    assert.equal(fileBtn.getAttribute('role'), 'menuitem');
+    editor.focus();
+    assert.equal(fileBtn.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 })), false);
+    assert.equal(document.activeElement, editor);
+    fileBtn.click();
+    assert.equal(fileBtn.getAttribute('aria-expanded'), 'true');
 
-        trigger.click();
-        assert.equal(tools.hidden, false);
+    // Mouse-opened menus intercept Delete, Enter, Space, shortcuts and ArrowDown before they reach the editor.
+    let editorLeaked = 0;
+    editor.addEventListener('keydown', () => { editorLeaked++; });
+    assert.equal(key(editor, 'Delete').defaultPrevented, true);
+    assert.equal(key(editor, 'Enter').defaultPrevented, true);
+    assert.equal(key(editor, ' ').defaultPrevented, true);
+    assert.equal(key(editor, 'b', { ctrlKey: true }).defaultPrevented, true);
+    assert.equal(key(editor, 'ArrowDown', { ctrlKey: true }).defaultPrevented, true);
+    assert.equal(editorLeaked, 0);
+    assert.equal(key(editor, 'ArrowDown').defaultPrevented, true);
+    assert.equal(editorLeaked, 0);
+    const firstItem = document.querySelector('[role="menu"] [role="menuitem"]');
+    assert.equal(document.activeElement, firstItem);
 
-        trigger.disabled = true;
-        await Promise.resolve();
-        assert.equal(tools.hidden, true);
-        assert.equal(trigger.getAttribute('aria-expanded'), 'false');
-    });
-}
+    // ArrowRight switches cleanly to the adjacent menu.
+    assert.equal(key(firstItem, 'ArrowRight').defaultPrevented, true);
+    assert.equal(fileBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(viewBtn.getAttribute('aria-expanded'), 'true');
+    const toggleItem = document.querySelector('[role="menu"] [role="menuitemcheckbox"]');
+    assert.equal(toggleItem.getAttribute('aria-checked'), 'false');
 
-test('narrow toolstrip shows scroll buttons, preserves formula focus and reveals focused tools', async t => {
-    const { window, document, strip, left, right, key, resize } = await openEditor(t, 'Workbook', {
+    // Running a menu command that sets no focus destination restores focus instead of dropping to body.
+    toggleItem.click();
+    assert.equal(ran, 'guides');
+    assert.notEqual(document.activeElement, document.body);
+    assert.equal(document.activeElement, editor);
+
+    // Keyboard open -> hover adjacent menu -> Escape keeps focus on the menubar instead of dropping to body.
+    fileBtn.focus();
+    assert.equal(key(fileBtn, 'ArrowDown').defaultPrevented, true);
+    viewBtn.dispatchEvent(new window.Event('pointerenter', { bubbles: true }));
+    assert.equal(fileBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(viewBtn.getAttribute('aria-expanded'), 'true');
+    assert.notEqual(document.activeElement, document.body);
+    key(document.activeElement, 'Escape');
+    assert.equal(viewBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(document.activeElement, viewBtn);
+
+    // Command Palette includes menubar-registered commands and closes cleanly before teardown.
+    document.querySelector('.editor-command-trigger').click();
+    const search = document.querySelector('.editor-command-input');
+    search.value = 'Export bundle';
+    search.dispatchEvent(new window.Event('input', { bubbles: true }));
+    assert.match(document.querySelector('#editor-command-results').textContent, /Export bundle/);
+    key(search, 'Escape');
+});
+
+test('narrow toolstrip shows overflow button, preserves formula focus and hides overflow on desktop', async t => {
+    const { window, document, strip, overflow, key, resize } = await openEditor(t, 'Workbook', {
         width: 390, stripWidth: 300, scrollWidth: 700,
     });
-    assert.equal(left.hidden, false);
-    assert.equal(right.hidden, false);
-    assert.equal(left.getAttribute('aria-label'), 'Scroll tools left');
-    assert.equal(right.getAttribute('aria-label'), 'Scroll tools right');
-    assert.equal(left.getAttribute('aria-disabled'), 'true');
-    assert.equal(right.getAttribute('aria-disabled'), 'false');
+    assert.ok(overflow);
+    assert.equal(overflow.hidden, false);
+    assert.equal(overflow.getAttribute('aria-label'), 'More tools');
 
     const formula = document.querySelector('#value');
     formula.disabled = false;
     formula.value = '=SUM(A1:';
     formula.focus();
     formula.setSelectionRange(5, 7);
-    assert.equal(right.dispatchEvent(new window.MouseEvent('mousedown', {
+    assert.equal(overflow.dispatchEvent(new window.MouseEvent('mousedown', {
         bubbles: true, cancelable: true, button: 0,
     })), false);
-    right.click();
-    assert.ok(strip.scrollLeft > 0);
     assert.equal(document.activeElement, formula);
     assert.equal(formula.selectionStart, 5);
     assert.equal(formula.selectionEnd, 7);
-    assert.equal(left.getAttribute('aria-disabled'), 'false');
 
-    right.focus();
-    for (let click = 0; click < 5; click++) right.click();
-    assert.equal(strip.scrollLeft, strip.scrollWidth - strip.clientWidth);
-    assert.equal(right.getAttribute('aria-disabled'), 'true');
-
-    left.click();
-    assert.equal(right.getAttribute('aria-disabled'), 'false');
-
-    const sortAsc = strip.querySelector('#sort-ascending');
-    const sortDesc = strip.querySelector('#sort-descending');
-    for (const [control, start, width] of [[sortAsc, 280, 32], [sortDesc, 330, 32]]) {
-        control.getBoundingClientRect = () => new window.DOMRect(32 + start - strip.scrollLeft, 44, width, 32);
-    }
-    strip.scrollLeft = 40;
-    sortDesc.dispatchEvent(new window.Event('pointerdown', { bubbles: true }));
-    sortDesc.focus();
-    assert.equal(strip.scrollLeft, 40);
-    sortDesc.click();
-    assert.equal(strip.scrollLeft, 40);
-
-    sortAsc.focus();
-    sortDesc.focus();
-    assert.equal(strip.scrollLeft, 62);
-    strip.scrollLeft = 0;
-    key(sortDesc, 'ArrowDown');
-    assert.equal(strip.scrollLeft, 62);
-
-    right.focus();
-    resize(781, 781, 781);
-    assert.equal(left.hidden, true);
-    assert.equal(right.hidden, true);
-    assert.ok(strip.contains(document.activeElement));
+    resize(1280, 1280, 1280);
+    assert.equal(overflow.hidden, true);
 
     formula.focus();
     assert.equal(key(formula, 'F10', { altKey: true }).defaultPrevented, true);
