@@ -5,11 +5,12 @@ import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const [html, session, { outputFiles: [script] }] = await Promise.all([
     readFile(new URL('Word.html', assets), 'utf8'),
-    readFile(new URL('editor-session.js', assets), 'utf8'),
+    readAsset('editor-session.js'),
     build({ entryPoints: [fileURLToPath(new URL('word.js', assets))], bundle: true, format: 'iife', write: false }),
 ]);
 

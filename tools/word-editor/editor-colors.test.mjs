@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
+import { readAsset as read } from './test-assets.mjs';
 
-const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
-const read = file => readFile(new URL(file, assets), 'utf8');
 const scripts = await Promise.all(['editor-session.js', 'editor-toolbar.js', 'editor-colors.js'].map(read));
 
 async function setup(t, name) {
@@ -50,6 +48,7 @@ for (const name of ['Word', 'Workbook', 'Slides']) {
             shared ??= palette();
             assert.equal(palette(), shared);
             assert.ok(find('[aria-label="Theme colors"]'));
+            assert.equal(!!find('.editor-color-reset'), name === 'Workbook' && field.id === 'fill-color');
             const red = find('[aria-label="Standard colors"] [data-color="#ff0000"]');
             assert.match(red.getAttribute('aria-label'), /Red #FF0000/);
             red.click();
@@ -89,6 +88,43 @@ test('arrow keys move one tab stop without applying, Escape restores the toolbar
     outside.focus();
     assert.equal(palette(), null);
     assert.equal(document.activeElement, outside);
+});
+
+test('No fill shares keyboard navigation with colors without emitting a fallback color', async t => {
+    const { document, find, palette, key } = await setup(t, 'Workbook');
+    const field = find('#fill-color'), action = find('#no-fill');
+    field.disabled = action.disabled = false;
+    field.value = '#ffffff';
+    const events = [];
+    action.addEventListener('click', () => events.push('reset'));
+    for (const type of ['input', 'change']) field.addEventListener(type, () => events.push(type));
+    field.focus();
+    key('ArrowDown');
+    const reset = palette().firstElementChild;
+    assert.equal(reset.textContent, 'No fill');
+    assert.equal(reset.getAttribute('aria-pressed'), 'false');
+    assert.equal(document.activeElement.dataset.color, '#ffffff');
+    key('ArrowRight');
+    key('ArrowUp');
+    assert.equal(document.activeElement, reset);
+    key('ArrowDown');
+    assert.equal(document.activeElement.dataset.color, '#ffffff');
+    key('Home');
+    assert.equal(document.activeElement, reset);
+    assert.equal(palette().querySelectorAll('[tabindex="0"]').length, 1);
+    key('Escape');
+    assert.equal(document.activeElement, field);
+    assert.deepEqual(events, []);
+    key('Enter');
+    find('.editor-color-reset').click();
+    assert.equal(document.activeElement, field);
+    assert.equal(palette(), null);
+    assert.deepEqual(events, ['reset']);
+    field.click();
+    assert.equal(find('[aria-label="Recent colors"]'), null);
+    field.disabled = true;
+    find('.editor-color-reset').click();
+    assert.deepEqual(events, ['reset']);
 });
 
 test('Search tools opens the shared palette without requesting a native color picker', async t => {

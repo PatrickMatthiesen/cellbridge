@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
-const script = await readFile(new URL('editor-session.js', assets), 'utf8');
+const script = await readAsset('editor-session.js');
 const css = await readFile(new URL('editor-toolbar.css', assets), 'utf8');
 
 function setup(t) {

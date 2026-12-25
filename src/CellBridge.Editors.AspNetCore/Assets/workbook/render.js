@@ -13,7 +13,7 @@ import {
 } from './grid-view.js';
 import { inputColumns, inputRow } from './inputs.js';
 import {
-    appearanceAt, paintRowLabels, renderedCell, renderedRows, tablePaintForRow, updateCellContent
+    appearanceAt, paintGridlines, paintRowLabels, renderedCell, renderedRows, tablePaintForRow, updateCellContent
 } from './paint.js';
 import { cursor, gesture, inputState, model } from './state.js';
 
@@ -179,6 +179,7 @@ export function renderGrid(force = false) {
         if (rendered.node !== next) rows.insertBefore(rendered.node, next);
         next = rendered.node.nextElementSibling;
     }
+    paintGridlines(true);
     sizeSplitMerges(scroll);
     updateActiveDescendant();
 }

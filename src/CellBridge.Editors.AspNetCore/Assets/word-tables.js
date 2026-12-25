@@ -258,16 +258,19 @@ export function tableDOM(table, matches = [], editable = false) {
             return ['tr', { 'data-word-cant-split': row.cantSplit === true ? '' : null,
                 style: height ? `height:${height}` : null }, ...row.cells.map(cell => {
                 const attrs = cellAttributes(cell, header);
+                // Readers and writers use the same grid coordinates for shared selections.
+                while (occupiedUntil[column] > rowIndex) column++;
+                attrs['data-row'] = rowIndex;
+                attrs['data-column'] = column;
+                const width = attrs.colspan ?? 1;
+                for (let offset = 0; offset < width; offset++)
+                    occupiedUntil[column + offset] = rowIndex + (attrs.rowspan ?? 1);
+                column += width;
                 if (canEditStructure) {
-                    while (occupiedUntil[column] > rowIndex) column++;
                     const hasObjectEdit = cell.paragraphs.some(p => p.tableParagraph != null &&
                         (p.canEditText === true || p.picture?.canEdit === true));
                     Object.assign(attrs, { 'data-word-cell': '', 'data-table-index': tableIndex,
-                        'data-row': rowIndex, 'data-column': column, tabindex: hasObjectEdit ? -1 : 0,
-                        'aria-keyshortcuts': objectMenuShortcuts });
-                    for (let offset = 0; offset < cell.colSpan; offset++)
-                        occupiedUntil[column + offset] = rowIndex + cell.rowSpan;
-                    column += cell.colSpan;
+                        tabindex: hasObjectEdit ? -1 : 0, 'aria-keyshortcuts': objectMenuShortcuts });
                 }
                 return [header ? 'th' : 'td', attrs, ...cellContent(cell)];
             })];

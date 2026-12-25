@@ -7,6 +7,7 @@ import {
     recordAuthoring, retainHistory, trimRestoreHistory,
 } from './history.js';
 import { sameGroupPath } from './identity.js';
+import { createSlidePresence } from './presence.js';
 import { postRevision, postSlideEdit, request } from './requests.js';
 import { session } from './session.js';
 import { canCopyObject } from './shapes.js';
@@ -30,6 +31,7 @@ export function createSaveController({
                     canWrite: model.canWrite, canEdit: model.canEdit,
                 }),
                 busy,
+                presence: createSlidePresence(selectSlide),
                 load: signal => request({ signal }),
                 install: revisions.install,
                 onPeerChange: pending => {

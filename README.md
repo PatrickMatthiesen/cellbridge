@@ -138,9 +138,14 @@ automatically when idle. Keystrokes stay in your tab until a save or autosave.
 If you have an unsaved draft or a save in progress, the editor keeps your work
 on the page and shows that an update is pending.
 
-Open **Also here** to see the display names of other people using the browser
-editor for the same file on the same host. Desktop Office users do not appear
-in this list. Hidden tabs stop checking and try to leave the list. An entry
+Open **Also here** in the header to see who else has the file open in the
+browser. Choose a name to jump to that person's Word paragraph or table
+cell, worksheet range or slide. Their initials match the color of their
+cursor or selection.
+People on a different saved version stay listed without a jump target.
+Position updates contain no draft text. Desktop Office users do not
+appear in the list. Collaborators must connect to the same host process.
+Hidden tabs stop checking and try to leave. An entry
 expires after 20 seconds without a check-in, or sooner if sign-in expires.
 Checks resume when the tab is visible and back online. A host restart or
 sign-in expiry can end the editing session. If the editor blocks saving,
@@ -335,7 +340,8 @@ the reopened file before reapplying edits.
   my view** for formulas and dates. Filter another column to narrow the result.
   Use **Worksheet view** to clear saved filters or remove the arrows.
 
-  Open **Worksheet view** and choose **Print** or press Ctrl+P or Command+P.
+  Choose **Print worksheet** beside **Download a copy** in the header or press
+  Ctrl+P or Command+P.
   Preview the active worksheet or the selection, including cells outside
   the screen. Choose orientation and scaling before printing. For more
   than 20,000 cells or 200 pages, select a smaller range.
@@ -347,7 +353,11 @@ the reopened file before reapplying edits.
   displays as `###`, double-click the right edge of its column heading.
   Open **Worksheet view** to toggle
   gridlines or freeze the rows above and columns left of the current cell.
-  Use **+** to add a sheet, double-click a tab to rename it or open the
+  A solid fill, including white, hides default gridlines around a cell.
+  Choose **No fill** from the fill color menu to remove the fill and keep
+  the cell's other formatting. Explicit borders stay visible.
+  Use **+** beside the sheet tabs to add a sheet, double-click a tab to
+  rename it or open the
   worksheet menu to move, duplicate or delete a supported sheet.
   Sheets with notes cannot be duplicated in the browser.
   Open **Table tools** and choose **Create table**. For a single cell, the

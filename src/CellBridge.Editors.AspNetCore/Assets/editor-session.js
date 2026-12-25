@@ -1,3 +1,5 @@
+import { createPresence } from './editor-presence.js';
+
 (() => {
     'use strict';
 
@@ -78,49 +80,6 @@
         });
     }
 
-    function presenceView() {
-        const details = document.querySelector('.editor-presence');
-        const summary = details?.querySelector('summary');
-        const avatars = details?.querySelector('.editor-presence-avatars');
-        const list = details?.querySelector('ul');
-        let shown = [];
-
-        details?.addEventListener('keydown', event => {
-            if (event.key !== 'Escape' || !details.open || event.defaultPrevented) return;
-            event.preventDefault();
-            event.stopPropagation();
-            details.open = false;
-            summary.focus();
-        });
-
-        return {
-            show(names) {
-                if (!details || (shown.length === names.length && names.every((name, i) => shown[i] === name))) return;
-                shown = names;
-                const circles = names.slice(0, 3).map(name => {
-                    const words = name.split(/\s+/u);
-                    const first = [...words[0]][0];
-                    const last = words.length > 1 ? [...words.at(-1)][0] : '';
-                    return (first + last).toLocaleUpperCase();
-                });
-                if (names.length > 3) circles.push('+' + (names.length - 3));
-                avatars.replaceChildren(...circles.map(initials => {
-                    const avatar = document.createElement('span');
-                    avatar.textContent = initials;
-                    return avatar;
-                }));
-                list.replaceChildren(...names.map(name => {
-                    const item = document.createElement('li');
-                    item.textContent = name;
-                    return item;
-                }));
-                summary.setAttribute('aria-label', `Also here: ${names.length} ${names.length === 1 ? 'person' : 'people'}`);
-                if (!names.length) details.open = false;
-                details.hidden = !names.length;
-            },
-        };
-    }
-
     function presenceFailure(status) {
         if (status === 401 || (status >= 300 && status < 400)) return signInMessage;
         if (status === 403 || status === 404 || status === 410) {
@@ -134,7 +93,7 @@
         return response.redirected || response.type === 'opaqueredirect' ? 401 : response.status;
     }
 
-    function startCollaboration({ snapshot, busy, load, install, onPeerChange }, capture, writable, showSyncStatus, versionInstalled) {
+    function startCollaboration({ snapshot, busy, load, install, onPeerChange, presence }, capture, writable, showSyncStatus, versionInstalled) {
         const { presenceScope } = snapshot() ?? {};
         if (!presenceScope) return;
         const apiUrl = document.body.dataset.apiUrl;
@@ -142,7 +101,7 @@
         if (!url || !window.crypto?.randomUUID) return;
 
         const tabId = window.crypto.randomUUID();
-        const view = presenceView();
+        const view = createPresence({ url, presenceScope, tabId, snapshot, presence, wake });
         let timer;
         let pollController;
         let leaveRequest;
@@ -166,20 +125,22 @@
                 headers: {
                     Accept: 'application/json', 'Content-Type': 'application/json', 'X-CellBridge-CSRF': csrfToken,
                 },
-                body: JSON.stringify(leave ? { presenceScope, tabId, leave: true } : { presenceScope, tabId }),
+                body: JSON.stringify(leave ? { presenceScope, tabId, leave: true }
+                    : { presenceScope, tabId, ...view.location() }),
             });
         }
 
         function pause() {
             window.clearTimeout(timer);
             pollController?.abort();
-            view.show([]);
+            view.pause();
         }
 
         function stop(message) {
             stopped = true;
             writable(message);
             pause();
+            view.stop();
             showSyncStatus(message);
         }
 
@@ -226,6 +187,7 @@
             if (!initial) return;
             const { csrfToken, version: initialVersion } = initial;
             const start = capture();
+            const sequence = view.sequence;
             const controller = new AbortController();
             const { signal } = controller;
             pollController = controller;
@@ -249,9 +211,7 @@
                 const local = current();
                 if (!local) return;
                 const localVersion = local.version;
-                const names = peer.collaborators.map(person => typeof person?.name === 'string' ? person.name.trim() : '')
-                    .filter(Boolean);
-                view.show(names);
+                view.heartbeat(peer, sequence);
                 const previousGrant = canWrite;
                 if (previousGrant !== undefined && previousGrant !== peer.canWrite) grantPending = true;
                 canWrite = peer.canWrite;
@@ -278,6 +238,7 @@
                     if (latest.version === localVersion && after.safe && !busy() && after.revision === clean.revision
                         && fresh.version === peer.version) {
                         install(fresh);
+                        view.changed();
                         if (versionPending) versionInstalled();
                         versionPending = false;
                         grantPending = false;
@@ -299,7 +260,7 @@
                 if (failure) stop(failure);
                 else {
                     delay = Math.min(delay * 2, maxPresenceBackoff);
-                    view.show([]);
+                    view.pause();
                     showSyncStatus(pending || 'Shared updates are temporarily unavailable. Reconnecting…');
                 }
             } finally {
@@ -339,7 +300,7 @@
         });
         if (online()) wake();
         else disconnected();
-        return true;
+        return view;
     }
 
     const panels = new WeakMap();
@@ -634,7 +595,7 @@
         let attentionTimer;
         let saveHold = { required: false };
         let syncMessage = '';
-        let collaborationStarted = false;
+        let collaboration;
         let recoveryNeeded = false;
         const status = document.querySelector('.editor-sync-status');
         const showRecovery = recoveryView(status, recovery);
@@ -750,6 +711,7 @@
 
         function changed() {
             revision++;
+            collaboration?.changed();
             const hasChanges = dirty();
             watchUnload(hasChanges);
             scheduleAutomatic(hasChanges);
@@ -795,6 +757,7 @@
             const result = Promise.resolve().then(() => invokeSave(automatic, intent, savingRevision))
                 .then(succeeded => {
                     inFlight = undefined;
+                    collaboration?.changed();
                     const hasChanges = dirty();
                     // A void save can leave the editor dirty when a newer edit arrived during the request.
                     const completed = succeeded && (!hasChanges || revision !== savingRevision);
@@ -879,8 +842,8 @@
         }
 
         function collaborate(options) {
-            if (collaborationStarted) return;
-            collaborationStarted = startCollaboration(options,
+            if (collaboration) return;
+            collaboration = startCollaboration(options,
                 () => ({ revision, safe: !dirty() && !inFlight && !flushing && !composing && !recoveryMessage }),
                 (message, { resumeAutomatic = false, requireManualSave = false } = {}) => {
                     writeBlock = message;
@@ -891,7 +854,7 @@
         }
 
         function showOfflineStatus(disconnected) {
-            if (collaborationStarted) return;
+            if (collaboration) return;
             showSyncStatus(disconnected ? offlineMessage : '');
         }
 
@@ -901,7 +864,7 @@
         });
         window.addEventListener('online', () => {
             showOfflineStatus(false);
-            if (!collaborationStarted) scheduleAutomatic(dirty());
+            if (!collaboration) scheduleAutomatic(dirty());
         });
         if (!online()) showOfflineStatus(true);
         document.addEventListener('compositionstart', () => {

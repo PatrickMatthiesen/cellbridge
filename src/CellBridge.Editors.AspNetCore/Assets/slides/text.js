@@ -55,8 +55,11 @@ export function createTextEditor({ moveHistory, notifyChange, runEdit, selectObj
         const preview = previews.get(paragraph);
         if (preview) preview.textContent = text;
         const field = fields.get(paragraph);
-        if (field) field.parentElement.dataset.text = text;
-        else {
+        if (field) {
+            field.parentElement.dataset.text = text;
+            const mirror = field.parentElement.querySelector('.paragraph-mirror');
+            if (mirror) mirror.textContent = text.replace(/\r\n?/g, '\n') + '\u200b';
+        } else {
             const line = findLines.get(paragraph);
             if (line) line.textContent = text;
         }
@@ -170,6 +173,16 @@ export function createTextEditor({ moveHistory, notifyChange, runEdit, selectObj
         });
         fields.set(paragraph, field);
         wrapper.append(field);
+        if (model.presenceScope) {
+            // Textarea contents cannot be measured with a DOM Range. Keep a text node
+            // in the same grid cell, isolated from sizing and native selection.
+            const mirror = document.createElement('span');
+            mirror.className = 'paragraph-mirror';
+            mirror.setAttribute('aria-hidden', 'true');
+            mirror.style.cssText = 'grid-area:1/1;contain:strict;visibility:hidden;user-select:none';
+            mirror.textContent = field.value + '\u200b';
+            wrapper.append(mirror);
+        }
         layoutText(wrapper, paragraph);
         return wrapper;
     }

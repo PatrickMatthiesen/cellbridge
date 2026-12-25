@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const documentId = '19e24826-d120-4747-9e4b-c67676760c17';
@@ -15,7 +16,7 @@ const markup = (await readFile(new URL('Word.html', assets), 'utf8'))
     .replaceAll('{{apiUrl}}', apiUrl)
     .replaceAll('{{libraryUrl}}', '/custom/library')
     .replaceAll('{{assets}}', '/custom/assets/v1');
-const sessionScript = await readFile(new URL('editor-session.js', assets), 'utf8');
+const sessionScript = await readAsset('editor-session.js');
 const toolbarScript = await readFile(new URL('editor-toolbar.js', assets), 'utf8');
 const menuScript = await readFile(new URL('editor-menu.js', assets), 'utf8');
 // jsdom does not execute module scripts. Bundle the same entry point in memory.

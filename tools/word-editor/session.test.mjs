@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { Script } from 'node:vm';
+import { readAsset } from './test-assets.mjs';
 
-const source = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/editor-session.js', import.meta.url);
-const script = new Script(await readFile(source, 'utf8'), { filename: source.pathname });
+const script = new Script(await readAsset('editor-session.js'), { filename: 'editor-session.js' });
 const editorUrl = 'https://cellbridge.test/edit/word/1';
 const libraryUrl = 'https://cellbridge.test/library';
 const openerUrl = 'https://cellbridge.test/files?folder=reports&view=list';

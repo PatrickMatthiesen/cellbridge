@@ -59,38 +59,120 @@
     margin-inline-start: -6px;
 }
 
-.editor-presence-avatars > span:nth-child(2) { background: #e3dcf9; }
-.editor-presence-avatars > span:nth-child(3) { background: #d7eddf; }
-.editor-presence-avatars > span:nth-child(4) { background: #e4e9ef; }
+.editor-presence-avatars > .editor-peer-avatar, .editor-peer-jump::before {
+    background: var(--peer-color);
+    color: #fff;
+}
 
 .editor-presence-list {
     position: absolute;
     z-index: 3;
     inset-block-start: 100%;
-    inset-inline-end: var(--side, 8px);
-    width: min(220px, calc(100% - 24px));
-    max-height: 45vh;
+    width: min(276px, calc(100% - 12px));
+    max-height: 55dvh;
     overflow: auto;
-    padding: 10px 12px;
-    border: 1px solid #ccd7e4;
+    overscroll-behavior: contain;
+    padding: 6px;
+    border: 1px solid var(--editor-popover-border);
     border-radius: 8px;
     background: #fff;
-    box-shadow: 0 4px 14px #23385025;
+    box-shadow: var(--editor-popover-shadow);
 }
 
 .editor-presence-list h2 {
-    margin: 0 0 6px;
+    margin: 6px 9px;
     font-size: 13px;
     font-weight: 650;
 }
 
 .editor-presence-list ul {
     display: grid;
-    gap: 5px;
+    grid-template-columns: minmax(0, 1fr);
     margin: 0;
     padding: 0;
     list-style: none;
     overflow-wrap: anywhere;
+}
+
+.editor-presence-list .editor-peer-jump {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) 12px;
+    gap: 0 10px;
+    align-content: center;
+    width: 100%;
+    block-size: auto;
+    min-height: 44px;
+    padding: 5px 8px;
+    color: var(--editor-ink);
+    text-align: start;
+    opacity: 1;
+}
+
+.editor-peer-jump::before {
+    content: attr(data-initials);
+    display: grid;
+    grid-row: 1 / 3;
+    place-items: center;
+    height: 28px;
+    border-radius: 50%;
+    font-weight: 650;
+    font-size: 11px;
+}
+
+.editor-peer-jump:enabled::after {
+    content: "";
+    grid-area: 1 / 3 / 3;
+    width: 7px;
+    height: 7px;
+    transform: rotate(45deg);
+    border-top: 1.5px solid var(--muted);
+    border-right: 1.5px solid var(--muted);
+}
+
+.editor-peer-name, .editor-peer-address {
+    grid-column: 2;
+    text-overflow: ellipsis;
+    overflow: hidden;
+}
+.editor-peer-name { font-weight: 600; }
+.editor-peer-address { color: var(--muted); font-size: 12px; }
+.editor-presence-message { margin: 4px 9px; color: var(--muted); font-size: 12px; }
+.editor-presence-message:empty { display: none; }
+
+.editor-peer-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 5;
+    pointer-events: none;
+    user-select: none;
+    contain: strict;
+}
+.editor-peer-marker, .editor-peer-tag { position: absolute; background: var(--peer-color); }
+.editor-peer-marker[data-kind="selection"] { opacity: .18; }
+.editor-peer-marker[data-kind="range"] {
+    border: 2px solid color-mix(in srgb, var(--peer-color) 85%, transparent);
+    background: color-mix(in srgb, var(--peer-color) 9%, transparent);
+}
+.editor-peer-tag {
+    width: max-content;
+    max-inline-size: 145px;
+    overflow: hidden;
+    padding: 0 6px;
+    color: white;
+    border-radius: 3px 3px 3px 0;
+    font: 600 11px/20px "Segoe UI", system-ui, sans-serif;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    unicode-bidi: plaintext;
+}
+.presenting .editor-peer-layer { display: none; }
+@media print {
+    .editor-peer-layer { display: none; }
+}
+@media (forced-colors: active) {
+    .editor-peer-marker[data-kind="range"] { border-color: Highlight; }
+    .editor-peer-marker:not([data-kind="range"]) { background: Highlight; forced-color-adjust: none; }
+    .editor-peer-tag { border: 1px solid CanvasText; }
 }
 
 .editor-sync-banner {
@@ -262,13 +344,23 @@
         clip-path: inset(50%);
     }
 
-    .masthead:has(> .editor-presence:not([hidden])) > #save {
-        flex: none;
-    }
+}
 
-    .editor-presence-avatars > span {
-        min-width: 21px;
-        min-height: 21px;
-        font-size: 9px;
+/* Preserve the title and keep Save on the same row when more people join. */
+@media (max-width: 480px) {
+    .editor-presence-avatars > span + span { display: none; }
+    .editor-presence-avatars:has(> span + span)::after {
+        content: "+" attr(data-more);
+        display: grid;
+        place-items: center;
+        align-self: end;
+        margin: 0 0 -3px -6px;
+        min-width: 17px;
+        height: 17px;
+        border: 1px solid white;
+        border-radius: 10px;
+        background: #d3e6f9;
+        font-size: 10px;
+        font-weight: 650;
     }
 }

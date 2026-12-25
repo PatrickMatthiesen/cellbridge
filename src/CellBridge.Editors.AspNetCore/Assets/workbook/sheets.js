@@ -281,11 +281,15 @@ const invalidRange = 'Enter a defined name or a cell or range within ' + gridRan
 
 export function inWorksheetTools(target) {
     return toolbar.contains(target) || worksheetHelp.contains(target) || functionButton.contains(target) ||
-        functionPanel.contains(target) || target?.closest('.editor-command-trigger');
+        functionPanel.contains(target) || target?.closest('.editor-command-trigger, .editor-presence');
 }
 
 export function bindSheets(handlers) {
     commands = handlers;
+    // Some browsers blur the editor without focusing the button that was pressed.
+    document.querySelector('.editor-presence')?.addEventListener('pointerdown', event => {
+        if (inputState.edit) event.preventDefault();
+    });
     addSheetButton.addEventListener('click', () => {
         const sheet = model.sheet?.name;
         if (!activateSheetCommandTarget(sheet)) return;

@@ -10,13 +10,15 @@ import {
     borderProperties, borderStrokes, decoration, defaultFormat, fitNumber, formattedValue, generalNumber,
     hexColor
 } from './format.js';
-import { baseFont, cellTextContext, frozenColumns, gridFontFamily, zoom } from './geometry.js';
+import { baseFont, cellTextContext, frozenColumns, frozenRows, gridFontFamily, leftOf, topOf, zoom } from './geometry.js';
 import { edits, inputState, model } from './state.js';
 
 export const renderedRows = new Map();
 
 const renderedFormats = new WeakMap();
 const renderedDisplays = new WeakMap();
+const hiddenGridlines = { right: new WeakSet(), bottom: new WeakSet() };
+let gridlinesChanged = false;
 export const conditionalStats = new Map();
 
 const serifFonts = /^(?:cambria|georgia|times new roman|garamond|book antiqua|palatino linotype)$/i;
@@ -54,7 +56,7 @@ export function updateCellContent(cell, label, cellAddress, appearance, row, col
     const changed = !sameResult || previous.updating !== updating || previous.resultState !== display.resultState ||
         previous.text !== text ||
         previous.format.numberFormat !== display.format.numberFormat || previous.format.fill !== display.format.fill;
-    renderedDisplays.set(cell, { ...display, text, cellAddress, updating });
+
     cell.classList.toggle('limited-result', Boolean(display.resultState));
     cell.classList.toggle('updating-result', updating);
     const invalid = edits.calculation?.sheets?.get(model.sheet.name)?.invalidFormulas.has(cellAddress);
@@ -81,6 +83,9 @@ export function updateCellContent(cell, label, cellAddress, appearance, row, col
         applyBorders(cell, appearance, before, after);
     }
     const formatChanged = applyCellFormat(cell, display.format, cellAddress, row, column);
+    const filled = cell.classList.contains('has-fill') || cell.classList.contains('has-conditional-fill');
+    renderedDisplays.set(cell, { ...display, text, cellAddress, updating, filled });
+    if (previous && (filled !== previous.filled || layoutChanged)) gridlinesChanged = true;
     return changed || refreshConditional || formatChanged || layoutChanged;
 }
 
@@ -108,6 +113,74 @@ function applyCellFormat(cell, format, cellAddress, row, column) {
     }
     renderedFormats.set(cell, { bold, italic, color, fill });
     return true;
+}
+
+// Only the cell above or to the left draws a shared gridline. Match edges by
+// sheet offsets so hidden dimensions collapse, but scrolled gaps stay gaps.
+export function paintGridlines(force = false) {
+    if (!force && !gridlinesChanged) return;
+    gridlinesChanged = false;
+    if (model.sheet?.layout?.showGridLines === false) return;
+    const leftEdges = new Map(), topEdges = new Map();
+    const unfilled = [];
+    function add(edges, offset, start, end) {
+        if (!edges.has(offset)) edges.set(offset, []);
+        edges.get(offset).push({ start, end });
+    }
+    for (const [row, { cells, merges }] of renderedRows) {
+        for (const [column, cell] of cells) {
+            const merge = merges.find(item => item.anchor.column === column);
+            const left = leftOf(column), top = topOf(row);
+            const right = leftOf((merge?.right ?? column) + 1);
+            const bottom = topOf((merge?.bottom ?? row) + 1);
+            if (renderedDisplays.get(cell).filled) {
+                add(leftEdges, left, top, bottom);
+                add(topEdges, top, left, right);
+            } else unfilled.push({ cell, left, top, right, bottom });
+        }
+    }
+    for (const { cell, left, top, right, bottom } of unfilled) {
+        paintEdge(cell, 'right', leftEdges.get(right), top, bottom);
+        paintEdge(cell, 'bottom', topEdges.get(bottom), left, right);
+    }
+}
+
+function paintEdge(cell, side, neighbors, start, end) {
+    const hidden = hiddenGridlines[side];
+    if (!neighbors && !hidden.has(cell)) return;
+    const overlaps = edge => edge.start < end && edge.end > start;
+    if (!neighbors?.some(overlaps)) {
+        if (hidden.delete(cell)) {
+            cell.classList.remove('hide-grid-' + side);
+            cell.style.removeProperty('--grid-' + side);
+        }
+        return;
+    }
+    if (!hidden.has(cell)) {
+        hidden.add(cell);
+        cell.classList.add('hide-grid-' + side);
+    }
+    // A merged edge may touch both filled and unfilled cells. Paint only
+    // the remaining segments, leaving inline borders in control.
+    const property = '--grid-' + side;
+    if (neighbors.some(edge => edge.start <= start && edge.end >= end) ||
+        (side === 'right' ? cell.style.borderRight : cell.style.borderBottom)) {
+        if (cell.style.getPropertyValue(property)) cell.style.removeProperty(property);
+        return;
+    }
+    // A merge crossing a pane shrinks on scroll. Measure stops in its
+    // scrolling portion from the far edge and clip them at the frozen pane.
+    const pane = side === 'right' ? topOf(frozenRows) : leftOf(frozenColumns);
+    const stop = offset => start < pane && offset > pane
+        ? `max(${pane - start}px, 100% - ${end - offset}px)` : offset - start + 'px';
+    const stops = neighbors.filter(overlaps).sort((a, b) => a.start - b.start).map(edge => {
+        const from = stop(Math.max(start, edge.start));
+        const to = stop(Math.min(end, edge.end));
+        return `var(--grid-color) ${from}, transparent ${from} ${to}, var(--grid-color) ${to}`;
+    });
+    const direction = side === 'right' ? 'bottom' : 'right';
+    const gradient = `linear-gradient(to ${direction}, ${stops.join(', ')})`;
+    if (cell.style.getPropertyValue(property) !== gradient) cell.style.setProperty(property, gradient);
 }
 
 export function paintRowLabels(rendered) {
@@ -361,6 +434,7 @@ export function refreshVisibleCells(addresses, calculationChanged) {
         if (updateRenderedCell(cell, cellAddress, row, column)) affectedRows.add(row);
     }
     for (const row of affectedRows) paintRowLabels(renderedRows.get(row));
+    paintGridlines();
 }
 
 export function updateRenderedCell(cell, cellAddress, row, column) {

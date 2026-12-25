@@ -78,7 +78,6 @@ button:is([aria-pressed="true"], [aria-expanded="true"]):enabled { background: v
     scrollbar-color: #b7c1ce transparent;
 }
 .workbook-tool-help { color: var(--muted); }
-.color-tool { display: flex; align-items: center; }
 .color-stripe { fill: var(--swatch); stroke: var(--swatch); stroke-width: 1; }
 .color-tool[data-state="mixed"] .color-stripe { fill: none; stroke: currentColor; stroke-dasharray: 2 2; }
 .color-tool[data-state="none"] .color-stripe { fill: none; stroke: currentColor; }
@@ -88,23 +87,12 @@ button:is([aria-pressed="true"], [aria-expanded="true"]):enabled { background: v
     width: 18px;
     height: 34px;
     place-items: center;
-    border-radius: 0 7px 7px 0;
 }
 .color-picker svg { width: 12px; height: 12px; pointer-events: none; }
 .color-picker:has(:disabled) { opacity: .46; }
-.color-picker:has(:enabled):hover { background: var(--hover); }
 .color-picker:has(:focus-visible) { outline: 2px solid var(--green); outline-offset: -2px; }
 .color-picker input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .color-picker input:disabled { cursor: default; }
-.font-entry {
-    display: flex;
-    align-items: center;
-    border-radius: var(--editor-control-radius);
-}
-.font-entry:has(input:enabled):is(:hover, :focus-within) {
-    background: white;
-    box-shadow: inset 0 0 0 1px var(--line);
-}
 .font-entry input {
     inline-size: 98px;
     block-size: var(--editor-control-size);
@@ -218,7 +206,6 @@ button:is([aria-pressed="true"], [aria-expanded="true"]):enabled { background: v
     .editor-toolbar .font-entry button { inline-size: 36px; }
 }
 @media (min-width: 781px) and (pointer: fine) {
-    .editor-toolbar[data-editor="workbook"] .color-tool { gap: 0; }
     .editor-toolbar[data-editor="workbook"] .color-tool .color-picker { inline-size: 18px; block-size: var(--editor-control-size); }
 }
 @media (780px < width < 1360px) and (pointer: fine) {
@@ -575,8 +562,11 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
     justify-content: flex-end;
     overflow: hidden;
     padding: 0 3px;
-    border-right: 1px solid #e0e5eb;
-    border-bottom: 1px solid #e0e5eb;
+    --grid-color: #e0e5eb;
+    border-right: 1px solid;
+    border-bottom: 1px solid;
+    border-right-color: var(--grid-color);
+    border-bottom-color: var(--grid-color);
     color: #000;
     font-size: var(--cell-font);
     line-height: 1.15;
@@ -710,14 +700,23 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
 #hyperlink.has-link svg { display: none; }
 #follow-web-link:hover, #follow-sheet-link:hover, #hyperlink.has-link:enabled:hover { background: #d6e9ff; }
 .no-grid-lines .cell, .cell:is(.has-fill, .has-conditional-fill) { border-color: transparent; }
+.cell.hide-grid-right { border-right-color: transparent; }
+.cell.hide-grid-bottom { border-bottom-color: transparent; }
 .cell.numeric { text-align: right; font-variant-numeric: tabular-nums; }
 .cell.numeric > .cell-label { text-overflow: clip; }
-.cell.selected:not(:is(.has-fill, .has-conditional-fill)) { background: #e6f4ee; }
-.cell.selected.read-only:not(:is(.has-fill, .has-conditional-fill)) { background: #d9e7e4; }
-.cell.active:not(:is(.has-fill, .has-conditional-fill)) { background: white; }
-.cell.active.read-only:not(:is(.has-fill, .has-conditional-fill)) { background: #eff2f5; }
-.cell.match:not(:is(.has-fill, .has-conditional-fill)) { background: #fff1b7; }
-.cell.active.match:not(:is(.has-fill, .has-conditional-fill)) { background: #ffe295; }
+.cell.selected:not(:is(.has-fill, .has-conditional-fill)) { background-color: #e6f4ee; }
+.cell.selected.read-only:not(:is(.has-fill, .has-conditional-fill)) { background-color: #d9e7e4; }
+.cell.active:not(:is(.has-fill, .has-conditional-fill)) { background-color: white; }
+.cell.active.read-only:not(:is(.has-fill, .has-conditional-fill)) { background-color: #eff2f5; }
+.cell.match:not(:is(.has-fill, .has-conditional-fill)) { background-color: #fff1b7; }
+.cell.active.match:not(:is(.has-fill, .has-conditional-fill)) { background-color: #ffe295; }
+.cell:is([aria-rowspan], [aria-colspan]):not(.has-fill, .has-conditional-fill, .no-grid-lines .cell) {
+    background-image: var(--grid-right, none), var(--grid-bottom, none);
+    background-origin: border-box;
+    background-position: right top, left bottom;
+    background-size: 1px 100%, 100% 1px;
+    background-repeat: no-repeat;
+}
 .cell:is(.has-fill, .has-conditional-fill) { background-color: var(--conditional-fill, var(--cell-fill)); }
 .cell:is(.has-fill, .has-conditional-fill).selected:not(.active) { background-image: linear-gradient(#10734924, #10734924); }
 .cell:is(.has-fill, .has-conditional-fill).match { box-shadow: inset 0 -3px #be8500; }
@@ -853,6 +852,8 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
 /* Worksheet navigation and selection details */
 .workbook-footer, .status-bar { padding-inline: var(--side); border-top: 1px solid var(--line); }
 .workbook-footer { position: relative; gap: 6px; background: #f6f8fa; }
+.sheet-navigation { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.workbook-footer .editor-zoom { margin-inline-start: auto; }
 .sheet-picker {
     position: relative;
     display: flex;
@@ -877,7 +878,7 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
 }
 .sheet-picker:hover { background: var(--hover); }
 .sheet-picker:has(:focus-visible) { outline: 2px solid var(--green); outline-offset: -2px; }
-.sheets { display: flex; flex: 1; gap: 2px; min-width: 0; padding-block: 4px; }
+.sheets { display: flex; gap: 2px; min-width: 0; padding-block: 4px; }
 .sheets button {
     display: block;
     max-width: 100%;
@@ -975,8 +976,6 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
     .formula-bar:has(#hyperlink.has-link) { gap: 3px; }
     .formula-bar:has(#hyperlink.has-link) .address { width: 76px; }
     .workbook-footer { flex-wrap: wrap; row-gap: 0; }
-    .sheets { flex: 1 1 90px; }
-    .editor-zoom { margin-inline-start: auto; }
 }
 @media (pointer: coarse), (max-width: 680px) {
     #follow-web-link { min-height: 40px; }

@@ -1710,6 +1710,47 @@ for (const [reason, latest, initial = base] of [
     });
 }
 
+test('the fill palette distinguishes white, mixed and no fill and clears only the fill in one undo step', async t => {
+    const formatted = (version, fill) => view(version, [sheet('Sheet1', [
+        cell('A1', 'Keep', { format: { bold: true, fill } }), cell('B1', 'Normal'),
+    ])]);
+    const editor = await openWorkbook(t, formatted(1, '#FFFFFF'), formatted(2, 'none'));
+    const field = editor.element('fill-color');
+    const document = field.ownerDocument;
+    field.getClientRects = () => [field.getBoundingClientRect()];
+    document.defaultView.eval(await readAsset('editor-colors.js'));
+    const open = () => {
+        field.click();
+        return editor.element('editor-color-palette');
+    };
+    const checked = '[aria-pressed="true"]';
+    assert.equal(open().querySelector(checked).dataset.color, '#ffffff');
+    editor.select('A1:B1');
+    const mixed = open();
+    assert.equal(mixed.querySelector(checked), null);
+    assert.equal(mixed.querySelector('input').value, '');
+    mixed.querySelector('.editor-color-reset').click();
+    assert.equal(editor.element('editor-color-palette'), null);
+    assert.equal(document.activeElement, editor.element('grid'));
+    assert.equal(editor.element('cell-A1').style.fontWeight, 'bold');
+    assert.equal(editor.element('fill-color-tool').dataset.state, 'none');
+    assert.equal(editor.element('no-fill').disabled, true);
+    const none = open().querySelector(checked);
+    assert.equal(none.textContent, 'No fill');
+    assert.equal(none.getAttribute('aria-disabled'), 'true');
+    assert.equal(document.activeElement, none);
+    none.click();
+    editor.element('undo').click();
+    assert.equal(editor.element('cell-A1').style.getPropertyValue('--cell-fill'), '#FFFFFF');
+    assert.equal(editor.element('fill-color-tool').dataset.state, 'mixed');
+    editor.element('redo').click();
+    editor.save();
+    await setImmediate();
+    assert.deepEqual(editor.requests[1].body.changes, [
+        { sheet: 'Sheet1', address: 'A1', value: '', formatOnly: true, format: { fill: 'none' } },
+    ]);
+});
+
 test('range formatting shows mixed state, undoes as a range and sends sparse format-only patches', async t => {
     const formula = cell('A1', '0', {
         rawType: 'formula', formula: '=0', calculated: true, resultType: 'number',

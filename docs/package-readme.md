@@ -138,9 +138,12 @@ current file changed, reload the history before deciding whether to restore.
   list of allowed values. Use **Data validation** to set number limits
   or edit list choices. **Filter view** can filter one column in the current
   tab or save value filters in the workbook on supported worksheet ranges.
-  Press Ctrl+P or Command+P to preview the worksheet or selection. Press
+  Choose **Print worksheet** in the header or press Ctrl+P or Command+P
+  to preview the worksheet or selection. Press
   Shift+F2 on a cell to add a note that saves in the workbook.
   Set font, fill, alignment, wrapping and number format on editable cells.
+  Choose **No fill** in the fill color menu to restore default gridlines
+  without clearing the rest of the formatting.
   Choose a currency, edit a supported custom format or change decimal places
   and the thousands separator. **Cell format options** also adjusts indentation.
   The grid shows raw values for unsupported number formats.
@@ -199,13 +202,22 @@ current file changed, reload the history before deciding whether to restore.
 Visible browser editors check the stored document version about every five
 seconds. They refresh automatically after a save when there is no local draft
 or pending editor action. If the editor is busy, the update waits. The checks
-report saved versions only. Unsaved keystrokes stay in the local editor.
+report saved versions only. Position updates contain no draft text.
 
 **Also here** shows other browser users with read access to that document,
 including readers. Set a display name on the authenticated CellBridge actor
 to make that user visible. The list shows one entry per other account and
-omits missing names and names that match the account's subject ID. Desktop
-Office users do not join browser presence.
+omits missing names and names that match the account's login or subject ID.
+Choose a name to jump to the person's cursor or selection when both editors
+can locate it in the same saved version. Desktop Office users do not join
+browser presence.
+
+The browser sends numeric positions for Word body text and table cells,
+worksheet cells and ranges, and slide objects, table cells and text.
+Positions travel over a
+same-origin WebSocket at the editor API's `/presence/live` route. If a proxy
+blocks the upgrade, the regular `/presence` checks carry positions instead.
+Neither path saves cursors to the document.
 
 Browser presence lives in each host process. The host tracks up to 2,048 tabs,
 32 per document generation under an editor route and 8 per account in that

@@ -68,7 +68,7 @@ async function openEditor(t, name, data, post, { fakeTimers = false } = {}) {
         },
     };
     window.TextEncoder = TextEncoder;
-    window.ResizeObserver = class { observe() {} };
+    window.ResizeObserver = class { observe() {} disconnect() {} };
     if (name === 'Word') {
         window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: false });
         window.Range.prototype.getBoundingClientRect = () => new window.DOMRect();

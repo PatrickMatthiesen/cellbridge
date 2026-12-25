@@ -1,5 +1,7 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Threading.Channels;
 using CellBridge.AspNetCore;
 using Microsoft.AspNetCore.WebUtilities;
 
@@ -10,14 +12,19 @@ internal sealed class BrowserPresenceRegistry : IDisposable
     private const int MaxHostTabs = 2048;
     private const int MaxRoomTabs = 32;
     private const int MaxSubjectTabs = 8;
+    private const int MaxPendingHandshakes = 64;
     private static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromSeconds(5);
 
-    private readonly Dictionary<Room, Dictionary<Tab, Participant>> _rooms = [];
+    private readonly Dictionary<Room, Dictionary<Tab, Entry>> _rooms = [];
     private readonly byte[] _scopeKey = RandomNumberGenerator.GetBytes(32);
+    // The public collaborator ID and the actor's subscription scope have separate keys.
+    private readonly byte[] _personKey = RandomNumberGenerator.GetBytes(32);
     private readonly TimeProvider _clock;
     private readonly ITimer _cleanup;
     private int _tabCount;
+    private long _activity;
+    private int _pendingHandshakes;
 
     internal BrowserPresenceRegistry(TimeProvider clock)
     {
@@ -41,10 +48,13 @@ internal sealed class BrowserPresenceRegistry : IDisposable
         })));
     }
 
-    internal string Scope(Room room, string subject) => WebEncoders.Base64UrlEncode(HMACSHA256.HashData(_scopeKey,
-        JsonSerializer.SerializeToUtf8Bytes(new { room.Mount, room.ResourceId, room.Generation, subject })));
+    internal string Scope(Room room, string subject) => Identifier(_scopeKey, room, subject);
 
-    internal Participant[] Update(Room room, CellBridgeActor actor, Guid? tabId, bool leave, DateTimeOffset? authExpiry)
+    private static string Identifier(byte[] key, Room room, string subject) => WebEncoders.Base64UrlEncode(
+        HMACSHA256.HashData(key, JsonSerializer.SerializeToUtf8Bytes(new { room.Mount, room.ResourceId, room.Generation, subject })));
+
+    internal bool Update(Room room, CellBridgeActor actor, Guid? tabId, bool leave, DateTimeOffset? authExpiry,
+        bool hasLocation, Position? position, string version)
     {
         var tab = new Tab(actor.Identity.Subject, tabId);
         lock (_rooms)
@@ -52,25 +62,163 @@ internal sealed class BrowserPresenceRegistry : IDisposable
             var now = UtcNow;
             if (!_rooms.TryGetValue(room, out var tabs))
             {
-                if (leave || authExpiry <= now || _tabCount >= MaxHostTabs) return [];
+                if (leave || authExpiry <= now || _tabCount >= MaxHostTabs) return false;
                 _rooms.Add(room, tabs = []);
             }
 
             ExpireTabs(tabs, now);
             if (leave || authExpiry <= now)
-                RemoveTab(tabs, tab);
-            else if (tabs.ContainsKey(tab) || (_tabCount < MaxHostTabs && tabs.Count < MaxRoomTabs &&
-                tabs.Keys.Count(other => other.Subject == tab.Subject) < MaxSubjectTabs))
             {
-                var expiresAt = now + Lifetime;
-                if (authExpiry is { } ticketExpiry && ticketExpiry < expiresAt) expiresAt = ticketExpiry;
-                var participant = new Participant(tab, actor, expiresAt);
-                if (tabs.TryAdd(tab, participant)) _tabCount++;
-                else tabs[tab] = participant;
+                RemoveTab(tabs, tab);
+                if (tabs.Count == 0) _rooms.Remove(room);
+                return false;
             }
 
-            if (tabs.Count == 0) _rooms.Remove(room);
-            return tabs.Values.Where(peer => peer.Tab.Subject != tab.Subject).ToArray();
+            var expiresAt = now + Lifetime;
+            if (authExpiry is { } ticketExpiry && ticketExpiry < expiresAt) expiresAt = ticketExpiry;
+            var changed = false;
+            if (!tabs.TryGetValue(tab, out var entry))
+            {
+                if (_tabCount >= MaxHostTabs || tabs.Count >= MaxRoomTabs ||
+                    tabs.Keys.Count(other => other.Subject == tab.Subject) >= MaxSubjectTabs)
+                {
+                    if (tabs.Count == 0) _rooms.Remove(room);
+                    return false;
+                }
+
+                tabs.Add(tab, entry = new(new(tab, actor), Identifier(_personKey, room, tab.Subject)));
+                _tabCount++;
+                changed = true;
+            }
+            else if (entry.Participant.Actor.Identity != actor.Identity || entry.Participant.Actor.CanCreate != actor.CanCreate)
+            {
+                entry.Participant = new(tab, actor);
+                changed = true;
+            }
+
+            // Renewal preserves the participant checked by in-flight reads. A timer in
+            // a second tab must not take over the cursor of the tab that just moved.
+            entry.ExpiresAt = expiresAt;
+            if (hasLocation)
+            {
+                var current = position?.Version == version ? position : null;
+                changed |= entry.Position != current;
+                entry.Position = current;
+            }
+            if (changed)
+            {
+                entry.Activity = ++_activity;
+                Notify(tabs, exceptSubject: tab.Subject);
+            }
+            return tabId is { } id && id != Guid.Empty;
+        }
+    }
+
+    internal Participant[] Peers(Room room, string subject)
+    {
+        lock (_rooms)
+        {
+            if (!_rooms.TryGetValue(room, out var tabs)) return [];
+            var now = UtcNow;
+            return tabs.Values.Where(entry => entry.Participant.Tab.Subject != subject && entry.ExpiresAt > now)
+                .Select(entry => entry.Participant).ToArray();
+        }
+    }
+
+    internal Collaborator[] Collaborators(Room room, HashSet<Participant> allowed, string version)
+    {
+        if (allowed.Count == 0) return [];
+        lock (_rooms)
+        {
+            if (!_rooms.TryGetValue(room, out var tabs)) return [];
+            var now = UtcNow;
+            var collaborators = new List<Collaborator>();
+            var subjects = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var entry in tabs.Values.OrderByDescending(entry => entry.Activity))
+            {
+                var participant = entry.Participant;
+                if (entry.ExpiresAt <= now || !allowed.Contains(participant)) continue;
+                var identity = participant.Actor.Identity;
+                var name = identity.DisplayName?.Trim();
+                if (string.IsNullOrEmpty(name) || StringComparer.OrdinalIgnoreCase.Equals(name, identity.Subject.Trim()) ||
+                    StringComparer.OrdinalIgnoreCase.Equals(name, identity.Login.Trim()) || !subjects.Add(identity.Subject))
+                    continue;
+
+                collaborators.Add(new(entry.PersonId, name.Length <= 160 ? name : name[..160],
+                    entry.Position is { } position && position.Version == version ? position.Location : null));
+            }
+
+            return collaborators.OrderBy(peer => peer.Name, StringComparer.Ordinal)
+                .ThenBy(peer => peer.Id, StringComparer.Ordinal).ToArray();
+        }
+    }
+
+    internal bool TryBeginHandshake()
+    {
+        if (Interlocked.Increment(ref _pendingHandshakes) <= MaxPendingHandshakes) return true;
+        EndHandshake();
+        return false;
+    }
+
+    internal void EndHandshake() => Interlocked.Decrement(ref _pendingHandshakes);
+
+    internal Connection? Attach(Room room, Tab tab)
+    {
+        lock (_rooms)
+        {
+            if (!TryGetTab(room, tab, out var tabs, out var entry) || entry.ExpiresAt <= UtcNow ||
+                entry.Connection is not null) return null;
+            entry.Connection = new(room, tab);
+            Notify(tabs, forceSnapshot: true);
+            return entry.Connection;
+        }
+    }
+
+    internal bool IsAttached(Connection connection)
+    {
+        lock (_rooms)
+        {
+            return TryGetTab(connection.Room, connection.Tab, out _, out var entry) &&
+                ReferenceEquals(entry.Connection, connection) && entry.ExpiresAt > UtcNow;
+        }
+    }
+
+    internal void UpdatePosition(Connection connection, Position position, string version)
+    {
+        lock (_rooms)
+        {
+            if (!TryGetTab(connection.Room, connection.Tab, out var tabs, out var entry) ||
+                !ReferenceEquals(entry.Connection, connection) || entry.ExpiresAt <= UtcNow) return;
+
+            var current = position.Location is not null && position.Version == version ? position : null;
+            var wasActive = !tabs.Values.Any(other => other.Participant.Tab.Subject == connection.Tab.Subject &&
+                other.Activity > entry.Activity && other.ExpiresAt > UtcNow);
+            entry.Activity = ++_activity;
+            if (Equals(entry.Position, current) && wasActive) return;
+            entry.Position = current;
+            Notify(tabs, exceptSubject: connection.Tab.Subject);
+        }
+    }
+
+    internal void Detach(Connection connection)
+    {
+        lock (_rooms)
+        {
+            if (!TryGetTab(connection.Room, connection.Tab, out var tabs, out var entry) ||
+                !ReferenceEquals(entry.Connection, connection)) return;
+
+            entry.Connection = null;
+            entry.Position = null;
+            connection.Stop();
+            Notify(tabs, forceSnapshot: true);
+        }
+    }
+
+    internal bool IsRegistered(Room room, Tab tab)
+    {
+        lock (_rooms)
+        {
+            return TryGetTab(room, tab, out _, out var entry) && entry.ExpiresAt > UtcNow;
         }
     }
 
@@ -93,11 +241,19 @@ internal sealed class BrowserPresenceRegistry : IDisposable
         lock (_rooms)
         {
             // A heartbeat can replace the entry while its earlier access check is in flight.
-            if (!_rooms.TryGetValue(room, out var tabs) || !tabs.TryGetValue(participant.Tab, out var current) ||
-                !ReferenceEquals(current, participant)) return;
+            if (!TryGetTab(room, participant.Tab, out var tabs, out var entry) ||
+                !ReferenceEquals(entry.Participant, participant)) return;
+
             RemoveTab(tabs, participant.Tab);
             if (tabs.Count == 0) _rooms.Remove(room);
         }
+    }
+
+    private bool TryGetTab(Room room, Tab tab,
+        [NotNullWhen(true)] out Dictionary<Tab, Entry>? tabs, [NotNullWhen(true)] out Entry? entry)
+    {
+        entry = null;
+        return _rooms.TryGetValue(room, out tabs) && tabs.TryGetValue(tab, out entry);
     }
 
     private void Expire()
@@ -113,20 +269,76 @@ internal sealed class BrowserPresenceRegistry : IDisposable
         }
     }
 
-    private void ExpireTabs(Dictionary<Tab, Participant> tabs, DateTimeOffset now)
+    private void ExpireTabs(Dictionary<Tab, Entry> tabs, DateTimeOffset now)
     {
-        foreach (var (tab, participant) in tabs)
-            if (participant.ExpiresAt <= now) RemoveTab(tabs, tab);
+        foreach (var (tab, entry) in tabs)
+            if (entry.ExpiresAt <= now) RemoveTab(tabs, tab);
     }
 
-    private void RemoveTab(Dictionary<Tab, Participant> tabs, Tab tab)
+    private void RemoveTab(Dictionary<Tab, Entry> tabs, Tab tab)
     {
-        if (tabs.Remove(tab)) _tabCount--;
+        if (!tabs.Remove(tab, out var entry)) return;
+        _tabCount--;
+        entry.Connection?.Stop();
+        Notify(tabs);
+    }
+
+    private static void Notify(Dictionary<Tab, Entry> tabs, bool forceSnapshot = false, string? exceptSubject = null)
+    {
+        foreach (var entry in tabs.Values)
+        {
+            if (entry.Participant.Tab.Subject != exceptSubject)
+                entry.Connection?.Signal(forceSnapshot);
+        }
     }
 
     public void Dispose() => _cleanup.Dispose();
 
     internal readonly record struct Room(string Mount, Guid ResourceId, long Generation);
     internal readonly record struct Tab(string Subject, Guid? Id);
-    internal sealed record Participant(Tab Tab, CellBridgeActor Actor, DateTimeOffset ExpiresAt);
+    internal sealed record Participant(Tab Tab, CellBridgeActor Actor);
+    internal sealed record Position(string Version, BrowserPresenceLocation? Location);
+    internal sealed record Collaborator(string Id, string Name, BrowserPresenceLocation? Location);
+
+    private sealed class Entry(Participant participant, string personId)
+    {
+        internal Participant Participant { get; set; } = participant;
+        internal DateTimeOffset ExpiresAt { get; set; }
+        internal string PersonId { get; } = personId;
+        internal long Activity { get; set; }
+        internal Position? Position { get; set; }
+        internal Connection? Connection { get; set; }
+    }
+
+    internal sealed class Connection(Room room, Tab tab)
+    {
+        private readonly Channel<byte> _changes = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
+        {
+            FullMode = BoundedChannelFullMode.DropWrite,
+            SingleReader = true,
+        });
+        private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private Position? _pendingPosition;
+        private int _snapshotRequested;
+
+        internal Room Room { get; } = room;
+        internal Tab Tab { get; } = tab;
+        internal Task Closed => _closed.Task;
+        internal void Stop() => _closed.TrySetResult();
+        internal void Signal(bool forceSnapshot = false)
+        {
+            if (forceSnapshot) Interlocked.Exchange(ref _snapshotRequested, 1);
+            _changes.Writer.TryWrite(0);
+        }
+
+        internal ValueTask<byte> WaitForChangeAsync(CancellationToken ct) => _changes.Reader.ReadAsync(ct);
+        internal Position? TakePosition() => Interlocked.Exchange(ref _pendingPosition, null);
+        internal bool TakeSnapshotRequest() => Interlocked.Exchange(ref _snapshotRequested, 0) != 0;
+
+        internal void Receive(Position position)
+        {
+            Interlocked.Exchange(ref _pendingPosition, position);
+            Signal();
+        }
+    }
 }

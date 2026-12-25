@@ -3,9 +3,10 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
-const script = await readFile(new URL('editor-session.js', assets), 'utf8');
+const script = await readAsset('editor-session.js');
 const templates = Object.fromEntries(await Promise.all(['Word', 'Workbook', 'Slides'].map(async name =>
     [name, await readFile(new URL(name + '.html', assets), 'utf8')])));
 const origin = 'https://cellbridge.test';
@@ -18,7 +19,7 @@ const heartbeat = (version = 'v1', canWrite = true, names = []) =>
     Response.json({ version, canWrite, collaborators: names.map(name => ({ name })) });
 
 function openSession(t, {
-    name = 'Word', initial = model, apiUrl = api,
+    name = 'Word', initial = model, apiUrl = api, presence, socket,
     respond = () => heartbeat(), load = () => version('v2', { text: 'Peer edit' }),
     save = (_, attempt) => attempt.post(() => true),
 } = {}) {
@@ -29,6 +30,7 @@ function openSession(t, {
     const { document } = window;
     window.setTimeout = setTimeout;
     window.clearTimeout = clearTimeout;
+    if (socket) window.WebSocket = socket;
     let data = initial;
     let text = data.text;
     let busy = false;
@@ -57,6 +59,7 @@ function openSession(t, {
         },
     });
     const options = {
+        presence,
         snapshot: () => data,
         busy: () => busy,
         load(signal) {
@@ -94,6 +97,111 @@ function openSession(t, {
         },
     };
 }
+
+function liveSession(t) {
+    const sockets = [], jumps = [];
+    let head = 2;
+    class Socket {
+        static OPEN = 1;
+        readyState = Socket.OPEN;
+        sent = [];
+        constructor(url) { this.url = url; sockets.push(this); }
+        send(payload) { this.sent.push(JSON.parse(payload)); }
+        close() { this.readyState = 3; this.onclose(); }
+        receive(collaborators, version = 'v1') {
+            this.onmessage({ data: JSON.stringify({ collaborators, version }) });
+        }
+    }
+    const peer = { id: 'alice', name: 'Alice <Editor>', location: { anchor: 4, head: 5 } };
+    const page = openSession(t, {
+        socket: Socket,
+        respond: () => Response.json({ version: 'v1', canWrite: true, collaborators: [], live: true }),
+        presence: {
+            read: () => ({ anchor: head, head }),
+            describe: location => 'Paragraph ' + location.head,
+            markers: ({ head }) => [{ kind: 'caret', rect: { top: 30, bottom: 45, left: head } }],
+            jump: location => { jumps.push(location.head); return location.head === 5 || 'Finish editing first.'; },
+        },
+    });
+    const move = pos => {
+        head = pos;
+        page.document.dispatchEvent(new page.window.Event('selectionchange'));
+    };
+    return { page, sockets, jumps, move, peer };
+}
+
+test('live collaboration publishes only coordinates, combines rapid moves and jumps without writing', async t => {
+    const { page, sockets, jumps, move, peer } = liveSession(t);
+    await page.advance(0);
+    const { presenceScope, tabId } = page.posts[0].body;
+    assert.deepEqual(page.posts[0].body, { presenceScope, tabId, version: 'v1', location: { anchor: 2, head: 2 } });
+    const [ws] = sockets;
+    assert.equal(ws.url, 'wss://cellbridge.test' + api + '/presence/live');
+    ws.onopen();
+    ws.receive([]);
+    move(3);
+    await page.advance(100);
+    assert.deepEqual(ws.sent, [{ presenceScope, tabId }]);
+    ws.receive([peer]);
+    assert.deepEqual(ws.sent[1], { version: 'v1', location: { anchor: 3, head: 3 } });
+    move(8);
+    move(9);
+    await page.advance(100);
+    assert.equal(ws.sent.length, 3);
+    assert.deepEqual(ws.sent[2], { version: 'v1', location: { anchor: 9, head: 9 } });
+    const details = page.document.querySelector('.editor-presence');
+    const jump = details.querySelector('.editor-peer-jump');
+    assert.equal(jump.title, 'Jump to Alice <Editor> at Paragraph 5');
+    assert.equal(details.querySelector('editor'), null);
+    const marker = () => page.document.querySelector('.editor-peer-marker');
+    assert.equal(marker().style.left, '5px');
+    details.open = true;
+    jump.click();
+    assert.equal(details.open, false);
+    ws.receive([{ ...peer, location: { anchor: 12, head: 12 } }]);
+    assert.equal(marker().style.left, '12px');
+    details.open = true;
+    jump.click();
+    assert.deepEqual(jumps, [5, 12]);
+    assert.equal(details.open, true);
+    assert.equal(details.querySelector('[role=status]').textContent, 'Finish editing first.');
+    assert.deepEqual(page.saves, []);
+    page.visibility('hidden');
+    assert.equal(ws.readyState, 3);
+    ws.receive([peer]);
+    assert.equal(marker(), null);
+    assert.equal(details.hidden, true);
+});
+
+test('a closed socket falls back to fresh coordinates on the next access check', async t => {
+    const { page, sockets, move, peer } = liveSession(t);
+    await page.advance(0);
+    sockets[0].receive([peer]);
+    sockets[0].close();
+    move(10);
+    await page.advance(5000);
+    assert.deepEqual(page.posts[1].body.location, { anchor: 10, head: 10 });
+    assert.equal(page.document.querySelector('.editor-peer-layer'), null);
+    assert.equal(page.message, '');
+    page.edit('Save without the socket');
+    assert.equal(await page.session.flush(), true);
+    assert.deepEqual(page.saves, ['Save without the socket']);
+});
+
+test('a live update never draws another revision or replaces an unsaved draft', async t => {
+    const { page, sockets, peer } = liveSession(t);
+    await page.advance(0);
+    sockets[0].receive([peer]);
+    page.edit('Keep this');
+    sockets[0].receive([peer], 'v2');
+    assert.equal(page.document.querySelector('.editor-peer-marker'), null);
+    assert.equal(page.document.querySelector('.editor-peer-jump').disabled, true);
+    assert.equal(page.document.querySelector('.editor-peer-address').textContent, 'Different saved version');
+    await page.advance(0);
+    assert.equal(page.text, 'Keep this');
+    assert.deepEqual(page.loads, []);
+    assert.deepEqual(page.saves, []);
+});
 
 test('absent scope and a cross-origin API each leave collaboration idle', async t => {
     for (const [name, options] of [
@@ -141,7 +249,8 @@ for (const [name, firstAction] of [['Word', '.word-document-actions'], ['Workboo
         summary.click();
         assert.equal(details.open, true);
         assert.equal(details.querySelector('h2').textContent, 'Also here');
-        assert.deepEqual([...details.querySelectorAll('li')].map(item => item.textContent), names);
+        assert.deepEqual([...details.querySelectorAll('.editor-peer-name')].map(item => item.textContent), names);
+        assert.equal(details.querySelector('.editor-peer-address').textContent, 'No position shared');
         assert.equal(details.querySelector('jo'), null);
         summary.dispatchEvent(new page.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
         assert.equal(details.open, false);

@@ -23,6 +23,10 @@ cursor updates and automatic refresh remain separate work. The storage schema
 stays unchanged.
 
 Browser presence lists other authorized browser users by their display names.
+The browser can also share the current cursor or selection and jump to a peer
+on the same saved version. Forward same-origin WebSocket upgrades for the
+editor API's `/presence/live` route to see movements between version checks.
+The regular HTTP checks still work without WebSockets.
 Each host process tracks presence separately for each editor route and document
 generation. Keep an editor's requests on the same process. Collaborators must
 reach the same process to see each other. Hidden tabs try to leave, and

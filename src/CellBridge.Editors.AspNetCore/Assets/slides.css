@@ -56,25 +56,8 @@ svg:where(:not(.chart-graphic)) {
     display: flex;
     align-items: center;
 }
-.new-slide-tools {
-    display: inline-flex;
-    flex: none;
-}
-.new-slide-tools button {
-    border-color: var(--line);
-    color: var(--accent);
-}
-.new-slide-tools button:is(:hover:enabled, [aria-expanded="true"]) { background: var(--selected); }
-.new-slide-tools #new-slide {
-    border-start-end-radius: 0;
-    border-end-end-radius: 0;
-    font-weight: 600;
-}
-.new-slide-tools #new-slide-layout {
-    border-inline-start: 0;
-    border-start-start-radius: 0;
-    border-end-start-radius: 0;
-}
+.new-slide-tools button { color: var(--accent); }
+.new-slide-tools #new-slide { font-weight: 600; }
 #presenter-view > span { display: none; }
 @media (max-width: 1379px) {
     .editor-toolbar #insert-shape > .editor-label { display: none; }
@@ -88,6 +71,19 @@ svg:where(:not(.chart-graphic)) {
     .masthead .editor-heading { flex-basis: calc(100% - 144px); }
     body .masthead :is(#present, #presenter-view) > span { display: inline; }
     .masthead #download-copy { margin-inline-start: auto; }
+}
+@media (max-width: 600px) {
+    .masthead:has(> .editor-presence:not([hidden])) {
+        flex-wrap: wrap;
+    }
+    .masthead:has(> .editor-presence:not([hidden])) > .editor-heading {
+        flex-basis: calc(100% - 250px);
+    }
+    .masthead:has(> .editor-presence:not([hidden])) #download-copy { margin-inline-start: auto; }
+    body .masthead:has(> .editor-presence:not([hidden])) :is(#present, #presenter-view) > span { display: inline; }
+}
+@media (max-width: 480px) {
+    .masthead:has(> .editor-presence:not([hidden])) > .editor-heading { flex-basis: calc(100% - 198px); }
 }
 #slide-theme-gallery .editor-menu-preview {
     aspect-ratio: 6 / 1;

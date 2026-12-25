@@ -421,6 +421,10 @@ PowerPoint presentation with fresh names. Open each with **Edit in browser**.
 
 If two accounts have access to a file, open it in separate signed-in browser
 profiles on the same host. Check that **Also here** lists the other account.
+Select text in a Word paragraph, edit a table cell, drag over several worksheet cells or select a
+slide object. Check that the other profile shows a marker in the matching
+color. Choose the first account in **Also here** to reveal its position.
+Repeat with WebSockets unavailable and allow one check-in for movement.
 Save an edit in one profile and check that the idle editor refreshes. Hide the
 other tab and check that its entry disappears. Show it again and check that it
 returns.

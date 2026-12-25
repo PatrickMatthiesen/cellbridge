@@ -476,6 +476,111 @@ test('table previews use embedded theme colors where supplied', async t => {
         ['#FF0000', '#FF9999', '#FFCCCC']);
 });
 
+async function gridStyles({ document, element }) {
+    const style = document.createElement('style');
+    style.textContent = await readAsset('workbook.css');
+    document.head.append(style);
+    return key => document.defaultView.getComputedStyle(element('cell-' + key));
+}
+
+test('white fill hides shared gridlines on all sides and No fill restores only unfilled edges', async t => {
+    const cells = [{ address: 'C2', value: '', formula: null, readOnly: false, format: { fill: '#FFFF00' } }];
+    const editor = await open(t, { ...view(), sheets: [{ ...inputs, cells }] });
+    const { document, element } = editor;
+    const paint = await gridStyles(editor);
+    const hidden = 'rgba(0, 0, 0, 0)';
+    const line = paint('A1').borderRightColor;
+    assert.notEqual(line, hidden);
+    const edges = () => [paint('A2').borderRightColor, paint('B1').borderBottomColor,
+        paint('B2').borderRightColor, paint('B2').borderBottomColor];
+    const clear = [line, line, hidden, line];
+    assert.deepEqual(edges(), clear);
+    editor.select('B2');
+    const picker = element('fill-color');
+    picker.value = '#ffffff';
+    picker.dispatchEvent(new document.defaultView.Event('change', { bubbles: true }));
+    assert.equal(element('cell-B2').style.getPropertyValue('--cell-fill'), '#FFFFFF');
+    assert.deepEqual(edges(), Array(4).fill(hidden));
+    assert.equal(paint('A2').borderBottomColor, line);
+    assert.equal(paint('B1').borderRightColor, line);
+    element('no-fill').click();
+    assert.deepEqual(edges(), clear);
+    editor.undo();
+    assert.deepEqual(edges(), Array(4).fill(hidden));
+    editor.undo();
+    assert.deepEqual(edges(), clear);
+    editor.redo();
+    assert.deepEqual(edges(), Array(4).fill(hidden));
+});
+
+test('conditional fill preserves authored borders on both sides of shared edges', async t => {
+    const cells = [{ address: 'B2', value: 'yes', formula: null, readOnly: false, rawType: 'string', appearanceId: 1 },
+        { address: 'A2', value: 'left', formula: null, readOnly: false, appearanceId: 2 }];
+    const layout = {
+        appearances: [{}, { left: '2px dashed #008800', bottom: '3px solid #0000FF' }, { right: '1px solid #FF0000' }],
+        conditionalFormats: [{ range: { startRow: 2, endRow: 2, startColumn: 2, endColumn: 2 },
+            priority: 1, text: 'yes', fill: '#FFFFFF' }]
+    };
+    const editor = await open(t, { ...view(), sheets: [{ ...inputs, cells, layout }] });
+    const paint = await gridStyles(editor);
+    assert.equal(paint('A2').borderRightColor, 'rgb(255, 0, 0)');
+    assert.equal(paint('B2').borderLeftColor, 'rgb(0, 136, 0)');
+    assert.equal(paint('B2').borderBottomColor, 'rgb(0, 0, 255)');
+    assert.equal(paint('B1').borderBottomColor, 'rgba(0, 0, 0, 0)');
+    editor.select('B2');
+    editor.edit('no');
+    assert.equal(paint('B1').borderBottomColor, paint('A1').borderBottomColor);
+    editor.undo();
+    assert.equal(paint('B1').borderBottomColor, 'rgba(0, 0, 0, 0)');
+});
+
+test('hidden gridlines and print preview keep authored borders when a fill is cleared', async t => {
+    const cells = [{ address: 'A1', value: 'text', formula: null, readOnly: false, appearanceId: 1 },
+        { address: 'B1', value: 'white', formula: null, readOnly: false, format: { fill: '#FFFFFF' } }];
+    const layout = { showGridLines: false, appearances: [{}, { bottom: '2px solid #0000FF' }] };
+    const editor = await open(t, { ...view(), sheets: [{ ...inputs, cells, layout }] });
+    const paint = await gridStyles(editor);
+    editor.select('B1');
+    editor.element('no-fill').click();
+    assert.equal(paint('A1').borderRightColor, 'rgba(0, 0, 0, 0)');
+    assert.equal(paint('A1').borderBottomColor, 'rgb(0, 0, 255)');
+    editor.undo();
+    editor.element('print').click();
+    const printed = editor.element('print-pages').querySelector('.cell');
+    const style = editor.document.defaultView.getComputedStyle(printed);
+    assert.equal(style.borderRightColor, 'rgba(0, 0, 0, 0)');
+    assert.equal(style.borderBottomColor, 'rgb(0, 0, 255)');
+});
+
+test('merged and table fills follow visible neighbors across hidden rows and viewport changes', async t => {
+    const cells = [{ address: 'C3', value: 'merged', formula: null, readOnly: false, format: { fill: '#FFFFFF' } }];
+    const layout = {
+        frozenRows: 1, frozenColumns: 1, rowHeights: { 2: 0 },
+        merges: [{ startRow: 3, startColumn: 3, endRow: 4, endColumn: 4 },
+            { startRow: 3, startColumn: 2, endRow: 5, endColumn: 2 }],
+        tables: [{ name: 'Table', style: 'TableStyleMedium2', header: true, showRowStripes: true,
+            range: { startRow: 6, startColumn: 3, endRow: 8, endColumn: 4 } }]
+    };
+    const editor = await open(t, { ...view(), sheets: [{ ...inputs, cells, layout }] });
+    const { element } = editor;
+    const has = (key, name) => element('cell-' + key).classList.contains(name);
+    assert.ok(has('C1', 'hide-grid-bottom') && has('D1', 'hide-grid-bottom'));
+    assert.ok(has('A3', 'freeze-right'));
+    assert.ok(element('cell-C1').parentElement.classList.contains('freeze-bottom'));
+    assert.ok(has('B3', 'hide-grid-right'));
+    assert.match(element('cell-B3').style.getPropertyValue('--grid-right'), /transparent 0px 40px/);
+    assert.ok(has('C5', 'hide-grid-bottom') && has('B8', 'hide-grid-right'));
+    editor.select('A100');
+    assert.equal(element('cell-C3'), null);
+    assert.equal(has('C1', 'hide-grid-bottom'), false);
+    editor.select('C3');
+    assert.ok(has('C1', 'hide-grid-bottom'));
+    element('no-fill').click();
+    assert.equal(has('C1', 'hide-grid-bottom'), false);
+    assert.equal(has('B3', 'hide-grid-right'), false);
+    assert.equal(element('cell-B3').style.getPropertyValue('--grid-right'), '');
+});
+
 test('value and format edits reuse merged cells, rows, and labels through undo and redo', async t => {
     const cells = [{ address: 'A1', value: '3', formula: null, rawType: 'number', readOnly: false }];
     const layout = { merges: [{ startRow: 1, startColumn: 1, endRow: 2, endColumn: 2 }] };

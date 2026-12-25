@@ -13,8 +13,9 @@ import { refreshFilter } from './filter-view.js';
 import { indexMatches } from './find-index.js';
 import { worksheetContextAnchor } from './grid-view.js';
 import { indexWorkbook } from './index-workbook.js';
-import { appearanceIdAt, conditionalStats, paintRowLabels, renderedRows, updateRenderedCell } from './paint.js';
+import { appearanceIdAt, conditionalStats, paintGridlines, paintRowLabels, renderedRows, updateRenderedCell } from './paint.js';
 import { configureStructure } from './panels.js';
+import { workbookPresence } from './presence.js';
 import { renderedWindow } from './render.js';
 import { session } from './session.js';
 import { refreshSheet } from './sheets.js';
@@ -78,6 +79,7 @@ function refreshSavedCells() {
         }
         if (changed) paintRowLabels(rendered);
     }
+    paintGridlines();
     renderCharts();
 }
 
@@ -159,6 +161,7 @@ export async function load() {
         if (document.body.dataset.previewRevision) document.dispatchEvent(new Event('editor-version-ready'));
         if (firstLoad && data.presenceScope) {
             session.collaborate({
+                presence: workbookPresence,
                 snapshot: () => model.workbook,
                 busy: busyForPeerRefresh,
                 load: readWorkbook,

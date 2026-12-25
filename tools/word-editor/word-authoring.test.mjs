@@ -5,12 +5,13 @@ import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const markup = (await readFile(new URL('Word.html', assets), 'utf8'))
     .replaceAll('{{apiUrl}}', '/word')
     .replaceAll('{{libraryUrl}}', '/library');
-const sessionScript = await readFile(new URL('editor-session.js', assets), 'utf8');
+const sessionScript = await readAsset('editor-session.js');
 const menuScript = await readFile(new URL('editor-menu.js', assets), 'utf8');
 const { outputFiles: [script] } = await build({
     entryPoints: [fileURLToPath(new URL('word.js', assets))],
@@ -1786,6 +1787,13 @@ test('a narrowing cell stays inline and keeps its draft and actions accessible',
     assert.equal(layout.disabled, false);
     word.input('word-cell-text', 'Keep this draft');
     input.setSelectionRange(2, 5);
+    const people = document.querySelector('.editor-presence');
+    people.hidden = false;
+    people.querySelector('summary').click();
+    assert.ok(people.open);
+    assert.equal(form.hidden, false);
+    assert.equal(byId('word-cell-error').textContent, '');
+    people.querySelector('summary').click();
     cellWidth = 57;
     viewport.width = 220;
     viewport.height = 250;

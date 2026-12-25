@@ -53,11 +53,34 @@
         for (const type of ['input', 'change']) input.dispatchEvent(new Event(type, { bubbles: true }));
     }
 
+    function resetButton(input) {
+        const action = input.dataset.colorReset && document.getElementById(input.dataset.colorReset);
+        if (!action) return;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'editor-color-reset';
+        button.textContent = action.textContent.trim();
+        button.setAttribute('aria-pressed', String(!!input.closest('.color-tool[data-state="none"]')));
+        // Keep the current choice focusable even when there's nothing to clear.
+        button.setAttribute('aria-disabled', String(action.disabled));
+        button.tabIndex = -1;
+        button.addEventListener('click', () => {
+            if (active?.input !== input || !palette.contains(button) || action.disabled) return;
+            close(true);
+            if (available(input)) action.click();
+        });
+        return button;
+    }
+
     // Both the floating picker and the slide paint panel use the same keyboard
     // navigation, hex validation and recent colors, with one surface at a time.
-    function render(container, current, onChoose, id = 'editor-color') {
+    function render(container, current, onChoose, id = 'editor-color', reset) {
         container.replaceChildren();
         const swatches = [];
+        if (reset) {
+            container.append(reset);
+            swatches.push(reset);
+        }
         function pick(color) {
             if (onChoose(color) !== false)
                 recent = [color, ...recent.filter(value => value !== color)].slice(0, columns);
@@ -131,7 +154,7 @@
             hex.removeAttribute('aria-invalid');
         });
         use.addEventListener('click', applyHex);
-        const first = swatches.find(button => button.dataset.color === current) ?? swatches[0];
+        const first = swatches.find(button => button.getAttribute('aria-pressed') === 'true') ?? swatches[0];
         first.tabIndex = 0;
         container.onclick = event => {
             if (event.target.dataset.color) pick(event.target.dataset.color);
@@ -145,7 +168,8 @@
             } else if (index >= 0) {
                 const next = {
                     ArrowLeft: index - 1, ArrowRight: index + 1,
-                    ArrowUp: index - columns, ArrowDown: index + columns,
+                    ArrowUp: reset ? Math.max(0, index - columns) : index - columns,
+                    ArrowDown: event.target === reset ? 1 : index + columns,
                     Home: 0, End: swatches.length - 1,
                 }[event.key];
                 if (next === undefined) return;
@@ -164,7 +188,7 @@
         if (!active || event?.composedPath().includes(palette)) return;
         const { input } = active;
         if (!available(input)) return close();
-        const anchor = input.getBoundingClientRect();
+        const anchor = (input.closest('.editor-split') ?? input).getBoundingClientRect();
         const viewport = window.visualViewport;
         const left = (viewport?.offsetLeft ?? 0) + 8;
         const top = (viewport?.offsetTop ?? 0) + 8;
@@ -193,7 +217,8 @@
         });
         const origin = input.closest('.color-picker') && document.activeElement.closest('.ProseMirror, #canvas textarea, #grid');
         const mixed = input.closest('.color-picker[data-mixed], .color-tool[data-state]:not([data-state="color"])');
-        active = { input, origin, listeners, observer, ...render(palette, mixed ? '' : input.value, choose) };
+        const controls = render(palette, mixed ? '' : input.value, choose, 'editor-color', resetButton(input));
+        active = { input, origin, listeners, observer, ...controls };
         palette.setAttribute('aria-label', input.getAttribute('aria-label') || input.labels[0]?.textContent.trim() || 'Choose color');
         input.setAttribute('aria-controls', palette.id);
         input.setAttribute('aria-expanded', 'true');
@@ -232,7 +257,7 @@
     palette.addEventListener('keydown', event => {
         event.stopPropagation();
         if (event.key !== 'Tab' || event.isComposing || event.altKey || event.metaKey || event.ctrlKey) return;
-        if (event.shiftKey ? event.target.matches('.editor-color-swatch') : event.target === active.use) {
+        if (event.shiftKey ? event.target.matches('.editor-color-swatch, .editor-color-reset') : event.target === active.use) {
             if (event.shiftKey) event.preventDefault();
             close(true);
         }

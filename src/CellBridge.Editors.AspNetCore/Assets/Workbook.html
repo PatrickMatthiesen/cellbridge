@@ -36,6 +36,9 @@
         <button id="find" type="button" aria-label="Find" aria-controls="find-bar" aria-expanded="false" title="Find and replace (Ctrl or Cmd + F)" aria-keyshortcuts="Control+f Meta+f" disabled>
             <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg><span>Find</span>
         </button>
+        <button id="print" type="button" aria-label="Print worksheet" title="Print or preview the worksheet (Ctrl or Cmd + P)" aria-keyshortcuts="Control+p Meta+p" disabled>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 9V3h12v6M6 17H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2M6 14h12v7H6zM18 11.5h.5"/></svg>
+        </button>
         <button id="download-copy" type="button" aria-label="Download a copy" title="Download a copy (.xlsx)">
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
         </button>
@@ -59,13 +62,13 @@
                         </button>
                     </div>
                     <div class="editor-group" id="formatting" role="group" aria-label="Cell formatting">
-                        <div class="editor-font-picker">
+                        <div class="editor-font-picker editor-split">
                             <input id="font-name" type="text" aria-label="Font family" maxlength="128" placeholder="Default" autocomplete="off" spellcheck="false" disabled>
                             <button id="font-name-button" type="button" aria-label="Choose font family" title="Choose font family" aria-haspopup="menu" aria-expanded="false" disabled>
                                 <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
                             </button>
                         </div>
-                        <div class="font-entry">
+                        <div class="font-entry editor-split">
                             <input id="font-size" aria-label="Font size in points" type="number" min="0" max="409" step="any" placeholder="Default" disabled>
                             <button id="font-size-button" type="button" aria-label="Choose font size" title="Choose font size" aria-haspopup="menu" aria-expanded="false" disabled>
                                 <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
@@ -83,7 +86,7 @@
                         <button class="editor-icon" id="wrap-text" type="button" aria-label="Wrap text" aria-pressed="false" title="Wrap text" disabled>
                             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5h16M4 11h13a3 3 0 0 1 0 6h-5m3-3-3 3 3 3M4 17h3"/></svg>
                         </button>
-                        <div class="color-tool" id="font-color-tool">
+                        <div class="color-tool editor-split" id="font-color-tool">
                             <button class="editor-icon" id="apply-font-color" type="button" aria-label="Apply font color" title="Apply font color" disabled>
                                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 16 6-13 6 13M8 12h8"/><rect class="color-stripe" x="3" y="19" width="18" height="3" rx="1"/></svg>
                             </button>
@@ -92,13 +95,13 @@
                                 <input type="color" id="font-color" aria-label="Choose font color" value="#000000" disabled>
                             </label>
                         </div>
-                        <div class="color-tool" id="fill-color-tool">
+                        <div class="color-tool editor-split" id="fill-color-tool">
                             <button class="editor-icon" id="apply-fill-color" type="button" aria-label="Apply fill color" title="Apply fill color" disabled>
                                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m4 10 6-6 7 7-6 6a2 2 0 0 1-3 0L4 13a2 2 0 0 1 0-3Zm0 2h12M9 3l3 3m7 6s2 2 2 3.5a2 2 0 0 1-4 0c0-1.5 2-3.5 2-3.5Z"/><rect class="color-stripe" x="3" y="19" width="18" height="3" rx="1"/></svg>
                             </button>
                             <label class="color-picker" title="Choose fill color">
                                 <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
-                                <input type="color" id="fill-color" aria-label="Choose fill color" value="#ffff00" disabled>
+                                <input type="color" id="fill-color" data-color-reset="no-fill" aria-label="Choose fill color" value="#ffff00" disabled>
                             </label>
                         </div>
                         <div class="alignment-entry">
@@ -191,7 +194,7 @@
                         </button>
                     </div>
                     <div class="editor-group" role="group" aria-label="Worksheet actions">
-                        <button id="view-tools-button" type="button" aria-label="Worksheet view" title="Worksheet view: print, freeze panes, gridlines, filter arrows and range selection"
+                        <button id="view-tools-button" type="button" aria-label="Worksheet view" title="Worksheet view: freeze panes, gridlines, filter arrows and range selection"
                                 data-tool-panel aria-controls="view-tools" aria-expanded="false" disabled>
                             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM3 10h18M10 4v16"/><path d="M3 4h18v6H10v10H3z" fill="currentColor" fill-opacity=".2"/></svg><span class="editor-label">View</span>
                         </button>
@@ -208,7 +211,6 @@
                     </div>
                 </div>
                 <div class="editor-tool-panel" id="view-tools" role="group" aria-label="Worksheet view options" hidden>
-                    <button id="print" type="button" title="Print or preview the worksheet (Ctrl or Cmd + P)" aria-keyshortcuts="Control+p Meta+p" disabled>Print…</button>
                     <button id="freeze-panes" type="button" title="Freeze rows above and columns to the left of the active cell" disabled>Freeze panes</button>
                     <button id="freeze-first-row" type="button" disabled>Freeze first row</button>
                     <button id="freeze-first-column" type="button" disabled>Freeze first column</button>
@@ -827,19 +829,21 @@
             </div>
             <p class="placeholder" id="placeholder">Loading worksheet…</p>
             <div class="workbook-footer">
-                <label class="sheet-picker" hidden>
-                    <span>All sheets</span>
-                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
-                    <select id="sheet-picker"></select>
-                </label>
-                <div class="sheets" id="sheets" role="group" aria-label="Worksheets"></div>
-                <div class="sheet-actions" role="group" aria-label="Worksheet management">
-                    <button id="add-sheet" type="button" aria-label="Add worksheet" title="Add worksheet" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg>
-                    </button>
-                    <button id="sheet-menu" type="button" aria-label="Worksheet actions" title="Worksheet actions" aria-haspopup="menu" aria-expanded="false" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg>
-                    </button>
+                <div class="sheet-navigation">
+                    <label class="sheet-picker" hidden>
+                        <span>All sheets</span>
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                        <select id="sheet-picker"></select>
+                    </label>
+                    <div class="sheets" id="sheets" role="group" aria-label="Worksheets"></div>
+                    <div class="sheet-actions" role="group" aria-label="Worksheet management">
+                        <button id="add-sheet" type="button" aria-label="Add worksheet" title="Add worksheet" disabled>
+                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg>
+                        </button>
+                        <button id="sheet-menu" type="button" aria-label="Worksheet actions" title="Worksheet actions" aria-haspopup="menu" aria-expanded="false" disabled>
+                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg>
+                        </button>
+                    </div>
                 </div>
                 <form id="sheet-name-form" class="sheet-name-form" hidden>
                     <label id="sheet-name-label" for="sheet-name">Rename worksheet</label>
@@ -923,7 +927,8 @@
                     <li>Use <kbd>Ctrl</kbd> or <kbd>Cmd</kbd> with <kbd>F</kbd> to find, <kbd>B</kbd> to bold, <kbd>I</kbd> to italicize or <kbd>U</kbd> to underline. Use <kbd>Ctrl+H</kbd> to replace text in editable values.</li>
                     <li>Drag the fill handle to repeat cells. Select a range and use <kbd>Ctrl+D</kbd> to fill down or <kbd>Ctrl+R</kbd> to fill right. Relative references adjust with fill and paste.</li>
                     <li>Choose a font, size or horizontal alignment on the toolbar. Clear a font field to restore its default. Open Format for strikethrough and vertical alignment.</li>
-                    <li>Choose a currency on the toolbar. Open Format to change decimal places, toggle the thousands separator or clear the cell fill.</li>
+                    <li>Choose No fill from the fill color palette or Format to remove a cell's background color. White is a solid fill.</li>
+                    <li>Choose a currency on the toolbar. Open Format to change decimal places or toggle the thousands separator.</li>
                     <li>Open Paste for fill and paste options. Paste values uses the results available when you copied the cells. Paste formatting keeps destination values and formulas. Transpose swaps rows and columns, including formatting. Paste text reads the system clipboard.</li>
                     <li>Drag a heading divider to resize. Use Undo to reverse a resize or row insertion.</li>
                     <li>Sort moves values and keeps formatting in place. Check the sort range includes related columns.</li>

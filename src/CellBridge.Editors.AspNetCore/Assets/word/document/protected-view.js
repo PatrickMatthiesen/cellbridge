@@ -112,11 +112,11 @@ export function protectedView(node, editor, _, decorations) {
     return {
         dom,
         destroy() { cancelResize?.(); },
-        // Keep ProseMirror from moving a click on the protected
-        // preview to a nearby editable caret in Suggesting.
+        // Let the browser select text in a table even when there are no edit
+        // controls. ProseMirror otherwise snaps to the nearest body paragraph.
         stopEvent: event => event.type === 'keydown' || dom.dataset.wordReference === 'caption' ||
             Boolean(event.target.closest?.('[data-word-link], [data-word-note], .word-edit-reference, [data-object-edit], .word-picture-handle, [data-word-cell], #word-cell-edit')) ||
-            (editing.mode === 'suggesting' && event.type === 'mousedown'),
+            (event.type === 'mousedown' && (editing.mode === 'suggesting' || node.attrs.layout?.table != null)),
         update(newNode, newDecorations) {
             if (!newNode.eq(node)) return false;
             if (drafts.object?.action === 'caption' && drafts.object.trigger === dom) return true;

@@ -8,6 +8,7 @@ import { mountEditor } from './editor.js';
 import { updateObjectRecovery } from './objects/controls.js';
 import { bindNotes } from './objects/notes.js';
 import { updateDocumentDetails } from './outline.js';
+import { wordPresence } from './presence.js';
 import { updateReviewControls } from './review/controls.js';
 import { showPanel } from './review/panel.js';
 import { suggestedBlocks, suggestionLabel } from './review/suggestions.js';
@@ -43,6 +44,7 @@ export async function load() {
         if (document.body.dataset.previewRevision) document.dispatchEvent(new Event('editor-version-ready'));
         if (data.presenceScope) {
             session.collaborate({
+                presence: wordPresence,
                 snapshot: () => model.revision,
                 busy: () => Boolean(drafts.review || drafts.comment || drafts.object || sync.saving || editing.reviewing || sync.reconciling || writeBlocked() ||
                     view.composing || view.dragging || (editing.canEdit && view.state.storedMarks) ||

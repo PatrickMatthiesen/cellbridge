@@ -912,8 +912,8 @@ for (const [permission, modify] of [
         modify(initial);
         const workbook = await openWorkbook(t, initial);
         assert.equal(workbook.element('structure').disabled, true);
-        assert.equal(workbook.element('view-tools-button').disabled, false);
-        assert.deepEqual([...workbook.element('view-tools').querySelectorAll('button:enabled')].map(button => button.id), ['print']);
+        assert.equal(workbook.element('print').disabled, false);
+        assert.equal(workbook.element('view-tools-button').disabled, true);
         assert.equal(workbook.element('table-tools-button').disabled, true);
         assert.equal(workbook.element('chart-tools-button').disabled, true);
         workbook.element('structure').click();

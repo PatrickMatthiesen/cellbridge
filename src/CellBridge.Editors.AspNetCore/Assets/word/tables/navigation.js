@@ -184,7 +184,8 @@ export function bindTableNavigation() {
         if (drafts.object.rich && (controls.marks.includes(button) || button === controls.undo || button === controls.redo)) return;
         if (cellEdit.form.contains(event.target) || controls.notice.contains(event.target) ||
             authoring.cellLayout.contains(event.target) || authoring.layout.contains(event.target) ||
-            event.target.closest('.library-link, [aria-controls="editor-recovery"]') || byId('editor-recovery')?.open) return;
+            event.target.closest('.library-link, .editor-presence, [aria-controls="editor-recovery"]') ||
+            byId('editor-recovery')?.open) return;
         if (!drafts.object.saving && !objectChanged()) {
             closeObjectEdit(undefined, { focus: false });
             return;

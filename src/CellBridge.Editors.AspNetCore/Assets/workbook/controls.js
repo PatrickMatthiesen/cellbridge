@@ -272,7 +272,7 @@ export function updateWorksheetActions() {
         !model.sheet || (!canNameSelection() && !model.workbook.namedRanges.size);
     const print = element('print');
     print.disabled = !model.sheet || authoring.applying || Boolean(inputState.edit && inputState.edit.sheet !== model.sheet.name);
-    viewToolsButton.disabled = blocked && viewNamesButton.disabled && print.disabled;
+    viewToolsButton.disabled = blocked && viewNamesButton.disabled;
     freezeFirstRow.disabled = freezeFirstColumn.disabled = toggleGridlines.disabled = blocked;
     extendViewButton.disabled = blocked || !visible;
     freezePanes.disabled = blocked || !visible || (cursor.active.row === 0 && cursor.active.column === 0);

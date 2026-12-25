@@ -1,6 +1,6 @@
 import { worksheetDialogOpen } from './actions.js';
 import { rangeLabel } from './addresses.js';
-import { element, grid, viewToolsButton } from './elements.js';
+import { element, grid } from './elements.js';
 import { finishEdit } from './formulas.js';
 import { bounds, hasVisibleSelection } from './geometry.js';
 import { printPages } from './print-pages.js';
@@ -109,7 +109,6 @@ function createPreview(direct) {
 export function bindPrint() {
     const button = element('print');
     button.addEventListener('click', () => {
-        viewToolsButton.setAttribute('aria-expanded', 'false');
         if (!model.sheet || worksheetDialogOpen() || element('print-preview') || !finishEdit()) return;
         createPreview(false);
     });
