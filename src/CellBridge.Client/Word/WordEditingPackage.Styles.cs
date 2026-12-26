@@ -113,10 +113,10 @@ internal static partial class WordEditingPackage
         {
             if (KnownStyle(id) is { } idKind)
                 yield return idKind;
-            foreach (var name in style.Elements(W("name")))
+            foreach (var name in style.Descendants(W("name")))
                 if (KnownStyle(AttributeValue(name)?.Trim()) is { } nameKind)
                     yield return nameKind;
-            foreach (var aliases in style.Elements(W("aliases")))
+            foreach (var aliases in style.Descendants(W("aliases")))
                 foreach (var alias in AttributeValue(aliases)?.Split(',', StringSplitOptions.TrimEntries) ?? [])
                     if (KnownStyle(alias) is { } aliasKind)
                         yield return aliasKind;

@@ -223,6 +223,29 @@ public sealed class WordStyleEditTests
             ReadXml(output, "word/styles.xml").Element(alternate)));
     }
 
+    [Fact]
+    public void ReservesAlternativeNamesAndAliasesWithinAnImportedStyle()
+    {
+        using var input = CreateSimplePackage("""
+            <w:style w:type="paragraph" w:styleId="Normal" w:default="1"/>
+            <w:style w:type="paragraph" w:styleId="Imported">
+              <mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                                   xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+                <mc:Choice Requires="w14"><w:name w:val="heading 2"/></mc:Choice>
+                <mc:Fallback><w:aliases w:val="Other title, Heading 3"/></mc:Fallback>
+              </mc:AlternateContent>
+            </w:style>
+            """);
+        var gallery = WordEditingPackage.ReadView(input).Layout.Styles;
+        Assert.Contains(gallery, style => style.Id == "Heading1");
+        foreach (var id in new[] { "Heading2", "Heading3" })
+        {
+            Assert.DoesNotContain(gallery, style => style.Id == id);
+            input.Position = 0;
+            Assert.Throws<InvalidDataException>(() => WordEditingPackage.EditStyle(input, new("applyStyle", id, [0])));
+        }
+    }
+
     [Theory]
     [InlineData(4077, true)]
     [InlineData(4078, false)]
