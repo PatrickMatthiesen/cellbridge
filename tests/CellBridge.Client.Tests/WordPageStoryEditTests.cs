@@ -101,6 +101,21 @@ public sealed class WordPageStoryEditTests
     }
 
     [Fact]
+    public void DiscardedFooterDoesNotPreventEditingTheHeader()
+    {
+        const string section = "<w:sectPr>" + HeaderReference + FooterReference + "</w:sectPr>";
+        var header = "<w:p><w:r><w:t>Running header</w:t></w:r></w:p>" + new string(' ', 24 * 1024);
+        var oversizedFooter = string.Concat(Enumerable.Repeat("<w:p/>", 2048));
+        using var original = CreatePackage(section, header, oversizedFooter);
+
+        var page = Assert.IsType<WordPageLayout>(WordEditingPackage.ReadView(original.ToArray(), maxSessionBytes: 288 * 1024).Layout.Page);
+        Assert.Equal("Running header", Assert.Single(page.Header).Text);
+        Assert.Equal("Running header", page.HeaderText);
+        Assert.Empty(page.Footer);
+        Assert.Null(page.FooterText);
+    }
+
+    [Fact]
     public void EditsImportedPageStoryLabelsAndRetainsSharedFieldsAndFormatting()
     {
         const string section = "<w:sectPr>" + HeaderReference + FooterReference + FirstFooterReference + """

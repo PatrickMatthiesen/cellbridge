@@ -131,7 +131,10 @@ internal static partial class WordEditingPackage
             XElement? ReadStoryRoot(string? path, string kind)
             {
                 if (path is null) return null;
-                try { return ReadXml(path, PageStoryRootName(kind)).Root; }
+                try
+                {
+                    return _budget.ChargeOnSuccess(budget => ReadXml(path, PageStoryRootName(kind), budget).Root);
+                }
                 catch (Exception error) when (error is InvalidDataException or IOException or XmlException)
                 {
                     return null;

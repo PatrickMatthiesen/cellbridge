@@ -256,9 +256,9 @@ internal static partial class WordEditingPackage
 
         private string? AttributeValue(XElement? element) => (string?)element?.Attribute(W("val"));
 
-        private XDocument ReadXml(string path, XName root)
+        private XDocument ReadXml(string path, XName root, PackageMemoryBudget? budget = null)
         {
-            var xml = _zip.ReadXml(path, _budget, _limits.MaxXmlDepth);
+            var xml = _zip.ReadXml(path, budget ?? _budget, _limits.MaxXmlDepth);
             return xml.Root?.Name == root ? xml : throw new InvalidDataException();
         }
 
