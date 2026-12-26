@@ -16,6 +16,7 @@ namespace CellBridge.Client;
 public sealed class CellBridgeDocumentSession : IAsyncDisposable
 {
     public const string ExcelSchemaLockId = "{29358EC1-E813-4793-8E70-ED0344E7B73C}";
+    internal const string HostCommitFileScopeUnavailable = "HostCommitFileScopeUnavailable";
 
     private const string EndpointProperty = "RealtimeTypingEndpointUrl";
     private const string TokenProperty = "DocumentAccessToken";
@@ -560,8 +561,11 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     private async Task<SessionState> SyncCoreAsync(CancellationToken cancellationToken)
     {
         var current = Volatile.Read(ref _state);
-        var file = await QueryPartitionAsync(Guid.Empty, _fileNeedsRefresh ? null : current?.File, _options.MaxGraphBytes -
-            (current?.Metadata.Size ?? 0) - (current?.Editors.Size ?? 0), cancellationToken);
+        long maxFileGraphBytes = _options.MaxGraphBytes - (current?.Metadata.Size ?? 0) - (current?.Editors.Size ?? 0);
+        var knownFile = _fileNeedsRefresh ? null : current?.File;
+        var (file, fileGraph) = _options.HostManagedCommit.HasValue
+            ? await QueryHostFileForSyncAsync(knownFile, maxFileGraphBytes, cancellationToken)
+            : (await QueryPartitionAsync(Guid.Empty, knownFile, maxFileGraphBytes, cancellationToken), null);
         var metadata = await QueryPartitionAsync(StoredDocument.MetadataPartitionId, current?.Metadata,
             _options.MaxGraphBytes - file.Size - (current?.Editors.Size ?? 0), cancellationToken);
         // Editor graphs are generated per membership snapshot. Start with empty
@@ -575,7 +579,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         }
         else
         {
-            var (cell, package) = ReadFileSnapshot(file, current);
+            var (cell, package) = ReadFileSnapshot(file, current, graph: fileGraph);
             next = new(file, metadata, editors, cell, package);
         }
         Volatile.Write(ref _state, next);
@@ -583,10 +587,22 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         return next;
     }
 
-    private (CellId Cell, byte[] Package) ReadFileSnapshot(DocumentSessionGraph file, SessionState? current,
-        byte[]? expectedPackage = null)
+    private async Task<(DocumentSessionGraph File, PartitionGraphSnapshot? Graph)> QueryHostFileForSyncAsync(
+        DocumentSessionGraph? current, long maxGraphBytes, CancellationToken cancellationToken)
     {
-        var graph = file.ReadFile();
+        var scoped = await QueryPartitionAsync(Guid.Empty, current, maxGraphBytes, cancellationToken);
+        var graph = scoped.ReadFile();
+        if (graph.IsSelfContainedFileGraph())
+            return (scoped, graph);
+
+        // Generic resolution validates every mapping in the full index.
+        return (await QueryPartitionAsync(Guid.Empty, null, maxGraphBytes, cancellationToken, scopeHostFile: false), null);
+    }
+
+    private (CellId Cell, byte[] Package) ReadFileSnapshot(DocumentSessionGraph file, SessionState? current,
+        byte[]? expectedPackage = null, PartitionGraphSnapshot? graph = null)
+    {
+        graph ??= file.ReadFile();
         if (expectedPackage is not null && !graph.ContentEquals(expectedPackage, _options.MaxPackageBytes))
             throw new InvalidDataException("The file graph does not reproduce the proposed package.");
         var package = expectedPackage ?? graph.Materialize(_options.MaxPackageBytes);
@@ -599,14 +615,17 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     private enum QueryPurpose { Sync, VerifySave, VerifyCachedSave }
 
     private async Task<DocumentSessionGraph> QueryPartitionAsync(Guid partition, DocumentSessionGraph? current,
-        long maxGraphBytes, CancellationToken cancellationToken, QueryPurpose purpose = QueryPurpose.Sync)
+        long maxGraphBytes, CancellationToken cancellationToken, QueryPurpose purpose = QueryPurpose.Sync,
+        bool scopeHostFile = true)
     {
         var pages = new DocumentSessionGraph.QueryPages(current, maxGraphBytes);
         var knowledge = current?.Knowledge;
         // A one-shot browser save already knows its file cell. Query its complete
         // dependency graph without loading payloads from unrelated revisions.
-        var cell = partition == Guid.Empty && _options.HostManagedCommit is { } host
-            ? IndexedDocumentGraph.Restore(host.ExpectedPackage.Root.Cell)
+        var hostRoot = partition == Guid.Empty ? _options.HostManagedCommit?.ExpectedPackage.Root : null;
+        var cell = scopeHostFile && hostRoot is not null ? IndexedDocumentGraph.Restore(hostRoot.Cell) : null;
+        var expectedIndex = purpose == QueryPurpose.Sync && hostRoot is not null
+            ? IndexedDocumentGraph.Restore(hostRoot.StorageIndex)
             : null;
         for (int page = 0; page < _options.MaxQueryPages; page++)
         {
@@ -638,9 +657,20 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                     throw new InvalidDataException("The file query did not establish that its data was persisted.");
             }
             var (response, operation) = ReadCell(outer, RequestTypes.QueryChanges);
+            if (expectedIndex is not null && cell is not null && operation.Status && operation.Error is
+                { Type: ErrorType.Cell, ErrorCode: (ulong)CellErrorCode.RequestNotSupported } error)
+                throw new CellBridgeProtocolException(HostCommitFileScopeUnavailable, error.ErrorMessage);
             CheckCellError(operation.Status, operation.Error);
             var query = operation.Data as QueryChangesSubResponseData ??
                 throw new InvalidDataException("Query response did not include QueryChanges data.");
+            // A publication can change the selected index between pages. Check before
+            // interpreting payloads that were selected for the old file cell.
+            if (expectedIndex is not null && !query.StorageIndexExtendedGuid.IsNull &&
+                !query.StorageIndexExtendedGuid.Equals(expectedIndex))
+            {
+                _ = DocumentSessionGraph.ReadKnowledge(query.KnowledgeBytes);
+                throw new CellBridgeProtocolException(nameof(CellErrorCode.CoherencyFailure), "The selected file version changed.");
+            }
 
             var elements = response.DataElementPackage?.DataElements ?? [];
             // A server can omit storage-index mappings already covered by client knowledge.
@@ -648,7 +678,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             if (partition == Guid.Empty && current is not null && elements.Any(element =>
                 element.DataElementType == DataElementType.StorageIndexDataElementData &&
                 element.Data is not { Length: > 0 }))
-                return await QueryPartitionAsync(partition, null, maxGraphBytes, cancellationToken, purpose);
+                return await QueryPartitionAsync(partition, null, maxGraphBytes, cancellationToken, purpose, scopeHostFile);
 
             bool progress = pages.Stage(elements);
             var nextKnowledge = DocumentSessionGraph.ReadKnowledge(query.KnowledgeBytes);

@@ -105,6 +105,16 @@ internal static class BrowserCoauthor
                     await session.NotifySavedAsync(deadline.Token);
                 return accepted.Package;
             }
+            catch (CellBridgeProtocolException error) when (error.ErrorCode == CellBridgeDocumentSession.HostCommitFileScopeUnavailable)
+            {
+                // A removed cell can reject a scoped query before it reports its index.
+                var documents = services.GetRequiredService<CellBridgeDocumentService>();
+                var latest = await documents.GetDocumentMetadataAsync(expected.ResourceId, boundActor, deadline.Token);
+                if (latest.Package.Root.StorageIndex == expected.Root.StorageIndex) throw;
+                if (!(await documents.GetAccessAsync(boundActor, latest, deadline.Token)).HasFlag(SaveAccess))
+                    throw Failure(HttpStatusCode.Forbidden, error);
+                throw Failure(HttpStatusCode.Conflict, error);
+            }
             finally
             {
                 try
