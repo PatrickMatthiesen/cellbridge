@@ -179,6 +179,14 @@ absence again. Keys outside that set still require a provider lookup.
 partition and catalog snapshot. QueryChanges uses those mappings instead of
 opening another coherent read. The provider reuses the already selected current
 sequence; historical selections still resolve the matching mapping intervals.
+
+For a cell query, PostgreSQL and SQL Server read the selected revision's object
+definitions in batches of up to 256 groups. The closure walk reuses that revision
+and resolves ancestors and referenced cells as needed. Each page still performs
+this work. A browser save requests the current file cell first. Inherited and
+BLOB-backed files can need a second, unscoped query because general graph
+resolution validates every mapping in the index.
+
 These changes preserve fresh authorization reads, document-scoped staging,
 payload hash checks and the final locked publication fence. They do not make
 complete saves proportional only to changed bytes or remove history-dependent

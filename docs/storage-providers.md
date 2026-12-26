@@ -462,6 +462,13 @@ reads replay a bounded tail from a checkpoint. Full mapping enumeration is an
 explicit query/export operation; ordinary preparation reads only affected keys.
 Keep package readers and control-only operations independent of retained history.
 
+Providers can implement `IIndexedGroupBatchSource` to fetch object definitions
+for multiple groups in one coherent read. Keep results within the requested
+document generation and partition. Return one entry per distinct group ID in
+the request, with definitions in ordinal order. Use an empty immutable array
+for a group with no objects and a default array for a missing group. Providers
+without this interface continue to resolve each group through `ReadGroupAsync`.
+
 ### Content and package contracts
 
 `IContentStore.WriteAsync` returns a handle only after the provider stores the complete immutable
