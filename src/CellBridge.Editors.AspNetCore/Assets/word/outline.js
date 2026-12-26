@@ -38,18 +38,16 @@ function words(block) {
     return wordCounts.get(block);
 }
 
-function outlineHeading(block, index, text, previous) {
-    const { key } = block.attrs;
-    let heading = previous.get(key);
+function outlineHeading({ key, index, text, level }, heading) {
     if (!heading) {
         const item = document.createElement('li');
         const button = document.createElement('button');
-        heading = { key, item, button };
+        heading = { item, button };
         button.type = 'button';
         button.addEventListener('click', () => {
             const { doc } = view.state;
             const block = doc.maybeChild(heading.index);
-            if (block?.attrs.key !== key) return;
+            if (block?.attrs.key !== heading.key) return;
             const pos = doc.resolve(0).posAtIndex(heading.index);
             const target = view.nodeDOM(pos);
             if (!target) return;
@@ -66,8 +64,9 @@ function outlineHeading(block, index, text, previous) {
         });
         item.append(button);
     }
+    heading.key = key;
     heading.index = index;
-    heading.item.dataset.level = headingLevel(block);
+    if (heading.item.dataset.level !== level) heading.item.dataset.level = level;
     if (heading.button.textContent !== text) heading.button.textContent = text;
     return heading;
 }
@@ -75,14 +74,18 @@ function outlineHeading(block, index, text, previous) {
 function collectDocumentDetails(doc) {
     let wordCount = 0;
     let hasParagraph = false;
-    const previous = new Map(headings.map(heading => [heading.key, heading]));
-    const next = [];
+    const rows = [];
     doc.forEach((block, _, index) => {
         wordCount += words(block);
         hasParagraph ||= block.isTextblock;
         const text = headingText(block);
-        if (text) next.push(outlineHeading(block, index, text, previous));
+        if (text) rows.push({ key: block.attrs.key, index, text, level: String(headingLevel(block)) });
     });
+    // Review and object restores can replace every block key without changing the outline.
+    const sameOutline = rows.length === headings.length && rows.every(({ text, level }, index) =>
+        headings[index].button.textContent === text && headings[index].item.dataset.level === level);
+    const previous = sameOutline ? null : new Map(headings.map(heading => [heading.key, heading]));
+    const next = rows.map((row, i) => outlineHeading(row, sameOutline ? headings[i] : previous.get(row.key)));
     if (next.length !== headings.length || next.some((heading, index) => heading !== headings[index])) {
         const items = document.createDocumentFragment();
         for (const heading of next) items.append(heading.item);

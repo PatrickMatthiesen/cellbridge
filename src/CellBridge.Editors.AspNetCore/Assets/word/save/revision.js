@@ -10,7 +10,7 @@ import {
 import { makeDocument, mapSavedSources } from '../document/serialization.js';
 import { installSources, model } from '../document/sources.js';
 import { pageSetupAvailable, pageStoryTarget } from '../objects/page-fields.js';
-import { updateDocumentDetails } from '../outline.js';
+import { headings, updateDocumentDetails } from '../outline.js';
 import { renderReviews } from '../review/cards.js';
 import { updateReviewControls } from '../review/controls.js';
 import { commentAnchor } from '../review/panel.js';
@@ -124,8 +124,8 @@ export function installServerRevision(data, local, { preserveUnchangedBody = fal
     const focused = document.activeElement;
     const scroll = [document.scrollingElement ?? document.documentElement, controls.outline, byId('review-content')]
         .map(element => ({ element, top: element.scrollTop, left: element.scrollLeft }));
-    const focusFallback = controls.outlineItems.contains(focused) ? controls.headingFilter
-        : view.dom.contains(focused) || controls.tools.contains(focused) ? view.dom : null;
+    const fromOutline = controls.outlineItems.contains(focused);
+    const fromEditor = view.dom.contains(focused) || controls.tools.contains(focused);
 
     const reuseBaseline = preserveUnchangedBody && !local && canReuseBaseline(data);
     useRevision(data);
@@ -140,7 +140,14 @@ export function installServerRevision(data, local, { preserveUnchangedBody = fal
     const preview = refreshedProtectedPreview(protectedSelection);
     if (preview?.tabIndex >= 0 && (focused === protectedSelection.dom || focused === view.dom)) {
         preview.focus({ preventScroll: true });
-    } else if (document.activeElement !== focused) focusFallback?.focus({ preventScroll: true });
+    } else if (document.activeElement !== focused && (fromOutline || fromEditor)) {
+        // A replaced heading must not send the next Undo to the filter input.
+        const matches = fromOutline ? headings.filter(({ item, button }) => !item.hidden &&
+            button.textContent === focused.textContent && item.dataset.level === focused.parentElement?.dataset.level) : [];
+        const target = fromOutline && focused.isConnected && !focused.parentElement.hidden ? focused
+            : matches.length === 1 ? matches[0].button : view.dom;
+        target.focus({ preventScroll: true });
+    }
     if (preview) {
         const anchor = previewTextPosition(preview, protectedSelection.anchor);
         const focus = previewTextPosition(preview, protectedSelection.focus);

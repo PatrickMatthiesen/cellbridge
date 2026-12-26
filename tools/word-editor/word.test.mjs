@@ -4140,7 +4140,12 @@ test('rapid Word Undo and Redo keep unchanged review cards and their actions cur
 
 test('Undo and Redo cross saved typing, a table edit and a comment protecting the last editable paragraph', async t => {
     const fixture = await openWord(t, {
-        data: objectDocument, history: true, objectResponse: updateTableText,
+        data: {
+            ...objectDocument,
+            paragraphs: [...objectDocument.paragraphs, { ...paragraph(3, [run('Appendix', null)], 'Locked.'), style: 'heading1' }],
+            layout: { blocks: [...objectDocument.layout.blocks, {}] },
+        },
+        history: true, objectResponse: updateTableText,
         reviewResponse: ({ text }, current) => ({
             canEdit: false, comments: [comment('1', 0, text, 0, 7)],
             paragraphs: [paragraph(0, current.paragraphs[0].runs, 'Reviewed.'), ...current.paragraphs.slice(1)],
@@ -4157,11 +4162,14 @@ test('Undo and Redo cross saved typing, a table edit and a comment protecting th
     assert.ok(editor.querySelector('[data-comment-id]'));
     assert.equal(editor.contentEditable ?? editor.getAttribute('contenteditable'), 'false');
     assert.equal(byId('undo').disabled, false);
-    byId('undo').click();
+    const heading = byId('outline-items').querySelector('button');
+    heading.focus();
+    press(fixture, fixture.document.activeElement, 'z', { ctrlKey: true });
     await setImmediate();
+    assert.equal(fixture.document.activeElement, heading);
     assert.equal(editor.querySelector('[data-comment-id]'), null);
     assert.equal(editor.firstElementChild.textContent, 'First!?');
-    press(fixture, editor, 'z', { metaKey: true });
+    press(fixture, fixture.document.activeElement, 'z', { metaKey: true });
     assert.equal(editor.firstElementChild.textContent, 'First!');
     assert.equal(saves.length, 5);
     press(fixture, editor, 'z', { ctrlKey: true });

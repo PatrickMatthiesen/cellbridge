@@ -50,6 +50,7 @@ export function updateCellContent(cell, label, cellAddress, appearance, row, col
     const display = displayedResult(logical, cellAddress);
     const updating = display !== logical;
     const { text, red } = formattedValue(display, model.sheet.date1904, appearance?.numberCode);
+    const note = model.sheet.notes.get(cellAddress);
     const previous = renderedDisplays.get(cell);
     const sameResult = previous && previous.raw === display.raw && previous.rawType === display.rawType &&
         previous.numeric === display.numeric && previous.formulaOutput === display.formulaOutput;
@@ -84,9 +85,9 @@ export function updateCellContent(cell, label, cellAddress, appearance, row, col
     }
     const formatChanged = applyCellFormat(cell, display.format, cellAddress, row, column);
     const filled = cell.classList.contains('has-fill') || cell.classList.contains('has-conditional-fill');
-    renderedDisplays.set(cell, { ...display, text, cellAddress, updating, filled });
+    renderedDisplays.set(cell, { ...display, text, cellAddress, updating, filled, note });
     if (previous && (filled !== previous.filled || layoutChanged)) gridlinesChanged = true;
-    return changed || refreshConditional || formatChanged || layoutChanged;
+    return changed || refreshConditional || formatChanged || layoutChanged || previous?.note !== note;
 }
 
 function applyCellFormat(cell, format, cellAddress, row, column) {
@@ -195,13 +196,12 @@ export function paintRowLabels(rendered) {
     for (let cell = rendered.node.lastElementChild; cell && cell !== rendered.header;
         cell = cell.previousElementSibling) {
         const label = cell.firstElementChild;
-        const { raw, rawType, numeric, format, formulaOutput, text, cellAddress, updating } = renderedDisplays.get(cell);
+        const { raw, rawType, numeric, format, formulaOutput, text, cellAddress, updating, note } = renderedDisplays.get(cell);
         const { style } = cell;
         const column = Number(cell.dataset.column);
         const width = parseFloat(style.width);
         const link = model.sheet.internalLinks.get(cellAddress);
         const url = model.sheet.links.get(cellAddress);
-        const note = model.sheet.notes.get(cellAddress);
         const noteLabel = note ? 'Note: ' + note : '';
         const wrap = label.classList.contains('wrap');
         const general = numeric && format.numberFormat === 'general' ? Number(raw) : undefined;

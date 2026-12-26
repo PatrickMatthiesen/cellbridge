@@ -42,8 +42,10 @@ function canReuseViewport(data, worksheet, nameSave) {
         JSON.stringify(oldLayout) !== JSON.stringify(newLayout) ||
         JSON.stringify(previous.readOnlyRows) !== JSON.stringify(worksheet.readOnlyRows) ||
         JSON.stringify([...previous.links]) !== JSON.stringify([...worksheet.links]) ||
-        JSON.stringify([...previous.notes]) !== JSON.stringify([...worksheet.notes]) ||
+        previous.notes.size !== worksheet.notes.size ||
         JSON.stringify([...previous.internalLinks]) !== JSON.stringify([...worksheet.internalLinks])) return false;
+    // The marker needs rebuilding only if a note appears or disappears.
+    for (const key of previous.notes.keys()) if (!worksheet.notes.has(key)) return false;
 
     // Input navigation includes offscreen cells and depends on their presence and editability.
     if (nameSave && worksheet.validations.length) {

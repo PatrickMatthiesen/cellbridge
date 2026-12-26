@@ -1772,7 +1772,8 @@ test('cell notes on empty cells use single commands, preserve whitespace and fol
     const saved = { ...noteView(2, { B1: first }), history: 'h2' };
     const edited = { ...noteView(3, { B1: 'Next' }), history: 'h3' };
     const removed = { ...noteView(4), history: 'h4' };
-    const workbook = await openWorkbook(t, noteView(1), saved, edited, removed, { ...edited, version: 'v5' });
+    const workbook = await openWorkbook(t, noteView(1), saved, edited, removed,
+        { ...edited, version: 'v5', history: 'h5' }, { ...saved, version: 'v6', history: 'h6' });
     const { document, dialog, grid, element, requests } = workbook;
     workbook.select('B1');
     assert.equal(workbook.key('F2', { shiftKey: true }), true);
@@ -1817,6 +1818,14 @@ test('cell notes on empty cells use single commands, preserve whitespace and fol
     await setImmediate();
     assert.deepEqual(requests[4].body, { version: 'v4', history: 'h4', restore: 'h4' });
     assert.equal(element('cell-B1').title, 'Note: Next');
+    const neighbor = element('cell-A1');
+    const marker = element('cell-B1').querySelector('.note-corner');
+    element('undo').click();
+    await setImmediate();
+    assert.equal(element('cell-A1'), neighbor);
+    assert.equal(element('cell-B1').querySelector('.note-corner'), marker);
+    assert.equal(element('cell-B1').title, 'Note: ' + first);
+    assert.equal(element('cell-B1').getAttribute('aria-label'), 'Note: ' + first);
 });
 
 test('note search opens one action and drafts stay with the original cell', async t => {
