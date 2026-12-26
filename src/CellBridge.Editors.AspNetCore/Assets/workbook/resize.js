@@ -19,7 +19,7 @@ import { appearanceAt, applyBorders, applyTextFormat, fontFamily, measureFont } 
 import { positionReferences, renderGrid, renderSelection } from './render.js';
 import { changesAfterSave, dimensionsAfterSave, fitsSaveRequest } from './requests.js';
 import { formulaHelp, session } from './session.js';
-import { cursor, edits, gesture, inputState, model, redo, submission, undo } from './state.js';
+import { cursor, edits, gesture, inputState, model, recordHistory, submission } from './state.js';
 
 let commands;
 
@@ -63,8 +63,7 @@ export function recordDimensions(axis, first, last, size) {
     }
     if (!resized.length) return true;
     if (!changeDimensions(resized)) return false;
-    undo.push({ sheet: model.sheet.name, changes: [], resized });
-    redo.length = 0;
+    recordHistory({ sheet: model.sheet.name, changes: [], resized });
     updateNotice();
     updateControls();
     session.changed();

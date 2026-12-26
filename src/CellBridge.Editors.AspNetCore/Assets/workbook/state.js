@@ -17,6 +17,15 @@ export const pendingSorts = new Set();
 export const undo = [];
 export const redo = [];
 
+const historyLimit = 200;
+
+export function recordHistory(transaction) {
+    // Undo and Redo transfer entries between stacks. Only a new edit adds one.
+    redo.length = 0;
+    undo.push(transaction);
+    if (undo.length > historyLimit) undo.shift();
+}
+
 export const submission = {
     changes: undefined,
     dimensions: undefined,

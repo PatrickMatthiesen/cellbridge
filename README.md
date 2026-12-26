@@ -125,6 +125,8 @@ Ctrl+Shift+K for links. Use Command in place of Ctrl on macOS. The browser
 remembers your scheme across the three editors and recent actions per editor.
 
 Undo and Redo follow edits in the current tab, including structural edits.
+Sheets and Slides each keep up to 200 actions. A paste that changes several
+cells counts as one action.
 You can keep clicking or pressing the shortcuts while the editor restores a
 saved change. It processes the requests in order and stops if a restore
 fails. Each successful restore writes a new revision. Reloading, another

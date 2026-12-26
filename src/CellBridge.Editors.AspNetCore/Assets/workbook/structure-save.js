@@ -22,7 +22,7 @@ import { reveal } from './render.js';
 import { saveCells } from './save.js';
 import { session } from './session.js';
 import { closeSheetName, openSheetName, tabFor } from './sheets.js';
-import { authoring, cursor, edits, model, recovery, redo, submission, transfer, undo } from './state.js';
+import { authoring, cursor, edits, model, recordHistory, recovery, redo, submission, transfer, undo } from './state.js';
 import {
     showStructureMessage, structureCommandLabels, structureDraftSummary, updateStructureDraft
 } from './structure-draft.js';
@@ -200,11 +200,12 @@ export async function runStructure(command, { fromForm = false, transaction, und
         if (transaction) {
             source.pop();
             if (!managingSheets) ({ active: cursor.active, end: cursor.end } = transaction.selection);
-        } else redo.length = 0;
+        }
         if (data.historyReset) trimStructureHistory();
         if (data.history) {
-            const destination = undoing ? redo : undo;
-            destination.push({ sheet: nextView?.sheet ?? command.sheet, command, selection, restore: data.history });
+            const action = { sheet: nextView?.sheet ?? command.sheet, command, selection, restore: data.history };
+            if (transaction) (undoing ? redo : undo).push(action);
+            else recordHistory(action);
         } else {
             undo.length = redo.length = 0;
             setNotice('The workbook was saved, but its undo history is unavailable.');
