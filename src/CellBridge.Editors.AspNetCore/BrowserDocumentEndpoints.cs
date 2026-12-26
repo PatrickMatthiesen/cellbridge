@@ -9,6 +9,7 @@ using CellBridge.Client;
 using CellBridge.Client.Word;
 using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Options;
 
@@ -97,11 +98,34 @@ internal static partial class BrowserDocumentEndpoints
         // A reader may download the exact revision they see.
         if (context.Request.Query["version"] != Version(opened.Package)) return Stale(format);
 
-        var input = BrowserPackageInput.TryRead(opened.Content, MaxPackageBytes, context.RequestAborted);
-        if (input is null) return PackageTooLarge(format);
+        context.RequestAborted.ThrowIfCancellationRequested();
+        // OpenDocumentAsync verifies the package length and hash before returning
+        // a seekable file. Both callers have checked the editor's size limit.
         context.Response.Headers.XContentTypeOptions = "nosniff";
         context.Response.Headers.ContentSecurityPolicy = "sandbox; default-src 'none'";
-        return Results.File(input.Value.Bytes, mediaType, Path.GetFileName(opened.Current.Path));
+        return Results.File(opened.Content, mediaType, Path.GetFileName(opened.Current.Path));
+    }
+
+    private static async Task<IResult> UsePackageAsync(HttpContext context, DocumentDownload opened,
+        Func<DocumentDownload, Task<IResult>> action)
+    {
+        var streaming = false;
+        try
+        {
+            var result = await action(opened);
+            if (result is FileStreamHttpResult file && ReferenceEquals(file.FileStream, opened.Content))
+            {
+                // A file result writes after the handler returns. Also cover a response
+                // that ends before the framework starts executing the result.
+                context.Response.RegisterForDisposeAsync(opened);
+                streaming = true;
+            }
+            return result;
+        }
+        finally
+        {
+            if (!streaming) await opened.DisposeAsync();
+        }
     }
 
     private static void MapDocument<TRequest, TContent>(RouteGroupBuilder routes, string pattern, DocumentFormat format, Guid? mount,
@@ -188,16 +212,19 @@ internal static partial class BrowserDocumentEndpoints
             : CheckDocument(head, format) ?? CheckVersion(head.Package);
         if (error is not null) return error;
 
-        await using var opened = await documents.OpenDocumentAsync(new DocumentIdentity.Resource(id), null, actor,
+        var package = await documents.OpenDocumentAsync(new DocumentIdentity.Resource(id), null, actor,
             cancellationToken);
-        // Editor routes check the opened version and package before the access recheck.
-        if (!operations && (CheckVersion(opened.Package) ?? CheckDocument(opened.Current, format)) is { } changed)
-            return changed;
+        return await UsePackageAsync(context, package, async opened =>
+        {
+            // Editor routes check the opened version and package before the access recheck.
+            if (!operations && (CheckVersion(opened.Package) ?? CheckDocument(opened.Current, format)) is { } changed)
+                return changed;
 
-        var access = await RequireAccessAsync(documents, actor, opened.Current, required, cancellationToken);
-        if (operations && CheckOperationDocument(opened.Current, opened.Package) is { } operationError)
-            return operationError;
-        return await action(opened, access);
+            var access = await RequireAccessAsync(documents, actor, opened.Current, required, cancellationToken);
+            if (operations && CheckOperationDocument(opened.Current, opened.Package) is { } operationError)
+                return operationError;
+            return await action(opened, access);
+        });
 
         IResult? CheckVersion(DocumentPackage package) =>
             expectedVersion is not null && Version(package) != expectedVersion ? Stale(format) : null;

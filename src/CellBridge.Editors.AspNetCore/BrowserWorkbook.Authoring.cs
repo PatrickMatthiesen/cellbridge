@@ -1,4 +1,5 @@
 using System.Xml;
+using CellBridge.Client;
 using CellBridge.Client.Excel;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
@@ -27,6 +28,15 @@ internal static partial class BrowserWorkbook
 
     internal static InvalidDataException InputError(string message, Exception? inner = null) =>
         new(message, new InputException(message, inner));
+
+    internal static MemoryStream AuthorForSave(Stream input, BrowserWorkbookEdit edit)
+    {
+        var updated = Author(input, edit);
+        // ZIP rewrites already provide a read-only, owned stream. Open XML
+        // edits need one exact snapshot for both projection and commit.
+        if (!updated.CanWrite) return updated;
+        using (updated) return BrowserPackageInput.CreateOwnedStream(updated.ToArray());
+    }
 
     internal static MemoryStream Author(Stream input, BrowserWorkbookEdit edit) =>
         WithWorkbook(input, workbook =>

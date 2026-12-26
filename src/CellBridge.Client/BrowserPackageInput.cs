@@ -3,12 +3,11 @@ namespace CellBridge.Client;
 internal static class BrowserPackageInput
 {
     // The editor transfers its exact package array and must no longer write to it.
-    internal static MemoryStream CreateOwnedStream(byte[] bytes) => new OwnedPackageStream(bytes);
+    internal static MemoryStream CreateOwnedStream(byte[] bytes) => RawOfficeZip.CreateEditorCandidate(bytes);
 
     // Like MemoryStream.ToArray, this returns the entire logical stream regardless of position.
     internal static ReadOnlyMemory<byte> GetCommitBytes(MemoryStream package) =>
-        RawOfficeZip.GetEditorCommitBytes(package) ??
-        (package is OwnedPackageStream owned ? owned.Bytes : package.ToArray());
+        RawOfficeZip.GetEditorCommitBytes(package) ?? package.ToArray();
 
     internal static (byte[] Bytes, int BufferCapacity) Read(Stream input, long maxBytes, string sizeError,
         CancellationToken cancellationToken = default) =>
@@ -70,10 +69,5 @@ internal static class BrowserPackageInput
                 return null;
             buffer.Write(chunk[..read]);
         }
-    }
-
-    private sealed class OwnedPackageStream(byte[] bytes) : MemoryStream(bytes, writable: false)
-    {
-        internal byte[] Bytes { get; } = bytes;
     }
 }

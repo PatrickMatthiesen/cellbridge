@@ -329,6 +329,7 @@
             entry.control.tabIndex = active ? 0 : -1;
             entry.panel.hidden = !active;
         }
+        commands.sync();
         strip.scrollLeft = 0;
         fitTools();
         fitTabs();
@@ -499,7 +500,18 @@
         }
 
         collect();
-        const observer = new MutationObserver(sync);
+        // A selection update can touch several source controls in separate
+        // microtasks. Mirror the final state once before the next paint.
+        let syncFrame = null;
+        const observer = new MutationObserver(() => {
+            if (!toolbar.isConnected) return observer.disconnect();
+            if (syncFrame !== null) return;
+            if (!window.requestAnimationFrame) return sync();
+            syncFrame = window.requestAnimationFrame(() => {
+                syncFrame = null;
+                sync();
+            });
+        });
         const observed = new Set();
         for (const placement of document.querySelectorAll('button[data-command-ref]')) {
             const id = placement.dataset.commandRef;
@@ -526,6 +538,12 @@
         }
 
         function sync() {
+            // An explicit change or tab switch flushes any pending work.
+            if (syncFrame !== null) {
+                window.cancelAnimationFrame?.(syncFrame);
+                syncFrame = null;
+            }
+            observer.takeRecords();
             if (!toolbar.isConnected) return;
             for (const [id, placements] of references) {
                 const command = registered.get(id);
@@ -719,6 +737,7 @@
         size?.disconnect();
         setPanelOpen(panel, false);
         trigger.setAttribute('aria-expanded', 'false');
+        commands.sync();
         if (restoreFocus) {
             const placement = anchor(trigger);
             if (available(placement)) focus(placement);
@@ -761,8 +780,22 @@
         if (panel?.parentElement !== toolbar || !panel.hidden || !panel.matches('.editor-tool-panel, .editor-ribbon-menu')) return;
         closePanel();
 
+        const panelAttributes = ['aria-busy', 'aria-controls', 'aria-disabled', 'aria-expanded', 'class', 'disabled', 'hidden', 'id', 'inert', 'style'];
+        const observed = new Set();
+
+        function observePath(root) {
+            for (let node = root; node; node = node.parentNode) {
+                if (observed.has(node)) break;
+                observed.add(node);
+                observer.observe(node, node.nodeType === Node.ELEMENT_NODE
+                    ? { childList: node !== root, attributes: true, attributeFilter: panelAttributes }
+                    : { childList: true });
+            }
+        }
+
         function checkAvailability() {
-            if (!toolbar.isConnected || !toolbar.contains(trigger) || disabled(trigger) || !available(anchor(trigger)) || !visible(panel) ||
+            if (!toolbar.isConnected || !toolbar.contains(trigger) || panel.parentElement !== toolbar ||
+                disabled(trigger) || !available(anchor(trigger)) || !visible(panel) ||
                 trigger.getAttribute('aria-expanded') !== 'true' || trigger.getAttribute('aria-controls') !== panel.id) {
                 closePanel();
             }
@@ -773,16 +806,14 @@
         activePanel = { trigger, panel, observer, size };
         trigger.setAttribute('aria-expanded', 'true');
         setPanelOpen(panel, true);
+        commands.sync();
         checkAvailability();
         if (activePanel?.panel !== panel) return;
         positionPanel();
         if (!activePanel) return;
-        observer.observe(document.documentElement, {
-            subtree: true,
-            childList: true,
-            attributes: true,
-            attributeFilter: ['aria-controls', 'aria-disabled', 'aria-expanded', 'class', 'disabled', 'hidden', 'inert', 'style'],
-        });
+        for (const root of [trigger, anchor(trigger), panel, ...(commands.references.get(controlId(trigger)) ?? [])]) {
+            if (root) observePath(root);
+        }
         size?.observe(panel);
         const control = firstControl(panel);
         if (!control && !panel.hasAttribute('tabindex')) panel.tabIndex = -1;
