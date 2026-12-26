@@ -8,6 +8,7 @@
     <Description>SQL Server runtime for native workspace Lists with built-in and host authorization, typed queries, list paging, views, audit and atomic schema and record operations.</Description>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
     <EmbeddedResource Include="Migrations/InitialListsStorage.sql" />
     <ProjectReference Include="../CellBridge.Lists/CellBridge.Lists.csproj" />
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="11.0.1" />
