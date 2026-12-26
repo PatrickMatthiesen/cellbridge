@@ -106,12 +106,18 @@ internal static partial class WordEditingPackage
             if (columns is { } layout && !WordPageSetup.HasUsableColumnWidths(width, left, right, layout.Count, layout.Gap))
                 columns = null;
             var differentFirstPage = HasDifferentFirstPage;
-            var header = ReadStory(_headerPaths.Default, "header", "default");
-            var footer = ReadStory(_footerPaths.Default, "footer", "default");
+            // Optional editing checks may scan every relationship part. Give
+            // the two default stories first use of the remaining XML budget.
+            var headerRoot = ReadStoryRoot(_headerPaths.Default, "header");
+            var footerRoot = ReadStoryRoot(_footerPaths.Default, "footer");
+            var header = ProjectStory(_headerPaths.Default, headerRoot, "header", "default");
+            var footer = ProjectStory(_footerPaths.Default, footerRoot, "footer", "default");
             var headerShared = IsShared(_headerPaths);
             var footerShared = IsShared(_footerPaths);
-            var firstHeader = headerShared ? header : ReadStory(_headerPaths.First, "header", "first");
-            var firstFooter = footerShared ? footer : ReadStory(_footerPaths.First, "footer", "first");
+            var firstHeader = headerShared ? header :
+                ProjectStory(_headerPaths.First, ReadStoryRoot(_headerPaths.First, "header"), "header", "first");
+            var firstFooter = footerShared ? footer :
+                ProjectStory(_footerPaths.First, ReadStoryRoot(_footerPaths.First, "footer"), "footer", "first");
             return new(width, height, Points(margin, "top", defaults.Top, 0, maxVerticalMargin), right,
                 Points(margin, "bottom", defaults.Bottom, 0, maxVerticalMargin), left,
                 Points(margin, "header", WordPageSetup.DefaultStoryDistance, 0, maxVerticalMargin),
@@ -122,9 +128,19 @@ internal static partial class WordEditingPackage
                 differentFirstPage && headerShared, differentFirstPage && footerShared,
                 Columns: columns?.Count ?? WordPageSetup.DefaultColumns, ColumnGap: columns?.Gap ?? WordPageSetup.DefaultColumnGap);
 
-            (WordPageLine[] Lines, string? Text, string? Numbering) ReadStory(string? path, string kind, string referenceType)
+            XElement? ReadStoryRoot(string? path, string kind)
             {
-                var root = path is null ? null : new Lazy<XElement>(() => ReadXml(path, PageStoryRootName(kind)).Root!);
+                if (path is null) return null;
+                try { return ReadXml(path, PageStoryRootName(kind)).Root; }
+                catch (Exception error) when (error is InvalidDataException or IOException or XmlException)
+                {
+                    return null;
+                }
+            }
+
+            (WordPageLine[] Lines, string? Text, string? Numbering) ProjectStory(
+                string? path, XElement? root, string kind, string referenceType)
+            {
                 var editable = canEditSetup && (referenceType == "default" || differentFirstPage) ?
                     ReadEditablePageStory(kind, referenceType, ReadRoot) : null;
                 // Capture editor values before projecting fields into the display tree.
@@ -133,7 +149,7 @@ internal static partial class WordEditingPackage
                 return (ReadLines(root), text, numbering);
 
                 XElement? ReadRoot(string resolvedPath) =>
-                    string.Equals(path, resolvedPath, StringComparison.OrdinalIgnoreCase) ? root?.Value : null;
+                    string.Equals(path, resolvedPath, StringComparison.OrdinalIgnoreCase) ? root : null;
             }
 
             static bool IsShared((string? Default, string? First) paths) => paths.First is not null &&
@@ -146,13 +162,12 @@ internal static partial class WordEditingPackage
             }
         }
 
-        private WordPageLine[] ReadLines(Lazy<XElement>? root)
+        private WordPageLine[] ReadLines(XElement? story)
         {
-            if (root is null) return [];
+            if (story is null) return [];
             try
             {
                 var lines = new List<WordPageLine>();
-                var story = root.Value;
                 var paragraphs = story.Elements(W("p")).Take(4).ToArray();
                 if (UsesDefaultPageNumbers())
                     ProjectComplexPageFields(story, paragraphs);

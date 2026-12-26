@@ -80,6 +80,27 @@ public sealed class WordPageStoryEditTests
     }
 
     [Fact]
+    public void RelationshipCheckDoesNotHideTheDefaultHeaderAndFooter()
+    {
+        const string section = "<w:sectPr>" + HeaderReference + FooterReference + "</w:sectPr>";
+        var header = "<w:p><w:r><w:t>Running header</w:t></w:r></w:p>" + new string(' ', 24 * 1024);
+        using var original = CreatePackage(section, header, Footer);
+        using (var zip = new ZipArchive(original, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            using var stream = zip.GetEntry("_rels/.rels")!.Open();
+            stream.Seek(0, SeekOrigin.End);
+            stream.Write(Encoding.UTF8.GetBytes(new string(' ', 20 * 1024)));
+        }
+
+        // Both stories fit if the editability check reuses the parsed root relationships.
+        var page = Assert.IsType<WordPageLayout>(WordEditingPackage.ReadView(original.ToArray(), maxSessionBytes: 288 * 1024).Layout.Page);
+        Assert.Equal("Running header", Assert.Single(page.Header).Text);
+        Assert.Equal("Running header", page.HeaderText);
+        Assert.Equal("Draft footer", Assert.Single(page.Footer).Text);
+        Assert.Equal("Draft footer", page.FooterText);
+    }
+
+    [Fact]
     public void EditsImportedPageStoryLabelsAndRetainsSharedFieldsAndFormatting()
     {
         const string section = "<w:sectPr>" + HeaderReference + FooterReference + FirstFooterReference + """

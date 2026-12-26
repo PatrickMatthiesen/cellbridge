@@ -227,8 +227,11 @@ internal static partial class WordEditingPackage
                 if (!PackUriHelper.IsRelationshipPartUri(uri))
                     continue;
                 var source = PackUriHelper.GetSourcePartUriFromRelationshipPartUri(uri);
-                var relationships = string.Equals(path, MainRelationshipsPath, StringComparison.OrdinalIgnoreCase) ?
-                    MainRelationships : ReadXml(path, Relationships + "Relationships");
+                var relationships = string.Equals(path, RootRelationshipsPath, StringComparison.OrdinalIgnoreCase)
+                    ? _rootRelationships
+                    : string.Equals(path, MainRelationshipsPath, StringComparison.OrdinalIgnoreCase)
+                        ? MainRelationships
+                        : ReadXml(path, Relationships + "Relationships");
                 foreach (var relationship in relationships.Root!.Elements())
                 {
                     if (relationship.Name != Relationships + "Relationship")

@@ -150,6 +150,7 @@ internal static partial class WordEditingPackage
         private readonly OfficePackageLimits _limits;
         private readonly string _packageError;
         private readonly XDocument _types;
+        private readonly XDocument _rootRelationships;
         private readonly string _documentPath;
         private readonly XDocument _document;
         private readonly XElement _body;
@@ -180,7 +181,7 @@ internal static partial class WordEditingPackage
             _limits = limits;
             _packageError = packageError;
             _types = ReadXml(ContentTypesPath, ContentTypes + "Types");
-            var rootRelationships = ReadXml(RootRelationshipsPath, Relationships + "Relationships");
+            _rootRelationships = ReadXml(RootRelationshipsPath, Relationships + "Relationships");
             using var stream = new MemoryStream(bytes, writable: false);
             using var package = WordprocessingDocument.Open(stream, false, new OpenSettings
             {
@@ -205,7 +206,7 @@ internal static partial class WordEditingPackage
                 throw new InvalidDataException();
             LoadNumbering(main.NumberingDefinitionsPart);
 
-            _locked = _zip.ContainsPathPrefix("_xmlsignatures/") || rootRelationships.Root!.Elements().Any(relationship =>
+            _locked = _zip.ContainsPathPrefix("_xmlsignatures/") || _rootRelationships.Root!.Elements().Any(relationship =>
                 ((string?)relationship.Attribute("Type"))?.StartsWith(Relationships.NamespaceName + "/digital-signature/",
                     StringComparison.Ordinal) == true) || _types.Root!.Elements().Any(type =>
                 ((string?)type.Attribute("ContentType"))?.Contains("digital-signature", StringComparison.OrdinalIgnoreCase) == true);
