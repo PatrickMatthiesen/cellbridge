@@ -566,11 +566,18 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             ? await QueryHostFileForSyncAsync(knownFile, maxFileGraphBytes, cancellationToken)
             : (await QueryPartitionAsync(Guid.Empty, knownFile, maxFileGraphBytes, cancellationToken), null);
         SessionState next;
-        if (current is null && _options.HostManagedCommit.HasValue)
+        if (current is null && _options.HostManagedCommit is { ExpectedPackage.Root: var root })
         {
-            // The one-shot browser save uses only the file partition and its package digest.
+            // Undo can open just the historical target. Verify that the current
+            // protocol manifests select the recorded root before hashing its bytes.
             var graph = fileGraph ?? file.ReadFile();
-            next = new(file, null, null, graph.FileCell, null)
+            var cell = graph.FileCell;
+            if (IndexedDocumentGraph.Capture(graph.StorageIndex) != root.StorageIndex ||
+                IndexedDocumentGraph.Capture(cell) != root.Cell ||
+                graph.Revision is not { } revision || IndexedDocumentGraph.Capture(revision) != root.Revision ||
+                graph.RootObject is not { } item || IndexedDocumentGraph.Capture(item) != root.RootObject)
+                throw new InvalidDataException("The selected graph does not match the current package root.");
+            next = new(file, null, null, cell, null)
             {
                 PackageDigest = graph.GetContentDigest(_options.MaxPackageBytes),
             };

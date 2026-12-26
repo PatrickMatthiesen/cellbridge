@@ -454,6 +454,25 @@ public sealed class DocumentSessionScenarioTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task HostCommitRejectsMismatchedGraphEvenWhenThePackageBytesMatch(bool wrongRevision)
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        var head = await host.CreateAsync(OfficeDocumentTemplates.CreateExcelWorkbook());
+        var root = head.Package.Root;
+        var missing = new ExtendedId(1, Guid.NewGuid());
+        var corrupt = wrongRevision ? root with { Revision = missing } : root with { RootObject = missing };
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl, new()
+            {
+                Mode = CellBridgeDocumentSessionMode.EagerWriter,
+                HostManagedCommit = (Guid.NewGuid(), head.Package with { Root = corrupt }),
+            }));
+        Assert.Contains("package root", error.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task HostCommitRejectsMismatchedPackageBeforeUpload(bool wrongLength)
     {
         await using var host = await ScenarioHost.StartAsync(overHttp: false);
