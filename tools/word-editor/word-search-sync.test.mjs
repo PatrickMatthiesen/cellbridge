@@ -5,7 +5,7 @@ import { Worker } from 'node:worker_threads';
 import { assertNoNode, assertSameNode } from './test-assets.mjs';
 import {
     run, paragraph, typography, imported, conflictResponse, openWord, textNode, select, typeText,
-    saveShortcut, press, hidePage, plain, mergeable, remote, revision, comment,
+    saveShortcut, press, hidePage, plain, mergeable, remote, collaborative, revision, comment,
 } from './word.fixture.mjs';
 
 async function openFind(t, text = 'Ab.1 ab.2 AbX3') {
@@ -321,6 +321,137 @@ test('a stale Word save merges disjoint paragraphs once and replaces stale undo 
     assert.equal(saves[2].body.version, 'revision-3');
     assert.equal(saves[2].token, 'token-3');
     assert.deepEqual(saves[2].body.paragraphs[1], remote.paragraphs[1]);
+});
+
+const pendingBase = { ...mergeable, presenceScope: collaborative.presenceScope };
+const pendingPeer = { ...remote, presenceScope: pendingBase.presenceScope };
+
+async function typeBeforePeerHeartbeat(fixture) {
+    await fixture.advance(4500);
+    await typeText(fixture, textNode(fixture, fixture.editor, 'First'), 5, '!');
+    await fixture.advance(500, pendingPeer.version);
+    assert.equal(fixture.reads.length, 1);
+    assert.equal(fixture.saves.length, 0);
+    assert.match(fixture.document.querySelector('.editor-sync-status').textContent, /An update is pending/);
+}
+
+test('Word autosave merges a pending update before its first write', async t => {
+    const reading = Promise.withResolvers();
+    const fixture = await openWord(t, { data: pendingBase, fresh: () => reading.promise });
+    const { editor, document, reads, saves, status } = fixture;
+    await typeBeforePeerHeartbeat(fixture);
+    const first = textNode(fixture, editor, 'First!');
+    select(fixture, first, 4, first, 1);
+    await fixture.advance(1000);
+
+    assert.equal(reads.length, 2);
+    assert.equal(saves.length, 0);
+    assert.equal(editor.getAttribute('contenteditable'), 'true');
+    reading.resolve(pendingPeer);
+    await setImmediate();
+
+    assert.deepEqual(saves, [{
+        token: pendingPeer.csrfToken,
+        body: { version: pendingPeer.version, paragraphs: [paragraph(0, [run('First!', 0)]), pendingPeer.paragraphs[1]] },
+    }]);
+    assert.equal(editor.textContent, 'First!Remote second');
+    assert.equal(document.getSelection().anchorOffset, 4);
+    assert.equal(document.getSelection().focusOffset, 1);
+    assert.equal(status(), 'saved');
+});
+
+test('Word autosave keeps typing that arrives during its pending-update read', async t => {
+    const reading = Promise.withResolvers();
+    const fixture = await openWord(t, { data: pendingBase, fresh: () => reading.promise });
+    const { editor, reads, saves, status } = fixture;
+    await typeBeforePeerHeartbeat(fixture);
+    await fixture.advance(1000);
+    assert.equal(reads.length, 2);
+    await typeText(fixture, textNode(fixture, editor, 'First!'), 6, '?');
+    reading.resolve(pendingPeer);
+    await setImmediate();
+
+    assert.equal(status(), 'dirty');
+    assert.equal(saves.length, 0);
+    assert.equal(editor.textContent, 'First!?Second');
+    await fixture.advance(1500);
+    assert.equal(reads.length, 3);
+    assert.equal(saves.length, 1);
+    assert.equal(saves[0].body.version, pendingPeer.version);
+    assert.equal(editor.textContent, 'First!?Remote second');
+    assert.equal(status(), 'saved');
+});
+
+test('Word autosave retries a merged write once from the original baseline after another peer update', async t => {
+    const reading = Promise.withResolvers();
+    const newest = {
+        ...pendingPeer, version: 'later-revision', csrfToken: 'later-token',
+        paragraphs: [pendingBase.paragraphs[0], paragraph(1, [run('Later second', 0)])],
+    };
+    const fixture = await openWord(t, {
+        data: pendingBase, fresh: [pendingPeer, () => reading.promise],
+        beforeSave: number => number === 1 ? conflictResponse() : undefined,
+    });
+    const { editor, reads, saves, status } = fixture;
+    await typeBeforePeerHeartbeat(fixture);
+    await fixture.advance(1000);
+
+    assert.equal(reads.length, 3);
+    assert.deepEqual(saves.map(save => save.body.version), [pendingPeer.version]);
+    assert.equal(editor.getAttribute('contenteditable'), 'true');
+    assert.equal(editor.textContent, 'First!Second');
+    reading.resolve(newest);
+    await setImmediate();
+
+    assert.deepEqual(saves.map(save => save.body.version), [pendingPeer.version, newest.version]);
+    assert.equal(saves[1].token, newest.csrfToken);
+    assert.deepEqual(saves[1].body.paragraphs, [paragraph(0, [run('First!', 0)]), newest.paragraphs[1]]);
+    assert.equal(editor.textContent, 'First!Later second');
+    assert.equal(status(), 'saved');
+});
+
+test('Word autosave stops after an uncertain merged write', async t => {
+    const fixture = await openWord(t, {
+        data: pendingBase, fresh: pendingPeer,
+        beforeSave: () => Response.json({ error: 'Storage unavailable' }, { status: 503 }),
+    });
+    const { byId, editor, reads, saves, status } = fixture;
+    await typeBeforePeerHeartbeat(fixture);
+    await fixture.advance(1000);
+    await saveShortcut(fixture);
+
+    assert.equal(reads.length, 2);
+    assert.deepEqual(saves.map(save => save.body.version), [pendingPeer.version]);
+    assert.equal(editor.getAttribute('contenteditable'), 'true');
+    assert.equal(editor.textContent, 'First!Second');
+    assert.equal(status(), 'error');
+    assert.match(byId('notice-text').textContent, /may have saved your changes.*reopen/i);
+});
+
+test('Word autosave uses the original version when the pending hint reads back the same revision', async t => {
+    const fixture = await openWord(t, { data: pendingBase });
+    await typeBeforePeerHeartbeat(fixture);
+    await fixture.advance(1000);
+
+    assert.equal(fixture.reads.length, 2);
+    assert.deepEqual(fixture.saves.map(save => save.body.version), [pendingBase.version]);
+    assert.equal(fixture.status(), 'saved');
+});
+
+test('Word autosave reports an overlapping pending edit before writing', async t => {
+    const fixture = await openWord(t, {
+        data: pendingBase,
+        fresh: { ...pendingPeer, paragraphs: [paragraph(0, [run('Peer first', 0)]), pendingPeer.paragraphs[1]] },
+    });
+    const { byId, editor, reads, saves, status } = fixture;
+    await typeBeforePeerHeartbeat(fixture);
+    await fixture.advance(1000);
+
+    assert.equal(reads.length, 2);
+    assert.equal(saves.length, 0);
+    assert.equal(editor.textContent, 'First!Second');
+    assert.equal(status(), 'error');
+    assert.match(byId('notice-text').textContent, /document has changed.*copy/i);
 });
 
 test('a stale Word save merges disjoint highlight and spacing edits', async t => {

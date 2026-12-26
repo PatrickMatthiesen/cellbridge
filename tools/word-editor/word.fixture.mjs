@@ -62,6 +62,7 @@ export async function openWord(t, {
     const reads = [];
     const presence = [];
     const predecessors = new Map();
+    const freshReads = Array.isArray(fresh) ? fresh : [fresh];
     let current = data;
     let peerVersion;
     let online = true;
@@ -101,7 +102,8 @@ export async function openWord(t, {
         assert.equal(url, apiUrl);
         if (options.method === undefined) {
             reads.push(options);
-            if (reads.length === 2 && fresh) current = typeof fresh === 'function' ? await fresh() : fresh;
+            const next = freshReads[reads.length - 2];
+            if (next) current = typeof next === 'function' ? await next() : next;
             return Response.json(current);
         }
         assert.equal(options.method, 'POST');

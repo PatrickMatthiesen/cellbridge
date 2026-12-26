@@ -1,4 +1,5 @@
 import { drafts, editing, writeBlocked } from '../access.js';
+import { linkDialog, paragraphDialog } from '../controls.js';
 import { blockText, paragraphText } from '../document/blocks.js';
 import { directSpacing, sameParagraphSettings, sameSpacing } from '../document/format.js';
 import { referenceRefresh } from '../document/guard.js';
@@ -46,39 +47,49 @@ function refreshContentsRows(snapshot, data) {
     }));
 }
 
-function canReconcileSave(snapshot) {
-    return view.state.doc === snapshot && !view.composing && !drafts.review && !editing.reviewing && !drafts.object && editing.mode === 'editing';
+function canReconcileSave(snapshot, base) {
+    return model.revision === base && view.state.doc === snapshot && editing.allowEditing && editing.mode === 'editing' &&
+        base.canWrite !== false && typeof base.mergeScope === 'string' && base.mergeScope.trim() !== '' &&
+        !view.composing && !view.dragging && !editing.reviewing && !drafts.review && !drafts.comment && !drafts.object &&
+        !linkDialog.open && !paragraphDialog.open;
 }
 
-async function reconcileSave(attempt, snapshot, paragraphs) {
+function sameSaveAuthority(base, revision) {
+    return sameMergeAuthority(base, revision) && revision.canWrite !== false && revision.presenceScope === base.presenceScope;
+}
+
+function documentChanged() {
+    return Object.assign(new Error('The document has changed.'), { status: 409 });
+}
+
+async function reconcileSave(attempt, snapshot, original, rejected) {
     attempt.checkSavePermission();
-    const base = model.revision;
-    if (typeof base.mergeScope !== 'string' || !base.mergeScope.trim() || !canReconcileSave(snapshot)) return null;
-    const fresh = await request().catch(() => null);
-    attempt.checkSavePermission();
-    if (!sameMergeAuthority(base, fresh) || fresh.version === base.version || fresh.version === '') return null;
-    const merged = canReconcileSave(snapshot) && mergeParagraphs(snapshot, paragraphs, base, fresh, model);
-    if (!merged) {
+    const { revision: base, paragraphs } = original;
+    if (!canReconcileSave(snapshot, base)) return null;
+    const fresh = await request().finally(() => attempt.checkSavePermission());
+    if (!sameSaveAuthority(base, fresh) || fresh.version === '') throw documentChanged();
+    // Presence also reports grant changes, and its version hint can be stale.
+    if (fresh.version === base.version) return rejected ? null : original;
+    if (fresh.version === rejected?.version) return null;
+
+    const eligible = canReconcileSave(snapshot, base);
+    const merged = eligible && mergeParagraphs(snapshot, paragraphs, base, fresh, model);
+    if (merged) return { paragraphs: merged, revision: fresh };
+
+    if (eligible || rejected) {
         // Compare by paragraph position only when both reads have the same slots.
         if (fresh.paragraphs.length === base.paragraphs.length &&
             fresh.paragraphs.every((paragraph, index) => paragraph.source === base.paragraphs[index].source)) {
             sync.recoveryParagraphs = fresh.paragraphs;
         }
-        return null;
     }
+    if (eligible) throw documentChanged();
+    return null;
+}
 
-    // Freeze input while the retry is in flight so its response can replace
-    // the editor state without discarding a newer edit or composition.
-    sync.reconciling = true;
+function setReconciling(value) {
+    sync.reconciling = value;
     updateReviewControls();
-    const saved = await post(attempt, { paragraphs: merged }, fresh);
-    if (!canReconcileSave(snapshot) || !sameMergeAuthority(fresh, saved) ||
-        saved.paragraphs.length !== merged.length ||
-        merged.some((paragraph, index) => !sameParagraphShape(paragraph, saved.paragraphs[index]) ||
-            !sameSpacing(directSpacing(paragraph), saved.paragraphs[index]) ||
-            !sameParagraphSettings(paragraph.settings, saved.paragraphs[index].settings) ||
-            paragraphText(paragraph) !== paragraphText(saved.paragraphs[index]))) return null;
-    return saved;
 }
 
 export async function save(automatic, attempt) {
@@ -92,17 +103,43 @@ export async function save(automatic, attempt) {
     updateSaveStatus();
     try {
         const paragraphs = serialize(snapshot, model);
-        const data = await post(attempt, { paragraphs }).catch(async error => {
+        const base = model.revision;
+        const original = { paragraphs, revision: base };
+        let submission = original;
+        // Drafts held after reconnect use the explicit Save path.
+        if (automatic && sync.peerRefreshPending && canReconcileSave(snapshot, base)) {
+            submission = await reconcileSave(attempt, snapshot, original);
+            if (!submission || !canReconcileSave(snapshot, base)) return false;
+        }
+
+        function send() {
+            attempt.checkSavePermission();
+            // Freeze input only while a merged write can replace the editor state.
+            if (submission !== original) setReconciling(true);
+            return post(attempt, { paragraphs: submission.paragraphs }, submission.revision);
+        }
+
+        const data = await send().catch(async error => {
             if (error.status !== 409) throw error;
-            const reconciled = await reconcileSave(attempt, snapshot, paragraphs).catch(reconcileError => {
-                if (session.isSaveUnavailable(reconcileError)) throw reconcileError;
-                return null;
-            });
-            if (!reconciled) throw error;
-            return reconciled;
+            if (sync.reconciling) setReconciling(false);
+            try {
+                submission = await reconcileSave(attempt, snapshot, original, submission.revision);
+                if (submission && canReconcileSave(snapshot, base)) return await send();
+            } catch (retryError) {
+                if (session.isSaveUnavailable(retryError)) throw retryError;
+            }
+            throw error;
         });
-        if (sync.reconciling) installPeerRevision(data);
-        else {
+        if (submission !== original) {
+            const { paragraphs: merged, revision } = submission;
+            if (!canReconcileSave(snapshot, base) || !sameSaveAuthority(revision, data) ||
+                data.paragraphs.length !== merged.length ||
+                merged.some((paragraph, index) => !sameParagraphShape(paragraph, data.paragraphs[index]) ||
+                    !sameSpacing(directSpacing(paragraph), data.paragraphs[index]) ||
+                    !sameParagraphSettings(paragraph.settings, data.paragraphs[index].settings) ||
+                    paragraphText(paragraph) !== paragraphText(data.paragraphs[index]))) throw documentChanged();
+            installPeerRevision(data);
+        } else {
             if (data.historyReset || (model.revision.history && !data.history)) clearServerHistory();
             const mapping = mapSavedSources(snapshot, data.paragraphs);
             if (!mapping || paragraphs.some((paragraph, index) =>
