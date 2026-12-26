@@ -1,16 +1,122 @@
 using System.Collections.Immutable;
+using System.Data.Common;
 using CellBridge.AspNetCore;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
+using CellBridge.Storage.PostgreSql;
 using CellBridge.Tests;
 using CellBridge.TestFixtures;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace CellBridge.Storage.Tests;
 
 [Collection("PostgreSQL")]
 public class RepeatedQueryTests
 {
+    [PostgreSqlFact]
+    public Task ScopedPagesBatchSelectedGroupMetadata() => RepositoryTestDatabase.WithDatabase(new(), async source =>
+    {
+        var fixture = new GraphFixture(MinimalDocx.Create("batched file scope"), blob: true);
+        var extraGroups = Enumerable.Range(100, 8).Select(i =>
+        {
+            var group = GraphFixture.Id((uint)i);
+            return StorageManifestBuilder.BuildObjectGroupDataElement(group, new(group.Guid, group.Value),
+                GraphFixture.Id((uint)i + 100), 512, new byte[512]);
+        }).ToArray();
+        var emptyGroup = GraphFixture.Id(108);
+        fixture.Elements.Add(GraphFixture.Element(DataElementType.ObjectGroupDataElementData, emptyGroup, writer =>
+        {
+            new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.ObjectGroupDeclarations, 0).Serialize(writer);
+            new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.ObjectGroupDeclarations).Serialize(writer);
+            new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.ObjectGroupData, 0).Serialize(writer);
+            new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.ObjectGroupData).Serialize(writer);
+        }));
+        fixture.Elements.AddRange(extraGroups);
+        var revision = fixture.Elements.Single(element => element.DataElementExtendedGuid.Equals(fixture.RevisionElement));
+        var revisionData = new BinaryWriterEx();
+        revisionData.WriteBytes(revision.Data!);
+        foreach (var group in extraGroups.Select(element => element.DataElementExtendedGuid).Append(emptyGroup))
+            GraphFixture.Record(revisionData, StreamObjectTypeHeaderStart.RevisionManifestObjectGroupReferences, group.Serialize);
+        revision.Data = revisionData.ToArray();
+
+        var content = new PostgreSqlContentStore(source);
+        var setup = new CellBridgeDocumentService(new(new PostgreSqlStateStore(source), content));
+        var original = (await setup.CreateAsync("/batched-file-scope.docx", MinimalDocx.Create(), TestActor.Value))!;
+        var save = new FsshttpbCellRequest { DataElementPackage = new(), SubRequests = { Save(fixture) } };
+        save.DataElementPackage.DataElements.AddRange(fixture.Elements);
+        StorageTests.Rebase(save, await StorageTestDocuments.GraphAsync(setup, original));
+        var saved = await setup.ExecuteAsync(original.ResourceId, DocumentPartitionKind.FileContents, save,
+            new Dictionary<string, string>(), TestActor.Value);
+        var saveResponse = Assert.Single(saved.Response.SubResponses);
+        Assert.False(saveResponse.Status, saveResponse.Error?.ErrorMessage);
+
+        var commands = new ScopedQueryCommands();
+        var options = new DbContextOptionsBuilder<CellBridgeDbContext>().UseNpgsql(source).AddInterceptors(commands).Options;
+        var repository = new PostgreSqlStateStore(options);
+        var service = new CellBridgeDocumentService(new(repository, content));
+        var pages = new List<(int Commands, int GraphCommands)>();
+        var elements = new Dictionary<ExGuid, DataElement>();
+        ClientKnowledge? knowledge = null;
+        ExGuid? selectedIndex = null;
+        for (int page = 0; page < 8; page++)
+        {
+            commands.Sql.Clear();
+            var response = (await service.ExecuteAsync(original.ResourceId, DocumentPartitionKind.FileContents,
+                Query(1, knowledge, maximum: 2048, cell: fixture.Cell), new Dictionary<string, string>(), TestActor.Value)).Response;
+            var subResponse = Assert.Single(response.SubResponses);
+            Assert.False(subResponse.Status, subResponse.Error?.ErrorMessage);
+            var data = Assert.IsType<QueryChangesSubResponseData>(subResponse.Data);
+            Assert.Equal(0UL, data.Waterline);
+            foreach (var element in response.DataElementPackage!.DataElements)
+                Assert.True(elements.TryAdd(element.DataElementExtendedGuid, element));
+            pages.Add((commands.Sql.Count, commands.Sql.Count(sql => sql.Contains("cellbridge_repository_graph", StringComparison.Ordinal))));
+            if (!data.PartialResult)
+            {
+                selectedIndex = data.StorageIndexExtendedGuid;
+                break;
+            }
+            Assert.True(data.StorageIndexExtendedGuid.IsNull);
+            knowledge = ClientKnowledge.Deserialize(new(data.KnowledgeBytes!));
+        }
+
+        Assert.True(pages.Count > 1);
+        Assert.Equal(StorageIds.Restore(saved.State.Package.Root.StorageIndex), selectedIndex);
+        var full = await StorageTestDocuments.GraphAsync(setup, saved.State);
+        var expected = GenericPartitionGraphSnapshot.Create(full.Elements, full.StorageIndex).GetRequiredElements(fixture.Cell);
+        Assert.Equal(expected.ToHashSet(), elements.Keys.ToHashSet());
+        Assert.All(full.Elements.Where(element => elements.ContainsKey(element.DataElementExtendedGuid)), element =>
+            Assert.Equal(element.Data, elements[element.DataElementExtendedGuid].Data));
+        // The scoped index still maps unrelated cells, whose wrappers a client may already hold.
+        Assert.Equal(fixture.Bytes, PartitionGraphSnapshot.Create(full.Elements.Select(element =>
+            elements.GetValueOrDefault(element.DataElementExtendedGuid, element)), selectedIndex!).Materialize());
+        Assert.Contains(fixture.Blob, elements.Keys);
+        Assert.Contains(emptyGroup, elements.Keys);
+        Assert.DoesNotContain(fixture.OtherGroup, elements.Keys);
+        // Allow fewer round trips. The current graph budget covers two revisions,
+        // one batch for the selected groups and one ancestor group.
+        Assert.All(pages, page =>
+        {
+            Assert.InRange(page.Commands, 1, 14);
+            Assert.InRange(page.GraphCommands, 1, 4);
+        });
+
+        var batchSource = (IIndexedGroupBatchSource)repository;
+        var scope = new IndexedGraphScope(original.ResourceId, original.LifecycleGeneration, 0);
+        var empty = StorageIds.Capture(emptyGroup);
+        var missing = StorageIds.Capture(GraphFixture.Id(109));
+        var blob = StorageIds.Capture(fixture.Blob);
+        var groups = await batchSource.ReadGroupsAsync(scope, [empty, missing, blob, empty]);
+        Assert.Equal(3, groups.Count);
+        Assert.False(groups[empty].IsDefault);
+        Assert.Empty(groups[empty]);
+        Assert.True(groups[missing].IsDefault);
+        Assert.True(groups[blob].IsDefault);
+        var otherLifecycle = scope with { LifecycleGeneration = scope.LifecycleGeneration + 1 };
+        Assert.True((await batchSource.ReadGroupsAsync(otherLifecycle, [empty]))[empty].IsDefault);
+    });
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -238,6 +344,17 @@ public class RepeatedQueryTests
     private static FsshttpbCellSubRequest Save(GraphFixture f) => new(RequestTypes.PutChanges)
     { RequestId = 2, Data = new PutChangesSubRequestData { StorageIndex = f.Index,
         Flags = 1, HasAdditionalFlags = true, AdditionalFlagsBits = 1 } };
+    private sealed class ScopedQueryCommands : DbCommandInterceptor
+    {
+        public List<string> Sql { get; } = [];
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData data,
+            InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            Sql.Add(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
+    }
     private sealed class AliasReadRepository(IDocumentRepository inner,ExtendedId id,SerialId serial) : RepositoryTestProxy(inner)
     {
         public override async ValueTask<PartitionRead?> ReadPartitionAsync(Guid resourceId,PartitionReadRequest request,CancellationToken cancellationToken=default)

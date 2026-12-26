@@ -125,7 +125,6 @@ public sealed partial class CellBridgeDocumentService
             if (!mappingLookup.TryGetValue(new(IndexedMappingKind.Cell, Cell: indexedCell), out var scopedCellMapping) ||
                 IsNull(scopedCellMapping.Target))
                 return new(FileQueryResponseBuilder.Unsupported(operation.RequestId), read.Current);
-            var scopedSource = new ScopedMappingSource(provider.Documents, scope, indexId, mappingLookup);
             var revisionId = IndexedDocumentGraph.Capture(IndexedGraphRecords.ReadCellRevision(
                 await ReadElement(scope, scopedCellMapping.Target, cancellationToken)));
             var revisionMapping = mappingLookup.GetValueOrDefault(new(IndexedMappingKind.Revision, Revision: revisionId))
@@ -138,6 +137,15 @@ public sealed partial class CellBridgeDocumentService
             // default depth. Each distinct ancestor needs a catalog element, so the
             // coherent catalog bounds this iterative walk without a second policy cap.
             var queryLimits = provider.Limits.GraphTraversalLimits() with { MaxRevisionDepth = Math.Max(1, read.Elements.Length) };
+            // Prefetch only the exact revision's declared groups. The closure resolves
+            // ancestors and referenced cells as needed with the original traversal limits.
+            IReadOnlyDictionary<ExtendedId, ImmutableArray<IndexedObjectDefinition>>? groups = null;
+            if (provider.Documents is IIndexedGroupBatchSource batchSource &&
+                revision.Scope == scope && revision.ElementId == revisionMapping.Target && revision.RevisionId == revisionId &&
+                revision.ObjectGroups.Length > 1 && revision.ObjectGroups.Length <= queryLimits.MaxReferenceVisits)
+                groups = await batchSource.ReadGroupsAsync(scope, revision.ObjectGroups, cancellationToken);
+            var scopedSource = new ScopedMappingSource(provider.Documents, scope, indexId, mappingLookup,
+                revisionMapping.Target, revision, groups);
             required = (await IndexedDocumentGraph.RequiredElementsAsync(scope, indexId, selected, scopedSource,
                 ReadElement, queryLimits, cancellationToken))
                 .Select(StorageIds.Restore).ToHashSet();
@@ -232,7 +240,8 @@ public sealed partial class CellBridgeDocumentService
     }
 
     private sealed class ScopedMappingSource(IIndexedGraphSource inner, IndexedGraphScope scope, ExtendedId storageIndex,
-        Dictionary<IndexedMappingKey, IndexedStorageMapping> mappings) : IIndexedGraphSource
+        Dictionary<IndexedMappingKey, IndexedStorageMapping> mappings, ExtendedId revisionElement,
+        IndexedRevisionManifest revision, IReadOnlyDictionary<ExtendedId, ImmutableArray<IndexedObjectDefinition>>? groups) : IIndexedGraphSource
     {
         public ValueTask<IndexedStorageMapping?> FindMappingAsync(IndexedGraphScope requestedScope,
             ExtendedId requestedIndex, IndexedMappingKey key, CancellationToken cancellationToken = default)
@@ -249,12 +258,20 @@ public sealed partial class CellBridgeDocumentService
         }
 
         public ValueTask<IndexedRevisionManifest?> ReadRevisionAsync(IndexedGraphScope requestedScope,
-            ExtendedId manifest, CancellationToken cancellationToken = default) =>
-            inner.ReadRevisionAsync(requestedScope, manifest, cancellationToken);
+            ExtendedId manifest, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return requestedScope == scope && manifest == revisionElement ? ValueTask.FromResult<IndexedRevisionManifest?>(revision)
+                : inner.ReadRevisionAsync(requestedScope, manifest, cancellationToken);
+        }
 
         public ValueTask<ImmutableArray<IndexedObjectDefinition>> ReadGroupAsync(IndexedGraphScope requestedScope,
-            ExtendedId group, CancellationToken cancellationToken = default) =>
-            inner.ReadGroupAsync(requestedScope, group, cancellationToken);
+            ExtendedId group, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return requestedScope == scope && groups is not null && groups.TryGetValue(group, out var objects)
+                ? ValueTask.FromResult(objects) : inner.ReadGroupAsync(requestedScope, group, cancellationToken);
+        }
     }
 
     private static StorageIndexMapping RestoreMapping(IndexedStorageMapping mapping) => new(

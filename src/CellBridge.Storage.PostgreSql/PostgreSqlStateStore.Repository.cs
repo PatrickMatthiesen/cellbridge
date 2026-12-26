@@ -3,7 +3,7 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.Storage.PostgreSql;
 
-public sealed partial class PostgreSqlStateStore : IDocumentRepository, IIndexedSaveSource, IAtomicDocumentPublisher
+public sealed partial class PostgreSqlStateStore : IDocumentRepository, IIndexedSaveSource, IIndexedGroupBatchSource, IAtomicDocumentPublisher
 {
     bool IAtomicDocumentPublisher.SupportsAtomicContent(IContentStore content) =>
         content is PostgreSqlContentStore sql && sql.DatabaseIdentity.Length != 0 && sql.DatabaseIdentity == databaseIdentity;
@@ -53,6 +53,8 @@ public sealed partial class PostgreSqlStateStore : IDocumentRepository, IIndexed
         ((IIndexedGraphSource)repository).ReadRevisionAsync(scope, manifest, ct);
     ValueTask<ImmutableArray<IndexedObjectDefinition>> IIndexedGraphSource.ReadGroupAsync(IndexedGraphScope scope, ExtendedId group, CancellationToken ct) =>
         repository.ReadGroupAsync(scope, group, ct);
+    ValueTask<IReadOnlyDictionary<ExtendedId, ImmutableArray<IndexedObjectDefinition>>> IIndexedGroupBatchSource.ReadGroupsAsync(
+        IndexedGraphScope scope, IReadOnlyCollection<ExtendedId> groups, CancellationToken ct) => repository.ReadGroupsAsync(scope, groups, ct);
     ValueTask<ImmutableArray<ExtendedId>> IIndexedSaveSource.ReadVisibleElementIdsAsync(IndexedGraphScope scope, long sequence, IReadOnlyCollection<ExtendedId> ids, CancellationToken ct) =>
         repository.ReadVisibleElementIdsAsync(scope, sequence, ids, ct);
     ValueTask<ImmutableArray<GraphElementState>> IIndexedSaveSource.ReadElementsAsync(IndexedGraphScope scope, IReadOnlyCollection<ExtendedId> ids, CancellationToken ct) =>
