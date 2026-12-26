@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [html, ...scripts] = await Promise.all(['Slides.html', 'editor-session.js', 'editor-toolbar.js',
     'editor-commands.js', 'editor-menu.js', 'editor-colors.js', 'workbook-charts.js', 'slides.js'].map(readAsset));
@@ -82,7 +82,7 @@ test('changing dimensions and previewing pie preserves hidden cells until one se
     input(cell('Category 5, series 1'), '9');
     input(get('#insert-chart-categories'), '4');
     type('pie');
-    assert.equal(cell('Series 2'), null);
+    assertNoNode(cell('Series 2'));
     assert.equal(get('#insert-chart-series').disabled, true);
     type('bar');
     input(get('#insert-chart-categories'), '5');

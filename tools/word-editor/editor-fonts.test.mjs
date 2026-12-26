@@ -57,7 +57,7 @@ test('the three font menus offer the same presets with editor-specific reset act
         assert.equal(document.activeElement.getAttribute('aria-label'), 'Cambria');
         key('Enter');
         assert.deepEqual(changes, ['Cambria']);
-        assert.equal(popup(), null);
+        assertNoNode(popup());
         assert.equal(trigger.getAttribute('aria-expanded'), 'false');
         if (field.options) assertSameNode(document.activeElement, field);
     }

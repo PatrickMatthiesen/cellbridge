@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [html, ...scripts] = await Promise.all(['Slides.html', 'editor-toolbar.js', 'editor-colors.js', 'slides.js'].map(readAsset));
 
@@ -130,14 +130,14 @@ test('Slides follows object and cell selection and keeps cell drafts intact', as
     const field = get('#cell-text');
     field.value = 'Draft';
     assert.match(presence.jump({ slide: 1 }), /Finish/);
-    assert.equal(get('#cell-text'), field);
+    assertSameNode(get('#cell-text'), field);
     assert.equal(field.value, 'Draft');
 });
 
 test('Slides reveals a peer once in read-only mode and uses logical merged columns', async t => {
     const { get, presence, window, document } = await open(t, false);
     const location = { slide: 1, shape: 1, row: 0, column: 2 };
-    assert.equal(get('#canvas textarea'), null);
+    assertNoNode(get('#canvas textarea'));
     assert.equal(presence.markers(location)[0].clip.top, get('#thumbnails').getBoundingClientRect().top);
     assert.equal(presence.jump(location), true);
     const stage = get('.stage');

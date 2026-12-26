@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
-import { assertNoNode, assertSameNode } from './test-assets.mjs';
+import { assertNoNode, assertNotSameNode, assertSameNode } from './test-assets.mjs';
 import {
     markup, run, paragraph, typography, imported, conflictResponse, openWord, textNode, select, typeText,
     saveShortcut, press, change, hidePage, plain, reviewable, mergeable, remote, collaborative, peerRevision,
@@ -720,7 +720,7 @@ test('rapid Word Undo and Redo keep unchanged review cards and their actions cur
     const jump = card.querySelector('.review-jump');
     const resolve = card.querySelector('[data-review-action="resolve"]');
     await saveTableText(fixture, 'New cell');
-    assert.equal(reviewItem(fixture, 'comment', note.id), card);
+    assertSameNode(reviewItem(fixture, 'comment', note.id), card);
 
     card.focus();
     byId('undo').click();
@@ -730,7 +730,7 @@ test('rapid Word Undo and Redo keep unchanged review cards and their actions cur
     await setImmediate();
     assert.deepEqual(saves.slice(1).map(({ body }) => body.restore), ['proof-2', 'proof-3']);
     assert.equal(editor.querySelector('[data-object-edit="text"]').textContent, 'New cell');
-    assert.equal(reviewItem(fixture, 'comment', note.id), card);
+    assertSameNode(reviewItem(fixture, 'comment', note.id), card);
     assertSameNode(document.activeElement, card);
 
     jump.click();
@@ -743,7 +743,7 @@ test('rapid Word Undo and Redo keep unchanged review cards and their actions cur
     assert.equal(saves[3].body.version, 'revision-4');
     assert.deepEqual(saves[3].body.review, { kind: 'resolve', id: note.id, source: note.source });
     const resolved = reviewItem(fixture, 'comment', note.id);
-    assert.notEqual(resolved, card);
+    assertNotSameNode(resolved, card);
     assert.equal(resolved.querySelector('.review-jump').textContent, 'Resolved comment');
     assertNoNode(resolved.querySelector('[data-review-action]'));
 });
@@ -834,7 +834,7 @@ test('Word restore keeps distinct outline targets and falls back to the editor f
     await setImmediate();
     assertSameNode(document.activeElement, editor);
     assert.equal(buttons()[1].textContent, 'Second');
-    assert.equal(buttons()[2], last);
+    assertSameNode(buttons()[2], last);
     last.focus();
     press(fixture, document.activeElement, 'y', { ctrlKey: true });
     await setImmediate();

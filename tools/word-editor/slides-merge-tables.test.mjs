@@ -963,7 +963,7 @@ test('Slides reorders by thumbnail drag and keyboard and replays the move by sli
     assertSameNode(first.querySelector('img'), firstPicture);
     assertSameNode(second.querySelector('img'), secondPicture);
     assertSameNode(editor.byId('canvas').querySelector('img'), canvasPicture);
-    assert.equal(editor.fields()[0], originalField);
+    assertSameNode(editor.fields()[0], originalField);
     assert.deepEqual(editor.values(), [localFirst[1]]);
     rail.firstElementChild.click();
     editor.byId('undo').click();
@@ -986,7 +986,7 @@ test('Slides reorders by thumbnail drag and keyboard and replays the move by sli
     await setImmediate();
     assertSameNodes(rail.children, [second, last, first]);
     assertSameNode(first.querySelector('img'), firstPicture);
-    assert.equal(editor.fields()[0], field);
+    assertSameNode(editor.fields()[0], field);
     assertSameNode(editor.byId('canvas').querySelector('.object-frame'), frame);
     assertSameNode(editor.document.activeElement, field);
     assert.deepEqual([field.selectionStart, field.selectionEnd, field.selectionDirection], [1, 4, 'backward']);
@@ -996,7 +996,7 @@ test('Slides reorders by thumbnail drag and keyboard and replays the move by sli
     assert.equal(editor.byId('position').value, 'Slide 2 of 3');
     assertSameNode(rail.children[1], first);
     assertSameNode(editor.document.activeElement, first);
-    assert.equal(editor.fields()[0], field);
+    assertSameNode(editor.fields()[0], field);
     editor.thumbnailObserver.show(second, false);
     editor.thumbnailObserver.show(second, true);
     assert.equal(second.querySelector('img').src, pictures.get(secondSlide[0]));

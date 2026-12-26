@@ -181,7 +181,7 @@ test('Slides notes show for the selected slide and stay private in presentation 
 
     byId('next').click();
     const second = byId('notes-text');
-    assert.notEqual(first, second);
+    assertNotSameNode(first, second);
     assert.equal(second.value, '');
     assert.equal(second.readOnly, false);
     assert.equal(byId('notes-heading').textContent, 'Speaker notes for slide 2');
@@ -223,7 +223,7 @@ test('Slides autosaves canvas text and speaker notes on successive revisions', a
         postEdit('v2', 'slideNotes', 0, { slideId: 256, text: '' })]);
     assert.equal(byId('notes-text').value, '');
     assert.equal(byId('save-status').textContent, 'Autosaved');
-    assert.equal(editor.fields()[0], field);
+    assertSameNode(editor.fields()[0], field);
     byId('undo').click();
     await setImmediate();
     assert.deepEqual(editor.requests.at(-1), restore('v3'));
@@ -343,7 +343,7 @@ test('Slides refreshes clean notes when a coauthor saves new notes', async t => 
     const oldField = byId('notes-text');
     await editor.advance(5000, 'v2');
     const newField = byId('notes-text');
-    assert.notEqual(newField, oldField);
+    assertNotSameNode(newField, oldField);
     assertSameNode(document.activeElement, newField);
     assert.equal(newField.value, 'New presenter cue');
     assert.deepEqual(editor.requests, [get, get]);
@@ -377,8 +377,8 @@ test('Slides renders pictures only for visible and selected thumbnails, includin
     const [first, second, last] = rail.children;
     const canvas = byId('canvas');
 
-    assert.equal(observer.root, rail);
-    assert.deepEqual([...observer.targets], [first, second, last]);
+    assertSameNode(observer.root, rail);
+    assertSameNodes([...observer.targets], [first, second, last]);
     assert.equal(rail.querySelectorAll('img').length, 1);
     assert.equal(thumbnail(1), '');
     assertThumbnailLabel(second, 2);
@@ -685,7 +685,7 @@ test('Slides styles the rendered series in Chart data and restores its appearanc
     byId('chart-close').click();
     byId('undo').click();
     await setImmediate();
-    assert.equal(line(), null);
+    assertNoNode(line());
     byId('redo').click();
     await setImmediate();
     assert.ok(line());
@@ -1469,7 +1469,7 @@ test('Slides Find counts literal matches across slides and wraps in both directi
 
     editor.input('find-text', '[');
     assert.equal(result(), 'No matches');
-    assert.equal(highlighted(), null);
+    assertNoNode(highlighted());
     assert.equal(byId('find-next').disabled, true);
     assert.equal(byId('find-previous').disabled, true);
     editor.input('find-text', '');

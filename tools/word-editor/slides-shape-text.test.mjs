@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [html, ...scripts] = await Promise.all(['Slides.html', 'editor-session.js', 'editor-toolbar.js',
     'editor-commands.js', 'editor-menu.js', 'editor-colors.js', 'slides.js']
@@ -86,7 +86,7 @@ test('typing on an empty shape creates native multiline text once and keeps edit
     field().setSelectionRange(3, 5);
     pending.resolve(filled('Q3\nRevenue'));
     await setImmediate();
-    assert.equal(field(), original);
+    assertSameNode(field(), original);
     assertSameNode(document.activeElement, field());
     assert.deepEqual([field().selectionStart, field().selectionEnd], [3, 5]);
     assert.equal(get('#add-shape-text').hidden, true);
@@ -109,7 +109,7 @@ test('double-click starts inline editing and creation can be undone and redone',
     get('#undo').click();
     await setImmediate();
     assert.equal(requests[1].restore, 'h1');
-    assert.equal(field(), null);
+    assertNoNode(field());
     assert.equal(get('#add-shape-text').disabled, false);
     get('#redo').click();
     await setImmediate();
@@ -122,7 +122,7 @@ test('no text creation or box controls without explicit permission', async t => 
     object().click();
     key(object(), 'a');
     key(object(), 'Enter');
-    assert.equal(field(), null);
+    assertNoNode(field());
     assert.equal(get('#add-shape-text').hidden, true);
     assert.equal(get('#text-tools-button').disabled, true);
     assert.deepEqual(requests, []);
@@ -241,7 +241,7 @@ test('a grouped shape with fixed geometry permits text edits and queues formatti
     key(object(), 'Enter');
     input('Growth');
     get('#bold').click();
-    assert.equal(get('.object-handle'), null);
+    assertNoNode(get('.object-handle'));
     get('#save').click();
     await setImmediate();
     assert.deepEqual(requests[0].edit, { kind: 'shapeText', slide: 0, shape: 8, text: 'Growth' });

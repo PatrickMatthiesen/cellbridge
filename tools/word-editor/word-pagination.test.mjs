@@ -327,7 +327,7 @@ test('typing and undo repaginate without replacing unchanged blocks or adding un
     assert.deepEqual(pages(), [['A', 'B', 'C', 'D']]);
     assert.deepEqual(footers(), ['Page 1 of 1']);
     assert.equal(word.undoDepth(view.state), 0);
-    assert.equal(frames()[0], frame);
+    assertSameNode(frames()[0], frame);
     assertSameNode(view.dom.firstElementChild, block);
 });
 
@@ -371,13 +371,13 @@ test('wraps reuse paragraph bounds, remap earlier typing and skip measuring unch
     assert.equal(measurements.length, 0, 'Pending edits absorb resize notifications without forcing layout');
     flush();
     assert.deepEqual(pages(), [['Ax', 'B', 'C', 'D'], ['E', 'F'], ['G', 'H', 'I\nZ']]);
-    assert.deepEqual(measurements.map(read => read.element), [view.dom, view.dom.lastElementChild, view.dom]);
+    assertSameNodes(measurements.map(read => read.element), [view.dom, view.dom.lastElementChild, view.dom]);
     const end = view.state.doc.content.size - 1;
     for (const restore of [false, true]) {
         measurements.length = 0;
         view.dispatch(restore ? view.state.tr.insertText('\nZ', end - 2) : view.state.tr.delete(end - 2, end));
         flush();
-        assert.deepEqual(measurements.map(read => read.element), [view.dom, view.dom.lastElementChild, view.dom]);
+        assertSameNodes(measurements.map(read => read.element), [view.dom, view.dom.lastElementChild, view.dom]);
     }
 
     measurements.length = 0;

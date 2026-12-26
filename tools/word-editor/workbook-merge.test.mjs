@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { assertNoNode, assertSameNode } from './test-assets.mjs';
+import { assertNoNode, assertNotSameNode, assertSameNode } from './test-assets.mjs';
 import {
     id, cell, sheet, view, conflict, offline, base, fresh, saved, internalLink, mouse, openWorkbook,
     openWorkbookWithResponder, target, range, formulaCell, clipboardEvent,
@@ -360,14 +360,14 @@ test('horizontal scrolling retains overlapping cells and merges, with one grid I
     scrollGrid(grid, 64);
     scrollGrid(grid, 128);
     assertNoNode(element('cell-B1'));
-    assert.equal(element('cell-H5'), retained);
+    assertSameNode(element('cell-H5'), retained);
     assertSameNode(retained.firstElementChild, label);
     scrollGrid(grid, 256);
-    assert.equal(element('cell-C2'), merged);
+    assertSameNode(element('cell-C2'), merged);
     assertNoNode(element('cell-E4'));
     scrollGrid(grid, 800);
     assertNoNode(element('cell-C2'));
-    assert.equal(element('cell-A1'), pinned);
+    assertSameNode(element('cell-A1'), pinned);
     scrollGrid(grid, 0);
     assertNoNode(element('cell-E4'));
     const ids = [...grid.querySelectorAll('[role=gridcell]')].map(node => node.id);
@@ -384,7 +384,7 @@ test('frozen panes follow hidden dimensions, navigation, zoom and sheet switches
     const selection = element('selection').style;
     const origin = element('cell-A1');
     editor.select('DX10000');
-    assert.equal(element('cell-A1'), origin);
+    assertSameNode(element('cell-A1'), origin);
     assert.ok(element('cell-A10000').matches('.frozen-column'));
     assert.ok(element('cell-DX1').closest('.frozen-row'));
     assertNoNode(element('cell-DX2'));
@@ -426,7 +426,7 @@ test('a merged anchor crossing both pane boundaries contracts with the selection
     const grid = element('grid');
     const anchor = element('cell-A1');
     scrollGrid(grid, 100, 500);
-    assert.equal(element('cell-A1'), anchor);
+    assertSameNode(element('cell-A1'), anchor);
     for (const { style } of [anchor, element('selection')]) {
         assert.equal(style.width, '92px');
         assert.equal(style.height, '20px');
@@ -545,8 +545,8 @@ test('vertical scrolling retains rows, pending formatting, and merged anchors wi
 
     scroll(100);
     assertNoNode(editor.element('cell-C1'));
-    assert.equal(editor.element('cell-A1'), anchor);
-    assert.equal(editor.element('cell-C8'), retained);
+    assertSameNode(editor.element('cell-A1'), anchor);
+    assertSameNode(editor.element('cell-C8'), retained);
     assertSameNode(retained.parentElement, retainedRow);
     assert.equal(retained.style.fontWeight, 'bold');
     assert.equal(retained.classList.contains('match'), true);
@@ -629,7 +629,7 @@ test('custom numeric formatting and font family strings are reused when rows are
     editor.select('A500');
     assertNoNode(editor.element('cell-A1'));
     editor.select('A1');
-    assert.notEqual(editor.element('cell-A1'), firstCell);
+    assertNotSameNode(editor.element('cell-A1'), firstCell);
     assert.equal(editor.element('cell-A1').textContent, '1,234.500 kg');
     assert.equal(editor.element('cell-A2').textContent, '42.000 kg');
     assert.equal(editor.element('cell-B1').textContent, '12.5%');

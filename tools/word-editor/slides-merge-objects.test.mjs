@@ -197,7 +197,7 @@ test('Slides toggles objects across text, keyboard focus and the slide backgroun
     const selected = () => [...canvas.querySelectorAll('[data-selected]')];
     second.click();
     objectClick(field, { ctrlKey: true });
-    assert.deepEqual(selected(), [first, second]);
+    assertSameNodes(selected(), [first, second]);
     assertSameNode(document.activeElement, first);
     assert.equal(field.readOnly, true);
     assert.match(byId('object-selection-hint').textContent, /Shift\+Space/);
@@ -209,33 +209,33 @@ test('Slides toggles objects across text, keyboard focus and the slide backgroun
     assert.deepEqual([...canvas.querySelectorAll('.object-handle')].map(button => button.dataset.handle), ['move']);
     objectClick(grouped, { shiftKey: true });
     objectClick(chart, { shiftKey: true });
-    assert.deepEqual(selected(), [first, second]);
+    assertSameNodes(selected(), [first, second]);
     key(first, 'Delete');
     key(first, 'Enter');
     assert.deepEqual(editor.requests, [get]);
 
     field.click();
-    assert.deepEqual(selected(), [first]);
+    assertSameNodes(selected(), [first]);
     assert.equal(field.readOnly, false);
     assert.equal(byId('bold').disabled, false);
     second.focus();
     key(second, ' ', { shiftKey: true });
-    assert.deepEqual(selected(), [first, second]);
+    assertSameNodes(selected(), [first, second]);
     key(second, ' ', { shiftKey: true });
-    assert.deepEqual(selected(), [first]);
+    assertSameNodes(selected(), [first]);
     key(second, ' ', { shiftKey: true });
     byId('align-objects').focus();
     key(byId('align-objects'), 'Escape');
     key(document.activeElement, 'Escape');
-    assert.deepEqual(selected(), []);
+    assertSameNodes(selected(), []);
     assert.equal(byId('align-objects').disabled, true);
     assert.equal(byId('object-selection-count').textContent, '');
     selectTwoObjects(editor);
     canvas.click();
-    assert.deepEqual(selected(), []);
+    assertSameNodes(selected(), []);
     selectTwoObjects(editor);
     byId('next').click();
-    assert.deepEqual(selected(), []);
+    assertSameNodes(selected(), []);
 });
 
 test('Slides keeps the single table cell range and includes a movable table by object selection', async t => {
@@ -1406,7 +1406,7 @@ test('Slides aligns the gallery with New slide and returns focus to its arrow on
     const focused = editor.document.activeElement;
     const items = slideMenuItems(editor.document);
     assert.deepEqual([...items.keys()].sort(), slideLayouts.map(([, label]) => label).sort());
-    assert.equal(focused, items.get('Title slide'));
+    assertSameNode(focused, items.get('Title slide'));
     assert.equal(openSlideMenu(editor.document).style.left, '24px');
     editor.key(focused, 'Escape');
     assert.equal(openSlideMenu(editor.document), undefined);

@@ -221,7 +221,7 @@ test('cell notes on empty cells use single commands, preserve whitespace and fol
     const marker = element('cell-B1').querySelector('.note-corner');
     element('undo').click();
     await setImmediate();
-    assert.equal(element('cell-A1'), neighbor);
+    assertSameNode(element('cell-A1'), neighbor);
     assertSameNode(element('cell-B1').querySelector('.note-corner'), marker);
     assert.equal(element('cell-B1').title, 'Note: ' + first);
     assert.equal(element('cell-B1').getAttribute('aria-label'), 'Note: ' + first);

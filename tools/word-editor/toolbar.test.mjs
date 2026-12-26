@@ -95,7 +95,7 @@ for (const name of ['Word', 'Workbook', 'Slides']) {
         let focusedAtTarget;
         editor.addEventListener('keydown', () => { focusedAtTarget = document.activeElement; }, { once: true });
         assert.equal(key(editor, 'F10', { altKey: true }).defaultPrevented, true);
-        assert.equal(focusedAtTarget, editor);
+        assertSameNode(focusedAtTarget, editor);
         assert.ok(strip.contains(document.activeElement));
 
         let bubbled = false;
@@ -254,9 +254,9 @@ test('tabs use roving focus, reveal the selection on resize and restore Home whe
     assert.ok(!table.hidden);
     assert.equal(current().textContent, 'Home');
     key(current(), 'End');
-    assert.equal(current(), table);
-    assert.deepEqual(tabs.filter(tab => tab.tabIndex === 0), [table]);
-    assert.deepEqual(tabs.filter(tab => !panel(tab).hidden), [table]);
+    assertSameNode(current(), table);
+    assertSameNodes(tabs.filter(tab => tab.tabIndex === 0), [table]);
+    assertSameNodes(tabs.filter(tab => !panel(tab).hidden), [table]);
     assert.equal(panel(table).getAttribute('aria-labelledby'), table.id);
     key(current(), 'ArrowDown');
     assert.ok(panel(table).contains(document.activeElement));
@@ -390,7 +390,7 @@ test('File keeps the selected tab, uses current metadata and restores the editor
     assertNoNode(dialog().querySelector('img'));
     key(document.activeElement, 'Escape');
     assertSameNode(document.activeElement, editor);
-    assert.equal(dialog(), null);
+    assertNoNode(dialog());
     trigger.click();
     shortcuts.click();
     assert.match(dialog().textContent, /Alt\+F10/);

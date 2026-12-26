@@ -222,7 +222,7 @@ test('a frozen editor and its formula references track both axes across multiple
     assert.equal(range.style.height, '40px');
     grid.scrollLeft = 256;
     await page.scroll(1500);
-    assert.equal(page.outlines()[0], range);
+    assertSameNode(page.outlines()[0], range);
     for (const { style } of [editor, range, element('selection')]) {
         assert.equal(style.left, '302px');
         assert.equal(style.top, '1528px');
@@ -252,7 +252,7 @@ test('scrolling clips the in-cell popup and preserves outlines without rendering
     assert.equal(popup.hidden, true);
     assert.equal(editor.hasAttribute('aria-activedescendant'), false);
     assert.equal(element('cell-A80').parentElement.style.top, outline.style.top);
-    assert.equal(page.outlines()[0], outline);
+    assertSameNode(page.outlines()[0], outline);
     assertSameNode(document.activeElement, editor);
     await page.scroll(0);
     assert.equal(popup.hidden, false);

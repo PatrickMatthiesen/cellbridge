@@ -370,11 +370,11 @@ test('debounced previews replace cross-sheet formula results and charts without 
 
     assert.equal(editor.cell('A1'), '12.00');
     assert.equal(editor.cell('B1'), '=UNSUPPORTED()');
-    assert.equal(editor.element('cell-A1'), formula);
+    assertSameNode(editor.element('cell-A1'), formula);
     assertSameNode(formula.firstElementChild, formulaLabel);
     assertSameNode(formula.parentElement, row);
-    assert.equal(editor.element('cell-B1'), unchanged);
-    assert.equal(editor.element('cell-C1'), cached);
+    assertSameNode(editor.element('cell-B1'), unchanged);
+    assertSameNode(editor.element('cell-C1'), cached);
     assert.equal(cached.textContent, '12');
     assert.equal(cached.getAttribute('aria-readonly'), 'true');
     assert.equal(cached.classList.contains('numeric'), true);
@@ -616,10 +616,10 @@ test('value and format edits reuse merged cells, rows, and labels through undo a
     assert.equal(label.textContent, 'needle');
     assert.equal(anchor.classList.contains('match'), true);
 
-    assert.equal(editor.element('cell-A1'), anchor);
+    assertSameNode(editor.element('cell-A1'), anchor);
     assertSameNode(anchor.firstElementChild, label);
     assertSameNode(anchor.parentElement, row);
-    assert.equal(editor.element('cell-C1'), neighbour);
+    assertSameNode(editor.element('cell-C1'), neighbour);
     assertNoNode(editor.element('cell-B2'));
     assert.deepEqual([anchor.style.left, anchor.style.width, anchor.style.height], [left, width, height]);
     assert.equal(anchor.getAttribute('aria-rowspan'), '2');
@@ -673,9 +673,9 @@ test('unchanged formula results stay visible through a second edit and clear whe
 
     editor.undo();
     editor.undo();
-    assert.equal(editor.element('cell-B1'), formula);
+    assertSameNode(editor.element('cell-B1'), formula);
     assertSameNode(formula.firstElementChild, label);
-    assert.equal(editor.element('cell-C1'), cached);
+    assertSameNode(editor.element('cell-C1'), cached);
     assert.equal(formula.textContent, '4');
     assert.equal(cached.textContent, '6');
     assert.equal(cached.classList.contains('numeric'), true);
@@ -793,15 +793,15 @@ test('ordinary save updates formula results and conditional ranges in the scroll
     saveRequest.respond(saved);
     await setImmediate();
 
-    assert.equal(editor.element('cell-L24'), input);
+    assertSameNode(editor.element('cell-L24'), input);
     assertSameNode(input.parentElement, row);
     assert.equal(input.textContent, '5');
-    assert.equal(editor.element('cell-L25'), formula);
+    assertSameNode(editor.element('cell-L25'), formula);
     assertSameNode(formula.firstElementChild, label);
     assert.equal(formula.textContent, '30');
     assert.equal(formula.style.getPropertyValue('--data-bar-width'), '30%');
     assert.equal(formula.classList.contains('limited-result'), false);
-    assert.equal(editor.element('cell-M24'), merged);
+    assertSameNode(editor.element('cell-M24'), merged);
     assert.equal(merged.getAttribute('aria-colspan'), '2');
     assert.equal(merged.getAttribute('aria-readonly'), 'true');
     assert.deepEqual([grid.scrollLeft, grid.scrollTop], scroll);
@@ -856,7 +856,7 @@ test('a pending edit updates the chart status in place and leaves unchanged cell
     observer.disconnect();
     assert.equal(editor.cell('C1'), 'memo');
     assertSameNode(editor.element('workbook-charts').querySelector('svg'), graphic);
-    assert.equal(editor.element('cell-D4'), untouched);
+    assertSameNode(editor.element('cell-D4'), untouched);
     assert.deepEqual(changes.map(r => r.attributeName ?? r.type), []);
 });
 
@@ -911,17 +911,17 @@ test('a format save can add and renumber equivalent styles without rebuilding th
         appearanceId: 3, format: { bold: true } });
     editor.requests[0].respond(saved);
     await setImmediate();
-    assert.equal(editor.element('cell-A1'), cell);
+    assertSameNode(editor.element('cell-A1'), cell);
     assert.equal(cell.style.fontWeight, 'bold');
-    assert.equal(editor.element('cell-B1'), neighbour);
+    assertSameNode(editor.element('cell-B1'), neighbour);
     editor.undo();
     editor.save();
     await setImmediate();
     editor.requests[1].respond({ ...initial, version: 'v3' });
     await setImmediate();
-    assert.equal(editor.element('cell-A1'), cell);
+    assertSameNode(editor.element('cell-A1'), cell);
     assert.equal(cell.style.fontWeight, '');
-    assert.equal(editor.element('cell-B1'), neighbour);
+    assertSameNode(editor.element('cell-B1'), neighbour);
 });
 
 test('a changed visible appearance is painted even when the style index stays the same', async t => {
@@ -958,7 +958,7 @@ test('layout or permission changes in a save response use a full grid refresh', 
             editor.requests[0].respond(saved);
             await setImmediate();
             const current = editor.element('cell-A1');
-            assert.notEqual(current, cell);
+            assertNotSameNode(current, cell);
             if (change === 'layout') assert.equal(current.style.height, '60px');
             else {
                 assert.equal(editor.element('grid').getAttribute('aria-readonly'), 'true');
@@ -1191,7 +1191,7 @@ test('conditional text rules use priority and clear without changing cell format
     assert.equal(property('--cell-fill'), '#FFFFFF');
     assert.equal(cell.classList.contains('active'), true);
     assert.equal(cell.getAttribute('aria-selected'), 'true');
-    assert.equal(editor.element('cell-A1'), cell);
+    assertSameNode(editor.element('cell-A1'), cell);
 
     editor.undo();
     assert.equal(property('--conditional-fill'), '#F7E5D8');
@@ -1240,7 +1240,7 @@ test('conditional formula styles and bars use live previews, including offscreen
     assert.equal(length(), '30%');
     assert.equal(literalLength(), '40%');
     assert.equal(second.style.getPropertyValue('--data-bar-color'), '#9BD2C1');
-    assert.equal(editor.element('cell-B2'), second);
+    assertSameNode(editor.element('cell-B2'), second);
     assert.equal(editor.element('grid').getAttribute('aria-activedescendant'), 'cell-D1');
 
     editor.undo();
@@ -1323,7 +1323,7 @@ test('color scales recalculate offscreen percentiles and extrema for visible cel
     assert.equal(fill(second), '#404040');
     assert.equal(fill(formula), '#606060');
     assert.equal(formula.style.getPropertyValue('--conditional-color'), '#155346');
-    assert.equal(editor.element('cell-B1'), second);
+    assertSameNode(editor.element('cell-B1'), second);
 
     editor.undo();
     assert.equal(fill(first), '#55FF55');

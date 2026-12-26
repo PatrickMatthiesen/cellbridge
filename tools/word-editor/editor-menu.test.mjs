@@ -250,7 +250,7 @@ test('a command can restore a non-tabbable context anchor before opening a dialo
         field.focus();
     } }] });
     key('Enter');
-    assert.equal(focusBeforeCommand, anchor);
+    assertSameNode(focusBeforeCommand, anchor);
     assertSameNode(document.activeElement, field);
     dialog.open = false;
     anchor.focus();

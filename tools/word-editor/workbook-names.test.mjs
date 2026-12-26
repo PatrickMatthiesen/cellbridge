@@ -161,7 +161,7 @@ test('named ranges use the selected rectangle, prevent replacement and remove on
     const cell = element('cell-A1');
     workbook.submit();
     await setImmediate();
-    assert.strictEqual(element('cell-A1'), cell);
+    assertSameNode(element('cell-A1'), cell);
     assert.deepEqual(requests[1].body.edit, { kind: 'defineName', sheet: sheetName, range: 'B2:C4', name: 'Budget' });
     workbook.select('B3');
     element('named-ranges').click();
@@ -187,8 +187,8 @@ test('named ranges use the selected rectangle, prevent replacement and remove on
     await setImmediate();
     assert.deepEqual(requests[3].body, { version: 'v3', history: 'h3', restore: 'h3' });
     assert.deepEqual(requests[5].body, { version: 'v5', history: 'h5', restore: 'h5' });
-    assert.strictEqual(element('cell-A1'), filteredCell);
-    assert.strictEqual(element('cell-A2'), formula);
+    assertSameNode(element('cell-A1'), filteredCell);
+    assertSameNode(element('cell-A2'), formula);
     assert.equal(formula.textContent, '3');
     assertNoNode(element('cell-B3'));
     assert.deepEqual([grid.scrollLeft, grid.scrollTop, element('address').value], [20, 24, 'B2:C4']);

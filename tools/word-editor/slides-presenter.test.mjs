@@ -61,7 +61,7 @@ test('Presenter view shares only the current slide, keeps drafts private and nav
     assertNoNode(page.querySelector('textarea, input, script, .selectable'));
     assert.doesNotMatch(page.documentElement.outerHTML, /Private|Second|Water use/);
     assert.equal(get('#presenter-notes').textContent, draft);
-    assert.equal(get('#presenter-notes b'), null);
+    assertNoNode(get('#presenter-notes b'));
     const chart = get('#presenter-next .shape-chart svg').outerHTML;
     advance();
     assert.equal(get('#presenter-timer').textContent, '00:01:01');
@@ -77,7 +77,7 @@ test('Presenter view shares only the current slide, keeps drafts private and nav
     key(window, 'ArrowLeft');
     key(audience, 'Escape');
     stopped();
-    assert.equal(get('#presenter-side'), null);
+    assertNoNode(get('#presenter-side'));
     assertSameNode(window.document.activeElement, get('#presenter-view'));
     assert.equal(get('#notes-text').value, draft);
     assert.equal(get('#save-status').textContent, 'Unsaved changes');
@@ -92,7 +92,7 @@ test('blocked pop-ups preserve field selection and leave one-screen presentation
     window.open = () => null;
     get('#presenter-view').click();
     assert.match(get('#object-command-status').textContent, /pop-ups/);
-    assert.equal(get('#canvas textarea'), field);
+    assertSameNode(get('#canvas textarea'), field);
     assert.deepEqual([field.selectionStart, field.selectionEnd], [1, 3]);
     get('#present').click();
     assert.ok(get('body.presenting:not(.presenter)'));
@@ -113,13 +113,13 @@ test('only the audience enters full screen and leaving it restores editing on th
     get('#next').click();
     get('#presenter-view').click();
     page.querySelector('#audience-fullscreen').click();
-    assert.equal(page.fullscreenElement, page.documentElement);
+    assertSameNode(page.fullscreenElement, page.documentElement);
     assert.match(page.body.textContent, /Second/);
     page.fullscreenElement = null;
     page.dispatchEvent(new audience.Event('fullscreenchange'));
     stopped();
     assert.equal(get('#canvas textarea').value, 'Second');
-    assert.equal(get('#presenter-timer'), null);
+    assertNoNode(get('#presenter-timer'));
 });
 
 for (const state of ['closed', 'cross-origin']) {
@@ -134,6 +134,6 @@ for (const state of ['closed', 'cross-origin']) {
         advance();
         stopped();
         assert.ok(get('#canvas textarea'));
-        assert.equal(get('body.presenting'), null);
+        assertNoNode(get('body.presenting'));
     });
 }

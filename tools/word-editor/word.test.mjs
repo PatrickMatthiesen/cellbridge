@@ -419,7 +419,7 @@ test('comment navigation counts threads, keeps replies together, and targets the
     assert.equal(position.textContent, '2 of 2');
     const nestedCard = reviewItem(fixture, 'comment', nested.id);
     nestedCard.querySelector('.review-jump').click();
-    assert.equal(current(), nestedCard);
+    assertSameNode(current(), nestedCard);
     assert.equal(position.textContent, '1 of 2');
     assert.equal(locations.at(-1), first.id);
     next.focus();

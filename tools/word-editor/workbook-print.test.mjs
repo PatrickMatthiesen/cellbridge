@@ -56,7 +56,7 @@ test('preview and native printing use visible workbook data even at the opposite
         charts: [{ start: { row: 3, column: 0, x: 0, y: 0 }, end: { row: 14, column: 6, x: 0, y: 0 },
             kind: 'line', title: 'Sales', labels: ['East'], series: [{ name: 'Sales', values: [5] }] }],
     });
-    assert.equal(get('cell-DX10000'), null);
+    assertNoNode(get('cell-DX10000'));
     get('print').click();
     const pages = get('print-pages');
     assert.ok(grid.closest('[inert]'));
@@ -76,12 +76,12 @@ test('preview and native printing use visible workbook data even at the opposite
     get('print-confirm').click();
     assert.equal(printed, 'Report');
     assert.ok(press(get('print-confirm'), 'Escape'));
-    assert.equal(get('print-preview'), null);
+    assertNoNode(get('print-preview'));
     assertNoNode(grid.closest('[inert]'));
     assertSameNode(window.document.activeElement, grid);
     window.print();
     assert.match(printed, /25%/);
-    assert.equal(get('print-preview'), null);
+    assertNoNode(get('print-preview'));
 });
 
 test('keyboard preview retains unsaved edits, selection and scroll, and direct print leaves the draft intact', async t => {
@@ -134,7 +134,7 @@ test('printing respects a personal filter and a disabled print command', async t
     get('print-back').click();
     get('print').disabled = true;
     press(grid, 'p', { ctrlKey: true });
-    assert.equal(get('print-preview'), null);
+    assertNoNode(get('print-preview'));
 });
 
 test('a pending calculation refreshes the preview without submitting another request', async t => {

@@ -143,28 +143,33 @@ test('Word finds Bold and Heading 2, using the original control with the documen
     const bold = document.querySelector('[data-mark="bold"]');
     bold.disabled = false;
     const activations = [];
-    bold.addEventListener('click', () => {
-        activations.push([document.activeElement, selection.toString()]);
-    });
+    const record = () => activations.push([document.activeElement, selection.toString()]);
+    function checkActivation() {
+        assert.equal(activations.length, 1);
+        const [target, text] = activations.pop();
+        assertSameNode(target, editor);
+        assert.equal(text, 'Selected');
+    }
+    bold.addEventListener('click', record);
     assert.ok(key(editor, 'q', { altKey: true }).defaultPrevented);
     assertSameNode(document.activeElement, input);
     const [option] = query('bold');
     assert.equal(option.querySelector('.editor-command-description').textContent, 'BoldFont');
     assert.deepEqual([...option.querySelectorAll('kbd')].map(key => key.textContent), ['Ctrl', 'B']);
     assert.ok(key(input, 'Enter').defaultPrevented);
-    assert.deepEqual(activations, [[editor, 'Selected']]);
+    checkActivation();
     assert.equal(restored, 1);
     assert.ok(panel.hidden);
 
     const heading = document.getElementById('style-heading2');
     heading.disabled = false;
-    heading.addEventListener('click', () => activations.push([document.activeElement, selection.toString()]));
+    heading.addEventListener('click', record);
     trigger.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, cancelable: true }));
     trigger.click();
     const [style] = query('heading 2');
     assert.match(style.textContent, /Heading 2Styles/);
     style.click();
-    assert.deepEqual(activations, [[editor, 'Selected'], [editor, 'Selected']]);
+    checkActivation();
     assert.equal(restored, 2);
     assert.equal(selection.toString(), 'Selected');
 });
@@ -181,9 +186,11 @@ test('Word opens the original Insert table command and applies a native Zoom cho
     trigger.click();
     assert.match(query('insert table')[0].textContent, /Insert table/);
     key(input, 'Enter', { repeat: true });
-    assert.deepEqual(inserts, []);
+    assert.equal(inserts.length, 0);
     key(input, 'Enter');
-    assert.deepEqual(inserts, [[table, true]]);
+    assert.equal(inserts.length, 1);
+    assertSameNode(inserts[0][0], table);
+    assert.equal(inserts[0][1], true);
     assert.equal(document.querySelector('[aria-selected=true][role=tab]').textContent, 'Insert');
 
     const zoom = document.getElementById('zoom');

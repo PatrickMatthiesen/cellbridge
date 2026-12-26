@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'editor-menu.js', 'workbook-client.js', 'workbook-charts.js',
@@ -132,13 +132,13 @@ test('row drag keeps the header across horizontal scroll and survives vertical v
         view({ rowHeights: { 1: 0, 2: 39 } }, 'v2'));
     const { window, grid, pointer, row, dialog, preview, writes } = workbook;
     workbook.select('D5');
-    assert.equal(row(0), null);
+    assertNoNode(row(0));
     const header = row(1);
     pointer(header.querySelector('.axis-divider'), 'pointerdown', 14, 65);
     grid.scrollLeft = 900;
     grid.dispatchEvent(new window.Event('scroll'));
     await new Promise(resolve => window.requestAnimationFrame(resolve));
-    assert.equal(row(1), header);
+    assertSameNode(row(1), header);
     grid.scrollTop = 900;
     grid.dispatchEvent(new window.Event('scroll'));
     await new Promise(resolve => window.requestAnimationFrame(resolve));

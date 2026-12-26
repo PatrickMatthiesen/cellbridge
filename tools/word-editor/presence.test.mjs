@@ -169,7 +169,7 @@ test('live collaboration publishes only coordinates, combines rapid moves and ju
     page.visibility('hidden');
     assert.equal(ws.readyState, 3);
     ws.receive([peer]);
-    assert.equal(marker(), null);
+    assertNoNode(marker());
     assert.equal(details.hidden, true);
 });
 

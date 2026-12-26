@@ -409,7 +409,7 @@ test('a rejected structural submission keeps the inline error and the fields edi
     assert.match(workbook.element('structure-message').textContent, /column formula is unsupported/);
     assert.equal(workbook.element('structure-column-formula').matches(':disabled'), false);
     assert.equal(workbook.element('structure-column-formula').value, '=[@Price]');
-    assert.equal(recoveryAction(workbook.document), null);
+    assertNoNode(recoveryAction(workbook.document));
     workbook.input('name', '=[@Quantity]');
     assert.equal(workbook.element('structure-message').hidden, true);
     workbook.submit();
@@ -417,7 +417,7 @@ test('a rejected structural submission keeps the inline error and the fields edi
     assert.equal(workbook.requests[2].body.edit.name, '=[@Quantity]');
     assert.equal(workbook.dialog.open, false);
     assert.equal(warnsBeforeUnload(workbook), false);
-    assert.equal(recoveryAction(workbook.document), null);
+    assertNoNode(recoveryAction(workbook.document));
 });
 
 for (const [outcome, reply] of [
@@ -842,7 +842,7 @@ for (const [status, error] of [
     assert.equal(element('notice-text').textContent, error);
     assert.equal(element('undo').disabled, true);
     assert.equal(element('redo').disabled, true);
-    assert.equal(recoveryAction(document), null);
+    assertNoNode(recoveryAction(document));
     element('undo').click();
     workbook.edit('Keep editing');
     assert.equal(element('save').disabled, false);

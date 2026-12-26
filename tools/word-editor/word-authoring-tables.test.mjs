@@ -794,7 +794,7 @@ test('cell text uses the paragraph geometry until the edited text needs more roo
     Object.defineProperty(input, 'scrollHeight', { get: () => input.value.includes('\n') ? 48 : 24 });
     target.click();
 
-    assert.equal(input.form, form);
+    assertSameNode(input.form, form);
     assert.equal(form.style.marginTop, '2px');
     assert.equal(form.style.marginLeft, '3px');
     assert.equal(input.style.fontFamily, 'Georgia');

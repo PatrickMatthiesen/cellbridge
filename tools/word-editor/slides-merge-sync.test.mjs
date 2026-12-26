@@ -707,7 +707,7 @@ test('Slides renames a section in place by member slide ID and restores the corr
     await setImmediate();
     assert.deepEqual(labels(), ['Review', 'Results', 'Results']);
     buttons.forEach((button, index) => assertSameNode(rail.children[index], button));
-    assert.equal(editor.fields()[0], text);
+    assertSameNode(editor.fields()[0], text);
     assertSameNode(document.activeElement, text);
     assert.deepEqual([text.selectionStart, text.selectionEnd, text.selectionDirection], [1, 4, 'backward']);
     assert.deepEqual([stage.scrollTop, rail.scrollTop], [90, 45]);
@@ -828,7 +828,7 @@ test('Slides labels every sectioned thumbnail and updates membership after a mov
     assertSameNode(first.querySelector('.shape'), firstPreview);
     assertSameNode(second.querySelector('.shape'), secondPreview);
     assertNoNode(third.querySelector('.shape'));
-    assert.equal(editor.fields()[0], field);
+    assertSameNode(editor.fields()[0], field);
     assert.equal(selected.getAttribute('aria-current'), 'true');
     assertThumbnailLabel(previous, 1, 'Review');
     assertThumbnailLabel(selected, 2, 'Review');
@@ -1707,12 +1707,12 @@ test('moving past the other comparison column updates both labels without replac
     editor.key(editor.byId('canvas').querySelector('.shape'), 'ArrowRight');
     await setImmediate();
     assert.deepEqual(editor.requests.at(-1), postEdit('v1', 'transform', 0, { shape: 1, x: 1 }));
-    assert.deepEqual(editor.fields(), fields);
+    assertSameNodes(editor.fields(), fields);
     assert.deepEqual(labels(), ['Right content', 'Left content']);
     assert.equal(editor.byId('undo').disabled, false);
     editor.byId('undo').click();
     await setImmediate();
-    assert.deepEqual(editor.fields(), fields);
+    assertSameNodes(editor.fields(), fields);
     assert.deepEqual(labels(), ['Left content', 'Right content']);
 });
 

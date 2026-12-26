@@ -5,7 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
-import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const markup = (await readFile(new URL('Word.html', assets), 'utf8')).replaceAll('{{apiUrl}}', '/word');
@@ -162,7 +162,7 @@ test('only explicit confirmation removes a body picture and undo restores it', a
     await setImmediate();
     assert.deepEqual(requests, [{ version: 'v1', objectEdit: { source: 1, delete: true } }]);
     assert.equal(byId('object-dialog').open, false);
-    assert.equal(image(), null);
+    assertNoNode(image());
     assert.equal(byId('object-edit-status').textContent, 'Picture removed.');
     byId('undo').click();
     await setImmediate();
