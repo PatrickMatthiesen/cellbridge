@@ -74,6 +74,56 @@ public sealed class SelectiveFileSaveTests
     }
 
     [Fact]
+    public async Task FullSaveKeepsOwnedRequestAndReceiptAcrossPreparationRetries()
+    {
+        var provider = StorageTestDocuments.Memory();
+        var service = new CellBridgeDocumentService(provider);
+        var head = (await service.CreateAsync("/owned-full.docx", MinimalDocx.Create("before"), TestActor.Value))!;
+        var bytes = MinimalDocx.Create("replacement");
+        var request = await StorageTestDocuments.SaveRequestAsync(service, head, bytes);
+        var operation = Assert.Single(request.SubRequests);
+        var put = Assert.IsType<PutChangesSubRequestData>(operation.Data);
+        var package = request.DataElementPackage!;
+        var serialized = request.ToByteArray();
+        var identity = IndexedPartitionSavePreparer.Identify(head.LifecycleGeneration, 0, operation, package);
+        var repository = new RepreparingRepository(provider.Documents, head, () =>
+        {
+            foreach (var element in package.DataElements)
+                Array.Fill(element.Data!, (byte)0xA5);
+            put.StorageIndex.Guid = Guid.NewGuid();
+            put.ExpectedStorageIndex = ExGuid.Null;
+            put.AdditionalFlagsBits = 0;
+        });
+        var savingService = new CellBridgeDocumentService(new(repository, provider.Content));
+
+        var saved = await savingService.ExecuteAsync(head.ResourceId, DocumentPartitionKind.FileContents, request,
+            new Dictionary<string, string>(), TestActor.Value);
+
+        Assert.False(Assert.Single(saved.AcceptedSaves).IsReplay);
+        Assert.Equal(bytes, await StorageTestDocuments.PackageAsync(provider, saved.State.Package));
+        Assert.Equal(2, repository.Receipts.Count);
+        Assert.All(repository.Receipts, receipt => Assert.Equal(identity, (receipt.Operation, receipt.Digest)));
+
+        var retry = FsshttpbCellRequest.Deserialize(new BinaryReaderEx(serialized));
+        var retryElements = retry.DataElementPackage!.DataElements;
+        retryElements.Reverse();
+        retryElements.Add(retryElements[0]);
+        var replay = await savingService.ExecuteAsync(head.ResourceId, DocumentPartitionKind.FileContents, retry,
+            new Dictionary<string, string>(), TestActor.Value);
+        Assert.True(Assert.Single(replay.AcceptedSaves).IsReplay);
+        Assert.Equal(saved.Response.ToByteArray(), replay.Response.ToByteArray());
+
+        retryElements.RemoveAt(retryElements.Count - 1);
+        retryElements[0].SerialNumber = new(Guid.NewGuid(), 1);
+        var rejected = await savingService.ExecuteAsync(head.ResourceId, DocumentPartitionKind.FileContents, retry,
+            new Dictionary<string, string>(), TestActor.Value);
+        Assert.Empty(rejected.AcceptedSaves);
+        Assert.Equal((ulong)CellErrorCode.InvalidObject, Assert.Single(rejected.Response.SubResponses).Error!.ErrorCode);
+        Assert.Equal(saved.State.StateVersion, rejected.State.StateVersion);
+        Assert.Equal(2, repository.Receipts.Count);
+    }
+
+    [Fact]
     public async Task MissingCurrentMappingRejectsWithoutPublishing()
     {
         var provider = StorageTestDocuments.Memory();
@@ -229,6 +279,30 @@ public sealed class SelectiveFileSaveTests
         FsshttpbCellRequest request, StorageLimits? limits = null) =>
         await IndexedPartitionSavePreparer.PrepareAsync(await ReadPreparation(provider,head,request), request.SubRequests[0],request.DataElementPackage!,
             StorageTestDocuments.Admission(head), new Dictionary<string,string>(), provider.Documents,provider.Content,limits ?? provider.Limits);
+
+    private sealed class RepreparingRepository(IDocumentRepository inner, DocumentHead head, Action mutateRequest)
+        : RepositoryTestProxy(inner)
+    {
+        private bool mutated;
+        public List<DocumentOperationReceipt> Receipts { get; } = [];
+
+        public override ValueTask<SavePreparationRead?> PrepareSaveAsync(Guid id, SavePreparationRequest request, CancellationToken ct = default)
+        {
+            if (!mutated)
+            {
+                mutated = true;
+                mutateRequest();
+            }
+            return base.PrepareSaveAsync(id, request, ct);
+        }
+
+        public override ValueTask<PublicationResult> PublishAsync(PreparedDocumentPublication publication, CancellationToken ct = default)
+        {
+            Receipts.Add(publication.Receipt);
+            return Receipts.Count == 1 ? ValueTask.FromResult(new PublicationResult(PublicationStatus.Reprepare, head))
+                : base.PublishAsync(publication, ct);
+        }
+    }
 
     private sealed class CountingContent(IContentStore inner) : IContentStore
     {
