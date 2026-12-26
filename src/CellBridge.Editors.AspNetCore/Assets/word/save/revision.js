@@ -19,6 +19,29 @@ import { renderStyleGallery } from '../toolbar/style-gallery.js';
 import { clearServerHistory, resumeHistory } from './history.js';
 import { showNotice } from './notice.js';
 
+const projectedBaselines = new WeakMap();
+const sameProjection = (before, after) => JSON.stringify(before) === JSON.stringify(after);
+
+export function rebuildSavedBaseline(paragraphs) {
+    model.sourceByKey.clear();
+    model.sourceRuns.clear();
+    model.baseline = makeDocument(paragraphs, model);
+    projectedBaselines.set(model.revision, model.baseline);
+}
+
+function canReuseBaseline(data) {
+    const { baseline, revision } = model;
+    // A paragraph save can leave a baseline assembled from local edits.
+    // Reuse only a clean body projected from the current server revision.
+    return view.state.doc === baseline && projectedBaselines.get(revision) === baseline &&
+        !data.historyReset && data.mergeScope === revision.mergeScope &&
+        sameProjection(revision.paragraphs, data.paragraphs) &&
+        sameProjection(revision.layout?.blocks, data.layout?.blocks) &&
+        sameProjection(revision.layout?.styles, data.layout?.styles) &&
+        ['canEdit', 'canWrite', 'canReview', 'trackChanges'].every(key => revision[key] === data[key]) &&
+        ['revisions', 'comments'].every(key => sameProjection(revision[key], data[key]));
+}
+
 export function useRevision(data, reviewResult) {
     if (byId(objectMenuId)) window.CellBridgeMenu.close();
     model.revision = data;
@@ -58,12 +81,12 @@ export function useRevision(data, reviewResult) {
     document.title = `${data.name} · CellBridge`;
 }
 
-export function replaceSavedDocument(paragraphs, select, local) {
+export function replaceSavedDocument(paragraphs, select, local, reuseBaseline) {
     const query = searchKey.getState(view.state).query;
     const commentTarget = commentAnchor();
     const previous = view.state.doc;
     const mapping = local && local.mergeScope === model.revision.mergeScope &&
-        JSON.stringify(local.paragraphs) === JSON.stringify(paragraphs) && mapSavedSources(local.state.doc, paragraphs);
+        sameProjection(local.paragraphs, paragraphs) && mapSavedSources(local.state.doc, paragraphs);
     const { plugins } = view.state;
     if (mapping) {
         installSources(mapping);
@@ -74,9 +97,8 @@ export function replaceSavedDocument(paragraphs, select, local) {
     } else {
         if (local) clearServerHistory();
         resumeHistory(0);
-        model.sourceByKey.clear();
-        model.sourceRuns.clear();
-        model.baseline = makeDocument(paragraphs, model);
+        if (reuseBaseline) projectedBaselines.set(model.revision, model.baseline);
+        else rebuildSavedBaseline(paragraphs);
         view.updateState(EditorState.create({ doc: model.baseline, plugins, selection: select?.(model.baseline) }));
     }
     if (drafts.comment) {
@@ -96,7 +118,7 @@ export function installPeerRevision(data) {
     installServerRevision(data);
 }
 
-export function installServerRevision(data, local) {
+export function installServerRevision(data, local, { preserveUnchangedBody = false } = {}) {
     const { selection } = view.state;
     const protectedSelection = captureProtectedSelection();
     const focused = document.activeElement;
@@ -105,8 +127,9 @@ export function installServerRevision(data, local) {
     const focusFallback = controls.outlineItems.contains(focused) ? controls.headingFilter
         : view.dom.contains(focused) || controls.tools.contains(focused) ? view.dom : null;
 
+    const reuseBaseline = preserveUnchangedBody && !local && canReuseBaseline(data);
     useRevision(data);
-    replaceSavedDocument(data.paragraphs, doc => refreshedSelection(doc, selection, protectedSelection), local);
+    replaceSavedDocument(data.paragraphs, doc => refreshedSelection(doc, selection, protectedSelection), local, reuseBaseline);
     sync.autosaved = false;
     sync.failure = null;
     sync.recoveryParagraphs = undefined;

@@ -26,7 +26,7 @@ import {
 import { matches } from './find-index.js';
 import { unsupportedSelectionEdges, updateFormatControls } from './format-controls.js';
 import {
-    bounds, columnOffsets, hasHiddenColumns, hasHiddenRows, hasVisibleSelection, rowOffsets
+    bounds, columnOffsets, hasHiddenColumns, hasHiddenRows, hasVisibleSelection, heightOf, rowOffsets
 } from './geometry.js';
 import {
     cancelAxisResize, closeWorksheetContextMenu, updateContextHeaderStops, worksheetContextAnchor
@@ -69,6 +69,7 @@ export function updateValueBar() {
     const header = !browsing && visible && canEditHeader(cellAddress);
     fillHandle.hidden = readOnly || Boolean(inputState.edit || mergeAt(cursor.active) || mergeAt(cursor.end));
     fillHandle.classList.toggle('beside-filter', Boolean(hasFilterArrow(bottom, right)));
+    fillHandle.classList.toggle('below-note', model.sheet.notes.has(last) && heightOf(bottom) < 28);
     const validation = readOnly ? undefined : validationAt(worksheet, cellAddress);
     if (document.activeElement !== nameBox) nameBox.value = first === last ? first : first + ':' + last;
     if (inputState.edit?.input !== valueBar) valueBar.value = inputState.edit?.input.value ?? entry.value;

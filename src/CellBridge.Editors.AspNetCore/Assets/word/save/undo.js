@@ -26,7 +26,7 @@ async function restoreHistory(source, undoing) {
         const data = await post(session, { restore: target.restore });
         const local = recordServerChange(data, source);
         clearTableCell();
-        installServerRevision(data, local);
+        installServerRevision(data, local, { preserveUnchangedBody: true });
         review.status.textContent = undoing ? 'Change undone.' : 'Change redone.';
         return true;
     } catch (error) {

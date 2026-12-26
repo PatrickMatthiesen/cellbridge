@@ -832,6 +832,45 @@ function storyKey({ window, document }, key) {
 
 const storyDimensions = { width: 595.3, height: 841.9, top: 54, right: 52.9, bottom: 51.5, left: 52.9 };
 
+test('Undo and Redo of saved headers keep the focused outline button and body nodes', async t => {
+    const header = text => ({ header: [{ text, align: 'left' }], headerText: text });
+    const page = { ...storyDimensions, headerDistance: 24, ...header('Original') };
+    const revisions = new Map();
+    const word = await openWord(t, {
+        content: {
+            mergeScope: 'same-document-generation',
+            paragraphs: [{ ...paragraph(0, 'Heading'), style: 'heading1' }, paragraph(1, 'Locked', true)],
+            layout: { page, blocks: [{}, {}], styles: [] },
+        },
+        respond({ pageSetup, restore }, revision) {
+            const history = revision.version;
+            revisions.set(history, revision);
+            if (restore) return { ...revisions.get(restore), history };
+            return { history, layout: { ...revision.layout, page: { ...page, ...header(pageSetup.headerText) } } };
+        },
+    });
+    const { editor, byId, document, window, requests } = word;
+    for (const text of ['First edit', 'Second edit']) {
+        const input = editPageStory(word, 'header');
+        word.input(input.id, text);
+        storyKey(word, 'Enter');
+        await setImmediate();
+    }
+    const heading = byId('outline-items').querySelector('button');
+    const body = [...editor.children];
+    heading.focus();
+    for (const [shiftKey, text] of [[false, 'First edit'], [false, 'Original'], [true, 'First edit'], [true, 'Second edit']]) {
+        const event = new window.KeyboardEvent('keydown', { key: 'z', ctrlKey: true, shiftKey, bubbles: true, cancelable: true });
+        document.activeElement.dispatchEvent(event);
+        assert.ok(event.defaultPrevented);
+        await setImmediate();
+        assert.equal(document.activeElement, heading);
+        for (const [index, node] of body.entries()) assert.equal(editor.children[index], node);
+        assert.equal(document.querySelector('.word-header').textContent, text);
+    }
+    assert.deepEqual(requests.map(request => request.restore), [undefined, undefined, 'v2', 'v1', 'v4', 'v3']);
+});
+
 test('A shared numbered footer edits only its label in place and preserves the page fields', async t => {
     const footer = [{ text: 'Project delivery\tPage \f of \v', align: 'left', paragraph: { bold: true } }];
     const word = await openWord(t, { page: { ...storyDimensions, headerDistance: 23.05, footerDistance: 24.45,

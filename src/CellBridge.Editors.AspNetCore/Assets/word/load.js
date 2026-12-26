@@ -2,7 +2,6 @@ import { drafts, editing, inlineDraft, writeBlocked } from './access.js';
 import { cellEdit, controls, linkDialog, paragraphDialog } from './controls.js';
 import { blockText } from './document/blocks.js';
 import { updateFindControls } from './document/search.js';
-import { makeDocument } from './document/serialization.js';
 import { model } from './document/sources.js';
 import { mountEditor } from './editor.js';
 import { updateObjectRecovery } from './objects/controls.js';
@@ -15,7 +14,7 @@ import { suggestedBlocks, suggestionLabel } from './review/suggestions.js';
 import { request } from './save/api.js';
 import { updateHistoryButtons } from './save/history.js';
 import { setStatus, showNotice } from './save/notice.js';
-import { installPeerRevision, useRevision } from './save/revision.js';
+import { installPeerRevision, rebuildSavedBaseline, useRevision } from './save/revision.js';
 import { updateSaveStatus } from './save/status.js';
 import { session, sync, view } from './session.js';
 import { updateToolbar } from './toolbar/toolbar.js';
@@ -31,7 +30,7 @@ export async function load() {
     try {
         const data = await request();
         useRevision(data);
-        model.baseline = makeDocument(data.paragraphs, model);
+        rebuildSavedBaseline(data.paragraphs);
         controls.workspace.hidden = false;
         if (model.reviewsBySource.size && !window.matchMedia('(max-width: 970px), (max-height: 420px)').matches) showPanel(true);
         updateReviewControls();

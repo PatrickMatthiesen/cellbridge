@@ -738,9 +738,22 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
     padding: 0;
     border: 0;
     border-radius: 0;
-    background: var(--cb-danger);
-    clip-path: polygon(0 0, 100% 0, 100% 100%);
+    background: transparent;
     cursor: pointer;
+}
+/* Paint just the corner while keeping the whole button available to tap. */
+.cell > button.note-corner::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto auto;
+    border-top: 10px solid var(--cb-danger);
+    border-left: 10px solid transparent;
+}
+@media (any-pointer: coarse) {
+    .cell > button.note-corner {
+        width: clamp(10px, 30%, 18px);
+        height: clamp(10px, 60%, 18px);
+    }
 }
 .cell:has(> .filter-arrow) > .note-corner { right: min(20px, max(0px, 100% - 10px)); }
 .cell.has-note:not(:has(> .filter-arrow)).validated-input::after { right: 11px; }
@@ -820,8 +833,9 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
     background: currentColor;
     forced-color-adjust: none;
 }
-/* Keep the arrow clickable on selected headers with a standard row height. */
+/* Leave hit space above the handle for the filter arrow or note corner. */
 #fill-handle.beside-filter { width: 8px; height: 8px; }
+#fill-handle.below-note { height: 8px; }
 #fill-preview {
     border-style: dashed;
     background: color-mix(in srgb, var(--cb-selection-border) 10%, transparent);
@@ -1112,7 +1126,7 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
 }
 @media (forced-colors: active) {
     .color-stripe { stroke: currentColor; }
-    .cell > button.note-corner { forced-color-adjust: none; background: ButtonText; }
+    .cell > button.note-corner::before { forced-color-adjust: none; border-top-color: ButtonText; }
     .cell.selected:not(:is(.has-fill, .has-conditional-fill)), .column-header.selected, .row-header.selected { background: Highlight; color: HighlightText; }
 }
 
