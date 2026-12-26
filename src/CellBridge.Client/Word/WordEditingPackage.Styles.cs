@@ -237,13 +237,14 @@ internal static partial class WordEditingPackage
                         IsPartPath(path, _numberingPath) || IsPartPath(path, _comments?.Path)) continue;
 
                     var xml = IsPartPath(path, _footnotes.Path) ? _footnotes.Xml :
-                        IsPartPath(path, _endnotes.Path) ? _endnotes.Xml : ReadPageStoryForStyleReservations(path);
+                        IsPartPath(path, _endnotes.Path) ? _endnotes.Xml : null;
                     if (xml is not null)
                     {
                         if (ReserveFromXml(xml)) return true;
                         continue;
                     }
 
+                    // Page stories use the tree budget when read in layout order.
                     using var stream = _zip.OpenPart(path);
                     using var reader = XmlReader.Create(stream, new XmlReaderSettings
                     {
