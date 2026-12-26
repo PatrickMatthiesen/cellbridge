@@ -353,7 +353,7 @@ internal static partial class BrowserDocumentEndpoints
         Stream stream, WordSaveRequest edit, CellBridgeActor actor) => edit switch
     {
         { StyleEdit: { } style } => (WordEditingPackage.EditStyle(stream, style), null),
-        { ReferenceEdit: { } reference } => (WordEditingPackage.EditReference(stream, reference), null),
+        { ReferenceEdit: { } reference } => BrowserWord.PrepareReferenceEdit(stream, reference),
         { TableEdit: { } table } => (WordEditingPackage.EditTable(stream, table), null),
         { PictureInsert: { } picture } => BrowserWord.PreparePictureInsert(stream, picture),
         { ObjectEdit: { } change } => (WordEditingPackage.EditObject(stream, change), null),

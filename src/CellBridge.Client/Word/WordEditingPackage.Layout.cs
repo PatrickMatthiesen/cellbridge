@@ -25,6 +25,7 @@ internal static partial class WordEditingPackage
     {
         private (string? Default, string? First) _headerPaths;
         private (string? Default, string? First) _footerPaths;
+        private Dictionary<string, XDocument?>? _parsedStyleStories;
 
         private WordBlockLayout ReadBlockLayout(XElement block, WordParagraphProjection projection, bool isolated,
             string? display, ref TableLayoutBudget tableBudget)
@@ -85,6 +86,39 @@ internal static partial class WordEditingPackage
                 (string?)reference.Attribute(DocumentRelationshipNamespace + "id") : null;
         }
 
+        private XDocument? ReadPageStoryForStyleReservations(string path)
+        {
+            // These stories will be parsed for page layout. Other stories can be scanned with a reader.
+            if (!Matches(_headerPaths.Default) && !Matches(_headerPaths.First) &&
+                !Matches(_footerPaths.Default) && !Matches(_footerPaths.First)) return null;
+
+            XDocument? xml = null;
+            try
+            {
+                xml = _zip.ReadXml(path, _budget, _limits.MaxXmlDepth);
+            }
+            catch (Exception error) when (error is InvalidDataException or IOException or XmlException)
+            {
+                // A story can exceed the remaining tree budget and still be scanned for style references.
+            }
+            (_parsedStyleStories ??= new(StringComparer.OrdinalIgnoreCase)).Add(path, xml);
+            return xml;
+
+            bool Matches(string? displayPath) => string.Equals(path, displayPath, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private XElement ReadPageStoryRoot(string path, XName root, bool forDisplay = false)
+        {
+            if (_parsedStyleStories is not { } parsed || !parsed.TryGetValue(path, out var xml))
+                return ReadXml(path, root).Root!;
+            if (xml?.Root is not { } story || story.Name != root)
+                throw new InvalidDataException();
+            // Page field projection mutates this tree. Give that reader sole ownership.
+            if (forDisplay)
+                parsed.Remove(path);
+            return story;
+        }
+
         private WordPageLayout? ReadPageLayout()
         {
             if (_section is null && HasSectionBreaks()) return null;
@@ -139,7 +173,7 @@ internal static partial class WordEditingPackage
             try
             {
                 var lines = new List<WordPageLine>();
-                var story = ReadXml(path, W(root)).Root!;
+                var story = ReadPageStoryRoot(path, W(root), forDisplay: true);
                 var paragraphs = story.Elements(W("p")).Take(4).ToArray();
                 if (UsesDefaultPageNumbers())
                     ProjectComplexPageFields(story, paragraphs);

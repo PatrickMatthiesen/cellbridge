@@ -55,9 +55,7 @@ internal static partial class WordEditingPackage
 {
     internal static MemoryStream EditReference(Stream input, WordReferenceEdit edit)
     {
-        ReferenceValidation? validation = null;
-        var layout = NoteKindForEdit(edit?.Kind) is null ? LayoutMode.None : LayoutMode.NoteEdit;
-        var output = WithProjectionDocument(input, document => document.EditReference(edit, out validation), layout);
+        var (output, validation, layout) = SaveReferenceEdit(input, edit);
         if (validation is not { } expected)
             return output;
         try
@@ -71,6 +69,29 @@ internal static partial class WordEditingPackage
             output.Dispose();
             throw;
         }
+    }
+
+    internal static (MemoryStream Package, Func<Action<string?>?, WordEditingView>? Read) PrepareReferenceEdit(
+        Stream input, WordReferenceEdit edit)
+    {
+        var (output, validation, _) = SaveReferenceEdit(input, edit);
+        if (validation is null)
+            return (output, null);
+
+        return (output, appendStructure => WithProjectionDocument(output, document =>
+        {
+            document.ValidateReferenceEdit(validation);
+            return document.ReadView(appendStructure, reuse: null);
+        }, LayoutMode.Display, projectSavedPackage: true));
+    }
+
+    private static (MemoryStream Package, ReferenceValidation? Validation, LayoutMode Layout) SaveReferenceEdit(
+        Stream input, WordReferenceEdit edit)
+    {
+        ReferenceValidation? validation = null;
+        var layout = NoteKindForEdit(edit?.Kind) is null ? LayoutMode.None : LayoutMode.NoteEdit;
+        var output = WithProjectionDocument(input, document => document.EditReference(edit, out validation), layout);
+        return (output, validation, layout);
     }
 
     private sealed record ReferenceValidation(int BlockCount, Dictionary<int, WordReferenceLayout> Layouts, NoteValidation? Note = null);

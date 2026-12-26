@@ -143,9 +143,10 @@ internal static partial class WordEditingPackage
             foreach (var style in _styles?.Root?.Descendants(W("style")) ?? [])
             {
                 if (++count >= MaxWordStyles) return false;
-                occupied.UnionWith(StyleIdentities((string?)style.Attribute(W("styleId")) ?? "", style));
+                foreach (var kind in StyleIdentities((string?)style.Attribute(W("styleId")) ?? "", style))
+                    if (occupied.Add(kind) && occupied.Count == BuiltInStyleKinds.Length) return false;
             }
-            if (BuiltInStyleKinds.All(occupied.Contains) || !ReserveReferencedBuiltIns(occupied)) return false;
+            if (!ReserveReferencedBuiltIns(occupied) || occupied.Count == BuiltInStyleKinds.Length) return false;
 
             var normal = DefaultStyleKind == "normal" && _defaultStyleId is not null ? _defaultStyleId :
                 _idsByStyle.GetValueOrDefault("normal") ?? ParagraphStyles().FirstOrDefault(pair =>
@@ -225,21 +226,24 @@ internal static partial class WordEditingPackage
         {
             // Defining a previously missing ID could activate formatting elsewhere in the package.
             // Reserve the kind as well: Word can regenerate an ID from its built-in name when saving.
-            foreach (var part in new[] { _document, _styles, _numbering, _comments?.Xml })
-                if (part is not null)
-                    foreach (var element in part.Descendants())
-                        if (IsStyleReference(element.Name.LocalName, element.Name.NamespaceName))
-                        {
-                            Reserve((string?)element.Attribute(element.Name.Namespace + "val"));
-                            Reserve((string?)element.Attribute("val"));
-                        }
+            if (ReserveFromXml(_styles) || ReserveFromXml(_numbering) || ReserveFromXml(_comments?.Xml) ||
+                ReserveFromXml(_document)) return true;
 
             try
             {
                 foreach (var path in OtherStyleStoryPaths().Distinct(StringComparer.OrdinalIgnoreCase))
                 {
-                    if (BuiltInStyleKinds.All(occupied.Contains)) break;
-                    if (string.Equals(path, _comments?.Path, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (IsPartPath(path, _documentPath) || IsPartPath(path, _stylesPath) ||
+                        IsPartPath(path, _numberingPath) || IsPartPath(path, _comments?.Path)) continue;
+
+                    var xml = IsPartPath(path, _footnotes.Path) ? _footnotes.Xml :
+                        IsPartPath(path, _endnotes.Path) ? _endnotes.Xml : ReadPageStoryForStyleReservations(path);
+                    if (xml is not null)
+                    {
+                        if (ReserveFromXml(xml)) return true;
+                        continue;
+                    }
+
                     using var stream = _zip.OpenPart(path);
                     using var reader = XmlReader.Create(stream, new XmlReaderSettings
                     {
@@ -254,6 +258,7 @@ internal static partial class WordEditingPackage
                         {
                             Reserve(reader.GetAttribute("val", reader.NamespaceURI));
                             Reserve(reader.GetAttribute("val", ""));
+                            if (occupied.Count == BuiltInStyleKinds.Length) return true;
                         }
                     }
                 }
@@ -264,11 +269,26 @@ internal static partial class WordEditingPackage
                 return false;
             }
 
+            bool ReserveFromXml(XDocument? xml)
+            {
+                if (xml is null) return false;
+                foreach (var element in xml.Descendants())
+                {
+                    if (!IsStyleReference(element.Name.LocalName, element.Name.NamespaceName)) continue;
+                    Reserve((string?)element.Attribute(element.Name.Namespace + "val"));
+                    Reserve((string?)element.Attribute("val"));
+                    if (occupied.Count == BuiltInStyleKinds.Length) return true;
+                }
+                return false;
+            }
+
             void Reserve(string? value)
             {
                 if (KnownStyle(value?.Trim()) is { } kind)
                     occupied.Add(kind);
             }
+
+            static bool IsPartPath(string path, string? other) => string.Equals(path, other, StringComparison.OrdinalIgnoreCase);
         }
 
         private IEnumerable<string> OtherStyleStoryPaths()

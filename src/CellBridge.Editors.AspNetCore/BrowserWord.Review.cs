@@ -35,6 +35,13 @@ internal static partial class BrowserWord
         return (package, scope => ToBrowser(read(AppendStructure(scope))));
     }
 
+    internal static (MemoryStream Package, Func<BrowserMergeScope?, BrowserWordView>? Read) PrepareReferenceEdit(
+        Stream input, WordReferenceEdit edit)
+    {
+        var (package, read) = WordEditingPackage.PrepareReferenceEdit(input, edit);
+        return (package, read is null ? null : scope => ToBrowser(read(AppendStructure(scope))));
+    }
+
     private static Action<string?>? AppendStructure(BrowserMergeScope? scope) => scope is null ? null : scope.Append;
 
     private static BrowserWordView ToBrowser(WordEditingView view) =>

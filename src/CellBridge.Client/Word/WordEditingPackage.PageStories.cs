@@ -104,7 +104,7 @@ internal static partial class WordEditingPackage
                     PageStoryIncomingRelationships.GetValueOrDefault(PackUriHelper.GetNormalizedPartUri(target)) != 1)
                     return null;
 
-                var root = ReadXml(path, PageStoryRootName(kind)).Root!;
+                var root = ReadPageStoryRoot(path, PageStoryRootName(kind));
                 if (HasOtherNodes(root) || root.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration &&
                     attribute.Name != MarkupCompatibility + "Ignorable") ||
                     root.Elements().Take(2).ToArray() is not [var paragraph])
