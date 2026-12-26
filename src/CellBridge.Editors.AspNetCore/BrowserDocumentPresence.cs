@@ -93,14 +93,28 @@ internal static partial class BrowserDocumentEndpoints
 
     private static async Task<BrowserPresenceRegistry.Collaborator[]> ReadCollaboratorsAsync(
         CellBridgeDocumentService documents, DocumentHead head, BrowserPresenceRegistry presence,
-        BrowserPresenceRegistry.Room room, string subject, string version, Func<CellBridgeActor, DocumentAccess>? sharedAccess,
+        BrowserPresenceRegistry.Room room, string subject, string version, Func<CellBridgeActor, DocumentAccess>? snapshotAccess,
         CancellationToken ct)
     {
         var peers = presence.Peers(room, subject);
         if (peers.Length == 0) return [];
 
         var allowed = new HashSet<BrowserPresenceRegistry.Participant>(ReferenceEqualityComparer.Instance);
-        sharedAccess ??= await documents.PrepareSharedAccessRecheckAsync(head, ct);
+        if (snapshotAccess is not null)
+        {
+            foreach (var peer in peers)
+            {
+                if (!snapshotAccess(peer.Actor).HasFlag(DocumentAccess.Read)) break;
+                allowed.Add(peer);
+            }
+            if (allowed.Count == peers.Length) return presence.Collaborators(room, allowed, version);
+
+            // A peer may have joined after the sender's head was read. Check all peers
+            // against one head read after collecting them before removing any tabs.
+            allowed.Clear();
+        }
+
+        var sharedAccess = await documents.PrepareSharedAccessRecheckAsync(head, ct);
         foreach (var peer in peers)
         {
             var peerAccess = sharedAccess is null
