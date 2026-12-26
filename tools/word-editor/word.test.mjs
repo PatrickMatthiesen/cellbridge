@@ -1166,10 +1166,16 @@ test('inline suggestion replacements protect other paragraphs and keep draft und
     assert.deepEqual(saves, []);
 });
 
+const bookmarkedReview = {
+    ...reviewable,
+    paragraphs: [plain.paragraphs[0], { ...plain.paragraphs[1], style: 'heading1' }],
+    layout: { blocks: [{}, { bookmark: 1 }] },
+};
+
 test('suggestions protect the changed range while allowing an unchanged bookmarked paragraph', async t => {
     const fixture = await openWord(t, {
-        data: { ...reviewable, layout: { blocks: [{}, { bookmark: 0 }] } },
-        reviewResponse: () => ({ paragraphs: [paragraph(0, [run('New', 0)]), plain.paragraphs[1]] }),
+        data: bookmarkedReview,
+        reviewResponse: () => ({ paragraphs: [paragraph(0, [run('New', 0)]), bookmarkedReview.paragraphs[1]] }),
     });
     const { editor, byId } = fixture;
     change(fixture, byId('review-mode'), 'suggesting');
@@ -1185,6 +1191,7 @@ test('suggestions protect the changed range while allowing an unchanged bookmark
     assert.equal(editor.querySelector('#suggest-actions'), null);
     pasteSuggestion(fixture, 'New\nSecond');
     assert.equal(editor.querySelector('.suggest-insert')?.textContent, 'New');
+    assert.equal(editor.querySelector('h1#word-bookmark-1')?.textContent, 'Second');
     select(fixture, textNode(fixture, editor, 'Second'), 3);
     pasteSuggestion(fixture, 'Blocked');
     assert.match(byId('notice-text').textContent, /bookmarked text/);
@@ -1192,10 +1199,36 @@ test('suggestions protect the changed range while allowing an unchanged bookmark
     press(fixture, editor, 'z', { ctrlKey: true });
     assert.equal(byId('suggest-submit').disabled, true);
     press(fixture, editor, 'y', { ctrlKey: true });
+    assert.equal(editor.querySelector('h1#word-bookmark-1')?.textContent, 'Second');
     byId('suggest-submit').click();
     await setImmediate();
     assertReviewSave(fixture, 1, {
         kind: 'suggest', source: 0, start: 0, endSource: 0, end: 5, replacementParagraphs: ['New'],
+    });
+});
+
+test('a pasted paragraph starting with the next bookmarked heading is inserted before it', async t => {
+    const fixture = await openWord(t, {
+        data: bookmarkedReview,
+        reviewResponse: () => ({
+            paragraphs: [plain.paragraphs[0], paragraph(1, [run('Second notes', 0)]), { ...bookmarkedReview.paragraphs[1], source: 2 }],
+            layout: { blocks: [{}, {}, { bookmark: 2 }] },
+        }),
+    });
+    const { editor, byId, document } = fixture;
+    change(fixture, byId('review-mode'), 'suggesting');
+    select(fixture, textNode(fixture, editor, 'First'), 0, textNode(fixture, editor, 'Second'), 6);
+    pasteSuggestion(fixture, 'First\nSecond notes\nSecond');
+    assert.equal(editor.querySelector('p .suggest-insert:not(ins)')?.textContent, 'Second notes');
+    const heading = editor.querySelector('h1#word-bookmark-1');
+    assert.equal(heading?.textContent, 'Second');
+    heading.scrollIntoView = () => {};
+    byId('outline-items').querySelector('button').click();
+    assert.ok(heading.contains(document.getSelection().anchorNode));
+    byId('suggest-submit').click();
+    await setImmediate();
+    assertReviewSave(fixture, 1, {
+        kind: 'suggest', source: 0, start: 5, endSource: 0, end: 5, replacementParagraphs: ['', 'Second notes'],
     });
 });
 

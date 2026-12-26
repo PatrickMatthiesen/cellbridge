@@ -62,6 +62,7 @@ export function clearDraft(pending = drafts.review) {
     if (originalState) {
         suggestion.actions.hidden = true;
         view.updateState(originalState);
+        updateDocumentDetails();
         if (searchKey.getState(originalState).query !== query) dispatchSearch({ query }, false);
     } else {
         review.form.hidden = true;
