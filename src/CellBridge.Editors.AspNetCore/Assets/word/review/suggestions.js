@@ -12,6 +12,7 @@ import { showNotice } from '../save/notice.js';
 import { view } from '../session.js';
 
 const suggestionSelection = new PluginKey('suggestionSelection');
+const bookmarked = block => block.attrs.layout?.bookmark != null;
 
 function draftSize(doc) {
     return drafts.review.originals.length + doc.childCount - drafts.review.originalState.doc.childCount;
@@ -28,8 +29,7 @@ function suggestSelection({ doc }, { $from, $to }) {
     for (let i = index; i <= last; i++) {
         const block = doc.child(i);
         const source = model.sourceByKey.get(block.attrs.key);
-        if (!block.isTextblock || block.attrs.notes?.length || block.attrs.layout?.bookmark != null ||
-            source == null || source !== firstSource + i - index) return null;
+        if (!block.isTextblock || block.attrs.notes?.length || source == null || source !== firstSource + i - index) return null;
     }
     return { index, last };
 }
@@ -51,9 +51,9 @@ export function suggestionTarget(tr, state) {
             return !block.isTextblock || block.textContent.includes(suggestionSeparator);
         })) return null;
     const original = state.doc.children.slice(index, last + 1);
-    const changed = tr.doc.children.slice(index, end);
-    if (suggestionText(original) === suggestionText(changed)) return null;
-    return { index, original };
+    const text = suggestionText(tr.doc.children.slice(index, end));
+    if (suggestionText(original) === text) return null;
+    return { index, original, text };
 }
 
 export function replaceSuggestion(editor, lines, selection = editor.state.selection) {
@@ -92,7 +92,7 @@ export const suggestionText = blocks => blocks.map(block => block.textContent).j
 export const suggestedBlocks = doc => doc.children.slice(drafts.review.index, drafts.review.index + draftSize(doc));
 export const suggestionLabel = () => drafts.review.originals.length === 1 && draftSize(view.state.doc) === 1 ? 'paragraph' : 'text';
 
-export function suggestionPoint(blocks, offset) {
+function suggestionPoint(blocks, offset) {
     for (let index = 0; index < blocks.length; index++) {
         const length = blocks[index].content.size;
         if (offset <= length) return { index, offset };
@@ -101,7 +101,7 @@ export function suggestionPoint(blocks, offset) {
 }
 
 // Match the server's contiguous text replacement, including UTF-16 surrogate boundaries.
-export function suggestionRange(before, after) {
+function suggestionRange(before, after) {
     let start = 0;
     let oldEnd = before.length;
     let newEnd = after.length;
@@ -117,6 +117,21 @@ export function suggestionRange(before, after) {
         newEnd++;
     }
     return { start, oldEnd, newEnd };
+}
+
+export function suggestionSpan(blocks, initial, text) {
+    const { start, oldEnd, newEnd } = suggestionRange(initial, text);
+    return { start, newEnd, first: suggestionPoint(blocks, start), last: suggestionPoint(blocks, oldEnd) };
+}
+
+// A multi-paragraph paste may leave a bookmarked prefix or suffix intact.
+function changesBookmark({ original, text }) {
+    const blocks = drafts.review?.originals ?? original;
+    if (!blocks.some(bookmarked)) return false;
+    const initial = drafts.review?.initial ?? suggestionText(blocks);
+    if (text === initial) return false;
+    const { first, last } = suggestionSpan(blocks, initial, text);
+    return blocks.slice(first.index, last.index + 1).some(bookmarked);
 }
 
 function decorateSuggestion(decorations, doc) {
@@ -254,12 +269,8 @@ export function suggestDelete(editor, backward) {
 
 function showSuggestionNotice() {
     if (writeBlocked()) return;
-    if (inlineDraft()) review.status.textContent = 'Submit or cancel this suggestion before editing outside its paragraphs.';
-    else if (view.state.selection.$from.parent.attrs.layout?.bookmark != null) {
-        review.status.textContent = editing.allowEditing
-            ? 'Edit bookmarked text in Editing mode or open the document in Word to suggest changes.'
-            : 'Open the document in Word to suggest changes to bookmarked text.';
-    } else review.status.textContent = 'To suggest a change, select text in consecutive editable paragraphs.';
+    review.status.textContent = inlineDraft() ? 'Submit or cancel this suggestion before editing outside its paragraphs.'
+        : 'To suggest a change, select text in consecutive editable paragraphs.';
     showNotice(review.status.textContent);
 }
 
@@ -268,6 +279,13 @@ export function applySuggestion(transaction, onStart) {
     const target = suggestionTarget(transaction, originalState);
     if (!target) {
         showSuggestionNotice();
+        return;
+    }
+    if (changesBookmark(target)) {
+        review.status.textContent = editing.allowEditing
+            ? 'Edit bookmarked text in Editing mode or open the document in Word to suggest changes.'
+            : 'Open the document in Word to suggest changes to bookmarked text.';
+        showNotice(review.status.textContent);
         return;
     }
     const starting = !inlineDraft();

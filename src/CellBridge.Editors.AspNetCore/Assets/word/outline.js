@@ -92,9 +92,14 @@ function collectDocumentDetails(doc) {
         const { key } = block.attrs;
         if (text) rows.push({ key, index, text, level: String(headingLevel(block)), heading: previous.get(key) });
     });
-    // Server restores can replace all block keys. Only reuse a label unique
-    // in both outlines, and never take a button already matched by key.
-    if (headings.length && rows.some(row => !row.heading)) {
+    // A restore can regenerate every key. An unchanged outline also gives
+    // duplicate headings an unambiguous position, unless a known key moved.
+    const unchanged = rows.length === headings.length && rows.every(({ heading, level, text }, i) =>
+        (!heading || heading === headings[i]) && headings[i].item.dataset.level === level &&
+        headings[i].button.textContent === text);
+    if (unchanged) {
+        for (const [i, row] of rows.entries()) row.heading = headings[i];
+    } else if (headings.length && rows.some(row => !row.heading)) {
         const claimed = new Set(rows.map(row => row.heading));
         const before = uniqueLabels(headings, h => h.item.dataset.level + ':' + h.button.textContent);
         const after = uniqueLabels(rows, row => row.level + ':' + row.text);

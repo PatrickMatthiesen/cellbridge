@@ -19,7 +19,7 @@ import {
     commentAnchor, focusDraft, focusReviewForm, panelDraft, panelDraftChanged, showPanel, updateReviewPanel,
 } from './panel.js';
 import {
-    suggestedBlocks, suggestionLabel, suggestionPoint, suggestionRange, suggestionSeparator, suggestionText,
+    suggestedBlocks, suggestionLabel, suggestionSeparator, suggestionSpan, suggestionText,
 } from './suggestions.js';
 
 function closeReviewPanel() {
@@ -218,9 +218,7 @@ export function submitSuggestion() {
         void submitReview(drafts.review.key, { kind: 'suggest', text });
         return;
     }
-    const { start, oldEnd, newEnd } = suggestionRange(drafts.review.initial, text);
-    const first = suggestionPoint(drafts.review.originals, start);
-    const last = suggestionPoint(drafts.review.originals, oldEnd);
+    const { start, newEnd, first, last } = suggestionSpan(drafts.review.originals, drafts.review.initial, text);
     void submitReview(drafts.review.originals[first.index].attrs.key, {
         kind: 'suggest', start: first.offset, end: last.offset,
         replacementParagraphs: text.slice(start, newEnd).split(suggestionSeparator),
