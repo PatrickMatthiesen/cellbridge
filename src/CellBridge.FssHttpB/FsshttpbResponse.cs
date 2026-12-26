@@ -9,7 +9,6 @@ namespace CellBridge.FssHttpB;
 /// </summary>
 public sealed class FsshttpbResponse
 {
-    private const int LargePackageThreshold = 128 * 1024;
     private const int ResponsePrefixLength = 2 + 2 + 8 + 4 + 1;
 
     /// <summary>Constant response signature.</summary>
@@ -110,7 +109,7 @@ public sealed class FsshttpbResponse
     {
         _ = profile.ProtocolVersion();
         int initialCapacity = EstimateInitialCapacity(out long packageCapacity);
-        if (initialCapacity > 0 && packageCapacity >= LargePackageThreshold && DataElementPackage is { } package
+        if (initialCapacity > 0 && packageCapacity >= DataElementPackage.LargePackageThreshold && DataElementPackage is { } package
             && TrySerializeLargePackage(profile, package, initialCapacity - (int)packageCapacity) is { } bytes)
         {
             return bytes;
@@ -125,7 +124,7 @@ public sealed class FsshttpbResponse
         FsshttpbSerializationProfile profile, DataElementPackage package, int suffixCapacity)
     {
         long packageLength = package.GetSerializedLength(profile);
-        if (packageLength < LargePackageThreshold)
+        if (packageLength < DataElementPackage.LargePackageThreshold)
             return null;
 
         // A custom payload can inspect the complete writer, including the package.

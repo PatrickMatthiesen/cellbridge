@@ -6,6 +6,8 @@ namespace CellBridge.FssHttpB;
 /// </summary>
 public sealed class DataElementPackage
 {
+    internal const int LargePackageThreshold = 128 * 1024;
+
     /// <summary>Creates an empty data element package.</summary>
     public DataElementPackage()
     {

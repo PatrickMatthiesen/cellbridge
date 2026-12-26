@@ -131,10 +131,7 @@ public sealed class DataElementLengthTests
         Assert.Throws<ArgumentOutOfRangeException>(() => response.ToBase64((FsshttpbSerializationProfile)99));
     }
 
-    [Theory]
-    [InlineData(FsshttpbSerializationProfile.Current)]
-    [InlineData(FsshttpbSerializationProfile.SharePoint13_11)]
-    public void LargePackageUsesOneResponseBuffer(FsshttpbSerializationProfile profile)
+    private static DataElementPackage CreateLargePackage()
     {
         var package = CreatePackage(32);
         package.DataElements[0].Data = [];
@@ -145,10 +142,47 @@ public sealed class DataElementLengthTests
             package.DataElements.Add(StorageManifestBuilder.BuildObjectDataBlobDataElement(
                 new ExGuid((uint)length, Guid.NewGuid()), SerialNumber.Null, data));
         }
+        return package;
+    }
 
+    [Fact]
+    public void LargePutChangesUsesOneRequestBuffer()
+    {
+        var request = new FsshttpbCellRequest
+        {
+            DataElementPackage = CreateLargePackage(),
+            SubRequests =
+            {
+                new FsshttpbCellSubRequest(RequestTypes.PutChanges)
+                {
+                    Data = new PutChangesSubRequestData { AuthorLogins = ["Writer"] },
+                },
+            },
+        };
+        var baseline = new BinaryWriterEx();
+        request.Serialize(baseline);
+        byte[] expected = baseline.ToArray();
+
+        request.ToByteArray();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        byte[] wire = request.ToByteArray();
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.InRange(allocated, wire.Length, wire.Length + 16 * 1024L);
+        Assert.Equal(expected, wire);
+        Assert.Equal(expected, FsshttpbCellRequest.Deserialize(new BinaryReaderEx(wire)).ToByteArray());
+        Assert.Equal(Convert.ToBase64String(expected), request.ToBase64());
+        wire[^1] ^= 0xFF;
+        Assert.Equal(expected, request.ToByteArray());
+    }
+
+    [Theory]
+    [InlineData(FsshttpbSerializationProfile.Current)]
+    [InlineData(FsshttpbSerializationProfile.SharePoint13_11)]
+    public void LargePackageUsesOneResponseBuffer(FsshttpbSerializationProfile profile)
+    {
         var response = new FsshttpbResponse
         {
-            DataElementPackage = package,
+            DataElementPackage = CreateLargePackage(),
             SubResponses =
             {
                 new FsshttpbSubResponse
