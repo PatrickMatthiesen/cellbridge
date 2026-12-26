@@ -171,6 +171,9 @@ public sealed partial class PartitionGraphSnapshot
     internal bool ContentEquals(ReadOnlySpan<byte> expected, long maxBytes)
         => SelectedObjectGraph().ContentEquals(_rootObject!, expected, maxBytes);
 
+    internal (long Length, string Sha256) GetContentDigest(long maxBytes)
+        => SelectedObjectGraph().GetContentDigest(_rootObject!, maxBytes);
+
     /// <summary>Validates and writes the selected file graph, leaving the destination open.</summary>
     public long MaterializeTo(Stream destination, long maxBytes = int.MaxValue)
         => SelectedObjectGraph().MaterializeTo(destination, _rootObject!, maxBytes);

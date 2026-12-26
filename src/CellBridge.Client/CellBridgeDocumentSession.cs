@@ -148,7 +148,8 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     public IReadOnlyList<EditorsTableEditor> GetEditors()
     {
         ThrowIfClosing();
-        var stream = State.Editors.ReadFile().Materialize(_options.MaxPackageBytes);
+        if (State.Editors is not { } editors) return [];
+        var stream = editors.ReadFile().Materialize(_options.MaxPackageBytes);
         return EditorsTableStreamParser.Parse(stream);
     }
 
@@ -161,7 +162,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             ThrowIfClosing();
             var current = State;
             var editors = await QueryPartitionAsync(StoredDocument.EditorsTablePartitionId, null,
-                _options.MaxGraphBytes - current.File.Size - current.Metadata.Size, cancellationToken);
+                _options.MaxGraphBytes - current.File.Size - (current.Metadata?.Size ?? 0), cancellationToken);
             Volatile.Write(ref _state, current with { Editors = editors });
             return GetEditors();
         }
@@ -237,8 +238,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             // Check the host's immutable package under the gate, without making a public snapshot.
             if (expectedRevision != current.Revision ||
                 (_options.HostManagedCommit is { ExpectedPackage: var expected } &&
-                    (current.Package.LongLength != expected.Length ||
-                        Convert.ToHexStringLower(SHA256.HashData(current.Package)) != expected.Sha256)))
+                    !current.MatchesPackage(expected)))
                 return new(CellBridgeCommitStatus.Conflict, current.Revision);
 
             var pending = _pending;
@@ -250,7 +250,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                     MemoryMarshal.TryGetArray(package, out var segment) && segment.Array is { } owned &&
                     owned.Length == package.Length ? owned : package.ToArray();
                 var binary = current.File.CreateSave(current.FileCell, bytes,
-                    _options.MaxGraphBytes - current.Metadata.Size - current.Editors.Size);
+                    _options.MaxGraphBytes - current.AuxiliaryGraphBytes);
                 var upload = CreateCellRequest(Guid.Empty, binary);
                 if (!_joinedAsWriter)
                     await JoinWriterAsync(cancellationToken);
@@ -375,7 +375,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         FsshttpbResponse response, PutChangesSubResponseData save, bool receiptMayContainHotboxData,
         CancellationToken cancellationToken)
     {
-        long maxGraphBytes = _options.MaxGraphBytes - current.Metadata.Size - current.Editors.Size;
+        long maxGraphBytes = _options.MaxGraphBytes - current.AuxiliaryGraphBytes;
         SessionState? next = null;
         if (!receiptMayContainHotboxData)
         {
@@ -416,7 +416,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     private SessionState VerifySavedFile(SessionState current, DocumentSessionGraph file, byte[] expectedPackage)
     {
         var (cell, package) = ReadFileSnapshot(file, current, expectedPackage);
-        return current with { File = file, FileCell = cell, Package = package };
+        return current with { File = file, FileCell = cell, Package = package, PackageDigest = null };
     }
 
     internal async Task NotifySavedAsync(CancellationToken cancellationToken)
@@ -560,26 +560,38 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     private async Task<SessionState> SyncCoreAsync(CancellationToken cancellationToken)
     {
         var current = Volatile.Read(ref _state);
-        long maxFileGraphBytes = _options.MaxGraphBytes - (current?.Metadata.Size ?? 0) - (current?.Editors.Size ?? 0);
+        long maxFileGraphBytes = _options.MaxGraphBytes - (current?.AuxiliaryGraphBytes ?? 0);
         var knownFile = _fileNeedsRefresh ? null : current?.File;
         var (file, fileGraph) = _options.HostManagedCommit.HasValue
             ? await QueryHostFileForSyncAsync(knownFile, maxFileGraphBytes, cancellationToken)
             : (await QueryPartitionAsync(Guid.Empty, knownFile, maxFileGraphBytes, cancellationToken), null);
-        var metadata = await QueryPartitionAsync(StoredDocument.MetadataPartitionId, current?.Metadata,
-            _options.MaxGraphBytes - file.Size - (current?.Editors.Size ?? 0), cancellationToken);
-        // Editor graphs are generated per membership snapshot. Start with empty
-        // knowledge so new snapshots can replace old ones without retaining history.
-        var editors = await QueryPartitionAsync(StoredDocument.EditorsTablePartitionId, null,
-            _options.MaxGraphBytes - file.Size - metadata.Size, cancellationToken);
         SessionState next;
-        if (current is not null && ReferenceEquals(current.File.Index, file.Index))
+        if (current is null && _options.HostManagedCommit.HasValue)
         {
-            next = current with { File = file, Metadata = metadata, Editors = editors };
+            // The one-shot browser save uses only the file partition and its package digest.
+            var graph = fileGraph ?? file.ReadFile();
+            next = new(file, null, null, graph.FileCell, null)
+            {
+                PackageDigest = graph.GetContentDigest(_options.MaxPackageBytes),
+            };
         }
         else
         {
-            var (cell, package) = ReadFileSnapshot(file, current, graph: fileGraph);
-            next = new(file, metadata, editors, cell, package);
+            var metadata = await QueryPartitionAsync(StoredDocument.MetadataPartitionId, current?.Metadata,
+                _options.MaxGraphBytes - file.Size - (current?.Editors?.Size ?? 0), cancellationToken);
+            // Editor graphs are generated per membership snapshot. Start with empty
+            // knowledge so new snapshots can replace old ones without retaining history.
+            var editors = await QueryPartitionAsync(StoredDocument.EditorsTablePartitionId, null,
+                _options.MaxGraphBytes - file.Size - metadata.Size, cancellationToken);
+            if (current is not null && ReferenceEquals(current.File.Index, file.Index))
+            {
+                next = current with { File = file, Metadata = metadata, Editors = editors };
+            }
+            else
+            {
+                var (cell, package) = ReadFileSnapshot(file, current, graph: fileGraph);
+                next = new(file, metadata, editors, cell, package);
+            }
         }
         Volatile.Write(ref _state, next);
         _fileNeedsRefresh = false;
@@ -606,7 +618,9 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             throw new InvalidDataException("The file graph does not reproduce the proposed package.");
         var package = expectedPackage ?? graph.Materialize(_options.MaxPackageBytes);
         if (current is not null && current.File.Index.DataElementExtendedGuid.Equals(file.Index.DataElementExtendedGuid) &&
-            !package.AsSpan().SequenceEqual(current.Package))
+            !(current.Package is { } previous
+                ? package.AsSpan().SequenceEqual(previous)
+                : current.File.ReadFile().ContentEquals(package, _options.MaxPackageBytes)))
             throw new InvalidDataException("The file graph returned different package bytes under the same storage index.");
         return (graph.FileCell, package);
     }
@@ -1095,12 +1109,19 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
 
     private SessionState State => Volatile.Read(ref _state) ?? throw new ObjectDisposedException(nameof(CellBridgeDocumentSession));
 
-    private static CellBridgeDocumentSnapshot CopySnapshot(SessionState state) => new(state.Revision, state.Package.ToArray());
+    private CellBridgeDocumentSnapshot CopySnapshot(SessionState state) =>
+        new(state.Revision, state.Package?.ToArray() ?? state.File.ReadFile().Materialize(_options.MaxPackageBytes));
 
-    private sealed record SessionState(DocumentSessionGraph File, DocumentSessionGraph Metadata,
-        DocumentSessionGraph Editors, CellId FileCell, byte[] Package)
+    private sealed record SessionState(DocumentSessionGraph File, DocumentSessionGraph? Metadata,
+        DocumentSessionGraph? Editors, CellId FileCell, byte[]? Package)
     {
         internal string Revision => File.Index.DataElementExtendedGuid.ToString();
+        internal long AuxiliaryGraphBytes => (Metadata?.Size ?? 0) + (Editors?.Size ?? 0);
+        internal (long Length, string Sha256)? PackageDigest { get; init; }
+
+        internal bool MatchesPackage(DocumentPackage expected) => Package is { } package
+            ? package.LongLength == expected.Length && Convert.ToHexStringLower(SHA256.HashData(package)) == expected.Sha256
+            : PackageDigest == (expected.Length, expected.Sha256);
     }
 
     private sealed record PendingSave(string Revision, byte[] Package, FsshttpbCellRequest Binary, CellStorageRequest Request)

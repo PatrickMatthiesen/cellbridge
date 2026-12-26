@@ -250,6 +250,50 @@ public sealed class DocumentSessionScenarioTests
     }
 
     [Fact]
+    public async Task HostCommitQueriesOnlyTheFilePartitionAndSavesAMultiChunkPackage()
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        var first = await host.CreateAsync(original);
+        var current = AddEntry(original, "custom/large.bin", new byte[FsshttpdChunker.DefaultChunkSize]);
+        var requests = new List<FssHttpSubRequest>();
+        var transport = new InterceptRequests(host.Transport, (request, send) =>
+        {
+            requests.Add(Assert.Single(Assert.Single(request.Requests).SubRequests));
+            return send();
+        });
+        await using (var writer = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter, EnableRealTime = false }))
+        {
+            Assert.Equal(new[] { Guid.Empty, StoredDocument.MetadataPartitionId, StoredDocument.EditorsTablePartitionId },
+                requests.Where(request => request.Type == SubRequestType.Cell)
+                    .Select(request => Guid.Parse(request.SubRequestDataAttributes["PartitionID"])));
+            Assert.True((await writer.TryCommitAsync(writer.GetSnapshot().Revision, current)).Succeeded);
+        }
+
+        requests.Clear();
+        var expected = (await host.ReadControlAsync(first.ResourceId)).Head.Package;
+        await using var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, new()
+        {
+            Mode = CellBridgeDocumentSessionMode.EagerWriter,
+            EnableRealTime = false,
+            AutomaticallyRenewParticipation = false,
+            HostManagedCommit = (Guid.NewGuid(), expected),
+        });
+        Assert.Equal(new[] { SubRequestType.WhoAmI, SubRequestType.SchemaLock, SubRequestType.Cell },
+            requests.Select(request => request.Type));
+        Assert.Equal("GetLock", requests[1].SubRequestDataAttributes["SchemaLockRequestType"]);
+        Assert.Equal(Guid.Empty, Guid.Parse(requests[2].SubRequestDataAttributes["PartitionID"]));
+
+        var revision = new ExGuid(expected.Root.StorageIndex.Value, expected.Root.StorageIndex.Guid).ToString();
+        var changed = AddEntry(current, "custom/new.txt", "saved"u8);
+        Assert.True((await session.TryCommitAsync(revision, changed)).Succeeded);
+        Assert.Equal(changed, session.GetSnapshot().Package);
+        Assert.All(requests.Where(request => request.Type == SubRequestType.Cell), request =>
+            Assert.Equal(Guid.Empty, Guid.Parse(request.SubRequestDataAttributes["PartitionID"])));
+    }
+
+    [Fact]
     public async Task HostCommitCanOpenTheCurrentFileWhenPastPayloadsExceedTheSessionLimit()
     {
         await using var host = await ScenarioHost.StartAsync(overHttp: false);
@@ -293,9 +337,12 @@ public sealed class DocumentSessionScenarioTests
             new() { Mode = CellBridgeDocumentSessionMode.EagerWriter, HostManagedCommit = (Guid.NewGuid(), current.Package) });
 
         Assert.Equal(new CellId?[] { fixture.Cell, new(ExGuid.Null, ExGuid.Null) }, scopes);
+        var snapshot = session.GetSnapshot();
+        Assert.Equal(fixture.Bytes, snapshot.Package);
+        snapshot.Package[0] ^= 1;
         Assert.Equal(fixture.Bytes, session.GetSnapshot().Package);
         var edit = AddEntry(fixture.Bytes, "custom/edited.txt", "edited"u8);
-        Assert.True((await session.TryCommitAsync(session.GetSnapshot().Revision, edit)).Succeeded);
+        Assert.True((await session.TryCommitAsync(snapshot.Revision, edit)).Succeeded);
         Assert.Equal(edit, session.GetSnapshot().Package);
     }
 
@@ -431,7 +478,8 @@ public sealed class DocumentSessionScenarioTests
             });
 
         var before = requests;
-        var result = await session.TryCommitAsync(session.GetSnapshot().Revision, original);
+        var revision = new ExGuid(expected.Root.StorageIndex.Value, expected.Root.StorageIndex.Guid).ToString();
+        var result = await session.TryCommitAsync(revision, original);
         Assert.Equal(CellBridgeCommitStatus.Conflict, result.Status);
         Assert.Equal(before, requests);
     }
