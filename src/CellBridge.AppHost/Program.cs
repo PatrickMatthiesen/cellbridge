@@ -29,12 +29,19 @@ var initialization = builder.AddDotnetProject("storage-init", "../../tools/CellB
     .WithReference(database)
     .WaitFor(database);
 
+// Identity and document storage use separate pools against the same local server.
+// Leave connections for setup, health checks and other clients when both pools fill.
+builder.Configuration["Parameters:WebDemoPostgreSqlPoolSize"] ??= "24";
+var poolSize = builder.Configuration.GetValue<int>("Parameters:WebDemoPostgreSqlPoolSize");
+ArgumentOutOfRangeException.ThrowIfNegativeOrZero(poolSize);
 var webdemo = builder.AddDotnetProject("webdemo", "../CellBridge.WebDemo/CellBridge.WebDemo.csproj",
         options => options.ExcludeLaunchProfile = true)
     .WithHttpEndpoint(port: builder.Configuration.GetValue<int?>("Parameters:WebDemoHttpPort"))
     .WithHttpsEndpoint()
     .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Development")
     .WithReference(database)
+    .WithEnvironment("ConnectionStrings__cellbridge", ReferenceExpression.Create(
+        $"{database.Resource.ConnectionStringExpression};Maximum Pool Size={poolSize.ToString(System.Globalization.CultureInfo.InvariantCulture)}"))
     .WithEnvironment("Storage__Provider", "PostgreSql")
     .WithEnvironment("TMPDIR", temporaryDirectory)
     .WithEnvironment("TMP", temporaryDirectory)
