@@ -40,18 +40,55 @@ public abstract class StreamObjectHeaderStart
     public abstract int HeaderSize { get; }
 
     /// <summary>Returns the encoded byte size of a compact 64-bit integer value.</summary>
-    protected static int Compact64bitIntEncodedSize(ulong v) => v switch
+    protected static int Compact64bitIntEncodedSize(ulong v) => Compact64bitInt.GetSerializedLength(v);
+
+    internal static int Get32BitHeaderSize(int length)
     {
-        0 => 1,
-        <= 0x7F => 1,
-        <= 0x3FFF => 2,
-        <= 0x1FFFFF => 3,
-        <= 0xFFFFFFF => 4,
-        <= 0x7FFFFFFFF => 5,
-        <= 0x3FFFFFFFFFF => 6,
-        <= 0x1FFFFFFFFFFFF => 7,
-        _ => 9,
-    };
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        return length >= LargeLengthSentinel
+            ? 4 + Compact64bitInt.GetSerializedLength((ulong)length)
+            : 4;
+    }
+
+    internal static ushort Encode16Bit(int compound, StreamObjectTypeHeaderStart type, int length) =>
+        (ushort)(((uint)HeaderType16Bit & 0x3u)
+            | (((uint)compound & 0x1u) << 2)
+            | (((uint)type & 0x3Fu) << 3)
+            | (((uint)length & 0x7Fu) << 9));
+
+    internal static uint Encode32Bit(int compound, StreamObjectTypeHeaderStart type, int length) =>
+        (uint)HeaderType32Bit
+            | (((uint)compound & 0x1u) << 2)
+            | (((uint)type & 0x3FFFu) << 3)
+            | (((uint)length & 0x7FFFu) << 17);
+
+    internal static void WriteStart16Bit(BinaryWriterEx writer, StreamObjectTypeHeaderStart type, int length)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        if (length > Max16BitLength)
+        {
+            throw new ArgumentOutOfRangeException(nameof(length),
+                "16-bit headers support lengths up to 127 bytes; use a 32-bit header.");
+        }
+
+        int compound = CompoundTypes.Contains(type) ? 1 : 0;
+        writer.WriteUInt16(Encode16Bit(compound, type, length));
+    }
+
+    internal static void WriteStart32Bit(BinaryWriterEx writer, StreamObjectTypeHeaderStart type, int length)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        int compound = CompoundTypes.Contains(type) ? 1 : 0;
+        if (length >= LargeLengthSentinel)
+        {
+            writer.WriteUInt32(Encode32Bit(compound, type, LargeLengthSentinel));
+            Compact64bitInt.Write(writer, (ulong)length);
+        }
+        else
+        {
+            writer.WriteUInt32(Encode32Bit(compound, type, length));
+        }
+    }
 
     /// <summary>
     /// Set of stream object types that are compound (must have Compound = 1).
@@ -209,23 +246,11 @@ public sealed class StreamObjectHeaderStart16Bit : StreamObjectHeaderStart
     }
 
     /// <summary>Serializes this header to the writer.</summary>
-    public void Serialize(BinaryWriterEx writer)
-    {
-        var bits = new BitWriter(writer);
-        bits.WriteBits((uint)HeaderType16Bit, 2);
-        bits.WriteBits((uint)Compound, 1);
-        bits.WriteBits((uint)Type, 6);
-        bits.WriteBits((uint)Length, 7);
-        bits.Flush();
-    }
+    public void Serialize(BinaryWriterEx writer) =>
+        writer.WriteUInt16(Encode16Bit(Compound, Type, Length));
 
     /// <summary>Returns the header as a 2-byte little-endian ushort.</summary>
-    public ushort ToUInt16()
-    {
-        var w = new BinaryWriterEx();
-        Serialize(w);
-        return BitConverter.ToUInt16(w.ToArray(), 0);
-    }
+    public ushort ToUInt16() => Encode16Bit(Compound, Type, Length);
 }
 
 /// <summary>
@@ -310,16 +335,11 @@ public sealed class StreamObjectHeaderStart32Bit : StreamObjectHeaderStart
     /// <summary>Serializes this header to the writer.</summary>
     public void Serialize(BinaryWriterEx writer)
     {
-        var bits = new BitWriter(writer);
-        bits.WriteBits((uint)HeaderType32Bit, 2);
-        bits.WriteBits((uint)Compound, 1);
-        bits.WriteBits((uint)Type, 14);
-        bits.WriteBits((uint)Length, 15);
-        bits.Flush();
+        writer.WriteUInt32(Encode32Bit(Compound, Type, Length));
 
         if (Length == LargeLengthSentinel && LargeLength is not null)
         {
-            LargeLength.Serialize(writer);
+            Compact64bitInt.Write(writer, LargeLength.Value);
         }
     }
 }
@@ -350,6 +370,12 @@ public abstract class StreamObjectHeaderEnd
         end.Deserialize(reader);
         return end;
     }
+
+    internal static void WriteEnd8Bit(BinaryWriterEx writer, StreamObjectTypeHeaderEnd type) =>
+        writer.WriteByte((byte)(0x1u | (((uint)type & 0x3Fu) << 2)));
+
+    internal static void WriteEnd16Bit(BinaryWriterEx writer, StreamObjectTypeHeaderEnd type) =>
+        writer.WriteUInt16((ushort)(0x3u | (((uint)type & 0x3FFFu) << 2)));
 
     /// <summary>Deserializes this header end from the reader.</summary>
     public abstract void Deserialize(BinaryReaderEx reader);
@@ -386,13 +412,7 @@ public sealed class StreamObjectHeaderEnd8Bit : StreamObjectHeaderEnd
     }
 
     /// <summary>Serializes this header end to the writer.</summary>
-    public void Serialize(BinaryWriterEx writer)
-    {
-        var bits = new BitWriter(writer);
-        bits.WriteBits(0x1, 2);
-        bits.WriteBits((uint)Type, 6);
-        bits.Flush();
-    }
+    public void Serialize(BinaryWriterEx writer) => WriteEnd8Bit(writer, Type);
 }
 
 /// <summary>
@@ -426,11 +446,5 @@ public sealed class StreamObjectHeaderEnd16Bit : StreamObjectHeaderEnd
     }
 
     /// <summary>Serializes this header end to the writer.</summary>
-    public void Serialize(BinaryWriterEx writer)
-    {
-        var bits = new BitWriter(writer);
-        bits.WriteBits(0x3, 2);
-        bits.WriteBits((uint)Type, 14);
-        bits.Flush();
-    }
+    public void Serialize(BinaryWriterEx writer) => WriteEnd16Bit(writer, Type);
 }

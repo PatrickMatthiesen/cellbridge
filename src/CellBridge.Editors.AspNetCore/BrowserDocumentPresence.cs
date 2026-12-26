@@ -55,11 +55,15 @@ internal static partial class BrowserDocumentEndpoints
 
         DocumentHead head;
         DocumentAccess access;
+        Func<CellBridgeActor, DocumentAccess>? snapshotAccess;
         try
         {
-            head = await documents.GetDocumentMetadataAsync(id, actor, ct);
+            (head, snapshotAccess) = await documents.ReadBrowserPresenceAsync(id, actor, ct);
             actor = FencePresenceActor(actor, head);
-            access = await RequireAccessAsync(documents, actor, head, DocumentAccess.Read, ct);
+            access = snapshotAccess is null
+                ? await RequireAccessAsync(documents, actor, head, DocumentAccess.Read, ct)
+                : snapshotAccess(actor);
+            if (!access.HasFlag(DocumentAccess.Read)) throw new UnauthorizedAccessException();
         }
         catch (Exception exception) when (PresenceAccessDenied(exception))
         {
@@ -76,7 +80,7 @@ internal static partial class BrowserDocumentEndpoints
         var position = location is null ? null : new BrowserPresenceRegistry.Position(command.Version!, location);
         var registered = presence.Update(room, actor, command.TabId, command.Leave, authExpiry,
             command.Location.ValueKind != JsonValueKind.Undefined, position, version);
-        var collaborators = await ReadCollaboratorsAsync(documents, head, presence, room, subject, version, ct);
+        var collaborators = await ReadCollaboratorsAsync(documents, head, presence, room, subject, version, snapshotAccess, ct);
         if (authExpiry <= presence.UtcNow) throw new UnauthorizedAccessException();
         return Results.Json(new
         {
@@ -89,12 +93,27 @@ internal static partial class BrowserDocumentEndpoints
 
     private static async Task<BrowserPresenceRegistry.Collaborator[]> ReadCollaboratorsAsync(
         CellBridgeDocumentService documents, DocumentHead head, BrowserPresenceRegistry presence,
-        BrowserPresenceRegistry.Room room, string subject, string version, CancellationToken ct)
+        BrowserPresenceRegistry.Room room, string subject, string version, Func<CellBridgeActor, DocumentAccess>? snapshotAccess,
+        CancellationToken ct)
     {
         var peers = presence.Peers(room, subject);
         if (peers.Length == 0) return [];
 
         var allowed = new HashSet<BrowserPresenceRegistry.Participant>(ReferenceEqualityComparer.Instance);
+        if (snapshotAccess is not null)
+        {
+            foreach (var peer in peers)
+            {
+                if (!snapshotAccess(peer.Actor).HasFlag(DocumentAccess.Read)) break;
+                allowed.Add(peer);
+            }
+            if (allowed.Count == peers.Length) return presence.Collaborators(room, allowed, version);
+
+            // A peer may have joined after the sender's head was read. Check all peers
+            // against one head read after collecting them before removing any tabs.
+            allowed.Clear();
+        }
+
         var sharedAccess = await documents.PrepareSharedAccessRecheckAsync(head, ct);
         foreach (var peer in peers)
         {

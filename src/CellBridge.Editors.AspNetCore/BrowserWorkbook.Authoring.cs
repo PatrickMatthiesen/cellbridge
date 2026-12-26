@@ -1,4 +1,5 @@
 using System.Xml;
+using CellBridge.Client;
 using CellBridge.Client.Excel;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
@@ -10,9 +11,12 @@ internal sealed record BrowserWorkbookEdit(string Kind, string Sheet, string Ran
     string? Name = null, string? Color = null, string? Type = null, string? Operator = null, double? Value = null,
     bool Header = true, BrowserValidationEdit? Validation = null, BrowserChartEdit? Chart = null,
     BrowserConditionalEdit? Rule = null, BrowserLinkTarget? Link = null, bool? BandedRows = null,
-    string? PreviousName = null, string? PreviousRange = null, BrowserAutoFilterCriterion? Filter = null);
+    string? PreviousName = null, string? PreviousRange = null, BrowserAutoFilterCriterion? Filter = null,
+    BrowserTableHeaderRename[]? HeaderRenames = null);
 
 internal sealed record BrowserAutoFilterCriterion(int Column, string[] Values, bool IncludeBlanks);
+
+internal sealed record BrowserTableHeaderRename(string Address, string OldName, string NewName);
 
 internal sealed record BrowserValidationEdit(string Type, bool AllowBlank, string? Operator = null,
     string? Formula1 = null, string? Formula2 = null, string[]? Choices = null, string? SourceName = null);
@@ -24,6 +28,15 @@ internal static partial class BrowserWorkbook
 
     internal static InvalidDataException InputError(string message, Exception? inner = null) =>
         new(message, new InputException(message, inner));
+
+    internal static MemoryStream AuthorForSave(Stream input, BrowserWorkbookEdit edit, int maxBytes)
+    {
+        var updated = Author(input, edit);
+        // Let the endpoint reject oversized edits without copying them first.
+        // ZIP rewrites already provide a read-only, owned stream.
+        if (!updated.CanWrite || updated.Length > maxBytes) return updated;
+        using (updated) return BrowserPackageInput.CreateOwnedStream(updated.ToArray());
+    }
 
     internal static MemoryStream Author(Stream input, BrowserWorkbookEdit edit) =>
         WithWorkbook(input, workbook =>
@@ -50,6 +63,8 @@ internal static partial class BrowserWorkbook
                 throw InputError("Choose a named range before editing its name or location.");
             if (edit.Filter is not null && edit.Kind is not ("setAutoFilterCriteria" or "clearAutoFilterCriteria"))
                 throw InputError("Choose a worksheet AutoFilter before changing its criteria.");
+            if (edit.HeaderRenames is not null && (edit.Kind != "createTable" || !edit.Header))
+                throw InputError("Choose a table with headers before renaming them.");
             if (edit.Kind is "setInternalLink" or "removeInternalLink")
                 return EditInternalLink(workbook, target.SheetId, worksheet, edit);
             if (edit.Kind is "setHyperlink" or "removeHyperlink")
@@ -132,7 +147,10 @@ internal static partial class BrowserWorkbook
                 break;
             case "createTable" or "resizeTable" or "deleteTable" or "styleTable" or "renameTable" or "border":
                 BrowserWorkbookTables.Apply(book, sheet, edit, edit.Kind == "styleTable"
-                    ? [] : RequireValidationEditRanges(workbook, sheetId, targetsOnly: edit.Kind == "border"));
+                    ? [] : RequireValidationEditRanges(workbook, sheetId, targetsOnly: edit.Kind == "border"),
+                    edit.Kind == "createTable" && edit.Header
+                        ? address => PlainWorksheet(workbook, sheetId).IsPlainCellEditable(address)
+                        : null);
                 break;
             case "renameTableHeader" or "toggleTableTotals" or "setTableColumnFormula" or "clearTableColumnFormula":
                 BrowserWorkbookTables.ApplyColumnEdit(workbook, sheetId, book, sheet, edit,

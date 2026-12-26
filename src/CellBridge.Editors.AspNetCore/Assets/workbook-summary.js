@@ -18,15 +18,20 @@ export function workbookSummary(values) {
             sum *= 10n ** BigInt(places - scale);
             scale = places;
         }
-        sum += BigInt(value.replace(".", "")) * 10n ** BigInt(scale - places);
+        const units = BigInt(point === -1 ? value : value.replace(".", ""));
+        sum += places === scale ? units : units * 10n ** BigInt(scale - places);
         numericCount++;
     }
 
     const summary = `Count: ${count}`;
-    if (numericCount === 0) return summary;
+    if (numericCount === 0) return { text: summary, title: summary };
 
-    const format = number => Number(number.toPrecision(15)).toString();
     const total = Number(`${sum}e-${scale}`);
     const average = total / numericCount;
-    return `${summary} · Sum: ${format(total)} · Average: ${format(average)}`;
+    const format = render => `${summary} · Sum: ${render(total)} · Average: ${render(average)}`;
+    // Keep repeating averages short in the footer. Preserve tiny values and
+    // expose the full precision on hover without scanning the range twice.
+    const compact = number => Math.abs(number) < 0.0001 || Math.abs(number) >= 1e10
+        ? Number(number.toPrecision(5)).toString() : Number(number.toFixed(4)).toString();
+    return { text: format(compact), title: format(number => Number(number.toPrecision(15)).toString()) };
 }

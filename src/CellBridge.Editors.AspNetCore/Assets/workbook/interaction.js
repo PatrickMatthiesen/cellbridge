@@ -1,11 +1,12 @@
-import { canOpenContextMenu, isContextMenuKey, worksheetDialogOpen } from './actions.js';
+import { canOpenContextMenu, isContextMenuKey, worksheetActionAvailable, worksheetDialogOpen } from './actions.js';
 import { address, positionFromCell, positionFromEvent } from './addresses.js';
+import { chartTargets, occupiedChartRange } from './chart-model.js';
 import { clearSelectionContents, openCellContextMenu } from './context-menu.js';
 import { updateControls, updateValueBar } from './controls.js';
 import { setNotice } from './draft.js';
 import {
-    cellChoices, editor, element, fillDown, fillRight, formatToggles, grid, hyperlinkButton, nameBox,
-    nextInput, noteButton, valueBar
+    cellChoices, chartLayer, editor, element, fillDown, fillRight, formatToggles, grid, hyperlinkButton, nameBox,
+    formulaBar, nextInput, noteButton, showFormulaBar, tableCreateButton, toggleFormulaBar, toggleHeadings, valueBar
 } from './elements.js';
 import { readOnlySheet, validationAt } from './entries.js';
 import { fillSelection } from './fill.js';
@@ -18,15 +19,15 @@ import {
     startReferencePick, updateFormulaHelp, writePickedReference
 } from './formulas.js';
 import {
-    baseFont, cellInRange, hasVisibleSelection, headingHeight, nearestVisiblePosition, reconcileSelection,
-    setZoomLevel, zoom
+    baseFont, cellInRange, fitRangeZoom, frozenColumns, frozenRows, hasVisibleSelection, headingHeight,
+    leftOf, nearestVisiblePosition, reconcileSelection, setZoomLevel, topOf, zoom
 } from './geometry.js';
 import { closeWorksheetContextMenu, sizeSheet } from './grid-view.js';
 import { applyHistory } from './history.js';
 import { inputColumns, positionCellChoices } from './inputs.js';
-import { arrows, navigate } from './navigation.js';
+import { arrows, lastUsedCell, navigate } from './navigation.js';
 import { renderedCell } from './paint.js';
-import { paintedRange, renderGrid, renderSelection, reveal } from './render.js';
+import { paintedRange, renderGrid, renderSelection, reveal, revealChart } from './render.js';
 import { autoFitAxis } from './resize.js';
 import { cancelFillDrag, finishDrag, select } from './selection.js';
 import { formulaHelp, session } from './session.js';
@@ -37,11 +38,16 @@ import { openStructure } from './structure.js';
 
 let frame;
 
+function selectedChart() {
+    return cursor.selectedChart && chartLayer.querySelector('.chart-selected');
+}
+
 function setZoom(percent) {
     if (!finishEdit()) return false;
     closeWorksheetContextMenu();
     cancelFillDrag();
-    setZoomLevel(percent);
+    setZoomLevel(percent, toggleHeadings.checked);
+    grid.classList.toggle('no-headings', !toggleHeadings.checked);
     grid.style.setProperty('--row-height', headingHeight + 'px');
     grid.style.setProperty('--cell-font', baseFont * zoom / 100 + 'px');
     sizeSheet();
@@ -49,9 +55,26 @@ function setZoom(percent) {
         reconcileSelection();
         indexMatches();
         renderSelection(true);
-        reveal(cursor.active, true);
+        const chart = selectedChart();
+        if (chart) revealChart(chart, true);
+        else reveal(cursor.active, true);
         updateValueBar();
     }
+}
+
+function fitScale() {
+    if (!model.sheet || !grid.clientWidth || !grid.clientHeight) return zoom;
+    let range = paintedRange;
+    const target = chartTargets.get(selectedChart());
+    if (target) {
+        const { first, last } = occupiedChartRange(target.chart);
+        range = { top: first.row, left: first.column, bottom: last.row, right: last.column };
+    } else if (range.top === range.bottom && range.left === range.right) {
+        const { row, column } = lastUsedCell();
+        range = { top: 0, left: 0, bottom: row, right: column };
+    }
+    const slider = element('zoom-slider');
+    return fitRangeZoom(range, Number(slider.min), Number(slider.max));
 }
 
 function scheduleRender() {
@@ -64,11 +87,44 @@ function scheduleRender() {
     });
 }
 
+function activatesNote(event) {
+    return event.button === 0 && event.target.closest('.note-corner') && !cursor.extending &&
+        !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
+}
+
 export function bindGridEvents() {
-    bindZoom(element('zoom'), value => setZoom(Number(value)));
+    let pressedNote;
+    bindZoom(element('zoom'), value => setZoom(Number(value)), fitScale);
+    element('zoom-fit').addEventListener('click', () => {
+        if (!model.sheet || inputState.edit) return;
+        const chart = selectedChart();
+        if (chart) return revealChart(chart);
+        const { top, left, bottom, right } = paintedRange;
+        const selection = bottom > top || right > left;
+        grid.scrollTop = selection ? Math.max(0, topOf(top) - topOf(frozenRows)) : 0;
+        grid.scrollLeft = selection ? Math.max(0, leftOf(left) - leftOf(frozenColumns)) : 0;
+    });
+    toggleHeadings.addEventListener('change', () => {
+        if (setZoom(zoom) === false) toggleHeadings.checked = !toggleHeadings.checked;
+    });
+    toggleFormulaBar.addEventListener('change', () => {
+        if (!toggleFormulaBar.checked) {
+            if (inputState.edit?.input === valueBar && !finishEdit()) return showFormulaBar();
+            formulaHelp?.closePanel();
+        }
+        formulaBar.hidden = !toggleFormulaBar.checked;
+    });
 
     grid.addEventListener('scroll', scheduleRender, { passive: true });
-    new ResizeObserver(scheduleRender).observe(grid);
+    new ResizeObserver(() => {
+        const chart = selectedChart();
+        if (chart) revealChart(chart);
+        else {
+            // Docking a pane can shrink the grid around a visible selection.
+            if (renderedCell(cursor.active)) reveal(cursor.active);
+            scheduleRender();
+        }
+    }).observe(grid);
     grid.addEventListener('pointerdown', event => {
         if (event.pointerType === 'mouse') return;
         inputState.referenceClick = false;
@@ -93,6 +149,7 @@ export function bindGridEvents() {
     grid.addEventListener('mousedown', event => {
         inputState.referenceClick = false;
         gesture.pressedLink = null;
+        pressedNote = false;
         if (event.button === 2 && inputState.edit && event.target.closest('.cell, .row-header, .column-header, .workbook-chart')) {
             event.preventDefault();
         }
@@ -100,6 +157,11 @@ export function bindGridEvents() {
         if (event.button !== 0 || !position) return;
         event.preventDefault();
         if (inputState.edit?.composing || startReferencePick(event, position)) return;
+        // Select on click so the marker survives any redraw from committing an edit.
+        if (activatesNote(event)) {
+            pressedNote = true;
+            return;
+        }
         const viewedSheet = model.sheet.name;
         if (!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !cursor.extending) {
             const link = model.sheet.internalLinks.get(address(position));
@@ -150,6 +212,8 @@ export function bindGridEvents() {
 
     // Touch and assistive activation can send a click without a preceding mouse event.
     grid.addEventListener('click', event => {
+        const notePress = pressedNote;
+        pressedNote = undefined;
         if (inputState.referenceClick) {
             inputState.referenceClick = false;
             event.preventDefault();
@@ -161,8 +225,20 @@ export function bindGridEvents() {
         if (!position) return;
         if (inputState.edit?.composing || startReferencePick(event, position)) return;
         const viewedSheet = model.sheet.name;
-        const link = model.sheet.internalLinks.get(address(position));
         const directActivation = event.detail === 0 || event.pointerType === 'touch';
+        if ((notePress ?? directActivation) && activatesNote(event)) {
+            event.preventDefault();
+            if (!worksheetActionAvailable()) return;
+            const openNote = () => {
+                if (model.sheet.name !== viewedSheet || !model.sheet.notes.has(address(position))) return;
+                inputState.leaveGrid = false;
+                select(position);
+                openStructure('setNote', { first: position, last: position });
+            };
+            if (finishEdit(false, openNote)) openNote();
+            return;
+        }
+        const link = model.sheet.internalLinks.get(address(position));
         const activatesLink = startingLink === undefined ? directActivation :
             startingLink?.link === link && (directActivation || event.detail === 1);
         if (event.button === 0 && link && activatesLink && (!inputState.edit || inputState.edit.sheet === viewedSheet) &&
@@ -185,7 +261,7 @@ export function bindGridEvents() {
             autoFitAxis(hit.dataset.axis, Number(hit.dataset.index));
             return;
         }
-        if (!formulaOperand() && positionFromEvent(event) && finishEdit()) beginEdit(editor);
+        if (!activatesNote(event) && !formulaOperand() && positionFromEvent(event) && finishEdit()) beginEdit(editor);
     });
     grid.addEventListener('contextmenu', event => {
         const position = positionFromEvent(event);
@@ -312,6 +388,9 @@ export function bindGridEvents() {
             if (linkKey && !hyperlinkButton.disabled) {
                 event.preventDefault();
                 if (!event.repeat) openStructure('setHyperlink');
+            } else if (key.toLowerCase() === 't' && !event.altKey && !shiftKey && !tableCreateButton.disabled) {
+                event.preventDefault();
+                if (!event.repeat) openStructure('createTable');
             } else if (key.toLowerCase() === 'z' || key.toLowerCase() === 'y') {
                 event.preventDefault();
                 applyHistory(key.toLowerCase() === 'z' && !shiftKey);
@@ -330,6 +409,7 @@ export function bindGridEvents() {
                 }
             } else if (key.toLowerCase() === 'g') {
                 event.preventDefault();
+                showFormulaBar();
                 nameBox.focus();
             }
             return;

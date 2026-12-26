@@ -1,6 +1,6 @@
 import { cellAt } from './cell-range.js';
 import {
-    byId, canvas, duplicateObjectButton, fields, findButton, formatTools, objectActions, objects, rail,
+    byId, canvas, duplicateObjectButton, fields, isFormatControl, objectActions, objects, rail,
     slideActions, stage, thumbnails,
 } from './dom.js';
 import { layout, layoutFrame, renderDrawing } from './drawing.js';
@@ -158,6 +158,22 @@ export function createRevisionInstaller({
         return true;
     }
 
+    function thumbnailImageRemaps(shapes, nextShapes, images, nextImages) {
+        if (shapes.length !== nextShapes.length) return;
+        const remaps = [];
+        for (const [number, shape] of shapes.entries()) {
+            const saved = nextShapes[number];
+            const image = shape.drawing?.image;
+            const nextImage = saved.drawing?.image;
+            // Slide order can change the indexes assigned to identical pictures.
+            const remapped = image != null && nextImage != null && image !== nextImage;
+            const comparable = remapped ? { ...saved, drawing: { ...saved.drawing, image } } : saved;
+            if (images?.[image] !== nextImages?.[nextImage] || JSON.stringify(shape) !== JSON.stringify(comparable)) return;
+            if (remapped) remaps.push([shape, saved.drawing]);
+        }
+        return remaps;
+    }
+
     function patchSlideThumbnails(data, edit) {
         const moving = edit?.kind === 'slideMove';
         if (!moving && edit?.kind !== 'slideInsert' && edit?.kind !== 'slideDuplicate') return false;
@@ -188,17 +204,10 @@ export function createRevisionInstaller({
             if (!previous) return false;
             const { shapes, sectionName, ...content } = previous;
             const { shapes: nextShapes, sectionName: nextSection, ...nextContent } = nextSlide;
-            if (JSON.stringify(content) !== JSON.stringify(nextContent) || shapes.length !== nextShapes.length) return false;
-            for (const [number, shape] of shapes.entries()) {
-                const saved = nextShapes[number];
-                const image = shape.drawing?.image;
-                const nextImage = saved.drawing?.image;
-                // Slide order can change the indexes assigned to identical pictures.
-                const remapped = image != null && nextImage != null && image !== nextImage;
-                const comparable = remapped ? { ...saved, drawing: { ...saved.drawing, image } } : saved;
-                if (images?.[image] !== nextImages?.[nextImage] || JSON.stringify(shape) !== JSON.stringify(comparable)) return false;
-                if (remapped) imageUpdates.push([shape, saved.drawing]);
-            }
+            if (JSON.stringify(content) !== JSON.stringify(nextContent)) return false;
+            const remaps = thumbnailImageRemaps(shapes, nextShapes, images, nextImages);
+            if (!remaps) return false;
+            imageUpdates.push(...remaps);
         }
 
         // Keep the shapes and paragraphs captured by preview and canvas events.
@@ -208,16 +217,54 @@ export function createRevisionInstaller({
         else thumbnailRail.addThumbnail(nextSlides[target], target);
         for (const [number, button] of buttons.entries()) {
             if (!button) continue;
-            const thumbnail = thumbnails.get(button);
             const slide = nextSlides[number];
-            slide.shapes = thumbnail.slide.shapes;
-            if (thumbnail.slide.sectionName !== slide.sectionName || thumbnail.slide.canRenameSection !== slide.canRenameSection)
-                thumbnailRail.updateThumbnailSection(button, slide);
-            if (thumbnail.number !== number) thumbnail.numberText.nodeValue = `${number + 1} `;
-            thumbnail.number = number;
-            thumbnail.slide = slide;
+            slide.shapes = thumbnails.get(button).slide.shapes;
+            thumbnailRail.replaceThumbnailSlide(button, slide, number);
         }
         for (const [shape, drawing] of imageUpdates) shape.drawing = drawing;
+        return true;
+    }
+
+    function patchRestoreThumbnails(data) {
+        if (model.presenting || !model.canEdit || !data.canEdit || model.canWrite !== data.canWrite ||
+            model.presenceScope !== data.presenceScope || textDirty()) return false;
+        const { slides, images, ...settings } = model.deck;
+        const { slides: nextSlides, images: nextImages, ...nextSettings } = data.deck;
+        const buttons = [...rail.children];
+        const nextOrder = slideOrder(nextSlides);
+        if (JSON.stringify(settings) !== JSON.stringify(nextSettings) ||
+            (images != null && !Array.isArray(images)) || (nextImages != null && !Array.isArray(nextImages)) ||
+            buttons.length !== slides.length || !slideOrder(slides) || !nextOrder ||
+            slides.some((slide, i) => thumbnails.get(buttons[i])?.slide !== slide)) return false;
+
+        const bySlideId = new Map(slides.map((slide, i) => [slide.slideId, buttons[i]]));
+        const nextIds = new Set(nextOrder.map(slide => slide.slideId));
+        model.deck = data.deck;
+        thumbnailRail.clearThumbnailDrag();
+        for (const [slideId, button] of bySlideId) {
+            if (!nextIds.has(slideId)) thumbnailRail.removeThumbnail(button);
+        }
+        for (const [i, slide] of nextSlides.entries()) {
+            const button = bySlideId.get(slide.slideId);
+            if (!button) {
+                thumbnailRail.addThumbnail(slide, i);
+                continue;
+            }
+
+            // Notes and section labels update outside the canvas and preview.
+            const { shapes: oldShapes, notes: oldNotes, sectionName: oldSection, canRenameSection: oldRename, ...previous } =
+                thumbnails.get(button).slide;
+            const { shapes, notes, sectionName, canRenameSection, ...current } = slide;
+            if (JSON.stringify(previous) === JSON.stringify(current)) {
+                const remaps = thumbnailImageRemaps(oldShapes, shapes, images, nextImages);
+                if (remaps) {
+                    slide.shapes = oldShapes;
+                    for (const [shape, drawing] of remaps) shape.drawing = drawing;
+                }
+            }
+            if (rail.children[i] !== button) rail.insertBefore(button, rail.children[i] ?? null);
+            thumbnailRail.replaceThumbnailSlide(button, slide, i);
+        }
         return true;
     }
 
@@ -253,7 +300,7 @@ export function createRevisionInstaller({
         const box = shape && previousField.closest('.shape-text');
         const boxScroll = box && { scrollLeft: box.scrollLeft, scrollTop: box.scrollTop };
 
-        const keepThumbnails = patchSlideThumbnails(data, edit);
+        const keepThumbnails = edit?.kind === 'restore' ? patchRestoreThumbnails(data) : patchSlideThumbnails(data, edit);
         if (!keepThumbnails) model.deck = data.deck;
         useRevision(data);
         changed.clear();
@@ -271,9 +318,10 @@ export function createRevisionInstaller({
         const target = restoreSlide ? edit.target : insertedSlide ? Math.min(edit.slide + 1, model.deck.slides.length - 1) :
             edit?.kind === 'slideMove' ? edit.target : ['transform', 'moveObjects'].includes(edit?.kind) ? edit.slide :
                 nextIndex < 0 ? previousIndex : nextIndex;
-        const keepCanvas = keepThumbnails && edit.kind === 'slideMove' && target === nextIndex;
+        const keepCanvas = keepThumbnails && target === nextIndex &&
+            (edit.kind === 'slideMove' ||
+                edit.kind === 'restore' && previousSlide != null && previousSlide.shapes === model.deck.slides[target]?.shapes);
         selectSlide(target, false, { keepCanvas, keepThumbnails });
-        findButton.disabled = false;
         finder.refreshFind();
         updateControls();
         byId('notice').hidden = true;
@@ -282,7 +330,7 @@ export function createRevisionInstaller({
             const nextShape = refreshedShape(previousSlide, model.deck.slides[nextIndex], shape);
             const paragraph = nextShape?.paragraphs[paragraphIndex];
             const field = fields.get(paragraph);
-            const focusedTool = formatTools.contains(active);
+            const focusedTool = isFormatControl(active);
             if (field) {
                 textEditor.selectParagraph(paragraph);
                 if (active === previousField) field.focus({ preventScroll: true });
@@ -301,13 +349,16 @@ export function createRevisionInstaller({
             const object = added || previousObject && refreshedShape(previousSlide, newSlide, previousObject);
             if (objects.has(object)) {
                 objectEditor.selectObject(object);
-                if (previousCell && object.table?.canEdit && !added) {
-                    const row = edit?.kind === 'tableMerge' ? edit.row : previousCell.row;
-                    const column = edit?.kind === 'tableMerge' ? edit.column : previousCell.column;
-                    const preserveRange = edit?.kind === 'tableTextFormat' || saveState.authoring?.replay?.action.edit === 'tableTextFormat';
-                    if (preserveRange) selection.anchor = cellAt(previousAnchor.row, previousAnchor.column);
-                    tables.selectCell(Math.min(row, object.table.rows.length - 1), Math.min(column, object.table.columns.length - 1),
-                        preserveRange);
+                if (object.table?.canEdit && !added) {
+                    if (previousCell) {
+                        const row = edit?.kind === 'tableMerge' ? edit.row : previousCell.gridRow;
+                        const column = edit?.kind === 'tableMerge' ? edit.column : previousCell.gridColumn;
+                        const formattingEdit = saveState.authoring?.replay?.action.edit ?? edit?.kind;
+                        const preserveRange = previousAnchor && ['tableTextFormat', 'tableFill'].includes(formattingEdit);
+                        if (preserveRange) selection.anchor = cellAt(previousAnchor.row, previousAnchor.column);
+                        tables.selectCell(Math.min(row, object.table.rows.length - 1), Math.min(column, object.table.columns.length - 1),
+                            preserveRange);
+                    } else tables.clearCellSelection();
                 }
                 if (handle) {
                     // The save keeps controls disabled until the request finishes.

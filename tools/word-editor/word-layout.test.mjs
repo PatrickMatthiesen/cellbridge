@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
+import { assertNoNode, closeAfterTest } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const { outputFiles: [script] } = await build({
@@ -45,7 +46,7 @@ function layout(t, texts) {
         ]),
         plugins: [word.pagePlugin(() => page)],
     }) });
-    t.after(() => { view.destroy(); window.close(); });
+    closeAfterTest(t, window, undefined, view);
     const lead = view.dom.firstElementChild;
     const table = () => view.dom.lastElementChild.firstElementChild;
     const reads = [];
@@ -125,7 +126,7 @@ test('wrapping above a fitting table skips row reads until the page boundary cro
     assert.equal(table.rows[7].style.height, '20px');
     view.dispatch(view.state.tr.delete(12, 22));
     flush();
-    assert.equal(table.querySelector('.word-table-gap'), null);
+    assertNoNode(table.querySelector('.word-table-gap'));
 });
 
 test('a replaced table with the same height uses its new row boundaries', t => {

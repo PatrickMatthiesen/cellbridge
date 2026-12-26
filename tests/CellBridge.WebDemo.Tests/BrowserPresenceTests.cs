@@ -6,6 +6,7 @@ using CellBridge.AspNetCore;
 using CellBridge.Authentication;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
+using CellBridge.Storage.Tests;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -121,7 +122,14 @@ public sealed class BrowserPresenceTests
         var peerView = await ReadViewAsync(peer, path);
         var revokedTab = Guid.NewGuid();
         await AssertPresenceAsync(peer, path, peerView, revokedTab, peerView.Version, canWrite: false, OwnerName);
-        await SetAccessAsync(fixture.Service, id, DocumentAccess.None);
+        using (var pending = await ConnectLiveAsync(server, path, peerCookie, ct))
+        {
+            await SetAccessAsync(fixture.Service, id, DocumentAccess.None);
+            await SendLiveAsync(pending, new { peerView.PresenceScope, tabId = revokedTab }, ct);
+            var rejected = await pending.ReceiveAsync(new byte[64].AsMemory(), ct);
+            Assert.Equal(WebSocketMessageType.Close, rejected.MessageType);
+            Assert.Equal(WebSocketCloseStatus.PolicyViolation, pending.CloseStatus);
+        }
         var denied = await Assert.ThrowsAsync<InvalidOperationException>(() => ConnectLiveAsync(server, path, peerCookie, ct));
         Assert.Contains("403", denied.Message);
 
@@ -445,8 +453,73 @@ public sealed class BrowserPresenceTests
         await AssertPresenceAsync(peer, path, newPeerView, peerTab, newPeerView.Version, canWrite: false, OwnerName);
     }
 
+    [Fact]
+    public async Task HeartbeatKeepsTabsThatJoinedAfterItsGrantSnapshotAndRemovesRevokedTabs()
+    {
+        var clock = new FakeTimeProvider();
+        var content = new InMemoryContentStore();
+        var repository = new PresenceReadRepository(new InMemoryDocumentRepository(content));
+        var documents = new CellBridgeDocumentService(new(repository, content));
+        await using var fixture = await BrowserEditorFixture.StartAsync(services =>
+        {
+            services.AddSingleton<TimeProvider>(clock);
+            services.AddTransient(_ => documents);
+        });
+        using var owner = await fixture.SignInAsync(OwnerSubject, displayName: OwnerName);
+        using var peer = await fixture.SignInAsync(PeerSubject, canCreate: false, displayName: PeerName);
+        var (id, _) = await BrowserEditorFixture.CreateDocumentAsync(owner, "LateJoin.docx", "docx");
+        var path = $"/api/word/{id:D}";
+        var ownerView = await ReadViewAsync(owner, path);
+        var ownerTab = Guid.NewGuid();
+        await AssertPresenceAsync(owner, path, ownerView, ownerTab, ownerView.Version, canWrite: true);
+
+        // The next owner heartbeat gets the old head after both newly authorized tabs have joined.
+        var readsAfterJoin = 0;
+        repository.AfterNextRead(async () =>
+        {
+            await SetAccessAsync(documents, id, DocumentAccess.Read);
+            var peerView = await ReadViewAsync(peer, path);
+            await AssertPresenceAsync(peer, path, peerView, Guid.NewGuid(), peerView.Version, canWrite: false, OwnerName);
+            await AssertPresenceAsync(peer, path, peerView, Guid.NewGuid(), peerView.Version, canWrite: false, OwnerName);
+            readsAfterJoin = repository.MetadataReads;
+        });
+        await AssertPresenceAsync(owner, path, ownerView, ownerTab, ownerView.Version, canWrite: true, PeerName);
+        Assert.Equal(readsAfterJoin + 1, repository.MetadataReads);
+
+        var before = repository.MetadataReads;
+        await AssertPresenceAsync(owner, path, ownerView, ownerTab, ownerView.Version, canWrite: true, PeerName);
+        Assert.Equal(before + 1, repository.MetadataReads);
+
+        await SetAccessAsync(documents, id, DocumentAccess.None);
+        before = repository.MetadataReads;
+        await AssertPresenceAsync(owner, path, ownerView, ownerTab, ownerView.Version, canWrite: true);
+        Assert.Equal(before + 2, repository.MetadataReads);
+
+        await SetAccessAsync(documents, id, DocumentAccess.Read);
+        await AssertPresenceAsync(owner, path, ownerView, ownerTab, ownerView.Version, canWrite: true);
+    }
+
     private static SubjectIdentity OwnerIdentity => new(OwnerSubject, OwnerSubject, OwnerName);
     private static SubjectIdentity PeerIdentity => new(PeerSubject, PeerSubject, PeerName);
+
+    private sealed class PresenceReadRepository(IDocumentRepository inner) : RepositoryTestProxy(inner)
+    {
+        private Func<Task>? _afterNextRead;
+        private int _metadataReads;
+
+        public int MetadataReads => Volatile.Read(ref _metadataReads);
+
+        public void AfterNextRead(Func<Task> action) => Interlocked.Exchange(ref _afterNextRead, action);
+
+        public override async ValueTask<DocumentHead?> FindAsync(DocumentIdentity identity, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref _metadataReads);
+            var afterRead = Interlocked.Exchange(ref _afterNextRead, null);
+            var head = await Inner.FindAsync(identity, ct);
+            if (afterRead is not null) await afterRead();
+            return head;
+        }
+    }
 
     private static async Task<CellBridgeDocumentService> SeedGenerationAsync(Guid id, byte[] bytes, long generation)
     {

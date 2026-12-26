@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
 
@@ -7,7 +7,7 @@ const [markup, script] = await Promise.all(['Word.html', 'word-workspace.js'].ma
 
 function openWorkspace(t) {
     const { window } = new JSDOM(markup, { runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const byId = id => document.getElementById(id);
     const workspace = byId('workspace');
@@ -121,7 +121,7 @@ test('browser page navigation follows scroll and pagination without measuring ev
     workspace.paginate(1);
     assert.equal(workspace.nav.hidden, false);
     assert.equal(workspace.pageNumber.disabled, true);
-    assert.equal(workspace.zoom.ownerDocument.activeElement, workspace.zoom);
+    assertSameNode(workspace.zoom.ownerDocument.activeElement, workspace.zoom);
 });
 
 test('page jumps validate the input and keep the requested page selected when scrolling clamps', t => {
@@ -177,11 +177,13 @@ test('zoom keeps the current page in view and Fit width responds to column resiz
     workspace.changeZoom('fit-width');
     workspace.layout();
     assert.equal(workspace.scroller.style.getPropertyValue('--zoom'), '0.5');
+    assert.equal(workspace.byId('zoom-slider').valueAsNumber, 50);
     assert.equal(workspace.scrollY, 420);
     const previousScrolls = workspace.scrollCalls;
     workspace.resize(560);
     workspace.layout();
     assert.equal(workspace.scroller.style.getPropertyValue('--zoom'), '0.7');
+    assert.equal(workspace.byId('zoom-slider').valueAsNumber, 70);
     assert.equal(workspace.scrollCalls, previousScrolls);
     assert.ok(workspace.byId('zoom-out').disabled);
     workspace.byId('zoom-in').click();
@@ -193,4 +195,23 @@ test('zoom keeps the current page in view and Fit width responds to column resiz
     workspace.layout();
     assert.equal(workspace.scrollY, 0);
     assert.equal(workspace.scrollCalls, previousScrolls);
+});
+
+test('Word File uses the browser print dialog for PDF and View can exit focus mode from the header', t => {
+    const { byId, flush } = openWorkspace(t);
+    const document = byId('editor').ownerDocument;
+    let printed = 0;
+    document.defaultView.print = () => printed++;
+    flush();
+    byId('word-export-pdf').click();
+    assert.match(byId('word-export-pdf').textContent, /Print/);
+    assert.equal(printed, 1);
+    byId('print').click();
+    assert.equal(printed, 2);
+    byId('focus-mode').click();
+    assert.equal(byId('word-exit-focus').hidden, false);
+    assert.ok(document.body.classList.contains('focused'));
+    byId('word-exit-focus').click();
+    assert.equal(byId('word-exit-focus').hidden, true);
+    assert.ok(!document.body.classList.contains('focused'));
 });

@@ -112,6 +112,7 @@ import { createPresence } from './editor-presence.js';
         let canWrite;
         let grantPending = false;
         let pending = '';
+        let pendingVersion;
         let delay = heartbeatInterval;
 
         function active() {
@@ -220,6 +221,7 @@ import { createPresence } from './editor-presence.js';
                 const refreshGrant = typeof local.canWrite === 'boolean' ? local.canWrite !== canWrite
                     : grantPending || (!canWrite && (local.canEdit === true || local.canReview === true));
                 onPeerChange?.(versionPending || refreshGrant);
+                pendingVersion = versionPending && !refreshGrant ? peer.version : undefined;
                 pending = '';
                 if (versionPending || refreshGrant) pending = refreshGrant && !canWrite ? readOnlyMessage : pendingMessage;
 
@@ -242,6 +244,7 @@ import { createPresence } from './editor-presence.js';
                         if (versionPending) versionInstalled();
                         versionPending = false;
                         grantPending = false;
+                        pendingVersion = undefined;
                         pending = '';
                     }
                 }
@@ -300,7 +303,19 @@ import { createPresence } from './editor-presence.js';
         });
         if (online()) wake();
         else disconnected();
-        return view;
+        return {
+            changed: view.changed,
+            get pendingVersion() { return pendingVersion; },
+            saved(knownVersion) {
+                // A successful merge consumes the old hint. Preserve newer hints
+                // and permission changes that arrived while the save was in flight.
+                if (!knownVersion || pendingVersion !== knownVersion || stopped || reconnecting) return;
+                pendingVersion = undefined;
+                pending = '';
+                onPeerChange?.(false);
+                showSyncStatus('');
+            },
+        };
     }
 
     const panels = new WeakMap();
@@ -582,6 +597,7 @@ import { createPresence } from './editor-presence.js';
         let attemptedRevision = -1;
         let timer;
         let automaticDue = false;
+        let automaticReady;
         let composing = false;
         let inFlight;
         let flushing;
@@ -702,11 +718,20 @@ import { createPresence } from './editor-presence.js';
             automaticDue = false;
         }
 
+        function canSaveAutomatically(hasChanges) {
+            return hasChanges && !saveUnavailable() && !composing && !flushing && revision !== attemptedRevision &&
+                (!automaticReady || automaticReady());
+        }
+
         function scheduleAutomatic(hasChanges) {
             cancelAutomatic();
-            if (hasChanges && !saveUnavailable() && !composing && !flushing && revision !== attemptedRevision) {
+            if (canSaveAutomatically(hasChanges)) {
                 timer = window.setTimeout(tryAutomatic, autosaveDelay);
             }
+        }
+
+        function resumeAutomatic() {
+            if (automaticReady && !timer && !automaticDue) scheduleAutomatic(dirty());
         }
 
         function changed() {
@@ -720,9 +745,12 @@ import { createPresence } from './editor-presence.js';
 
         function tryAutomatic() {
             cancelAutomatic();
-            if (saveUnavailable() || composing || flushing || revision === attemptedRevision || !dirty()) return;
+            if (!canSaveAutomatically(dirty())) return;
             if (inFlight) automaticDue = true;
-            else void startSave(true, createSaveIntent());
+            else {
+                automaticReady = undefined;
+                void startSave(true, createSaveIntent());
+            }
         }
 
         async function invokeSave(automatic, intent, savingRevision) {
@@ -733,6 +761,11 @@ import { createPresence } from './editor-presence.js';
             }
             const attempt = Object.freeze({
                 checkSavePermission: checkAttemptPermission,
+                deferAutomaticUntil(ready) {
+                    if (!active || !automatic) return;
+                    attemptedRevision = -1;
+                    automaticReady = ready;
+                },
                 async post(send) {
                     checkAttemptPermission();
                     return sendSave(send);
@@ -754,6 +787,7 @@ import { createPresence } from './editor-presence.js';
 
         function startSave(automatic, intent) {
             const savingRevision = revision;
+            const knownVersion = collaboration?.pendingVersion;
             const result = Promise.resolve().then(() => invokeSave(automatic, intent, savingRevision))
                 .then(succeeded => {
                     inFlight = undefined;
@@ -762,8 +796,13 @@ import { createPresence } from './editor-presence.js';
                     // A void save can leave the editor dirty when a newer edit arrived during the request.
                     const completed = succeeded && (!hasChanges || revision !== savingRevision);
                     watchUnload(hasChanges);
-                    if (!hasChanges) cancelAutomatic();
+                    if (!hasChanges) {
+                        if (succeeded) collaboration?.saved(knownVersion);
+                        automaticReady = undefined;
+                        cancelAutomatic();
+                    }
                     else if (automaticDue) tryAutomatic();
+                    else resumeAutomatic();
                     updateRecovery();
                     return completed;
                 });
@@ -890,7 +929,7 @@ import { createPresence } from './editor-presence.js';
             } }));
         }
         return {
-            changed, flush, post, collaborate, setRecoveryNeeded, setDraftDirty,
+            changed, flush, post, collaborate, setRecoveryNeeded, setDraftDirty, resumeAutomatic,
             get draftDirty() { return draftDirty; },
             isSaveUnavailable: error => error instanceof SaveUnavailableError,
             get saveBlock() { return saveBlock(); },

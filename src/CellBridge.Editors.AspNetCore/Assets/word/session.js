@@ -12,6 +12,7 @@ export const sync = {
     reconciling: false,
     autosaved: false,
     peerRefreshPending: false,
+    writeAccessUnconfirmed: false,
     failure: undefined,
     recoveryParagraphs: undefined,
     uncertainDocument: undefined,

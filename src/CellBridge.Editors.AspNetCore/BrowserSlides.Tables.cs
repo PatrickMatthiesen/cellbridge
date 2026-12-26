@@ -5,13 +5,15 @@ namespace CellBridge.Editors.AspNetCore;
 
 internal sealed record BrowserSlideTable(BrowserSlideTableRow[] Rows, double[] Columns, bool CanEdit,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool TextOnly = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanSeparateObjects = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanSeparateObjects = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanCopy = false);
 internal sealed record BrowserSlideTableRow(double Height, BrowserSlideTableCell[] Cells);
 internal sealed record BrowserSlideTableCell(int Column, int RowSpan, int ColSpan, string Text, string? Fill, string? Border,
     string? TextColor = null, bool? Bold = null, BrowserSlideTableTextRun[]? TextRuns = null, string?[]? BorderColors = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideFormat? Format = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideTableParagraph[]? Paragraphs = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool FormatReadOnly = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool FormatReadOnly = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool FillReadOnly = false);
 internal readonly record struct BrowserSlideTableTextRun(int Start, int Length, string? Color, bool? Bold,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideFormat? Format = null);
 internal readonly record struct BrowserSlideTableParagraph(int Start, int Length, string Align);
@@ -222,7 +224,7 @@ internal static partial class BrowserSlides
                     }
                     cells!.Add(new(column, region.Rows, region.Columns, text.Text.ToString(), fill, border,
                         textColor, heading ? true : null, text.Runs?.ToArray(), borderColors, text.Format,
-                        text.MixedAlignment ? text.Paragraphs!.ToArray() : null, !CanFormatTableText(body)));
+                        text.MixedAlignment ? text.Paragraphs!.ToArray() : null, !CanFormatTableText(body), !CanSetTableFill(properties)));
                 }
 
                 if (rows is not null)
@@ -237,8 +239,10 @@ internal static partial class BrowserSlides
             var width = parent is null ? DisplayTableExtent(grid.Columns, "w", bounds.Width) : bounds.Width;
             var height = parent is null ? DisplayTableExtent(grid.Rows, "h", bounds.Height) : bounds.Height;
             var canSeparate = textOnly && editable && SeparableShapeIdentity(slide, (uint)id) is not null;
+            var canCopy = editable && !textOnly && id > 0 && IsUnlockedTopLevelObject(slide, frame) &&
+                !ReferencesObject(slide, (uint)id) && CanCopyTableText(grid) && CanCopyMarkup(frame);
             return new(id, x, y, width, height, double.IsFinite(fontSize) ? fontSize : 18, false, null, [], null, drawing,
-                GroupMatrix: matrix, GroupPath: parent?.Path, Table: new(rows, columns, editable, textOnly, canSeparate),
+                GroupMatrix: matrix, GroupPath: parent?.Path, Table: new(rows, columns, editable, textOnly, canSeparate, canCopy),
                 GroupTransform: editable && parent is not null && TryReadObjectLocks(frame, out var locks)
                     ? GroupObjectTransform(parent, locks, isTable: true) : null);
         }
@@ -557,8 +561,10 @@ internal static partial class BrowserSlides
                     ReplaceTableText(cell, edit.Text);
                     break;
                 case "tableFill":
+                    FillTableCells(grid, edit, region);
+                    break;
                 case "tableBorder":
-                    SetTableColor(cell, edit.Color, border: edit.Kind == "tableBorder");
+                    SetTableColor(cell, edit.Color, border: true);
                     break;
                 case "tableMerge":
                     MergeTableCells(grid, edit);
@@ -570,6 +576,43 @@ internal static partial class BrowserSlides
                     break;
             }
             return true;
+        }
+
+        private bool CanSetTableFill(XElement? properties)
+        {
+            var fills = properties?.Elements().Where(IsFill).Take(2).ToArray();
+            return fills is null or [] || fills is [var fill] && (fill.Name == A + "solidFill" || fill.Name == A + "noFill");
+        }
+
+        private void FillTableCells(TableGrid grid, BrowserSlideEdit edit, TableRegion anchor)
+        {
+            if (edit.Rows < 1 || edit.Columns < 1 || edit.Rows > grid.Rows.Length - edit.Row ||
+                edit.Columns > grid.Columns.Length - edit.Column)
+                throw new InvalidDataException("Select a range within the table.");
+            // A single-cell edit can still target the anchor of a merged cell.
+            var endRow = edit.Row + (edit.Rows == 1 && edit.Columns == 1 ? anchor.Rows : edit.Rows);
+            var endColumn = edit.Column + (edit.Rows == 1 && edit.Columns == 1 ? anchor.Columns : edit.Columns);
+            var cells = new List<XElement>(edit.Rows * edit.Columns);
+            for (var row = edit.Row; row < endRow; row++)
+            {
+                for (var column = edit.Column; column < endColumn; column++)
+                {
+                    if (grid.Merges[row, column] is { } merge)
+                    {
+                        if (merge.Row < edit.Row || merge.Column < edit.Column || merge.Row + merge.Rows > endRow ||
+                            merge.Column + merge.Columns > endColumn)
+                            throw new InvalidDataException("Include the entire merged cell when selecting a range to fill.");
+                        if (merge.Row != row || merge.Column != column)
+                            continue;
+                    }
+                    var cell = grid.Cells[row][column];
+                    if (!CanSetTableFill(cell.Element(A + "tcPr")))
+                        throw new InvalidDataException("Open the presentation in PowerPoint to change the unsupported cell fill.");
+                    cells.Add(cell);
+                }
+            }
+            foreach (var cell in cells)
+                SetTableColor(cell, edit.Color, border: false);
         }
 
         private void MergeTableCells(TableGrid grid, BrowserSlideEdit edit)

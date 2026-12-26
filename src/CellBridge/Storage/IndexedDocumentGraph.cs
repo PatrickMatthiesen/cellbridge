@@ -61,6 +61,14 @@ public interface IIndexedGraphSource
         CancellationToken cancellationToken = default);
 }
 
+/// <summary>Optional coherent lookup of immutable object metadata for an exact set of groups.</summary>
+public interface IIndexedGroupBatchSource
+{
+    /// <summary>Each requested group maps to its ordered definitions, an empty array for an empty group, or a default array if missing.</summary>
+    ValueTask<IReadOnlyDictionary<ExtendedId, ImmutableArray<IndexedObjectDefinition>>> ReadGroupsAsync(
+        IndexedGraphScope scope, IReadOnlyCollection<ExtendedId> groups, CancellationToken cancellationToken = default);
+}
+
 /// <summary>Targeted immutable lookups for save preparation and selected mapping reads for queries.</summary>
 public interface IIndexedSaveSource : IIndexedGraphSource
 {

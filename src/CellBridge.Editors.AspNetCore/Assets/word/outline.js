@@ -1,6 +1,7 @@
 import { TextSelection } from '../word-engine.js';
 import { byId, controls } from './controls.js';
 import { blockText, headingLevel, headingText } from './document/blocks.js';
+import { closeFind, showHeadings } from './document/search.js';
 import { updateCommentButton } from './review/panel.js';
 import { view } from './session.js';
 
@@ -37,22 +38,20 @@ function words(block) {
     return wordCounts.get(block);
 }
 
-function outlineHeading(block, index, text, previous) {
-    const { key } = block.attrs;
-    let heading = previous.get(key);
+function outlineHeading({ key, index, text, level, heading }) {
     if (!heading) {
         const item = document.createElement('li');
         const button = document.createElement('button');
-        heading = { key, item, button };
+        heading = { item, button };
         button.type = 'button';
         button.addEventListener('click', () => {
             const { doc } = view.state;
             const block = doc.maybeChild(heading.index);
-            if (block?.attrs.key !== key) return;
+            if (block?.attrs.key !== heading.key) return;
             const pos = doc.resolve(0).posAtIndex(heading.index);
             const target = view.nodeDOM(pos);
             if (!target) return;
-            if (phoneHeader.matches) controls.outline.open = false;
+            if (narrow) closeFind(false);
             if (block.isTextblock) {
                 view.dispatch(view.state.tr.setSelection(TextSelection.create(doc, pos + 1)));
                 if (!view.editable) view.dom.focus({ preventScroll: true });
@@ -61,33 +60,66 @@ function outlineHeading(block, index, text, previous) {
                 if (!target.hasAttribute('tabindex')) target.tabIndex = -1;
                 target.focus({ preventScroll: true });
             }
-            target.scrollIntoView({ block: 'start' });
+            target.scrollIntoView?.({ block: 'start' });
         });
         item.append(button);
     }
+    heading.key = key;
     heading.index = index;
-    heading.item.dataset.level = headingLevel(block);
+    if (heading.item.dataset.level !== level) heading.item.dataset.level = level;
     if (heading.button.textContent !== text) heading.button.textContent = text;
     return heading;
+}
+
+function uniqueLabels(items, label) {
+    const matches = new Map();
+    for (const item of items) {
+        const key = label(item);
+        matches.set(key, matches.has(key) ? null : item);
+    }
+    return matches;
 }
 
 function collectDocumentDetails(doc) {
     let wordCount = 0;
     let hasParagraph = false;
     const previous = new Map(headings.map(heading => [heading.key, heading]));
-    const next = [];
+    const rows = [];
     doc.forEach((block, _, index) => {
         wordCount += words(block);
         hasParagraph ||= block.isTextblock;
         const text = headingText(block);
-        if (text) next.push(outlineHeading(block, index, text, previous));
+        const { key } = block.attrs;
+        if (text) rows.push({ key, index, text, level: String(headingLevel(block)), heading: previous.get(key) });
     });
+    // A restore can regenerate every key. An unchanged outline also gives
+    // duplicate headings an unambiguous position, unless a known key moved.
+    const unchanged = rows.length === headings.length && rows.every(({ heading, level, text }, i) =>
+        (!heading || heading === headings[i]) && headings[i].item.dataset.level === level &&
+        headings[i].button.textContent === text);
+    if (unchanged) {
+        for (const [i, row] of rows.entries()) row.heading = headings[i];
+    } else if (headings.length && rows.some(row => !row.heading)) {
+        const claimed = new Set(rows.map(row => row.heading));
+        const before = uniqueLabels(headings, h => h.item.dataset.level + ':' + h.button.textContent);
+        const after = uniqueLabels(rows, row => row.level + ':' + row.text);
+        for (const [label, row] of after) {
+            const heading = before.get(label);
+            if (row && !row.heading && heading && !claimed.has(heading)) row.heading = heading;
+        }
+    }
+    const next = rows.map(outlineHeading);
     if (next.length !== headings.length || next.some((heading, index) => heading !== headings[index])) {
-        const items = document.createDocumentFragment();
-        for (const heading of next) items.append(heading.item);
-        controls.outlineItems.replaceChildren(items);
+        const retained = new Set(next);
+        for (const heading of headings) if (!retained.has(heading)) heading.item.remove();
+        let current = controls.outlineItems.firstElementChild;
+        for (const { item } of next) {
+            if (current === item) current = current.nextElementSibling;
+            else controls.outlineItems.insertBefore(item, current);
+        }
     }
     headings = next;
+    filterHeadings();
     return { doc, wordCount, hasParagraph };
 }
 
@@ -102,6 +134,7 @@ export function updateDocumentDetails(previousDoc, edit) {
             if (before !== after) {
                 const heading = headings.find(heading => heading.index === edit.index);
                 heading.button.textContent = after;
+                if (controls.headingFilter.value) filterHeadings();
             }
         }
     }
@@ -116,44 +149,42 @@ export function updateDocumentDetails(previousDoc, edit) {
     updateCommentButton(hasParagraph);
 }
 
-const phoneHeader = window.matchMedia('(max-width: 780px)');
-const outlineSummary = controls.outline.querySelector('summary');
-const outlineHome = document.createComment('');
-let desktopOutlineOpen;
-
-function layoutWordHeader() {
-    const focused = document.activeElement;
-    const outlineFocused = controls.outline.contains(focused);
-    if (phoneHeader.matches) {
-        desktopOutlineOpen = controls.outline.open;
-        controls.outline.open = false;
-        byId('word-outline-slot').append(controls.outline);
-    } else if (desktopOutlineOpen !== undefined) {
-        outlineHome.after(controls.outline);
-        controls.outline.open = desktopOutlineOpen;
+function filterHeadings() {
+    const query = controls.headingFilter.value.trim().toLocaleLowerCase();
+    let matches = 0;
+    for (const { button, item } of headings) {
+        item.hidden = Boolean(query) && !button.textContent.toLocaleLowerCase().includes(query);
+        if (!item.hidden) matches++;
     }
-
-    if (outlineFocused) (controls.outline.open ? focused : outlineSummary).focus({ preventScroll: true });
+    byId('outline-no-results').hidden = !headings.length || matches > 0;
 }
 
-function dismissPhoneOutline(event) {
-    if (phoneHeader.matches && controls.outline.open && !controls.outline.contains(event.target)) {
-        if (controls.outline.contains(document.activeElement)) outlineSummary.focus({ preventScroll: true });
-        controls.outline.open = false;
-    }
-}
+const main = controls.outline.closest('main');
+let narrow = main.clientWidth <= 780;
 
 export function bindOutline() {
-    controls.outline.before(outlineHome);
-    controls.outline.addEventListener('keydown', event => {
-        if (!phoneHeader.matches || !controls.outline.open || event.key !== 'Escape' || event.isComposing) return;
-        event.preventDefault();
-        event.stopPropagation();
-        controls.outline.open = false;
-        outlineSummary.focus({ preventScroll: true });
+    let desktopOpen = true;
+    if (!narrow) showHeadings(false);
+    controls.navigation.addEventListener('click', () => {
+        if (controls.outline.hidden) showHeadings();
+        else closeFind();
     });
-    document.addEventListener('focusin', dismissPhoneOutline);
-    document.addEventListener('pointerdown', dismissPhoneOutline);
-    phoneHeader.addEventListener('change', layoutWordHeader);
-    layoutWordHeader();
+    controls.headingFilter.addEventListener('input', filterHeadings);
+    controls.headingFilter.addEventListener('keydown', event => {
+        if (event.isComposing || event.key !== 'Enter') return;
+        event.preventDefault();
+        headings.find(heading => !heading.item.hidden)?.button.click();
+    });
+    // History can dock alongside the page without resizing the window.
+    new ResizeObserver(() => {
+        const compact = main.clientWidth <= 780;
+        if (narrow === compact) return;
+        narrow = compact;
+        // A live search remains usable when rotating a phone or resizing the window.
+        if (!controls.findPanel.hidden) return;
+        if (narrow) {
+            desktopOpen = !controls.outline.hidden;
+            closeFind(controls.outline.contains(document.activeElement));
+        } else if (desktopOpen) showHeadings(false);
+    }).observe(main);
 }

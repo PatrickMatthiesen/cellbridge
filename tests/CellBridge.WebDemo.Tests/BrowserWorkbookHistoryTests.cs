@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -5,6 +6,7 @@ using CellBridge.AspNetCore;
 using CellBridge.Authentication;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
+using CellBridge.Storage.Tests;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace CellBridge.WebDemo.Tests;
@@ -13,6 +15,40 @@ public sealed class BrowserWorkbookHistoryTests
 {
     private const string Owner = "history-owner";
     private static readonly CellBridgeActor OwnerActor = new(new(Owner, Owner, Owner), CanCreate: true);
+
+    [Fact]
+    public async Task UndoAndRedoOpenOnlyTheSelectedHistoricalPackage()
+    {
+        var content = new InMemoryContentStore();
+        var repository = new PackageReadRepository(new InMemoryDocumentRepository(content));
+        await using var fixture = await BrowserEditorFixture.StartAsync(services =>
+            services.AddSingleton(new StorageProvider(repository, content)), enableOfficeRealTime: false);
+        using var owner = await fixture.SignInAsync(Owner);
+        var (id, download) = await BrowserEditorFixture.CreateDocumentAsync(owner, "History.xlsx", "xlsx");
+        var path = $"/api/workbooks/{id:D}";
+        var initial = await owner.GetFromJsonAsync<JsonElement>(path);
+        var initialHead = await fixture.Service.GetDocumentMetadataAsync(id, OwnerActor);
+        var initialBytes = await owner.GetByteArrayAsync(download);
+
+        var edited = await SaveAsync(owner, path, initial, new
+        {
+            version = Field(initial, "version"),
+            edit = new { kind = "addSheet", sheet = "Sheet1", range = "A1", name = "Notes" },
+        });
+        var editedHead = await fixture.Service.GetDocumentMetadataAsync(id, OwnerActor);
+        var editedBytes = await owner.GetByteArrayAsync(download);
+
+        repository.PackageReads.Clear();
+        var undone = await SaveAsync(owner, path, edited, Restore(edited, History(edited)));
+        Assert.Equal(initialHead.Package.Root.StorageIndex, Assert.Single(repository.PackageReads));
+        Assert.Equal(initialBytes, await owner.GetByteArrayAsync(download));
+
+        repository.PackageReads.Clear();
+        var redone = await SaveAsync(owner, path, undone, Restore(undone, History(undone)));
+        Assert.Equal(editedHead.Package.Root.StorageIndex, Assert.Single(repository.PackageReads));
+        Assert.Equal(editedBytes, await owner.GetByteArrayAsync(download));
+        Assert.NotEqual(Field(edited, "version"), Field(redone, "version"));
+    }
 
     [Fact]
     public async Task RestoresExactWorkbookRevisionsAcrossStructureAndCellUndoAndRedo()
@@ -398,4 +434,18 @@ public sealed class BrowserWorkbookHistoryTests
     private static string History(JsonElement view) => Field(view, "history");
 
     private static string Field(JsonElement view, string property) => Assert.IsType<string>(view.GetProperty(property).GetString());
+
+    private sealed class PackageReadRepository(IDocumentRepository inner) : RepositoryTestProxy(inner)
+    {
+        public ConcurrentQueue<ExtendedId> PackageReads { get; } = new();
+
+        public override ValueTask<PartitionRead?> ReadPartitionAsync(Guid id, PartitionReadRequest request,
+            CancellationToken ct = default)
+        {
+            // The package reader selects bindings by immutable storage index. The coauthor query selects by cell.
+            if (request is { PartitionKind: 0, IncludeBindings: true, StorageIndex: { } index })
+                PackageReads.Enqueue(index);
+            return base.ReadPartitionAsync(id, request, ct);
+        }
+    }
 }

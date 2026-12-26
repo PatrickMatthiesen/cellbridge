@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'workbook-client.js', 'workbook-charts.js', 'editor-session.js', 'workbook.js',
@@ -22,7 +22,7 @@ async function openWorkbook(t, worksheet, canEdit = true, otherSheets = [ordinar
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', url), {
         url: 'https://cellbridge.test/workbook/' + id, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, KeyboardEvent, InputEvent } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -196,7 +196,7 @@ test('All sheets uses the tab switch guards and keeps the selected tab in view',
     assert.equal(ordinary.getAttribute('aria-pressed'), 'true');
     assert.equal(picker.value, 'Ordinary');
     assert.equal(selected(), 'A1');
-    assert.equal(window.document.activeElement, picker);
+    assertSameNode(window.document.activeElement, picker);
     assert.equal(element('formatting').hidden, false);
     assert.equal(element('bold').disabled, false);
     assert.equal(element('auto-sum').hidden, false);
@@ -265,13 +265,13 @@ test('input controls and Tab wrap in row-major order across eligible cells', asy
     assert.equal(previous.disabled, false);
     assert.equal(element('cell-B1').classList.contains('validated-input'), true);
     assert.equal(element('cell-B1').style.getPropertyValue('--cell-fill'), '#FFFF00');
-    assert.equal(element('cell-C1'), null);
+    assertNoNode(element('cell-C1'));
     assert.equal(element('cell-D3').classList.contains('validated-input'), false);
     assert.equal(element('cell-E1').classList.contains('validated-input'), false);
 
     next.click();
     assert.equal(selected(), 'B1');
-    assert.equal(window.document.activeElement, grid);
+    assertSameNode(window.document.activeElement, grid);
     assert.equal(key('Tab'), false);
     assert.equal(selected(), 'J1');
     assert.equal(element('value').readOnly, false);
@@ -313,7 +313,7 @@ test('input navigation keeps an invalid draft and commits a valid draft before m
     assert.match(element('notice-text').textContent, /B1: Enter a whole number between 0 and 3/);
     element('next-input').focus();
     element('next-input').click();
-    assert.equal(window.document.activeElement, editor);
+    assertSameNode(window.document.activeElement, editor);
     assert.equal(selected(), 'B1');
     assert.equal(editor.value, '9');
 
@@ -321,7 +321,7 @@ test('input navigation keeps an invalid draft and commits a valid draft before m
     key('Tab', { shiftKey: true }, editor);
     assert.equal(selected(), 'D3');
     assert.equal(element('cell-B1').textContent, '2');
-    assert.equal(window.document.activeElement, grid);
+    assertSameNode(window.document.activeElement, grid);
     const value = element('value');
     value.focus();
     type(value, '7');
@@ -397,7 +397,7 @@ test('the list picker stays within the scrolled grid at both edges and after zoo
     choices.showPicker = () => { pickerOpened = true; };
     assert.equal(key('ArrowDown', { altKey: true }), false);
     assert.equal(pickerOpened, true);
-    assert.equal(window.document.activeElement, choices);
+    assertSameNode(window.document.activeElement, choices);
     assert.equal(choices.tabIndex, -1);
     assertInside();
 });

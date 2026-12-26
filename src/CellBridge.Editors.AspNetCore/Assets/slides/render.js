@@ -31,7 +31,7 @@ export function createRenderer({ chartEditor, objectEditor, tableRenderer, table
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'slide-chart-data';
-        button.setAttribute('aria-haspopup', 'dialog');
+        button.setAttribute('aria-controls', 'chart-pane');
         button.setAttribute('aria-label', chart.title ? 'Chart data for ' + chart.title : `View data for chart ${number + 1}`);
         button.title = 'Chart data';
         const label = document.createElement('span');
@@ -40,7 +40,7 @@ export function createRenderer({ chartEditor, objectEditor, tableRenderer, table
         button.append(label);
         button.addEventListener('click', () => {
             if (saveState.authoring || interaction.gesture || !canOpenSlidePanel()) return;
-            objectEditor.selectObject(undefined);
+            objectEditor.selectObject(objects.has(shape) ? shape : undefined);
             textEditor.selectParagraph(undefined);
             chartEditor.showChartData(shape, button);
         });
@@ -48,9 +48,10 @@ export function createRenderer({ chartEditor, objectEditor, tableRenderer, table
         box.append(button);
     }
 
-    function renderShape(slide, shape, number, miniature, duplicateIds) {
-        const editing = !miniature && !model.presenting && model.canEdit;
-        const linked = model.presenting && !miniature && !shape.table && !shape.chart && safeWebAddress(shape.link);
+    function renderShape(slide, shape, number, miniature, duplicateIds, printing = false) {
+        const interactive = !miniature && !printing && !model.presenting;
+        const editing = interactive && model.canEdit;
+        const linked = model.presenting && !miniature && !printing && !shape.table && !shape.chart && safeWebAddress(shape.link);
         const box = document.createElement(linked ? 'a' : 'div');
         box.className = 'shape';
         if (linked) {
@@ -67,7 +68,7 @@ export function createRenderer({ chartEditor, objectEditor, tableRenderer, table
                 [shape.x / model.deck.width, shape.y / model.deck.height, shape.width / model.deck.width, shape.height / model.deck.height]
                     .every(value => Number.isFinite(value * 100))) {
                 layout(box, shape);
-                renderChart(box, shape, number, !miniature && !model.presenting);
+                renderChart(box, shape, number, interactive);
                 if (editing && box.classList.contains('chart-has-action') && (canEditObjectBounds(shape) || shape.canDeleteChart))
                     objectEditor.attachObject(box, shape, duplicateIds, number);
             } else box.hidden = true;
@@ -83,21 +84,21 @@ export function createRenderer({ chartEditor, objectEditor, tableRenderer, table
         }
         const drawing = renderDrawing(shape, editing && objects.has(shape));
         if (drawing) box.append(drawing);
-        if (!miniature && !model.presenting && shape.drawing?.image != null) findLines.set(shape, box);
+        if (interactive && shape.drawing?.image != null) findLines.set(shape, box);
         if (!shape.paragraphs.length) {
             box.classList.add('decoration');
             return box;
         }
-        textEditor.renderShapeText(box, slide, shape, number, miniature, editing);
+        textEditor.renderShapeText(box, slide, shape, number, miniature, editing, interactive);
         return box;
     }
 
-    function render(target, slide, miniature) {
+    function render(target, slide, miniature, printing = false) {
         target.replaceChildren();
         target.style.backgroundColor = slide.background ?? '';
         target.style.backgroundImage = backgroundGradient(slide.backgroundGradient);
-        const duplicateIds = !miniature && !model.presenting && model.canEdit ? duplicateShapeIds(slide) : undefined;
-        slide.shapes.forEach((shape, number) => target.append(renderShape(slide, shape, number, miniature, duplicateIds)));
+        const duplicateIds = !miniature && !printing && !model.presenting && model.canEdit ? duplicateShapeIds(slide) : undefined;
+        slide.shapes.forEach((shape, number) => target.append(renderShape(slide, shape, number, miniature, duplicateIds, printing)));
     }
 
     return { renderShape, render };

@@ -9,23 +9,24 @@ import { chartTargetMatches } from './chart-model.js';
 import { updateControls, updateValueBar } from './controls.js';
 import { setNotice, updateNotice } from './draft.js';
 import {
-    addSheetButton, grid, sheetMenuButton, sheetNameForm, sheetNameInput, sheetNameMessage, structureCancel,
-    structureDialog, valueBar
+    addSheetButton, grid, sheetMenuButton, sheetNameForm, sheetNameInput, sheetNameMessage, structureOpen,
+    valueBar
 } from './elements.js';
 import { tableAt } from './entries.js';
 import { bounds } from './geometry.js';
 import { indexWorkbook } from './index-workbook.js';
 import { showWorkbook } from './load.js';
-import { internalDestination, namedRangeKey, rangeNameError } from './names.js';
+import { internalDestination, nameCommands, namedRangeKey, rangeNameError } from './names.js';
 import { configureStructure } from './panels.js';
 import { reveal } from './render.js';
 import { saveCells } from './save.js';
 import { session } from './session.js';
 import { closeSheetName, openSheetName, tabFor } from './sheets.js';
-import { authoring, cursor, edits, model, recovery, redo, submission, transfer, undo } from './state.js';
+import { authoring, cursor, edits, model, recordHistory, recovery, redo, submission, transfer, undo } from './state.js';
 import {
     showStructureMessage, structureCommandLabels, structureDraftSummary, updateStructureDraft
 } from './structure-draft.js';
+import { closeStructure, structureSurface } from './structure-surface.js';
 
 function describeStructure(command, direction = '') {
     const { kind, sheet, range, size, name, type, color, operator, value, header } = command;
@@ -57,7 +58,7 @@ function rangeCommandMatches(command) {
             authoring.target.selection === rangeLabel(bounds()) &&
             JSON.stringify(current) === JSON.stringify(authoring.target.rule);
     }
-    if (kind === 'defineName' || kind === 'editName' || kind === 'removeName') {
+    if (nameCommands.has(kind)) {
         if (!(kind === 'editName' ? canManageNames() : canNameSelection()) ||
             rangeLabel(bounds()) !== authoring.target.selection) return false;
         const localSheet = command.type === 'sheet' && sheet;
@@ -78,20 +79,23 @@ function rangeCommandMatches(command) {
 
 // Both the command and its inverse are version-checked saves. Only move a
 // history entry once the server has committed the new workbook revision.
-export async function runStructure(command, { dialog = false, transaction, undoing, chartTarget, tableTarget, nameForm = false,
+export async function runStructure(command, { fromForm = false, transaction, undoing, chartTarget, tableTarget, nameForm = false,
     attempt, headerDraft } = {}) {
     const managingSheets = sheetCommands.has(command.kind);
     const sourceSheet = transaction?.sheet ?? command.sheet;
     const canRun = managingSheets
         ? () => canWriteSheets() && (transaction || writableSheet(sourceSheet))
         : canAuthorStructure;
-    if (authoring.applying || !canRun() || (!dialog && worksheetDialogOpen())) return;
+    if (authoring.applying || !canRun() || (!fromForm && worksheetDialogOpen())) return;
     const source = undoing ? undo : redo;
-    const submittedDraft = dialog ? structureDraftSummary() : undefined;
-    const report = dialog ? showStructureMessage : nameForm ? message => { sheetNameMessage.textContent = message; } : setNotice;
+    const surface = fromForm ? structureSurface() : undefined;
+    const submittedDraft = fromForm ? structureDraftSummary() : undefined;
+    const report = fromForm ? showStructureMessage : nameForm ? message => { sheetNameMessage.textContent = message; } : setNotice;
     const editingNote = command.kind === 'setNote' || command.kind === 'removeNote';
     const editingInternalLink = command.kind === 'setInternalLink' || command.kind === 'removeInternalLink';
+    const nameSave = nameCommands.has(command.kind);
     if (cursor.filterView && !managingSheets && !editingNote && !editingInternalLink &&
+        !(transaction && nameSave) &&
         !['freezePanes', 'showGridlines', 'hideGridlines', 'setHyperlink', 'removeHyperlink'].includes(command.kind)) {
         report('Clear the filter view before changing worksheet structure.');
         return;
@@ -110,17 +114,19 @@ export async function runStructure(command, { dialog = false, transaction, undoi
         }
     }
     let addNameError;
+    let focusTab;
+    const focused = document.activeElement;
     authoring.applying = true;
     setNotice();
     valueBar.readOnly = true;
-    if (dialog) {
-        structureCancel.disabled = true;
+    if (fromForm) {
+        surface.cancel.disabled = true;
         showStructureMessage('Saving workbook…', true);
         configureStructure();
     } else {
         authoring.stale = false;
         if (nameForm) report('Saving workbook…');
-        else grid.focus({ preventScroll: true });
+        else if (!transaction || document.activeElement === document.body) grid.focus({ preventScroll: true });
         updateStructureDraft();
     }
 
@@ -134,7 +140,7 @@ export async function runStructure(command, { dialog = false, transaction, undoi
         }
         if (!flushed || edits.pending.size || edits.dimensions.size || !canRun() || model.sheet.name !== sourceSheet) {
             report(session.recoveryMessage || submission.error || 'Save your cell edits before applying this command.');
-            if (session.recoveryMessage || submission.error) session.setRecoveryNeeded(true, dialog ? structureDialog : undefined);
+            if (session.recoveryMessage || submission.error) session.setRecoveryNeeded(true, surface?.container);
             return;
         }
         if (headerDraft && (!canEditHeader(command.range) ||
@@ -149,18 +155,18 @@ export async function runStructure(command, { dialog = false, transaction, undoi
                 rangeLabel(gridBounds(current.range)) !== rangeLabel(gridBounds(table.range)) ||
                 !tableActions(current, tableTarget).includes(kind) ||
                 (kind === 'toggleTableBandedRows' && current.showRowStripes !== table.showRowStripes)) {
-                authoring.stale = dialog;
+                authoring.stale = fromForm;
                 report('The table changed. Review the table before trying again.');
                 return;
             }
             tableTarget.table = current;
         }
-        if (dialog && !rangeCommandMatches(command)) {
+        if (fromForm && !rangeCommandMatches(command)) {
             authoring.stale = true;
             report('The range changed. Close this panel and review the selection.');
             return;
         }
-        if (dialog && (authoring.target.link || authoring.target.note)) {
+        if (fromForm && (authoring.target.link || authoring.target.note)) {
             const original = authoring.target.link ?? authoring.target.note;
             const current = editingNote ? selectedNote() : selectedHyperlink();
             if (!current?.editable || current.range !== original.range ||
@@ -194,17 +200,18 @@ export async function runStructure(command, { dialog = false, transaction, undoi
         if (transaction) {
             source.pop();
             if (!managingSheets) ({ active: cursor.active, end: cursor.end } = transaction.selection);
-        } else redo.length = 0;
+        }
         if (data.historyReset) trimStructureHistory();
         if (data.history) {
-            const destination = undoing ? redo : undo;
-            destination.push({ sheet: nextView?.sheet ?? command.sheet, command, selection, restore: data.history });
+            const action = { sheet: nextView?.sheet ?? command.sheet, command, selection, restore: data.history };
+            if (transaction) (undoing ? redo : undo).push(action);
+            else recordHistory(action);
         } else {
             undo.length = redo.length = 0;
             setNotice('The workbook was saved, but its undo history is unavailable.');
         }
         transfer.copiedRange = undefined;
-        showWorkbook(data, editingNote || editingInternalLink, nextView);
+        showWorkbook(data, { ownCellSave: editingNote || editingInternalLink, nameSave, view: nextView });
         if (data.history && !submission.notice && (command.kind === 'setValidation' || command.kind === 'removeValidation')) {
             const action = transaction ? undoing ? 'Undid validation change' : 'Redid validation change' :
                 command.kind === 'removeValidation' ? 'Removed validation' : 'Saved validation';
@@ -213,22 +220,22 @@ export async function runStructure(command, { dialog = false, transaction, undoi
         if (command.kind === 'freezePanes' && command.range !== 'A1' && command.range === address(cursor.active)) reveal(cursor.active);
         recovery.sheets = recovery.command = undefined;
         session.setRecoveryNeeded(false);
-        if (dialog) {
+        if (fromForm) {
             if (command.kind === 'deleteSheet') authoring.target.anchor = undefined;
-            structureDialog.close();
+            closeStructure();
         }
         if (nameForm) closeSheetName();
-        if (managingSheets && !transaction) tabFor(model.sheet?.name)?.focus({ preventScroll: true });
+        if (managingSheets && !transaction) focusTab = tabFor(model.sheet?.name);
         return true;
     } catch (error) {
         if (authoring.posting && (session.recoveryMessage || error.status === 409)) {
             const direction = transaction ? (undoing ? 'Undo: ' : 'Redo: ') : '';
-            recovery.command = { target: dialog ? authoring.target : undefined, submittedDraft,
+            recovery.command = { target: fromForm ? authoring.target : undefined, submittedDraft,
                 summary: ['updateChart', 'editRule', 'editName'].includes(command.kind) && submittedDraft
                     ? submittedDraft : describeStructure(command, direction) };
-            session.setRecoveryNeeded(true, dialog ? structureDialog : undefined);
+            session.setRecoveryNeeded(true, surface?.container);
         }
-        if (transaction && error.status === 410) source.length = 0;
+        if (transaction && (error.status === 410 || error.status === 422)) source.length = 0;
         if (error.status === 409) {
             submission.conflictRequiresReload = true;
             setNotice('A newer workbook version is available. Reopen the workbook before applying this command.');
@@ -240,8 +247,8 @@ export async function runStructure(command, { dialog = false, transaction, undoi
         report(session.recoveryMessage || submission.notice || error.message);
     } finally {
         authoring.applying = authoring.posting = false;
-        structureCancel.disabled = false;
-        if (structureDialog.open) {
+        if (surface) surface.cancel.disabled = false;
+        if (structureOpen()) {
             if (!authoring.stale && !submission.conflictRequiresReload && !session.recoveryMessage) {
                 // A successful preliminary cell save can replace the worksheet object.
                 authoring.target.worksheet = model.sheet;
@@ -253,6 +260,10 @@ export async function runStructure(command, { dialog = false, transaction, undoi
         session.changed();
         updateControls();
         updateNotice();
+        // Navigation is disabled until the structural save has settled.
+        focusTab?.focus({ preventScroll: true });
+        if (transaction && !focused.isConnected && document.activeElement === document.body && !grid.hidden)
+            grid.focus({ preventScroll: true });
         if (nameForm && !sheetNameForm.hidden) sheetNameInput.focus({ preventScroll: true });
         if (addNameError) {
             openSheetName(command.sheet, command.kind === 'addSheet' ? addSheetButton : sheetMenuButton,

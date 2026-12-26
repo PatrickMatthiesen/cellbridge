@@ -1,5 +1,6 @@
 export const byId = id => document.getElementById(id);
 export const canvas = byId('canvas');
+export const workspace = canvas.closest('.workspace');
 export const stage = canvas.parentElement;
 export const rail = byId('thumbnails');
 
@@ -13,6 +14,8 @@ export const notesField = {
 };
 
 export const formatTools = byId('paragraph-tools');
+export const fontTools = byId('font-tools');
+export const isFormatControl = node => fontTools.contains(node) || formatTools.contains(node);
 export const textToolsButton = byId('text-tools-button');
 export const textTools = byId('text-tools');
 export const addTextButton = byId('add-shape-text');
@@ -53,7 +56,7 @@ export const tableEditCell = byId('table-edit-cell');
 export const tableHeight = byId('table-height');
 export const tableWidth = byId('table-width');
 
-export const chartDialog = byId('chart-dialog');
+export const chartPane = byId('chart-pane');
 export const chartField = document.createElement('input');
 chartField.id = 'chart-point-value';
 chartField.autocomplete = 'off';

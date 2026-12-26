@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [html, ...scripts] = await Promise.all(['Slides.html', 'editor-session.js', 'editor-toolbar.js',
     'editor-colors.js', 'workbook-charts.js', 'slides.js'].map(readAsset));
@@ -12,7 +12,7 @@ async function openEditor(t) {
         url: 'https://cellbridge.test/slides', runScripts: 'outside-only',
     });
     const audience = new JSDOM().window;
-    t.after(() => { window.close(); audience.close(); });
+    closeAfterTest(t, window, undefined, audience);
     const shape = { id: 1, x: 0, y: 0, width: 80, height: 45, fontSize: 10, paragraphs: [] };
     const slides = ['First', 'Second'].map((text, index) => ({
         slideId: index + 256, notes: { text: 'Private ' + text },
@@ -58,10 +58,10 @@ test('Presenter view shares only the current slide, keeps drafts private and nav
     get('#presenter-view').click();
     assert.equal(page.querySelector('link').href, 'https://cellbridge.test/assets/v1/slides.css');
     assert.equal(page.querySelector('#audience-slide img').src, get('#canvas img').src);
-    assert.equal(page.querySelector('textarea, input, script, .selectable'), null);
+    assertNoNode(page.querySelector('textarea, input, script, .selectable'));
     assert.doesNotMatch(page.documentElement.outerHTML, /Private|Second|Water use/);
     assert.equal(get('#presenter-notes').textContent, draft);
-    assert.equal(get('#presenter-notes b'), null);
+    assertNoNode(get('#presenter-notes b'));
     const chart = get('#presenter-next .shape-chart svg').outerHTML;
     advance();
     assert.equal(get('#presenter-timer').textContent, '00:01:01');
@@ -77,8 +77,8 @@ test('Presenter view shares only the current slide, keeps drafts private and nav
     key(window, 'ArrowLeft');
     key(audience, 'Escape');
     stopped();
-    assert.equal(get('#presenter-side'), null);
-    assert.equal(window.document.activeElement, get('#presenter-view'));
+    assertNoNode(get('#presenter-side'));
+    assertSameNode(window.document.activeElement, get('#presenter-view'));
     assert.equal(get('#notes-text').value, draft);
     assert.equal(get('#save-status').textContent, 'Unsaved changes');
     assert.equal(audience.document, undefined);
@@ -92,12 +92,12 @@ test('blocked pop-ups preserve field selection and leave one-screen presentation
     window.open = () => null;
     get('#presenter-view').click();
     assert.match(get('#object-command-status').textContent, /pop-ups/);
-    assert.equal(get('#canvas textarea'), field);
+    assertSameNode(get('#canvas textarea'), field);
     assert.deepEqual([field.selectionStart, field.selectionEnd], [1, 3]);
     get('#present').click();
     assert.ok(get('body.presenting:not(.presenter)'));
     key(window, 'Escape');
-    assert.equal(window.document.activeElement, get('#present'));
+    assertSameNode(window.document.activeElement, get('#present'));
     stopped();
 });
 
@@ -113,13 +113,13 @@ test('only the audience enters full screen and leaving it restores editing on th
     get('#next').click();
     get('#presenter-view').click();
     page.querySelector('#audience-fullscreen').click();
-    assert.equal(page.fullscreenElement, page.documentElement);
+    assertSameNode(page.fullscreenElement, page.documentElement);
     assert.match(page.body.textContent, /Second/);
     page.fullscreenElement = null;
     page.dispatchEvent(new audience.Event('fullscreenchange'));
     stopped();
     assert.equal(get('#canvas textarea').value, 'Second');
-    assert.equal(get('#presenter-timer'), null);
+    assertNoNode(get('#presenter-timer'));
 });
 
 for (const state of ['closed', 'cross-origin']) {
@@ -134,6 +134,6 @@ for (const state of ['closed', 'cross-origin']) {
         advance();
         stopped();
         assert.ok(get('#canvas textarea'));
-        assert.equal(get('body.presenting'), null);
+        assertNoNode(get('body.presenting'));
     });
 }

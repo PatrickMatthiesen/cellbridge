@@ -12,6 +12,17 @@ public sealed record DocumentPackage(Guid ResourceId, long LifecycleGeneration,
     ulong RevisionNumber, int ReconstructionVersion, DocumentPackageRoot Root, long Length, string Sha256)
 {
     public const int CurrentReconstructionVersion = 1;
+
+    internal void ValidateDescriptor(long maxDocumentBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDocumentBytes);
+        if (ReconstructionVersion != CurrentReconstructionVersion ||
+            ResourceId != Root.Scope.ResourceId || LifecycleGeneration != Root.Scope.LifecycleGeneration ||
+            Root.Scope.TargetPartition != 0 || RevisionNumber == 0 || Length < 0 ||
+            Sha256.Length != 64 || Sha256.Any(c => !(c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+            throw new StorageCorruptionException("Invalid or unsupported package reconstruction descriptor.");
+        StorageLimits.Check("document bytes", Length, maxDocumentBytes);
+    }
 }
 
 public interface IDocumentPackageReader
@@ -30,13 +41,7 @@ public sealed class GraphDocumentPackageReader(
 
     public async ValueTask<Stream> OpenReadAsync(DocumentPackage package, CancellationToken cancellationToken = default)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDocumentBytes);
-        if (package.ReconstructionVersion != DocumentPackage.CurrentReconstructionVersion ||
-            package.ResourceId != package.Root.Scope.ResourceId || package.LifecycleGeneration != package.Root.Scope.LifecycleGeneration ||
-            package.Root.Scope.TargetPartition != 0 || package.RevisionNumber == 0 || package.Length < 0 ||
-            package.Sha256.Length != 64 || package.Sha256.Any(c => !(c is >= '0' and <= '9' or >= 'a' and <= 'f')))
-            throw new StorageCorruptionException("Invalid or unsupported package reconstruction descriptor.");
-        StorageLimits.Check("document bytes", package.Length, maxDocumentBytes);
+        package.ValidateDescriptor(maxDocumentBytes);
         var options = new FileStreamOptions
         {
             Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None,

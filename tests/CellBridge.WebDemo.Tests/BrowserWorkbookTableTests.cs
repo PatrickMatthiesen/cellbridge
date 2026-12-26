@@ -92,6 +92,69 @@ public sealed class BrowserWorkbookTableTests
     }
 
     [Fact]
+    public void CreatesUniqueHeadersAndRequiresAnExactMatchToTheReviewedRenames()
+    {
+        using var workbook = CreateWorkbook();
+        var longName = new string('x', 253) + "😀";
+        var shortened = new string('x', 253) + "2";
+        using (var document = SpreadsheetDocument.Open(workbook, true))
+        {
+            var row = GetSheet(document).Worksheet!.Descendants<Row>().First();
+            row.RemoveAllChildren<Cell>();
+            string[] names = ["a", "b", "B", "b2", "", "Column", "Column", "Column5", longName, longName, "ῃ", "ῌ"];
+            for (var index = 0; index < names.Length; index++)
+            {
+                if (names[index] == "")
+                    continue;
+                row.Append(new Cell
+                {
+                    CellReference = $"{(char)('A' + index)}1", DataType = CellValues.InlineString,
+                    InlineString = new InlineString(new Text(names[index]))
+                });
+            }
+        }
+
+        BrowserTableHeaderRename[] preview = [
+            new("C1", "B", "B3"), new("G1", "Column", "Column2"),
+            new("J1", longName, shortened), new("L1", "ῌ", "ῌ2")
+        ];
+        var command = new BrowserWorkbookEdit("createTable", "Data", "A1:L2", HeaderRenames: preview);
+        Assert.Contains("differ from the preview", Assert.Throws<InvalidDataException>(() =>
+            Author(workbook, command with { HeaderRenames = null })).Message);
+        Assert.Contains("differ from the preview", Assert.Throws<InvalidDataException>(() =>
+            Author(workbook, command with { HeaderRenames = preview[1..] })).Message);
+        using var created = Author(workbook, command);
+        string[] expected = ["a", "b", "B3", "b2", "Column6", "Column", "Column2", "Column5",
+            longName, shortened, "ῃ", "ῌ2"];
+        using (var document = SpreadsheetDocument.Open(created, false))
+        {
+            var table = Assert.Single(GetSheet(document).TableDefinitionParts).Table!;
+            Assert.Equal(expected, table.TableColumns!.Elements<TableColumn>().Select(column => column.Name!.Value));
+            Assert.Empty(new OpenXmlValidator().Validate(document));
+        }
+        created.Position = 0;
+        var result = BrowserWorkbook.Read(created)[0];
+        Assert.Equal(expected, result.Cells.Where(cell => cell.Address.EndsWith('1')).Select(cell => cell.Value));
+        Assert.Equal("12", Assert.Single(result.Cells, cell => cell.Address == "A2").Value);
+    }
+
+    [Fact]
+    public void RejectsRenamingADuplicateRichTextHeader()
+    {
+        using var workbook = CreateWorkbook();
+        using (var document = SpreadsheetDocument.Open(workbook, true))
+        {
+            GetSheet(document).Worksheet!.Descendants<Row>().First().Append(new Cell
+            {
+                CellReference = "B1", DataType = CellValues.InlineString,
+                InlineString = new InlineString(new Run(new RunProperties(new Bold()), new Text("Revenue")))
+            });
+        }
+        Assert.Contains("B1 is read-only", Assert.Throws<InvalidDataException>(() =>
+            Author(workbook, new("createTable", "Data", "A1:B2"))).Message);
+    }
+
+    [Fact]
     public void KeepsValuesAndColumnIdentityWhenResizingAHeaderlessTable()
     {
         using var workbook = CreateWorkbook();

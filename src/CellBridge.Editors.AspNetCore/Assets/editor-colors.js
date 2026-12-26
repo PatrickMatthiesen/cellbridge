@@ -60,7 +60,8 @@
         button.type = 'button';
         button.className = 'editor-color-reset';
         button.textContent = action.textContent.trim();
-        button.setAttribute('aria-pressed', String(!!input.closest('.color-tool[data-state="none"]')));
+        button.setAttribute('aria-pressed', String(!input.hasAttribute('data-color-remembered') &&
+            !!input.closest('.color-tool[data-state="none"]')));
         // Keep the current choice focusable even when there's nothing to clear.
         button.setAttribute('aria-disabled', String(action.disabled));
         button.tabIndex = -1;
@@ -74,7 +75,7 @@
 
     // Both the floating picker and the slide paint panel use the same keyboard
     // navigation, hex validation and recent colors, with one surface at a time.
-    function render(container, current, onChoose, id = 'editor-color', reset) {
+    function render(container, current, onChoose, id = 'editor-color', { reset, documentColors = [] } = {}) {
         container.replaceChildren();
         const swatches = [];
         if (reset) {
@@ -104,7 +105,7 @@
                 button.setAttribute('aria-pressed', String(current === color));
                 button.style.backgroundColor = color;
                 const [r, g, b] = color.slice(1).match(/../g).map(value => parseInt(value, 16));
-                button.style.color = r * 299 + g * 587 + b * 114 > 128000 ? 'black' : 'white';
+                button.style.color = r * 299 + g * 587 + b * 114 > 128000 ? 'var(--cb-ink)' : 'var(--cb-paper)';
                 button.tabIndex = -1;
                 grid.append(button);
                 swatches.push(button);
@@ -112,7 +113,15 @@
         }
         group('Theme colors', theme);
         group('Standard colors', standard);
-        if (recent.length) group('Recent colors', recent.map(color => ['Recent', color]));
+        // Leave a second row for the current background and other document
+        // colors. Only explicit picks carry over into other palettes.
+        const colors = new Set(recent);
+        if (documentColors.includes(current)) colors.add(current);
+        for (const color of documentColors) {
+            if (colors.size === columns * 2) break;
+            colors.add(color);
+        }
+        if (colors.size) group('Recent colors', Array.from(colors, color => ['Recent', color]));
 
         const custom = document.createElement('div');
         custom.className = 'editor-color-custom';
@@ -182,7 +191,7 @@
         };
         return { first, hex, use };
     }
-    window.CellBridgeColors = { render };
+    window.CellBridgeColors = { render, bind };
 
     function position(event) {
         if (!active || event?.composedPath().includes(palette)) return;
@@ -215,15 +224,17 @@
         const observer = new MutationObserver(() => {
             if (!available(input)) close();
         });
-        const origin = input.closest('.color-picker') && document.activeElement.closest('.ProseMirror, #canvas textarea, #grid');
-        const mixed = input.closest('.color-picker[data-mixed], .color-tool[data-state]:not([data-state="color"])');
-        const controls = render(palette, mixed ? '' : input.value, choose, 'editor-color', resetButton(input));
+        const origin = input.closest('.color-picker') &&
+            document.activeElement.closest('.ProseMirror, #canvas textarea, #canvas td[data-row], #grid');
+        const mixed = !input.hasAttribute('data-color-remembered') &&
+            input.closest('.color-picker[data-mixed], .color-tool[data-state]:not([data-state="color"])');
+        const controls = render(palette, mixed ? '' : input.value, choose, 'editor-color', { reset: resetButton(input) });
         active = { input, origin, listeners, observer, ...controls };
         palette.setAttribute('aria-label', input.getAttribute('aria-label') || input.labels[0]?.textContent.trim() || 'Choose color');
         input.setAttribute('aria-controls', palette.id);
         input.setAttribute('aria-expanded', 'true');
         // Keep focus and pointer events inside the owning panel, outside its form.
-        input.closest('dialog, .editor-tool-panel, .editor-toolbar').append(palette);
+        input.closest('dialog, aside, .editor-tool-panel, .editor-toolbar').append(palette);
         palette.showPopover?.();
         position();
         palette.scrollTop = 0;
@@ -263,7 +274,7 @@
         }
     });
 
-    for (const input of document.querySelectorAll(':is(.color-picker, dialog, .editor-tool-panel) input[type="color"]')) {
+    function bind(input) {
         input.setAttribute('aria-haspopup', 'dialog');
         input.setAttribute('aria-expanded', 'false');
         input.addEventListener('mousedown', event => {
@@ -280,4 +291,6 @@
             if (!event.repeat) open(input);
         });
     }
+
+    document.querySelectorAll(':is(.color-picker, dialog, aside, .editor-tool-panel) input[type="color"]').forEach(bind);
 })();

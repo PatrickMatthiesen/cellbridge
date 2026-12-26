@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
-import { readAsset as read } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, assertSameNodes, closeAfterTest, readAsset as read } from './test-assets.mjs';
 
 const scripts = await Promise.all(['editor-session.js', 'editor-toolbar.js', 'editor-colors.js'].map(read));
 
 async function setup(t, name) {
     const { window } = new JSDOM(await read(name + '.html'), { runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const find = selector => document.querySelector(selector);
     const anchor = new window.DOMRect(80, 60, 34, 34);
@@ -46,16 +46,18 @@ for (const name of ['Word', 'Workbook', 'Slides']) {
             assert.equal(field.getAttribute('aria-expanded'), 'true');
             assert.equal(field.getAttribute('aria-controls'), palette().id);
             shared ??= palette();
-            assert.equal(palette(), shared);
+            assertSameNode(palette(), shared);
             assert.ok(find('[aria-label="Theme colors"]'));
             assert.equal(!!find('.editor-color-reset'), name === 'Workbook' && field.id === 'fill-color');
             const red = find('[aria-label="Standard colors"] [data-color="#ff0000"]');
             assert.match(red.getAttribute('aria-label'), /Red #FF0000/);
             red.click();
-            assert.deepEqual(events.splice(0), [[field, 'input', '#ff0000'], [field, 'change', '#ff0000']]);
-            assert.equal(palette(), null);
+            assertSameNodes(events.map(([target]) => target), [field, field]);
+            assert.deepEqual(events.splice(0).map(([, type, value]) => [type, value]),
+                [['input', '#ff0000'], ['change', '#ff0000']]);
+            assertNoNode(palette());
             assert.equal(field.getAttribute('aria-expanded'), 'false');
-            assert.equal(document.activeElement, field);
+            assertSameNode(document.activeElement, field);
             if (field.closest('dialog')) field.closest('dialog').open = false;
         }
     });
@@ -72,22 +74,22 @@ test('arrow keys move one tab stop without applying, Escape restores the toolbar
     for (const [command, index] of [['Home', 0], ['ArrowRight', 1], ['ArrowDown', 9], ['ArrowLeft', 8],
         ['ArrowUp', 0], ['End', buttons.length - 1]]) {
         assert.equal(key(command), false);
-        assert.equal(document.activeElement, buttons[index]);
+        assertSameNode(document.activeElement, buttons[index]);
         assert.equal(palette().querySelectorAll('[tabindex="0"]').length, 1);
     }
     assert.equal(key('Escape'), false);
     assert.equal(field.value, '#000000');
-    assert.equal(document.activeElement, field);
-    assert.equal(palette(), null);
+    assertSameNode(document.activeElement, field);
+    assertNoNode(palette());
     assert.equal(key(' '), false);
     const outside = find('.editor-skip');
     assert.equal(fire(outside, 'pointerdown'), true);
-    assert.equal(palette(), null);
+    assertNoNode(palette());
     field.focus();
     assert.equal(key('Enter'), false);
     outside.focus();
-    assert.equal(palette(), null);
-    assert.equal(document.activeElement, outside);
+    assertNoNode(palette());
+    assertSameNode(document.activeElement, outside);
 });
 
 test('No fill shares keyboard navigation with colors without emitting a fallback color', async t => {
@@ -106,22 +108,22 @@ test('No fill shares keyboard navigation with colors without emitting a fallback
     assert.equal(document.activeElement.dataset.color, '#ffffff');
     key('ArrowRight');
     key('ArrowUp');
-    assert.equal(document.activeElement, reset);
+    assertSameNode(document.activeElement, reset);
     key('ArrowDown');
     assert.equal(document.activeElement.dataset.color, '#ffffff');
     key('Home');
-    assert.equal(document.activeElement, reset);
+    assertSameNode(document.activeElement, reset);
     assert.equal(palette().querySelectorAll('[tabindex="0"]').length, 1);
     key('Escape');
-    assert.equal(document.activeElement, field);
+    assertSameNode(document.activeElement, field);
     assert.deepEqual(events, []);
     key('Enter');
     find('.editor-color-reset').click();
-    assert.equal(document.activeElement, field);
-    assert.equal(palette(), null);
+    assertSameNode(document.activeElement, field);
+    assertNoNode(palette());
     assert.deepEqual(events, ['reset']);
     field.click();
-    assert.equal(find('[aria-label="Recent colors"]'), null);
+    assertNoNode(find('[aria-label="Recent colors"]'));
     field.disabled = true;
     find('.editor-color-reset').click();
     assert.deepEqual(events, ['reset']);
@@ -170,6 +172,22 @@ test('custom hex validates, normalizes shorthand and shares deduplicated recent 
     assert.equal(fill.value, '#123456');
 });
 
+test('Slides keeps the current background and imported colors alongside a full row of recent choices', async t => {
+    const { window, document } = await setup(t, 'Slides');
+    const panel = document.createElement('div');
+    const render = (current, documentColors) => window.CellBridgeColors.render(panel, current, () => {}, 'paint', { documentColors });
+    render('');
+    const choices = [...panel.querySelectorAll('[aria-label="Standard colors"] button')];
+    for (const choice of choices) choice.click();
+    const imported = Array.from({ length: 10 }, (_, i) => '#12345' + i);
+    const current = imported.at(-1);
+    render(current, imported);
+    const recent = [...panel.querySelectorAll('[aria-label="Recent colors"] button')].map(button => button.dataset.color);
+    assert.deepEqual(recent.slice(0, 8), choices.reverse().map(button => button.dataset.color));
+    assert.ok(recent.includes(current) && recent.includes(imported[0]));
+    assert.equal(new Set(recent).size, recent.length);
+});
+
 test('a pointer choice restores Word editor focus and can apply the fallback color to a mixed selection', async t => {
     const { document, find, fire } = await setup(t, 'Word');
     const editor = document.createElement('div');
@@ -189,10 +207,10 @@ test('a pointer choice restores Word editor focus and can apply the fallback col
     field.addEventListener('change', () => events.push(field.value));
     assert.equal(fire(field, 'mousedown'), false);
     field.click();
-    assert.equal(find('#editor-color-palette [aria-pressed="true"]'), null);
+    assertNoNode(find('#editor-color-palette [aria-pressed="true"]'));
     find('[data-color="#000000"]').click();
     assert.deepEqual(events, ['restore', '#000000']);
-    assert.equal(document.activeElement, editor);
+    assertSameNode(document.activeElement, editor);
 });
 
 test('slide insertion swatches and custom hex stay inside CellBridgePanel and Escape dismisses one level', async t => {
@@ -202,25 +220,27 @@ test('slide insertion swatches and custom hex stay inside CellBridgePanel and Es
     field.focus();
     field.click();
     assert.ok(dialog.contains(palette()));
-    assert.equal(dialog.querySelector('dialog, [aria-modal="true"]'), null);
+    assertNoNode(dialog.querySelector('dialog, [aria-modal="true"]'));
     const swatch = find('[data-color="#107349"]');
     fire(swatch, 'pointerdown');
     swatch.focus();
     swatch.click();
     assert.equal(field.value, '#107349');
-    assert.equal(document.activeElement, field);
+    assertSameNode(document.activeElement, field);
     assert.equal(dialog.open, true);
     field.click();
     find('#editor-color-hex').focus();
     assert.equal(key('Escape'), false);
-    assert.equal(palette(), null);
+    assertNoNode(palette());
     assert.equal(dialog.open, true);
     assert.equal(key('Escape'), false);
     assert.equal(dialog.open, false);
 });
 
 test('Slides table panel stays open on palette interaction, then closes independently', async t => {
-    const { document, find, fire, key, palette } = await setup(t, 'Slides');
+    const { window, document, find, fire, key, palette } = await setup(t, 'Slides');
+    window.CellBridgeRibbon.context('table', true);
+    window.CellBridgeRibbon.select('Table');
     const opener = find('#table-tools-button'), field = find('#table-fill');
     opener.disabled = false;
     opener.click();
@@ -229,9 +249,9 @@ test('Slides table panel stays open on palette interaction, then closes independ
     fire(button, 'pointerdown');
     button.click();
     assert.equal(field.value, '#ff9900');
-    assert.equal(document.activeElement, field);
+    assertSameNode(document.activeElement, field);
     assert.equal(find('#table-tools').hidden, false);
-    assert.equal(palette(), null);
+    assertNoNode(palette());
     assert.equal(key('Escape'), false);
     assert.equal(find('#table-tools').hidden, true);
 });
@@ -240,11 +260,11 @@ test('disabled, read-only and newly unavailable inputs cannot apply a swatch', a
     const { find, fire, palette } = await setup(t, 'Word');
     const field = find('#text-color');
     assert.equal(fire(field, 'click'), false);
-    assert.equal(palette(), null);
+    assertNoNode(palette());
     field.disabled = false;
     field.readOnly = true;
     field.click();
-    assert.equal(palette(), null);
+    assertNoNode(palette());
     field.readOnly = false;
     field.click();
     field.disabled = true;
@@ -254,7 +274,7 @@ test('disabled, read-only and newly unavailable inputs cannot apply a swatch', a
     field.click();
     field.parentElement.hidden = true;
     await Promise.resolve();
-    assert.equal(palette(), null);
+    assertNoNode(palette());
 });
 
 test('the palette follows its anchor and flips above near the bottom of the visual viewport', async t => {

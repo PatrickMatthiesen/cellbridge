@@ -7,7 +7,7 @@ import {
 import { updateClipboardControls, updateWorksheetActions } from './controls.js';
 import { chartLayer, chartPositionPreview, grid } from './elements.js';
 import { readOnlySheet } from './entries.js';
-import { bounds, columnOffsets, indexAt, leftOf, rowOffsets, topOf, zoom } from './geometry.js';
+import { bounds, columnOffsets, columnsAt100, indexAt, leftOf, rowOffsets, rowsAt100, topOf, zoom } from './geometry.js';
 import { closeWorksheetContextMenu, worksheetContextAnchor } from './grid-view.js';
 import { refreshPanelTarget } from './panels.js';
 import { cursor, edits, gesture, model, transfer } from './state.js';
@@ -42,7 +42,7 @@ export function renderCharts() {
         }
         const actions = editable ? node => addChartActions(node, chart, index, target) : undefined;
         const node = window.CellBridgeWorkbookCharts.render([chart], columnOffsets, rowOffsets, zoom,
-            { stale, actions }).firstElementChild;
+            { stale, actions, columnsAt100, rowsAt100: cursor.filterView ? undefined : rowsAt100 }).firstElementChild;
         return { key, targetKey, node };
     });
     renderedCharts = { sheetName, rowOffsets, columnOffsets, editable, entries, charts, saved, stale };
@@ -150,8 +150,7 @@ function addChartActions(node, chart, index, saved) {
             button.textContent = '✎';
             button.title = 'Edit chart (F2)';
             button.setAttribute('aria-label', 'Edit chart');
-            button.setAttribute('aria-haspopup', 'dialog');
-            button.setAttribute('aria-controls', 'structure-dialog');
+            button.setAttribute('aria-controls', 'worksheet-inspector');
             button.addEventListener('click', () => {
                 if (node.isConnected) openSelectedChartCommand('updateChart', target);
             });

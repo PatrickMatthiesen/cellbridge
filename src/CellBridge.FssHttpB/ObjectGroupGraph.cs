@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace CellBridge.FssHttpB;
 
 /// <summary>
@@ -429,6 +431,27 @@ public sealed class ObjectGroupGraph
             position += chunk.Length;
         }
         return output;
+    }
+
+    internal bool ContentEquals(ExGuid rootObjectGuid, ReadOnlySpan<byte> expected, long maxBytes)
+    {
+        var plan = PlanMaterialization(rootObjectGuid, Math.Min(maxBytes, Array.MaxLength));
+        if (plan.Length != expected.Length) return false;
+        foreach (var chunk in plan.Chunks)
+        {
+            if (!expected.StartsWith(chunk)) return false;
+            expected = expected[chunk.Length..];
+        }
+        return true;
+    }
+
+    internal (long Length, string Sha256) GetContentDigest(ExGuid rootObjectGuid, long maxBytes)
+    {
+        var plan = PlanMaterialization(rootObjectGuid, Math.Min(maxBytes, Array.MaxLength));
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var chunk in plan.Chunks)
+            hash.AppendData(chunk);
+        return (plan.Length, Convert.ToHexStringLower(hash.GetHashAndReset()));
     }
 
     /// <summary>

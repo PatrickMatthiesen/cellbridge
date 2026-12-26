@@ -23,13 +23,19 @@ public static class IndexedPartitionSavePreparer
         FsshttpbCellSubRequest operation, DataElementPackage package)
     {
         if (operation.Data is not PutChangesSubRequestData put) throw new InvalidDataException("Expected PutChanges data.");
+        return Identify(lifecycle, partitionKind, put, OwnElements(package));
+    }
+
+    private static (SaveOperationIdentity Operation, string Digest) Identify(long lifecycle, int partitionKind,
+        PutChangesSubRequestData put, IReadOnlyDictionary<ExtendedId, DataElement> elements)
+    {
         var key = (partitionKind == 1 ? "metadata:" : "") + $"{put.StorageIndex.Value}:{put.StorageIndex.Guid:D}";
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var writer = new BinaryWriterEx();
         put.StorageIndex.Serialize(writer); put.ExpectedStorageIndex.Serialize(writer);
         writer.WriteByte((byte)(put.Flags & 1)); writer.WriteUInt16((ushort)(put.AdditionalFlagsBits & 7));
         hash.AppendData(writer.ToArray());
-        foreach (var element in OwnElements(package).Values.OrderBy(element => element.DataElementExtendedGuid.Guid)
+        foreach (var element in elements.Values.OrderBy(element => element.DataElementExtendedGuid.Guid)
                      .ThenBy(element => element.DataElementExtendedGuid.Value))
         {
             writer = new(); element.DataElementExtendedGuid.Serialize(writer);
@@ -40,11 +46,71 @@ public static class IndexedPartitionSavePreparer
         return (new(lifecycle, SaveOperationFamily.Protocol, partitionKind, key), Convert.ToHexStringLower(hash.GetHashAndReset()));
     }
 
-    public static async ValueTask<IndexedPreparedSave> PrepareAsync(SavePreparationRead preparation,
+    // The request bytes and the proof computed from them stay together across preparation attempts.
+    internal sealed class OwnedRequest
+    {
+        private readonly FsshttpbCellSubRequest operation;
+        private readonly ProtocolSnapshot snapshot;
+
+        internal OwnedRequest(IndexedGraphScope scope, ulong requestId, PutChangesSubRequestData put,
+            DataElementPackage package)
+        {
+            // Capture the PutChanges fields used by identity and preparation along with the payloads.
+            var ownedPut = new PutChangesSubRequestData
+            {
+                StorageIndex = new(put.StorageIndex.Value, put.StorageIndex.Guid),
+                ExpectedStorageIndex = new(put.ExpectedStorageIndex.Value, put.ExpectedStorageIndex.Guid),
+                Flags = put.Flags,
+                AdditionalFlagsBits = put.AdditionalFlagsBits,
+            };
+            operation = new(RequestTypes.PutChanges) { RequestId = requestId, Data = ownedPut };
+            var elements = OwnElements(package);
+            snapshot = new(scope, elements, Identify(scope.LifecycleGeneration, scope.TargetPartition, ownedPut, elements));
+        }
+
+        internal (SaveOperationIdentity Operation, string Digest) Identity => snapshot.Identity;
+
+        internal (ImmutableArray<IndexedMappingKey> Keys, SaveGraphReadRequest Graph) ReadGraphRequest()
+        {
+            var scope = snapshot.Scope;
+            var put = (PutChangesSubRequestData)operation.Data!;
+            snapshot.Elements.TryGetValue(IndexedDocumentGraph.Capture(put.StorageIndex), out var proposed);
+            ImmutableArray<IndexedMappingKey> keys = proposed is null ? [] : IndexedDocumentGraph.ReadMetadata(scope, proposed).Mappings
+                .Select(mapping => mapping.Key).Distinct().ToImmutableArray();
+            if (scope.TargetPartition == 0 && proposed is not null)
+                keys = keys.Add(new(IndexedMappingKind.Manifest)).Distinct().ToImmutableArray();
+            var graph = new SaveGraphReadRequest(snapshot.Elements.Keys.ToImmutableArray(),
+                proposed?.Data is { } indexBytes
+                    ? StorageIndexMappingSerials.Read(indexBytes).Select(serial => new SerialId(serial.Guid, serial.Value))
+                        .Where(serial => serial.Guid != Guid.Empty || serial.Value != 0).Distinct().ToImmutableArray()
+                    : []);
+            return (keys, graph);
+        }
+
+        internal ValueTask<IndexedPreparedSave> PrepareAsync(SavePreparationRead preparation,
+            DocumentActorAdmission admission, IReadOnlyDictionary<string, string> attributes, IIndexedSaveSource source,
+            IContentStore content, StorageLimits limits, CancellationToken cancellationToken,
+            Func<DataElementPackage?, bool> canAppend) =>
+            PrepareCoreAsync(preparation, operation, null, admission, attributes, source, content, limits,
+                cancellationToken, null, canAppend, snapshot);
+    }
+
+    private sealed record ProtocolSnapshot(IndexedGraphScope Scope, IReadOnlyDictionary<ExtendedId, DataElement> Elements,
+        (SaveOperationIdentity Operation, string Digest) Identity);
+
+    public static ValueTask<IndexedPreparedSave> PrepareAsync(SavePreparationRead preparation,
         FsshttpbCellSubRequest operation, DataElementPackage package, DocumentActorAdmission admission,
         IReadOnlyDictionary<string, string> attributes, IIndexedSaveSource source, IContentStore content,
         StorageLimits limits, CancellationToken cancellationToken = default, DocumentWriteContext? writeContext = null,
-        Func<DataElementPackage?, bool>? canAppend = null)
+        Func<DataElementPackage?, bool>? canAppend = null) =>
+        PrepareCoreAsync(preparation, operation, package, admission, attributes, source, content, limits,
+            cancellationToken, writeContext, canAppend, null);
+
+    private static async ValueTask<IndexedPreparedSave> PrepareCoreAsync(SavePreparationRead preparation,
+        FsshttpbCellSubRequest operation, DataElementPackage? package, DocumentActorAdmission admission,
+        IReadOnlyDictionary<string, string> attributes, IIndexedSaveSource source, IContentStore content,
+        StorageLimits limits, CancellationToken cancellationToken, DocumentWriteContext? writeContext,
+        Func<DataElementPackage?, bool>? canAppend, ProtocolSnapshot? snapshot)
     {
         using var timing = CellBridgeMetrics.Measure(CellBridgePhase.GraphPreparation);
         var control = preparation.Control;
@@ -62,17 +128,20 @@ public static class IndexedPartitionSavePreparer
         try
         {
             limits.Validate();
-            var incoming = OwnElements(package);
+            var scope = new IndexedGraphScope(head.ResourceId, head.LifecycleGeneration, before.Kind);
+            if (snapshot is not null && snapshot.Scope != scope)
+                return Reject(operation.RequestId, CellErrorCode.CoherencyFailure, "The save scope changed.");
+            var incoming = snapshot?.Elements ?? OwnElements(package!);
             if (incoming.Values.Any(element => element.DataElementType is not (DataElementType.StorageIndexDataElementData or
                 DataElementType.StorageManifestDataElementData or DataElementType.CellManifestDataElementData or
                 DataElementType.RevisionManifestDataElementData or DataElementType.ObjectGroupDataElementData or
                 DataElementType.ObjectDataBLOBDataElementData)))
                 return Reject(operation.RequestId, CellErrorCode.RequestNotSupported, "Partial or unknown graph elements are not supported.");
-            var identity = writeContext is null ? Identify(head.LifecycleGeneration, before.Kind, operation, package)
+            var identity = writeContext is null
+                ? snapshot?.Identity ?? Identify(head.LifecycleGeneration, before.Kind, put, incoming)
                 : (Operation: writeContext.Operation, Digest: writeContext.Digest);
             if (identity.Operation.LifecycleGeneration != head.LifecycleGeneration || identity.Operation.Family != SaveOperationFamily.Restore && identity.Operation.PartitionKind != before.Kind)
                 throw new ArgumentException("The trusted write identity belongs to another document incarnation or partition.");
-            var scope = new IndexedGraphScope(head.ResourceId, head.LifecycleGeneration, before.Kind);
             var graphRead = preparation.Graph;
             var currentGroupIds = preparation.Partition.Bindings.Select(binding => binding.GroupElement).Distinct();
             var currentSource = new PreparedGraphSource(scope, before.StorageIndex, preparation.Partition.Mappings,
@@ -81,7 +150,6 @@ public static class IndexedPartitionSavePreparer
                 await source.ReadElementsAsync(scope, incoming.Keys.ToArray(), cancellationToken);
             var existing = descriptors.ToDictionary(element => element.Id);
             var knownDescriptors = MergeKnownElements(descriptors, graphRead?.CurrentElements ?? []);
-            var loader = new Loader(scope, source, content, limits, incoming, knownDescriptors);
             if (!incoming.TryGetValue(IndexedDocumentGraph.Capture(put.StorageIndex), out var proposed))
                 return Reject(operation.RequestId, CellErrorCode.ReferencedDataElementNotFound, "Missing uploaded storage index.");
             var updates = StorageIndexPatch.Read(proposed);
@@ -115,8 +183,9 @@ public static class IndexedPartitionSavePreparer
             ulong knowledge = before.Knowledge;
             foreach (var serial in incoming.Values.Select(element => element.SerialNumber).Concat(updates.Select(mapping => mapping.Serial)))
                 if (serial.Guid == before.Identity.SerialGuid) knowledge = Math.Max(knowledge, serial.Value);
-            var admitted = new List<DataElement>();
-            foreach (var (id, element) in incoming.ToArray())
+            // Serials depend on the current graph. Keep their wrappers local to this attempt.
+            var admitted = new Dictionary<ExtendedId, DataElement>(incoming.Count);
+            foreach (var (id, element) in incoming)
             {
                 StorageLimits.Check("graph object bytes", element.Data!.LongLength, limits.MaxObjectBytes);
                 SerialNumber serial;
@@ -128,8 +197,7 @@ public static class IndexedPartitionSavePreparer
                     serial = new(old.Serial.Guid, old.Serial.Value);
                 }
                 else serial = new(before.Identity.SerialGuid, checked(++knowledge));
-                incoming[id] = WithSerial(element, serial);
-                admitted.Add(incoming[id]);
+                admitted.Add(id, WithSerial(element, serial));
             }
             if (writeContext is null && addedIds.Length == 0 && before.StorageIndex == IndexedDocumentGraph.Capture(put.StorageIndex) &&
                 updates.All(update => currentMappings.FirstOrDefault(mapping => Key(mapping) == Key(update)) is { } current &&
@@ -139,12 +207,14 @@ public static class IndexedPartitionSavePreparer
                 // Validate immutable identities and mapping claims above, then preserve the current version.
                 var unchanged = new DataElement(DataElementType.StorageIndexDataElementData, put.StorageIndex,
                     before.StorageIndexSerial is { } existingSerial ? new(existingSerial.Guid, existingSerial.Value) : SerialNumber.Null)
-                    { Data = proposed.Data!.ToArray() };
+                    { Data = proposed.Data };
                 var known = existing.Values.Select(element => element.Serial).Concat(currentMappings.Select(mapping => new SerialId(mapping.Serial.Guid,mapping.Serial.Value)))
                     .Append(new(unchanged.SerialNumber.Guid,unchanged.SerialNumber.Value)).Where(serial => serial.Guid != Guid.Empty)
                     .Distinct().Select(serial => new GraphSerialRange(serial.Guid,serial.Value,serial.Value)).ToImmutableArray();
                 return new(Response(operation.RequestId,before,put,unchanged,[],[],known,before.Knowledge));
             }
+            incoming = admitted;
+            var loader = new Loader(scope, source, content, limits, incoming, knownDescriptors);
             var proposedWithSerial = incoming[IndexedDocumentGraph.Capture(put.StorageIndex)];
             // Request envelope identities belong to retry receipts. Every accepted map has a server-owned logical token.
             var selected = new DataElement(DataElementType.StorageIndexDataElementData, new(1, Guid.NewGuid()),
@@ -279,7 +349,7 @@ public static class IndexedPartitionSavePreparer
                 .Select(serial => new GraphSerialRange(serial.Guid, serial.Value, serial.Value))
                 .Concat(updates.Where(mapping => !mapping.Serial.IsNull).Select(mapping => new GraphSerialRange(mapping.Serial.Guid, mapping.Serial.Value, mapping.Serial.Value)))
                 .Append(new(selected.SerialNumber.Guid, selected.SerialNumber.Value, selected.SerialNumber.Value)));
-            var response = Response(operation.RequestId, before, put, selected, admitted, addedIds, ranges, knowledge);
+            var response = Response(operation.RequestId, before, put, selected, admitted.Values, addedIds, ranges, knowledge);
             if (canAppend is not null && !canAppend(response.DataElementPackage))
                 return Reject(operation.RequestId, CellErrorCode.RequestNotSupported, "The save response exceeds the combined response budget.");
             var responseBytes = response.ToByteArray();
@@ -308,7 +378,7 @@ public static class IndexedPartitionSavePreparer
                 StorageLimits.Check("pending external revisions", head.Counters.PendingDeliveries + 1L, limits.MaxPendingExternalRevisions);
                 StorageLimits.Check("pending external bytes", checked(head.Counters.PendingDeliveryBytes + packageDescriptor!.Length), limits.MaxPendingExternalBytes);
             }
-            // These arrays are owned by this preparation. Validate the candidate before staging,
+            // These arrays are owned by this request. Validate the candidate before staging,
             // then let the content writer bound each physical transaction independently of publication.
             var newElements = incoming.Where(pair => pair.Value.DataElementType != DataElementType.StorageIndexDataElementData &&
                 !existing.ContainsKey(pair.Key)).ToArray();
@@ -410,7 +480,7 @@ public static class IndexedPartitionSavePreparer
             var id = IndexedDocumentGraph.Capture(element.DataElementExtendedGuid);
             if (result.TryGetValue(id, out var old))
             {
-                if (old.DataElementType != element.DataElementType || !old.SerialNumber.Equals(element.SerialNumber) || !old.Data!.SequenceEqual(element.Data))
+                if (old.DataElementType != element.DataElementType || !old.SerialNumber.Equals(element.SerialNumber) || !old.Data.AsSpan().SequenceEqual(element.Data))
                     throw new InvalidDataException("Conflicting duplicate graph elements.");
                 continue;
             }
@@ -633,8 +703,15 @@ public static class IndexedPartitionSavePreparer
         DataElement selected, IEnumerable<DataElement> admitted, IEnumerable<ExtendedId> added,
         ImmutableArray<GraphSerialRange> ranges, ulong knowledge)
     {
-        var applied = new PutChangesResponse { AppliedStorageIndexID = (put.AdditionalFlagsBits & 1) != 0
-            ? selected.DataElementExtendedGuid : ExGuid.Null };
+        DataElement? responseIndex = null;
+        if ((put.AdditionalFlagsBits & 1) != 0)
+        {
+            // Keep the owned snapshot private when returning a mutable response package.
+            responseIndex = new(selected.DataElementType,
+                new(selected.DataElementExtendedGuid.Value, selected.DataElementExtendedGuid.Guid),
+                new(selected.SerialNumber.Guid, selected.SerialNumber.Value)) { Data = selected.Data!.ToArray() };
+        }
+        var applied = new PutChangesResponse { AppliedStorageIndexID = responseIndex?.DataElementExtendedGuid ?? ExGuid.Null };
         applied.DataElementAdded.AddRange(added.Select(IndexedDocumentGraph.Restore));
         var knowledgeBytes = BinaryKnowledgeBuilder.FromRanges(ranges.Select(range => (range.Namespace, range.First, range.Last)),
             IndexedDocumentGraph.Restore(partition.Identity.CellShort), 0);
@@ -644,10 +721,10 @@ public static class IndexedPartitionSavePreparer
                 Data = new PutChangesSubResponseData { PutChangesResponse = applied,
                     SerialNumberReassignAllBytes = PutChangesSerialReassignments.Serialize(admitted), KnowledgeBytes = knowledgeBytes } } },
         };
-        if ((put.AdditionalFlagsBits & 1) != 0)
+        if (responseIndex is not null)
         {
             response.DataElementPackage = new();
-            response.DataElementPackage.DataElements.Add(selected);
+            response.DataElementPackage.DataElements.Add(responseIndex);
         }
         return response;
     }
@@ -667,7 +744,7 @@ public static class IndexedPartitionSavePreparer
     private sealed class MissingReferencedElementException() : Exception("Missing referenced immutable graph element.");
 
     private sealed class Loader(IndexedGraphScope scope, IIndexedSaveSource source, IContentStore content,
-        StorageLimits limits, Dictionary<ExtendedId, DataElement> incoming, IEnumerable<GraphElementState> known)
+        StorageLimits limits, IReadOnlyDictionary<ExtendedId, DataElement> incoming, IEnumerable<GraphElementState> known)
     {
         private readonly Dictionary<ExtendedId, GraphElementState> descriptors = known.ToDictionary(element => element.Id);
         private readonly Dictionary<ExtendedId, DataElement> loaded = [];

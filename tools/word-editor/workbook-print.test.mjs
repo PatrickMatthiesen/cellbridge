@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'workbook-client.js', 'workbook-charts.js', 'editor-session.js', 'workbook.js',
@@ -14,7 +14,7 @@ async function open(t, cells, options = {}) {
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', '/api/workbooks/' + id), {
         runScripts: 'outside-only', pretendToBeVisual: true, url: 'https://cellbridge.test/workbook/' + id,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, KeyboardEvent, Event } = window;
     const get = id => document.getElementById(id);
     const grid = get('grid');
@@ -56,11 +56,11 @@ test('preview and native printing use visible workbook data even at the opposite
         charts: [{ start: { row: 3, column: 0, x: 0, y: 0 }, end: { row: 14, column: 6, x: 0, y: 0 },
             kind: 'line', title: 'Sales', labels: ['East'], series: [{ name: 'Sales', values: [5] }] }],
     });
-    assert.equal(get('cell-DX10000'), null);
+    assertNoNode(get('cell-DX10000'));
     get('print').click();
     const pages = get('print-pages');
     assert.ok(grid.closest('[inert]'));
-    assert.equal(get('print-back').closest('[inert]'), null);
+    assertNoNode(get('print-back').closest('[inert]'));
     assert.equal(pages.childElementCount, 2);
     assert.deepEqual([...pages.querySelectorAll('.cell')].map(cell => cell.textContent), ['Report', '25%']);
     assert.ok(pages.querySelector('.workbook-chart svg'));
@@ -76,12 +76,12 @@ test('preview and native printing use visible workbook data even at the opposite
     get('print-confirm').click();
     assert.equal(printed, 'Report');
     assert.ok(press(get('print-confirm'), 'Escape'));
-    assert.equal(get('print-preview'), null);
-    assert.equal(grid.closest('[inert]'), null);
-    assert.equal(window.document.activeElement, grid);
+    assertNoNode(get('print-preview'));
+    assertNoNode(grid.closest('[inert]'));
+    assertSameNode(window.document.activeElement, grid);
     window.print();
     assert.match(printed, /25%/);
-    assert.equal(get('print-preview'), null);
+    assertNoNode(get('print-preview'));
 });
 
 test('keyboard preview retains unsaved edits, selection and scroll, and direct print leaves the draft intact', async t => {
@@ -107,6 +107,20 @@ test('keyboard preview retains unsaved edits, selection and scroll, and direct p
     assert.equal(get('undo').disabled, false);
 });
 
+test('Print selection starts the regular preview with just the highlighted range', async t => {
+    const { get, grid, press, input } = await open(t, [cell('A1', 'Outside'), cell('B2', 'Inside'), cell('B3', 'Also inside')]);
+    input('address', 'B2:B3');
+    press(get('address'), 'Enter');
+    get('print-selection').click();
+    assert.equal(get('print-scope').value, 'selection');
+    assert.equal(get('print-pages').textContent, 'InsideAlso inside');
+    get('print-back').click();
+    assertSameNode(grid.ownerDocument.activeElement, grid);
+    assert.equal(get('address').value, 'B2:B3');
+    get('print').click();
+    assert.equal(get('print-pages').textContent, 'OutsideInsideAlso inside');
+});
+
 test('printing respects a personal filter and a disabled print command', async t => {
     const { get, press, input, grid } = await open(t, [cell('A1', 'City'), cell('A2', 'London'), cell('A3', 'Paris')]);
     get('address').focus();
@@ -120,7 +134,7 @@ test('printing respects a personal filter and a disabled print command', async t
     get('print-back').click();
     get('print').disabled = true;
     press(grid, 'p', { ctrlKey: true });
-    assert.equal(get('print-preview'), null);
+    assertNoNode(get('print-preview'));
 });
 
 test('a pending calculation refreshes the preview without submitting another request', async t => {
@@ -221,5 +235,5 @@ test('print layout allows text across empty columns and grows wrapped rows befor
     assert.equal(parseFloat(after.style.top) - parseFloat(description.style.top), 80);
     get('print-back').click();
     assert.equal(get('cell-A2').style.height, original);
-    assert.equal(window.document.activeElement, grid);
+    assertSameNode(window.document.activeElement, grid);
 });

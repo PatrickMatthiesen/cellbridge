@@ -52,11 +52,12 @@ internal static class BrowserCoauthor
         {
             AccessLimit = new(expected.ResourceId, SaveAccess) { LifecycleGeneration = expected.LifecycleGeneration },
         };
-        var (clientId, gate) = Participants.GetValue(host, static _ => new()).Get(expected, subject);
+        var participants = Participants.GetValue(host, static _ => new());
+        var clientId = participants.GetClientId(expected, subject);
         var transport = new CommitTransport(host, boundActor, expected, origin, pathBase, clock, expiresAt);
         try
         {
-            await gate.WaitAsync(deadline.Token);
+            using var admission = await participants.EnterCommitAsync(expected.ResourceId, deadline.Token);
             try
             {
                 transport.CheckExpiry();
@@ -82,17 +83,13 @@ internal static class BrowserCoauthor
                         MaxGraphBytes = 128L * 1024 * 1024,
                         HostManagedCommit = (clientId, expected),
                     }, deadline.Token);
-                var snapshot = session.GetSnapshot();
                 var storageIndex = expected.Root.StorageIndex;
-                if (snapshot.Revision != new ExGuid(storageIndex.Value, storageIndex.Guid).ToString() ||
-                    snapshot.Package.LongLength != expected.Length || Hash(snapshot.Package) != expected.Sha256)
-                    throw Failure(HttpStatusCode.Conflict);
-
+                var expectedRevision = new ExGuid(storageIndex.Value, storageIndex.Guid).ToString();
                 var digest = Hash(updated.Span);
                 CellBridgeCommitResult? result = null;
                 try
                 {
-                    result = await session.TryCommitAsync(snapshot.Revision, updated, deadline.Token);
+                    result = await session.TryCommitAsync(expectedRevision, updated, deadline.Token);
                 }
                 catch (Exception error) when (transport.Accepted is not null && IsOperationalFailure(error))
                 {
@@ -111,12 +108,8 @@ internal static class BrowserCoauthor
             }
             finally
             {
-                try
-                {
-                    if (transport.LeaseAttempted)
-                        await ReleaseAsync(context, host, expected, subject, clientId);
-                }
-                finally { gate.Release(); }
+                if (transport.LeaseAttempted)
+                    await ReleaseAsync(context, host, expected, subject, clientId);
             }
         }
         catch (OperationCanceledException) when (!transport.UploadAttempted && cancellationToken.IsCancellationRequested)
@@ -205,12 +198,15 @@ internal static class BrowserCoauthor
             _ => "Browser coauthoring is unavailable.",
         }, inner, status);
 
-    private sealed class HostParticipants
+    internal sealed class HostParticipants
     {
+        private const int MaxConcurrentCommits = 32;
         private readonly byte[] _key = RandomNumberGenerator.GetBytes(32);
-        private readonly SemaphoreSlim[] _gates = Enumerable.Range(0, 32).Select(_ => new SemaphoreSlim(1)).ToArray();
+        private readonly Lock _documentsLock = new();
+        private readonly Dictionary<Guid, DocumentGate> _documents = new();
+        private readonly SemaphoreSlim _commitSlots = new(MaxConcurrentCommits, MaxConcurrentCommits);
 
-        internal (Guid ClientId, SemaphoreSlim Gate) Get(DocumentPackage package, string subject)
+        internal Guid GetClientId(DocumentPackage package, string subject)
         {
             var subjectBytes = MemoryMarshal.AsBytes(subject.AsSpan());
             var identity = new byte[24 + subjectBytes.Length];
@@ -220,9 +216,77 @@ internal static class BrowserCoauthor
             Span<byte> digest = stackalloc byte[32];
             HMACSHA256.HashData(_key, identity, digest);
             digest[8] = (byte)((digest[8] & 0x3f) | 0x80);
-            // Serialize browser saves and lease cleanup on the same document.
-            var gate = _gates[(uint)package.ResourceId.GetHashCode() % _gates.Length];
-            return (new Guid(digest[..16]), gate);
+            return new Guid(digest[..16]);
+        }
+
+        internal int TrackedDocumentCount
+        {
+            get { lock (_documentsLock) return _documents.Count; }
+        }
+
+        internal async ValueTask<IDisposable> EnterCommitAsync(Guid resourceId, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            DocumentGate? gate;
+            lock (_documentsLock)
+            {
+                if (!_documents.TryGetValue(resourceId, out gate))
+                {
+                    gate = new(resourceId);
+                    _documents.Add(resourceId, gate);
+                }
+                // Count waiters before they begin waiting so the gate survives handoff.
+                gate.Users++;
+            }
+
+            var enteredDocument = false;
+            try
+            {
+                // Queue on the document before taking a host slot. Both cover lease cleanup.
+                await gate.Semaphore.WaitAsync(cancellationToken);
+                enteredDocument = true;
+                var admission = new CommitAdmission(this, gate);
+                await _commitSlots.WaitAsync(cancellationToken);
+                return admission;
+            }
+            catch
+            {
+                if (enteredDocument) gate.Semaphore.Release();
+                ReleaseReference(gate);
+                throw;
+            }
+        }
+
+        private void ReleaseReference(DocumentGate gate)
+        {
+            lock (_documentsLock)
+            {
+                if (--gate.Users == 0)
+                {
+                    _documents.Remove(gate.ResourceId);
+                    gate.Semaphore.Dispose();
+                }
+            }
+        }
+
+        private sealed class DocumentGate(Guid resourceId)
+        {
+            internal Guid ResourceId { get; } = resourceId;
+            internal SemaphoreSlim Semaphore { get; } = new(1, 1);
+            internal int Users { get; set; }
+        }
+
+        private sealed class CommitAdmission(HostParticipants owner, DocumentGate gate) : IDisposable
+        {
+            private HostParticipants? _owner = owner;
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _owner, null) is not { } participants) return;
+                participants._commitSlots.Release();
+                gate.Semaphore.Release();
+                participants.ReleaseReference(gate);
+            }
         }
     }
 
@@ -251,7 +315,7 @@ internal static class BrowserCoauthor
                 operation.SubRequestDataAttributes.GetValueOrDefault("SchemaLockRequestType") == "GetLock")
                 LeaseAttempted = true;
 
-            if (request.ExpectedPackage is null)
+            if (operation.IsCellUpload != true)
                 return await host.ExecuteAsync(request, actor, origin, pathBase, cancellationToken);
 
             if (UploadAttempted) throw Failure(HttpStatusCode.ServiceUnavailable, outcomeUnknown: true);

@@ -2,7 +2,6 @@ import { drafts, editing, inlineDraft, writeBlocked } from './access.js';
 import { cellEdit, controls, linkDialog, paragraphDialog } from './controls.js';
 import { blockText } from './document/blocks.js';
 import { updateFindControls } from './document/search.js';
-import { makeDocument } from './document/serialization.js';
 import { model } from './document/sources.js';
 import { mountEditor } from './editor.js';
 import { updateObjectRecovery } from './objects/controls.js';
@@ -15,9 +14,10 @@ import { suggestedBlocks, suggestionLabel } from './review/suggestions.js';
 import { request } from './save/api.js';
 import { updateHistoryButtons } from './save/history.js';
 import { setStatus, showNotice } from './save/notice.js';
-import { installPeerRevision, useRevision } from './save/revision.js';
+import { installPeerRevision, rebuildSavedBaseline, useRevision } from './save/revision.js';
 import { updateSaveStatus } from './save/status.js';
 import { session, sync, view } from './session.js';
+import { updateAuthoringToolbar } from './tables/selection.js';
 import { updateToolbar } from './toolbar/toolbar.js';
 
 let loading = false;
@@ -31,7 +31,7 @@ export async function load() {
     try {
         const data = await request();
         useRevision(data);
-        model.baseline = makeDocument(data.paragraphs, model);
+        rebuildSavedBaseline(data.paragraphs);
         controls.workspace.hidden = false;
         if (model.reviewsBySource.size && !window.matchMedia('(max-width: 970px), (max-height: 420px)').matches) showPanel(true);
         updateReviewControls();
@@ -45,16 +45,24 @@ export async function load() {
         if (data.presenceScope) {
             session.collaborate({
                 presence: wordPresence,
-                snapshot: () => model.revision,
+                snapshot: () => sync.writeAccessUnconfirmed ? { ...model.revision, canWrite: false } : model.revision,
                 busy: () => Boolean(drafts.review || drafts.comment || drafts.object || sync.saving || editing.reviewing || sync.reconciling || writeBlocked() ||
                     view.composing || view.dragging || (editing.canEdit && view.state.storedMarks) ||
-                    paragraphDialog.open || linkDialog.open ||
+                    paragraphDialog.open || linkDialog.open || document.activeElement?.closest('.word-measures') ||
                     controls.tools.querySelector(':is([role="combobox"], #word-style-expand)[aria-expanded="true"]')),
                 load: signal => request({ signal }),
-                install: installPeerRevision,
+                install(data) {
+                    sync.writeAccessUnconfirmed = false;
+                    sync.peerRefreshPending = false;
+                    installPeerRevision(data);
+                },
                 onPeerChange(pending) {
-                    sync.peerRefreshPending = pending;
+                    if (sync.peerRefreshPending !== pending) {
+                        sync.peerRefreshPending = pending;
+                        updateAuthoringToolbar();
+                    }
                     updateHistoryButtons();
+                    session.resumeAutomatic();
                 },
             });
         }
@@ -69,6 +77,7 @@ export async function load() {
 }
 
 export function bindSaveControls() {
+    for (const dialog of [linkDialog, paragraphDialog]) dialog.addEventListener('close', session.resumeAutomatic);
     document.addEventListener('editorsaveavailabilitychange', () => {
         if (!view) return;
         updateSaveStatus();

@@ -134,6 +134,13 @@ export function backgroundGradient(gradient) {
     return `linear-gradient(${angle}deg in srgb, ${stops.join(', ')})`;
 }
 
+export function drawingSize({ width, height, drawing }) {
+    // At an axis crossing a nonzero extent can round to zero CSS pixels.
+    // Give the SVG a viewport while keeping the exact line endpoints.
+    return drawing.geometry === 'line' ? { width: Math.max(1, width), height: Math.max(1, height) } :
+        { width: width || 1, height: height || 1 };
+}
+
 export function renderDrawing(shape, interactive = false) {
     const drawing = shape.drawing;
     if (!drawing) return;
@@ -141,8 +148,9 @@ export function renderDrawing(shape, interactive = false) {
     const lineHit = interactive && drawing.geometry === 'line';
     if (!drawing.fill && !drawing.gradient && !drawing.stroke && !lineHit) return;
     if (drawing.geometry === 'custom' && !drawing.paths?.length) return;
-    const width = shape.width || 1, height = shape.height || 1;
+    const { width, height } = drawingSize(shape);
     const svg = svgElement('svg', { class: 'shape-drawing', viewBox: `0 0 ${width} ${height}`, 'aria-hidden': 'true' });
+    if (drawing.geometry === 'line') svg.setAttribute('preserveAspectRatio', 'none');
     svg.style.width = slidePoints(width);
     svg.style.height = slidePoints(height);
     const fill = drawing.gradient ? gradientFill(svg, drawing.gradient, width, height) : drawing.fill ?? 'none';
@@ -216,6 +224,13 @@ export function layoutFrame(shape) {
     }
     if (!shape.groupMatrix)
         selection.frame.style.transform = shape.drawing?.rotation ? `rotate(${shape.drawing.rotation}deg)` : '';
+    for (const handle of selection.frame.querySelectorAll('[data-handle="line-start"], [data-handle="line-end"]')) {
+        const end = handle.dataset.handle === 'line-end';
+        const flipX = !shape.groupMatrix && shape.drawing.flipHorizontal === true;
+        const flipY = !shape.groupMatrix && shape.drawing.flipVertical === true;
+        Object.assign(handle.style, { left: end !== flipX ? '100%' : '0%',
+            top: end !== flipY ? '100%' : '0%' });
+    }
     const clearance = {
         n: shape.y, s: model.deck.height - shape.y - shape.height,
         w: shape.x, e: model.deck.width - shape.x - shape.width,

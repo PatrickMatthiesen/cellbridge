@@ -38,6 +38,21 @@ public sealed class RawOfficeZipTests
     }
 
     [Fact]
+    public void OwnedCandidateSharesBytesForOneProjectionAndCommitButRequiresValidation()
+    {
+        var archive = CreateCompressedArchive(1);
+        using var candidate = BrowserPackageInput.CreateOwnedStream(archive);
+        var input = ReadEditorInput(candidate, projectSavedPackage: true);
+        Assert.False(input.VerifiedProjection);
+        Assert.Same(archive, input.Bytes);
+        Assert.Equal(candidate.Length, candidate.Position);
+        Assert.True(MemoryMarshal.TryGetArray(BrowserPackageInput.GetCommitBytes(candidate), out var committed));
+        Assert.Same(input.Bytes, committed.Array);
+        candidate.Position = 0;
+        Assert.NotSame(input.Bytes, ReadEditorInput(candidate, projectSavedPackage: true).Bytes);
+    }
+
+    [Fact]
     public void VerifiedProjectionCanOnlyUseTheWholeEditorStreamOnce()
     {
         var bytes = CreateCompressedArchive(1);

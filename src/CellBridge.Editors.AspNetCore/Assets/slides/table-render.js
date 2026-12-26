@@ -88,8 +88,8 @@ export function createTableRenderer({ cellEditor, objectEditor, tables }) {
                 td.dataset.row = row;
                 td.dataset.column = cell.column;
                 td.setAttribute('aria-label', `Row ${row + 1}, column ${cell.column + 1}${cell.text ? ', ' + cell.text : ''}`);
-                td.setAttribute('aria-keyshortcuts', 'Enter F2');
-                td.title = 'Double-click or press Enter or F2 to edit. Type to replace.';
+                td.setAttribute('aria-keyshortcuts', 'Enter F2 Shift+ArrowLeft Shift+ArrowRight Shift+ArrowUp Shift+ArrowDown Control+a Meta+a Control+c Meta+c Escape');
+                td.title = 'Drag or Shift-click to select cells. Double-click or press Enter or F2 to edit.';
                 td.addEventListener('focus', event => {
                     // A fast blur save may replace the canvas before the pointer's click.
                     if (drafts.cell?.saving && event.relatedTarget === drafts.cell.field) {
@@ -104,9 +104,8 @@ export function createTableRenderer({ cellEditor, objectEditor, tables }) {
                         objectEditor.toggleObject(shape);
                         return;
                     }
-                    objectEditor.selectObject(shape);
-                    tables.selectCell(row, cell.column, event.shiftKey);
-                    td.focus({ preventScroll: true });
+                    if (event.shiftKey) document.getSelection()?.removeAllRanges();
+                    focusCell(td, event.shiftKey);
                 });
                 td.addEventListener('dblclick', event => {
                     if (event.target === drafts.cell?.field || saveState.authoring || objectSelectionModifier(event, shape) ||
@@ -117,7 +116,72 @@ export function createTableRenderer({ cellEditor, objectEditor, tables }) {
                 });
             }
         }
+        if (interactive) bindCellRangePointer(table, shape);
         return table;
+
+        function focusCell(td, extend) {
+            objectEditor.selectObject(shape);
+            tables.selectCell(Number(td.dataset.row), Number(td.dataset.column), extend);
+            td.focus({ preventScroll: true });
+        }
+
+        function bindCellRangePointer(table, shape) {
+            let suppressClick = false;
+            table.addEventListener('pointerdown', event => {
+                if (!event.isPrimary || event.button !== 0) return;
+                suppressClick = false;
+                const start = event.target.closest('td[data-row]');
+                if (!start || event.target === drafts.cell?.field || objectSelectionModifier(event, shape)) return;
+                event.stopPropagation();
+                if (saveState.authoring || drafts.cell?.composing) return;
+                // Leave pointerdown's default behavior in place for a double-click on a word.
+                const listeners = new AbortController();
+                const { signal } = listeners;
+                let last = start;
+                let dragging = false;
+                window.addEventListener('pointermove', move, { signal });
+                window.addEventListener('pointerup', end, { signal });
+                window.addEventListener('pointercancel', end, { signal });
+                window.addEventListener('blur', finish, { signal });
+                window.addEventListener('keydown', key => {
+                    if (key.key === 'Escape') finish();
+                }, { signal, capture: true });
+
+                function move(pointer) {
+                    if (pointer.pointerId !== event.pointerId) return;
+                    if (!table.isConnected || saveState.authoring) return finish();
+                    const td = document.elementFromPoint(pointer.clientX, pointer.clientY)?.closest('td[data-row]');
+                    if (!td || td.closest('table') !== table || td === last) return;
+                    if (!dragging) {
+                        dragging = suppressClick = true;
+                        table.toggleAttribute('data-range-dragging', true);
+                        focusCell(start, event.shiftKey);
+                        if (!table.isConnected || saveState.authoring) return finish();
+                    }
+                    last = td;
+                    document.getSelection()?.removeAllRanges();
+                    focusCell(td, true);
+                }
+
+                function end(pointer) {
+                    if (pointer.pointerId !== event.pointerId) return;
+                    if (pointer.type === 'pointerup') move(pointer);
+                    finish();
+                }
+
+                function finish() {
+                    listeners.abort();
+                    table.removeAttribute('data-range-dragging');
+                    if (dragging) document.getSelection()?.removeAllRanges();
+                }
+            });
+            table.addEventListener('click', event => {
+                if (!suppressClick || !event.detail) return;
+                suppressClick = false;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            }, true);
+        }
     }
 
     return { renderTable };

@@ -1,5 +1,5 @@
 import { drafts, editing, writeBlocked } from '../access.js';
-import { authoring, objectMenuId, tableActions } from '../controls.js';
+import { authoring, objectMenuId, objects, tableActions } from '../controls.js';
 import { referenceTitles } from '../document/preview.js';
 import { model } from '../document/sources.js';
 import { view } from '../session.js';
@@ -10,9 +10,10 @@ import {
     authoringCell, canResizeCell, selectedTableCell, selectTableCell, tableCellTarget,
 } from '../tables/selection.js';
 import { openReference } from './contents.js';
+import { canRemovePicture } from './controls.js';
 import { openObjectEdit } from './editor.js';
 import { openAuthoring } from './insert.js';
-import { sameObjectLayout } from './target.js';
+import { objectProjection, sameObjectLayout } from './target.js';
 
 export function openObjectMenu(node, event) {
     const menu = window.CellBridgeMenu;
@@ -26,7 +27,7 @@ export function openObjectMenu(node, event) {
     if (context) menu.open({ ...context, event, id: objectMenuId });
 }
 
-export function objectCommands(node, element, forPalette = false) {
+export function objectCommands(node, element, forRibbon = false) {
     const reference = element.closest('[data-word-reference]');
     if (reference) {
         const kind = reference.dataset.wordReference;
@@ -66,6 +67,29 @@ export function objectCommands(node, element, forPalette = false) {
             authoring.file.focus();
             authoring.file.click();
         }) });
+        if (forRibbon) {
+            const tableParagraph = picture.hasAttribute('data-table-paragraph') ? Number(picture.dataset.tableParagraph) : undefined;
+            const image = objectProjection(layout, 'picture', tableParagraph);
+            if (!image) return;
+            const property = (id, field, enabled = true) => items.push({
+                id: 'word-' + id, disabled: !enabled, submenu: true,
+                run: run(() => {
+                    if (!enabled) return;
+                    openObjectEdit(node, picture);
+                    if (drafts.object?.trigger !== picture) return;
+                    if (field === objects.remove) field.click();
+                    else {
+                        field.focus();
+                        field.select?.();
+                    }
+                }),
+            });
+            property('picture-resize-command', objects.width);
+            property('picture-alt-command', objects.alt);
+            property('picture-name', objects.name, image.canEditName === true);
+            property('picture-align', objects.alignment, image.canEditAlignment === true);
+            property('remove-picture', objects.remove, canRemovePicture({ kind: 'picture', picture: image, tableParagraph }));
+        }
     } else {
         if (text) items.push({ id: 'word-edit-cell', label: 'Edit cell text', aliases: 'table', run: run(() => openObjectEdit(node, text)) });
         if (text && cell) items.push(null);
@@ -74,7 +98,7 @@ export function objectCommands(node, element, forPalette = false) {
                 if (selectedTableCell?.cell === cell) openAuthoring('layout', cell, action);
             };
             const unavailable = unavailableTableActions(tableCellTarget(node, cell));
-            const actions = forPalette ? tableActions.keys() : tableStructureActions;
+            const actions = forRibbon ? tableActions.keys() : tableStructureActions;
             for (const action of actions) {
                 const label = tableActionLabel(action);
                 const aliases = label.replace('Insert', 'Add').replace('Delete', 'Remove').replace('fill', 'shading background') +
@@ -91,7 +115,7 @@ export function objectCommands(node, element, forPalette = false) {
                     run: run(() => resizeTable(node, cell, column)),
                 });
             }
-            if (!forPalette) items.push(null, { label: 'Table layout', run: run(() => showLayout()) });
+            if (!forRibbon) items.push(null, { label: 'Table layout', run: run(() => showLayout()) });
         }
         if (node.attrs.layout?.table) {
             const name = element.closest('table table') ? 'outer table' : 'table';

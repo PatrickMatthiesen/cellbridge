@@ -1,11 +1,12 @@
 import { tableLayouts } from '../../word-tables.js';
 import { cellWritable, drafts, editing, objectEditsAvailable, writeBlocked } from '../access.js';
-import { authoring, noteEdit, pageSetup, references } from '../controls.js';
+import { authoring, noteEdit, pageOptions, pageSetup, references } from '../controls.js';
 import { model } from '../document/sources.js';
 import { canInsertNote } from '../objects/note-model.js';
 import { pageSetupAvailable } from '../objects/page-fields.js';
 import { sameObjectLayout } from '../objects/target.js';
 import { view } from '../session.js';
+import { updateObjectCommands } from '../toolbar/context.js';
 
 export let selectedTableCell;
 
@@ -53,6 +54,10 @@ export function updateAuthoringToolbar() {
     references.options.disabled = references.button.disabled = !enabled || !objectEditsAvailable();
     noteEdit.button.disabled = !enabled || !canInsertNote();
     pageSetup.button.disabled = !enabled || !pageSetupAvailable();
+    for (const command of pageSetup.commands) {
+        const field = command.dataset.pageField;
+        command.disabled = pageSetup.button.disabled || field in pageOptions && model.revision.layout?.page?.[field] == null;
+    }
     authoring.insertTable.disabled = authoring.insertPicture.disabled = !enabled;
     const hasCell = Boolean(selectedTableCell && view.dom.contains(selectedTableCell.cell) &&
         sameObjectLayout(selectedTableCell.layout, model.sourceByKey.get(selectedTableCell.key)));
@@ -60,6 +65,7 @@ export function updateAuthoringToolbar() {
     const canSwitch = editingCell && cellWritable(drafts.object);
     authoring.layout.disabled = !hasCell || !(enabled || canSwitch);
     authoring.cellLayout.hidden = !hasCell || !enabled;
+    updateObjectCommands();
 }
 
 export function canAppendRow(pending) {

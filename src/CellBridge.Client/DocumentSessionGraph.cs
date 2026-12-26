@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using CellBridge.FssHttpB;
+using FileObject = CellBridge.FssHttpB.FileObjectGroupSerializer.FileObject;
 
 namespace CellBridge.Client;
 
@@ -23,7 +24,7 @@ internal sealed class DocumentSessionGraph
     internal long Size { get; }
 
     internal PartitionGraphSnapshot ReadFile() =>
-        PartitionGraphSnapshot.Create(_elements.Values, Index.DataElementExtendedGuid);
+        PartitionGraphSnapshot.FromOwnedElements(_elements, Index.DataElementExtendedGuid);
 
     internal sealed class QueryPages(DocumentSessionGraph? current, long maxBytes)
     {
@@ -102,23 +103,26 @@ internal sealed class DocumentSessionGraph
         var elements = new DataElementPackage();
         var groups = new HashSet<ExGuid>();
         var leaves = new List<ExGuid>();
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> digest = stackalloc byte[32];
         foreach (var chunk in ChunkPackage(package))
         {
             // The group identity includes a format domain so it identifies the framed
             // objects as well as the bytes they represent.
-            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             hash.AppendData("CellBridge client chunk v1"u8);
-            hash.AppendData(chunk.Content);
-            var chunkId = new Guid(hash.GetHashAndReset().AsSpan(0, 16));
+            hash.AppendData(chunk.Span);
+            hash.GetHashAndReset(digest);
+            var chunkId = new Guid(digest[..16]);
             var group = new ExGuid(1, chunkId);
             var leaf = new ExGuid(2, chunkId);
-            var bytes = new ExGuid(3, chunkId);
             leaves.Add(leaf);
             if (groups.Add(group) && !_elements.ContainsKey(group))
             {
+                var bytes = new ExGuid(3, chunkId);
+                var signature = SHA1.HashData(chunk.Span);
                 elements.DataElements.Add(BuildGroup(group,
-                    new(leaf, FsshttpdNodeSerializer.SerializeSimpleLeaf(chunk), [bytes]),
-                    new(bytes, chunk.Content, [])));
+                    new(leaf, FsshttpdNodeSerializer.SerializeSimpleLeaf((ulong)chunk.Length, signature), [bytes]),
+                    new(bytes, chunk, [])));
             }
         }
         elements.DataElements.Add(BuildGroup(rootGroup,
@@ -159,20 +163,23 @@ internal sealed class DocumentSessionGraph
         };
     }
 
-    private static IEnumerable<FsshttpdChunk> ChunkPackage(byte[] package)
+    private static IEnumerable<ReadOnlyMemory<byte>> ChunkPackage(ReadOnlyMemory<byte> package)
     {
         // Keep the chunks of each large local ZIP record stable when an earlier
         // record changes size. Pack the small records together.
+        const int chunkSize = FsshttpdChunker.DefaultChunkSize;
         int start = 0;
-        foreach (int end in RawOfficeZip.LargeRecordBoundaries(package, FsshttpdChunker.DefaultChunkSize))
+        foreach (int end in RawOfficeZip.LargeRecordBoundaries(package.Span, chunkSize).Append(package.Length))
         {
-            foreach (var chunk in FsshttpdChunker.Chunk(package.AsSpan(start, end - start)))
-                yield return chunk with { Offset = (ulong)start + chunk.Offset };
-            start = end;
+            while (start < end)
+            {
+                int length = Math.Min(chunkSize, end - start);
+                yield return package.Slice(start, length);
+                start += length;
+            }
         }
-        if (start < package.Length || package.Length == 0)
-            foreach (var chunk in FsshttpdChunker.Chunk(package.AsSpan(start)))
-                yield return chunk with { Offset = (ulong)start + chunk.Offset };
+        if (package.IsEmpty)
+            yield return package;
     }
 
     internal DocumentSessionGraph ApplySave(FsshttpbCellRequest request, FsshttpbResponse response,
@@ -281,41 +288,9 @@ internal sealed class DocumentSessionGraph
         return assigned;
     }
 
-    private static DataElement BuildGroup(ExGuid group, params FileObject[] objects)
-    {
-        var writer = new BinaryWriterEx();
-        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.ObjectGroupDeclarations, 0).Serialize(writer);
-        foreach (var item in objects)
+    private static DataElement BuildGroup(ExGuid group, params FileObject[] objects) =>
+        new(DataElementType.ObjectGroupDataElementData, group, SerialNumber.Null)
         {
-            var body = new BinaryWriterEx();
-            item.Id.Serialize(body);
-            new Compact64bitInt(1).Serialize(body);
-            new Compact64bitInt((ulong)item.Content.Length).Serialize(body);
-            new Compact64bitInt((ulong)item.References.Count).Serialize(body);
-            new Compact64bitInt(0).Serialize(body);
-            WriteObject(writer, StreamObjectTypeHeaderStart.ObjectGroupObjectDeclare, body);
-        }
-        new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.ObjectGroupDeclarations).Serialize(writer);
-        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.ObjectGroupData, 0).Serialize(writer);
-        foreach (var item in objects)
-        {
-            var body = new BinaryWriterEx();
-            new Compact64bitInt((ulong)item.References.Count).Serialize(body);
-            foreach (var reference in item.References)
-                reference.Serialize(body);
-            new Compact64bitInt(0).Serialize(body);
-            new BinaryItem(item.Content).Serialize(body);
-            WriteObject(writer, StreamObjectTypeHeaderStart.ObjectGroupObjectData, body);
-        }
-        new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.ObjectGroupData).Serialize(writer);
-        return new(DataElementType.ObjectGroupDataElementData, group, SerialNumber.Null) { Data = writer.ToArray() };
-    }
-
-    private static void WriteObject(BinaryWriterEx writer, StreamObjectTypeHeaderStart type, BinaryWriterEx body)
-    {
-        new StreamObjectHeaderStart32Bit(type, body.Length).Serialize(writer);
-        writer.WriteBytes(body.ToArray());
-    }
-
-    private sealed record FileObject(ExGuid Id, byte[] Content, IReadOnlyList<ExGuid> References);
+            Data = FileObjectGroupSerializer.Serialize(objects),
+        };
 }

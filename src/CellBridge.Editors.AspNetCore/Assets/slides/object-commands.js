@@ -1,6 +1,7 @@
+import { cellInRange, rangeForCells } from './cell-range.js';
 import { outlineStyleLabel } from './dialogs.js';
 import {
-    addTextButton, alignObjects, canvas, duplicateObjectButton, lineStyleButton, objectActions, objects, rail,
+    addTextButton, alignObjects, byId, canvas, duplicateObjectButton, lineStyleButton, objectActions, objects, rail,
     textToolsButton,
 } from './dom.js';
 import { canOpenSlidePanel, canRenameSection, mayAuthor, objectCommandBlocked } from './guards.js';
@@ -70,7 +71,7 @@ export function createObjectCommands({
         if (canAddShapeText(shape)) add([{ label: 'Add text', icon: addTextButton.querySelector('svg'),
             run: onObject(() => textEditor.beginShapeText(shape)) }]);
         if (shape.canEditTextBox === true) add([{ label: 'Text layout', icon: textToolsButton.querySelector('svg'),
-            run: onObject(() => textToolsButton.click()) }]);
+            run: onObject(() => window.CellBridgeRibbon.commands.get(textToolsButton.id).execute()) }]);
         if (canStyleShape(shape) || canStyleLine(shape) || canEditGradient(shape)) {
             const styles = ['shapeFill', 'shapeOutline'].filter(kind => canPaint(kind, shape))
                 .map(kind => paintMenuItem(kind, onObject, shape));
@@ -156,15 +157,20 @@ export function createObjectCommands({
         const anchor = cell ?? handle ?? box;
         selectObject(shape);
         const row = Number(cell?.dataset.row), column = Number(cell?.dataset.column);
-        if (cell && (row !== selection.cell?.row || column !== selection.cell.column)) tables.selectCell(row, column);
+        const range = rangeForCells();
+        if (cell && !(range && cellInRange(row, column, cell.rowSpan, cell.colSpan, range))) tables.selectCell(row, column);
+        const activeCell = selection.cell;
 
         const onObject = run => (...args) => {
             if (anchor.isConnected && objects.get(shape) === box && selection.shape === shape && mayAuthor() &&
-                (!cell || selection.cell?.row === row && selection.cell.column === column)) run(...args);
+                (!cell || selection.cell === activeCell)) run(...args);
         };
         const items = [];
         if (cell) {
-            items.push({ label: 'Edit cell', run: onObject(() => cellEditor.openCellEditor()) });
+            items.push({ label: 'Edit cell', run: onObject(() => {
+                tables.selectCell(row, column);
+                cellEditor.openCellEditor();
+            }) }, objectClipboard.cellCopyMenuItem(shape, onObject));
             if (canChangeTableLayout(shape)) items.push(null, ...tables.tableMenuItems(onObject(tables.tableAction)));
             if (shape.table.canSeparateObjects) items.push(null, { label: 'Separate objects', run: onObject(tables.separateTableObjects) });
             const copyItems = objectClipboard.objectCopyMenuItems(shape, onObject);
@@ -185,6 +191,15 @@ export function createObjectCommands({
     }
 
     duplicateObjectButton.addEventListener('click', () => objectClipboard.duplicateObject(selection.shape));
+    byId('object-bounds').addEventListener('click', () => {
+        if (mayAuthor() && canEditObjectBounds(selection.shape)) dialogs.openObjectBoundsEditor(selection.shape);
+    });
+    byId('rotate-object').addEventListener('click', () => {
+        if (mayAuthor() && selection.shape && !byId('rotate-object').disabled) gestures.turnObject(selection.shape, 90);
+    });
+    byId('delete-chart').addEventListener('click', () => {
+        if (mayAuthor() && selection.shape?.chart) objectAction('deleteObject');
+    });
 
     canvas.addEventListener('contextmenu', showObjectMenu);
     canvas.addEventListener('keydown', event => {
@@ -198,5 +213,5 @@ export function createObjectCommands({
     });
     bindToolbarMenu(alignObjects, 'slide-align-menu', alignMenuItems);
 
-    return { objectAction, slideContentMenuItems, boundsMenuItem, flipMenuItems, arrangeMenuItems, alignMenuItems };
+    return { objectAction, slideContentMenuItems, flipMenuItems, arrangeMenuItems, alignMenuItems };
 }

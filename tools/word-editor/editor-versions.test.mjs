@@ -4,8 +4,10 @@ import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { transform } from 'esbuild';
 import { JSDOM } from 'jsdom';
+import { assertNoNode, assertSameNode, closeAfterTest } from './test-assets.mjs';
 
 const source = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/editor-versions.js', import.meta.url);
+const icons = await readFile(new URL('editor-icons.js', source), 'utf8');
 const { code } = await transform(await readFile(source, 'utf8'), {
     format: 'iife', globalName: 'versions', define: { 'window.location.assign': 'recordNavigation' }
 });
@@ -24,7 +26,7 @@ function setup(t, replies, { revision = null, beforeOpen = async () => true, loa
     const { window } = new JSDOM('<header class="masthead"><button id="version-history"></button></header>', {
         url: url.href, runScripts: 'outside-only'
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const calls = [];
     const destinations = [];
@@ -37,6 +39,7 @@ function setup(t, replies, { revision = null, beforeOpen = async () => true, loa
         return { ok: true, json: async () => reply };
     };
     const button = document.querySelector('button');
+    window.eval(icons);
     window.eval(code + '\nwindow.bindVersions = versions.bindVersions;');
     window.bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersion });
     const panel = document.getElementById(button.getAttribute('aria-controls'));
@@ -54,11 +57,11 @@ test('the nonmodal panel pages safely, keeps editor shortcuts out and restores f
     assert.equal(calls.length, 0);
     button.click();
     assert.equal(button.getAttribute('aria-expanded'), 'true');
-    assert.equal(document.activeElement, control('Close version history'));
+    assertSameNode(document.activeElement, control('Close version history'));
     await setImmediate();
     assert.equal(panel.querySelector('[aria-current=true] time').dateTime, page.items[0].modifiedUtc);
     assert.match(panel.querySelector('li').textContent, /Current/);
-    assert.equal(panel.querySelector('img'), null);
+    assertNoNode(panel.querySelector('img'));
     assert.equal(panel.querySelector('bdi').textContent, '<img src=x>');
     assert.ok(!control('Restore this version'));
     control('Show older versions').focus();
@@ -67,7 +70,7 @@ test('the nonmodal panel pages safely, keeps editor shortcuts out and restores f
     assert.deepEqual(calls.map(call => call.target), [apiUrl + '/versions?offset=0', apiUrl + '/versions?offset=2']);
     assert.ok(calls.every(call => call.credentials === 'same-origin' && call.redirect === 'error'));
     assert.equal(panel.querySelectorAll('li').length, 3);
-    assert.equal(document.activeElement, panel.querySelector('li:last-child button'));
+    assertSameNode(document.activeElement, panel.querySelector('li:last-child button'));
     assert.ok(!control('Show older versions'));
     let leaked = false;
     document.addEventListener('keydown', () => { leaked = true; });
@@ -76,7 +79,7 @@ test('the nonmodal panel pages safely, keeps editor shortcuts out and restores f
     }
     assert.ok(!leaked && panel.hidden);
     assert.equal(button.getAttribute('aria-expanded'), 'false');
-    assert.equal(document.activeElement, button);
+    assertSameNode(document.activeElement, button);
 });
 
 test('closing history discards late list responses and cancels pending navigation', async t => {

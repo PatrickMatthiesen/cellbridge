@@ -179,6 +179,21 @@ absence again. Keys outside that set still require a provider lookup.
 partition and catalog snapshot. QueryChanges uses those mappings instead of
 opening another coherent read. The provider reuses the already selected current
 sequence; historical selections still resolve the matching mapping intervals.
+
+For a cell query, PostgreSQL and SQL Server batch the groups declared by the
+selected revision when it declares more than one, up to 256 groups per batch.
+The closure walk reads groups inherited from ancestors or reached through
+other cells individually as needed. Each page still loads the visible element
+catalog and index mappings. Partial responses need to detect ambiguous serial
+numbers across the catalog.
+
+A browser save first queries the current file cell. The temporary session
+checks the package length and digest from the ordered chunks. It skips the
+metadata and editor list queries used by a regular client session. Inherited
+and BLOB-backed files can need a second, unscoped query because general graph
+resolution validates every mapping in the index. Undo and Redo open the target
+revision and use the same commit checks on the current revision.
+
 These changes preserve fresh authorization reads, document-scoped staging,
 payload hash checks and the final locked publication fence. They do not make
 complete saves proportional only to changed bytes or remove history-dependent
@@ -259,55 +274,54 @@ height based on its total indexed rows; include collection size when comparing
 growth across documents. Arbitrary knowledge normalization adds `O(q log q)`
 sorting work as well as reading `K` bytes.
 
-Complete-state decoding alone costs `Omega(S)` time and materializes its metadata.
-Thus current scalar SOAP controls inherit `Omega(S)` before their small result,
-queries add catalog/knowledge/selected-payload work, and saves add materialization
-and publication. Complete-state writes also serialize `S`, even for a small lease
-change. Shared memberships reduce normal append-history work toward `O(G+H)`;
-arbitrary membership arrangements retain more expensive validation paths. These
-are source-based growth statements, not fitted latency estimates or proof that
-every provider/policy takes the same path.
+The original repository decoded complete document state, which cost at least
+`Omega(S)` per read. The current repository separates authorization metadata,
+coordination, graph catalogs and revision records. SOAP resolves a resource or
+path to its current head and checks permission again when admitting operations.
+These reads can repeat, especially with an external policy. They do not decode
+revision history. When a control must expire participants, it uses the provider
+clock and commits any resulting changes against the admitted document version.
+An individual batch can also contain expensive file operations.
 
 | Operations | Time / working memory / persistent storage | Current cost driver | Desired per-operation work and space |
 | --- | --- | --- | --- |
-| A1 metadata/discovery | T2 / M3 / W3 | Selective metadata reads exist; full-state policy fallback remains. | Metadata lookup `O(log N)` plus output; bounded metadata buffers. Discovery should not inspect a graph. |
-| A2 current download | T2 / M1 / W3 | Content reads and transport buffering; authorization path can affect state reads. | Cached/direct-package path `O(log N + D)` with bounded streaming buffers. Lazy cold generation also resolves the selected graph and reads its payload closure before emitting `D` bytes; no universal bound in `D` alone. |
-| A3 WhoAmI/ServerTime | T2 / M3 / W3 | SOAP file lookup/authorization loads complete state before scalar dispatch. | Authorized identity/time with metadata lookup only; no `G` or `H` dependence. |
-| A4 QueryAccess | T2 / M3 / W3 | Same SOAP/binary state access despite scalar result. | Current permission lookup, no graph/history decode; bounded result. |
-| A5 GUID allocation | T3 / M3 / W3 | Full-state authorization around a constant-sized generated range. | Authorization plus UUID/range generation; no graph/history or global allocation counter. |
-| B1 membership join/refresh/exit | T1 / M3 / W2 | Complete-state transition plus lease/member scans. | Indexed member mutation and expiry work proportional to entries affected; at worst `O(E)` for a bounded active set. |
-| B2 conversions/transition completion | T1 / M3 / W2 | Same state transition; ownership and competing leases matter. | Atomic current coordination checks, `O(E)` or indexed equivalent; no content/history. |
-| B3 status/alone/availability | T1 / M3 / W3 | Complete-state load for current coordination response. | Current coordination lookup/count; bounded result independent of `D/G/H`. |
-| B4 SchemaLock; B5 ExclusiveLock | T1 / M3 / W2 | Full-state transitions and coordination restoration. | Current lease read/write with conflict fencing; no historical graph work. |
-| C1 presence lifecycle; C2 metadata mutation | T1 / M2 / W2 | Complete-state transition and editors-table serialization. | Actor/editor lookup plus changed metadata; amortized bounded expiry, no file history; retain `O(E+V)`. |
-| C3 editors query | T1 / M2 / W2 when expiry is due, otherwise W3 | Whole-state access plus generated editors graph/knowledge; `ExpireEditorsAsync` persists the removal of expired entries and advances affected partition knowledge/serials. | `O(K+E+R)` full query, or changed entries where knowledge permits; output `Omega(R)`. Publish due expiry in coordination/partition state without file-history rewrites. |
-| D1 unchanged file query | T1 / M2 / W3 | State decode, catalog enumeration, serial ambiguity and mapping checks, knowledge rebuild. | Indexed knowledge comparison plus necessary knowledge output; `O(K+G)` may remain when all graph knowledge must be emitted. No unrelated revision decode. |
+| A1 metadata/discovery | T2 / M3 / W3 | Indexed head and path reads, with current permission and presence checks as needed. | Metadata lookup `O(log N)` plus output; bounded metadata buffers. Discovery should not inspect a graph. |
+| A2 current download | T2 / M1 / W3 | Resolve current bindings, reconstruct and verify a seekable package, then stream the download. | Cached/direct-package path `O(log N + D)` with bounded streaming buffers. Lazy cold generation also resolves the selected graph and reads its payload closure before emitting `D` bytes; no universal bound in `D` alone. |
+| A3 WhoAmI/ServerTime | T2 / M3 / W3 | Authorize against current metadata and account for any required lease or presence expiry. | Authorized identity/time with metadata lookup only; no `G` or `H` dependence. |
+| A4 QueryAccess | T2 / M3 / W3 | Read current authorization metadata for the binary operation. | Current permission lookup, no graph/history decode; bounded result. |
+| A5 GUID allocation | T3 / M3 / W3 | Check write permission and generate the requested identifier range. | Authorization plus UUID/range generation; no graph/history or global allocation counter. |
+| B1 membership join/refresh/exit | T1 / M3 / W2 | Apply the transition to current leases and member entries under the document fence. | Indexed member mutation and expiry work proportional to entries affected; at worst `O(E)` for a bounded active set. |
+| B2 conversions/transition completion | T1 / M3 / W2 | Check ownership, competing leases and the current coordination generation. | Atomic current coordination checks, `O(E)` or indexed equivalent; no content/history. |
+| B3 status/alone/availability | T1 / M3 / W3 | Read current coordination. Coauthoring status may acknowledge an observed browser revision. | Current coordination lookup/count; bounded result independent of `D/G/H`. |
+| B4 SchemaLock; B5 ExclusiveLock | T1 / M3 / W2 | Restore current coordination and update the affected document on change. | Current lease read/write with conflict fencing; no historical graph work. |
+| C1 presence lifecycle; C2 metadata mutation | T1 / M2 / W2 | Check editor ownership and publish the updated inline editors table. | Actor/editor lookup plus changed metadata; amortized bounded expiry, no file history; retain `O(E+V)`. |
+| C3 editors query | T1 / M2 / W2 when expiry is due, otherwise W3 | Read current coordination, expire stale entries when due and shape the editors partition and knowledge. | `O(K+E+R)` full query, or changed entries where knowledge permits; output `Omega(R)`. Publish due expiry in coordination/partition state without file-history rewrites. |
+| D1 unchanged file query | T1 / M2 / W3 | Read the selected catalog and mappings, check serial ambiguity and rebuild knowledge. A small delta can still require `G + M` metadata. | Indexed knowledge comparison plus necessary knowledge output; `O(K+G)` may remain when all graph knowledge must be emitted. No unrelated revision decode. |
 | D2 incremental query | T1 / M2 / W3 | Catalog work plus verified selected payload reads. | `O(K+q log q+q log G+d+R)` only where an index can prove the selection; full-knowledge output can force `O(G)`. |
 | D3 initial/full query | T2 / M1 / W3 | Catalog work plus full selected payload/knowledge assembly. | `O(g+B+K)` plus lookup, bounded streaming where framing permits; no unrelated history. |
-| D4 scoped/metadata query | T2 / M2 / W3 | Some multi-cell paths restore full graph to determine closure. | Work proportional to selected closure plus knowledge; no unrelated cells/history. Large opaque scopes inherit M1. |
-| E1 delta save | T1 / M1 / W1 | Fresh full state, retained catalog checks, selective payload reads, materialized `D`, new content and state publication. | Normal current-base append metadata can approach `O(d log G+log H)` plus validation/output. An old-base branch switch can change many more current bindings than the upload's `d`; checkpoints add construction/write work. Current full-file validation remains `Omega(D)` until separately changed and justified. |
-| E2 full replacement | T2 / M1 / W1 | Full graph/package validation and stored content insertion plus state/history work. | `O(D+g+log H)` or input graph bytes, bounded buffering; unavoidable full input and novel stored bytes. Promote T1 if replacements are common. |
-| E3 metadata publication | T2 / M2 / W1 | Full graph/closure validation and complete-state commit. | Changed closure plus index/history publication; opaque full graphs still cost `Omega(B)`. Promote M1 for large graphs. |
-| E4 replay/conflict | T2 / M3 / W3 | Submitted body parsing, current authorization/coherency and receipt lookup in state. | Indexed receipt/version checks after input validation; no new stored content on exact replay. Input cost is still unavoidable. |
-| F1 metadata/enumeration; F2 property get | T2 / M3 / W3 | Outer operations use full-state transition; property builder constructs the property set. | `O(P+R)` enumeration; selected property reads `O(p+R)` with indexed lookup; no graph/history. |
-| F3 version list | T2 / M2 / W3 | SOAP enumerates retained revisions; author matching can add `O(H squared)` work. Separate selective paged API exists. | `O(log H+h+R)` recent headers, indexed author mapping; no revision graph materialization. |
+| D4 scoped/metadata query | T2 / M2 / W3 | Read the selected partition catalog and mappings. A scoped file query resolves the selected cell’s binding and revision closure. | Work proportional to selected closure plus knowledge; no unrelated cells/history. Large opaque scopes inherit M1. |
+| E1 delta save | T1 / M1 / W1 | Read current bindings and selected graph records, validate the materialized package and publish new content, mappings and a revision. | Normal current-base append metadata can approach `O(d log G+log H)` plus validation/output. An old-base branch switch can change many more current bindings than the upload's `d`; checkpoints add construction/write work. Current full-file validation remains `Omega(D)` until separately changed and justified. |
+| E2 full replacement | T2 / M1 / W1 | Validate the replacement, insert new graph and package data and publish the revision. | `O(D+g+log H)` or input graph bytes, bounded buffering; unavoidable full input and novel stored bytes. Promote T1 if replacements are common. |
+| E3 metadata publication | T2 / M2 / W1 | Validate the affected graph and publish partition changes. | Changed closure plus index/history publication; opaque full graphs still cost `Omega(B)`. Promote M1 for large graphs. |
+| E4 replay/conflict | T2 / M3 / W3 | Parse the submitted body and check authorization, the current head and the matching receipt. | Indexed receipt/version checks after input validation; no new stored content on exact replay. Input cost is still unavoidable. |
+| F1 metadata/enumeration; F2 property get | T2 / M3 / W3 | Check current metadata and presence. The property builder constructs the property set. | `O(P+R)` enumeration; selected property reads `O(p+R)` with indexed lookup; no graph/history. |
+| F3 version list | T2 / M2 / W3 | The full SOAP response reads revision headers in pages and assigns author IDs by subject in first-seen order. A separate API returns individual pages. | `O(log H+h+R)` recent headers, indexed author mapping; no revision graph materialization. |
 | F4 historical download | T3 / M1 / W3 | History selection and verified content read; selective summary API can avoid full state. | Cached/direct-package path `O(log H+Dhistorical)`. Lazy cold reads add checkpoint decoding, effective-delta replay, graph resolution and payload closure reads. Bound replay records/bytes explicitly; full output still costs `Omega(Dhistorical)`. |
 | F5 restore | T2 / M1 / W1 | Historical graph validation/remapping, current-state fencing and publication. | Selected revision lookup/resolution plus graph and payload work, fresh affected protocol identities/serials and publication. A checkpoint representation adds decode/replay; replacing current bindings can change `Theta(L)` rows for `L` current bindings. No unrelated history scan is justified. |
-| G1 rename/move | T2 / M3 / W2 | Atomic namespace/authority checks and full-state representation; path admission can scan namespace. | Unique indexed path reservation `O(log N)` plus bounded lifecycle/coordination update, no content rewrite. |
-| G2 namespace list | T3 / M2 / W3 | SQL projects namespace fields, but full enumeration is `O(N)` and server JSON processing is not free. | Page `O(log N+page size)` where contract allows; streaming a full inventory still costs `Omega(N)`. |
+| G1 rename/move | T2 / M3 / W2 | Check current authority and coordination, then update the path claim and document head atomically. | Unique indexed path reservation `O(log N)` plus bounded lifecycle/coordination update, no content rewrite. |
+| G2 namespace list | T3 / M2 / W3 | Read current heads in pages. Returning an entire namespace still visits all `N` entries. | Page `O(log N+page size)` where contract allows; streaming a full inventory still costs `Omega(N)`. |
 | G3 create/import/recreate | T3 / M1 / W1 | Namespace admission, full package/graph construction, content insertion and state publication. | Indexed namespace admission plus `Omega(D)` validation/persistence; promote T1 during bulk import/recovery. |
 | G4 delete/purge/collection | T3 / M2 / W2 | Lifecycle tombstones/reservations and retained content references; collection may enumerate inventories. | Indexed lifecycle update, then collection proportional to affected references or explicit inventory scope. Reclaimed stored bytes can dominate the space benefit without a large wire response. |
 | X1/X2 unsupported operations | T3 / M3 / W3 | Parser/authorization can still consume admitted input/state. | Bounded early rejection after required validation; do not optimize hypothetical successful execution. |
 
-These current-path findings come from [SOAP execution](../src/CellBridge/Execution/CellBridgeRequestProcessor.cs),
-[file query selection](../src/CellBridge/Execution/FileQueryResponseBuilder.cs),
-[binary execution](../src/CellBridge/Execution/CellBridgeDocumentService.cs),
-[outer operations](../src/CellBridge/Execution/OuterDocumentOperations.cs),
-[selective reads](../src/CellBridge/Execution/SelectiveDocumentReadOperations.cs),
-and [namespace projection](../src/CellBridge.Storage.PostgreSql/PostgreSqlNamespaceReads.cs).
-For GetVersionList, per-revision `Array.FindIndex` over distinct authors creates
-the quadratic worst case. It is secondary to avoiding whole-state reads for
-frequent controls, but inexpensive to remove when that operation is revised.
+See [SOAP dispatch](../src/CellBridge/Execution/CellBridgeRequestProcessor.cs),
+[control admission](../src/CellBridge/Execution/CellBridgeDocumentService.Controls.cs),
+[coordination and expiry](../src/CellBridge/Storage/DocumentControlReducer.cs),
+[binary dispatch](../src/CellBridge/Execution/CellBridgeDocumentService.cs),
+[partition reads](../src/CellBridge/Execution/CellBridgeDocumentService.Queries.cs),
+[query selection](../src/CellBridge/Execution/FileQueryResponseBuilder.cs),
+[version responses](../src/CellBridge/Execution/OuterDocumentOperations.cs) and
+[relational repository reads](../src/SharedStorage/RepositoryReads.cs).
 
 ## Workload arithmetic and existing results
 

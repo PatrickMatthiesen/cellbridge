@@ -19,7 +19,7 @@ import {
     commentAnchor, focusDraft, focusReviewForm, panelDraft, panelDraftChanged, showPanel, updateReviewPanel,
 } from './panel.js';
 import {
-    suggestedBlocks, suggestionLabel, suggestionPoint, suggestionRange, suggestionSeparator, suggestionText,
+    suggestedBlocks, suggestionLabel, suggestionSeparator, suggestionSpan, suggestionText,
 } from './suggestions.js';
 
 function closeReviewPanel() {
@@ -62,6 +62,7 @@ export function clearDraft(pending = drafts.review) {
     if (originalState) {
         suggestion.actions.hidden = true;
         view.updateState(originalState);
+        updateDocumentDetails();
         if (searchKey.getState(originalState).query !== query) dispatchSearch({ query }, false);
     } else {
         review.form.hidden = true;
@@ -214,13 +215,11 @@ export function submitSuggestion() {
     if (!inlineDraft() || view.composing || suggestion.submit.disabled) return;
     const blocks = suggestedBlocks(view.state.doc);
     const text = suggestionText(blocks);
-    if (drafts.review.originals.length === 1 && blocks.length === 1) {
+    if (!drafts.review.range && blocks.length === 1) {
         void submitReview(drafts.review.key, { kind: 'suggest', text });
         return;
     }
-    const { start, oldEnd, newEnd } = suggestionRange(drafts.review.initial, text);
-    const first = suggestionPoint(drafts.review.originals, start);
-    const last = suggestionPoint(drafts.review.originals, oldEnd);
+    const { start, newEnd, first, last } = suggestionSpan(drafts.review.originals, drafts.review.initial, text);
     void submitReview(drafts.review.originals[first.index].attrs.key, {
         kind: 'suggest', start: first.offset, end: last.offset,
         replacementParagraphs: text.slice(start, newEnd).split(suggestionSeparator),
@@ -236,6 +235,13 @@ export function cancelSuggestion() {
 
 export function bindComments() {
     review.mode.addEventListener('change', changeMode);
+    for (const button of review.modes) {
+        button.addEventListener('click', () => {
+            if (button.disabled || review.mode.disabled) return;
+            review.mode.value = button.dataset.wordMode;
+            review.mode.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+    }
     review.toggle.addEventListener('click', () => {
         if (!review.panel.hidden) return closeReviewPanel();
         if (panelDraft()) return focusReviewForm();

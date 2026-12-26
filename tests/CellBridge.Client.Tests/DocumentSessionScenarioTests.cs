@@ -7,8 +7,10 @@ using CellBridge.AspNetCore;
 using CellBridge.Client.Excel;
 using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
+using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
+using CellBridge.Tests;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -247,6 +249,260 @@ public sealed class DocumentSessionScenarioTests
         Assert.Equal(new[] { "30", "20" }, firstWorkbook.ReadRange(sheet, "A1:B1").Select(cell => cell.Value.RawValue));
     }
 
+    [Fact]
+    public async Task HostCommitQueriesOnlyTheFilePartitionAndSavesAMultiChunkPackage()
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        var first = await host.CreateAsync(original);
+        var current = AddEntry(original, "custom/large.bin", new byte[FsshttpdChunker.DefaultChunkSize]);
+        var requests = new List<FssHttpSubRequest>();
+        var transport = new InterceptRequests(host.Transport, (request, send) =>
+        {
+            requests.Add(Assert.Single(Assert.Single(request.Requests).SubRequests));
+            return send();
+        });
+        await using (var writer = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter, EnableRealTime = false }))
+        {
+            Assert.Equal(new[] { Guid.Empty, StoredDocument.MetadataPartitionId, StoredDocument.EditorsTablePartitionId },
+                requests.Where(request => request.Type == SubRequestType.Cell)
+                    .Select(request => Guid.Parse(request.SubRequestDataAttributes["PartitionID"])));
+            Assert.True((await writer.TryCommitAsync(writer.GetSnapshot().Revision, current)).Succeeded);
+        }
+
+        requests.Clear();
+        var expected = (await host.ReadControlAsync(first.ResourceId)).Head.Package;
+        await using var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, new()
+        {
+            Mode = CellBridgeDocumentSessionMode.EagerWriter,
+            EnableRealTime = false,
+            AutomaticallyRenewParticipation = false,
+            HostManagedCommit = (Guid.NewGuid(), expected),
+        });
+        Assert.Equal(new[] { SubRequestType.WhoAmI, SubRequestType.SchemaLock, SubRequestType.Cell },
+            requests.Select(request => request.Type));
+        Assert.Equal("GetLock", requests[1].SubRequestDataAttributes["SchemaLockRequestType"]);
+        Assert.Equal(Guid.Empty, Guid.Parse(requests[2].SubRequestDataAttributes["PartitionID"]));
+
+        var revision = new ExGuid(expected.Root.StorageIndex.Value, expected.Root.StorageIndex.Guid).ToString();
+        var changed = AddEntry(current, "custom/new.txt", "saved"u8);
+        Assert.True((await session.TryCommitAsync(revision, changed)).Succeeded);
+        Assert.Equal(changed, session.GetSnapshot().Package);
+        Assert.All(requests.Where(request => request.Type == SubRequestType.Cell), request =>
+            Assert.Equal(Guid.Empty, Guid.Parse(request.SubRequestDataAttributes["PartitionID"])));
+    }
+
+    [Fact]
+    public async Task HostCommitCanOpenTheCurrentFileWhenPastPayloadsExceedTheSessionLimit()
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        var current = OfficeDocumentTemplates.CreateExcelWorkbook();
+        var head = await host.CreateAsync(AddEntry(current, "custom/old.bin", new byte[1024 * 1024]));
+        await using (var writer = await CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter }))
+        {
+            Assert.True((await writer.TryCommitAsync(writer.GetSnapshot().Revision, current)).Succeeded);
+        }
+
+        var expected = (await host.ReadControlAsync(head.ResourceId)).Head.Package;
+        await using var session = await CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl,
+            new()
+            {
+                Mode = CellBridgeDocumentSessionMode.EagerWriter,
+                MaxGraphBytes = 256 * 1024,
+                HostManagedCommit = (Guid.NewGuid(), expected),
+            });
+        Assert.Equal(current, session.GetSnapshot().Package);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HostCommitCanSaveAnInheritedFileFromAMultiCellGraph(bool blob)
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        var first = await host.CreateAsync(original);
+        var fixture = new GraphFixture(AddEntry(original, "custom/fixture.txt", "fixture"u8), blob);
+        var current = await host.PublishFileGraphAsync(first, fixture);
+        var scopes = new List<CellId?>();
+        var transport = new InterceptRequests(host.Transport, (request, send) =>
+        {
+            if (ReadFileOperation(request) is QueryChangesSubRequestData query)
+                scopes.Add(query.CellId);
+            return send();
+        });
+        await using var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter, HostManagedCommit = (Guid.NewGuid(), current.Package) });
+
+        Assert.Equal(new CellId?[] { fixture.Cell, new(ExGuid.Null, ExGuid.Null) }, scopes);
+        var snapshot = session.GetSnapshot();
+        Assert.Equal(fixture.Bytes, snapshot.Package);
+        snapshot.Package[0] ^= 1;
+        Assert.Equal(fixture.Bytes, session.GetSnapshot().Package);
+        var edit = AddEntry(fixture.Bytes, "custom/edited.txt", "edited"u8);
+        Assert.True((await session.TryCommitAsync(snapshot.Revision, edit)).Succeeded);
+        Assert.Equal(edit, session.GetSnapshot().Package);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task HostCommitDetectsPublicationChangingTheFileRoot(bool whilePaging, bool removeOldCell)
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        var original = AddEntry(OfficeDocumentTemplates.CreateExcelWorkbook(), "custom/large.bin", new byte[4096]);
+        var first = await host.CreateAsync(original);
+        await using var writer = await CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter, EnableRealTime = false });
+        var fixture = new GraphFixture(AddEntry(original, "custom/changed.txt", "changed"u8));
+        DocumentHead? published = null;
+        var fileQueries = 0;
+        var transport = new InterceptRequests(host.Transport, async (request, send) =>
+        {
+            var operation = ReadFileOperation(request);
+            Assert.IsNotType<PutChangesSubRequestData>(operation);
+            if (operation is not QueryChangesSubRequestData || ++fileQueries != 1)
+                return await send();
+
+            if (!whilePaging)
+            {
+                published = await host.PublishFileGraphAsync(first, fixture, writer.ClientId, removeOldCell);
+                return await send();
+            }
+
+            var page = await send();
+            var outer = Assert.Single(Assert.Single(page.Response.Responses).SubResponses);
+            var binary = outer.BinaryResponse ?? FsshttpbResponse.FromBytes(Assert.IsType<byte[]>(outer.SubResponseDataBase64));
+            Assert.True(Assert.IsType<QueryChangesSubResponseData>(Assert.Single(binary.SubResponses).Data).PartialResult);
+            published = await host.PublishFileGraphAsync(first, fixture, writer.ClientId, removeOldCell);
+            return page;
+        });
+
+        var error = await Assert.ThrowsAsync<CellBridgeProtocolException>(() =>
+            CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, new()
+            {
+                Mode = CellBridgeDocumentSessionMode.EagerWriter,
+                // A stale page may omit its index. The server must reject it before
+                // the client runs out of pages, even if the old cell still exists.
+                QueryPageBytes = 1024,
+                MaxQueryPages = whilePaging ? 2 : 1,
+                HostManagedCommit = (Guid.NewGuid(), first.Package),
+            }));
+        Assert.NotNull(published);
+        Assert.NotEqual(first.Package.Root.Cell, published.Package.Root.Cell);
+        Assert.NotEqual(first.Package.Root.StorageIndex, published.Package.Root.StorageIndex);
+        Assert.Equal("CoherencyFailure", error.ErrorCode);
+        Assert.Equal(whilePaging ? 2 : 1, fileQueries);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HostCommitPreservesScopedQueryFailures(bool accessDenied)
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        var head = await host.CreateAsync(OfficeDocumentTemplates.CreateExcelWorkbook());
+        var fileQueries = 0;
+        var transport = new InterceptRequests(host.Transport, async (request, send) =>
+        {
+            var execution = await send();
+            if (ReadFileOperation(request) is not QueryChangesSubRequestData)
+                return execution;
+
+            fileQueries++;
+            var outer = Assert.Single(Assert.Single(execution.Response.Responses).SubResponses);
+            var binary = outer.BinaryResponse ?? FsshttpbResponse.FromBytes(Assert.IsType<byte[]>(outer.SubResponseDataBase64));
+            if (accessDenied)
+            {
+                var operation = Assert.Single(binary.SubResponses);
+                operation.Status = true;
+                operation.Error = CellBridgeAuthorization.AccessError();
+            }
+            else
+            {
+                binary.DataElementPackage!.DataElements.RemoveAll(element =>
+                    element.DataElementType == DataElementType.CellManifestDataElementData);
+            }
+            outer.SubResponseDataBase64 = binary.ToByteArray();
+            return execution with { Response = CellStorageResponseParser.Parse(execution.Response.ToSoapEnvelope(), request) };
+        });
+        var options = new CellBridgeDocumentSessionOptions
+        {
+            Mode = CellBridgeDocumentSessionMode.EagerWriter,
+            HostManagedCommit = (Guid.NewGuid(), head.Package),
+        };
+
+        if (accessDenied)
+        {
+            var error = await Assert.ThrowsAsync<CellBridgeProtocolException>(() =>
+                CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, options));
+            Assert.Equal($"HResult {CellBridgeAuthorization.AccessDeniedHResult}", error.ErrorCode);
+        }
+        else
+        {
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+                CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, options));
+            Assert.Contains("cell manifest", error.Message);
+        }
+        Assert.Equal(1, fileQueries);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HostCommitRejectsMismatchedGraphEvenWhenThePackageBytesMatch(bool wrongRevision)
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        var head = await host.CreateAsync(OfficeDocumentTemplates.CreateExcelWorkbook());
+        var root = head.Package.Root;
+        var missing = new ExtendedId(1, Guid.NewGuid());
+        var corrupt = wrongRevision ? root with { Revision = missing } : root with { RootObject = missing };
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl, new()
+            {
+                Mode = CellBridgeDocumentSessionMode.EagerWriter,
+                HostManagedCommit = (Guid.NewGuid(), head.Package with { Root = corrupt }),
+            }));
+        Assert.Contains("package root", error.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HostCommitRejectsMismatchedPackageBeforeUpload(bool wrongLength)
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        var head = await host.CreateAsync(original);
+        var expected = wrongLength
+            ? head.Package with { Length = head.Package.Length + 1 }
+            : head.Package with { Sha256 = new string('0', 64) };
+        var requests = 0;
+        var transport = new InterceptRequests(host.Transport, (_, send) =>
+        {
+            requests++;
+            return send();
+        });
+        await using var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
+            new()
+            {
+                Mode = CellBridgeDocumentSessionMode.EagerWriter,
+                AutomaticallyRenewParticipation = false,
+                EnableRealTime = false,
+                HostManagedCommit = (Guid.NewGuid(), expected),
+            });
+
+        var before = requests;
+        var revision = new ExGuid(expected.Root.StorageIndex.Value, expected.Root.StorageIndex.Guid).ToString();
+        var result = await session.TryCommitAsync(revision, original);
+        Assert.Equal(CellBridgeCommitStatus.Conflict, result.Status);
+        Assert.Equal(before, requests);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -268,7 +524,10 @@ public sealed class DocumentSessionScenarioTests
 
         var initial = second.GetSnapshot().Revision;
         Assert.Equal(initial, first.GetSnapshot().Revision);
-        Assert.True((await first.TryCommitAsync(initial, firstEdit)).Succeeded);
+        var submitted = firstEdit.ToArray();
+        Assert.True((await first.TryCommitAsync(initial, submitted)).Succeeded);
+        submitted[0] ^= 1;
+        Assert.Equal(firstEdit, first.GetSnapshot().Package);
         Assert.Equal(CellBridgeCommitStatus.Conflict, (await second.TryCommitAsync(initial, staleEdit)).Status);
 
         await second.SyncAsync();
@@ -1395,6 +1654,53 @@ public sealed class DocumentSessionScenarioTests
         public async Task<DocumentHead> CreateAsync(byte[] bytes) =>
             Assert.IsType<DocumentHead>(await app.Services.GetRequiredService<CellBridgeDocumentService>()
                 .CreateAsync(DocumentUrl.AbsolutePath, bytes, Actor));
+
+        public async Task<DocumentHead> PublishFileGraphAsync(DocumentHead current, GraphFixture fixture,
+            Guid? clientId = null, bool removeOldCell = false)
+        {
+            var service = app.Services.GetRequiredService<CellBridgeDocumentService>();
+            var query = await service.ExecuteAsync(current.ResourceId, DocumentPartitionKind.FileContents, new()
+            {
+                SubRequests = { new(RequestTypes.QueryChanges) { RequestId = 1, Data = new QueryChangesSubRequestData() } },
+            }, new Dictionary<string, string>(), Actor);
+            Assert.False(Assert.Single(query.Response.SubResponses).Status);
+            var selected = new ExGuid(current.Package.Root.StorageIndex.Value, current.Package.Root.StorageIndex.Guid);
+            var expected = Assert.Single(query.Response.DataElementPackage!.DataElements,
+                element => element.DataElementExtendedGuid.Equals(selected));
+            var package = new DataElementPackage();
+            package.DataElements.AddRange(fixture.Elements);
+            if (removeOldCell)
+            {
+                var existing = Assert.Single(StorageIndexPatch.Read(expected), mapping => mapping.Cell is not null);
+                var proposed = Assert.Single(package.DataElements, element => element.DataElementExtendedGuid.Equals(fixture.Index));
+                proposed.Data = StorageIndexPatch.Serialize(StorageIndexPatch.Read(proposed).Append(existing with
+                {
+                    Target = ExGuid.Null,
+                    Serial = SerialNumber.Null,
+                }));
+            }
+            package.DataElements.Add(expected);
+            var attributes = new Dictionary<string, string>();
+            if (clientId is { } writer)
+            {
+                attributes["ClientID"] = writer.ToString("B");
+                attributes["SchemaLockID"] = CellBridgeDocumentSession.ExcelSchemaLockId;
+            }
+            var saved = await service.ExecuteAsync(current.ResourceId, DocumentPartitionKind.FileContents, new()
+            {
+                DataElementPackage = package,
+                SubRequests = { new(RequestTypes.PutChanges) { RequestId = 1, Data = new PutChangesSubRequestData
+                {
+                    StorageIndex = fixture.Index,
+                    ExpectedStorageIndex = selected,
+                    Flags = 1,
+                } } },
+            }, attributes, Actor);
+            Assert.Null(saved.LockError);
+            var result = Assert.Single(saved.Response.SubResponses);
+            Assert.False(result.Status, result.Error?.ErrorMessage);
+            return saved.State;
+        }
 
         public async Task<DocumentControlRead> ReadControlAsync(Guid resourceId) =>
             Assert.IsType<DocumentControlRead>(await storage.Documents.ReadControlAsync(resourceId));

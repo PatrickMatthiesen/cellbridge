@@ -13,7 +13,7 @@ export function updateUnsupported(slide) {
 }
 
 export function createNavigation({
-    cellEditor, finder, gestures, renderer, selectObject, shapePaint, speakerNotes, textEditor, thumbnailRail,
+    cellEditor, chartEditor, finder, gestures, renderer, selectObject, shapePaint, speakerNotes, textEditor, thumbnailRail,
     updateAuthoringControls,
 }) {
     function selectSlide(number, reveal = true, { keepCanvas = false, keepThumbnails = false } = {}) {
@@ -63,8 +63,10 @@ export function createNavigation({
             fields.clear();
             findLines.clear();
             interaction.typing = null;
-            if (slide) renderer.render(canvas, slide, false);
-            else canvas.replaceChildren();
+            if (slide) {
+                renderer.render(canvas, slide, false);
+                chartEditor.restoreDraftSelection();
+            } else canvas.replaceChildren();
         }
         updateFormatControls();
         updateAuthoringControls();
@@ -75,6 +77,11 @@ export function createNavigation({
 
     byId('previous').addEventListener('click', () => selectSlide(model.index - 1));
     byId('next').addEventListener('click', () => selectSlide(model.index + 1));
+    byId('thumbnails-toggle').addEventListener('click', event => {
+        rail.hidden = !rail.hidden;
+        event.currentTarget.setAttribute('aria-pressed', String(!rail.hidden));
+        if (!rail.hidden && model.deck?.slides.length) thumbnailRail.revealThumbnail();
+    });
     const syncZoom = bindZoom(byId('zoom'), value => document.body.style.setProperty('--zoom', value));
 
     return { selectSlide };

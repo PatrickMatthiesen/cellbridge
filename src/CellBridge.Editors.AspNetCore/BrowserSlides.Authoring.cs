@@ -15,7 +15,8 @@ internal sealed record BrowserSlideEdit(string Kind,
     [property: JsonNumberHandling(JsonNumberHandling.Strict)] double? Rotation = null,
     BrowserSlideFormat? TableFormat = null, BrowserSlideChartLabel? ChartLabel = null, BrowserSlideLineStyle? LineStyle = null,
     BrowserSlideTextBoxEdit? TextBox = null, BrowserSlideChartSeriesEdit? ChartSeries = null, BrowserSlideCrop? Crop = null,
-    BrowserSlideGradient? Gradient = null, BrowserSlideChartInsert? Chart = null)
+    BrowserSlideGradient? Gradient = null, BrowserSlideChartInsert? Chart = null,
+    BrowserSlideLineEndpoint? LineEndpoint = null, string? LineFlip = null)
 {
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? ExtraProperties { get; init; }
@@ -59,6 +60,10 @@ internal static partial class BrowserSlides
                 throw new InvalidDataException("Use tableFormat only with a table text format edit.");
             if (edit.LineStyle is not null && edit.Kind != "lineStyle")
                 throw new InvalidDataException("Use lineStyle only with a line style edit.");
+            if (edit.LineEndpoint is not null && edit.Kind != "lineEndpoint")
+                throw new InvalidDataException("Use lineEndpoint only when moving a straight line endpoint.");
+            if (edit.LineFlip is not null && (edit.Kind != "insertShape" || !IsLineInsertType(edit.Type)))
+                throw new InvalidDataException("Use lineFlip only when inserting a straight line.");
             if (edit.TextBox is not null && edit.Kind != "textBox")
                 throw new InvalidDataException("Use textBox only with a text box edit.");
             if (edit.CornerRadius is not null && edit.Kind != "cornerRadius")

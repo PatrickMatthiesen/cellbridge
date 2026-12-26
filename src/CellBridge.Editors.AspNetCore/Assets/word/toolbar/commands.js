@@ -9,7 +9,7 @@ import { applyHistory } from '../save/undo.js';
 import { view } from '../session.js';
 import { toggleCellMark } from '../tables/cells.js';
 import { formatPainter, paintSelection, toggleFormatPainter } from './painter.js';
-import { updateToolbar } from './toolbar.js';
+import { stepFontSize, updateToolbar } from './toolbar.js';
 
 function bindCommand(button, command) {
     button.addEventListener('click', event => {
@@ -22,13 +22,17 @@ export function bindToolbarCommands() {
     toolstrip.addEventListener('mousedown', event => {
         if (event.button === 0 && event.target.closest('button')) event.preventDefault();
     });
-    bindCommand(controls.undo, () => applyHistory(true));
-    bindCommand(controls.redo, () => applyHistory(false));
+    for (const [button, undoing] of [[controls.undo, true], [controls.redo, false]]) {
+        button.addEventListener('mousedown', event => { if (event.button === 0) event.preventDefault(); });
+        button.addEventListener('click', () => applyHistory(undoing));
+    }
     controls.painter.addEventListener('click', toggleFormatPainter);
     controls.editor.addEventListener('pointerup', event => {
         if (formatPainter && event.button === 0) paintSelection();
     });
     bindCommand(controls.clear, () => clearFormatting(view.state, view.dispatch));
+    bindCommand(controls.grow, () => stepFontSize(true));
+    bindCommand(controls.shrink, () => stepFontSize(false));
     bindCommand(controls.bullet, () => listCommand('bullet')(view.state, view.dispatch));
     bindCommand(controls.ordered, () => listCommand('ordered')(view.state, view.dispatch));
     bindCommand(controls.decreaseIndent, () => adjustParagraphIndent(-1));

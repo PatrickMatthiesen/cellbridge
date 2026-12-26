@@ -6,7 +6,7 @@ import { bounds, hasVisibleSelection } from './geometry.js';
 import { printPages } from './print-pages.js';
 import { edits, model } from './state.js';
 
-function createPreview(direct) {
+function createPreview(direct, selectionOnly = false) {
     const preview = document.createElement('section');
     preview.id = 'print-preview';
     preview.setAttribute('aria-label', 'Print preview');
@@ -48,6 +48,7 @@ function createPreview(direct) {
     const confirm = element('print-confirm');
     const selection = bounds();
     scope.options[1].disabled = !hasVisibleSelection();
+    if (selectionOnly) scope.value = 'selection';
     scope.options[1].textContent = 'Selection · ' + rangeLabel(selection);
 
     function render() {
@@ -108,10 +109,13 @@ function createPreview(direct) {
 
 export function bindPrint() {
     const button = element('print');
-    button.addEventListener('click', () => {
+    function preview(selectionOnly) {
         if (!model.sheet || worksheetDialogOpen() || element('print-preview') || !finishEdit()) return;
-        createPreview(false);
-    });
+        if (selectionOnly && !hasVisibleSelection()) return;
+        createPreview(false, selectionOnly);
+    }
+    button.addEventListener('click', () => preview(false));
+    element('print-selection').addEventListener('click', () => preview(true));
     document.addEventListener('keydown', event => {
         if (event.isComposing || event.defaultPrevented) return;
         const preview = element('print-preview');

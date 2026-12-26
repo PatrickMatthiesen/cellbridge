@@ -5,7 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const [html, session, { outputFiles: [script] }] = await Promise.all([
@@ -41,7 +41,7 @@ async function openWord(t, { trailing = true, save, rich = false } = {}) {
     const { window } = new JSDOM(html.replaceAll('{{apiUrl}}', '/word'), {
         url: 'https://cellbridge.test/edit', runScripts: 'outside-only',
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const byId = id => document.getElementById(id);
     window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: false });
@@ -95,7 +95,7 @@ async function openWord(t, { trailing = true, save, rich = false } = {}) {
     const editing = (ordinal, offset = 0) => {
         assert.equal(form.hidden, false);
         assert.equal(form.previousElementSibling.dataset.tableParagraph, String(ordinal));
-        assert.equal(document.activeElement, input);
+        assertSameNode(document.activeElement, input);
         assert.deepEqual([input.selectionStart, input.selectionEnd], [offset, offset]);
         assert.equal(byId('object-dialog').open, false);
     };
@@ -133,7 +133,7 @@ test('arrows cross table boundaries and visit nested paragraphs in both directio
     editing(6);
     press('ArrowDown');
     assert.equal(form.hidden, true);
-    assert.equal(document.activeElement, editor);
+    assertSameNode(document.activeElement, editor);
     assert.equal(document.getSelection().anchorNode.textContent, 'Below the table');
     assert.equal(document.getSelection().anchorOffset, 0);
 
@@ -156,7 +156,7 @@ test('arrows cross table boundaries and visit nested paragraphs in both directio
     editing(0, 'Outer before'.length);
     press('ArrowUp');
     assert.equal(form.hidden, true);
-    assert.equal(document.activeElement, editor);
+    assertSameNode(document.activeElement, editor);
     assert.equal(document.getSelection().anchorNode.textContent, 'Above the table');
     assert.equal(document.getSelection().anchorOffset, 'Above the table'.length);
     assert.equal(requests.length, 0);
@@ -199,7 +199,7 @@ test('leaving a final table closes the cell editor and keeps a keyboard return p
     document.activeElement.setSelectionRange(4, 4);
     assert.equal(press('ArrowDown'), true);
     assert.equal(form.hidden, true);
-    assert.equal(document.activeElement, last);
+    assertSameNode(document.activeElement, last);
     assert.equal(press('ArrowDown'), false);
     assert.equal(press('ArrowUp'), true);
     editing(6, 'Outer last'.length);
@@ -219,14 +219,14 @@ test('Enter at the document end starts an undoable paragraph outside the last ta
     assert.match(hint.textContent, /Enter.*below/);
     assert.equal(editor.children.length, 2);
     press('Enter');
-    assert.equal(document.activeElement, editor);
+    assertSameNode(document.activeElement, editor);
     assert.equal(editor.children.length, 3);
     assert.equal(editor.lastElementChild.tagName, 'P');
-    assert.equal(document.getSelection().anchorNode, editor.lastElementChild);
+    assertSameNode(document.getSelection().anchorNode, editor.lastElementChild);
     assert.equal(hint.textContent, '');
     press('z', { ctrlKey: true });
     assert.equal(editor.children.length, 2);
-    assert.equal(editor.lastElementChild, table);
+    assertSameNode(editor.lastElementChild, table);
     assert.equal(requests.length, 0);
 });
 
@@ -234,7 +234,7 @@ test('rich table arrows respect soft breaks and protected neighbors, then return
     const { document, editor, press, placeCaret, editing, requests } = await openWord(t, { rich: true });
     const check = offset => {
         const rich = document.getElementById('word-cell-rich');
-        assert.equal(document.activeElement, rich);
+        assertSameNode(document.activeElement, rich);
         assert.equal(document.getSelection().anchorOffset, offset);
         assert.equal(document.getSelection().isCollapsed, true);
         assert.equal(document.querySelectorAll('[aria-label="Paragraph text"]').length, 1);
@@ -251,7 +251,7 @@ test('rich table arrows respect soft breaks and protected neighbors, then return
     press('Tab');
     assert.equal(document.activeElement.value, 'Nested last');
     document.activeElement.setSelectionRange(0, 0);
-    assert.equal(editor.querySelector('[data-table-paragraph="3"]'), null);
+    assertNoNode(editor.querySelector('[data-table-paragraph="3"]'));
     press('ArrowUp');
     editing(2, 'Same cell'.length);
     press('ArrowUp');

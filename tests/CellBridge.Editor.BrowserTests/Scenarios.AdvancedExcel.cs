@@ -169,6 +169,7 @@ internal static partial class Scenarios
 
         // A private filter hides rows locally and leaves formulas and the saved table alone.
         await page.Locator("#cell-C2").ClickAsync();
+        await OpenTabAsync(page, "Data");
         await page.Locator("#filter-view").ClickAsync();
         await Expect(page.Locator("#filter-range")).ToContainTextAsync("C1:D3");
         await page.Locator("#filter-search").FillAsync("North");

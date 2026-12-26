@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'editor-toolbar.js', 'editor-colors.js', 'editor-commands.js', 'editor-menu.js',
@@ -21,7 +21,7 @@ async function openWorkbook(t, initial, ...saves) {
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', url), {
         url: 'https://cellbridge.test/workbook/' + id, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, Event, KeyboardEvent } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -66,16 +66,16 @@ async function openWorkbook(t, initial, ...saves) {
     function key(target, key, modifiers = {}) {
         target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...modifiers }));
     }
-    const panel = element('structure-dialog');
+    const panel = element('worksheet-inspector');
     const button = element('conditional-rules');
-    const apply = element('structure-apply');
+    const apply = element('inspector-apply');
     const list = element('rule-list');
     return {
         document, element, grid, button, panel, list, apply, posts, input, key,
         open() {
             element('rule-tools-button').click();
             button.click();
-            assert.ok(panel.open);
+            assert.equal(panel.hidden, false);
         },
         select(address) {
             const box = element('address');
@@ -92,21 +92,21 @@ async function openWorkbook(t, initial, ...saves) {
     };
 }
 
-test('the palette opens rules at the toolbar, selects the active cell and preserves original text case', async t => {
+test('the palette opens the rules pane, selects the active cell and preserves original text case', async t => {
     const overview = [text, { ...numeric, priority: 2, range: range(14, 4) }, numeric,
         ...[19, 20, 21, 22].map(row => ({ ...warning, priority: row - 16, range: range(row, 8),
             comparison: { operator: 'greaterThan', first: 0 } }))];
     const { document, element, grid, key, input, field, select, panel, list, posts, save } =
         await openWorkbook(t, overview, [numeric]);
     select('H23');
-    element('rule-tools-button').getBoundingClientRect = () => ({ top: 50, left: 80, right: 130, bottom: 82 });
     key(grid, 'q', { altKey: true });
     const search = document.querySelector('.editor-command-input');
     input(search, 'Manage conditional formatting rules');
     key(search, 'Enter');
-    assert.ok(panel.open && panel.hasAttribute('data-editor-panel'));
-    assert.equal(panel.style.top, '87px');
-    assert.equal(document.activeElement, list);
+    assert.equal(panel.hidden, false);
+    assertSameNode(panel.parentElement, grid.parentElement);
+    assert.equal(element('structure-dialog').open, false);
+    assertSameNode(document.activeElement, list);
     assert.deepEqual([...list.options].map(option => option.value), ['1', '2', '3', '4', '5', '6', '7']);
     assert.equal(list.value, '7');
     assert.equal(element('rule-text').value, 'Resolve gaps');
@@ -127,7 +127,7 @@ test('the palette opens rules at the toolbar, selects the active cell and preser
     await save();
     assert.deepEqual(posts, [{ version: 'v1', edit: { kind: 'editRule', sheet, range: 'H22:H23',
         rule: { id: 7, priority: 2, text: 'Check "stock"', color: '', fill: '#107349', bold: false, italic: true, stopIfTrue: true } } }]);
-    assert.equal(panel.open, false);
+    assert.equal(panel.hidden, true);
 });
 
 test('rule changes reset cleanly, patch only the chosen comparison and restore through shared undo and redo', async t => {
@@ -184,11 +184,11 @@ test('rejects invalid addresses, blocks stale selections, preserves refused draf
     assert.ok(apply.disabled && element('remove-rule').disabled);
     select('A1');
     await save();
-    assert.ok(panel.open);
-    assert.match(element('structure-message').textContent, /priority/);
+    assert.equal(panel.hidden, false);
+    assert.match(element('inspector-message').textContent, /priority/);
     assert.equal(element('rule-range').value, 'B2');
     key(element('rule-range'), 'Escape');
-    assert.equal(panel.open, false);
+    assert.equal(panel.hidden, true);
     assert.equal(posts.length, 1);
 });
 
@@ -237,7 +237,7 @@ test('a replaced rule after a preliminary cell save blocks the pending edit even
     await save();
     assert.equal(posts.length, 1);
     assert.equal(posts[0].changes[0].value, 'Updated');
-    assert.match(element('structure-message').textContent, /range changed/);
+    assert.match(element('inspector-message').textContent, /range changed/);
     assert.equal(element('rule-first').value, '4');
     assert.ok(apply.disabled && element('remove-rule').disabled);
 });
@@ -255,7 +255,8 @@ test('the cell context menu opens the matching rule and a conflict retains the o
     await save();
     assert.deepEqual(posts[0].edit.rule, { id: 7, priority: 1, fill: '' });
     assert.ok(element('rule-text').matches(':disabled'));
-    panel.querySelector('button[aria-controls="editor-recovery"]').click();
+    assert.equal(panel.hidden, false);
+    document.querySelector('.editor-recovery-action button[aria-controls="editor-recovery"]').click();
     const draft = element('editor-recovery').querySelector('textarea').value;
     assert.match(draft, /7 · H23 · Text equals "Resolve gaps"/);
     assert.match(draft, /priority: 1/);

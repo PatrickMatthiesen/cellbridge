@@ -319,5 +319,5 @@ export function createPictures({ runEdit, selectObject, selectSlide, updateContr
         for (const node of [stage, canvas, pictureTools]) observer.observe(node);
     }
 
-    return { pictureMenuItems, closePictureEdit, applyPictureEdit, updatePictureTools, transferPicture };
+    return { pictureMenuItems, closePictureEdit, applyPictureEdit, updatePictureTools, transferPicture, insertImage };
 }

@@ -61,7 +61,7 @@ public sealed class CellStorageRequest
     /// <summary>The per-file requests.</summary>
     public List<FssHttpRequest> Requests { get; set; } = new();
 
-    /// <summary>The expected file package for a trusted in-process PutChanges request.</summary>
+    /// <summary>The expected file revision for a trusted in-process QueryChanges or PutChanges request.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     [System.Xml.Serialization.XmlIgnore]
     public DocumentPackage? ExpectedPackage { get; set; }

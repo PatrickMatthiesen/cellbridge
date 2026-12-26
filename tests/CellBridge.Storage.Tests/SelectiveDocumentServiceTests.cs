@@ -39,8 +39,10 @@ public sealed class SelectiveDocumentServiceTests
         Assert.True(selective.HistoryReadCount >= 2);
     }
 
-    [Fact]
-    public async Task ExternalAdmissionIsFencedWhenBindingChangesDuringAsyncRead()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExternalAdmissionIsFencedWhenBindingChangesDuringAsyncRead(bool browserPresence)
     {
         var content = new InMemoryContentStore();
         var raw = new InMemoryDocumentRepository(content);
@@ -51,7 +53,9 @@ public sealed class SelectiveDocumentServiceTests
         var service = new CellBridgeDocumentService(new(selective, content), documentAuthorizationProvider: gate);
         Assert.True(await service.BindExternalAuthorizationAsync(state.ResourceId, state.StateVersion, null, Scope));
 
-        var read = service.GetDocumentMetadataAsync(state.ResourceId, Reader).AsTask();
+        Task read = browserPresence
+            ? service.ReadBrowserPresenceAsync(state.ResourceId, Reader, default).AsTask()
+            : service.GetDocumentMetadataAsync(state.ResourceId, Reader).AsTask();
         await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var before = (await raw.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!;
         Assert.True(await service.BindExternalAuthorizationAsync(state.ResourceId, before.StateVersion,
@@ -206,6 +210,11 @@ public sealed class SelectiveDocumentServiceTests
         Assert.Equal(state.ContentVersion, policy.ObservedContentVersion);
         Assert.Equal(0, selective.FullReadCount);
         Assert.True(selective.MetadataReadCount > 0);
+
+        var before = selective.MetadataReadCount;
+        var (_, snapshotAccess) = await service.ReadBrowserPresenceAsync(state.ResourceId, TestActor.Value, default);
+        Assert.Null(snapshotAccess);
+        Assert.Equal(before + 2, selective.MetadataReadCount);
     }
 
     [Fact]

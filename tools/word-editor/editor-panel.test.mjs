@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, assertSameNodeSet, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const script = await readAsset('editor-session.js');
@@ -11,7 +11,7 @@ const css = await readFile(new URL('editor-toolbar.css', assets), 'utf8');
 function setup(t) {
     const { window } = new JSDOM(`<style>${css}</style><button>Insert</button><button>Outside</button>
         <dialog><input autofocus></dialog><dialog><input></dialog>`, { runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const [anchor, outside] = document.querySelectorAll('button');
     const [dialog, recovery] = document.querySelectorAll('dialog');
@@ -46,11 +46,11 @@ test('panels keep focus on the trigger until the editor moves it and follow the 
     dialog.style.left = '9px';
     api.open(dialog, anchor);
     assert.equal(dialog.open, true);
-    assert.equal(window.document.activeElement, anchor);
+    assertSameNode(window.document.activeElement, anchor);
     assert.equal(window.getComputedStyle(dialog).position, 'fixed');
     assert.equal(window.getComputedStyle(dialog).overflow, 'auto');
     assert.equal(recovery.hasAttribute('data-editor-panel'), false);
-    assert.deepEqual(observed, new Set([dialog, anchor]));
+    assertSameNodeSet(observed, [dialog, anchor]);
     assert.deepEqual(position(), ['80px', '95px']);
     rect.x = 750;
     rect.y = 510;
@@ -127,7 +127,7 @@ test('outside focus and pointer dismissal preserve background interaction throug
         assert.equal(dialog.open, false);
         assert.deepEqual(events.splice(0), [['cancel', true], ['close', true]]);
     }
-    assert.equal(window.document.activeElement, outside);
+    assertSameNode(window.document.activeElement, outside);
     await new Promise(resolve => window.setTimeout(resolve, 0));
     assert.equal(api.redirected(dialog), false);
 });
@@ -159,7 +159,7 @@ test('a dirty draft refuses outside dismissal and Escape respects cancel handler
         if (!api.redirected(dialog)) anchor.focus();
     });
     assert.equal(escape(field), false);
-    assert.equal(anchor.ownerDocument.activeElement, anchor);
+    assertSameNode(anchor.ownerDocument.activeElement, anchor);
     assert.deepEqual(events, [false, false]);
     assert.equal(dialog.open, false);
 });
@@ -193,7 +193,7 @@ test('moving to a new field before the queued close keeps focus there', t => {
         if (!api.redirected(dialog)) anchor.focus();
     });
     dialog.dispatchEvent(new window.Event('close'));
-    assert.equal(window.document.activeElement, outside);
+    assertSameNode(window.document.activeElement, outside);
 });
 
 test('a queued native close from a previous opening leaves the new panel intact', t => {

@@ -84,29 +84,39 @@ uses Ctrl+K for links. Select **Modern** in the search footer for Ctrl+K
 to search and Ctrl+Shift+K to edit links. On macOS, use Command instead of
 Ctrl. The browser remembers the scheme across editors.
 
-Press Alt+F10 to reach the toolbar. Select text, a range or an object to
-enable its tools. On narrow screens, swipe or use the arrows at the ends
-of the toolbar to reach more commands. In Word and Slides, choose a table
-size on the grid or enter exact row and column counts, then choose **Insert**.
+Press Alt+F10 to reach the ribbon. Select a table, chart, shape or picture
+to show its tools. Use the arrow at the bottom right of the ribbon to
+choose **Classic Ribbon** or **Single-Line Ribbon**. Narrow screens use
+one row automatically. Swipe or use the arrows to reach more commands.
+Choose **System**, **Light** or **Dark** in **View**. The browser saves
+these preferences per account. In Word's dark theme, **Switch Background**
+changes only the on-screen page.
+
+In Word and Slides, choose a table size on the grid or enter exact row
+and column counts, then choose **Insert**.
 Double-click a supported divider to fit the row or column to its contents.
-Use **Download a copy** to save and download the current file. Undo and
+Use **File** > **Download a copy** to save and download the current file. Undo and
 Redo for structural edits use retained revisions in the current tab.
 Restoring an earlier state writes a new revision. Reloads and concurrent
 changes can end the tab's history.
 
-**Version history** lists the saved revisions retained by the document
+**File** > **Version history** lists the saved revisions retained by the document
 store, including saves made outside this tab. Choose a revision to open
 a read-only preview and download that version. Editors with write access
 can confirm **Restore this version** to add it as a new revision. If the
 current file changed, reload the history before deciding whether to restore.
 
-- **Word.** In **Editing** mode, apply text highlighting from the palette or
+- **Word.** Choose **File** > **Export as HTML** to download the document
+  body as a web page. For PDF output, choose **Save as PDF via Print** and
+  select the PDF destination in your browser's print dialog.
+  In **Editing** mode, apply text highlighting from the palette or
   choose **No color**. Set paragraph line spacing to 1, 1.15, 1.5 or 2,
   or choose **Use style spacing**. Open **Paragraph settings** to adjust
   indents, spacing and exact or minimum line heights. Use **Page setup**
   to edit dimensions, margins, one to three equal columns, a different
   first page and footer numbering.
-  Double-click supported headers and footers to edit their text on the page.
+  Double-click a supported header or footer to edit it above or below the
+  dashed guide. Press Enter to save or Escape to cancel.
   Edit a linked heading in place. Matching contents labels follow it on save.
   Use the table of contents button to insert or update links and browser
   page numbers from heading styles. Open its options to reorder or customize
@@ -130,17 +140,20 @@ current file changed, reload the history before deciding whether to restore.
   the cell, or double-click to fit the contents, including your draft.
   Open **fx** with Shift+F3 to look up a function or insert it.
   **Edit formula** returns to an invalid formula. Unrelated results stay
-  visible while you fix it. Use **Worksheet view** to freeze panes and toggle gridlines.
+  visible while you fix it. Use **View** to freeze panes and toggle gridlines.
   Choose **Named ranges** beside the address box to define and edit workbook
-  or worksheet names. Use **Table tools** to rename a table, change banded
+  or worksheet names. Choose **Insert** > **Table** to preview a range
+  and any duplicate header changes before creating a table.
+  Use **Table tools** to rename a table, change banded
   rows or replace a calculated column with its verified values.
   Open **Validation options** and choose **Dropdown** on a simple worksheet to create a
   list of allowed values. Use **Data validation** to set number limits
   or edit list choices. **Filter view** can filter one column in the current
   tab or save value filters in the workbook on supported worksheet ranges.
-  Choose **Print worksheet** in the header or press Ctrl+P or Command+P
+  Choose **Page Layout** > **Print worksheet** or press Ctrl+P or Command+P
   to preview the worksheet or selection. Press
-  Shift+F2 on a cell to add a note that saves in the workbook.
+  Shift+F2 on a cell to add a note that saves in the workbook. Click
+  the cell's red triangle to open the note.
   Set font, fill, alignment, wrapping and number format on editable cells.
   Choose **No fill** in the fill color menu to restore default gridlines
   without clearing the rest of the formatting.
@@ -165,16 +178,19 @@ current file changed, reload the history before deciding whether to restore.
   Use **Insert chart** to create a column, bar, line or pie chart with an
   embedded workbook. Enter values or paste a table with series names and
   category labels. Move or resize a supported chart with its handles. Choose
-  **Duplicate slide** on the toolbar or in the thumbnail menu. Open the
+  **Duplicate slide** on **Home** or in the thumbnail menu. Open the
   menu with right-click or Shift+F10. Press Ctrl+D or Command+D with a
   thumbnail focused to duplicate its slide or with an object selected
   to duplicate the object. **Change slide layout** keeps populated fields.
-  Drag a table by its border or adjust a rounded rectangle with its
-  diamond handle. Use the toolbar to change shape fills, linear gradients,
+  Drag a table by its border. Drag across cells to copy them or apply
+  **Cell fill**. Choose **Table** > **Copy table** for the whole table.
+  Adjust a rounded rectangle with its diamond handle.
+  Use the ribbon to change shape fills, linear gradients,
   outlines and slide backgrounds. Use **Theme colors** to change the accent
   palette across supported presentations. In **Align objects**, distribute
   three or more selected objects evenly between the outer two.
   Flip a supported object from its context menu.
+  Drag either endpoint of a straight line to change its direction.
   Edit line widths, dash patterns and arrowheads. Crop or
   replace a supported picture and change its alternative text. Use the
   link shortcut to attach a web link to a supported object. Double-click

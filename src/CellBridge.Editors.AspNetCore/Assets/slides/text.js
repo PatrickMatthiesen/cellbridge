@@ -1,7 +1,7 @@
 import { bindFontPicker } from '../editor-fonts.js';
 import { cellFormatReason, rangeForCells, selectedCellElement, tableEdit } from './cell-range.js';
 import {
-    addTextButton, alignments, boxControls, colorInput, fields, findLines, fontInput, formatTools, lists, marks,
+    addTextButton, alignments, boxControls, colorInput, fields, findLines, fontInput, fontTools, formatTools, lists, marks,
     objects, previews, sizeInput, spacingInput, textTools, textToolsButton, thumbnails,
 } from './dom.js';
 import { layoutText, layoutTextBox } from './drawing.js';
@@ -213,7 +213,7 @@ export function createTextEditor({ moveHistory, notifyChange, runEdit, selectObj
         }
     }
 
-    function renderShapeText(box, slide, shape, number, miniature, editing) {
+    function renderShapeText(box, slide, shape, number, miniature, editing, interactive = editing) {
         const text = document.createElement('div');
         text.className = 'shape-text';
         box.append(text);
@@ -233,7 +233,7 @@ export function createTextEditor({ moveHistory, notifyChange, runEdit, selectObj
                 if (editing) line.title = 'Read-only paragraph';
                 text.append(line);
             }
-            if (!miniature && !model.presenting) findLines.set(paragraph, text.lastElementChild);
+            if (interactive) findLines.set(paragraph, text.lastElementChild);
         });
         layoutTextBox(text, shape);
         if (box.classList.contains('editable')) {
@@ -248,7 +248,7 @@ export function createTextEditor({ moveHistory, notifyChange, runEdit, selectObj
         }
     }
 
-    formatTools.addEventListener('mousedown', event => {
+    for (const group of [fontTools, formatTools]) group.addEventListener('mousedown', event => {
         if (event.button === 0 && document.activeElement === fields.get(selection.paragraph) &&
             event.target.closest('button, #text-color')) event.preventDefault();
     });

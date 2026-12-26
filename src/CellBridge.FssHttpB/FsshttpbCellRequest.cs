@@ -102,6 +102,12 @@ public sealed class FsshttpbCellRequest
     /// <summary>Serializes the cell request to the writer.</summary>
     public void Serialize(BinaryWriterEx writer)
     {
+        SerializePrefix(writer);
+        SerializePackageAndEnd(writer);
+    }
+
+    private void SerializePrefix(BinaryWriterEx writer)
+    {
         writer.WriteUInt16(ProtocolVersion);
         writer.WriteUInt16(MinimumVersion);
         writer.WriteUInt64(Signature);
@@ -142,7 +148,10 @@ public sealed class FsshttpbCellRequest
         {
             subRequest.Serialize(writer);
         }
+    }
 
+    private void SerializePackageAndEnd(BinaryWriterEx writer)
+    {
         // Optional data element package.
         DataElementPackage?.Serialize(writer);
 
@@ -202,16 +211,31 @@ public sealed class FsshttpbCellRequest
         }
     }
 
-    /// <summary>Serializes the cell request to a byte array.</summary>
-    public byte[] ToByteArray()
+    private BinaryWriterEx SerializeToBuffer()
     {
         var writer = new BinaryWriterEx();
-        Serialize(writer);
-        return writer.ToArray();
+        SerializePrefix(writer);
+        // All variable subrequests have run once. Only the package and a 16-bit
+        // end header remain, so a large PutChanges can fill its final array directly.
+        if (DataElementPackage is { } package && package.EstimateCapacity() >= DataElementPackage.LargePackageThreshold)
+        {
+            long length = writer.Length + package.GetSerializedLength(FsshttpbSerializationProfile.Current) + sizeof(ushort);
+            if (length <= Array.MaxLength)
+            {
+                var combined = new BinaryWriterEx((int)length);
+                writer.CopyTo(combined);
+                writer = combined;
+            }
+        }
+        SerializePackageAndEnd(writer);
+        return writer;
     }
 
+    /// <summary>Serializes the cell request to a byte array.</summary>
+    public byte[] ToByteArray() => SerializeToBuffer().MoveToArray();
+
     /// <summary>Serializes the cell request to a base64 string (as used in the SOAP payload).</summary>
-    public string ToBase64() => Convert.ToBase64String(ToByteArray());
+    public string ToBase64() => Convert.ToBase64String(SerializeToBuffer().WrittenSpan);
 
     /// <summary>
     /// Deserializes a cell request from the reader. The reader must be

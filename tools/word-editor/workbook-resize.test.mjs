@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'editor-menu.js', 'workbook-client.js', 'workbook-charts.js',
@@ -22,7 +22,7 @@ async function openWorkbook(t, initial, reply) {
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', workbookId).replaceAll('{{apiUrl}}', url), {
         url: 'https://cellbridge.test/workbook/' + workbookId, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, Event, KeyboardEvent, PointerEvent } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -132,13 +132,13 @@ test('row drag keeps the header across horizontal scroll and survives vertical v
         view({ rowHeights: { 1: 0, 2: 39 } }, 'v2'));
     const { window, grid, pointer, row, dialog, preview, writes } = workbook;
     workbook.select('D5');
-    assert.equal(row(0), null);
+    assertNoNode(row(0));
     const header = row(1);
     pointer(header.querySelector('.axis-divider'), 'pointerdown', 14, 65);
     grid.scrollLeft = 900;
     grid.dispatchEvent(new window.Event('scroll'));
     await new Promise(resolve => window.requestAnimationFrame(resolve));
-    assert.equal(row(1), header);
+    assertSameNode(row(1), header);
     grid.scrollTop = 900;
     grid.dispatchEvent(new window.Event('scroll'));
     await new Promise(resolve => window.requestAnimationFrame(resolve));
@@ -270,7 +270,7 @@ test('a drag during a draft saves the width with the cell and accepts a second d
     assert.equal(column(0).style.flexBasis, '77px');
     assert.equal(element('cell-A1').style.width, '77px');
     assert.equal(value.value, 'Draft');
-    assert.equal(window.document.activeElement, value);
+    assertSameNode(window.document.activeElement, value);
     assert.deepEqual([value.selectionStart, value.selectionEnd], [2, 4]);
     assert.equal(writes.length, 0);
     element('save').click();

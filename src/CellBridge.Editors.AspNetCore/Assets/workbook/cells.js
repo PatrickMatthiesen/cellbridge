@@ -16,7 +16,7 @@ import { changeLimit, requestLimitMessage } from './limits.js';
 import { refreshVisibleCells } from './paint.js';
 import { changesAfterSave, dimensionsAfterSave, fitsSaveRequest } from './requests.js';
 import { session } from './session.js';
-import { authoring, cursor, edits, inputState, model, pendingSorts, redo, submission, undo } from './state.js';
+import { authoring, cursor, edits, inputState, model, pendingSorts, recordHistory, redo, submission, undo } from './state.js';
 
 export function applyChanges(worksheet, values, undoing = false) {
     const modified = new Map(edits.pending.get(worksheet.name));
@@ -109,8 +109,7 @@ export function record(values, sortRange) {
     if (!applyChanges(model.sheet, changes)) return false;
     const transaction = { sheet: model.sheet.name, changes, sortRange };
     trackHistoryChange(transaction);
-    undo.push(transaction);
-    redo.length = 0;
+    recordHistory(transaction);
     updateNotice();
     updateControls();
     if (!inputState.edit) session.changed();

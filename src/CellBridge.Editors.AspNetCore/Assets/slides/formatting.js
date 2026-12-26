@@ -1,6 +1,6 @@
 import { cellFormatReason } from './cell-range.js';
 import {
-    addTextButton, alignments, boxControls, byId, colorInput, fontInput, formatReason, formatTools, lists, marks,
+    addTextButton, alignments, boxControls, byId, colorInput, fontInput, fontTools, formatReason, formatTools, lists, marks,
     mixedHint, sizeInput, spacingInput, textToolsButton,
 } from './dom.js';
 import { sizeDraft } from './drafts.js';
@@ -58,7 +58,7 @@ export function updateFormatControls(resetSize = false) {
         cellReason || 'Select an editable paragraph or table cell.';
     if (formatReason.textContent !== reason) {
         formatReason.textContent = reason;
-        formatTools.title = reason;
+        fontTools.title = formatTools.title = reason;
     }
     sizeInput.disabled = colorInput.disabled = fontInput.disabled = !format;
     byId('font-family-button').disabled = !format || !window.CellBridgeMenu;

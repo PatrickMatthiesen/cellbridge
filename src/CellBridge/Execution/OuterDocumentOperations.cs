@@ -49,17 +49,8 @@ internal static class OuterDocumentOperations
                     case SubRequestType.Versioning:
                         if (attributes.GetValueOrDefault("VersioningRequestType") != "GetVersionList")
                         { response.ErrorCode = attributes.ContainsKey("VersioningRequestType") ? "RequestNotSupported" : "InvalidArgument"; break; }
-                        var revisions = (await service.ListRevisionsAsync(resourceId, actor, cancellationToken)).ToArray();
-                        var users = revisions.Select(r => r.Author).DistinctBy(u => u.Subject).ToArray();
-                        var xml = new XElement("SubResponseData",
-                            new XElement("UserTable", users.Select((u, index) => new XElement("User",
-                                new XAttribute("UserId", index + 1), new XAttribute("UserLogin", u.Login), new XAttribute("UserName", u.DisplayName)))),
-                            new XElement("Versions", revisions.Select((r, index) => new XElement("Version",
-                                index == 0 ? new XAttribute("IsCurrent", "true") : null,
-                                new XAttribute("Number", Version(r.RevisionNumber)),
-                                new XAttribute("LastModifiedTime", r.CreatedUtc.ToFileTimeUtc()),
-                                new XAttribute("UserId", Array.FindIndex(users, u => u.Subject == r.Author.Subject) + 1)))));
-                        response.SubResponseDataXml = string.Concat(xml.Elements().Select(e => e.ToString(SaveOptions.DisableFormatting)));
+                        response.SubResponseDataXml = BuildVersionListDataXml(
+                            await service.ListRevisionsAsync(resourceId, actor, cancellationToken));
                         break;
                     case SubRequestType.Properties:
                         await PropertiesAsync(state, request, response, actor, origin, realTimeProperties, cancellationToken);
@@ -73,6 +64,36 @@ internal static class OuterDocumentOperations
         catch (NotSupportedException) { response.ErrorCode = "RequestNotSupported"; }
         catch (DocumentOperationLockException ex) { response.ErrorCode = ex.ErrorCode; }
         catch (InvalidOperationException) { response.ErrorCode = "SubRequestFail"; }
+    }
+
+    private static string BuildVersionListDataXml(IReadOnlyList<DocumentRevisionRecord> revisions)
+    {
+        var userIds = new Dictionary<string, int>(StringComparer.Ordinal);
+        var userTable = new XElement("UserTable");
+        var versions = new XElement("Versions");
+        for (var index = 0; index < revisions.Count; index++)
+        {
+            var revision = revisions[index];
+            var author = revision.Author;
+            if (!userIds.TryGetValue(author.Subject, out var userId))
+            {
+                userId = userIds.Count + 1;
+                userIds.Add(author.Subject, userId);
+                userTable.Add(new XElement("User",
+                    new XAttribute("UserId", userId),
+                    new XAttribute("UserLogin", author.Login),
+                    new XAttribute("UserName", author.DisplayName)));
+            }
+
+            versions.Add(new XElement("Version",
+                index == 0 ? new XAttribute("IsCurrent", "true") : null,
+                new XAttribute("Number", Version(revision.RevisionNumber)),
+                new XAttribute("LastModifiedTime", revision.CreatedUtc.ToFileTimeUtc()),
+                new XAttribute("UserId", userId)));
+        }
+
+        return userTable.ToString(SaveOptions.DisableFormatting) +
+            versions.ToString(SaveOptions.DisableFormatting);
     }
 
     public static string Version(ulong number) => number.ToString(CultureInfo.InvariantCulture) + ".0";

@@ -9,6 +9,7 @@ using CellBridge.Client;
 using CellBridge.Client.Word;
 using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Options;
 
@@ -97,11 +98,34 @@ internal static partial class BrowserDocumentEndpoints
         // A reader may download the exact revision they see.
         if (context.Request.Query["version"] != Version(opened.Package)) return Stale(format);
 
-        var input = BrowserPackageInput.TryRead(opened.Content, MaxPackageBytes, context.RequestAborted);
-        if (input is null) return PackageTooLarge(format);
+        context.RequestAborted.ThrowIfCancellationRequested();
+        // OpenDocumentAsync verifies the package length and hash before returning
+        // a seekable file. Both callers have checked the editor's size limit.
         context.Response.Headers.XContentTypeOptions = "nosniff";
         context.Response.Headers.ContentSecurityPolicy = "sandbox; default-src 'none'";
-        return Results.File(input.Value.Bytes, mediaType, Path.GetFileName(opened.Current.Path));
+        return Results.File(opened.Content, mediaType, Path.GetFileName(opened.Current.Path));
+    }
+
+    private static async Task<IResult> UsePackageAsync(HttpContext context, DocumentDownload opened,
+        Func<DocumentDownload, Task<IResult>> action)
+    {
+        var streaming = false;
+        try
+        {
+            var result = await action(opened);
+            if (result is FileStreamHttpResult file && ReferenceEquals(file.FileStream, opened.Content))
+            {
+                // A file result writes after the handler returns. Also cover a response
+                // that ends before the framework starts executing the result.
+                context.Response.RegisterForDisposeAsync(opened);
+                streaming = true;
+            }
+            return result;
+        }
+        finally
+        {
+            if (!streaming) await opened.DisposeAsync();
+        }
     }
 
     private static void MapDocument<TRequest, TContent>(RouteGroupBuilder routes, string pattern, DocumentFormat format, Guid? mount,
@@ -117,33 +141,34 @@ internal static partial class BrowserDocumentEndpoints
         routes.MapPost(pattern, (Guid id, HttpContext context, CellBridgeDocumentService documents,
             IAntiforgery antiforgery) => RunAsync(context, id, format,
                 actor => WithCurrentDocumentAsync(context, id, actor, documents, antiforgery, format, validate,
-                    (opened, edit) => SaveAsync(context, documents, actor, antiforgery, opened, edit))));
+                    (opened, edit) => SaveAsync(context, documents, actor, antiforgery, opened.Current, opened.Content, edit),
+                    (head, edit) => SaveAsync(context, documents, actor, antiforgery, head, null, edit))));
 
         async Task<IResult> SaveAsync(HttpContext context, CellBridgeDocumentService documents, CellBridgeActor actor,
-            IAntiforgery antiforgery, DocumentDownload opened, TRequest edit)
+            IAntiforgery antiforgery, DocumentHead current, Stream? original, TRequest edit)
         {
             var (restored, history, historyError) = edit is IHistorySaveRequest historyRequest
-                ? await PrepareHistoryAsync(context, documents, actor, format, opened, historyRequest, mount)
+                ? await PrepareHistoryAsync(context, documents, actor, format, current, historyRequest, mount)
                 : default;
             if (historyError is not null) return historyError;
-            var (candidate, project) = restored is null ? apply(opened.Content, edit, actor) : (restored, null);
+            var (candidate, project) = restored is null ? apply(original!, edit, actor) : (restored, null);
             using var updated = candidate;
             if (CheckPackageSize(updated.Length, format) is { } error) return error;
             updated.Position = 0;
-            using var scope = mount.HasValue ? new BrowserMergeScope(opened.Package, format.Extension) : null;
+            using var scope = mount.HasValue ? new BrowserMergeScope(current.Package, format.Extension) : null;
             // A prepared reader must validate the same serialized candidate that we pass to commit.
             var content = project is not null ? project(scope) : read(updated, scope);
             var mergeScope = scope?.Finish();
             if (restored is not null && format.Extension != ".xlsx")
             {
-                var latest = await documents.GetDocumentMetadataAsync(opened.Package.ResourceId, actor, context.RequestAborted);
-                if (latest.Package != opened.Package || latest.Security.AuthorizationPolicy != opened.Current.Security.AuthorizationPolicy)
+                var latest = await documents.GetDocumentMetadataAsync(current.ResourceId, actor, context.RequestAborted);
+                if (latest.Package != current.Package || latest.Security.AuthorizationPolicy != current.Security.AuthorizationPolicy)
                     return Stale(format);
             }
-            var saved = await CommitPackageAsync(context, actor, opened.Package, updated);
-            var view = View(context, antiforgery, opened.Current.Path, saved, actor, true, mergeScope, mount);
+            var saved = await CommitPackageAsync(context, actor, current.Package, updated);
+            var view = View(context, antiforgery, current.Path, saved, actor, true, mergeScope, mount);
             return respond(view, content, ReadImageDigestHeader(context.Request),
-                history?.Complete(saved, view.Version, opened.Package.RevisionNumber, edit.Version!) ?? default);
+                history?.Complete(saved, view.Version, current.Package.RevisionNumber, edit.Version!) ?? default);
         }
     }
 
@@ -161,13 +186,28 @@ internal static partial class BrowserDocumentEndpoints
 
     private static async Task<IResult> WithCurrentDocumentAsync<TRequest>(HttpContext context, Guid id, CellBridgeActor actor,
         CellBridgeDocumentService documents, IAntiforgery antiforgery, DocumentFormat format,
-        Func<TRequest, bool> validate, Func<DocumentDownload, TRequest, Task<IResult>> action) where TRequest : class, ISaveRequest
+        Func<TRequest, bool> validate, Func<DocumentDownload, TRequest, Task<IResult>> action,
+        Func<DocumentHead, TRequest, Task<IResult>>? restore = null) where TRequest : class, ISaveRequest
     {
         var (edit, requestError) = await ReadJsonCommandAsync<TRequest>(context, antiforgery, format, SaveJson,
             $"Send {format.Kind} changes as JSON.");
         if (requestError is not null) return requestError;
         if (edit?.Version is not { Length: > 0 and <= 48 } version || !validate(edit))
             return Error(StatusCodes.Status400BadRequest, format.InvalidEditMessage);
+
+        if (restore is not null && edit is IHistorySaveRequest { Restore.ValueKind: not JsonValueKind.Undefined })
+        {
+            var ct = context.RequestAborted;
+            var head = await documents.GetDocumentMetadataAsync(id, actor, ct);
+            await RequireAccessAsync(documents, actor, head, RestoreAccess, ct);
+            if (CheckDocument(head, format) is { } error) return error;
+            if (Version(head.Package) != version) return Stale(format);
+
+            // The restore opens the target package. Under the save gate, the coauthor commit
+            // checks the current package's storage index, length and digest before upload.
+            ValidateRestoreHead(head, documents.Provider.Limits);
+            return await restore(head, edit);
+        }
 
         return await WithOpenDocumentAsync(context, id, actor, documents, format, version, operations: false,
             (opened, _) => action(opened, edit));
@@ -188,16 +228,19 @@ internal static partial class BrowserDocumentEndpoints
             : CheckDocument(head, format) ?? CheckVersion(head.Package);
         if (error is not null) return error;
 
-        await using var opened = await documents.OpenDocumentAsync(new DocumentIdentity.Resource(id), null, actor,
+        var package = await documents.OpenDocumentAsync(new DocumentIdentity.Resource(id), null, actor,
             cancellationToken);
-        // Editor routes check the opened version and package before the access recheck.
-        if (!operations && (CheckVersion(opened.Package) ?? CheckDocument(opened.Current, format)) is { } changed)
-            return changed;
+        return await UsePackageAsync(context, package, async opened =>
+        {
+            // Editor routes check the opened version and package before the access recheck.
+            if (!operations && (CheckVersion(opened.Package) ?? CheckDocument(opened.Current, format)) is { } changed)
+                return changed;
 
-        var access = await RequireAccessAsync(documents, actor, opened.Current, required, cancellationToken);
-        if (operations && CheckOperationDocument(opened.Current, opened.Package) is { } operationError)
-            return operationError;
-        return await action(opened, access);
+            var access = await RequireAccessAsync(documents, actor, opened.Current, required, cancellationToken);
+            if (operations && CheckOperationDocument(opened.Current, opened.Package) is { } operationError)
+                return operationError;
+            return await action(opened, access);
+        });
 
         IResult? CheckVersion(DocumentPackage package) =>
             expectedVersion is not null && Version(package) != expectedVersion ? Stale(format) : null;
@@ -310,7 +353,7 @@ internal static partial class BrowserDocumentEndpoints
         Stream stream, WordSaveRequest edit, CellBridgeActor actor) => edit switch
     {
         { StyleEdit: { } style } => (WordEditingPackage.EditStyle(stream, style), null),
-        { ReferenceEdit: { } reference } => (WordEditingPackage.EditReference(stream, reference), null),
+        { ReferenceEdit: { } reference } => BrowserWord.PrepareReferenceEdit(stream, reference),
         { TableEdit: { } table } => (WordEditingPackage.EditTable(stream, table), null),
         { PictureInsert: { } picture } => BrowserWord.PreparePictureInsert(stream, picture),
         { ObjectEdit: { } change } => (WordEditingPackage.EditObject(stream, change), null),

@@ -1,16 +1,20 @@
 import { tableLayouts } from '../../word-tables.js';
 import { alignments, lists, styleTags, validLineSpacing, validParagraphSettings, validRun } from '../document/format.js';
 import { model } from '../document/sources.js';
+import { sync } from '../session.js';
 
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const requestEncoder = new TextEncoder();
 const api = document.body.dataset.apiUrl;
+
+export const readOnlySaveMessage = 'Editing access changed. Use Save when access is restored, or copy your unsaved edits.';
 
 function parseResponse(data) {
     if (!data || typeof data.name !== 'string' || typeof data.canEdit !== 'boolean' ||
         typeof data.csrfToken !== 'string' || (typeof data.version !== 'string' && !Number.isSafeInteger(data.version)) ||
         (data.history != null && (typeof data.history !== 'string' || !data.history)) ||
         (data.presenceScope != null && typeof data.presenceScope !== 'string') ||
+        (data.layout?.useBasicStyles != null && typeof data.layout.useBasicStyles !== 'boolean') ||
         !Array.isArray(data.paragraphs)) {
         throw new Error('The server returned an invalid document.');
     }
@@ -81,6 +85,7 @@ export async function request(options, revision) {
 }
 
 export async function post(writer, change, revision = model.revision) {
+    if (sync.writeAccessUnconfirmed || revision.canWrite === false) throw new Error(readOnlySaveMessage);
     const body = JSON.stringify({ version: revision.version, history: revision.history ?? undefined, ...change });
     if (requestEncoder.encode(body).length > MAX_REQUEST_BYTES) {
         throw new Error('This document exceeds the 2 MiB browser save limit.');

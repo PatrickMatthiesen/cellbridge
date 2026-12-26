@@ -19,6 +19,29 @@ import { renderStyleGallery } from '../toolbar/style-gallery.js';
 import { clearServerHistory, resumeHistory } from './history.js';
 import { showNotice } from './notice.js';
 
+const projectedBaselines = new WeakMap();
+const sameProjection = (before, after) => JSON.stringify(before) === JSON.stringify(after);
+
+export function rebuildSavedBaseline(paragraphs) {
+    model.sourceByKey.clear();
+    model.sourceRuns.clear();
+    model.baseline = makeDocument(paragraphs, model);
+    projectedBaselines.set(model.revision, model.baseline);
+}
+
+function canReuseBaseline(data) {
+    const { baseline, revision } = model;
+    // A paragraph save can leave a baseline assembled from local edits.
+    // Reuse only a clean body projected from the current server revision.
+    return view.state.doc === baseline && projectedBaselines.get(revision) === baseline &&
+        !data.historyReset && data.mergeScope === revision.mergeScope &&
+        sameProjection(revision.paragraphs, data.paragraphs) &&
+        sameProjection(revision.layout?.blocks, data.layout?.blocks) &&
+        sameProjection(revision.layout?.styles, data.layout?.styles) &&
+        ['canEdit', 'canWrite', 'canReview', 'trackChanges'].every(key => revision[key] === data[key]) &&
+        ['revisions', 'comments'].every(key => sameProjection(revision[key], data[key]));
+}
+
 export function useRevision(data, reviewResult) {
     if (byId(objectMenuId)) window.CellBridgeMenu.close();
     model.revision = data;
@@ -26,7 +49,7 @@ export function useRevision(data, reviewResult) {
     const contentsAction = hasContents ? 'Update table of contents' : 'Insert table of contents';
     references.button.setAttribute('aria-label', contentsAction);
     references.button.title = contentsAction + ' from headings (TOC)';
-    renderStyleGallery(data.layout?.styles ?? []);
+    renderStyleGallery(data.layout?.styles ?? [], data.layout?.useBasicStyles);
     setPageSize(data.layout?.page);
     const page = data.layout?.page;
     const availableOptions = ['Page size', 'orientation', 'margins'];
@@ -58,12 +81,12 @@ export function useRevision(data, reviewResult) {
     document.title = `${data.name} · CellBridge`;
 }
 
-export function replaceSavedDocument(paragraphs, select, local) {
+export function replaceSavedDocument(paragraphs, select, local, reuseBaseline) {
     const query = searchKey.getState(view.state).query;
     const commentTarget = commentAnchor();
     const previous = view.state.doc;
     const mapping = local && local.mergeScope === model.revision.mergeScope &&
-        JSON.stringify(local.paragraphs) === JSON.stringify(paragraphs) && mapSavedSources(local.state.doc, paragraphs);
+        sameProjection(local.paragraphs, paragraphs) && mapSavedSources(local.state.doc, paragraphs);
     const { plugins } = view.state;
     if (mapping) {
         installSources(mapping);
@@ -74,9 +97,8 @@ export function replaceSavedDocument(paragraphs, select, local) {
     } else {
         if (local) clearServerHistory();
         resumeHistory(0);
-        model.sourceByKey.clear();
-        model.sourceRuns.clear();
-        model.baseline = makeDocument(paragraphs, model);
+        if (reuseBaseline) projectedBaselines.set(model.revision, model.baseline);
+        else rebuildSavedBaseline(paragraphs);
         view.updateState(EditorState.create({ doc: model.baseline, plugins, selection: select?.(model.baseline) }));
     }
     if (drafts.comment) {
@@ -92,21 +114,21 @@ export function replaceSavedDocument(paragraphs, select, local) {
 
 export function installPeerRevision(data) {
     clearServerHistory();
-    sync.peerRefreshPending = false;
     installServerRevision(data);
 }
 
-export function installServerRevision(data, local) {
+export function installServerRevision(data, local, { preserveUnchangedBody = false } = {}) {
     const { selection } = view.state;
     const protectedSelection = captureProtectedSelection();
     const focused = document.activeElement;
     const scroll = [document.scrollingElement ?? document.documentElement, controls.outline, byId('review-content')]
         .map(element => ({ element, top: element.scrollTop, left: element.scrollLeft }));
-    const focusFallback = controls.outlineItems.contains(focused) ? controls.outline.querySelector('summary')
-        : view.dom.contains(focused) || controls.tools.contains(focused) ? view.dom : null;
+    const fromOutline = controls.outlineItems.contains(focused);
+    const fromEditor = view.dom.contains(focused) || controls.tools.contains(focused);
 
+    const reuseBaseline = preserveUnchangedBody && !local && canReuseBaseline(data);
     useRevision(data);
-    replaceSavedDocument(data.paragraphs, doc => refreshedSelection(doc, selection, protectedSelection), local);
+    replaceSavedDocument(data.paragraphs, doc => refreshedSelection(doc, selection, protectedSelection), local, reuseBaseline);
     sync.autosaved = false;
     sync.failure = null;
     sync.recoveryParagraphs = undefined;
@@ -117,7 +139,11 @@ export function installServerRevision(data, local) {
     const preview = refreshedProtectedPreview(protectedSelection);
     if (preview?.tabIndex >= 0 && (focused === protectedSelection.dom || focused === view.dom)) {
         preview.focus({ preventScroll: true });
-    } else if (document.activeElement !== focused) focusFallback?.focus({ preventScroll: true });
+    } else if (document.activeElement !== focused && (fromOutline || fromEditor)) {
+        // A replaced heading must not send the next Undo to the filter input.
+        const target = fromOutline && focused.isConnected && !focused.parentElement.hidden ? focused : view.dom;
+        target.focus({ preventScroll: true });
+    }
     if (preview) {
         const anchor = previewTextPosition(preview, protectedSelection.anchor);
         const focus = previewTextPosition(preview, protectedSelection.focus);

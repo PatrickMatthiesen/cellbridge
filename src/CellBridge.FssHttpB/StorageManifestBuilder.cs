@@ -484,63 +484,9 @@ public static class StorageManifestBuilder
     {
         ArgumentNullException.ThrowIfNull(objectData);
 
-        var payloadWriter = new BinaryWriterEx();
-
-        // --- Object Group Declarations (compound) ---
-        var declarationsWriter = new BinaryWriterEx();
-
-        // Object Group Object Declare: 16-bit header + 5 fields.
-        var declareWriter = new BinaryWriterEx();
-        objectGuid.Serialize(declareWriter);
-        new Compact64bitInt(1).Serialize(declareWriter);          // Object Partition ID
-        new Compact64bitInt(objectDataSize).Serialize(declareWriter); // Object Data Size
-        new Compact64bitInt(0).Serialize(declareWriter);          // Opaque data has no object references
-        new Compact64bitInt(0).Serialize(declareWriter);          // Cell References Count
-        var declareHeader = new StreamObjectHeaderStart16Bit(
-            StreamObjectTypeHeaderStart.ObjectGroupObjectDeclare, declareWriter.Length);
-        declareHeader.Serialize(declarationsWriter);
-        declareWriter.CopyTo(declarationsWriter);
-
-        var declarationsHeader = new StreamObjectHeaderStart32Bit(
-            StreamObjectTypeHeaderStart.ObjectGroupDeclarations, 0);
-        declarationsHeader.Serialize(payloadWriter);
-        declarationsWriter.CopyTo(payloadWriter);
-        new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.ObjectGroupDeclarations)
-            .Serialize(payloadWriter);
-
-        // --- Object Group Data (compound) ---
-        var dataWriter = new BinaryWriterEx();
-
-        // Object Group Object Data: 16/32-bit header + ExGUIDArray + CellIDArray + BinaryItem.
-        var objectDataWriter = new BinaryWriterEx();
-
-        // Object Extended GUID Array: compact count + ExGuids.
-        new Compact64bitInt(0).Serialize(objectDataWriter);
-
-        // Cell ID Array: compact count (0) + no entries.
-        new Compact64bitInt(0).Serialize(objectDataWriter);
-
-        // Data: Binary Item (compact length + raw bytes).
-        new BinaryItem(objectData).Serialize(objectDataWriter);
-
-        var objectDataHeader = new StreamObjectHeaderStart32Bit(
-            StreamObjectTypeHeaderStart.ObjectGroupObjectData, objectDataWriter.Length);
-        objectDataHeader.Serialize(dataWriter);
-        objectDataWriter.CopyTo(dataWriter);
-
-        var dataHeader = new StreamObjectHeaderStart32Bit(
-            StreamObjectTypeHeaderStart.ObjectGroupData, 0);
-        dataHeader.Serialize(payloadWriter);
-        dataWriter.CopyTo(payloadWriter);
-        new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.ObjectGroupData)
-            .Serialize(payloadWriter);
-
-        return new DataElement(
-            DataElementType.ObjectGroupDataElementData,
-            dataElementGuid,
-            serialNumber)
+        return new DataElement(DataElementType.ObjectGroupDataElementData, dataElementGuid, serialNumber)
         {
-            Data = payloadWriter.ToArray(),
+            Data = FileObjectGroupSerializer.SerializeOpaque(objectGuid, objectDataSize, objectData),
         };
     }
 
@@ -589,45 +535,39 @@ public static class StorageManifestBuilder
     {
         ArgumentNullException.ThrowIfNull(fileContent);
 
-        // The current wire layout uses the 3-byte compact-integer form in
-        // both Knowledge entries, matching the MS-FSSHTTPB example headers
-        // (CellKnowledgeRange length 20 and WaterlineKnowledgeEntry length 21).
-        ulong responseKnowledge = Math.Max(knowledgeSequence ?? (ulong)fileContent.Length, 73507UL);
+        var identity = new StableIdentity(
+            storageManifestGuid ?? new ExGuid(1, Guid.NewGuid()),
+            cellManifestGuid ?? new ExGuid(2, Guid.NewGuid()),
+            revisionManifestGuid ?? new ExGuid(3, Guid.NewGuid()),
+            objectGroupGuid ?? new ExGuid(4, Guid.NewGuid()),
+            objectDataBlobGuid ?? new ExGuid(5, Guid.NewGuid()),
+            objectGuid ?? new ExGuid(6, Guid.NewGuid()),
+            revisionId ?? new ExGuid(7, Guid.NewGuid()),
+            cellId ?? new CellId(new ExGuid(1, RootExtendedGuid), new ExGuid(1, CellSecondExtendedGuid)),
+            serialGuid ?? Guid.NewGuid());
+        var group = FileObjectGroupSerializer.SerializeOpaque(identity.ObjectGuid, (ulong)fileContent.Length, fileContent);
+        return BuildResponse(requestId, identity, knowledgeSequence ?? (ulong)fileContent.Length, group);
+    }
 
-        storageManifestGuid ??= new ExGuid(1, Guid.NewGuid());
-        cellManifestGuid ??= new ExGuid(2, Guid.NewGuid());
-        revisionManifestGuid ??= new ExGuid(3, Guid.NewGuid());
-        objectGroupGuid ??= new ExGuid(4, Guid.NewGuid());
-        objectDataBlobGuid ??= new ExGuid(5, Guid.NewGuid());
-        objectGuid ??= new ExGuid(6, Guid.NewGuid());
-        revisionId ??= new ExGuid(7, Guid.NewGuid());
-        var baseRevisionId = ExGuid.Null;
-        cellId ??= new CellId(
-            new ExGuid(1, RootExtendedGuid),
-            new ExGuid(1, CellSecondExtendedGuid));
+    // File nodes and opaque objects share the same manifest and index. Build only the selected group.
+    internal static FsshttpbResponse BuildResponse(ulong requestId, StableIdentity identity,
+        ulong knowledgeSequence, byte[] objectGroupData)
+    {
+        var (storageManifest, cellManifest, revisionManifest, objectGroup, objectDataBlob, objectIdentifier,
+            revision, cell, serial) = identity;
+        // The example Knowledge entries use the 3-byte compact integer form.
+        ulong responseKnowledge = Math.Max(knowledgeSequence, 73507UL);
 
         // The manifest data-element IDs are document-specific, but the root
         // declared by both StorageManifest and RevisionManifest is the fixed
         // protocol root. SharePoint emits ExGuid(2, RootExtendedGuid) here.
         var manifestRoot = new ExGuid(2, RootExtendedGuid);
 
-        serialGuid ??= Guid.NewGuid();
-        Guid serial = serialGuid.Value;
         var storageManifestSerial = new SerialNumber(serial, 1);
         var cellManifestSerial = new SerialNumber(serial, 2);
         var revisionManifestSerial = new SerialNumber(serial, 3);
         var objectGroupSerial = new SerialNumber(serial, 4);
         var objectDataBlobSerial = new SerialNumber(serial, 5);
-
-        // Build the data element graph.
-          ExGuid storageManifest = storageManifestGuid;
-          ExGuid cellManifest = cellManifestGuid;
-          ExGuid revisionManifest = revisionManifestGuid;
-          ExGuid objectGroup = objectGroupGuid;
-          ExGuid objectDataBlob = objectDataBlobGuid;
-          ExGuid objectIdentifier = objectGuid;
-          ExGuid revision = revisionId;
-          CellId cell = cellId;
 
         var storageManifestElement = BuildStorageManifestDataElement(
             storageManifest, storageManifestSerial, manifestRoot, cell);
@@ -637,12 +577,13 @@ public static class StorageManifestBuilder
 
         var revisionManifestElement = BuildRevisionManifestDataElement(
             revisionManifest, revisionManifestSerial,
-            revision, baseRevisionId,
+            revision, ExGuid.Null,
             manifestRoot, objectIdentifier, objectGroup);
 
-        var objectGroupElement = BuildObjectGroupDataElement(
-            objectGroup, objectGroupSerial,
-               objectIdentifier, (ulong)fileContent.Length, fileContent);
+        var objectGroupElement = new DataElement(DataElementType.ObjectGroupDataElementData, objectGroup, objectGroupSerial)
+        {
+            Data = objectGroupData,
+        };
 
         // The file bytes are carried by ObjectGroupObjectData. An
         // ObjectDataBLOB is a different graph form and must not be appended

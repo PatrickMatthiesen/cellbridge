@@ -8,7 +8,8 @@ namespace CellBridge.AspNetCore;
 public sealed partial class CellBridgeDocumentService
 {
     private async ValueTask<CellExecution> QueryPartitionAsync(Guid id, DocumentPartitionKind kind,
-        FsshttpbCellSubRequest operation, CellBridgeActor actor, CancellationToken cancellationToken)
+        FsshttpbCellSubRequest operation, CellBridgeActor actor, DocumentPackage? expectedPackage,
+        CancellationToken cancellationToken)
     {
         var request = operation.Data as QueryChangesSubRequestData;
         ulong? revisionNumber = null;
@@ -21,6 +22,7 @@ public sealed partial class CellBridgeDocumentService
             if (major != 0)
                 revisionNumber = major;
         }
+        var unsupportedControls = !FileQueryResponseBuilder.SupportsControls(request);
         if (kind == DocumentPartitionKind.EditorsTable)
         {
             if (revisionNumber is { } number)
@@ -37,14 +39,22 @@ public sealed partial class CellBridgeDocumentService
                 controls = expired.Current;
                 Demand(actor, controls.Head, DocumentAccess.Read);
             }
+            if (unsupportedControls)
+                return new(FileQueryResponseBuilder.Unsupported(operation.RequestId), controls.Head);
             var document = StoredDocument.RestoreControl(controls);
             var editors = document.EditorsTablePartition;
             return new(ShapeGeneratedPartition(EditorsQuery(document, editors, operation.RequestId, controls.Head), editors,
                 operation), controls.Head);
         }
+        var isScoped = FileQueryResponseBuilder.IsScoped(request);
         var read = await provider.Documents.ReadPartitionAsync(id,
-            new((int)kind) { RevisionNumber = revisionNumber, IncludeCatalog = true,
-                IncludeBindings = FileQueryResponseBuilder.IsScoped(request), IncludeMappings = true }, cancellationToken);
+            new((int)kind)
+            {
+                RevisionNumber = revisionNumber,
+                IncludeCatalog = !unsupportedControls,
+                IncludeBindings = !unsupportedControls && isScoped,
+                IncludeMappings = !unsupportedControls,
+            }, cancellationToken);
         if (read is null)
         {
             if (revisionNumber is not null) return await MissingRevisionAsync();
@@ -52,6 +62,14 @@ public sealed partial class CellBridgeDocumentService
         }
         if (read.Current.IsDeleted) throw MissingDocument();
         Demand(actor, read.Current, DocumentAccess.Read);
+        // A host-managed save can race a replacement between query pages. Check
+        // the authorized snapshot before following the old cell or reading payloads.
+        if (expectedPackage is not null && (!MatchesPackageRevision(expectedPackage, read.Current) ||
+            read.Partition.StorageIndex != expectedPackage.Root.StorageIndex))
+            return Wrap(Failure(operation.RequestId, CellErrorCode.CoherencyFailure,
+                "The selected file version changed.", RequestTypes.QueryChanges), read.Current);
+        if (unsupportedControls)
+            return new(FileQueryResponseBuilder.Unsupported(operation.RequestId), read.Current);
         var partition = read.Partition;
         if (partition.StorageIndex is null)
         {
@@ -64,33 +82,60 @@ public sealed partial class CellBridgeDocumentService
         }
         var scope = new IndexedGraphScope(id, read.Current.LifecycleGeneration, (int)kind);
         var indexId = partition.StorageIndex ?? throw new StorageCorruptionException("Missing selected storage index.");
+        var indexSerial = partition.StorageIndexSerial ?? throw new StorageCorruptionException("Missing server index serial.");
         var mappings = read.Mappings;
         var index = new DataElement(DataElementType.StorageIndexDataElementData, StorageIds.Restore(indexId),
-            partition.StorageIndexSerial is { } serial ? new(serial.Guid, serial.Value) : throw new StorageCorruptionException("Missing server index serial."))
-        { Data = StorageIndexPatch.Serialize(mappings.Select(RestoreMapping)) };
-        var descriptors = read.Elements.ToDictionary(element => element.Id);
-        var loaded = new Dictionary<ExtendedId, DataElement> { [indexId] = index };
-        var cells = mappings.Where(mapping => mapping.Key.Kind == IndexedMappingKind.Cell && !IsNull(mapping.Target))
-            .Select(mapping => mapping.Key.Cell ?? throw new StorageCorruptionException("Missing cell mapping identity."))
-            .Select(cell => new CellId(StorageIds.Restore(cell.LongId), StorageIds.Restore(cell.ShortId))).ToArray();
+            new(indexSerial.Guid, indexSerial.Value));
+        byte[] SerializeIndex() => index.Data ??= StorageIndexPatch.Serialize(mappings.Select(RestoreMapping));
+        var loaded = new Dictionary<ExtendedId, DataElement>();
+        // A whole-partition query reads only the file manifest before selection.
+        // A scoped closure can dereference many elements and needs random access.
+        var descriptors = isScoped ? read.Elements.ToDictionary(element => element.Id) : null;
+        var mappingLookup = new Dictionary<IndexedMappingKey, IndexedStorageMapping>(mappings.Length);
+        var indexMappingSerials = new List<SerialNumber>(mappings.Length);
+        IndexedCellId? firstCell = null;
+        foreach (var mapping in mappings)
+        {
+            if (mapping.Scope != scope || !mappingLookup.TryAdd(mapping.Key, mapping))
+                throw new StorageCorruptionException("Invalid or duplicate storage-index mapping.");
+            if (mapping.Serial.Guid != Guid.Empty)
+                indexMappingSerials.Add(new(mapping.Serial.Guid, mapping.Serial.Value));
+            if (mapping.Key.Kind == IndexedMappingKind.Cell && !IsNull(mapping.Target))
+                firstCell ??= mapping.Key.Cell ?? throw new StorageCorruptionException("Missing cell mapping identity.");
+        }
+
+        CellId cell;
         if (kind == DocumentPartitionKind.FileContents)
         {
-            var manifest = mappings.SingleOrDefault(mapping => mapping.Key.Kind == IndexedMappingKind.Manifest && !IsNull(mapping.Target))
-                ?? throw new StorageCorruptionException("Missing file storage manifest.");
-            cells = PartitionGraphSnapshot.ReadFileCells(index, await ReadElement(scope, manifest.Target, cancellationToken)).ToArray();
+            if (!mappingLookup.TryGetValue(new(IndexedMappingKind.Manifest), out var manifest) || IsNull(manifest.Target))
+                throw new StorageCorruptionException("Missing file storage manifest.");
+            var storage = IndexedGraphRecords.ReadStorageManifest(await ReadElement(scope, manifest.Target, cancellationToken));
+            if (storage.Schema != StorageManifestBuilder.StorageManifestSchemaGuid)
+                throw new InvalidDataException($"Unexpected storage-manifest schema GUID {storage.Schema}.");
+            // ReadStorageManifest rejects duplicate root identifiers.
+            cell = storage.Roots.SingleOrDefault(root => root.Root.Value == 2 &&
+                root.Root.Guid == StorageManifestBuilder.RootExtendedGuid)?.Cell
+                ?? throw new InvalidDataException("Storage manifest does not contain its fixed file root.");
+            if (!mappingLookup.ContainsKey(new(IndexedMappingKind.Cell, Cell: IndexedDocumentGraph.Capture(cell))))
+                throw new InvalidDataException("Selected index does not map its file root cell.");
         }
-        if (!FileQueryResponseBuilder.Supports(request, cells)) return new(FileQueryResponseBuilder.Unsupported(operation.RequestId), read.Current);
-        var cell = FileQueryResponseBuilder.IsScoped(request) ? request!.CellId! : cells.FirstOrDefault() ??
-            new CellId(StorageIds.Restore(partition.Identity.CellLong), StorageIds.Restore(partition.Identity.CellShort));
-        IReadOnlySet<ExGuid>? required = null;
-        if (FileQueryResponseBuilder.IsScoped(request))
+        else
         {
+            cell = new CellId(StorageIds.Restore(firstCell?.LongId ?? partition.Identity.CellLong),
+                StorageIds.Restore(firstCell?.ShortId ?? partition.Identity.CellShort));
+        }
+        IReadOnlySet<ExGuid>? required = null;
+        if (isScoped)
+        {
+            cell = request!.CellId!;
             var indexedCell = IndexedDocumentGraph.Capture(cell);
-            var mapping = mappings.SingleOrDefault(value => value.Key.Kind == IndexedMappingKind.Cell && value.Key.Cell == indexedCell && !IsNull(value.Target));
-            if (mapping is null) return new(FileQueryResponseBuilder.Unsupported(operation.RequestId), read.Current);
-            var revisionId = IndexedDocumentGraph.Capture(IndexedGraphRecords.ReadCellRevision(await ReadElement(scope, mapping.Target, cancellationToken)));
-            var revisionMapping = await provider.Documents.FindMappingAsync(scope, indexId,
-                new(IndexedMappingKind.Revision, Revision: revisionId), cancellationToken) ?? throw new StorageCorruptionException("Missing selected revision mapping.");
+            if (!mappingLookup.TryGetValue(new(IndexedMappingKind.Cell, Cell: indexedCell), out var scopedCellMapping) ||
+                IsNull(scopedCellMapping.Target))
+                return new(FileQueryResponseBuilder.Unsupported(operation.RequestId), read.Current);
+            var revisionId = IndexedDocumentGraph.Capture(IndexedGraphRecords.ReadCellRevision(
+                await ReadElement(scope, scopedCellMapping.Target, cancellationToken)));
+            var revisionMapping = mappingLookup.GetValueOrDefault(new(IndexedMappingKind.Revision, Revision: revisionId))
+                ?? throw new StorageCorruptionException("Missing selected revision mapping.");
             var revision = await provider.Documents.ReadRevisionAsync(scope, revisionMapping.Target, cancellationToken)
                 ?? throw new StorageCorruptionException("Missing selected revision manifest.");
             var selected = new IndexedResolvedCell(scope, indexedCell, revisionId, revision.Roots,
@@ -99,29 +144,76 @@ public sealed partial class CellBridgeDocumentService
             // default depth. Each distinct ancestor needs a catalog element, so the
             // coherent catalog bounds this iterative walk without a second policy cap.
             var queryLimits = provider.Limits.GraphTraversalLimits() with { MaxRevisionDepth = Math.Max(1, read.Elements.Length) };
-            required = (await IndexedDocumentGraph.RequiredElementsAsync(scope, indexId, selected, provider.Documents,
+            // Prefetch only the exact revision's declared groups. The closure resolves
+            // ancestors and referenced cells as needed with the original traversal limits.
+            IReadOnlyDictionary<ExtendedId, ImmutableArray<IndexedObjectDefinition>>? groups = null;
+            if (provider.Documents is IIndexedGroupBatchSource batchSource &&
+                revision.Scope == scope && revision.ElementId == revisionMapping.Target && revision.RevisionId == revisionId &&
+                revision.ObjectGroups.Length > 1 && revision.ObjectGroups.Length <= queryLimits.MaxReferenceVisits)
+                groups = await batchSource.ReadGroupsAsync(scope, revision.ObjectGroups, cancellationToken);
+            var scopedSource = new ScopedMappingSource(provider.Documents, scope, indexId, mappingLookup,
+                revisionMapping.Target, revision, groups);
+            required = (await IndexedDocumentGraph.RequiredElementsAsync(scope, indexId, selected, scopedSource,
                 ReadElement, queryLimits, cancellationToken))
                 .Select(StorageIds.Restore).ToHashSet();
         }
-        var metadata = read.Elements.Select(element => new DataElement((DataElementType)element.Type,
-            StorageIds.Restore(element.Id), new(element.Serial.Guid, element.Serial.Value))).Append(index).ToArray();
-        var mappingSerials = new Dictionary<ExGuid, IReadOnlyList<SerialNumber>>
-        { [index.DataElementExtendedGuid] = mappings.Where(mapping => mapping.Serial.Guid != Guid.Empty)
-            .Select(mapping => new SerialNumber(mapping.Serial.Guid, mapping.Serial.Value)).ToArray() };
+        bool hasMaxDataElements = request?.MaxDataElements is > 0;
+        if (hasMaxDataElements) SerializeIndex();
+        var metadata = new DataElement[read.Elements.Length + 1];
+        Dictionary<ExGuid, long>? payloadLengths = hasMaxDataElements ? new(read.Elements.Length) : null;
+        for (int i = 0; i < read.Elements.Length; i++)
+        {
+            var element = read.Elements[i];
+            var elementId = StorageIds.Restore(element.Id);
+            metadata[i] = new((DataElementType)element.Type, elementId, new(element.Serial.Guid, element.Serial.Value));
+            payloadLengths?.Add(elementId, element.Payload.Length);
+        }
+        metadata[^1] = index;
+        var mappingSerials = new Dictionary<ExGuid, IReadOnlyList<SerialNumber>>(1)
+        { [index.DataElementExtendedGuid] = indexMappingSerials };
         var selection = FileQueryResponseBuilder.Select(metadata, index.DataElementExtendedGuid, cell, partition.Knowledge,
-            request, mappingSerials, required, StorageIds.Restore(partition.Identity.CellShort),
-            request?.MaxDataElements is > 0
-                ? read.Elements.ToDictionary(element => StorageIds.Restore(element.Id), element => element.Payload.Length)
-                : null);
+            request, mappingSerials, required, StorageIds.Restore(partition.Identity.CellShort), payloadLengths);
         if (selection.Error is { } selectionError)
             return new(FileQueryResponseBuilder.Unsupported(operation.RequestId, selectionError), read.Current);
-        var handles = read.Elements.Where(element => selection.PayloadIds.Contains(StorageIds.Restore(element.Id)) && !loaded.ContainsKey(element.Id)).ToArray();
-        var bytes = await provider.Content.ReadManyVerifiedAsync(handles.Select(element => element.Payload), provider.Limits.MaxObjectBytes, cancellationToken);
-        foreach (var element in handles)
-            loaded[element.Id] = new((DataElementType)element.Type, StorageIds.Restore(element.Id), new(element.Serial.Guid, element.Serial.Value))
-            { Data = bytes[element.Payload.Key] };
-        var response = FileQueryResponseBuilder.Build(operation.RequestId, selection,
-            metadata.Where(element => selection.PayloadIds.Contains(element.DataElementExtendedGuid)).Select(element => loaded[StorageIds.Capture(element.DataElementExtendedGuid)]), request);
+        IReadOnlyList<DataElement> payloads;
+        if (selection.PayloadIds.Count == 0)
+        {
+            payloads = [];
+        }
+        else
+        {
+            var selectedElements = new List<DataElement>(selection.PayloadIds.Count);
+            List<int>? unloaded = null;
+            for (int i = 0; i < read.Elements.Length; i++)
+            {
+                if (!selection.PayloadIds.Contains(metadata[i].DataElementExtendedGuid)) continue;
+                var element = read.Elements[i];
+                if (loaded.TryGetValue(element.Id, out var existing))
+                    selectedElements.Add(existing);
+                else
+                {
+                    (unloaded ??= new(selection.PayloadIds.Count)).Add(i);
+                    selectedElements.Add(metadata[i]);
+                }
+            }
+            if (unloaded is not null)
+            {
+                var bytes = await provider.Content.ReadManyVerifiedAsync(
+                    unloaded.Select(i => read.Elements[i].Payload), provider.Limits.MaxObjectBytes, cancellationToken);
+                for (int i = 0; i < unloaded.Count; i++)
+                {
+                    int idx = unloaded[i];
+                    metadata[idx].Data = bytes[read.Elements[idx].Payload.Key];
+                }
+            }
+            if (selection.PayloadIds.Contains(index.DataElementExtendedGuid))
+            {
+                SerializeIndex();
+                selectedElements.Add(index);
+            }
+            payloads = selectedElements;
+        }
+        var response = FileQueryResponseBuilder.Build(operation.RequestId, selection, payloads, request);
         var current = await CurrentAsync(id, cancellationToken);
         Demand(actor, current, DocumentAccess.Read);
         if (current.LifecycleGeneration != read.Current.LifecycleGeneration) throw new UnauthorizedAccessException("The document lifecycle changed.");
@@ -140,14 +232,52 @@ public sealed partial class CellBridgeDocumentService
         async ValueTask<DataElement> ReadElement(IndexedGraphScope selectedScope, ExtendedId elementId, CancellationToken ct)
         {
             if (selectedScope != scope) throw new StorageCorruptionException("Cross-document graph reference.");
+            if (elementId == indexId) { SerializeIndex(); return index; }
             if (loaded.TryGetValue(elementId, out var cached)) return cached;
-            if (!descriptors.TryGetValue(elementId, out var element))
-                element = (await provider.Documents.ReadElementsAsync(scope, [elementId], ct)).SingleOrDefault()
+            var element = descriptors is null
+                ? read.Elements.FirstOrDefault(e => e.Id == elementId)
+                : descriptors.GetValueOrDefault(elementId);
+            element ??= (await provider.Documents.ReadElementsAsync(scope, [elementId], ct)).SingleOrDefault()
                     ?? throw new StorageCorruptionException("Missing selected graph element.");
             var value = new DataElement((DataElementType)element.Type, StorageIds.Restore(element.Id), new(element.Serial.Guid, element.Serial.Value))
             { Data = await provider.Content.ReadVerifiedAsync(element.Payload, provider.Limits.MaxObjectBytes, ct) };
             loaded.Add(elementId, value);
             return value;
+        }
+    }
+
+    private sealed class ScopedMappingSource(IIndexedGraphSource inner, IndexedGraphScope scope, ExtendedId storageIndex,
+        Dictionary<IndexedMappingKey, IndexedStorageMapping> mappings, ExtendedId revisionElement,
+        IndexedRevisionManifest revision, IReadOnlyDictionary<ExtendedId, ImmutableArray<IndexedObjectDefinition>>? groups) : IIndexedGraphSource
+    {
+        public ValueTask<IndexedStorageMapping?> FindMappingAsync(IndexedGraphScope requestedScope,
+            ExtendedId requestedIndex, IndexedMappingKey key, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (requestedScope != scope || requestedIndex != storageIndex)
+                throw new StorageCorruptionException("Query mapping is outside the selected partition.");
+            var mapping = mappings.GetValueOrDefault(key);
+            // Relational intervals can start at an older index. Match FindMappingAsync
+            // by returning the mapping as seen at the selected logical root.
+            if (mapping is not null && mapping.StorageIndex != storageIndex)
+                mapping = mapping with { StorageIndex = storageIndex };
+            return ValueTask.FromResult(mapping);
+        }
+
+        public ValueTask<IndexedRevisionManifest?> ReadRevisionAsync(IndexedGraphScope requestedScope,
+            ExtendedId manifest, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return requestedScope == scope && manifest == revisionElement ? ValueTask.FromResult<IndexedRevisionManifest?>(revision)
+                : inner.ReadRevisionAsync(requestedScope, manifest, cancellationToken);
+        }
+
+        public ValueTask<ImmutableArray<IndexedObjectDefinition>> ReadGroupAsync(IndexedGraphScope requestedScope,
+            ExtendedId group, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return requestedScope == scope && groups is not null && groups.TryGetValue(group, out var objects)
+                ? ValueTask.FromResult(objects) : inner.ReadGroupAsync(requestedScope, group, cancellationToken);
         }
     }
 

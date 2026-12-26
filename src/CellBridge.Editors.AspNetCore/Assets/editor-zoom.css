@@ -1,0 +1,80 @@
+.editor-zoom {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 2px;
+    color: var(--cb-text-muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+}
+.editor-zoom button,
+.editor-zoom .editor-zoom-value {
+    display: inline-grid;
+    place-items: center;
+    min-width: 24px;
+    height: 26px;
+    padding: 0 4px;
+    border: 0;
+    border-radius: 5px;
+    color: inherit;
+    background: transparent;
+    font: inherit;
+}
+.editor-zoom :is(#zoom-out, #zoom-in) { font-size: 17px; }
+.editor-zoom #zoom-fit { min-width: 28px; font-weight: 550; }
+.editor-zoom .editor-zoom-value { position: relative; min-width: 42px; }
+.editor-zoom #zoom {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    opacity: 0;
+    cursor: pointer;
+    background: var(--cb-bg-elevated);
+    color: var(--cb-text-primary);
+}
+.editor-zoom button:enabled:hover,
+.editor-zoom-value:has(:enabled):hover {
+    color: var(--cb-text-primary);
+    background: var(--cb-bg-hover);
+}
+.editor-zoom :is(button, input):focus-visible,
+.editor-zoom-value:has(:focus-visible) {
+    outline: 2px solid var(--cb-accent);
+    outline-offset: -2px;
+}
+.editor-zoom #zoom-slider {
+    width: clamp(80px, 8vw, 128px);
+    height: 26px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    appearance: none;
+    cursor: pointer;
+    background: linear-gradient(var(--cb-border-strong), var(--cb-border-strong)) center / 100% 2px no-repeat;
+    accent-color: var(--cb-accent);
+}
+.editor-zoom #zoom-slider::-webkit-slider-thumb {
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--cb-accent);
+}
+.editor-zoom #zoom-slider::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--cb-accent);
+}
+@media (max-width: 600px) {
+    .editor-zoom { gap: 0; }
+    .editor-zoom #zoom-slider { width: clamp(44px, 13vw, 72px); }
+}
+@media (forced-colors: active) {
+    .editor-zoom #zoom-slider { appearance: auto; }
+    .editor-zoom #zoom-slider::-webkit-slider-thumb { appearance: auto; }
+}

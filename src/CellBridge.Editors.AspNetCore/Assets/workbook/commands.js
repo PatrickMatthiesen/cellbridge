@@ -1,17 +1,17 @@
 import {
     canAuthorStructure, canEditSelection, canManageSheet, canOpenInteractiveWorksheetAction, canResizeAxis,
-    selectionTarget
+    selectionTarget, sheetNavigationReason
 } from './actions.js';
 import { columnName, gridBounds } from './addresses.js';
 import { chartTargets } from './chart-model.js';
 import { adjacentUnhideActions, autoFitAction, clearContentsAction } from './context-menu.js';
 import {
-    addSheetButton, autoSumButton, chartLayer, chartTools, chartToolsButton, copyCellsButton, currencyButton,
+    addSheetButton, autoSumButton, chartLayer, chartTools, copyCellsButton, currencyButton,
     decreaseDecimal, fillDown, fillRight, filterButton, filterClear, findButton, freezeFirstRow, freezePanes,
-    grid, groupDigits, hyperlinkButton, increaseDecimal, inputNavigation, inputNavigationHelp, namesButton,
+    grid, groupDigits, hyperlinkButton, increaseDecimal, inputNavigation, inputNavigationHelp, inspector, namesButton,
     nextInput, noteButton, numberFormat, pasteButtons, previousInput, removeAutoFilter, setAutoFilter,
     sheetMenuButton, sheetNameForm, sortAscending, sortDescending, structureShortcuts, tableTools,
-    tableToolsButton, unfreezePanes
+    unfreezePanes
 } from './elements.js';
 import {
     containsValidation, hasValidationReferences, overlapsTable, rangeHasMerges, readOnlySheet, tableAt
@@ -29,19 +29,22 @@ function worksheetCommandReason(node) {
     if (!node.disabled) return;
     if (!model.sheet) return 'No worksheet is open.';
     if (authoring.applying || submission.changes) return 'Wait for the save to finish.';
+    if (!inspector.hidden) return sheetNavigationReason();
     if (node === unfreezePanes && !model.sheet.layout?.frozenRows && !model.sheet.layout?.frozenColumns)
         return 'No panes are frozen.';
     if (node === fillDown && canEditSelection()) return 'Select at least two rows.';
     if (node === fillRight && canEditSelection()) return 'Select at least two columns.';
     const kind = node.dataset.structureCommand;
+    if (cursor.filterView && (node.id === 'rule-tools-button' || node.closest('#rule-tools') ||
+        chartTools.contains(node) || kind === 'addChart' || kind === 'setValidation' || kind === 'setDropdown'))
+        return 'Clear the filter view first.';
     if (kind === 'showRows' && !hasHiddenRows) return 'No rows are hidden.';
     if (kind === 'showColumns' && !hasHiddenColumns) return 'No columns are hidden.';
     if (kind === 'editRule' && !model.sheet.conditionalFormats?.editable.length)
         return 'This sheet has no conditional formatting rules you can edit here.';
-    if (kind === 'editRule' && cursor.filterView) return 'Clear the filter view first.';
     if ((node === addSheetButton || node === sheetMenuButton) && !sheetNameForm.hidden)
         return 'Finish naming the worksheet first.';
-    if (kind || node === hyperlinkButton || node === noteButton || node.closest('#view-tools, .sheet-actions')) {
+    if (kind || node === hyperlinkButton || node === noteButton || node.closest('#view-tools, #saved-filter-tools, .sheet-actions')) {
         if (readOnlySheet(model.sheet) || !model.workbook.canWrite) return 'This worksheet is read-only.';
         if (submission.conflictRequiresReload || session.recoveryMessage) return 'Reopen the workbook to continue editing.';
         if (inputState.edit && inputState.edit.sheet !== model.sheet.name) return 'Finish editing the formula first.';
@@ -61,7 +64,6 @@ function worksheetCommandReason(node) {
         return 'A validation list references worksheet cells. Insert or delete rows and columns in Excel.';
     if (kind === 'setValidation') {
         if (!model.sheet.layout?.canEditValidations) return 'Open this worksheet in Excel to change data validation.';
-        if (cursor.filterView) return 'Clear the filter view first.';
         if (containsValidation(bounds())) return 'Select one cell in an editable rule or its entire range.';
         return 'Choose up to 10,000 editable cells.';
     }
@@ -69,7 +71,7 @@ function worksheetCommandReason(node) {
     if (model.sheet.validations.length) {
         if (['merge', 'split', 'border', 'createTable'].includes(kind) && containsValidation(bounds()))
             return 'Select cells outside the validated inputs.';
-        if (tableTools.contains(node) && kind !== 'createTable' && kind !== 'styleTable' && kind !== 'toggleTableBandedRows') {
+        if (tableTools.contains(node) && kind !== 'styleTable' && kind !== 'toggleTableBandedRows') {
             const table = tableAt(selectionTarget().first);
             if (table && containsValidation(gridBounds(table.range)))
                 return 'This table contains validated inputs. You can still change its style.';
@@ -80,14 +82,14 @@ function worksheetCommandReason(node) {
             return 'Select one dropdown or a range without validation rules.';
         if ((node === sortAscending || node === sortDescending) && containsValidation(bounds()))
             return 'Select a sort range without validated inputs.';
-        if ((node === autoSumButton || node === pasteButtons.formatting || node.closest('#formatting, #format-tools') ||
+        if ((node === autoSumButton || node === pasteButtons.formatting || node.closest('#formatting, #format-tools, #number-tools, #alignment') ||
             [numberFormat, currencyButton, groupDigits, increaseDecimal, decreaseDecimal].includes(node)) &&
             containsValidation(bounds())) return 'Validated inputs accept values only.';
     }
     if (node === hyperlinkButton) return 'Select one editable cell with content.';
     if (node === noteButton) return model.sheet.canEditNotes ? 'Select one cell.' : 'Notes are read-only.';
     if (node === freezePanes) return 'Select a cell below or to the right of A1.';
-    if ((kind === 'addChart' || kind === 'createTable' || node === tableToolsButton) && cursor.selectedChart)
+    if ((kind === 'addChart' || kind === 'createTable') && cursor.selectedChart)
         return 'Select worksheet cells first.';
     if (kind === 'merge' || kind === 'split' || kind === 'createTable') {
         if (kind === 'split') return 'Select merged cells.';
@@ -102,26 +104,28 @@ function worksheetCommandReason(node) {
     if (kind === 'hideColumns') return 'Keep at least one column visible.';
     if (kind === 'renameTableHeader') return 'Select an editable table header.';
     if (kind === 'clearTableColumnFormula') return 'Select one data cell in a calculated table column.';
-    if (tableTools.contains(node) || node === tableToolsButton) return 'Select a cell in a table.';
-    if (chartTools.contains(node) || node === chartToolsButton) return 'Select a chart.';
+    if (tableTools.contains(node)) return 'Select a cell in a table.';
+    if (chartTools.contains(node)) return 'Select a chart.';
 }
 
 function workbookNavigation(items) {
     const navigationReason = !sheetNameForm.hidden ? 'Finish naming the worksheet first.'
         : authoring.applying ? 'Wait for the save to finish.' : undefined;
+    const sheetReason = navigationReason ?? sheetNavigationReason();
     for (const { name } of model.workbook.sheets) {
         items.push({
             id: 'sheet:' + name, label: name, description: name === model.sheet.name ? 'Current worksheet' : 'Worksheet',
-            aliases: 'go to sheet tab', icon: 'sheet', navigate: true, disabled: !!navigationReason, reason: navigationReason,
+            aliases: 'go to sheet tab', icon: 'sheet', navigate: true, disabled: !!sheetReason, reason: sheetReason,
             run() {
                 if (sheetNameForm.hidden && switchSheet(name, true) && !inputState.edit) grid.focus({ preventScroll: true });
             }
         });
     }
     for (const [key, item] of model.workbook.namedRanges) {
+        const reason = item.sheet && item.sheet !== model.sheet.name ? sheetReason : navigationReason;
         items.push({
             id: 'range:' + key, label: item.name, description: namedRangeLocation(item), aliases: 'go to named range',
-            icon: 'range', navigate: true, disabled: !!navigationReason, reason: navigationReason,
+            icon: 'range', navigate: true, disabled: !!reason, reason,
             run() {
                 const target = model.workbook.namedRanges.get(key);
                 if (target && sheetNameForm.hidden) goToRange(target.cells, target.sheet);
@@ -167,7 +171,7 @@ function cellCommands(items, target) {
     items.push({ ...clear, icon: 'delete', aliases: 'erase delete values', disabled: blocked || clear.disabled,
         reason: reason ?? clear.title ?? (clear.disabled ? 'Select cells with editable content.' : undefined) });
     if (cursor.filterView) items.push({ id: filterClear.id, label: 'Clear filter view', icon: 'filter',
-        disabled: filterClear.disabled, run: clearFilter });
+        disabled: filterClear.disabled, reason: filterClear.disabled ? filterClear.title : undefined, run: clearFilter });
     if (!inputNavigation.hidden) {
         for (const button of [nextInput, previousInput]) {
             items.push({ id: button.id, label: button.getAttribute('aria-label'), icon: 'arrow',

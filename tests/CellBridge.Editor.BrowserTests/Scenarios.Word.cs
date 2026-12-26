@@ -53,10 +53,8 @@ internal static partial class Scenarios
         await page.Keyboard.PressAsync("End");
         await page.Keyboard.PressAsync("Shift+Home");
         await CheckToolbarFocusPreservesSelectionAsync();
-        await Expect(tableLayoutTool).ToBeVisibleAsync();
-        await Expect(tableLayoutTool).ToBeDisabledAsync();
-        var tableLayoutSlot = await tableLayoutTool.BoundingBoxAsync()
-            ?? throw new InvalidOperationException("The Word Table layout button has no bounds.");
+        await Expect(RibbonTab(page, "Table")).ToBeHiddenAsync();
+        await OpenTabAsync(page, "Insert");
         await page.Locator("#word-insert-table").ClickAsync();
         await dialog.GetByRole(AriaRole.Gridcell, new() { Name = "2 rows, 3 columns" }).PressAsync("ArrowLeft");
         await Expect(dialog.GetByRole(AriaRole.Gridcell, new() { Name = "2 rows, 2 columns" })).ToBeFocusedAsync();
@@ -84,13 +82,8 @@ internal static partial class Scenarios
         await InsertBeforeAsync("Insert column left", 9);
 
         await cells.First.FocusAsync();
-        await Expect(tableLayoutTool).ToBeVisibleAsync();
+        await OpenTabAsync(page, "Table");
         await Expect(tableLayoutTool).ToBeEnabledAsync();
-        var activeTableLayoutSlot = await tableLayoutTool.BoundingBoxAsync()
-            ?? throw new InvalidOperationException("The enabled Word Table layout button has no bounds.");
-        if (Math.Abs(activeTableLayoutSlot.X - tableLayoutSlot.X) > 1 ||
-            Math.Abs(activeTableLayoutSlot.Y - tableLayoutSlot.Y) > 1)
-            throw new InvalidOperationException("The Word Table layout button moved when a table cell was selected.");
         await tableLayoutTool.ClickAsync();
         await Expect(dialog).ToBeVisibleAsync();
         await Expect(dialog.GetByRole(AriaRole.Button, new() { Name = "Insert row above" })).ToBeFocusedAsync();
@@ -103,6 +96,8 @@ internal static partial class Scenarios
 
         await anchor.ClickAsync();
         await page.Keyboard.PressAsync("End");
+        await Expect(RibbonTab(page, "Table")).ToBeHiddenAsync();
+        await OpenTabAsync(page, "Insert");
         var picker = await page.RunAndWaitForFileChooserAsync(() => page.Locator("#word-insert-picture").ClickAsync());
         await Expect(dialog).ToBeHiddenAsync();
         await SaveAsync(page, () => picker.SetFilesAsync(new FilePayload
@@ -126,6 +121,8 @@ internal static partial class Scenarios
         await SaveAsync(page, () => dialog.Locator("#object-apply").ClickAsync());
         await Expect(picture).ToHaveAttributeAsync("alt", WordPictureAlt);
         await Expect(picture).ToBeFocusedAsync();
+        await Expect(RibbonTab(page, "Picture")).ToBeVisibleAsync();
+        await OpenTabAsync(page, "Home");
 
         await anchor.ClickAsync();
         await page.Keyboard.PressAsync("End");
@@ -169,7 +166,8 @@ internal static partial class Scenarios
         await Expect(dialog).ToBeHiddenAsync();
         await Expect(page.Locator("#object-edit-status")).ToHaveTextAsync("Picture replaced.");
 
-        await page.GetByLabel("Document mode").SelectOptionAsync("suggesting");
+        await page.GetByRole(AriaRole.Combobox, new() { Name = "Document mode", Exact = true })
+            .SelectOptionAsync("suggesting");
         await Expect(page.Locator("body")).ToHaveAttributeAsync("data-mode", "suggesting");
         await editor.GetByText(WordSecondDeletion + WordSuffix, new() { Exact = true }).ClickAsync();
         await page.Keyboard.PressAsync("End");

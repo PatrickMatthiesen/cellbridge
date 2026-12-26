@@ -7,6 +7,7 @@ import { updateHistoryButtons } from '../save/history.js';
 import { updateSaveStatus } from '../save/status.js';
 import { session, sync } from '../session.js';
 import { selectedTableCell } from '../tables/selection.js';
+import { updateObjectCommands } from '../toolbar/context.js';
 import { updateMarkButtons } from '../toolbar/toolbar.js';
 import { reconnectNote } from './note-model.js';
 import { objectChanged, objectDraftHasEdits } from './values.js';
@@ -58,7 +59,9 @@ export function updateObjectControls() {
             updateMarkButtons(rich.state, rich.editable);
             updateHistoryButtons();
         }
-        cellEdit.apply.disabled = !writable || !changed;
+        const applyDisabled = !writable || !changed;
+        if (cellEdit.apply.disabled !== applyDisabled) updateObjectCommands();
+        cellEdit.apply.disabled = applyDisabled;
         cellEdit.cancel.disabled = Boolean(saving);
         cellEdit.layout.hidden = selectedTableCell?.cell !== drafts.object.cell;
         cellEdit.layout.disabled = !writable;
@@ -126,6 +129,12 @@ export function updateObjectControls() {
 }
 
 export function openObjectPanel(anchor, side = 'bottom') {
+    // Search can open a specific page field or style from another tab.
+    const tab = anchor.closest?.('.editor-tab-panel');
+    if (tab) {
+        if (tab.hidden) window.CellBridgeRibbon?.select(tab.dataset.tab);
+        anchor.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
     window.CellBridgePanel.open(objects.dialog, anchor, {
         side, keepOpen: () => Boolean(drafts.object && (drafts.object.saving || objectDraftHasEdits())),
     });

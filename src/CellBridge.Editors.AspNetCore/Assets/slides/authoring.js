@@ -1,9 +1,9 @@
-import { byId, chartDialog, fields, notesField, objects, tableEditCell, tableTools } from './dom.js';
+import { byId, fields, notesField, objects, tableEditCell, tableTools } from './dom.js';
 import { sizeDraft } from './drafts.js';
 import { layoutFrame } from './drawing.js';
 import { updateFormatControls } from './formatting.js';
 import { selectionBounds } from './geometry.js';
-import { mayAuthor } from './guards.js';
+import { busy, mayAuthor } from './guards.js';
 import { recoveryCommand } from './recovery.js';
 import { session } from './session.js';
 import { insertion } from './shapes.js';
@@ -12,12 +12,13 @@ import { showError } from './status.js';
 
 export function createAuthoringController({ gestures, updateControls }) {
     async function runEdit(command, replay, dragged) {
-        if (!mayAuthor() || interaction.composingField || notesField.compositionSlide != null || sizeDraft() ||
+        if (!mayAuthor(command) || interaction.composingField || notesField.compositionSlide != null || sizeDraft() ||
             drafts.cell && !drafts.cell.saving || command.kind === 'moveObjects' && saveState.savingText) return false;
         // Release pointer capture while leaving a dropped object at its preview bounds until saving settles.
         gestures.cancelGesture(!dragged);
         const initiator = document.activeElement;
         const job = { edit: { slide: model.index, ...command }, replay, dragged,
+            canQueueHistory: !replay && !busy(false),
             copyVersion: command.kind === 'copyObject' && command.target != null ? model.version : undefined,
             focusHandle: selection.frame?.contains(initiator) ? initiator.dataset.handle : undefined };
         const { edit } = job;
@@ -35,7 +36,7 @@ export function createAuthoringController({ gestures, updateControls }) {
                 session.setRecoveryNeeded(false);
             } else if (!job.staleCopy && !replay) {
                 saveState.recoveryAuthoring = recoveryCommand(edit, originalSlide);
-                session.setRecoveryNeeded(true, chartDialog.open ? chartDialog : drafts.authoring?.dialog ?? initiator.closest('dialog'));
+                session.setRecoveryNeeded(true, drafts.authoring?.dialog ?? initiator.closest('dialog'));
             }
             if (!job.completed && !job.staleCopy && byId('notice').hidden && !session.recoveryMessage && !session.saveBlock) {
                 showError('The command was not saved. Check the connection and save any pending text before trying again.', false);
@@ -63,6 +64,7 @@ export function createAuthoringController({ gestures, updateControls }) {
                 focus?.focus({ preventScroll: true });
             }
             if (!textDirty()) session.changed();
+            job.releaseHistory?.();
         }
     }
 

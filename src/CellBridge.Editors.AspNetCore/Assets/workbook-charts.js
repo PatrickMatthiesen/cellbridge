@@ -419,7 +419,7 @@
         };
     }
 
-    function render(charts, columnOffsets, rowOffsets, zoom, { stale = false, actions } = {}) {
+    function render(charts, columnOffsets, rowOffsets, zoom, { stale = false, actions, columnsAt100, rowsAt100 } = {}) {
         const fragment = document.createDocumentFragment();
         const scale = zoom / 100;
         if (!(scale > 0 && Number.isFinite(scale))) return fragment;
@@ -428,8 +428,15 @@
             if (!chart?.start || !chart.end) continue;
             const start = position(chart.start, columnOffsets, rowOffsets, scale);
             const end = position(chart.end, columnOffsets, rowOffsets, scale);
-            const width = (end.x - start.x) / scale;
-            const height = (end.y - start.y) / scale;
+            if (!(end.x > start.x && end.y > start.y)) continue;
+            // Screen coordinates round each cell to a pixel. Use the original
+            // grid for the SVG so zoom cannot shrink a chart below its minimum.
+            const width = columnsAt100
+                ? columnsAt100[chart.end.column] - columnsAt100[chart.start.column] + chart.end.x - chart.start.x
+                : (end.x - start.x) * 100 / zoom;
+            const height = rowsAt100
+                ? rowsAt100[chart.end.row] - rowsAt100[chart.start.row] + chart.end.y - chart.start.y
+                : (end.y - start.y) * 100 / zoom;
 
             const element = document.createElement('div');
             element.className = 'workbook-chart';

@@ -115,12 +115,13 @@ public sealed class LoadTestEnvironment : IAsyncDisposable
                 });
             var configuredPoolSize = builder.Configuration.GetValue<int?>("Parameters:LoadPostgreSqlPoolSize");
             if (configuredPoolSize is { } poolSize) ArgumentOutOfRangeException.ThrowIfNegativeOrZero(poolSize);
-            var postgreSqlPoolSize = backend == "postgresql" ? configuredPoolSize : null;
+            var postgreSqlPoolSize = backend == "postgresql"
+                ? configuredPoolSize ?? builder.Configuration.GetValue<int?>("Parameters:WebDemoPostgreSqlPoolSize") : null;
             var configuredAutoPrepare = builder.Configuration.GetValue<int?>("Parameters:LoadPostgreSqlMaxAutoPrepare");
             if (configuredAutoPrepare is { } autoPrepare) ArgumentOutOfRangeException.ThrowIfNegative(autoPrepare);
             var postgreSqlMaxAutoPrepare = backend == "postgresql" ? configuredAutoPrepare : null;
             var postgreSqlOverrides = new List<string>();
-            if (postgreSqlPoolSize is { } webPoolSize)
+            if ((configuredPoolSize is not null || postgreSqlMaxAutoPrepare is not null) && postgreSqlPoolSize is { } webPoolSize)
                 postgreSqlOverrides.Add("Maximum Pool Size=" + webPoolSize.ToString(System.Globalization.CultureInfo.InvariantCulture));
             if (postgreSqlMaxAutoPrepare is { } webAutoPrepare)
                 postgreSqlOverrides.Add("Max Auto Prepare=" + webAutoPrepare.ToString(System.Globalization.CultureInfo.InvariantCulture));

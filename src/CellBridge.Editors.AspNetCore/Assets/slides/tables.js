@@ -1,4 +1,4 @@
-import { cellAt, mayEditTableLayout, rangeForCells, tableEdit } from './cell-range.js';
+import { cellAt, cellInRange, cellsInRange, mayEditTableLayout, rangeForCells, selectedCellElement, tableEdit } from './cell-range.js';
 import { byId, objects, tableEditCell, tableHeight, tableTools, tableToolsButton, tableWidth } from './dom.js';
 import { updateFormatControls } from './formatting.js';
 import { mayAuthor } from './guards.js';
@@ -7,10 +7,13 @@ import { canChangeTableLayout, canSizeTable } from './shapes.js';
 import { drafts, model, saveState, selection } from './state.js';
 import { updateDraftWarning } from './status.js';
 
-export function createTables({ runEdit, tableResize }) {
+export function createTables({ objectClipboard, runEdit, tableResize }) {
     const tableLayoutTools = tableTools.querySelectorAll('[data-table-layout]');
     const tableCommands = tableTools.querySelectorAll('[data-table-command]');
-    const tableInputs = tableTools.querySelectorAll('input');
+    const tableInputs = tableTools.querySelectorAll('input:not(#table-fill)');
+    const fills = document.querySelectorAll('#table-fill, input[data-command-ref="table-fill"]');
+    const homeFill = byId('table-fill-home').closest('label');
+    const shapeFill = byId('slidePaint-shapeFill');
 
     const separateTableButton = byId('separate-table-objects');
 
@@ -19,8 +22,25 @@ export function createTables({ runEdit, tableResize }) {
         if (!cell) return;
         selection.cell = cell;
         if (!extend || !selection.anchor) selection.anchor = cell;
+        updateSelectionControls();
+    }
+
+    function selectAllCells() {
+        const table = selection.shape?.table;
+        if (!table || !selection.cell) return;
+        selection.anchor = cellAt(0, 0);
+        selectCell(table.rows.length - 1, table.columns.length - 1, true);
+    }
+
+    function clearCellSelection() {
+        selection.cell = selection.anchor = undefined;
+        updateSelectionControls();
+    }
+
+    function updateSelectionControls() {
         updateTableControls();
         updateFormatControls(true);
+        objectClipboard.updateClipboard();
     }
 
     function tableSizeValue(input) {
@@ -57,22 +77,33 @@ export function createTables({ runEdit, tableResize }) {
         const layoutEnabled = enabled && !textOnly;
         for (const input of tableInputs) input.disabled = !layoutEnabled;
         updateTableSizes(editable && !textOnly);
+        for (const td of cells ?? []) {
+            const r = Number(td.dataset.row), c = Number(td.dataset.column);
+            td.toggleAttribute('data-cell-selected', Boolean(range && cellInRange(r, c, td.rowSpan, td.colSpan, range)));
+        }
+        shapeFill.hidden = Boolean(range);
+        homeFill.hidden = !range;
+        const selectedCells = range ? cellsInRange(selection.shape.table, range) : [];
+        const fill = selectedCells[0]?.cell.fill;
+        const filled = colorHex.test(fill) && selectedCells.every(({ cell }) => cell.fill === fill);
+        const fillReadOnly = selectedCells.some(({ cell }) => cell.fillReadOnly);
+        for (const input of fills) {
+            input.disabled = !layoutEnabled || fillReadOnly;
+            input.title = fillReadOnly ? 'The selection contains a cell with an unsupported fill.' : 'Fill selected cells';
+            input.closest('label').toggleAttribute('data-mixed', !filled);
+            const value = filled ? fill : '#ffffff';
+            if (input.value !== value) input.value = value;
+        }
         if (editable) {
             const { row, column, rows, columns } = range;
             byId('table-text-only').hidden = !textOnly;
             for (const control of tableLayoutTools) control.hidden = textOnly;
-            const multiple = selection.cell.row !== selection.anchor.row || selection.cell.column !== selection.anchor.column;
+            const multiple = selectedCells.length > 1;
             byId('table-position').textContent = multiple
                 ? `Rows ${row + 1} to ${row + rows}, columns ${column + 1} to ${column + columns}`
                 : `Row ${row + 1}, column ${column + 1}`;
-            for (const td of cells) {
-                const r = Number(td.dataset.row), c = Number(td.dataset.column);
-                const included = r < row + rows && r + td.rowSpan > row && c < column + columns && c + td.colSpan > column;
-                td.toggleAttribute('data-cell-selected', included);
-            }
             if (!textOnly) {
-                const { fill, border } = selection.cell;
-                byId('table-fill').value = colorHex.test(fill) ? fill : '#ffffff';
+                const { border } = selection.cell;
                 byId('table-border').value = colorHex.test(border) ? border : '#cbd5e1';
             }
         }
@@ -138,13 +169,22 @@ export function createTables({ runEdit, tableResize }) {
 
     separateTableButton.addEventListener('click', separateTableObjects);
 
+    for (const input of fills) {
+        input.addEventListener('change', () => {
+            if (input.disabled || !mayEditTableLayout()) return;
+            const range = rangeForCells();
+            if (cellsInRange(selection.shape.table, range).some(({ cell }) => cell.fillReadOnly)) return;
+            // Return focus to the range so shortcuts work while the fill saves.
+            if (input === document.activeElement) selectedCellElement()?.focus({ preventScroll: true });
+            void runEdit(tableEdit('tableFill', { ...range, color: input.value.toUpperCase() }));
+        });
+    }
     for (const button of tableCommands) {
         button.addEventListener('click', () => { if (!button.disabled) tableAction(button.dataset.tableCommand); });
     }
     for (const [id, kind, property, coordinate] of [
         ['table-height', 'tableRowHeight', 'height', 'row'],
         ['table-width', 'tableColumnWidth', 'width', 'column'],
-        ['table-fill', 'tableFill', 'color'],
         ['table-border', 'tableBorder', 'color'],
     ]) {
         const input = byId(id);
@@ -181,5 +221,5 @@ export function createTables({ runEdit, tableResize }) {
         });
     }
 
-    return { selectCell, updateTableControls, separateTableObjects, tableMenuItems, tableAction };
+    return { selectCell, selectAllCells, clearCellSelection, updateTableControls, separateTableObjects, tableMenuItems, tableAction };
 }

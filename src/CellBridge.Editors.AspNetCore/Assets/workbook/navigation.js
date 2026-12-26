@@ -114,7 +114,7 @@ function dataBoundary(from, rowDelta, columnDelta) {
     return last;
 }
 
-function lastUsedCell() {
+export function lastUsedCell() {
     let row = 0;
     let column = 0;
     function used(cellAddress, { row: cellRow, column: cellColumn }) {

@@ -41,7 +41,7 @@ export function bindPictureTransfers() {
     document.addEventListener('drop', event => {
         if (event.target === authoring.file || !view.dom.contains(event.target) && !hasFiles(event.dataTransfer)) return;
         event.preventDefault();
-        transferPicture(event, event.dataTransfer);
+        transferPicture(event.target, event.dataTransfer, event);
     }, true);
     view.dom.addEventListener('paste', event => {
         const data = event.clipboardData;
@@ -49,11 +49,11 @@ export function bindPictureTransfers() {
         // A copied spreadsheet range can include a bitmap alongside the table.
         if (/<table\b/i.test(data.getData?.('text/html')) && data.getData('text/plain')?.trim()) return;
         event.preventDefault();
-        transferPicture(event, data);
+        transferPicture(event.target, data);
     }, true);
 }
 
-function transferPicture(event, transfer) {
+export function transferPicture(target, transfer, drop) {
     if (sync.failure || session.recoveryMessage) return;
     if (reading || !available()) {
         showNotice(session.saveBlock || 'Insert pictures in Editing mode after finishing the current edit.');
@@ -65,13 +65,13 @@ function transferPicture(event, transfer) {
         showNotice('Paste or drop one PNG or JPEG file at a time.');
         return;
     }
-    if (blockedTarget(event.target)) return showNotice(choosePosition);
-    if (event.type === 'drop') {
-        const hit = view.posAtCoords({ left: event.clientX, top: event.clientY });
+    if (blockedTarget(target)) return showNotice(choosePosition);
+    if (drop) {
+        const hit = view.posAtCoords({ left: drop.clientX, top: drop.clientY });
         const { doc } = view.state;
         const cursor = hit && doc.resolve(hit.pos);
         if (!cursor?.parent.isTextblock || hit.inside < 0 ||
-            event.target !== view.dom && !view.nodeDOM(cursor.before()).contains(event.target)) return showNotice(choosePosition);
+            target !== view.dom && !view.nodeDOM(cursor.before()).contains(target)) return showNotice(choosePosition);
         view.dispatch(view.state.tr.setSelection(TextSelection.create(doc, cursor.pos)));
         view.focus();
     }

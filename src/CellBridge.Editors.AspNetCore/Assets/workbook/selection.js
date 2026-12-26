@@ -1,6 +1,6 @@
 import { selectChart } from './charts.js';
 import { updateDataControls, updateSelectionDetails, updateValueBar } from './controls.js';
-import { element, extendButton, extendViewButton, fillPreview, grid } from './elements.js';
+import { element, extendButton, fillPreview, grid } from './elements.js';
 import { anchorAt, cellVisible, hasVisibleSelection } from './geometry.js';
 import { closeWorksheetContextMenu } from './grid-view.js';
 import { refreshPanelTarget } from './panels.js';
@@ -34,7 +34,6 @@ export function setExtending(enabled) {
     if (cursor.extending === enabled) return;
     cursor.extending = enabled;
     extendButton.setAttribute('aria-pressed', enabled);
-    extendViewButton.setAttribute('aria-pressed', enabled);
     element('extend-help').hidden = !enabled;
 }
 

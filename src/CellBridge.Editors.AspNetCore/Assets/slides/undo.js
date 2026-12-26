@@ -1,17 +1,40 @@
+import { createHistoryQueue } from '../editor-history.js';
 import { byId, fields } from './dom.js';
 import { busy, mayAuthor } from './guards.js';
 import { future, history } from './history.js';
-import { interaction, model, selection } from './state.js';
+import { editableSize } from './paragraphs.js';
+import { drafts, interaction, model, notesDrafts, saveState, selection } from './state.js';
+
+let queue;
+
+function canQueueHistory() {
+    return (queue?.restoring || saveState.authoring?.canQueueHistory) &&
+        model.canEdit && !model.presenting && !model.peerRefreshPending && !document.querySelector('dialog[open]');
+}
+
+function canMoveHistory(redo, action = (redo ? future : history).at(-1)) {
+    if (!action || !mayAuthor() || saveState.savingNotes || notesDrafts.size || saveState.savingShapeText || drafts.picture) return false;
+    if (!redo && saveState.savingText && (action.key === 'fontSize' && !editableSize(action.before) ||
+        action === saveState.savingMixedFormatBarrier)) return false;
+    return !action.restore || !saveState.savingText && !model.peerRefreshPending && model.historyToken &&
+        !(model.deck.slideManagementReadOnly &&
+            ['slideMove', 'slideDuplicate', 'slideInsert', 'slideDelete', 'slideLayout', 'renameSection'].includes(action.edit));
+}
+
+export function updateHistoryButtons() {
+    const queued = canQueueHistory();
+    byId('undo').disabled = !queued && !canMoveHistory(false);
+    byId('redo').disabled = !queued && !canMoveHistory(true);
+}
 
 export function createUndo({ notifyChange, runEdit, selectObject, selectSlide, textEditor }) {
-    function moveHistory(redo) {
-        if (byId(redo ? 'redo' : 'undo').disabled || !mayAuthor() || busy(false)) return;
-        interaction.typing = null;
+    function apply(redo) {
         const stack = redo ? future : history;
         const action = stack.at(-1);
+        if (!canMoveHistory(redo, action) || busy(false) || document.querySelector('dialog[open]')) return;
+        interaction.typing = null;
         if (action.restore) {
-            void runEdit({ kind: 'restore' }, { action, redo });
-            return;
+            return () => runEdit({ kind: 'restore' }, { action, redo });
         }
         stack.pop();
         (redo ? history : future).push(action);
@@ -31,8 +54,26 @@ export function createUndo({ notifyChange, runEdit, selectObject, selectSlide, t
         notifyChange();
     }
 
-    byId('undo').addEventListener('click', () => moveHistory(false));
-    byId('redo').addEventListener('click', () => moveHistory(true));
+    queue = createHistoryQueue(apply, updateHistoryButtons);
+    function moveHistory(redo) {
+        const job = saveState.authoring;
+        if ((job || queue.restoring) && !canQueueHistory()) return;
+        if (!job || job.replay) {
+            queue.enqueue(redo);
+            return;
+        }
+        queue.enqueue(redo, () => new Promise(resolve => {
+            // Wait through flush and cleanup, then require this edit's own entry.
+            job.releaseHistory = () => resolve(job.completed && job.historyAction &&
+                history.at(-1) === job.historyAction && model.historyToken === job.historyAction.restore);
+        }));
+    }
+
+    for (const [id, redo] of [['undo', false], ['redo', true]]) {
+        const button = byId(id);
+        button.addEventListener('mousedown', event => { if (event.button === 0) event.preventDefault(); });
+        button.addEventListener('click', () => moveHistory(redo));
+    }
 
     return { moveHistory };
 }

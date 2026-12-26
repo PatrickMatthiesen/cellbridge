@@ -1,4 +1,4 @@
-import { byId, chartDialog, fields, notesField, notesPane, objects, paintTools } from './dom.js';
+import { byId, fields, notesField, notesPane, objects, paintTools } from './dom.js';
 import { pictureDraftDirty, sizeDraft, textLayoutDraft } from './drafts.js';
 import { session } from './session.js';
 import { canEditPicture } from './shapes.js';
@@ -9,9 +9,16 @@ export function canRenameSection(slide) {
         Number.isSafeInteger(slide.slideId) && slide.slideId > 0;
 }
 
-export function mayAuthor() {
+export function canEditPresentation() {
     return model.canEdit && !model.presenting && !saveState.authoring && !interaction.choosingImage &&
         !saveState.failure?.conflict && !session.recoveryMessage;
+}
+
+// Structural saves can replace the slide and shape objects that anchor a
+// pending chart edit. Only that edit may replace them until it finishes.
+export function mayAuthor(command) {
+    return canEditPresentation() && (!drafts.chart ||
+        drafts.chart.saving === true && command?.kind === drafts.chart.address.edit);
 }
 
 export function mayMoveSlide() {
@@ -31,7 +38,7 @@ export function slideActionAvailable(kind) {
 export function busy(includeTextSave = true) {
     if (includeTextSave && saveState.savingText || saveState.savingNotes || saveState.authoring ||
         interaction.gesture || interaction.thumbnailDrag || interaction.choosingImage || drafts.section ||
-        drafts.cell || drafts.picture || drafts.authoring?.dialog.open || chartDialog.open || paintTools.open ||
+        drafts.cell || drafts.picture || drafts.authoring?.dialog.open || drafts.chart || paintTools.open ||
         saveState.failure?.conflict || session.recoveryMessage || interaction.composingField || notesField.compositionSlide != null) return true;
     if (sizeDraft() || textLayoutDraft() || drafts.tableSize || interaction.tableDrag || interaction.cornerDrag) return true;
     if (!notesPane.hidden && !notesField.element.hidden && notesField.element.value !==

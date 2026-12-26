@@ -86,10 +86,13 @@ internal static partial class BrowserDocumentEndpoints
         var summary = await documents.GetRevisionSummaryAsync(head.ResourceId, revision, actor, ct);
         if (CheckPackageSize(summary.Package.Length, format) is { } sizeError) return sizeError;
 
-        await using var opened = await documents.OpenDocumentAsync(new DocumentIdentity.Resource(head.ResourceId), revision, actor, ct);
-        if (opened.Package != summary.Package) return Stale(format);
-        if (CheckFormat(opened.Current, format) is { } changed) return changed;
-        return await action(opened);
+        var package = await documents.OpenDocumentAsync(new DocumentIdentity.Resource(head.ResourceId), revision, actor, ct);
+        return await UsePackageAsync(context, package, opened =>
+        {
+            if (opened.Package != summary.Package) return Task.FromResult(Stale(format));
+            if (CheckFormat(opened.Current, format) is { } changed) return Task.FromResult(changed);
+            return action(opened);
+        });
     }
 
     private static async Task<IResult> RestoreVersionAsync<TContent>(HttpContext context, Guid id, string revision,

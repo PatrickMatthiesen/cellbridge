@@ -7,15 +7,18 @@ internal sealed record FileQuerySelection(HashSet<ExGuid> PayloadIds, QueryChang
 
 internal static class FileQueryResponseBuilder
 {
+    public static bool SupportsControls(QueryChangesSubRequestData? request) =>
+        request is null || (!request.HasUnsupportedQueryControls && request.Waterline is null &&
+            request.StorageManifestRoot is null);
+
     public static bool Supports(QueryChangesSubRequestData? request, CellId cell) =>
-        Supports(request, new[] { cell });
+        SupportsControls(request) && (!IsScoped(request) || cell.Equals(request!.CellId));
 
     public static bool IsScoped(QueryChangesSubRequestData? request) => request?.CellId is { } cell &&
         !(cell.LongId.IsNull && cell.ShortId.IsNull);
 
     public static bool Supports(QueryChangesSubRequestData? request, IReadOnlyCollection<CellId> cells) =>
-        request is null || (!request.HasUnsupportedQueryControls && request.Waterline is null &&
-        request.StorageManifestRoot is null && (!IsScoped(request) || cells.Contains(request.CellId!)));
+        SupportsControls(request) && (!IsScoped(request) || cells.Contains(request!.CellId!));
 
     public static FileQuerySelection Select(IEnumerable<DataElement> elements, ExGuid index,
         CellId cell, ulong sequence, QueryChangesSubRequestData? request,
@@ -23,30 +26,37 @@ internal static class FileQueryResponseBuilder
         IReadOnlySet<ExGuid>? scope = null, ExGuid? cellStorageId = null,
         IReadOnlyDictionary<ExGuid, long>? payloadLengths = null)
     {
-        var metadata = elements.ToArray();
-        mappingSerials ??= new Dictionary<ExGuid, IReadOnlyList<SerialNumber>>();
-        // Client graphs can alias DE serials to each other or to mappings.
-        // Those serials cannot prove possession of an individual payload.
-        var ambiguous = metadata.Where(e => !e.SerialNumber.IsNull).GroupBy(e => e.SerialNumber)
-            .Where(g => g.Select(e => e.DataElementExtendedGuid).Distinct().Count() > 1)
-            .Select(g => g.Key).Concat(mappingSerials.Values.SelectMany(s => s)).ToHashSet();
-        bool Visible(DataElement e) => request is null ||
-            (request.IncludeStorageManifest || e.DataElementType != DataElementType.StorageManifestDataElementData) &&
-            (request.IncludeCellChanges || e.DataElementType != DataElementType.CellManifestDataElementData);
-        var scoped = metadata.Where(e => scope is null || scope.Contains(e.DataElementExtendedGuid)).ToArray();
-        var visible = scoped.Where(Visible).ToArray();
+        var metadata = elements as IReadOnlyList<DataElement> ?? elements.ToArray();
+        bool includeManifest = request is null || request.IncludeStorageManifest;
+        bool includeCell = request is null || request.IncludeCellChanges;
+        bool Visible(DataElement e) =>
+            (includeManifest || e.DataElementType != DataElementType.StorageManifestDataElementData) &&
+            (includeCell || e.DataElementType != DataElementType.CellManifestDataElementData);
+
+        IReadOnlyList<DataElement> scoped = scope is null ? metadata : Filter(metadata, e => scope.Contains(e.DataElementExtendedGuid));
+        IReadOnlyList<DataElement> visible = includeManifest && includeCell ? scoped : Filter(scoped, Visible);
         var knowledge = request?.Knowledge is { RequiresFullResponse: false } supported ? supported : null;
-        bool Unknown(DataElement e) => ambiguous.Contains(e.SerialNumber) || knowledge?.Contains(e.SerialNumber) != true ||
-            mappingSerials.TryGetValue(e.DataElementExtendedGuid, out var serials) &&
-            serials.Any(s => knowledge?.Contains(s) != true);
-        bool round = request?.RoundKnowledgeToWholeCellChanges == true &&
-            visible.Any(Unknown);
-        var selected = visible.Where(e => round || Unknown(e))
-            .Select(e => e.DataElementExtendedGuid).ToHashSet();
-        var advertised = request?.IncludeFilteredOutDataElementsInKnowledge == true ? scoped : visible;
+        HashSet<SerialNumber>? ambiguous = knowledge is not null ? FindAmbiguousSerials(metadata, mappingSerials) : null;
+
+        HashSet<ExGuid>? unknownIds = null;
+        if (knowledge is not null)
+        {
+            unknownIds = new HashSet<ExGuid>();
+            for (int i = 0; i < visible.Count; i++)
+            {
+                var e = visible[i];
+                if (IsUnknown(e, knowledge, ambiguous, mappingSerials))
+                    unknownIds.Add(e.DataElementExtendedGuid);
+            }
+        }
+
+        bool anyUnknown = unknownIds is null ? visible.Count > 0 : unknownIds.Count > 0;
+        bool round = request?.RoundKnowledgeToWholeCellChanges == true && anyUnknown;
+        var selected = knowledge is null || round ? ToIdSet(visible) : unknownIds!;
+        IReadOnlyList<DataElement> advertised = request?.IncludeFilteredOutDataElementsInKnowledge == true ? scoped : visible;
         bool partial = false;
         string? error = null;
-        if (request?.MaxDataElements is > 0 and var maximum)
+        if (request?.MaxDataElements is > 0 and var maximum && selected.Count > 0)
         {
             var candidates = visible.Where(e => selected.Contains(e.DataElementExtendedGuid))
                 .OrderBy(e => e.DataElementExtendedGuid.Equals(index))
@@ -68,24 +78,27 @@ internal static class FileQueryResponseBuilder
             partial = page.Count < selected.Count;
             if (partial)
             {
+                if (knowledge is null)
+                    ambiguous = FindAmbiguousSerials(metadata, mappingSerials);
                 // Rounding would request the same complete cell on every follow-up.
                 // Aliased/null serials cannot identify which individual payloads a
                 // client already received. Do not emit a page that cannot progress.
                 if (round || request.Knowledge?.RequiresFullResponse == true ||
-                    candidates.Any(e => e.SerialNumber.IsNull || ambiguous.Contains(e.SerialNumber)))
+                    candidates.Any(e => e.SerialNumber.IsNull || (ambiguous is not null && ambiguous.Contains(e.SerialNumber))))
                     error = "This query cannot continue within its byte budget using unambiguous element knowledge.";
                 else
                 {
                     selected = page;
                     // Preserve already held knowledge, and advance only for this
                     // page. Filtered-out elements follow the explicit request flag.
-                    advertised = advertised.Where(e => !Visible(e) || !Unknown(e) ||
-                        page.Contains(e.DataElementExtendedGuid)).ToArray();
+                    advertised = Filter(advertised, e => !Visible(e) ||
+                        (unknownIds is not null && !unknownIds.Contains(e.DataElementExtendedGuid)) ||
+                        page.Contains(e.DataElementExtendedGuid));
                 }
             }
         }
         // A reduced filter scope does not establish complete waterline possession.
-        ulong waterline = !partial && scope is null && advertised.Length == metadata.Length ? sequence : 0;
+        ulong waterline = !partial && scope is null && advertised.Count == metadata.Count ? sequence : 0;
         cellStorageId ??= cell.ShortId;
         return new(selected, new QueryChangesSubResponseData
         {
@@ -98,8 +111,89 @@ internal static class FileQueryResponseBuilder
             WaterlineCellStorageExtendedGuid = cellStorageId,
             Waterline = waterline,
             KnowledgeBytes = BinaryKnowledgeBuilder.FromElements(advertised, cellStorageId, waterline,
-                mappingSerials: advertised.SelectMany(e => mappingSerials.GetValueOrDefault(e.DataElementExtendedGuid) ?? [])),
+                mappingSerials: CollectMappingSerials(advertised, mappingSerials)),
         }, error);
+    }
+
+    private static List<DataElement> Filter(IReadOnlyList<DataElement> source, Func<DataElement, bool> predicate)
+    {
+        var result = new List<DataElement>(source.Count);
+        for (int i = 0; i < source.Count; i++)
+            if (predicate(source[i])) result.Add(source[i]);
+        return result;
+    }
+
+    private static HashSet<ExGuid> ToIdSet(IReadOnlyList<DataElement> elements)
+    {
+        var ids = new HashSet<ExGuid>(elements.Count);
+        for (int i = 0; i < elements.Count; i++)
+            ids.Add(elements[i].DataElementExtendedGuid);
+        return ids;
+    }
+
+    private static bool IsUnknown(DataElement e, ClientKnowledge knowledge, HashSet<SerialNumber>? ambiguous,
+        IReadOnlyDictionary<ExGuid, IReadOnlyList<SerialNumber>>? mappingSerials)
+    {
+        if (e.SerialNumber.IsNull || (ambiguous is not null && ambiguous.Contains(e.SerialNumber)) ||
+            !knowledge.Contains(e.SerialNumber))
+            return true;
+        if (mappingSerials is not null && mappingSerials.TryGetValue(e.DataElementExtendedGuid, out var serials))
+        {
+            for (int i = 0; i < serials.Count; i++)
+                if (!knowledge.Contains(serials[i])) return true;
+        }
+        return false;
+    }
+
+    private static HashSet<SerialNumber>? FindAmbiguousSerials(IReadOnlyList<DataElement> metadata,
+        IReadOnlyDictionary<ExGuid, IReadOnlyList<SerialNumber>>? mappingSerials)
+    {
+        // Client graphs can alias DE serials to each other or to mappings.
+        // Those serials cannot prove possession of an individual payload.
+        var owners = new Dictionary<SerialNumber, ExGuid>(metadata.Count);
+        HashSet<SerialNumber>? ambiguous = null;
+        for (int i = 0; i < metadata.Count; i++)
+        {
+            var e = metadata[i];
+            if (e.SerialNumber.IsNull) continue;
+            if (!owners.TryGetValue(e.SerialNumber, out var owner))
+                owners.Add(e.SerialNumber, e.DataElementExtendedGuid);
+            else if (!owner.Equals(e.DataElementExtendedGuid))
+                (ambiguous ??= []).Add(e.SerialNumber);
+        }
+        if (mappingSerials is { Count: > 0 })
+        {
+            foreach (var serials in mappingSerials.Values)
+            {
+                for (int i = 0; i < serials.Count; i++)
+                {
+                    var serial = serials[i];
+                    if (!serial.IsNull && owners.ContainsKey(serial))
+                        (ambiguous ??= []).Add(serial);
+                }
+            }
+        }
+        return ambiguous;
+    }
+
+    private static IReadOnlyList<SerialNumber> CollectMappingSerials(IReadOnlyList<DataElement> advertised,
+        IReadOnlyDictionary<ExGuid, IReadOnlyList<SerialNumber>>? mappingSerials)
+    {
+        if (mappingSerials is null || mappingSerials.Count == 0) return [];
+        IReadOnlyList<SerialNumber>? single = null;
+        List<SerialNumber>? combined = null;
+        for (int i = 0; i < advertised.Count; i++)
+        {
+            if (!mappingSerials.TryGetValue(advertised[i].DataElementExtendedGuid, out var serials) || serials.Count == 0)
+                continue;
+            if (single is null && combined is null) single = serials;
+            else
+            {
+                combined ??= [.. single!];
+                combined.AddRange(serials);
+            }
+        }
+        return combined ?? single ?? [];
     }
 
     public static FsshttpbResponse Build(ulong requestId, FileQuerySelection selection,

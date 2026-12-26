@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const menuScript = await readAsset('editor-menu.js');
 const { outputFiles: [fonts] } = await build({
@@ -14,7 +14,7 @@ const resets = { Word: 'Use style font', Workbook: 'Default', Slides: 'Theme fon
 
 async function picker(t, editor, { menu = true } = {}) {
     const { window } = new JSDOM(await readAsset(editor + '.html'), { runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     if (menu) window.eval(menuScript);
     window.eval(fonts.text);
@@ -57,9 +57,9 @@ test('the three font menus offer the same presets with editor-specific reset act
         assert.equal(document.activeElement.getAttribute('aria-label'), 'Cambria');
         key('Enter');
         assert.deepEqual(changes, ['Cambria']);
-        assert.equal(popup(), null);
+        assertNoNode(popup());
         assert.equal(trigger.getAttribute('aria-expanded'), 'false');
-        if (field.options) assert.equal(document.activeElement, field);
+        if (field.options) assertSameNode(document.activeElement, field);
     }
     assert.equal(new Set(presets).size, presets.length);
     for (const name of ['Aptos Display', 'Courier New', 'Segoe UI', 'Times New Roman']) assert.ok(presets.includes(name));
@@ -84,8 +84,8 @@ test('mixed values have no checked menu item and reset to the empty value', asyn
         if (field.options) field.selectedIndex = 1;
         else field.placeholder = 'Mixed';
         trigger.click();
-        assert.equal(popup().querySelector('[aria-current]'), null);
-        assert.equal(popup().querySelector('[aria-label="Mixed"]'), null);
+        assertNoNode(popup().querySelector('[aria-current]'));
+        assertNoNode(popup().querySelector('[aria-label="Mixed"]'));
         popup().querySelector('button').click();
         assert.deepEqual(changes, ['']);
     }
@@ -102,7 +102,7 @@ test('imported and typed names survive cancellation and unavailable targets reje
         assert.equal(popup().querySelector('[aria-current]').getAttribute('aria-label'), custom);
         key('ArrowDown');
         key('Escape');
-        assert.equal(document.activeElement, trigger);
+        assertSameNode(document.activeElement, trigger);
         assert.equal(field.value, custom);
         trigger.click();
         field.disabled = true;

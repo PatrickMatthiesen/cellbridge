@@ -10,25 +10,33 @@ export function sameDefinition(definition) {
 }
 
 export const styleGallery = byId('word-style-gallery');
-export const styleGroup = styleGallery.parentElement;
+const styleStrip = styleGallery.parentElement;
+export const styleGroup = styleStrip.parentElement;
 const basicStyles = [...styleGallery.children];
+for (const button of basicStyles) {
+    button.title = 'Apply ' + button.textContent + ' style';
+}
 export let styleButtons = basicStyles;
 export let nativeStyles = new Map();
 export let currentStyle = styleButtons[0];
 let galleryState;
 export let protectedStyleBlock;
 
-export function renderStyleGallery(styles) {
-    if (styles.length === nativeStyles.size &&
+export function renderStyleGallery(styles, useBasicStyles = true) {
+    // Some packages reserve even the built-in names for other document parts.
+    const count = styles.length || (useBasicStyles ? basicStyles.length : 0);
+    if (count === styleButtons.length && styles.length === nativeStyles.size &&
         styles.every((style, index) => style.id === styleButtons[index].dataset.style && sameDefinition(style))) return;
     collapseStyleGallery();
     nativeStyles = new Map(styles.map(style => [style.id, style]));
+    styleGroup.hidden = count === 0;
+    styleStrip.style.setProperty('--style-total', count);
     styleGallery.toggleAttribute('data-native', !!styles.length);
     editStyle.hidden = !styles.length;
     galleryState = null;
     currentStyle = null;
     if (!styles.length) {
-        styleButtons = basicStyles;
+        styleButtons = useBasicStyles ? basicStyles : [];
         styleGallery.replaceChildren(...styleButtons);
         return;
     }
@@ -42,9 +50,11 @@ export function renderStyleGallery(styles) {
         if (['Normal', 'Heading1', 'Heading2', 'Heading3', 'Quote'].includes(style.id)) {
             button.id = 'style-' + style.id.toLowerCase();
         }
-        button.title = button.ariaLabel = 'Apply ' + style.name + ' style';
+        const label = /^Heading[1-9]$/.test(style.id) ? style.name.replace(/^heading ([1-9])$/, 'Heading $1') : style.name;
+        button.title = button.ariaLabel = 'Apply ' + label + ' style';
+        if (style.editable) button.setAttribute('aria-keyshortcuts', 'F2');
         const sample = document.createElement('span');
-        sample.textContent = style.name;
+        sample.textContent = label;
         stylePreview(sample, style.paragraph, style.align);
         button.append(sample);
         const edit = editStyle.cloneNode(true);
@@ -53,7 +63,8 @@ export function renderStyleGallery(styles) {
         edit.dataset.editStyle = style.id;
         edit.hidden = true;
         edit.tabIndex = -1;
-        edit.title = edit.ariaLabel = 'Edit ' + style.name + ' style';
+        edit.title = edit.ariaLabel = 'Edit ' + label + ' style';
+        if (style.editable) edit.setAttribute('aria-keyshortcuts', 'F2');
         tile.append(button, edit);
         return tile;
     });
@@ -67,7 +78,9 @@ export function selectedStyleId(block) {
     const source = model.sourceByKey.get(key);
     const saved = model.revision.layout.blocks[source]?.paragraph;
     const projection = model.revision.paragraphs[source];
-    if (saved?.styleId && (projection?.source !== source || projection.style === style)) return saved.styleId;
+    // A plain paragraph in a file without a default projects as "normal", but
+    // it has no native style yet. Keep the Normal command actionable.
+    if (saved && (projection?.source !== source || projection.style === style)) return saved.styleId ?? undefined;
     if (layout?.paragraph?.styleId && source == null) return layout.paragraph.styleId;
     return styleButtons.find(button => button.dataset.style.toLowerCase() === style)?.dataset.style;
 }
@@ -91,11 +104,10 @@ function styleTabStop() {
 
 export function setStyleTabStop(button) {
     for (const item of styleButtons) {
-        item.tabIndex = item === button ? 0 : -1;
-        if (nativeStyles.size) {
-            const edit = item.nextElementSibling;
-            edit.tabIndex = item === button || edit === button ? 0 : -1;
-        }
+        const edit = item.nextElementSibling;
+        const active = item === button || (nativeStyles.size && edit === button);
+        item.tabIndex = active && !item.disabled ? 0 : -1;
+        if (nativeStyles.size) edit.tabIndex = active && !edit.disabled && !edit.hidden ? 0 : -1;
     }
 }
 
@@ -125,20 +137,38 @@ export function collapseStyleGallery(restoreFocus = false) {
 
 function positionStyleGallery() {
     if (!styleGallery.hasAttribute('data-expanded')) return;
-    const anchor = controls.style.getBoundingClientRect();
+    if (styleGroup.closest('[hidden]')) return collapseStyleGallery();
     const strip = toolstrip.getBoundingClientRect();
-    if (strip.width && (anchor.right <= strip.left || anchor.left >= strip.right)) {
+    const trigger = controls.style.getBoundingClientRect();
+    if (strip.width && (trigger.right <= strip.left || trigger.left >= strip.right)) {
         collapseStyleGallery(styleGallery.contains(document.activeElement));
         return;
     }
-    const left = Math.max(styleGroup.getBoundingClientRect().left, strip.left);
-    const below = window.innerHeight - anchor.bottom - 13;
-    const above = anchor.top - 13;
-    const flip = styleGallery.scrollHeight > below && above > below;
-    const height = Math.max(0, flip ? above : below);
-    styleGallery.style.setProperty('--gallery-height', `${height}px`);
-    styleGallery.style.setProperty('--gallery-left', `${Math.max(8, Math.min(left, window.innerWidth - styleGallery.offsetWidth - 8))}px`);
-    styleGallery.style.setProperty('--gallery-top', `${flip ? anchor.top - 5 - styleGallery.offsetHeight : anchor.bottom + 5}px`);
+    const anchor = styleStrip.getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const gutter = 8;
+    const leftEdge = (viewport?.offsetLeft ?? 0) + gutter;
+    const topEdge = (viewport?.offsetTop ?? 0) + gutter;
+    const rightEdge = leftEdge + (viewport?.width ?? window.innerWidth) - 2 * gutter;
+    const bottomEdge = topEdge + (viewport?.height ?? window.innerHeight) - 2 * gutter;
+    // Expand toward the start of the strip, keeping the arrow in place. Each
+    // native preview also needs space for its Edit button.
+    const right = Math.min(rightEdge, anchor.right);
+    const room = right - leftEdge;
+    const preferred = styleButtons.length === 1 ? anchor.width
+        : Math.min(styleButtons.length, 6) * (nativeStyles.size ? 168 : 122) + 4;
+    const width = Math.max(0, Math.min(preferred, room >= 200 ? room : rightEdge - leftEdge));
+    const left = Math.max(leftEdge, right - width);
+    const overlapsTrigger = left < trigger.right && left + width > trigger.left;
+    const top = Math.max(topEdge, overlapsTrigger ? anchor.bottom + 4 : anchor.top);
+    const bottom = Math.min(bottomEdge, overlapsTrigger ? anchor.top - 4 : anchor.bottom);
+    styleGallery.style.setProperty('--gallery-width', `${width}px`);
+    const below = bottomEdge - top;
+    const above = bottom - topEdge;
+    const flip = styleGallery.scrollHeight + 2 > below && above > below;
+    styleGallery.style.setProperty('--gallery-height', `${Math.max(0, flip ? above : below)}px`);
+    styleGallery.style.setProperty('--gallery-left', `${left}px`);
+    styleGallery.style.setProperty('--gallery-top', `${flip ? bottom - styleGallery.offsetHeight : top}px`);
 }
 
 export function expandStyleGallery() {
@@ -181,9 +211,10 @@ export function updateStyle(blocks, enabled, layoutEnabled) {
     if (galleryState?.id === id && galleryState?.writable === writable && galleryState?.applicable === applicable) return;
     galleryState = { id, writable, applicable };
     const selected = styleButtons.find(button => button.dataset.style === id);
-    controls.style.disabled = !writable;
-    controls.style.setAttribute('aria-description', selected || id ? 'Current style: ' + (selected?.textContent ?? id) : 'Mixed styles');
-    controls.style.toggleAttribute('data-mixed', !selected);
+    controls.style.disabled = !writable || !styleButtons.length;
+    controls.style.setAttribute('aria-description', id === null ? 'Mixed styles'
+        : id === undefined ? 'No paragraph style' : 'Current style: ' + (selected?.textContent ?? id));
+    controls.style.toggleAttribute('data-mixed', id === null);
     if (native) {
         editStyle.disabled = !writable || !nativeStyles.get(id)?.editable;
         editStyle.ariaLabel = editStyle.title = selected ? 'Edit ' + selected.textContent + ' style' : 'Edit style';
@@ -205,6 +236,8 @@ export function bindStyleGallery() {
     document.addEventListener('pointerdown', dismissStyleGallery, true);
     document.addEventListener('focusin', dismissStyleGallery);
     toolstrip.addEventListener('scroll', positionStyleGallery, { passive: true });
+    window.visualViewport?.addEventListener('resize', positionStyleGallery);
+    window.visualViewport?.addEventListener('scroll', positionStyleGallery);
     window.addEventListener('resize', () => {
         positionStyleGallery();
         revealCurrentStyle();

@@ -29,6 +29,93 @@ public sealed class WordPageStoryEditTests
     private const string FooterPageSeparator = """<w:r><w:t xml:space="preserve"> of </w:t></w:r>""";
 
     [Fact]
+    public void ReadsDefaultStoriesBeforeAnOversizedFirstPageStoryWhileReservingItsStyles()
+    {
+        const string section = "<w:sectPr>" + HeaderReference + FirstHeaderReference + FooterReference + "</w:sectPr>";
+        const string headerText = "Running header";
+        const string alternate = """
+            <mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                                 xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+              <mc:Choice Requires="w14"><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr></w:p></mc:Choice>
+              <mc:Fallback><w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr></w:p></mc:Fallback>
+            </mc:AlternateContent>
+            """;
+        // The small session budget fits the padded default header once. The empty paragraphs overflow the tree budget.
+        var header = $"<w:p><w:r><w:t>{headerText}</w:t></w:r></w:p>" + new string(' ', 24 * 1024);
+        var firstHeader = string.Concat(Enumerable.Repeat("<w:p/>", 2_048)) + alternate;
+        using var original = CreatePackage(section, header, Footer, firstHeader: firstHeader);
+        original.Position = 0;
+        string firstHeaderPath;
+        using (var document = WordprocessingDocument.Open(original, false))
+            firstHeaderPath = document.MainDocumentPart!.GetPartById("rIdFirstHeader").Uri.OriginalString;
+
+        const string typesPath = "[Content_Types].xml";
+        using (var zip = new ZipArchive(original, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            var entry = zip.GetEntry(typesPath)!;
+            XDocument types;
+            using (var source = entry.Open())
+                types = XDocument.Load(source);
+            var root = types.Root!;
+            var overrideName = root.Name.Namespace + "Override";
+            root.Elements(overrideName).Where(element => (string?)element.Attribute("PartName") == firstHeaderPath).Remove();
+            root.AddFirst(new XElement(overrideName, new XAttribute("PartName", firstHeaderPath),
+                new XAttribute("ContentType", "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml")));
+            entry.Delete();
+            using var target = zip.CreateEntry(typesPath).Open();
+            types.Save(target);
+        }
+
+        var view = WordEditingPackage.ReadView(original.ToArray(), maxSessionBytes: 224 * 1024);
+        Assert.False(view.Layout.UseBasicStyles);
+        Assert.Equal(new[] { "Normal", "Heading3", "Quote" }, view.Layout.Styles.Select(style => style.Id));
+        var page = Assert.IsType<WordPageLayout>(view.Layout.Page);
+        Assert.Equal(headerText, Assert.Single(page.Header).Text);
+        Assert.Equal(headerText, page.HeaderText);
+        Assert.Equal("Draft footer", Assert.Single(page.Footer).Text);
+        Assert.Equal("Draft footer", page.FooterText);
+        Assert.False(page.DifferentFirstPage);
+        Assert.Empty(page.FirstHeader);
+        Assert.Null(page.FirstHeaderText);
+    }
+
+    [Fact]
+    public void RelationshipCheckDoesNotHideTheDefaultHeaderAndFooter()
+    {
+        const string section = "<w:sectPr>" + HeaderReference + FooterReference + "</w:sectPr>";
+        var header = "<w:p><w:r><w:t>Running header</w:t></w:r></w:p>" + new string(' ', 24 * 1024);
+        using var original = CreatePackage(section, header, Footer);
+        using (var zip = new ZipArchive(original, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            using var stream = zip.GetEntry("_rels/.rels")!.Open();
+            stream.Seek(0, SeekOrigin.End);
+            stream.Write(Encoding.UTF8.GetBytes(new string(' ', 20 * 1024)));
+        }
+
+        // Both stories fit if the editability check reuses the parsed root relationships.
+        var page = Assert.IsType<WordPageLayout>(WordEditingPackage.ReadView(original.ToArray(), maxSessionBytes: 288 * 1024).Layout.Page);
+        Assert.Equal("Running header", Assert.Single(page.Header).Text);
+        Assert.Equal("Running header", page.HeaderText);
+        Assert.Equal("Draft footer", Assert.Single(page.Footer).Text);
+        Assert.Equal("Draft footer", page.FooterText);
+    }
+
+    [Fact]
+    public void DiscardedFooterDoesNotPreventEditingTheHeader()
+    {
+        const string section = "<w:sectPr>" + HeaderReference + FooterReference + "</w:sectPr>";
+        var header = "<w:p><w:r><w:t>Running header</w:t></w:r></w:p>" + new string(' ', 24 * 1024);
+        var oversizedFooter = string.Concat(Enumerable.Repeat("<w:p/>", 2048));
+        using var original = CreatePackage(section, header, oversizedFooter);
+
+        var page = Assert.IsType<WordPageLayout>(WordEditingPackage.ReadView(original.ToArray(), maxSessionBytes: 288 * 1024).Layout.Page);
+        Assert.Equal("Running header", Assert.Single(page.Header).Text);
+        Assert.Equal("Running header", page.HeaderText);
+        Assert.Empty(page.Footer);
+        Assert.Null(page.FooterText);
+    }
+
+    [Fact]
     public void EditsImportedPageStoryLabelsAndRetainsSharedFieldsAndFormatting()
     {
         const string section = "<w:sectPr>" + HeaderReference + FooterReference + FirstFooterReference + """

@@ -59,7 +59,8 @@ internal static partial class WordEditingPackage
             return text == story.Text && numbering == story.Numbering ? null : new(kind, referenceType, story, text, numbering);
         }
 
-        private PageStory? ReadEditablePageStory(string kind, string referenceType = "default")
+        private PageStory? ReadEditablePageStory(string kind, string referenceType,
+            Func<string, XElement?>? readRoot = null)
         {
             if (!SupportsPageStories())
                 return null;
@@ -104,8 +105,8 @@ internal static partial class WordEditingPackage
                     PageStoryIncomingRelationships.GetValueOrDefault(PackUriHelper.GetNormalizedPartUri(target)) != 1)
                     return null;
 
-                var root = ReadXml(path, PageStoryRootName(kind)).Root!;
-                if (HasOtherNodes(root) || root.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration &&
+                var root = readRoot is null ? ReadXml(path, PageStoryRootName(kind)).Root! : readRoot(path);
+                if (root is null || HasOtherNodes(root) || root.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration &&
                     attribute.Name != MarkupCompatibility + "Ignorable") ||
                     root.Elements().Take(2).ToArray() is not [var paragraph])
                     return null;
@@ -226,8 +227,11 @@ internal static partial class WordEditingPackage
                 if (!PackUriHelper.IsRelationshipPartUri(uri))
                     continue;
                 var source = PackUriHelper.GetSourcePartUriFromRelationshipPartUri(uri);
-                var relationships = string.Equals(path, MainRelationshipsPath, StringComparison.OrdinalIgnoreCase) ?
-                    MainRelationships : ReadXml(path, Relationships + "Relationships");
+                var relationships = string.Equals(path, RootRelationshipsPath, StringComparison.OrdinalIgnoreCase)
+                    ? _rootRelationships
+                    : string.Equals(path, MainRelationshipsPath, StringComparison.OrdinalIgnoreCase)
+                        ? MainRelationships
+                        : ReadXml(path, Relationships + "Relationships");
                 foreach (var relationship in relationships.Root!.Elements())
                 {
                     if (relationship.Name != Relationships + "Relationship")

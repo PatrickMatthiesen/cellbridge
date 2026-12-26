@@ -1,3 +1,4 @@
+import { createHistoryQueue } from '../../editor-history.js';
 import { history, redo, redoDepth, undo, undoDepth } from '../../word-engine.js';
 import { canSuggest, cellWritable, drafts, editing, inlineDraft, writeBlocked } from '../access.js';
 import { controls, linkDialog, paragraphDialog } from '../controls.js';
@@ -8,6 +9,7 @@ export const editorHistory = history();
 const serverUndo = [];
 const serverRedo = [];
 let excludedRedo = 0;
+let queue;
 
 export function resumeHistory(skip) {
     excludedRedo = skip;
@@ -54,8 +56,8 @@ function canUseHistory(undoing) {
 }
 
 export function updateHistoryButtons() {
-    controls.undo.disabled = !canUseHistory(true);
-    controls.redo.disabled = !canUseHistory(false);
+    controls.undo.disabled = !queue?.restoring && !canUseHistory(true);
+    controls.redo.disabled = !queue?.restoring && !canUseHistory(false);
 }
 
 export function recordLocalChange(transaction, previous, state) {
@@ -69,11 +71,12 @@ export function recordLocalChange(transaction, previous, state) {
 }
 
 export function createHistoryCommand(restoreHistory) {
-    return function applyHistory(undoing) {
+    queue = createHistoryQueue(undoing => {
         if (!canUseHistory(undoing)) return;
         const editor = drafts.object?.rich ?? view;
         if (editor.composing) return;
         if (drafts.object?.rich || localHistoryDepth(undoing)) (undoing ? undo : redo)(editor.state, editor.dispatch);
-        else void restoreHistory(undoing ? serverUndo : serverRedo, undoing);
-    };
+        else return () => restoreHistory(undoing ? serverUndo : serverRedo, undoing);
+    }, updateHistoryButtons);
+    return queue.enqueue;
 }

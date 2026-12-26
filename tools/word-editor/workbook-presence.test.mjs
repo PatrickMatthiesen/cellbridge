@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, client, workbook] = await Promise.all(['Workbook.html', 'workbook-client.js', 'workbook.js'].map(readAsset));
 const id = '19e24826-d120-4747-9e4b-c67676760c17';
@@ -13,7 +13,7 @@ async function openWorkbook(t, readOnly = false) {
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', '/api/workbooks/' + id), {
         url: 'https://cellbridge.test/workbook/' + id, runScripts: 'outside-only', pretendToBeVisual: true
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -151,7 +151,7 @@ test('a private filter hides peer cursors and shifts visible markers without rev
     assert.equal(presence.markers(filtered).length, 0);
     assert.match(presence.jump(filtered), /hidden/);
     assert.equal(presence.markers({ ...a1, row: 4 })[0].rect.top, 149);
-    assert.equal(element('cell-A2'), null);
+    assertNoNode(element('cell-A2'));
 });
 
 test('opening the peers list and trying to jump leaves an in-progress formula untouched', async t => {

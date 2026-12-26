@@ -42,12 +42,12 @@ internal static partial class BrowserSlides
                 "graphicFrame" => "Table",
                 _ => throw new InvalidDataException(CopyObjectError)
             };
-            if (grid is not null && grid.Cells.SelectMany(row => row).Any(cell =>
-                cell.Element(A + "txBody")?.Elements(A + "p").Any(paragraph => !CanEditParagraph(paragraph)) == true))
+            if (grid is not null && !CanCopyTableText(grid))
                 throw new InvalidDataException(CopyObjectError);
 
             var embed = source.Name == P + "pic" ? ReadCopyPictureEmbed(source) : null;
-            ValidateCopyMarkup(source, embed);
+            if (!CanCopyMarkup(source, embed))
+                throw new InvalidDataException("The object uses relationships or markup that cannot be copied safely.");
             var imagePath = embed is null ? null : ResolveCopyPicture(sourceSlide, embed.Value);
 
             var sameSlide = sourceSlide == destination;
@@ -91,6 +91,10 @@ internal static partial class BrowserSlides
 
         private bool IsUnlockedTopLevelObject(Slide slide, XElement shape) =>
             shape.Parent == slide.Tree && TryReadObjectLocks(shape, out var locks) && !HasActiveObjectLocks(locks);
+
+        private bool CanCopyTableText(TableGrid grid) =>
+            !grid.Cells.SelectMany(row => row).Any(cell => cell.Element(A + "txBody")?.Elements(A + "p")
+                .Any(paragraph => !CanEditParagraph(paragraph, allowBreaks: true)) == true);
 
         private static bool HasActiveObjectLocks(XElement? locks) => locks is not null &&
             (locks.HasElements || locks.Attributes().Any(attribute =>
@@ -147,7 +151,7 @@ internal static partial class BrowserSlides
             return embed;
         }
 
-        private void ValidateCopyMarkup(XElement source, XAttribute? embed)
+        private bool CanCopyMarkup(XElement source, XAttribute? embed = null)
         {
             var identity = ShapeProperties(source);
             foreach (var element in source.DescendantsAndSelf())
@@ -160,8 +164,9 @@ internal static partial class BrowserSlides
                     element.Attributes().Any(attribute => attribute != embed && !attribute.IsNamespaceDeclaration &&
                         (attribute.Name.Namespace != XNamespace.None && attribute.Name.Namespace != XNamespace.Xml ||
                             IsShapeReference(attribute))))
-                    throw new InvalidDataException("The object uses relationships or markup that cannot be copied safely.");
+                    return false;
             }
+            return true;
         }
 
         private bool IsCopyExtension(XElement element, XName name, XElement? owner) =>

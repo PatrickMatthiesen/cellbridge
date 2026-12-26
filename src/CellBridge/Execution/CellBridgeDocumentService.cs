@@ -141,7 +141,10 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
             foreach (var operation in request.SubRequests)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                state = await CurrentAsync(id, cancellationToken);
+                // Standalone QueryAccess rechecks the head after authorization.
+                // Saves and batches need fresh authority even for the first operation.
+                if (request.SubRequests.Count != 1 || operation.RequestType != RequestTypes.QueryAccess)
+                    state = await CurrentAsync(id, cancellationToken);
                 operationActor = await AuthorizeActorAsync(actor, state,
                     operation.RequestType == RequestTypes.QueryAccess ? DocumentAccess.None :
                     operation.RequestType is RequestTypes.PutChanges or RequestTypes.AllocateExtendedGuidRange
@@ -199,7 +202,8 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                 }
                 if (operation.RequestType == RequestTypes.QueryChanges)
                 {
-                    var query = await QueryPartitionAsync(id, selectedKind, operation, operationActor, cancellationToken);
+                    var query = await QueryPartitionAsync(id, selectedKind, operation, operationActor,
+                        selectedKind == DocumentPartitionKind.FileContents ? expectedPackage : null, cancellationToken);
                     state = query.State;
                     queries.Append(query.Response, operation.Data as QueryChangesSubRequestData);
                     continue;
@@ -246,6 +250,10 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
     private ValueTask<DocumentHead> CurrentAsync(Guid id, CancellationToken cancellationToken) => GetCurrentAsync(id, cancellationToken);
     private async ValueTask<DocumentHead> GetCurrentAsync(Guid id, CancellationToken cancellationToken) =>
         await provider.Documents.FindAsync(new DocumentIdentity.Resource(id), cancellationToken) ?? throw MissingDocument();
+    private static bool MatchesPackageRevision(DocumentPackage expected, DocumentHead head) =>
+        expected.ResourceId == head.ResourceId && expected.LifecycleGeneration == head.LifecycleGeneration &&
+        expected.RevisionNumber == head.LatestRevisionNumber && expected.Root.StorageIndex == head.Package.Root.StorageIndex;
+
     private static CellExecution Wrap(FsshttpbSubResponse response, DocumentHead state)
     {
         var result = new FsshttpbResponse(); result.SubResponses.Add(response); return new(result, state);

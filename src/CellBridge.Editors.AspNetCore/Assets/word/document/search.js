@@ -1,6 +1,6 @@
 import { closeHistory, Decoration, DecorationSet, Fragment, Plugin, PluginKey } from '../../word-engine.js';
-import { editing } from '../access.js';
-import { controls } from '../controls.js';
+import { drafts, editing, writeBlocked } from '../access.js';
+import { byId, controls } from '../controls.js';
 import { view } from '../session.js';
 import { blockText } from './blocks.js';
 import { schema } from './schema.js';
@@ -197,6 +197,7 @@ export function searchPlugin(protectedView) {
 
 export function updateFindControls() {
     const { query, matches, active, error, pending } = searchKey.getState(view.state);
+    const editable = editing.canEdit && !writeBlocked() && !drafts.object;
     const regex = !controls.findPanel.hidden && controls.findRegex.checked;
     const message = error || (regex && !query ? 'Enter a regular expression.' : '');
     controls.findText.setAttribute('aria-invalid', String(Boolean(message)));
@@ -206,8 +207,9 @@ export function updateFindControls() {
     controls.findCount.textContent = pending ? 'Searching…' : matches.length
         ? (active + 1) + ' of ' + matches.length : query && !message ? 'No matches' : '';
     controls.findPrev.disabled = controls.findNext.disabled = !matches.length;
-    controls.replaceOne.disabled = !editing.canEdit || active < 0 || matches[active].readOnly;
-    controls.replaceAll.disabled = !editing.canEdit || !matches.some(match => !match.readOnly);
+    controls.replaceText.disabled = !editable;
+    controls.replaceOne.disabled = !editable || active < 0 || matches[active].readOnly;
+    controls.replaceAll.disabled = !editable || !matches.some(match => !match.readOnly);
 }
 
 export function dispatchSearch(action, scroll = true) {
@@ -218,29 +220,43 @@ export function dispatchSearch(action, scroll = true) {
     if (scroll) view.dom.querySelector('.find-active')?.scrollIntoView({ block: 'nearest' });
 }
 
+function navigation(open, find) {
+    controls.outline.hidden = !open;
+    controls.navigation.setAttribute('aria-expanded', String(open));
+    controls.headingList.hidden = find;
+    controls.findPanel.hidden = !find;
+    controls.findToggle.setAttribute('aria-expanded', String(find));
+    controls.headingsTab.setAttribute('aria-pressed', String(!find));
+    controls.findTab.setAttribute('aria-pressed', String(find));
+    if (!find && view && searchKey.getState(view.state).query) dispatchSearch({ query: '' }, false);
+}
+
+export function showHeadings(focus = true) {
+    navigation(true, false);
+    if (focus) controls.headingFilter.focus({ preventScroll: true });
+}
+
 export function openFind(replace = false) {
+    if (document.body.classList.contains('focused')) byId('word-exit-focus').click();
     const { selection, doc } = view.state;
     if (controls.findPanel.hidden) {
         const text = selection.$from.sameParent(selection.$to) ? doc.textBetween(selection.from, selection.to) : '';
         if (text && !text.includes('\n')) controls.findText.value = text;
-        controls.findPanel.hidden = false;
-        controls.findToggle.setAttribute('aria-expanded', 'true');
+        navigation(true, true);
         dispatchSearch({ query: controls.findText.value, from: selection.from });
     }
-    const input = replace && controls.findText.value ? controls.replaceText : controls.findText;
+    const input = replace && controls.findText.value && !controls.replaceText.disabled ? controls.replaceText : controls.findText;
     input.focus();
     input.select();
 }
 
-export function closeFind() {
-    controls.findPanel.hidden = true;
-    controls.findToggle.setAttribute('aria-expanded', 'false');
-    dispatchSearch({ query: '' }, false);
-    view.focus();
+export function closeFind(restoreFocus = true) {
+    navigation(false, false);
+    if (restoreFocus) view?.focus();
 }
 
 export function replaceMatches(all) {
-    if (!editing.canEdit) return;
+    if (!editing.canEdit || writeBlocked() || drafts.object || view.composing) return;
     const { matches, active } = searchKey.getState(view.state);
     const targets = all ? matches.filter(match => !match.readOnly) : [matches[active]];
     if (!targets.length || !targets[0] || targets[0].readOnly) return;
@@ -272,6 +288,9 @@ export function replaceMatches(all) {
 }
 
 export function bindSearch() {
+    controls.headingsTab.addEventListener('click', () => showHeadings());
+    controls.findTab.addEventListener('click', () => openFind());
+    controls.replaceToggle.addEventListener('click', () => openFind(true));
     controls.findToggle.addEventListener('click', () => {
         if (controls.findPanel.hidden) openFind();
         else closeFind();
@@ -287,5 +306,5 @@ export function bindSearch() {
     controls.findNext.addEventListener('click', () => dispatchSearch({ direction: 1 }));
     controls.replaceOne.addEventListener('click', () => replaceMatches(false));
     controls.replaceAll.addEventListener('click', () => replaceMatches(true));
-    controls.findClose.addEventListener('click', closeFind);
+    controls.findClose.addEventListener('click', () => closeFind());
 }

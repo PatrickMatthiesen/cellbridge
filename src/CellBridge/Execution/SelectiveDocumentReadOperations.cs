@@ -13,9 +13,27 @@ public sealed partial class CellBridgeDocumentService
 {
     /// <summary>Authorizes current metadata without reading graphs, receipts or history, for every policy type.</summary>
     public async ValueTask<DocumentHead> GetDocumentMetadataAsync(Guid resourceId, CellBridgeActor actor,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        await ReadAuthorizedMetadataAsync(await CurrentAsync(resourceId, cancellationToken), actor, cancellationToken);
+
+    // Built-in grants and peer checks can use the same head for one heartbeat or socket tick.
+    // Keep the existing rechecks when authorization or desktop presence may require further I/O.
+    internal async ValueTask<(DocumentHead Head, Func<CellBridgeActor, DocumentAccess>? SnapshotAccess)> ReadBrowserPresenceAsync(
+        Guid resourceId, CellBridgeActor actor, CancellationToken cancellationToken)
     {
         var observed = await CurrentAsync(resourceId, cancellationToken);
+        if (_externalAuthorization is not null || _access is not null || _policy is not StoredGrantAuthorizationPolicy ||
+            observed.NextEditorExpiryUtc is not null)
+            return (await ReadAuthorizedMetadataAsync(observed, actor, cancellationToken), null);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        Demand(actor, observed, DocumentAccess.Read);
+        return (observed, participant => Access(participant, observed));
+    }
+
+    private async ValueTask<DocumentHead> ReadAuthorizedMetadataAsync(DocumentHead observed, CellBridgeActor actor,
+        CancellationToken cancellationToken)
+    {
         actor = await AuthorizeActorAsync(actor, observed, DocumentAccess.Read, cancellationToken, fresh: actor.Authorization is null);
         var current = await RevalidateReadStateAsync(observed, cancellationToken) ?? throw MissingDocument();
         Demand(actor, current, DocumentAccess.Read);

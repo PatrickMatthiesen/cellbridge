@@ -1,4 +1,4 @@
-import { byId, toolstrip } from '../controls.js';
+import { byId, setControlAttribute, toolstrip } from '../controls.js';
 import { view } from '../session.js';
 
 // Keep focus on the combobox while ProseMirror holds the document selection.
@@ -11,7 +11,7 @@ export function toolbarPicker(trigger, apply, columns = 1, action = null) {
 
     function setSelected(matches) {
         const selected = options.find(matches);
-        for (const option of options) option.setAttribute('aria-selected', String(option === selected));
+        for (const option of options) setControlAttribute(option, 'aria-selected', option === selected);
         if (trigger.disabled) close();
         return selected;
     }

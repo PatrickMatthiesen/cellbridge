@@ -115,6 +115,11 @@ response construction rather than serialization, so its numbers do not measure
 the proposed optimization and are excluded from the decision. All 4,483 candidate
 ACKs passed final historical verification, and its process exited zero.
 
+That result describes the original reservation experiment. The current binary
+writer sizes large request and response buffers after serializing the variable
+parts once. It can transfer the completed array to the caller without copying
+it. The historical HTTP numbers above do not measure that implementation.
+
 ### Retained-code aged component check
 
 The existing history-scaling diagnostic checked 1, 250 and 999 retained revisions,
@@ -1040,9 +1045,12 @@ overrides, admission defaults to eight requests globally and two per subject.
 `Parameters__LoadPostgreSqlMaxWalSizeMiB` optionally changes the disposable
 server's WAL allowance while retaining settings for commit persistence. PostgreSQL explains
 [how frequent checkpoints increase I/O](https://www.postgresql.org/docs/18/wal-configuration.html).
-`Parameters__LoadPostgreSqlPoolSize` bounds each WebDemo document and Identity
-pool separately. Account for both pools and other clients in the server connection
-budget. `Parameters__LoadQueryStatistics=true` captures normalized statement totals,
+Aspire limits WebDemo to 24 PostgreSQL connections per pool by default. Identity
+and document storage have separate pools, so budget for 48 connections per WebDemo
+instance plus other clients. Set `Parameters__WebDemoPostgreSqlPoolSize` to change
+the default. For a PostgreSQL load run, `Parameters__LoadPostgreSqlPoolSize` takes
+precedence. Hosts outside Aspire choose their own connection settings.
+`Parameters__LoadQueryStatistics=true` captures normalized statement totals,
 I/O and WAL deltas, durability settings and connection samples in
 `artifacts/load-tests/*.pgstats.json`, covering warm-up and measurement before validation.
 

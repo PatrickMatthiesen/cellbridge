@@ -25,7 +25,7 @@ public sealed partial class PartitionGraphSnapshot
         var required = TraceReferences(protectedIndexes, out var blockers);
         if (blockers.Count != 0)
             throw new InvalidDataException("Graph retention cannot be established: " + string.Join("; ", blockers));
-        return Build(required.ToDictionary(id => id, id => _elements[id]), _storageIndex);
+        return FromOwnedElements(required.ToDictionary(id => id, id => _elements[id]), _storageIndex);
     }
 
     private HashSet<ExGuid> TraceReferences(IEnumerable<ExGuid>? protectedIndexes, out List<string> blockers)

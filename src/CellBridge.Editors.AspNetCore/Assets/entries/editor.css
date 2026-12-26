@@ -1,6 +1,8 @@
+@import '../editor-themes.css';
 @import '../editor-presence.css';
 @import '../editor-toolbar.css';
 @import '../editor-commands.css';
 @import '../editor-menu.css';
 @import '../editor-fonts.css';
 @import '../editor-versions.css';
+@import '../editor-zoom.css';

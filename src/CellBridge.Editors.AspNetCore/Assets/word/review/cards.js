@@ -9,6 +9,7 @@ let reviewFilter = 'changes';
 export let reviewLists = { changes: [], open: [], all: [] };
 let reviewRepliesByThread = new Map();
 let reviewThreadByReply = new Map();
+let reviewCardEntries = new Map();
 export let reviewCards = new Map();
 export let currentReviewItem;
 
@@ -26,16 +27,24 @@ export function updateReviewNavigation() {
     const disabled = !items.length || review.filter.disabled;
     review.previous.setAttribute('aria-disabled', String(disabled || index === 0));
     review.next.setAttribute('aria-disabled', String(disabled || index === items.length - 1));
+    const changes = reviewLists.changes;
+    const selected = changes.indexOf(currentReviewItem);
+    const unavailable = !changes.length || review.filter.disabled;
+    review.previousChange.disabled = unavailable || selected === 0;
+    review.nextChange.disabled = unavailable || selected === changes.length - 1;
+    review.accept.disabled = review.reject.disabled = unavailable || selected < 0 ||
+        currentReviewItem.canReview === false || !editing.canReview || editing.mode === 'viewing' || writeBlocked();
 }
 
-function selectReviewItem(item) {
-    const previous = reviewCards.get(currentReviewItem);
-    previous?.classList.remove('current');
-    previous?.removeAttribute('aria-current');
+function selectReviewItem(item, previous = reviewCards.get(currentReviewItem)) {
     currentReviewItem = item;
     const card = reviewCards.get(item);
-    card?.classList.add('current');
-    card?.setAttribute('aria-current', 'true');
+    if (previous !== card) {
+        previous?.classList.remove('current');
+        previous?.removeAttribute('aria-current');
+        card?.classList.add('current');
+        card?.setAttribute('aria-current', 'true');
+    }
     updateReviewNavigation();
     return card;
 }
@@ -113,9 +122,20 @@ function navigateReview(direction, button) {
     showReviewLocation(item);
 }
 
+function navigateChange(direction) {
+    if (reviewNavigationBusy()) return;
+    const changes = reviewLists.changes;
+    const current = changes.indexOf(currentReviewItem);
+    const item = changes[current < 0 ? (direction > 0 ? 0 : changes.length - 1) : current + direction];
+    if (!item) return;
+    openReviewItem(item);
+    showReviewLocation(item);
+}
+
 let runReviewAction;
 
-function reviewCard(item) {
+function reviewCard(entry) {
+    const { item, writable } = entry;
     const card = element('article', '', 'review-card');
     card.tabIndex = -1;
     card.dataset.source = item.source;
@@ -125,9 +145,10 @@ function reviewCard(item) {
     const jump = element('button', reviewName(item), 'review-jump');
     jump.title = 'Show in document';
     jump.addEventListener('click', () => {
-        if (reviewNavigationBusy()) return;
-        selectReviewItem(item);
-        showReviewLocation(item, true);
+        const target = entry.item;
+        if (reviewCards.get(target) !== card || reviewNavigationBusy()) return;
+        selectReviewItem(target);
+        showReviewLocation(target, true);
     });
     const author = element('div', item.author || 'Unknown author', 'review-author');
     if (item.date) author.append(element('time', reviewDate(item)));
@@ -141,12 +162,14 @@ function reviewCard(item) {
     } else card.append(element('p', item.text));
     if (item.canReview === false) {
         card.append(element('p', 'Open this document in Word to review this item.', 'review-hint'));
-    } else if (editing.canReview && editing.mode !== 'viewing') {
+    } else if (writable) {
         const actions = element('div', '', 'review-actions');
         function action(kind, label) {
             const button = element('button', label);
             button.dataset.reviewAction = kind;
-            button.addEventListener('click', () => runReviewAction(item, kind, button));
+            button.addEventListener('click', () => {
+                if (reviewCards.get(entry.item) === card) runReviewAction(entry.item, kind, button);
+            });
             actions.append(button);
         }
         if (item.kind) {
@@ -238,13 +261,15 @@ export function renderReviews({ decision, newComment } = {}) {
         all: threads,
     };
     const count = reviewLists.changes.length + threads.length;
-    review.count.textContent = count || '';
+    const countLabel = count ? String(count) : '';
+    if (review.count.textContent !== countLabel) review.count.textContent = countLabel;
     review.navigation.hidden = !count;
     updateReviewPanel();
     const labels = { changes: 'Changes', open: 'Open comments', all: 'All comments' };
     for (const option of review.filter.options) {
         const total = reviewLists[option.value].length;
-        option.textContent = `${labels[option.value]} (${total})`;
+        const label = `${labels[option.value]} (${total})`;
+        if (option.textContent !== label) option.textContent = label;
         option.disabled = !total;
     }
 
@@ -267,9 +292,13 @@ export function renderReviews({ decision, newComment } = {}) {
         const replacement = focused.dataset.reviewAction
             ? card?.querySelector(`[data-review-action="${focused.dataset.reviewAction}"]:enabled`)
             : focused.classList.contains('review-jump') ? card?.querySelector('.review-jump:enabled') : card;
-        (replacement ?? card ?? reviewCards.get(currentReviewItem) ?? byId('review-heading')).focus({ preventScroll: true });
+        const target = replacement ?? card ?? reviewCards.get(currentReviewItem) ?? byId('review-heading');
+        if (target !== document.activeElement) target.focus({ preventScroll: true });
     }
 }
+
+const reviewCardFields = ['text', 'author', 'date', 'canReview', 'parentId', 'resolved', 'start', 'length'];
+const reviewAnchorFields = ['id', 'source', 'start', 'length'];
 
 function renderReviewFilter(filter, selected) {
     reviewFilter = filter;
@@ -279,20 +308,41 @@ function renderReviewFilter(filter, selected) {
         button.setAttribute('aria-label', label);
         button.title = label;
     }
-    const cards = document.createDocumentFragment();
+    const previousCards = reviewCards;
+    const entries = new Map();
     reviewCards = new Map();
     function append(item) {
-        const card = reviewCard(item);
-        reviewCards.set(item, card);
-        cards.append(card);
+        const key = JSON.stringify([item.source, item.kind, item.id]);
+        const anchor = reviewThread(item);
+        const writable = editing.canReview && editing.mode !== 'viewing' && item.canReview !== false;
+        let entry = reviewCardEntries.get(key);
+        if (entry && entry.writable === writable && reviewCardFields.every(field => entry.item[field] === item[field]) &&
+            reviewAnchorFields.every(field => entry.anchor[field] === anchor[field])) {
+            // Navigation and actions use the current revision's item even when the card stays in place.
+            entry.item = item;
+            entry.anchor = anchor;
+        } else {
+            entry = { item, anchor, writable };
+            entry.card = reviewCard(entry);
+        }
+        entries.set(key, entry);
+        reviewCards.set(item, entry.card);
     }
     for (const item of reviewLists[filter]) {
         const replies = reviewRepliesByThread.get(item) ?? [];
         append(item);
         replies.forEach(reply => append(reply));
     }
-    review.items.replaceChildren(cards);
-    selectReviewItem(reviewCards.has(selected) ? selected : undefined);
+    reviewCardEntries = entries;
+
+    const cards = new Set(reviewCards.values());
+    for (const card of previousCards.values()) if (!cards.has(card)) card.remove();
+    let child = review.items.firstChild;
+    for (const card of cards) {
+        if (card === child) child = child.nextSibling;
+        else review.items.insertBefore(card, child);
+    }
+    selectReviewItem(reviewCards.has(selected) ? selected : undefined, previousCards.get(currentReviewItem));
     updateReviewCardControls();
 }
 
@@ -325,4 +375,13 @@ export function bindReviewNavigation({ beginDraft, submitReview }) {
     });
     review.previous.addEventListener('click', () => navigateReview(-1, review.previous));
     review.next.addEventListener('click', () => navigateReview(1, review.next));
+    review.previousChange.addEventListener('click', () => navigateChange(-1));
+    review.nextChange.addEventListener('click', () => navigateChange(1));
+    for (const kind of ['accept', 'reject']) {
+        review[kind].addEventListener('click', () => {
+            if (review[kind].disabled || !currentReviewItem?.kind || reviewNavigationBusy()) return;
+            showPanel(true);
+            reviewCards.get(currentReviewItem)?.querySelector('[data-review-action="' + kind + '"]:enabled')?.click();
+        });
+    }
 }

@@ -1,9 +1,9 @@
 import { byId, canvas, fields, shapeButton } from './dom.js';
-import { layout, lineMarker, presetGeometry, svgElement } from './drawing.js';
+import { drawingSize, layout, lineMarker, presetGeometry, svgElement } from './drawing.js';
 import { slidePoint } from './geometry.js';
 import { busy, canOpenSlidePanel } from './guards.js';
 import { bindChartInsertion } from './insert-chart.js';
-import { bindToolbarMenu, menuIcon } from './menus.js';
+import { bindToolbarMenu, menuIcon, ribbonAnchor } from './menus.js';
 import { validLineSize } from './shapes.js';
 import { drafts, interaction, model, saveState, selection } from './state.js';
 
@@ -97,7 +97,7 @@ export function bindInsertion({ dialogs, runEdit }) {
         interaction.cancelDrawing = cancel;
         canvas.focus({ preventScroll: true });
         canvas.classList.add('drawing');
-        hint.textContent = label + (line ? ' · Drag to size from top left to bottom right. Esc to cancel.' :
+        hint.textContent = label + (line ? ' · Click to place or drag from start to end. Esc to cancel.' :
             ' · Click to place or drag to size. Esc to cancel.');
         canvas.addEventListener('pointerdown', event => {
             if (event.button !== 0 || down) return;
@@ -120,7 +120,7 @@ export function bindInsertion({ dialogs, runEdit }) {
             if (event.key !== 'Escape') return;
             event.preventDefault();
             cancel();
-            shapeButton.focus({ preventScroll: true });
+            ribbonAnchor(shapeButton).focus({ preventScroll: true });
         }, { capture: true, signal });
 
         function cancel() {
@@ -139,21 +139,27 @@ export function bindInsertion({ dialogs, runEdit }) {
             if (!point) return cancel();
             const drag = Math.hypot(event.clientX - down.clientX, event.clientY - down.clientY) >= 3;
             const bounds = drawBounds(type, start, drag ? point : undefined);
+            const flipHorizontal = line && drag && point.x < start.x;
+            const flipVertical = line && drag && point.y < start.y;
             if (event.type === 'pointerup') {
                 cancel();
                 if (!canDraw() || busy() || line && !validLineSize(bounds.width, bounds.height)) return;
+                const lineFlip = flipHorizontal ? (flipVertical ? 'both' : 'horizontal') :
+                    flipVertical ? 'vertical' : undefined;
                 if (type === 'textBox') void insertTextBox(bounds);
-                else void runEdit({ ...command, ...bounds });
+                else void runEdit({ ...command, ...bounds, ...(lineFlip && { lineFlip }) });
                 return;
             }
-            // The server stores unsigned extents. Preview the actual direction even on a reverse drag.
-            const width = bounds.width || 1, height = bounds.height || 1;
+            const { width, height } = drawingSize({ ...bounds, drawing });
             layout(preview, { ...bounds, width, height });
             preview.setAttribute('viewBox', `0 0 ${width} ${height}`);
-            const geometry = presetGeometry({ drawing, ...bounds }, width, height);
+            const geometry = line ? svgElement('line', {
+                x1: flipHorizontal ? bounds.width : 0, y1: flipVertical ? bounds.height : 0,
+                x2: flipHorizontal ? 0 : bounds.width, y2: flipVertical ? 0 : bounds.height,
+            }) : presetGeometry({ drawing, ...bounds }, width, height);
             preview.replaceChildren(geometry);
-            if (type === 'lineDoubleArrow') lineMarker(preview, geometry, 'start', 'triangle', 'var(--accent)');
-            if (line && type !== 'line') lineMarker(preview, geometry, 'end', 'triangle', 'var(--accent)');
+            if (type === 'lineDoubleArrow') lineMarker(preview, geometry, 'start', 'triangle', 'var(--cb-accent)');
+            if (line && type !== 'line') lineMarker(preview, geometry, 'end', 'triangle', 'var(--cb-accent)');
         }
     }
 

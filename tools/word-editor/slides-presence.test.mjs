@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [html, ...scripts] = await Promise.all(['Slides.html', 'editor-toolbar.js', 'editor-colors.js', 'slides.js'].map(readAsset));
 
 async function open(t, canEdit = true) {
     const { window } = new JSDOM(html, { url: 'https://cellbridge.test/slides', runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const get = selector => document.querySelector(selector);
     window.TextEncoder = TextEncoder;
@@ -62,7 +62,7 @@ test('Slides measures backward selections without changing focus, selection or t
     assert.deepEqual({ ...markers[0].clip }, { left: 100, top: 100, right: 500, bottom: 300 });
     assert.equal(presence.jump({ ...location, head: 4 }), true);
     assert.deepEqual({ ...presence.read() }, location);
-    assert.equal(document.activeElement, field);
+    assertSameNode(document.activeElement, field);
     assert.equal(get('#canvas').innerHTML, before);
 });
 
@@ -130,14 +130,14 @@ test('Slides follows object and cell selection and keeps cell drafts intact', as
     const field = get('#cell-text');
     field.value = 'Draft';
     assert.match(presence.jump({ slide: 1 }), /Finish/);
-    assert.equal(get('#cell-text'), field);
+    assertSameNode(get('#cell-text'), field);
     assert.equal(field.value, 'Draft');
 });
 
 test('Slides reveals a peer once in read-only mode and uses logical merged columns', async t => {
     const { get, presence, window, document } = await open(t, false);
     const location = { slide: 1, shape: 1, row: 0, column: 2 };
-    assert.equal(get('#canvas textarea'), null);
+    assertNoNode(get('#canvas textarea'));
     assert.equal(presence.markers(location)[0].clip.top, get('#thumbnails').getBoundingClientRect().top);
     assert.equal(presence.jump(location), true);
     const stage = get('.stage');

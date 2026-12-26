@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'workbook-client.js', 'workbook-charts.js',
@@ -15,7 +15,7 @@ async function open(t, { cells = [], date1904 = false, layout, otherSheets = [],
         .replaceAll('{{apiUrl}}', '/api/workbooks/' + workbookId), {
         url: 'https://cellbridge.test/workbooks/' + workbookId, runScripts: 'outside-only', pretendToBeVisual: true
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -84,13 +84,13 @@ test('function suggestions support keyboard navigation and preserve the draft an
     assert.match(popup.querySelector('.formula-description').textContent, /condition/);
     assert.equal(element(bar.getAttribute('aria-activedescendant')).textContent, 'SUMIF(range, criteria, [sum_range])');
     key(bar, 'Tab');
-    assert.equal(document.activeElement, bar);
+    assertSameNode(document.activeElement, bar);
     assert.equal(bar.value, '=SUMIF(');
     assert.equal(bar.selectionStart, 7);
     assert.match(page.hint(), /^SUMIF\(/);
     type(bar, '=SUMIF(B2:B4,">2")');
     assert.equal(key(bar, 'Enter'), false);
-    assert.equal(document.activeElement, grid);
+    assertSameNode(document.activeElement, grid);
     assert.equal(element('address').value, 'A2');
     assert.equal(popup.hidden, true);
     assert.equal(page.outlines().length, 0);
@@ -163,7 +163,7 @@ test('clicking a suggestion replaces only the function token and preserves an ex
     const choice = popup.querySelectorAll('[role=option]')[2];
     assert.equal(choice.dispatchEvent(new window.Event('pointerdown', { bubbles: true, cancelable: true })), false);
     choice.click();
-    assert.equal(document.activeElement, bar);
+    assertSameNode(document.activeElement, bar);
     assert.equal(bar.value, '=IF(A1, ROUNDUP (B2, 1), C3)');
     assert.equal(bar.value.slice(0, bar.selectionStart), '=IF(A1, ROUNDUP (');
     assert.equal(page.hint(), 'ROUNDUP(number, num_digits)');
@@ -175,7 +175,7 @@ test('clicking a suggestion replaces only the function token and preserves an ex
     assert.equal(popup.hidden, true);
     key(bar, 'Escape');
     assert.equal(bar.value, '');
-    assert.equal(document.activeElement, page.grid);
+    assertSameNode(document.activeElement, page.grid);
 });
 
 test('true formulas outline local cell and range references in both editors', async t => {
@@ -222,7 +222,7 @@ test('a frozen editor and its formula references track both axes across multiple
     assert.equal(range.style.height, '40px');
     grid.scrollLeft = 256;
     await page.scroll(1500);
-    assert.equal(page.outlines()[0], range);
+    assertSameNode(page.outlines()[0], range);
     for (const { style } of [editor, range, element('selection')]) {
         assert.equal(style.left, '302px');
         assert.equal(style.top, '1528px');
@@ -232,7 +232,7 @@ test('a frozen editor and its formula references track both axes across multiple
     assert.ok(covered.style.clipPath);
     assert.equal(column.style.left, editor.style.left);
     assert.equal(row.style.top, editor.style.top);
-    assert.equal(element('cell-B2'), null);
+    assertNoNode(element('cell-B2'));
     type(editor, '=');
     page.mouse('mousedown', element('cell-A80'), 1);
     assert.equal(editor.value, '=A80');
@@ -245,15 +245,15 @@ test('scrolling clips the in-cell popup and preserves outlines without rendering
     key(grid, '=');
     type(editor, '=A80+SU');
     assert.equal(popup.hidden, false);
-    assert.equal(element('cell-A80'), null);
+    assertNoNode(element('cell-A80'));
     const [outline] = page.outlines();
     assert.equal(outline.style.top, 80 * 28 + 'px');
     await page.scroll(79 * 28);
     assert.equal(popup.hidden, true);
     assert.equal(editor.hasAttribute('aria-activedescendant'), false);
     assert.equal(element('cell-A80').parentElement.style.top, outline.style.top);
-    assert.equal(page.outlines()[0], outline);
-    assert.equal(document.activeElement, editor);
+    assertSameNode(page.outlines()[0], outline);
+    assertSameNode(document.activeElement, editor);
     await page.scroll(0);
     assert.equal(popup.hidden, false);
     assert.ok(editor.hasAttribute('aria-activedescendant'));
@@ -288,9 +288,9 @@ test('paste, literal equals text, IME composition and cell validation keep their
     assert.equal(page.popup.hidden, true);
     key(bar, 'Enter');
     assert.match(element('notice-text').textContent, /whole number between 0 and 3/);
-    assert.equal(window.document.activeElement, bar);
+    assertSameNode(window.document.activeElement, bar);
     key(bar, 'Escape');
-    assert.equal(window.document.activeElement, grid);
+    assertSameNode(window.document.activeElement, grid);
 
     const editable = await open(t);
     editable.bar.focus();
@@ -307,7 +307,7 @@ test('paste, literal equals text, IME composition and cell validation keep their
     editable.bar.dispatchEvent(new editable.window.CompositionEvent('compositionstart'));
     assert.equal(editable.popup.hidden, true);
     assert.equal(editable.key(editable.bar, 'Enter'), true);
-    assert.equal(editable.document.activeElement, editable.bar);
+    assertSameNode(editable.document.activeElement, editable.bar);
     editable.bar.dispatchEvent(new editable.window.CompositionEvent('compositionend'));
     assert.equal(editable.popup.hidden, false);
 });
@@ -324,7 +324,7 @@ test('picking a range replaces only the operand at the caret and keeps the formu
     mouse('click', element('cell-B2'));
     assert.equal(bar.value, '=SUM(B2:C4,D2)');
     assert.equal(bar.selectionStart, 10);
-    assert.equal(document.activeElement, bar);
+    assertSameNode(document.activeElement, bar);
     assert.equal(element('address').value, 'A1');
     assert.equal(page.outlines().length, 2);
     element('cell-D4').click();
@@ -335,7 +335,7 @@ test('picking a range replaces only the operand at the caret and keeps the formu
     mouse('mousedown', element('cell-B3'), 1);
     mouse('mouseup', document);
     assert.equal(element('address').value, 'B3');
-    assert.equal(document.activeElement, grid);
+    assertSameNode(document.activeElement, grid);
     assert.equal(page.outlines().length, 0);
     assert.equal(element('undo').disabled, false);
     key(grid, 'z', { ctrlKey: true });
@@ -350,7 +350,7 @@ test('picking inserts at a range endpoint or replaces a fully selected value ope
     mouse('mouseup', document);
     mouse('click', element('cell-B2'));
     assert.equal(editor.value, '=B2');
-    assert.equal(document.activeElement, editor);
+    assertSameNode(document.activeElement, editor);
     key(editor, 'Escape');
 
     bar.focus();
@@ -370,7 +370,7 @@ test('picking inserts at a range endpoint or replaces a fully selected value ope
         bar.setSelectionRange(start, end);
         mouse('mousedown', element('cell-B3'), 1);
         mouse('mouseup', document);
-        assert.equal(document.activeElement, grid);
+        assertSameNode(document.activeElement, grid);
         key(grid, 'z', { ctrlKey: true });
     }
 });
@@ -402,7 +402,7 @@ test('picking across sheets preserves the source and focus during a pending save
     assert.equal(editor.hidden, true);
     assert.equal(bar.readOnly, false);
     assert.equal(bar.value, '=SUM(B3,');
-    assert.equal(document.activeElement, bar);
+    assertSameNode(document.activeElement, bar);
     assert.equal(page.outlines().length, 0);
     element('cell-C2').click();
     assert.equal(bar.value, "=SUM(B3,'Team''s forecast'!C2");
@@ -418,12 +418,12 @@ test('picking across sheets preserves the source and focus during a pending save
     }));
     await setImmediate();
     assert.equal(grid.getAttribute('aria-label'), "Worksheet Team's forecast");
-    assert.equal(document.activeElement, bar);
+    assertSameNode(document.activeElement, bar);
     type(bar, bar.value + ')');
     key(bar, 'Enter');
     assert.equal(grid.getAttribute('aria-label'), 'Worksheet ' + firstSheet);
     assert.equal(element('address').value, 'A3');
-    assert.equal(document.activeElement, grid);
+    assertSameNode(document.activeElement, grid);
     element('save').click();
     await setImmediate();
     assert.deepEqual(requests[2].request.changes, [
@@ -462,7 +462,7 @@ test('cancel restores the source selection and F4 only cycles cell references in
     key(bar, 'Escape');
     assert.equal(element('address').value, 'A2');
     assert.equal(grid.getAttribute('aria-label'), "Worksheet Jan's totals");
-    assert.equal(document.activeElement, grid);
+    assertSameNode(document.activeElement, grid);
     assert.equal(element('save-status').textContent, 'Saved');
 });
 
@@ -482,13 +482,13 @@ test('the mobile sheet picker and a touch range keep a formula draft open', asyn
     bar.blur();
     picker.value = 'Forecast';
     picker.dispatchEvent(new window.Event('change', { bubbles: true }));
-    assert.equal(document.activeElement, bar);
+    assertSameNode(document.activeElement, bar);
     assert.equal(bar.value, '=SUM(');
     touch('pointerdown', element('cell-C4'));
     touch('pointermove', element('cell-B2'));
     touch('pointerup', element('cell-B2'));
     assert.equal(bar.value, "=SUM('Forecast'!B2:C4");
-    assert.equal(document.activeElement, bar);
+    assertSameNode(document.activeElement, bar);
     key(bar, 'Escape');
     assert.equal(grid.getAttribute('aria-label'), "Worksheet Jan's totals");
 });
@@ -507,10 +507,10 @@ test('fx explains a completed MONTH formula without starting an edit or changing
     const panel = element(button.getAttribute('aria-controls'));
     assert.equal(bar.value, formula);
     assert.ok(panel.hidden && popup.hidden);
-    assert.equal(document.activeElement, grid);
+    assertSameNode(document.activeElement, grid);
     assert.equal(page.mouse('pointerdown', button, 1), false);
     button.click();
-    assert.equal(document.activeElement, grid);
+    assertSameNode(document.activeElement, grid);
     assert.equal(button.getAttribute('aria-expanded'), 'true');
     assert.equal(panel.hidden, false);
     assert.equal(element('function-signature').textContent, 'MONTH(serial_number)');
@@ -543,7 +543,7 @@ test('MONTH help respects the date system and limits date explanations to direct
             element('formula-functions').click();
             assert.match(element('function-note').textContent, expected);
             key(bar, 'Escape');
-            assert.equal(document.activeElement, bar);
+            assertSameNode(document.activeElement, bar);
             assert.equal(element('function-panel').hidden, true);
             assert.ok(grid.hasAttribute('data-editing-cell'));
         }
@@ -557,16 +557,16 @@ test('keyboard help follows nested calls and restores the in-cell caret for rang
     key(grid, '=');
     type(editor, '=IF(TRUE,MONTH(),0)', 15);
     assert.equal(key(editor, 'F3', { shiftKey: true }), false);
-    assert.equal(document.activeElement, panel);
+    assertSameNode(document.activeElement, panel);
     assert.equal(popup.hidden, true);
     assert.equal(element('function-signature').textContent, 'MONTH(serial_number)');
     element('function-browse').click();
     const search = element('function-search');
-    assert.equal(document.activeElement, search);
+    assertSameNode(document.activeElement, search);
     type(search, 'day');
     assert.equal(element('function-list').value, 'DAY');
     key(search, 'Escape');
-    assert.equal(document.activeElement, editor);
+    assertSameNode(document.activeElement, editor);
     assert.equal(editor.selectionStart, 15);
     assert.equal(editor.value, '=IF(TRUE,MONTH(),0)');
     assert.ok(grid.hasAttribute('data-editing-cell'));
@@ -577,7 +577,7 @@ test('keyboard help follows nested calls and restores the in-cell caret for rang
     mouse('mouseup', document);
     assert.ok(panel.hidden);
     assert.equal(editor.value, '=IF(TRUE,MONTH(C4),0)');
-    assert.equal(document.activeElement, editor);
+    assertSameNode(document.activeElement, editor);
     key(editor, 'Escape');
     assert.equal(element('save-status').textContent, 'Saved');
 });
@@ -589,18 +589,18 @@ test('browse, search and insert functions without committing blank, literal or n
     const insert = element('function-insert');
     button.focus();
     button.click();
-    assert.equal(document.activeElement, search);
+    assertSameNode(document.activeElement, search);
     type(search, 'nothing matches');
     assert.ok(element('function-list').hidden && insert.hidden);
     type(search, 'month');
     assert.equal(element('function-list').value, 'MONTH');
     assert.equal(insert.hidden, false);
     insert.click();
-    assert.equal(document.activeElement, bar);
+    assertSameNode(document.activeElement, bar);
     assert.equal(bar.value, '=MONTH(');
     assert.equal(bar.selectionStart, 7);
     key(bar, 'Escape');
-    assert.equal(document.activeElement, grid);
+    assertSameNode(document.activeElement, grid);
 
     bar.focus();
     type(bar, '=a "quote"', 3, 'insertFromPaste');
@@ -611,7 +611,7 @@ test('browse, search and insert functions without committing blank, literal or n
     insert.click();
     assert.equal(bar.value, '=TRIM("=a ""quote""")');
     assert.equal(element('cell-state').textContent, 'Formula');
-    assert.equal(document.activeElement, bar);
+    assertSameNode(document.activeElement, bar);
     assert.ok(grid.hasAttribute('data-editing-cell'));
     type(bar, '=IF(TRUE,,0)', 9);
     button.click();
@@ -620,7 +620,7 @@ test('browse, search and insert functions without committing blank, literal or n
     insert.click();
     assert.equal(bar.value, '=IF(TRUE,SUM(),0)');
     assert.equal(bar.selectionStart, 13);
-    assert.equal(document.activeElement, bar);
+    assertSameNode(document.activeElement, bar);
     assert.ok(grid.hasAttribute('data-editing-cell'));
     key(bar, 'Escape');
     assert.equal(element('save-status').textContent, 'Saved');

@@ -9,6 +9,8 @@ namespace CellBridge.FssHttpB;
 /// </summary>
 public sealed class FsshttpbResponse
 {
+    private const int ResponsePrefixLength = 2 + 2 + 8 + 4 + 1;
+
     /// <summary>Constant response signature.</summary>
     public const ulong ResponseSignature = 0x9B069439F329CF9D;
 
@@ -48,17 +50,27 @@ public sealed class FsshttpbResponse
     /// <summary>Serializes the response using the selected wire profile.</summary>
     public void Serialize(BinaryWriterEx writer, FsshttpbSerializationProfile profile)
     {
+        SerializePrefix(writer, profile);
+        if (!Status)
+            DataElementPackage?.Serialize(writer, profile);
+        SerializeSuffix(writer);
+    }
+
+    private void SerializePrefix(BinaryWriterEx writer, FsshttpbSerializationProfile profile)
+    {
         writer.WriteUInt16(profile.ProtocolVersion());
         writer.WriteUInt16(profile.MinimumVersion());
         writer.WriteUInt64(Signature);
 
         // Response compound object start (Length 1 = the status byte).
-        var responseStart = new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.FsshttpbResponse, 1);
-        responseStart.Serialize(writer);
+        StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.FsshttpbResponse, 1);
 
         // Status byte: bit 0 = status, bits 1-7 reserved.
         writer.WriteByte(Status ? (byte)0x01 : (byte)0x00);
+    }
 
+    private void SerializeSuffix(BinaryWriterEx writer)
+    {
         if (Status)
         {
             if (Error is null)
@@ -70,8 +82,6 @@ public sealed class FsshttpbResponse
         }
         else
         {
-            DataElementPackage?.Serialize(writer, profile);
-
             foreach (var subResponse in SubResponses)
             {
                 subResponse.Serialize(writer);
@@ -79,8 +89,7 @@ public sealed class FsshttpbResponse
         }
 
         // Response compound object end.
-        var responseEnd = new StreamObjectHeaderEnd16Bit(StreamObjectTypeHeaderEnd.Response);
-        responseEnd.Serialize(writer);
+        StreamObjectHeaderEnd.WriteEnd16Bit(writer, StreamObjectTypeHeaderEnd.Response);
     }
 
     /// <summary>Determines whether the next header at this position is a header end (vs a start).</summary>
@@ -93,27 +102,92 @@ public sealed class FsshttpbResponse
     }
 
     /// <summary>Serializes the response to a byte array.</summary>
-    public byte[] ToByteArray()
-    {
-        var writer = new BinaryWriterEx();
-        Serialize(writer);
-        return writer.ToArray();
-    }
+    public byte[] ToByteArray() => ToByteArray(FsshttpbSerializationProfile.Current);
 
     /// <summary>Serializes the response using the selected wire profile.</summary>
     public byte[] ToByteArray(FsshttpbSerializationProfile profile)
     {
-        var writer = new BinaryWriterEx();
+        _ = profile.ProtocolVersion();
+        int initialCapacity = EstimateInitialCapacity(out long packageCapacity);
+        if (initialCapacity > 0 && packageCapacity >= DataElementPackage.LargePackageThreshold && DataElementPackage is { } package
+            && TrySerializeLargePackage(profile, package, initialCapacity - (int)packageCapacity) is { } bytes)
+        {
+            return bytes;
+        }
+
+        var writer = new BinaryWriterEx(initialCapacity);
         Serialize(writer, profile);
         return writer.ToArray();
     }
 
+    private byte[]? TrySerializeLargePackage(
+        FsshttpbSerializationProfile profile, DataElementPackage package, int suffixCapacity)
+    {
+        long packageLength = package.GetSerializedLength(profile);
+        if (packageLength < DataElementPackage.LargePackageThreshold)
+            return null;
+
+        // A custom payload can inspect the complete writer, including the package.
+        // Only stage the suffix when all payloads are independent of earlier bytes.
+        foreach (var subResponse in SubResponses)
+        {
+            if (!subResponse.Status && subResponse.Data is not (
+                null or QueryAccessSubResponseData or QueryChangesSubResponseData or PutChangesSubResponseData
+                or AllocateExtendedGuidRangeSubResponseData or UnknownSubResponseData))
+            {
+                return null;
+            }
+        }
+
+        var suffix = new BinaryWriterEx(suffixCapacity);
+        SerializeSuffix(suffix);
+
+        long length = ResponsePrefixLength + packageLength + suffix.Length;
+        if (length > Array.MaxLength)
+            return null;
+
+        var writer = new BinaryWriterEx((int)length);
+        SerializePrefix(writer, profile);
+        package.Serialize(writer, profile);
+        suffix.CopyTo(writer);
+        return writer.MoveToArray();
+    }
+
     /// <summary>Serializes the response to a base64 string (as used in the SOAP payload).</summary>
-    public string ToBase64() => Convert.ToBase64String(ToByteArray());
+    public string ToBase64() => ToBase64(FsshttpbSerializationProfile.Current);
 
     /// <summary>Serializes the response as base64 using the selected profile.</summary>
-    public string ToBase64(FsshttpbSerializationProfile profile) =>
-        Convert.ToBase64String(ToByteArray(profile));
+    public string ToBase64(FsshttpbSerializationProfile profile)
+    {
+        _ = profile.ProtocolVersion();
+        var writer = new BinaryWriterEx(EstimateInitialCapacity(out _));
+        Serialize(writer, profile);
+        return Convert.ToBase64String(writer.WrittenSpan);
+    }
+
+    private int EstimateInitialCapacity(out long packageCapacity)
+    {
+        packageCapacity = 0;
+        if (Status)
+            return 0;
+
+        // Count already encoded payloads without another serialization pass.
+        // Leave small variable headers to the growable writer.
+        packageCapacity = DataElementPackage?.EstimateCapacity() ?? 0;
+        long estimate = 32 + packageCapacity + SubResponses.Count * 128L;
+        foreach (var response in SubResponses)
+        {
+            if (response.Data is QueryChangesSubResponseData query)
+                estimate += query.KnowledgeBytes?.Length ?? 0;
+            else if (response.Data is PutChangesSubResponseData put)
+            {
+                estimate += put.KnowledgeBytes?.Length ?? 0;
+                estimate += put.SerialNumberReassignAllBytes?.Length ?? 0;
+                estimate += put.PutChangesResponse?.RawBytes?.Length ?? 0;
+            }
+        }
+        return estimate <= Array.MaxLength ? (int)estimate : 0;
+    }
 
     /// <summary>Deserializes one complete binary response, with no trailing bytes.</summary>
     public static FsshttpbResponse FromBytes(ReadOnlyMemory<byte> bytes)
@@ -224,19 +298,18 @@ public sealed class FsshttpbSubResponse
     /// <summary>Serializes the sub-response to the writer.</summary>
     public void Serialize(BinaryWriterEx writer)
     {
-        var payloadWriter = new BinaryWriterEx();
-        new Compact64bitInt(RequestId).Serialize(payloadWriter);
-        new Compact64bitInt((ulong)RequestType).Serialize(payloadWriter);
-        payloadWriter.WriteByte(Status ? (byte)0x01 : (byte)0x00);
-        byte[] payload = payloadWriter.ToArray();
+        int payloadLength = Compact64bitInt.GetSerializedLength(RequestId)
+            + Compact64bitInt.GetSerializedLength((ulong)RequestType)
+            + 1;
 
         // The compound sub-response header length covers only the fixed
         // request ID, request type, and status fields. The ResponseError or
         // type-specific response data is a child stream object after that
         // fixed payload, not part of the declared length.
-        var start = new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.FsshttpbSubResponse, payload.Length);
-        start.Serialize(writer);
-        writer.WriteBytes(payload);
+        StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.FsshttpbSubResponse, payloadLength);
+        Compact64bitInt.Write(writer, RequestId);
+        Compact64bitInt.Write(writer, (ulong)RequestType);
+        writer.WriteByte(Status ? (byte)0x01 : (byte)0x00);
 
         if (Status)
         {
@@ -247,8 +320,7 @@ public sealed class FsshttpbSubResponse
             Data?.Serialize(writer);
         }
 
-        var end = new StreamObjectHeaderEnd16Bit(StreamObjectTypeHeaderEnd.SubResponse);
-        end.Serialize(writer);
+        StreamObjectHeaderEnd.WriteEnd16Bit(writer, StreamObjectTypeHeaderEnd.SubResponse);
     }
 
     /// <summary>Deserializes a sub-response from the reader.</summary>
@@ -452,13 +524,10 @@ public sealed class QueryChangesSubResponseData : ISubResponseData
         // ExGuid uses a variable-width index, so the QueryChangesResponse
         // payload length must follow the encoded value rather than assume a
         // 5-bit index.
-        var payload = new BinaryWriterEx();
-        StorageIndexExtendedGuid.Serialize(payload);
-        payload.WriteByte(PartialResult ? (byte)1 : (byte)0);
-        var bytes = payload.ToArray();
-        var header = new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.QueryChangesResponse, bytes.Length);
-        header.Serialize(writer);
-        writer.WriteBytes(bytes);
+        int payloadLength = StorageIndexExtendedGuid.GetSerializedLength() + 1;
+        StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.QueryChangesResponse, payloadLength);
+        StorageIndexExtendedGuid.Serialize(writer);
+        writer.WriteByte(PartialResult ? (byte)1 : (byte)0);
 
         SerializeKnowledge(writer);
     }
@@ -472,41 +541,36 @@ public sealed class QueryChangesSubResponseData : ISubResponseData
             return;
         }
 
-        new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.Knowledge, 0).Serialize(writer);
+        StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.Knowledge, 0);
 
         if (IncludeCellKnowledge)
         {
-            var cell = new BinaryWriterEx();
-            ExGuid.WriteGuid(cell, CellKnowledgeGuid);
-            new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.CellKnowledge, 0).Serialize(cell);
-            var range = new BinaryWriterEx();
-            ExGuid.WriteGuid(range, CellKnowledgeCellGuid);
-            new Compact64bitInt(0).Serialize(range);
-            new Compact64bitInt(CellKnowledgeTo).Serialize(range);
-            byte[] rangeBytes = range.ToArray();
-            new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.CellKnowledgeRange, rangeBytes.Length).Serialize(cell);
-            cell.WriteBytes(rangeBytes);
-            new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.CellKnowledge).Serialize(cell);
-            new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.SpecializedKnowledge, 16).Serialize(writer);
-            writer.WriteBytes(cell.ToArray());
-            new StreamObjectHeaderEnd16Bit(StreamObjectTypeHeaderEnd.SpecializedKnowledge).Serialize(writer);
+            StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.SpecializedKnowledge, 16);
+            ExGuid.WriteGuid(writer, CellKnowledgeGuid);
+            StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.CellKnowledge, 0);
+            int rangeLength = 16 + 1 + Compact64bitInt.GetSerializedLength(CellKnowledgeTo);
+            StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.CellKnowledgeRange, rangeLength);
+            ExGuid.WriteGuid(writer, CellKnowledgeCellGuid);
+            Compact64bitInt.Write(writer, 0);
+            Compact64bitInt.Write(writer, CellKnowledgeTo);
+            StreamObjectHeaderEnd.WriteEnd8Bit(writer, StreamObjectTypeHeaderEnd.CellKnowledge);
+            StreamObjectHeaderEnd.WriteEnd16Bit(writer, StreamObjectTypeHeaderEnd.SpecializedKnowledge);
         }
 
-        var waterline = new BinaryWriterEx();
-        ExGuid.WriteGuid(waterline, WaterlineKnowledgeGuid);
-        new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.WaterlineKnowledge, 0).Serialize(waterline);
-        var entry = new BinaryWriterEx();
-        (WaterlineCellStorageExtendedGuid ?? StorageIndexExtendedGuid).Serialize(entry);
-        new Compact64bitInt(Waterline).Serialize(entry);
-        new Compact64bitInt(0).Serialize(entry);
-        byte[] entryBytes = entry.ToArray();
-        new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.WaterlineKnowledgeEntry, entryBytes.Length).Serialize(waterline);
-        waterline.WriteBytes(entryBytes);
-        new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.WaterlineKnowledge).Serialize(waterline);
-        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.SpecializedKnowledge, 16).Serialize(writer);
-        writer.WriteBytes(waterline.ToArray());
-        new StreamObjectHeaderEnd16Bit(StreamObjectTypeHeaderEnd.SpecializedKnowledge).Serialize(writer);
-        new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.Knowledge).Serialize(writer);
+        var waterlineStorageId = WaterlineCellStorageExtendedGuid ?? StorageIndexExtendedGuid;
+        StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.SpecializedKnowledge, 16);
+        ExGuid.WriteGuid(writer, WaterlineKnowledgeGuid);
+        StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.WaterlineKnowledge, 0);
+        int entryLength = waterlineStorageId.GetSerializedLength()
+            + Compact64bitInt.GetSerializedLength(Waterline)
+            + 1;
+        StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.WaterlineKnowledgeEntry, entryLength);
+        waterlineStorageId.Serialize(writer);
+        Compact64bitInt.Write(writer, Waterline);
+        Compact64bitInt.Write(writer, 0);
+        StreamObjectHeaderEnd.WriteEnd8Bit(writer, StreamObjectTypeHeaderEnd.WaterlineKnowledge);
+        StreamObjectHeaderEnd.WriteEnd16Bit(writer, StreamObjectTypeHeaderEnd.SpecializedKnowledge);
+        StreamObjectHeaderEnd.WriteEnd8Bit(writer, StreamObjectTypeHeaderEnd.Knowledge);
     }
 
     /// <summary>Deserializes the payload and retains the complete Knowledge object.</summary>

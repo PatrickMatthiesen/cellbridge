@@ -27,6 +27,7 @@ internal static partial class Scenarios
         var cell = table.Locator("td[data-row='1'][data-column='2']");
 
         await Expect(slides).ToHaveCountAsync(1);
+        await OpenTabAsync(page, "Insert");
         await page.Locator("#insert-shape").ClickAsync();
         var shapeMenu = page.Locator("#slide-shape-menu");
         await Expect(shapeMenu).ToBeVisibleAsync();
@@ -36,6 +37,7 @@ internal static partial class Scenarios
         await page.Locator("#shape-text").FillAsync(SlidesShapeText);
         await SaveAsync(page, () => page.Locator("#shape-dialog button[value='apply']").ClickAsync());
 
+        await OpenTabAsync(page, "Home");
         await SaveAsync(page, () => page.Locator("#duplicate-slide").ClickAsync());
         await Expect(slides).ToHaveCountAsync(2);
         await page.GetByRole(AriaRole.Button, new() { Name = "Slide 2", Exact = true }).ClickAsync();
@@ -54,6 +56,7 @@ internal static partial class Scenarios
         await shapeText.PressAsync("Shift+ArrowRight");
         await shapeText.PressAsync("Shift+ArrowRight");
         var selectedObjects = canvas.Locator(".shape[data-selected]");
+        await Expect(RibbonTab(page, "Shape")).ToBeVisibleAsync();
         await Expect(bold).ToBeEnabledAsync();
         await Expect(objectActions).ToBeEnabledAsync();
         var activeBoldSlot = await bold.BoundingBoxAsync()
@@ -96,8 +99,8 @@ internal static partial class Scenarios
             throw new InvalidOperationException("Redo did not restore the resized shape width.");
 
         var tableToolsButton = page.Locator("#table-tools-button");
-        await Expect(tableToolsButton).ToBeVisibleAsync();
-        await Expect(tableToolsButton).ToBeDisabledAsync();
+        await Expect(RibbonTab(page, "Table")).ToBeHiddenAsync();
+        await OpenTabAsync(page, "Insert");
         await page.Locator("#insert-table").ClickAsync();
         await SaveAsync(page, () => page.Locator("#table-dialog")
             .GetByRole(AriaRole.Gridcell, new() { Name = "2 rows, 3 columns" }).ClickAsync());
@@ -105,6 +108,7 @@ internal static partial class Scenarios
         await Expect(table.GetByRole(AriaRole.Cell)).ToHaveCountAsync(6);
         await CheckRetainedObjectsAsync("adding a table");
         // Inserting a table selects its first cell.
+        await OpenTabAsync(page, "Table");
         await Expect(tableToolsButton).ToBeEnabledAsync();
         await cell.ClickAsync();
         var tablePanel = await OpenToolPanelAsync(page, tableToolsButton);
@@ -142,6 +146,7 @@ internal static partial class Scenarios
         await ExpectUnloadWarningAsync(page, expected: false);
         await Expect(cell).ToHaveTextAsync(SlidesCellText);
 
+        await OpenTabAsync(page, "Home");
         var alignObjects = page.Locator("#align-objects");
         var selectionCount = page.Locator("#object-selection-count");
         await Expect(alignObjects).ToBeVisibleAsync();

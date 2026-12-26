@@ -2,13 +2,12 @@ import { canEditSelection } from './actions.js';
 import { address } from './addresses.js';
 import { decimalCount } from './display.js';
 import {
-    alignments, applyBorder, borderColor, borderEdge, borderStyle, colorTools, currencyButton, decreaseDecimal,
+    alignmentButtons, alignments, applyBorder, borderColor, borderEdge, borderStyle, colorTools, currencyButton, decreaseDecimal,
     element, fontInputs, fontMenus, formatError, formatPanel, formatToggles, formatToolsButton, groupDigits,
-    increaseDecimal, indentInput, noFillButton, numberCodeInput, numberFormat, resetFontButtons
+    increaseDecimal, indentInput, inspector, noFillButton, numberCodeInput, numberFormat, percentStyle, resetFontButtons
 } from './elements.js';
 import {
-    containsValidation, entryAt, populatedPositions, readOnlyCell, sameFormatValue, selectedAddresses,
-    validationAt
+    containsValidation, entryAt, populatedPositions, readOnlyCell, sameFormatValue, selectedAddresses
 } from './entries.js';
 import {
     borderStrokes, customCodeHelp, customFormatHelp, defaultFormat, formatProperties, hexColor,
@@ -25,7 +24,7 @@ export function updateFormatControls(resetBorder = false) {
     const visible = hasVisibleSelection();
     const format = visible ? entryAt(model.sheet, address(cursor.active)).format : defaultFormat;
     const selection = { ...format };
-    let disabled = !canEditSelection();
+    let disabled = !inspector.hidden || !canEditSelection();
     let custom = false;
     let unsupportedCode = false;
     unsupportedSelectionEdges.clear();
@@ -37,20 +36,25 @@ export function updateFormatControls(resetBorder = false) {
     let maxDecimals = 0;
     let currency = format.currency ?? 'USD';
     let hasFill = false;
+    let previousFormat;
     function observe(entry, key) {
         custom ||= entry.numberFormat === 'custom';
-        unsupportedCode ||= unsupportedNumberFormat(entry);
-        if (selection.numberCode !== entry.numberCode) selection.numberCode = mixedFormat;
         date ||= entry.numberFormat === 'date';
-        hasCurrency ||= entry.numberFormat === 'currency';
-        if (grouped !== (Boolean(entry.grouped) || entry.numberFormat === 'currency')) grouped = mixedFormat;
-        if (currency !== (entry.currency ?? 'USD')) currency = mixedFormat;
         // Once two precisions differ, neither limit applies to the whole selection.
         if (!disabled && !custom && !date && minDecimals >= maxDecimals) {
             const digits = decimalCount(entry, key);
             minDecimals = Math.min(minDecimals, digits);
             maxDecimals = Math.max(maxDecimals, digits);
         }
+        // Indexed cells share immutable formats. General precision above can
+        // still differ by value even when the format is the same.
+        if (entry === previousFormat) return;
+        previousFormat = entry;
+        unsupportedCode ||= unsupportedNumberFormat(entry);
+        if (selection.numberCode !== entry.numberCode) selection.numberCode = mixedFormat;
+        hasCurrency ||= entry.numberFormat === 'currency';
+        if (grouped !== (Boolean(entry.grouped) || entry.numberFormat === 'currency')) grouped = mixedFormat;
+        if (currency !== (entry.currency ?? 'USD')) currency = mixedFormat;
         hasFill ||= entry.fill !== 'none';
         for (const property of formatProperties) {
             if (entry[property] === unsupportedBorder) unsupportedSelectionEdges.add(property);
@@ -67,7 +71,7 @@ export function updateFormatControls(resetBorder = false) {
         let populated = 0;
         for (const { key, row, column } of populatedPositions(range)) {
             observe(entryAt(model.sheet, key).format, key);
-            disabled ||= readOnlyCell(model.sheet, key) || Boolean(validationAt(model.sheet, key));
+            disabled ||= readOnlyCell(model.sheet, key);
             populated++;
             if (rowFormats.has(row)) countsByRow.set(row, (countsByRow.get(row) ?? 0) + 1);
             else countsByColumn[column - left]++;
@@ -103,6 +107,11 @@ export function updateFormatControls(resetBorder = false) {
         select.value = selection[property] === mixedFormat ? 'mixed' : selection[property];
         if (property === 'horizontal') select.title = 'Horizontal alignment: ' + select.selectedOptions[0].label;
     }
+    for (const button of alignmentButtons) {
+        const axis = button.dataset.horizontal ? 'horizontal' : 'vertical';
+        button.disabled = disabled;
+        button.setAttribute('aria-pressed', selection[axis] === mixedFormat ? 'mixed' : String(selection[axis] === button.dataset[axis]));
+    }
     for (const [property, input] of Object.entries(fontInputs)) {
         const mixed = selection[property] === mixedFormat;
         input.disabled = resetFontButtons[property].disabled = disabled;
@@ -116,6 +125,8 @@ export function updateFormatControls(resetBorder = false) {
     const help = unsupportedCode ? customFormatHelp : customCodeHelp;
     numberFormat.value = mixedCode ? 'mixed' : selection.numberFormat;
     numberFormat.disabled = disabled || unsupportedCode;
+    percentStyle.disabled = numberFormat.disabled;
+    percentStyle.setAttribute('aria-pressed', mixedCode ? 'mixed' : String(selection.numberFormat === 'percent'));
     numberFormat.title = custom ? help : 'Number format';
     numberFormat.setAttribute('aria-label', unsupportedCode ? 'Number format. ' + help : 'Number format');
     numberCodeInput.disabled = element('apply-number-code').disabled = numberFormat.disabled;
@@ -154,13 +165,15 @@ export function updateFormatControls(resetBorder = false) {
         button.title = custom ? help : date ? 'Choose a number format to change decimal places.'
             : button.getAttribute('aria-label') + (disabled ? '' : '. ' + detail);
     }
-    for (const { property, label, fallback, wrapper, button, input } of colorTools) {
+    for (const { property, label, wrapper, button, input } of colorTools) {
         const selected = selection[property] === mixedFormat ? 'mixed' : selection[property];
-        const swatch = hexColor.test(format[property]) ? format[property] : fallback;
+        // Fill keeps the last choice in its picker, even on a mixed or unfilled selection.
+        if (!input.hasAttribute('data-color-remembered'))
+            input.value = hexColor.test(format[property]) ? format[property] : input.defaultValue;
+        const swatch = input.value.toUpperCase();
         const state = selected === 'mixed' ? 'Mixed ' + label + 's. '
             : selected === 'none' ? 'No fill. ' : selected === 'unsupported' ? 'Unsupported fill. ' : '';
         input.disabled = button.disabled = disabled;
-        input.value = swatch;
         input.setAttribute('aria-label', state + 'Choose ' + label);
         input.parentElement.title = state + 'Choose ' + label;
         button.title = state + 'Apply ' + label + ' ' + swatch;

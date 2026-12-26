@@ -268,7 +268,15 @@ function renderCell(row, column, bottom, right) {
     }
     if (model.sheet.notes.has(cellAddress)) {
         cell.classList.add('has-note');
-        cell.append(gridItem('note-corner', 'presentation'));
+        const note = document.createElement('button');
+        note.type = 'button';
+        note.className = 'note-corner';
+        note.tabIndex = -1;
+        note.title = 'Open note in ' + cellAddress;
+        note.setAttribute('aria-label', note.title);
+        note.setAttribute('aria-haspopup', 'dialog');
+        note.setAttribute('aria-controls', 'structure-dialog');
+        cell.append(note);
         cell.setAttribute('aria-keyshortcuts', [cell.getAttribute('aria-keyshortcuts'), 'Shift+F2'].filter(Boolean).join(' '));
     }
     if (row !== bottom) cell.setAttribute('aria-rowspan', bottom - row + 1);
@@ -290,6 +298,20 @@ function renderCell(row, column, bottom, right) {
     cell.classList.toggle('active', row === paintedActive.row && column === paintedActive.column);
     cell.classList.toggle('match', matches.has(row * columnCount + column));
     return cell;
+}
+
+// A chart is a floating rectangle, so reveal its whole plot in the space
+// left by the inspector and frozen panes. Keep the near edge for large plots.
+export function revealChart(chart, force = false) {
+    if (!chart?.offsetWidth) return renderGrid(force);
+    const resized = sizePanes();
+    function scroll(start, length, current, viewport, frozen) {
+        const margin = Math.min(8, Math.max(0, Math.floor((viewport - frozen - length) / 2)));
+        return Math.max(0, Math.min(start - frozen - margin, Math.max(current, start + length + margin - viewport)));
+    }
+    grid.scrollLeft = scroll(chart.offsetLeft, chart.offsetWidth, grid.scrollLeft, grid.clientWidth, leftOf(frozenColumns));
+    grid.scrollTop = scroll(chart.offsetTop, chart.offsetHeight, grid.scrollTop, grid.clientHeight, topOf(frozenRows));
+    renderGrid(force || resized);
 }
 
 export function reveal({ row, column }, force = false) {

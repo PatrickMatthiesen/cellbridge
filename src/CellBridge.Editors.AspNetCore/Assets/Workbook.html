@@ -11,20 +11,25 @@
     <script defer src="{{assets}}/workbook-client.js"></script>
     <script defer src="{{assets}}/workbook.js"></script>
 </head>
-<body data-document-id="{{documentId}}" data-api-url="{{apiUrl}}">
+<body data-editor-app="workbook" data-editor-user="{{editorUser}}" data-document-id="{{documentId}}" data-api-url="{{apiUrl}}">
     <a class="editor-skip" href="#grid">Skip to worksheet</a>
     <header class="masthead">
-        <a class="library-link" href="{{libraryUrl}}" aria-label="Back" title="Back">
-            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 5-7 7 7 7M3 12h18"/></svg>
+        <a class="library-link" data-icon="back" href="{{libraryUrl}}" aria-label="Back" title="Back">
             <span>Back</span>
         </a>
         <div class="editor-heading">
             <svg class="editor-file-icon" aria-hidden="true" viewBox="0 0 24 24">
                 <rect x="1" y="1" width="22" height="22" rx="4" fill="currentColor" stroke="none"/>
-                <path d="M6 7h12v10H6zM6 10h12M6 13.5h12M10 10v7" stroke="white" stroke-width="1.3"/>
+                <path d="M6 7h12v10H6zM6 10h12M6 13.5h12M10 10v7" stroke="var(--cb-text-inverse)" stroke-width="1.3"/>
             </svg>
             <h1 id="workbook-name">Workbook</h1>
             <span class="save-status" id="save-status" role="status" data-state="loading">Loading…</span>
+            <div class="editor-history" role="group" aria-label="History">
+                <button class="editor-icon" id="undo" type="button" data-icon="undo" aria-label="Undo"
+                        aria-keyshortcuts="Control+z Meta+z" title="Undo (Ctrl or Cmd + Z)" disabled></button>
+                <button class="editor-icon" id="redo" type="button" data-icon="redo" aria-label="Redo"
+                        aria-keyshortcuts="Control+Shift+z Meta+Shift+z Control+y" title="Redo (Ctrl or Cmd + Shift + Z)" disabled></button>
+            </div>
         </div>
         <details class="editor-presence" hidden>
             <summary aria-label="Also here"><span class="editor-presence-avatars" aria-hidden="true"></span></summary>
@@ -33,17 +38,10 @@
                 <ul></ul>
             </div>
         </details>
-        <button id="find" type="button" aria-label="Find" aria-controls="find-bar" aria-expanded="false" title="Find and replace (Ctrl or Cmd + F)" aria-keyshortcuts="Control+f Meta+f" disabled>
-            <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg><span>Find</span>
-        </button>
-        <button id="print" type="button" aria-label="Print worksheet" title="Print or preview the worksheet (Ctrl or Cmd + P)" aria-keyshortcuts="Control+p Meta+p" disabled>
-            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 9V3h12v6M6 17H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2M6 14h12v7H6zM18 11.5h.5"/></svg>
-        </button>
-        <button id="download-copy" type="button" aria-label="Download a copy" title="Download a copy (.xlsx)">
-            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
-        </button>
-        <button class="save-button" id="save" type="button" title="Save (Ctrl or Cmd + S)" aria-keyshortcuts="Control+s Meta+s" disabled>
-            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 3v6h7V3M7 21v-7h10v7"/></svg>
+        <button id="cell-note" type="button" data-icon="note" data-size="medium" data-label="Notes"
+                aria-haspopup="dialog" aria-controls="structure-dialog" aria-keyshortcuts="Shift+F2"
+                aria-label="Add note" title="Add note (Shift+F2)" disabled></button>
+        <button class="save-button" id="save" data-icon="save" type="button" title="Save (Ctrl or Cmd + S)" aria-keyshortcuts="Control+s Meta+s" disabled>
             <span>Save</span>
         </button>
     </header>
@@ -52,186 +50,274 @@
     <main>
         <section class="workbook" aria-label="Workbook editor">
             <div class="editor-toolbar" data-editor="workbook" role="group" aria-label="Worksheet tools" aria-describedby="workbook-tool-help">
-                <div class="editor-toolstrip">
-                    <div class="editor-group editor-history" role="group" aria-label="History">
-                        <button class="editor-icon" id="undo" type="button" aria-label="Undo" aria-keyshortcuts="Control+z Meta+z" title="Undo (Ctrl or Cmd + Z)" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5 4 10l5 5M4 10h10a5 5 0 0 1 0 10"/></svg>
-                        </button>
-                        <button class="editor-icon" id="redo" type="button" aria-label="Redo" aria-keyshortcuts="Control+Shift+z Meta+Shift+z Control+y" title="Redo (Ctrl or Cmd + Shift + Z)" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 5 5 5-5 5m5-5H10a5 5 0 0 0 0 10"/></svg>
-                        </button>
-                    </div>
-                    <div class="editor-group" id="formatting" role="group" aria-label="Cell formatting">
-                        <div class="editor-font-picker editor-split">
-                            <input id="font-name" type="text" aria-label="Font family" maxlength="128" placeholder="Default" autocomplete="off" spellcheck="false" disabled>
-                            <button id="font-name-button" type="button" aria-label="Choose font family" title="Choose font family" aria-haspopup="menu" aria-expanded="false" disabled>
-                                <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
-                            </button>
-                        </div>
-                        <div class="font-entry editor-split">
-                            <input id="font-size" aria-label="Font size in points" type="number" min="0" max="409" step="any" placeholder="Default" disabled>
-                            <button id="font-size-button" type="button" aria-label="Choose font size" title="Choose font size" aria-haspopup="menu" aria-expanded="false" disabled>
-                                <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
-                            </button>
-                        </div>
-                        <button class="editor-icon" id="bold" type="button" aria-label="Bold" aria-pressed="false" aria-keyshortcuts="Control+b Meta+b" title="Bold (Ctrl or Cmd + B)" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="2.4" d="M7 12h7a4 4 0 0 1 0 8H7V4h6a4 4 0 0 1 0 8"/></svg>
-                        </button>
-                        <button class="editor-icon" id="italic" type="button" aria-label="Italic" aria-pressed="false" aria-keyshortcuts="Control+i Meta+i" title="Italic (Ctrl or Cmd + I)" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path stroke-width="2.2" d="M10 4h9m-4.5 0-5 16M5 20h9"/></svg>
-                        </button>
-                        <button class="editor-icon" id="underline" type="button" aria-label="Underline" aria-pressed="false" aria-keyshortcuts="Control+u Meta+u" title="Underline (Ctrl or Cmd + U)" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v7a6 6 0 1 0 12 0V4M5 21h14"/></svg>
-                        </button>
-                        <button class="editor-icon" id="wrap-text" type="button" aria-label="Wrap text" aria-pressed="false" title="Wrap text" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5h16M4 11h13a3 3 0 0 1 0 6h-5m3-3-3 3 3 3M4 17h3"/></svg>
-                        </button>
-                        <div class="color-tool editor-split" id="font-color-tool">
-                            <button class="editor-icon" id="apply-font-color" type="button" aria-label="Apply font color" title="Apply font color" disabled>
-                                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 16 6-13 6 13M8 12h8"/><rect class="color-stripe" x="3" y="19" width="18" height="3" rx="1"/></svg>
-                            </button>
-                            <label class="color-picker" title="Choose font color">
-                                <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
-                                <input type="color" id="font-color" aria-label="Choose font color" value="#000000" disabled>
-                            </label>
-                        </div>
-                        <div class="color-tool editor-split" id="fill-color-tool">
-                            <button class="editor-icon" id="apply-fill-color" type="button" aria-label="Apply fill color" title="Apply fill color" disabled>
-                                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m4 10 6-6 7 7-6 6a2 2 0 0 1-3 0L4 13a2 2 0 0 1 0-3Zm0 2h12M9 3l3 3m7 6s2 2 2 3.5a2 2 0 0 1-4 0c0-1.5 2-3.5 2-3.5Z"/><rect class="color-stripe" x="3" y="19" width="18" height="3" rx="1"/></svg>
-                            </button>
-                            <label class="color-picker" title="Choose fill color">
-                                <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
-                                <input type="color" id="fill-color" data-color-reset="no-fill" aria-label="Choose fill color" value="#ffff00" disabled>
-                            </label>
-                        </div>
-                        <div class="alignment-entry">
-                            <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h16M2 12h16"/><path d="M2 8h10M2 16h10"/></svg>
-                            <select id="align-horizontal" aria-label="Horizontal alignment" title="Horizontal alignment" disabled>
-                                <option value="general">Auto</option>
-                                <option value="left">Left</option>
-                                <option value="center">Center</option>
-                                <option value="right">Right</option>
-                                <option value="justify">Justify</option>
-                                <option value="mixed" disabled>Mixed</option>
-                            </select>
-                        </div>
-                        <button class="editor-icon" type="button" data-structure-command="border" aria-label="Borders" title="All borders. Use Format to edit individual edges."
-                                aria-haspopup="dialog" aria-controls="structure-dialog" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 20V4h16v16M4 12h16M12 4v16" stroke-dasharray="2 2"/><path d="M4 20h16" stroke-width="2.4"/></svg>
-                        </button>
-                        <button id="format-tools-button" class="editor-icon" type="button" data-tool-panel aria-controls="format-tools" aria-expanded="false"
-                                aria-label="Cell format options" title="Number formats, decimal places, indentation, borders, fill and text formatting" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16M4 12h16M4 20h16M8 2v4m8 4v4m-6 4v4"/></svg><span class="editor-label">Format</span>
-                        </button>
-                    </div>
-                    <div class="editor-group" role="group" aria-label="Number formatting">
-                        <select id="number-format" aria-label="Number format" title="Number format" disabled>
-                            <option value="general">General</option>
-                            <option value="number">Number</option>
-                            <option value="percent">Percent</option>
-                            <option value="currency">Currency</option>
-                            <option value="date">Date</option>
-                            <option value="mixed" disabled>Mixed</option>
-                            <option value="custom" disabled hidden>Custom</option>
-                            <option value="edit-custom">Custom…</option>
-                        </select>
-                        <button id="currency-button" class="editor-dropdown" type="button" aria-label="Choose currency" title="Choose currency" aria-haspopup="menu" aria-expanded="false" disabled>
-                            <span id="currency-code" aria-hidden="true">$</span>
-                        </button>
-                    </div>
-                    <div class="editor-group" role="group" aria-label="Clipboard">
-                        <button class="editor-icon" id="copy-cells" type="button" aria-label="Copy cells" title="Copy cells" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
-                        </button>
-                        <button class="editor-icon" id="paste-tools-button" type="button" data-tool-panel aria-controls="paste-tools" aria-expanded="false"
-                                aria-label="Paste and fill" title="Paste and fill down or right" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="4" rx="1"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M8 12h8m-8 4h5"/></svg><span class="editor-label">Paste</span>
-                        </button>
-                    </div>
-                    <div class="editor-group" role="group" aria-label="Cell and worksheet structure">
-                        <button class="editor-icon" type="button" data-structure-command="merge" aria-label="Merge cells" title="Merge the selected cells outside a table" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18v14H3zM6 12h4m-2-2 2 2-2 2m10-2h-4m2-2-2 2 2 2"/></svg>
-                        </button>
-                        <button class="editor-icon" type="button" data-structure-command="split" aria-label="Unmerge cells" title="Unmerge cells" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18v14H3zM12 5v14m-3-7H6m2-2-2 2 2 2m7-2h3m-2-2 2 2-2 2"/></svg>
-                        </button>
-                        <button id="structure" type="button" aria-label="Rows and columns" title="Rows and columns"
-                                data-tool-panel aria-controls="row-column-tools" aria-expanded="false" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM3 9h18M3 14h18M9 4v16"/></svg><span class="editor-label">Rows and columns</span>
-                        </button>
-                    </div>
-                    <div class="editor-group" role="group" aria-label="Tables and charts">
-                        <button class="editor-icon" id="table-tools-button" type="button" aria-label="Table tools" title="Create a table or manage the selected table"
-                                data-tool-panel aria-controls="table-tools" aria-expanded="false" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 5H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-7M3 10h10m-10 4.5h18M9 10v9m6-6v6M18 2v8m-4-4h8"/></svg><span class="editor-label">Table</span>
-                        </button>
-                        <button class="editor-icon" id="chart-tools-button" type="button" aria-label="Chart tools" title="Insert a chart or manage the selected chart"
-                                data-tool-panel aria-controls="chart-tools" aria-expanded="false" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v16h18M7 16v-4h3v4zM12 16V8h3v8zM17 16V5h3v11z"/></svg><span class="editor-label">Chart</span>
-                        </button>
-                    </div>
-                    <div class="editor-group" role="group" aria-label="Data">
-                        <button id="auto-sum" aria-label="AutoSum" type="button" disabled title="Sum the selection or the contiguous numbers above or to the left">
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19 7V4H5l8 8-8 8h14v-3"/></svg><span class="editor-label">AutoSum</span>
-                        </button>
-                        <button class="editor-icon" id="sort-ascending" type="button" aria-haspopup="dialog" aria-controls="sort-dialog" aria-label="Sort ascending" title="Sort selected data rows by the active column, ascending" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16m-4-4 4 4 4-4M12 4h3m-3 5h5m-5 5h7m-7 5h9"/></svg>
-                        </button>
-                        <button class="editor-icon" id="sort-descending" type="button" aria-haspopup="dialog" aria-controls="sort-dialog" aria-label="Sort descending" title="Sort selected data rows by the active column, descending" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16m-4-4 4 4 4-4M12 4h9m-9 5h7m-7 5h5m-5 5h3"/></svg>
-                        </button>
-                        <button class="editor-icon" id="filter-view" type="button" aria-haspopup="dialog" aria-controls="filter-dialog" aria-pressed="false"
-                                aria-label="Filter view" title="Filter by value for yourself or save the filter in the workbook" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18l-7 8v6l-4 2v-8z"/></svg>
-                        </button>
-                        <button class="editor-icon" id="validation-tools-button" type="button" aria-label="Validation options" title="Create or edit dropdowns and data validation"
-                                data-tool-panel aria-controls="validation-tools" aria-expanded="false" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 14l2 2 3-4m3 1 3 3m0-3-3 3"/></svg><span class="editor-label">Validation</span>
-                        </button>
-                        <button class="editor-icon" id="rule-tools-button" type="button" aria-label="Conditional formatting rules" title="Add, manage or clear conditional formatting rules"
-                                data-tool-panel aria-controls="rule-tools" aria-expanded="false" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM3 9h18M3 15h18M9 4v16"/><path d="M10 10h10v4H10z" fill="currentColor" stroke="none"/></svg><span class="editor-label">Rules</span>
-                        </button>
-                    </div>
-                    <div class="editor-group" role="group" aria-label="Worksheet actions">
-                        <button id="view-tools-button" type="button" aria-label="Worksheet view" title="Worksheet view: freeze panes, gridlines, filter arrows and range selection"
-                                data-tool-panel aria-controls="view-tools" aria-expanded="false" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM3 10h18M10 4v16"/><path d="M3 4h18v6H10v10H3z" fill="currentColor" fill-opacity=".2"/></svg><span class="editor-label">View</span>
-                        </button>
-                        <button id="extend" type="button" aria-pressed="false" aria-label="Extend range selection" title="Extend the selection to the next cell you tap" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1" stroke-dasharray="3 3"/><path d="M4 5h6v5H4zM14 14h6v5h-6z"/></svg><span class="editor-label">Range</span>
-                        </button>
-                        <button class="editor-icon" type="button" id="help" popovertarget="worksheet-help" title="Worksheet help" aria-label="Worksheet help">
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4.5 2.6C12 12.4 12 13 12 14m0 3v.2"/></svg>
-                        </button>
-                        <button class="editor-icon" id="cell-note" type="button" aria-haspopup="dialog" aria-controls="structure-dialog"
-                                aria-keyshortcuts="Shift+F2" aria-label="Add note" title="Add note (Shift+F2)" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3h16v11l-6 7H4zM14 21v-7h6M8 8h8M8 12h3"/></svg>
-                        </button>
-                    </div>
+                <div class="editor-file-menu" hidden>
+                    <button id="download-copy" type="button" data-icon="download" aria-label="Download a copy" title="Download a copy (.xlsx)">Download a copy</button>
+                    <button id="print" type="button" data-icon="print" aria-label="Print worksheet" title="Print or preview the worksheet (Ctrl or Cmd + P)"
+                            aria-keyshortcuts="Control+p Meta+p" disabled>Print worksheet</button>
                 </div>
-                <div class="editor-tool-panel" id="view-tools" role="group" aria-label="Worksheet view options" hidden>
-                    <button id="freeze-panes" type="button" title="Freeze rows above and columns to the left of the active cell" disabled>Freeze panes</button>
-                    <button id="freeze-first-row" type="button" disabled>Freeze first row</button>
-                    <button id="freeze-first-column" type="button" disabled>Freeze first column</button>
-                    <button id="unfreeze-panes" type="button" disabled>Unfreeze panes</button>
-                    <button id="toggle-gridlines" type="button" disabled>Hide gridlines</button>
-                    <button id="set-auto-filter" type="button" title="Select a header row and its data to save filter arrows in the workbook" disabled>Add filter arrows</button>
-                    <button id="clear-auto-filter-criteria" type="button" title="Clear all saved filters on this sheet and keep the arrows" hidden disabled>Clear saved filters</button>
-                    <button id="remove-auto-filter" type="button" title="Remove the saved filter arrows from this worksheet" hidden disabled>Remove filter arrows</button>
-                    <button id="extend-view" type="button" aria-pressed="false" disabled>Extend range selection</button>
-                    <button id="view-named-ranges" type="button" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Named ranges</button>
+                <div class="editor-toolstrip">
+                    <div class="editor-tab-panel" data-tab="Home">
+                        <div class="editor-group" role="group" aria-label="Clipboard">
+                            <button id="paste-tools-button" type="button" data-icon="paste" data-size="large" data-label="Paste"
+                                    data-tool-panel aria-controls="paste-tools" aria-expanded="false"
+                                    aria-label="Paste and fill" title="Paste and fill down or right" disabled></button>
+                            <button id="copy-cells" type="button" data-icon="copy" data-size="large" data-label="Copy"
+                                    aria-label="Copy cells" title="Copy cells" disabled></button>
+                        </div>
+                        <div class="editor-group" id="formatting" role="group" aria-label="Font">
+                            <div class="editor-stack">
+                                <div class="editor-row workbook-font">
+                                    <div class="editor-font-picker editor-split">
+                                        <input id="font-name" type="text" aria-label="Font family" maxlength="128" placeholder="Default" autocomplete="off" spellcheck="false" disabled>
+                                        <button id="font-name-button" type="button" data-icon="chevron-down" aria-label="Choose font family" title="Choose font family" aria-haspopup="menu" aria-expanded="false" disabled></button>
+                                    </div>
+                                    <div class="font-entry editor-split">
+                                        <input id="font-size" aria-label="Font size in points" type="number" min="0" max="409" step="any" placeholder="Default" disabled>
+                                        <button id="font-size-button" type="button" data-icon="chevron-down" aria-label="Choose font size" title="Choose font size" aria-haspopup="menu" aria-expanded="false" disabled></button>
+                                    </div>
+                                </div>
+                                <div class="editor-row">
+                                    <button id="bold" type="button" data-icon="bold" aria-label="Bold" aria-pressed="false"
+                                            aria-keyshortcuts="Control+b Meta+b" title="Bold (Ctrl or Cmd + B)" disabled></button>
+                                    <button id="italic" type="button" data-icon="italic" aria-label="Italic" aria-pressed="false"
+                                            aria-keyshortcuts="Control+i Meta+i" title="Italic (Ctrl or Cmd + I)" disabled></button>
+                                    <button id="underline" type="button" data-icon="underline" aria-label="Underline" aria-pressed="false"
+                                            aria-keyshortcuts="Control+u Meta+u" title="Underline (Ctrl or Cmd + U)" disabled></button>
+                                    <button id="strike" type="button" data-icon="strikethrough" aria-label="Strikethrough" aria-pressed="false" title="Strikethrough" disabled></button>
+                                    <button type="button" data-icon="borders" data-structure-command="border" aria-label="Borders" title="All borders. Use Format to edit individual edges."
+                                            aria-haspopup="dialog" aria-controls="structure-dialog" disabled></button>
+                                    <div class="color-tool editor-split" id="fill-color-tool">
+                                        <button class="editor-icon" id="apply-fill-color" data-icon="fill-color" type="button" aria-label="Apply fill color" title="Apply fill color" disabled></button>
+                                        <label class="color-picker" title="Choose fill color">
+                                            <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
+                                            <input type="color" id="fill-color" data-color-reset="no-fill" data-color-remembered aria-label="Choose fill color" value="#ffff00" disabled>
+                                        </label>
+                                    </div>
+                                    <div class="color-tool editor-split" id="font-color-tool">
+                                        <button class="editor-icon" id="apply-font-color" data-icon="font-color" type="button" aria-label="Apply font color" title="Apply font color" disabled></button>
+                                        <label class="color-picker" title="Choose font color">
+                                            <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
+                                            <input type="color" id="font-color" aria-label="Choose font color" value="#000000" disabled>
+                                        </label>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="editor-group" id="alignment" role="group" aria-label="Alignment">
+                            <div class="editor-stack">
+                                <div class="editor-row">
+                                    <button type="button" id="align-top" data-icon="align-top" data-vertical="top" aria-label="Align top" title="Align top" aria-pressed="false" disabled></button>
+                                    <button type="button" id="align-middle" data-icon="align-middle" data-vertical="center" aria-label="Align middle" title="Align middle" aria-pressed="false" disabled></button>
+                                    <button type="button" id="align-bottom" data-icon="align-bottom" data-vertical="bottom" aria-label="Align bottom" title="Align bottom" aria-pressed="false" disabled></button>
+                                    <button type="button" id="wrap-text" data-icon="wrap-text" aria-label="Wrap text" title="Wrap text" aria-pressed="false" disabled></button>
+                                    <button type="button" data-icon="unmerge" data-structure-command="split" aria-label="Unmerge cells" title="Unmerge cells" disabled></button>
+                                </div>
+                                <div class="editor-row">
+                                    <button type="button" id="align-left" data-icon="align-left" data-horizontal="left" aria-label="Align left" title="Align left" aria-pressed="false" disabled></button>
+                                    <button type="button" id="align-center" data-icon="align-center" data-horizontal="center" aria-label="Align center" title="Align center" aria-pressed="false" disabled></button>
+                                    <button type="button" id="align-right" data-icon="align-right" data-horizontal="right" aria-label="Align right" title="Align right" aria-pressed="false" disabled></button>
+                                    <button type="button" id="align-justify" data-icon="align-justify" data-horizontal="justify" aria-label="Justify" title="Justify" aria-pressed="false" disabled></button>
+                                    <button type="button" data-icon="merge" data-structure-command="merge" aria-label="Merge cells" title="Merge the selected cells outside a table" disabled></button>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="editor-group" id="number-tools" role="group" aria-label="Number">
+                            <div class="editor-stack">
+                                <div class="editor-row">
+                                    <select id="number-format" aria-label="Number format" title="Number format" disabled>
+                                        <option value="general">General</option>
+                                        <option value="number">Number</option>
+                                        <option value="percent">Percent</option>
+                                        <option value="currency">Currency</option>
+                                        <option value="date">Date</option>
+                                        <option value="mixed" disabled>Mixed</option>
+                                        <option value="custom" disabled hidden>Custom</option>
+                                        <option value="edit-custom">Custom…</option>
+                                    </select>
+                                </div>
+                                <div class="editor-row">
+                                    <button id="currency-button" class="editor-dropdown" type="button" aria-label="Choose currency" title="Choose currency" aria-haspopup="menu" aria-expanded="false" disabled>
+                                        <span id="currency-code" aria-hidden="true">$</span>
+                                    </button>
+                                    <button id="percent-style" type="button" data-icon="percent" aria-label="Percent style" aria-pressed="false" title="Percent style" disabled></button>
+                                    <button id="group-digits" type="button" data-icon="comma" aria-label="Thousands separator" aria-pressed="false" title="Thousands separator" disabled></button>
+                                    <button id="increase-decimal" type="button" data-icon="increase-decimal" aria-label="Increase decimal" title="Increase decimal" disabled></button>
+                                    <button id="decrease-decimal" type="button" data-icon="decrease-decimal" aria-label="Decrease decimal" title="Decrease decimal" disabled></button>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Styles">
+                            <button id="rule-tools-button" type="button" data-icon="conditional-formatting" data-size="large" data-label="Conditional formatting"
+                                    aria-label="Conditional formatting rules" title="Add, manage or clear conditional formatting rules"
+                                    data-tool-panel aria-controls="rule-tools" aria-expanded="false" disabled></button>
+                            <button type="button" data-command-ref="table-tools-button" data-icon="table" data-size="large" data-label="Table"></button>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Cells">
+                            <button id="structure" type="button" data-icon="row" data-size="large" data-label="Rows and columns"
+                                    aria-label="Rows and columns" title="Insert, delete or resize rows and columns"
+                                    data-tool-panel aria-controls="row-column-tools" aria-expanded="false" disabled></button>
+                            <button id="format-tools-button" type="button" data-icon="format" data-size="large" data-label="Format"
+                                    data-tool-panel aria-controls="format-tools" aria-expanded="false" aria-label="Cell format options"
+                                    title="Custom number codes, alignment, indentation, borders, fill and text formatting" disabled></button>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Editing">
+                            <button type="button" data-command-ref="auto-sum" data-icon="autosum" data-size="large" data-label="AutoSum"></button>
+                            <button id="find" type="button" data-icon="find" data-size="large" data-label="Find" aria-label="Find"
+                                    aria-controls="find-bar" aria-expanded="false" title="Find and replace (Ctrl or Cmd + F)" aria-keyshortcuts="Control+f Meta+f" disabled></button>
+                            <button id="extend" type="button" data-icon="range" data-size="large" data-label="Range" aria-pressed="false"
+                                    aria-label="Extend range selection" title="Extend the selection to the next cell you tap" disabled></button>
+                        </div>
+                    </div>
+                    <div class="editor-tab-panel" data-tab="Insert" hidden>
+                        <div class="editor-group" role="group" aria-label="Tables">
+                            <button id="table-tools-button" type="button" data-structure-command="createTable" data-icon="table" data-size="large" data-label="Table"
+                                    aria-label="Create table" title="Create a table from a range (Ctrl+T when available)"
+                                    aria-keyshortcuts="Control+t Meta+t" aria-haspopup="dialog" aria-controls="structure-dialog" disabled></button>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Charts">
+                            <button id="chart-tools-button" type="button" data-structure-command="addChart" data-icon="chart" data-size="large" data-label="Chart"
+                                    aria-label="Insert chart" title="Select a header row, categories and values to insert a chart"
+                                    aria-haspopup="dialog" aria-controls="structure-dialog" disabled></button>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Links">
+                            <button type="button" data-command-ref="hyperlink" data-icon="link" data-size="large" data-label="Link"></button>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Notes">
+                            <button type="button" data-command-ref="cell-note" data-icon="note" data-size="large" data-label="Note"></button>
+                        </div>
+                    </div>
+                    <div class="editor-tab-panel" data-tab="Page Layout" hidden>
+                        <div class="editor-group" role="group" aria-label="Print preview">
+                            <button type="button" data-command-ref="print" data-icon="print" data-size="large" data-label="Print worksheet"></button>
+                            <button id="print-selection" type="button" data-icon="range" data-size="large" data-label="Print selection"
+                                    aria-label="Print selection" title="Preview and print the selected cells" disabled></button>
+                        </div>
+                    </div>
+                    <div class="editor-tab-panel" data-tab="Formulas" hidden>
+                        <div class="editor-group" role="group" aria-label="Function library">
+                            <button type="button" data-command-ref="formula-functions" data-icon="function" data-size="large" data-label="Insert function"></button>
+                            <button id="auto-sum" type="button" data-icon="autosum" data-size="large" data-label="AutoSum" aria-label="AutoSum"
+                                    title="Sum the selection or the contiguous numbers above or to the left" disabled></button>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Defined names">
+                            <button type="button" data-command-ref="named-ranges" data-icon="range" data-size="large" data-label="Named ranges"></button>
+                        </div>
+                    </div>
+                    <div class="editor-tab-panel" data-tab="Data" hidden>
+                        <div class="editor-group" role="group" aria-label="Sort and filter">
+                            <button id="sort-ascending" type="button" data-icon="sort-ascending" data-size="large" data-label="Sort ascending"
+                                    aria-haspopup="dialog" aria-controls="sort-dialog" aria-label="Sort ascending" title="Sort selected data rows by the active column, ascending" disabled></button>
+                            <button id="sort-descending" type="button" data-icon="sort-descending" data-size="large" data-label="Sort descending"
+                                    aria-haspopup="dialog" aria-controls="sort-dialog" aria-label="Sort descending" title="Sort selected data rows by the active column, descending" disabled></button>
+                            <button id="filter-view" type="button" data-icon="filter" data-size="large" data-label="Filter"
+                                    aria-haspopup="dialog" aria-controls="filter-dialog" aria-pressed="false" aria-label="Filter view"
+                                    title="Filter by value for yourself or save the filter in the workbook" disabled></button>
+                        </div>
+                        <div class="editor-group" id="saved-filter-tools" role="group" aria-label="Saved filters">
+                            <button id="set-auto-filter" type="button" data-icon="filter" data-size="large" data-label="Set arrows" aria-label="Add filter arrows"
+                                    title="Select a header row and its data to save filter arrows in the workbook" disabled></button>
+                            <button id="clear-auto-filter-criteria" type="button" data-icon="clear" data-size="large" data-label="Clear filters" aria-label="Clear saved filters"
+                                    title="Clear all saved filters on this sheet and keep the arrows" hidden disabled></button>
+                            <button id="remove-auto-filter" type="button" data-icon="delete" data-size="large" data-label="Remove arrows" aria-label="Remove filter arrows"
+                                    title="Remove the saved filter arrows from this worksheet" hidden disabled></button>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Validation">
+                            <button id="data-validation" type="button" data-structure-command="setValidation" data-icon="validation" data-size="large" data-label="Data validation"
+                                    aria-controls="worksheet-inspector" aria-label="Data validation" title="Set number limits or list choices for the selected cells" disabled></button>
+                            <button id="dropdown" type="button" data-structure-command="setDropdown" data-icon="dropdown" data-size="large" data-label="Dropdown"
+                                    aria-haspopup="dialog" aria-controls="structure-dialog" aria-label="Dropdown" title="Create or edit a dropdown list for the selected cells" disabled></button>
+                        </div>
+                    </div>
+                    <div class="editor-tab-panel" data-tab="Review" hidden>
+                        <div class="editor-group" role="group" aria-label="Notes">
+                            <button type="button" data-command-ref="cell-note" data-icon="note" data-size="large" data-label="Cell note"></button>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="History">
+                            <button type="button" data-command-ref="version-history" data-icon="history" data-size="large" data-label="Version history"></button>
+                        </div>
+                    </div>
+                    <div class="editor-tab-panel" id="view-tools" data-tab="View" hidden>
+                        <div class="editor-group" role="group" aria-label="Show">
+                            <div class="editor-stack">
+                                <div class="editor-row">
+                                    <label class="worksheet-view-option" title="Save gridline visibility in the workbook">
+                                        <input id="toggle-gridlines" type="checkbox" aria-label="Gridlines" checked disabled>Gridlines
+                                    </label>
+                                    <label class="worksheet-view-option" title="Show row numbers and column letters">
+                                        <input id="toggle-headings" type="checkbox" aria-label="Headings" aria-controls="grid" checked>Headings
+                                    </label>
+                                </div>
+                                <div class="editor-row">
+                                    <label class="worksheet-view-option" title="Show the selected cell's formula or value">
+                                        <input id="toggle-formula-bar" type="checkbox" aria-label="Formula bar" aria-controls="formula-bar" checked>Formula bar
+                                    </label>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Window">
+                            <button id="freeze-panes" type="button" data-size="large" data-icon="freeze" data-label="Freeze panes" aria-label="Freeze panes"
+                                    title="Freeze rows above and columns to the left of the active cell" disabled></button>
+                            <div class="editor-stack worksheet-freeze-actions">
+                                <div class="editor-row">
+                                    <button id="freeze-first-row" type="button" data-size="medium" data-icon="row" data-label="Freeze first row"
+                                            aria-label="Freeze first row" title="Freeze first row" disabled></button>
+                                </div>
+                                <div class="editor-row">
+                                    <button id="freeze-first-column" type="button" data-size="medium" data-icon="column" data-label="Freeze first column"
+                                            aria-label="Freeze first column" title="Freeze first column" disabled></button>
+                                </div>
+                            </div>
+                            <button id="unfreeze-panes" type="button" data-size="large" data-icon="unfreeze" data-label="Unfreeze panes"
+                                    aria-label="Unfreeze panes" title="Unfreeze panes" disabled></button>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Worksheet">
+                            <button type="button" data-command-ref="extend" data-icon="range" data-size="large" data-label="Extend range"></button>
+                            <button id="help" type="button" data-icon="help" data-size="large" data-label="Help"
+                                    popovertarget="worksheet-help" title="Worksheet help" aria-label="Worksheet help"></button>
+                        </div>
+                    </div>
+                    <div class="editor-tab-panel" id="table-tools" data-tab="Table" data-context="table" hidden>
+                        <div class="editor-group" role="group" aria-label="Properties">
+                            <button type="button" data-structure-command="renameTable" data-icon="edit" data-size="large" data-label="Rename table"
+                                    aria-label="Rename table" title="Rename table" aria-haspopup="dialog" aria-controls="structure-dialog" disabled></button>
+                            <button type="button" data-structure-command="resizeTable" data-icon="range" data-size="large" data-label="Resize table"
+                                    aria-label="Resize table" title="Resize table" aria-haspopup="dialog" aria-controls="structure-dialog" disabled></button>
+                            <button id="rename-table-header" type="button" data-structure-command="renameTableHeader" data-icon="type" data-size="large" data-label="Rename header"
+                                    aria-label="Rename table header" title="Rename table header" aria-controls="cell-editor" disabled></button>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Table style">
+                            <button type="button" data-structure-command="styleTable" data-icon="table" data-size="large" data-label="Table style"
+                                    aria-label="Table style" title="Table style" aria-haspopup="dialog" aria-controls="structure-dialog" disabled></button>
+                            <button type="button" data-structure-command="toggleTableBandedRows" data-icon="row" data-size="large" data-label="Banded rows"
+                                    aria-label="Show banded rows" title="Toggle alternating row stripes in the table" aria-pressed="false" disabled></button>
+                            <button type="button" data-structure-command="toggleTableTotals" data-icon="autosum" data-size="large" data-label="Totals row"
+                                    aria-label="Toggle totals row" title="Toggle totals row" disabled></button>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Calculated column">
+                            <button type="button" data-structure-command="setTableColumnFormula" data-icon="function" data-size="large" data-label="Set formula"
+                                    aria-label="Set calculated column formula" title="Set calculated column formula" aria-haspopup="dialog" aria-controls="structure-dialog" disabled></button>
+                            <button type="button" data-structure-command="clearTableColumnFormula" data-icon="column" data-size="large" data-label="Keep values"
+                                    aria-label="Replace calculated column with values" title="Clear the formula from the entire table column and keep its current values" disabled></button>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Tools">
+                            <button type="button" data-structure-command="deleteTable" data-icon="range" data-size="large" data-label="Convert to range"
+                                    aria-label="Convert table to range" title="Convert table to range" disabled></button>
+                        </div>
+                    </div>
+                    <div class="editor-tab-panel" id="chart-tools" data-tab="Chart" data-context="chart" hidden>
+                        <div class="editor-group" role="group" aria-label="Chart design">
+                            <button type="button" data-structure-command="updateChart" data-icon="chart" data-size="large" data-label="Edit chart" aria-label="Edit chart"
+                                    aria-controls="worksheet-inspector" title="Edit chart title, legend, colors and data ranges (F2)" aria-keyshortcuts="F2" disabled></button>
+                        </div>
+                        <div class="editor-group" role="group" aria-label="Arrange">
+                            <button type="button" data-structure-command="positionChart" data-icon="range" data-size="large" data-label="Position chart"
+                                    aria-label="Position chart" title="Move or resize chart" aria-haspopup="dialog" aria-controls="structure-dialog" disabled></button>
+                            <button type="button" data-structure-command="deleteChart" data-icon="delete" data-size="large" data-label="Delete chart"
+                                    aria-label="Delete chart" title="Delete chart" disabled></button>
+                        </div>
+                    </div>
                 </div>
                 <div class="editor-tool-panel" id="format-tools" role="group" aria-label="Cell format options" hidden>
-                    <div class="number-actions" role="group" aria-label="Number formatting">
-                        <button id="group-digits" type="button" aria-pressed="false" title="Thousands separator" disabled>Thousands separator</button>
-                        <button id="decrease-decimal" class="editor-icon" type="button" aria-label="Decrease decimal" title="Decrease decimal" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 6h14m-4-4 4 4-4 4M6 20h.2"/><rect x="11" y="12" width="6" height="9" rx="3"/></svg>
-                        </button>
-                        <button id="increase-decimal" class="editor-icon" type="button" aria-label="Increase decimal" title="Increase decimal" disabled>
-                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19 6H5l4-4M5 6l4 4M2 20h.2"/><rect x="6" y="12" width="6" height="9" rx="3"/><rect x="16" y="12" width="6" height="9" rx="3"/></svg>
-                        </button>
-                    </div>
                     <div class="format-action">
                         <label class="workbook-format-field">Custom number code
                             <input id="number-code" type="text" autocomplete="off" spellcheck="false"
@@ -284,10 +370,16 @@
                     <button id="no-fill" type="button" title="Clear cell fill" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="m6 18 12-12"/></svg>No fill
                     </button>
-                    <button id="strike" type="button" aria-pressed="false" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 7c-1-2-3-3-5-3-3 0-5 1-5 4 0 2 1 3 5 4m0 0c4 1 5 2 5 4 0 2-2 4-5 4-2 0-4-1-5-3M4 12h16"/></svg>
-                        Strikethrough
-                    </button>
+                    <label class="workbook-format-field">Horizontal alignment
+                        <select id="align-horizontal" aria-label="Horizontal alignment" title="Horizontal alignment" disabled>
+                            <option value="general">Auto</option>
+                            <option value="left">Left</option>
+                            <option value="center">Center</option>
+                            <option value="right">Right</option>
+                            <option value="justify">Justify</option>
+                            <option value="mixed" disabled>Mixed</option>
+                        </select>
+                    </label>
                     <label class="workbook-format-field">Vertical alignment
                         <select id="align-vertical" aria-label="Vertical alignment" disabled>
                             <option value="top">Top</option>
@@ -329,43 +421,12 @@
                         <button type="button" data-structure-command="showColumns" disabled>Unhide all columns</button>
                     </div>
                 </div>
-                <div class="editor-tool-panel" id="validation-tools" role="group" aria-label="Validation and dropdowns" hidden>
-                    <button id="dropdown" type="button" data-structure-command="setDropdown" aria-haspopup="dialog"
-                            aria-controls="structure-dialog" title="Create or edit a dropdown list for the selected cells" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="9" rx="2"/><path d="M6 8.5h4m4-1 2 2 2-2M6 17h12M6 21h8"/></svg>Dropdown
-                    </button>
-                    <button id="data-validation" type="button" data-structure-command="setValidation" aria-haspopup="dialog"
-                            aria-controls="structure-dialog" title="Set number limits or list choices for the selected cells" disabled>
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 14l2 2 3-4m3 1 3 3m0-3-3 3"/></svg>Data validation
-                    </button>
-                </div>
                 <div class="editor-tool-panel" id="rule-tools" role="group" aria-label="Conditional formatting" hidden>
                     <button type="button" data-structure-command="addRule" aria-label="Add conditional formatting rule"
-                            aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Add rule</button>
+                            aria-controls="worksheet-inspector" disabled>Add rule</button>
                     <button id="conditional-rules" type="button" data-structure-command="editRule" aria-label="Manage conditional formatting rules"
-                            title="Edit or remove conditional formatting rules on this sheet" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Manage rules</button>
+                            title="Edit or remove conditional formatting rules on this sheet" aria-controls="worksheet-inspector" disabled>Manage rules</button>
                     <button type="button" data-structure-command="clearRules" aria-label="Clear conditional formatting rules" disabled>Clear rules from selection</button>
-                </div>
-                <div class="editor-tool-panel" id="table-tools" role="group" aria-label="Table tools" hidden>
-                    <button type="button" data-structure-command="createTable" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Create table</button>
-                    <span class="selection-hint">Select a cell in a table to manage it.</span>
-                    <button type="button" data-structure-command="renameTable" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Rename table</button>
-                    <button type="button" data-structure-command="resizeTable" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Resize table</button>
-                    <button type="button" data-structure-command="styleTable" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Table style</button>
-                    <button type="button" data-structure-command="toggleTableBandedRows" title="Toggle alternating row stripes in the table" disabled>Show banded rows</button>
-                    <button id="rename-table-header" type="button" data-structure-command="renameTableHeader" aria-controls="cell-editor" disabled>Rename table header</button>
-                    <button type="button" data-structure-command="toggleTableTotals" disabled>Toggle totals row</button>
-                    <button type="button" data-structure-command="setTableColumnFormula" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Set calculated column formula</button>
-                    <button type="button" data-structure-command="clearTableColumnFormula" title="Clear the formula from the entire table column and keep its current values" disabled>Replace calculated column with values</button>
-                    <button type="button" data-structure-command="deleteTable" disabled>Convert table to range</button>
-                </div>
-                <div class="editor-tool-panel" id="chart-tools" role="group" aria-label="Chart tools" aria-describedby="chart-selection-hint" hidden>
-                    <button type="button" data-structure-command="addChart" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Insert chart</button>
-                    <span class="selection-hint" id="chart-selection-hint">Select a header row, categories and values to insert a chart. Select a chart to edit it.</span>
-                    <button type="button" data-structure-command="updateChart" aria-haspopup="dialog" aria-controls="structure-dialog"
-                            title="Edit chart title, legend, colors and data ranges (F2)" disabled>Edit chart</button>
-                    <button type="button" data-structure-command="positionChart" aria-haspopup="dialog" aria-controls="structure-dialog" disabled>Position chart</button>
-                    <button type="button" data-structure-command="deleteChart" disabled>Delete chart</button>
                 </div>
             </div>
             <dialog class="structure-dialog" id="structure-dialog" aria-labelledby="structure-heading" aria-describedby="structure-selection structure-help">
@@ -402,37 +463,6 @@
                         </label>
                         <p id="dropdown-error" class="structure-table-error" role="status" hidden></p>
                         <button id="remove-dropdown" type="button" hidden>Remove dropdown</button>
-                    </fieldset>
-                    <fieldset data-commands="setValidation" id="validation-fields" hidden disabled>
-                        <label class="structure-field">Allow
-                            <select id="validation-type" name="type">
-                                <option value="decimal">Decimal</option>
-                                <option value="whole">Whole number</option>
-                                <option value="list">List</option>
-                            </select>
-                        </label>
-                        <label class="structure-field">Condition
-                            <select id="validation-operator" name="operator"></select>
-                        </label>
-                        <div id="validation-bounds">
-                            <label class="structure-field"><span id="validation-first-label">Minimum</span>
-                                <input id="validation-formula1" name="formula1" autocomplete="off" spellcheck="false" aria-describedby="validation-error">
-                            </label>
-                            <label class="structure-field">Maximum
-                                <input id="validation-formula2" name="formula2" autocomplete="off" spellcheck="false" aria-describedby="validation-error">
-                            </label>
-                        </div>
-                        <label class="structure-field">List source
-                            <select id="validation-source" name="sourceName"></select>
-                        </label>
-                        <label class="structure-field">Options, one per line
-                            <textarea id="validation-choices" name="choices" rows="4" spellcheck="false" aria-describedby="validation-error"></textarea>
-                        </label>
-                        <p id="validation-error" class="structure-table-error" role="status" hidden></p>
-                        <label class="structure-table-headers">
-                            <input id="validation-allow-blank" name="allowBlank" type="checkbox" checked> Allow blank cells
-                        </label>
-                        <button id="remove-validation" type="button" hidden>Remove validation</button>
                     </fieldset>
                     <fieldset data-commands="setHyperlink" id="hyperlink-fields" hidden disabled>
                         <label class="structure-field">Link to
@@ -479,15 +509,17 @@
                     <fieldset data-commands="createTable" hidden disabled>
                         <label class="structure-field">Table range
                             <input id="structureTableRange" name="range" maxlength="32" autocomplete="off"
-                                   autocapitalize="characters" spellcheck="false" aria-describedby="structure-help structureTableRangeError" required>
+                                   autocapitalize="characters" spellcheck="false"
+                                   aria-describedby="structure-help structureTableRangeError structureTableHeaderRenames" required>
                         </label>
                         <p class="structure-table-error" id="structureTableRangeError" role="status" hidden></p>
                         <label class="structure-table-headers">
                             <input id="structureTableHeaders" name="header" type="checkbox" value="true"
-                                   aria-describedby="structureTableHeadersError" checked>
+                                   aria-describedby="structureTableHeadersError structureTableHeaderRenames" checked>
                             Use first row as headers
                         </label>
                         <p class="structure-table-error" id="structureTableHeadersError" role="status" hidden></p>
+                        <p class="worksheet-warning" id="structureTableHeaderRenames" role="status" hidden></p>
                         <label class="structure-field">Table name <span class="structure-optional">Optional</span>
                             <input id="structureTableName" name="name" maxlength="255" autocomplete="off"
                                    spellcheck="false" aria-describedby="structureTableNameError">
@@ -534,135 +566,11 @@
                             <input name="name" maxlength="120">
                         </label>
                     </fieldset>
-                    <fieldset data-commands="updateChart" id="chart-fields" hidden disabled>
-                        <label class="structure-field">Chart title
-                            <input id="chart-title" name="title" maxlength="120" placeholder="No title" autocomplete="off">
-                        </label>
-                        <label class="structure-table-headers">
-                            <input id="chart-legend" name="legend" type="checkbox">Show legend
-                        </label>
-                        <template id="chart-data-template">
-                            <div class="chart-data-row" role="group">
-                                <div class="chart-data-heading">
-                                    <strong></strong>
-                                    <label class="structure-field structure-color">Color<input type="color"></label>
-                                </div>
-                                <div class="chart-source">
-                                    <label class="structure-field">Sheet<select></select></label>
-                                    <label class="structure-field">Range
-                                        <input type="text" maxlength="32" autocapitalize="characters" spellcheck="false"
-                                               placeholder="A2:A10" autocomplete="off">
-                                    </label>
-                                </div>
-                            </div>
-                        </template>
-                    </fieldset>
                     <fieldset data-commands="positionChart" hidden disabled>
                         <label class="structure-field">Occupied cell range
                             <input id="structure-chart-range" name="range" maxlength="32" autocapitalize="characters" spellcheck="false"
                                    aria-describedby="structure-help" required>
                         </label>
-                    </fieldset>
-                    <fieldset data-commands="editRule" id="rule-fields" hidden disabled>
-                        <label class="structure-field">Editable rules on this sheet
-                            <select id="rule-list"></select>
-                        </label>
-                        <div class="rule-pair">
-                            <label class="structure-field">Applies to
-                                <input id="rule-range" name="range" maxlength="32" autocomplete="off" autocapitalize="characters" spellcheck="false">
-                            </label>
-                            <label class="structure-field">Priority
-                                <input id="rule-priority" name="priority" type="number" min="1" max="2147483646" title="Lower numbers apply first">
-                            </label>
-                        </div>
-                        <label class="structure-field">Text equals
-                            <input id="rule-text" name="text" maxlength="512" autocomplete="off">
-                        </label>
-                        <fieldset id="rule-comparison">
-                            <label class="structure-field">Cell value
-                                <select id="rule-operator" name="operator"></select>
-                            </label>
-                            <div class="rule-pair">
-                                <label class="structure-field"><span id="rule-first-label">Value</span>
-                                    <input id="rule-first" name="first" type="number" step="any">
-                                </label>
-                                <label class="structure-field">Maximum
-                                    <input id="rule-second" name="second" type="number" step="any">
-                                </label>
-                            </div>
-                        </fieldset>
-                        <fieldset id="rule-style" class="rule-pair">
-                            <div class="rule-paint">
-                                <label class="structure-table-headers"><input id="rule-use-color" name="useColor" type="checkbox">Font</label>
-                                <input type="color" id="rule-color" name="color" aria-label="Rule font color">
-                            </div>
-                            <div class="rule-paint">
-                                <label class="structure-table-headers"><input id="rule-use-fill" name="useFill" type="checkbox">Fill</label>
-                                <input type="color" id="rule-fill" name="fill" aria-label="Rule fill color">
-                            </div>
-                            <label class="structure-table-headers"><input id="rule-bold" name="bold" type="checkbox">Bold</label>
-                            <label class="structure-table-headers"><input id="rule-italic" name="italic" type="checkbox">Italic</label>
-                        </fieldset>
-                        <fieldset id="rule-scale">
-                            <div class="rule-stop">
-                                <label class="structure-field">Minimum
-                                    <select id="rule-minimum" name="minimum"><option value="min">Lowest value</option><option value="num">Number</option></select>
-                                </label>
-                                <label class="structure-field">Value<input id="rule-minimum-value" name="minimumValue" type="number" step="any" aria-label="Minimum value"></label>
-                                <label class="structure-field">Color<input id="rule-minimum-color" name="minimumColor" type="color" aria-label="Minimum color"></label>
-                            </div>
-                            <div class="rule-stop">
-                                <label class="structure-field">Midpoint
-                                    <select id="rule-midpoint" name="midpoint"><option value="">None</option><option value="percentile">Percentile</option><option value="num">Number</option></select>
-                                </label>
-                                <label class="structure-field">Value<input id="rule-midpoint-value" name="midpointValue" type="number" step="any" aria-label="Midpoint value"></label>
-                                <label class="structure-field">Color<input id="rule-midpoint-color" name="midpointColor" type="color" aria-label="Midpoint color"></label>
-                            </div>
-                            <div class="rule-stop">
-                                <label class="structure-field">Maximum
-                                    <select id="rule-maximum" name="maximum"><option value="max">Highest value</option><option value="num">Number</option></select>
-                                </label>
-                                <label class="structure-field">Value<input id="rule-maximum-value" name="maximumValue" type="number" step="any" aria-label="Maximum value"></label>
-                                <label class="structure-field">Color<input id="rule-maximum-color" name="maximumColor" type="color" aria-label="Maximum color"></label>
-                            </div>
-                        </fieldset>
-                        <fieldset id="rule-bar">
-                            <label class="structure-field structure-color">Data bar color<input type="color" id="rule-bar-color" name="barColor"></label>
-                            <div class="rule-pair">
-                                <label class="structure-field">Shortest bar (%)<input type="number" id="rule-min-length" name="minLength" min="0" max="100"></label>
-                                <label class="structure-field">Longest bar (%)<input type="number" id="rule-max-length" name="maxLength" min="0" max="100"></label>
-                            </div>
-                        </fieldset>
-                        <label class="structure-table-headers"><input id="rule-stop" name="stopIfTrue" type="checkbox">Stop if true</label>
-                        <p id="rule-error" class="structure-table-error" role="status" hidden></p>
-                        <div class="rule-actions">
-                            <button id="remove-rule" type="button">Remove rule</button>
-                            <button id="reset-rule" type="button">Reset changes</button>
-                        </div>
-                    </fieldset>
-                    <fieldset data-commands="addRule" hidden disabled>
-                        <label class="structure-field">Rule type
-                            <select id="structure-rule-type" name="type">
-                                <option value="comparison">Cell value</option>
-                                <option value="colorScale">Color scale</option>
-                                <option value="dataBar">Data bar</option>
-                            </select>
-                        </label>
-                        <fieldset id="structure-comparison">
-                            <label class="structure-field">Condition
-                                <select name="operator">
-                                    <option value="greaterThan">Greater than</option>
-                                    <option value="lessThan">Less than</option>
-                                    <option value="equal">Equal to</option>
-                                </select>
-                            </label>
-                            <label class="structure-field">Value
-                                <input name="value" type="number" step="any" required>
-                            </label>
-                            <label class="structure-field structure-color">Fill color
-                                <input name="color" type="color" value="#C6EFCE">
-                            </label>
-                        </fieldset>
                     </fieldset>
                     <p id="structure-review" class="worksheet-warning" role="status" hidden></p>
                     <p id="structure-message" role="status" hidden></p>
@@ -728,16 +636,16 @@
                     </footer>
                 </form>
             </dialog>
-            <div class="formula-bar" role="group" aria-label="Editing controls">
+            <div class="formula-bar" id="formula-bar" role="group" aria-label="Editing controls">
                 <div class="name-box">
                     <input class="address" id="address" aria-label="Selected range" title="Go to a cell, range or defined name" aria-keyshortcuts="Alt+ArrowDown" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" disabled>
-                    <button id="named-ranges" type="button" aria-label="Named ranges" aria-haspopup="dialog" aria-controls="structure-dialog"
+                    <button id="named-ranges" data-editor-command type="button" aria-label="Named ranges" aria-haspopup="dialog" aria-controls="structure-dialog"
                             title="Named ranges (Alt+Down)" disabled>
                         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
                     </button>
                 </div>
                 <div class="value-bar">
-                    <button id="formula-functions" type="button" aria-label="Function help and insertion" title="Function help and insertion (Shift+F3)"
+                    <button id="formula-functions" data-editor-command type="button" aria-label="Function help and insertion" title="Function help and insertion (Shift+F3)"
                             aria-controls="function-panel" aria-expanded="false" aria-haspopup="dialog" aria-keyshortcuts="Shift+F3" disabled>fx</button>
                     <div id="function-panel" role="dialog" aria-label="Function help" aria-describedby="function-details" tabindex="-1" hidden>
                         <div class="function-heading">
@@ -762,14 +670,14 @@
                     </div>
                     <textarea id="value" aria-label="Selected cell formula or value" aria-autocomplete="list" aria-controls="formula-options" rows="1" autocomplete="off" spellcheck="false" disabled></textarea>
                 </div>
-                <button id="expand-formula" type="button" aria-label="Expand formula bar" aria-expanded="false" aria-controls="value" title="Expand formula bar" disabled>
+                <button id="expand-formula" data-editor-command type="button" aria-label="Expand formula bar" aria-expanded="false" aria-controls="value" title="Expand formula bar" disabled>
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
                 </button>
                 <a id="follow-web-link" target="_blank" rel="noopener noreferrer" aria-label="Open link in a new tab" hidden>Open
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></svg>
                 </a>
                 <button id="follow-sheet-link" type="button" hidden>Go to</button>
-                <button id="hyperlink" type="button" aria-haspopup="dialog" aria-controls="structure-dialog" aria-label="Add link"
+                <button id="hyperlink" data-editor-command type="button" aria-haspopup="dialog" aria-controls="structure-dialog" aria-label="Add link"
                         aria-keyshortcuts="Control+k Meta+k" title="Add link (Ctrl+K)" disabled>
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 14 4-4M8 11l-2 2a4 4 0 0 0 6 6l2-2m-4-10 2-2a4 4 0 0 1 6 6l-2 2"/></svg>
                     <span hidden></span>
@@ -807,28 +715,205 @@
                 <button id="fix-formula" type="button" hidden>Edit formula</button>
                 <button id="retry" type="button" hidden>Try again</button>
             </div>
-            <div class="grid" id="grid" role="grid" aria-label="Worksheet" aria-describedby="range-help keyboard-help" aria-rowcount="10001" aria-colcount="129" aria-multiselectable="true" tabindex="0" hidden>
-                <div class="sheet" id="sheet" role="presentation">
-                    <div class="column-headers" id="column-headers" role="row" aria-rowindex="1"></div>
-                    <div id="rows" role="presentation"></div>
-                    <div id="workbook-charts" role="presentation"></div>
-                    <div id="chart-position-preview" aria-hidden="true" hidden></div>
-                    <div id="formula-references" aria-hidden="true"></div>
-                    <div id="fill-preview" aria-hidden="true" hidden></div>
-                    <div id="selection" aria-hidden="true">
-                        <div id="fill-handle" title="Drag to fill adjacent cells" hidden></div>
+            <div class="worksheet-workspace">
+                <div class="grid" id="grid" role="grid" aria-label="Worksheet" aria-describedby="range-help keyboard-help" aria-rowcount="10001" aria-colcount="129" aria-multiselectable="true" tabindex="0" hidden>
+                    <div class="sheet" id="sheet" role="presentation">
+                        <div class="column-headers" id="column-headers" role="row" aria-rowindex="1"></div>
+                        <div id="rows" role="presentation"></div>
+                        <div id="workbook-charts" role="presentation"></div>
+                        <div id="chart-position-preview" aria-hidden="true" hidden></div>
+                        <div id="formula-references" aria-hidden="true"></div>
+                        <div id="fill-preview" aria-hidden="true" hidden></div>
+                        <div id="selection" aria-hidden="true">
+                            <div id="fill-handle" title="Drag to fill adjacent cells" hidden></div>
+                        </div>
+                        <select class="cell-choices" id="cell-choices" aria-label="Choose cell value" aria-keyshortcuts="Alt+ArrowDown" tabindex="-1" hidden></select>
+                        <textarea class="cell-editor" id="cell-editor" aria-label="Edit cell" aria-autocomplete="list" aria-controls="formula-options" rows="1" autocomplete="off" spellcheck="false" hidden></textarea>
                     </div>
-                    <select class="cell-choices" id="cell-choices" aria-label="Choose cell value" aria-keyshortcuts="Alt+ArrowDown" tabindex="-1" hidden></select>
-                    <textarea class="cell-editor" id="cell-editor" aria-label="Edit cell" aria-autocomplete="list" aria-controls="formula-options" rows="1" autocomplete="off" spellcheck="false" hidden></textarea>
                 </div>
+                <p class="placeholder" id="placeholder">Loading worksheet…</p>
+                <aside id="worksheet-inspector" aria-labelledby="inspector-heading" hidden>
+                    <header>
+                        <h2 id="inspector-heading"></h2>
+                        <button id="inspector-close" type="button" aria-label="Close pane" title="Close pane (Esc)">
+                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg>
+                        </button>
+                    </header>
+                    <form id="inspector-form" aria-describedby="inspector-selection inspector-help">
+                        <p id="inspector-selection"></p>
+                        <div class="inspector-content">
+                            <p id="inspector-help"></p>
+                            <fieldset data-commands="updateChart" id="chart-fields" hidden disabled>
+                                <label class="structure-field">Chart title
+                                    <input id="chart-title" name="title" maxlength="120" placeholder="No title" autocomplete="off">
+                                </label>
+                                <label class="structure-table-headers">
+                                    <input id="chart-legend" name="legend" type="checkbox">Show legend
+                                </label>
+                                <template id="chart-data-template">
+                                    <div class="chart-data-row" role="group">
+                                        <div class="chart-data-heading">
+                                            <strong></strong>
+                                            <label class="structure-field structure-color">Color<input type="color"></label>
+                                        </div>
+                                        <div class="chart-source">
+                                            <label class="structure-field">Sheet<select></select></label>
+                                            <label class="structure-field">Range
+                                                <input type="text" maxlength="32" autocapitalize="characters" spellcheck="false"
+                                                       placeholder="A2:A10" autocomplete="off">
+                                            </label>
+                                        </div>
+                                    </div>
+                                </template>
+                            </fieldset>
+                            <fieldset data-commands="setValidation" id="validation-fields" hidden disabled>
+                                <label class="structure-field">Allow
+                                    <select id="validation-type" name="type">
+                                        <option value="decimal">Decimal</option>
+                                        <option value="whole">Whole number</option>
+                                        <option value="list">List</option>
+                                    </select>
+                                </label>
+                                <label class="structure-field">Condition
+                                    <select id="validation-operator" name="operator"></select>
+                                </label>
+                                <div id="validation-bounds">
+                                    <label class="structure-field"><span id="validation-first-label">Minimum</span>
+                                        <input id="validation-formula1" name="formula1" autocomplete="off" spellcheck="false" aria-describedby="validation-error">
+                                    </label>
+                                    <label class="structure-field">Maximum
+                                        <input id="validation-formula2" name="formula2" autocomplete="off" spellcheck="false" aria-describedby="validation-error">
+                                    </label>
+                                </div>
+                                <label class="structure-field">List source
+                                    <select id="validation-source" name="sourceName"></select>
+                                </label>
+                                <label class="structure-field">Options, one per line
+                                    <textarea id="validation-choices" name="choices" rows="4" spellcheck="false" aria-describedby="validation-error"></textarea>
+                                </label>
+                                <p id="validation-error" class="structure-table-error" role="status" hidden></p>
+                                <label class="structure-table-headers">
+                                    <input id="validation-allow-blank" name="allowBlank" type="checkbox" checked> Allow blank cells
+                                </label>
+                                <button id="remove-validation" type="button" hidden>Remove validation</button>
+                            </fieldset>
+                            <fieldset data-commands="editRule" id="rule-fields" hidden disabled>
+                                <label class="structure-field">Editable rules on this sheet
+                                    <select id="rule-list"></select>
+                                </label>
+                                <div class="rule-pair">
+                                    <label class="structure-field">Applies to
+                                        <input id="rule-range" name="range" maxlength="32" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                                    </label>
+                                    <label class="structure-field">Priority
+                                        <input id="rule-priority" name="priority" type="number" min="1" max="2147483646" title="Lower numbers apply first">
+                                    </label>
+                                </div>
+                                <label class="structure-field">Text equals
+                                    <input id="rule-text" name="text" maxlength="512" autocomplete="off">
+                                </label>
+                                <fieldset id="rule-comparison">
+                                    <label class="structure-field">Cell value
+                                        <select id="rule-operator" name="operator"></select>
+                                    </label>
+                                    <div class="rule-pair">
+                                        <label class="structure-field"><span id="rule-first-label">Value</span>
+                                            <input id="rule-first" name="first" type="number" step="any">
+                                        </label>
+                                        <label class="structure-field">Maximum
+                                            <input id="rule-second" name="second" type="number" step="any">
+                                        </label>
+                                    </div>
+                                </fieldset>
+                                <fieldset id="rule-style" class="rule-pair">
+                                    <div class="rule-paint">
+                                        <label class="structure-table-headers"><input id="rule-use-color" name="useColor" type="checkbox">Font</label>
+                                        <input type="color" id="rule-color" name="color" aria-label="Rule font color">
+                                    </div>
+                                    <div class="rule-paint">
+                                        <label class="structure-table-headers"><input id="rule-use-fill" name="useFill" type="checkbox">Fill</label>
+                                        <input type="color" id="rule-fill" name="fill" aria-label="Rule fill color">
+                                    </div>
+                                    <label class="structure-table-headers"><input id="rule-bold" name="bold" type="checkbox">Bold</label>
+                                    <label class="structure-table-headers"><input id="rule-italic" name="italic" type="checkbox">Italic</label>
+                                </fieldset>
+                                <fieldset id="rule-scale">
+                                    <div class="rule-stop">
+                                        <label class="structure-field">Minimum
+                                            <select id="rule-minimum" name="minimum"><option value="min">Lowest value</option><option value="num">Number</option></select>
+                                        </label>
+                                        <label class="structure-field">Value<input id="rule-minimum-value" name="minimumValue" type="number" step="any" aria-label="Minimum value"></label>
+                                        <label class="structure-field">Color<input id="rule-minimum-color" name="minimumColor" type="color" aria-label="Minimum color"></label>
+                                    </div>
+                                    <div class="rule-stop">
+                                        <label class="structure-field">Midpoint
+                                            <select id="rule-midpoint" name="midpoint"><option value="">None</option><option value="percentile">Percentile</option><option value="num">Number</option></select>
+                                        </label>
+                                        <label class="structure-field">Value<input id="rule-midpoint-value" name="midpointValue" type="number" step="any" aria-label="Midpoint value"></label>
+                                        <label class="structure-field">Color<input id="rule-midpoint-color" name="midpointColor" type="color" aria-label="Midpoint color"></label>
+                                    </div>
+                                    <div class="rule-stop">
+                                        <label class="structure-field">Maximum
+                                            <select id="rule-maximum" name="maximum"><option value="max">Highest value</option><option value="num">Number</option></select>
+                                        </label>
+                                        <label class="structure-field">Value<input id="rule-maximum-value" name="maximumValue" type="number" step="any" aria-label="Maximum value"></label>
+                                        <label class="structure-field">Color<input id="rule-maximum-color" name="maximumColor" type="color" aria-label="Maximum color"></label>
+                                    </div>
+                                </fieldset>
+                                <fieldset id="rule-bar">
+                                    <label class="structure-field structure-color">Data bar color<input type="color" id="rule-bar-color" name="barColor"></label>
+                                    <div class="rule-pair">
+                                        <label class="structure-field">Shortest bar (%)<input type="number" id="rule-min-length" name="minLength" min="0" max="100"></label>
+                                        <label class="structure-field">Longest bar (%)<input type="number" id="rule-max-length" name="maxLength" min="0" max="100"></label>
+                                    </div>
+                                </fieldset>
+                                <label class="structure-table-headers"><input id="rule-stop" name="stopIfTrue" type="checkbox">Stop if true</label>
+                                <p id="rule-error" class="structure-table-error" role="status" hidden></p>
+                                <div class="rule-actions">
+                                    <button id="remove-rule" type="button">Remove rule</button>
+                                    <button id="reset-rule" type="button">Reset changes</button>
+                                </div>
+                            </fieldset>
+                            <fieldset data-commands="addRule" hidden disabled>
+                                <label class="structure-field">Rule type
+                                    <select id="structure-rule-type" name="type">
+                                        <option value="comparison">Cell value</option>
+                                        <option value="colorScale">Color scale</option>
+                                        <option value="dataBar">Data bar</option>
+                                    </select>
+                                </label>
+                                <fieldset id="structure-comparison">
+                                    <label class="structure-field">Condition
+                                        <select name="operator">
+                                            <option value="greaterThan">Greater than</option>
+                                            <option value="lessThan">Less than</option>
+                                            <option value="equal">Equal to</option>
+                                        </select>
+                                    </label>
+                                    <label class="structure-field">Value
+                                        <input name="value" type="number" step="any" required>
+                                    </label>
+                                    <label class="structure-field structure-color">Fill color
+                                        <input name="color" type="color" value="#C6EFCE">
+                                    </label>
+                                </fieldset>
+                            </fieldset>
+                        </div>
+                        <p id="inspector-review" class="worksheet-warning" role="status" hidden></p>
+                        <p id="inspector-message" role="status" hidden></p>
+                        <footer>
+                            <button id="inspector-cancel" type="button">Cancel</button>
+                            <button id="inspector-apply" class="worksheet-primary" type="submit">Apply</button>
+                        </footer>
+                    </form>
+                </aside>
             </div>
             <div class="formula-help" id="formula-help" hidden>
                 <div id="formula-options" role="listbox" aria-label="Formula functions" hidden></div>
                 <div class="formula-signature" role="status" hidden></div>
                 <div class="formula-description" hidden></div>
             </div>
-            <p class="placeholder" id="placeholder">Loading worksheet…</p>
-            <div class="workbook-footer">
+            <footer class="workbook-footer status-bar">
                 <div class="sheet-navigation">
                     <label class="sheet-picker" hidden>
                         <span>All sheets</span>
@@ -854,7 +939,32 @@
                     </div>
                     <span id="sheet-name-message" role="status"></span>
                 </form>
-                <select id="zoom" aria-label="Worksheet zoom" title="Worksheet zoom">
+                <div class="worksheet-status">
+                    <button type="button" id="filter-clear" aria-label="Clear filter view" title="Clear filter view" hidden>
+                        <span></span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg>
+                    </button>
+                    <span id="extend-help" role="status" hidden>Select the last cell in the range.</span>
+                    <div class="input-navigation" id="input-navigation" role="group" aria-label="Validated inputs" hidden>
+                        <span id="input-restriction">Validated inputs accept values only.</span>
+                        <span id="input-navigation-help" class="visually-hidden"></span>
+                        <span id="input-count"></span>
+                        <button id="previous-input" type="button" aria-label="Previous input" title="Previous input (Shift + Tab)">
+                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg>
+                            Previous
+                        </button>
+                        <button id="next-input" type="button" aria-label="Next input" title="Next input (Tab)">
+                            Next
+                            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+                        </button>
+                    </div>
+                    <span id="cell-state"></span>
+                    <span class="workbook-tool-help" id="workbook-tool-help" role="status" hidden></span>
+                    <span class="calculation-status" id="formula-result-status" role="status"></span>
+                    <span class="calculation-status" id="sheet-calculation-status" role="status"></span>
+                    <p class="visually-hidden" id="range-help">Grid range A1:DX10000.</p>
+                    <output id="summary" aria-label="Selection summary" title="Sum and average use visible numbers."></output>
+                </div>
+                <select id="zoom" data-editor-command aria-label="Worksheet zoom" title="Worksheet zoom">
                     <option value="70">70%</option>
                     <option value="80">80%</option>
                     <option value="90">90%</option>
@@ -870,32 +980,7 @@
                     <option value="190">190%</option>
                     <option value="200">200%</option>
                 </select>
-            </div>
-            <div class="status-bar">
-                <button type="button" id="filter-clear" aria-label="Clear filter view" title="Clear filter view" hidden>
-                    <span></span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg>
-                </button>
-                <span id="extend-help" role="status" hidden>Select the last cell in the range.</span>
-                <div class="input-navigation" id="input-navigation" role="group" aria-label="Validated inputs" hidden>
-                    <span id="input-restriction">Validated inputs accept values only.</span>
-                    <span id="input-navigation-help" class="visually-hidden"></span>
-                    <span id="input-count"></span>
-                    <button id="previous-input" type="button" aria-label="Previous input" title="Previous input (Shift + Tab)">
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg>
-                        Previous
-                    </button>
-                    <button id="next-input" type="button" aria-label="Next input" title="Next input (Tab)">
-                        Next
-                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
-                    </button>
-                </div>
-                <span id="cell-state"></span>
-                <span class="workbook-tool-help" id="workbook-tool-help" role="status" hidden></span>
-                <span class="calculation-status" id="formula-result-status" role="status"></span>
-                <span class="calculation-status" id="sheet-calculation-status" role="status"></span>
-                <p class="visually-hidden" id="range-help">Grid range A1:DX10000.</p>
-                <output id="summary" aria-label="Selection summary" title="Sum and average use visible numbers."></output>
-            </div>
+            </footer>
         </section>
         <aside id="worksheet-help" popover aria-label="Worksheet help">
             <h2>Worksheet help</h2>
@@ -908,13 +993,15 @@
                     <li>Extend with <kbd>Shift</kbd> and an arrow key, or choose Extend range selection in View and click the last cell. On touchscreens, tap Range and the last cell. The grid covers A1:DX10000. Enter a range such as <code>B2:D8</code> in the name box to select it.</li>
                     <li>Open cell actions with right-click or <kbd>Shift+F10</kbd>. Select a row or column header for its commands.</li>
                     <li>Use the plus button to add a worksheet. Open Worksheet actions or right-click a tab to rename or delete it. Double-click a tab to rename it.</li>
-                    <li>Choose View to show or hide gridlines, or freeze the rows above and columns to the left of the active cell. For example, select B2 to freeze row 1 and column A.</li>
-                    <li>Select a header row and its data, then choose View to add or replace the worksheet's saved filter arrows. You can also remove them in View.</li>
-                    <li>Click a filter arrow, press <kbd>Alt</kbd> + <kbd>↓</kbd> on a header, or choose Filter view beside Sort. Choose a personal view to hide rows just for you, or save the filter in the workbook. Clear saved filters in View to keep the arrows and show all matching rows again.</li>
+                    <li>View lets you show or hide headings and the formula bar in this window. Gridline visibility is saved in the workbook.</li>
+                    <li>In View, choose Freeze panes to keep the rows above and columns to the left of the active cell visible. Select B2 to freeze row 1 and column A.</li>
+                    <li>Choose Fit next to the zoom slider to fit a selected range. With one cell selected, Fit uses the worksheet's used range.</li>
+                    <li>Select a header row and its data, then choose Data to add or replace the worksheet's saved filter arrows. You can also remove them in Data.</li>
+                    <li>Click a filter arrow, press <kbd>Alt</kbd> + <kbd>↓</kbd> on a header, or choose Filter in Data. Choose a personal view to hide rows just for you, or save the filter in the workbook. Clear saved filters in Data to keep the arrows and show all matching rows again.</li>
                     <li>Use <kbd>Ctrl+P</kbd> or <kbd>Cmd+P</kbd> to preview and print the worksheet or selection.</li>
                     <li>Use the arrow beside the name box to create, edit or visit a named range. Type a workbook name or a name on this sheet into the box. Use Sheet1!Budget for a name on another sheet. Select the exact range to remove its name.</li>
-                    <li>Open Validation and choose Dropdown to enter one option per line. Select one cell in a dropdown to edit or remove the list for its entire range.</li>
-                    <li>Open Validation and choose Data validation to limit entries to numbers or a list. Select one cell in an existing rule to change or remove the rule for its entire range.</li>
+                    <li>In Data, choose Dropdown to enter one option per line. Select one cell in a dropdown to edit or remove the list for its entire range.</li>
+                    <li>In Data, choose Data validation to limit entries to numbers or a list. Select one cell in an existing rule to change or remove the rule for its entire range.</li>
                     <li>Press <kbd>Alt+F10</kbd> to reach the toolbar.</li>
                 </ul>
             </section>
@@ -923,13 +1010,15 @@
                 <ul>
                     <li>Type, double-click or press <kbd>F2</kbd> to edit. Press <kbd>Enter</kbd> on a worksheet link to follow it.</li>
                     <li>Press <kbd id="hyperlink-shortcut">Ctrl+K</kbd> on a cell with content to link to a web address or a place in this workbook. Right-click a worksheet link to manage it without following it.</li>
-                    <li>Press <kbd>Shift+F2</kbd> to add or read a cell note. Save with <kbd>Ctrl+Enter</kbd> or <kbd>⌘+Enter</kbd>. Press <kbd>Esc</kbd> to cancel.</li>
+                    <li>Click a cell's red triangle to read its note, or press <kbd>Shift+F2</kbd> to add or read a note. Save with <kbd>Ctrl+Enter</kbd> or <kbd>⌘+Enter</kbd>. Press <kbd>Esc</kbd> to cancel.</li>
                     <li>Use <kbd>Ctrl</kbd> or <kbd>Cmd</kbd> with <kbd>F</kbd> to find, <kbd>B</kbd> to bold, <kbd>I</kbd> to italicize or <kbd>U</kbd> to underline. Use <kbd>Ctrl+H</kbd> to replace text in editable values.</li>
                     <li>Drag the fill handle to repeat cells. Select a range and use <kbd>Ctrl+D</kbd> to fill down or <kbd>Ctrl+R</kbd> to fill right. Relative references adjust with fill and paste.</li>
-                    <li>Choose a font, size or horizontal alignment on the toolbar. Clear a font field to restore its default. Open Format for strikethrough and vertical alignment.</li>
-                    <li>Choose No fill from the fill color palette or Format to remove a cell's background color. White is a solid fill.</li>
-                    <li>Choose a currency on the toolbar. Open Format to change decimal places or toggle the thousands separator.</li>
+                    <li>Choose Home to change fonts, text style or alignment. Clear a font field to restore its default. Open Format for automatic alignment and indent settings.</li>
+                    <li>The Fill color button applies the color shown under it. Choose No fill from the palette or Format to remove a cell's background color. White is a solid fill.</li>
+                    <li>Use Number on Home to choose a currency, change decimal places or toggle the thousands separator.</li>
                     <li>Open Paste for fill and paste options. Paste values uses the results available when you copied the cells. Paste formatting keeps destination values and formulas. Transpose swaps rows and columns, including formatting. Paste text reads the system clipboard.</li>
+                    <li>Choose Insert &gt; Table or press <kbd>Ctrl+T</kbd> if your browser allows it. Check any duplicate header changes before pressing <kbd>Enter</kbd>. Select a cell in a table to show the Table tab.</li>
+                    <li>Select an editable chart and press <kbd>F2</kbd> or choose Edit chart in the Chart tab.</li>
                     <li>Drag a heading divider to resize. Use Undo to reverse a resize or row insertion.</li>
                     <li>Sort moves values and keeps formatting in place. Check the sort range includes related columns.</li>
                 </ul>

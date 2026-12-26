@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [html, ...scripts] = await Promise.all(['Slides.html', 'editor-session.js', 'editor-toolbar.js',
     'editor-commands.js', 'editor-menu.js', 'editor-colors.js', 'slides.js']
@@ -21,7 +21,7 @@ function filled(text, format = {}, box = {}) {
 
 async function editor(t, ...replies) {
     const { window } = new JSDOM(html, { url: 'https://cellbridge.test/slides', runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     window.TextEncoder = TextEncoder;
     window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: false });
@@ -73,7 +73,7 @@ test('typing on an empty shape creates native multiline text once and keeps edit
     assert.equal(get('#add-shape-text').hidden, false);
     assert.equal(key(object(), 'Q', { shiftKey: true }), false);
     assert.equal(field().value, 'Q');
-    assert.equal(document.activeElement, field());
+    assertSameNode(document.activeElement, field());
     assert.ok(object().classList.contains('movable'));
     input('Q3\nRevenue');
     assert.equal(get('#thumbnails .shape-text p').textContent, 'Q3\nRevenue');
@@ -86,8 +86,8 @@ test('typing on an empty shape creates native multiline text once and keeps edit
     field().setSelectionRange(3, 5);
     pending.resolve(filled('Q3\nRevenue'));
     await setImmediate();
-    assert.equal(field(), original);
-    assert.equal(document.activeElement, field());
+    assertSameNode(field(), original);
+    assertSameNode(document.activeElement, field());
     assert.deepEqual([field().selectionStart, field().selectionEnd], [3, 5]);
     assert.equal(get('#add-shape-text').hidden, true);
     assert.equal(get('#canvas .shape-text').style.justifyContent, 'safe center');
@@ -100,7 +100,7 @@ test('typing on an empty shape creates native multiline text once and keeps edit
 test('double-click starts inline editing and creation can be undone and redone', async t => {
     const { object, field, get, document, input, requests } = await editor(t, empty, filled('Sales'), empty, filled('Sales'));
     object().dispatchEvent(new document.defaultView.MouseEvent('dblclick', { bubbles: true }));
-    assert.equal(document.activeElement, field());
+    assertSameNode(document.activeElement, field());
     assert.equal(get('#save').disabled, true);
     input('Sales');
     get('#save').click();
@@ -109,7 +109,7 @@ test('double-click starts inline editing and creation can be undone and redone',
     get('#undo').click();
     await setImmediate();
     assert.equal(requests[1].restore, 'h1');
-    assert.equal(field(), null);
+    assertNoNode(field());
     assert.equal(get('#add-shape-text').disabled, false);
     get('#redo').click();
     await setImmediate();
@@ -122,7 +122,7 @@ test('no text creation or box controls without explicit permission', async t => 
     object().click();
     key(object(), 'a');
     key(object(), 'Enter');
-    assert.equal(field(), null);
+    assertNoNode(field());
     assert.equal(get('#add-shape-text').hidden, true);
     assert.equal(get('#text-tools-button').disabled, true);
     assert.deepEqual(requests, []);
@@ -139,9 +139,9 @@ test('the command palette starts inline shape text and offers paragraph layout c
         key(search, 'Enter');
     }
     command('Add text');
-    assert.equal(document.activeElement, field());
+    assertSameNode(document.activeElement, field());
     command('Character spacing');
-    assert.equal(document.activeElement, get('#character-spacing'));
+    assertSameNode(document.activeElement, get('#character-spacing'));
     key(document.activeElement, 'Escape');
     assert.equal(get('#text-tools').hidden, true);
 });
@@ -157,7 +157,7 @@ test('text layout edits direct insets, anchor and wrap separately and preserves 
     assert.deepEqual(['left', 'top', 'right', 'bottom'].map(key => get('#text-inset-' + key).value), ['6', '4', '5', '2']);
     change('#text-inset-left', '10.5');
     await setImmediate();
-    assert.equal(document.activeElement, field());
+    assertSameNode(document.activeElement, field());
     assert.deepEqual([field().selectionStart, field().selectionEnd, field().selectionDirection], [1, 4, 'backward']);
     assert.equal(get('#canvas .shape-text').style.inset, '5cqw 7cqw 3cqw 13.5cqw');
     tools();
@@ -241,7 +241,7 @@ test('a grouped shape with fixed geometry permits text edits and queues formatti
     key(object(), 'Enter');
     input('Growth');
     get('#bold').click();
-    assert.equal(get('.object-handle'), null);
+    assertNoNode(get('.object-handle'));
     get('#save').click();
     await setImmediate();
     assert.deepEqual(requests[0].edit, { kind: 'shapeText', slide: 0, shape: 8, text: 'Growth' });

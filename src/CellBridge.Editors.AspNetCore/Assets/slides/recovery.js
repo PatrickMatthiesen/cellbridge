@@ -87,16 +87,16 @@ export function recoveryReport() {
             latest.push('Original picture\n' + draft.original);
         }
     }
-    const draft = recoveryDialogDraft();
-    if (draft) {
-        local.push('Current dialog draft\n' + draft.local);
+    for (const [kind, draft] of [['chart', recoveryChartDraft()], ['dialog', recoveryDialogDraft()]]) {
+        if (!draft) continue;
+        local.push(`Current ${kind} draft\n` + draft.local);
         original.push(draft.original);
-        latest.push('Original state for the dialog draft\n' + draft.original);
+        latest.push(`Original state for the ${kind} draft\n` + draft.original);
     }
     return { local: local.join('\n\n'), comparison: (useLatest ? latest : original).join('\n\n'), latest: useLatest };
 }
 
-function recoveryDialogDraft() {
+function recoveryChartDraft() {
     if (drafts.chart?.address.edit === 'chartSeries') {
         const { series, shape } = drafts.chart.address;
         const changes = seriesChanges();
@@ -112,6 +112,9 @@ function recoveryDialogDraft() {
         return recoveryCommand({ kind: 'chartPoint', slide: drafts.chartView.number, shape,
             chartPoint: { series, point, expected, value } }, drafts.chartView.slide);
     }
+}
+
+function recoveryDialogDraft() {
     if (drafts.authoring?.dialog.open && changedDialogFields(drafts.authoring.submitted ?? drafts.authoring.initial)) {
         const { dialog, getEdit, slide, number, initial } = drafts.authoring;
         const edit = getEdit();
@@ -189,6 +192,17 @@ export function recoveryCommand(edit, slide) {
             details.push(key + ': ' + value);
             original.push(key + ': ' + (initial[key] || 'custom'));
         }
+    } else if (edit.kind === 'lineEndpoint') {
+        const { end, x, y } = edit.lineEndpoint;
+        details.push(`Proposed ${end}: ${positionText(x, y)}`);
+    } else if (edit.kind === 'insertShape' && edit.type?.startsWith('line') && edit.x != null) {
+        const { type, x, y, width, height, lineFlip } = edit;
+        const flipX = lineFlip === 'horizontal' || lineFlip === 'both';
+        const flipY = lineFlip === 'vertical' || lineFlip === 'both';
+        details.push('type: ' + type, 'Origin: ' + positionText(x, y),
+            'Proposed start: ' + positionText(x + (flipX ? width : 0), y + (flipY ? height : 0)),
+            'Proposed end: ' + positionText(x + (flipX ? 0 : width), y + (flipY ? 0 : height)));
+        if (lineFlip) details.push('lineFlip: ' + lineFlip);
     } else if (edit.kind === 'moveObjects') {
         for (const { shape: id, x, y } of edit.positions) {
             const index = slide?.shapes.findIndex(shape => shape.id === id) ?? -1;

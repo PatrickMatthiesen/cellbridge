@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'editor-toolbar.js', 'editor-commands.js', 'workbook-client.js',
@@ -18,7 +18,7 @@ async function openWorkbook(t, initial, ...responses) {
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', url), {
         url: 'https://cellbridge.test/workbook/' + id, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, Event, KeyboardEvent } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -61,7 +61,7 @@ async function openWorkbook(t, initial, ...responses) {
             key('Enter', {}, box);
         },
         openDropdown() {
-            element('validation-tools-button').click();
+            element('editor-tab-data').click();
             element('dropdown').click();
             assert.ok(dialog.open);
         },
@@ -98,7 +98,7 @@ function searchWorkbookTools(workbook, query) {
     const { document, element } = workbook;
     workbook.key('q', { altKey: true });
     const search = document.querySelector('.editor-command-input');
-    assert.equal(document.activeElement, search);
+    assertSameNode(document.activeElement, search);
     workbook.input(search, query);
     assert.equal(element('editor-command-results').querySelectorAll('[role="option"]').length, 1);
     workbook.key('Enter', {}, search);
@@ -128,13 +128,23 @@ test('the first named range requires an explicit command and saves pending cell 
 
 test('named ranges use the selected rectangle, prevent replacement and remove only the chosen exact match', async t => {
     const names = { Budget: 'B2:C4', Forecast: 'B2:C4' };
-    const initial = rangeView(1, { Forecast: 'B2:C4' });
-    const workbook = await openWorkbook(t, initial, rangeView(2, names),
-        rangeView(3, initial.sheets[0].layout.namedRanges), rangeView(4, names));
-    const { element, document, requests } = workbook;
+    const remaining = { Forecast: 'B2:C4' };
+    function view(revision, names, result) {
+        const data = rangeView(revision, names);
+        const sheet = data.sheets[0];
+        sheet.layout.autoFilter = { startRow: 1, startColumn: 1, endRow: 4, endColumn: 2 };
+        sheet.cells.push(...['Red', 'Blue', 'Red'].map((value, row) => ({
+            ...cells(value)[0], address: 'B' + (row + 2)
+        })), { address: 'A2', value: result, formula: '=IFERROR(ROWS(Budget),0)', rawType: 'formula',
+            resultType: 'number', calculated: true, readOnly: false });
+        return data;
+    }
+    const workbook = await openWorkbook(t, view(1, remaining, '0'), view(2, names, '3'),
+        view(3, remaining, '0'), view(4, names, '3'), view(5, remaining, '0'), view(6, names, '3'));
+    const { element, document, requests, grid } = workbook;
     workbook.select('C4:B2');
     searchWorkbookTools(workbook, 'named ranges');
-    assert.equal(document.activeElement, element('range-name'));
+    assertSameNode(document.activeElement, element('range-name'));
     for (const invalid of ['regional_sales', 'FORECAST', 'A1', 'XFD1048576', 'R1C', 'True', '2days', 'A B', 'A'.repeat(256)]) {
         workbook.input(element('range-name'), invalid);
         assert.equal(element('range-name').getAttribute('aria-invalid'), 'true', invalid);
@@ -148,12 +158,14 @@ test('named ranges use the selected rectangle, prevent replacement and remove on
     assert.equal(element('structure-apply').disabled, true);
     assert.match(element('structure-review').textContent, /B2:C4/);
     workbook.select('B2:C4');
+    const cell = element('cell-A1');
     workbook.submit();
     await setImmediate();
+    assertSameNode(element('cell-A1'), cell);
     assert.deepEqual(requests[1].body.edit, { kind: 'defineName', sheet: sheetName, range: 'B2:C4', name: 'Budget' });
     workbook.select('B3');
     element('named-ranges').click();
-    assert.equal(document.querySelector('[data-remove-name]'), null);
+    assertNoNode(document.querySelector('[data-remove-name]'));
     element('structure-cancel').click();
     workbook.select('budget');
     assert.equal(element('address').value, 'B2:C4');
@@ -161,9 +173,26 @@ test('named ranges use the selected rectangle, prevent replacement and remove on
     document.querySelector('[data-remove-name="Budget"]').click();
     await setImmediate();
     assert.deepEqual(requests[2].body.edit, { kind: 'removeName', sheet: sheetName, range: 'B2:C4', name: 'Budget' });
+    element('cell-B1').querySelector('.filter-arrow').click();
+    workbook.input(element('filter-search'), 'Red');
+    element('filter-apply').click();
+    workbook.select('B4');
+    const filteredCell = element('cell-A1');
+    const formula = element('cell-A2');
+    assert.equal(formula.textContent, '0');
+    Object.assign(grid, { scrollLeft: 20, scrollTop: 24 });
+    element('undo').click();
+    element('redo').click();
     element('undo').click();
     await setImmediate();
     assert.deepEqual(requests[3].body, { version: 'v3', history: 'h3', restore: 'h3' });
+    assert.deepEqual(requests[5].body, { version: 'v5', history: 'h5', restore: 'h5' });
+    assertSameNode(element('cell-A1'), filteredCell);
+    assertSameNode(element('cell-A2'), formula);
+    assert.equal(formula.textContent, '3');
+    assertNoNode(element('cell-B3'));
+    assert.deepEqual([grid.scrollLeft, grid.scrollTop, element('address').value], [20, 24, 'B2:C4']);
+    assert.equal(grid.getAttribute('aria-activedescendant'), 'cell-B2');
     workbook.select('A1');
     workbook.select('budget');
     assert.equal(element('address').value, 'B2:C4');
@@ -197,10 +226,10 @@ test('read-only workbooks can navigate names by keyboard and across tabs without
     workbook.key('ArrowDown', { altKey: true }, element('address'));
     assert.equal(element('range-name').disabled, true);
     assert.equal(element('structure-apply').hidden, true);
-    assert.equal(document.querySelector('[data-remove-name]'), null);
+    assertNoNode(document.querySelector('[data-remove-name]'));
     const go = [...element('named-range-list').querySelectorAll('button')].find(button => button.textContent.includes('Regional_Sales'));
     go.click();
-    assert.equal(document.activeElement, grid);
+    assertSameNode(document.activeElement, grid);
     assert.equal(element('sheet-picker').value, 'Another sheet');
     assert.equal(element('address').value, 'E3:F6');
     workbook.select(' HOME ');
@@ -236,7 +265,7 @@ test('worksheet names navigate independently in the name box, list and command s
     workbook.select('Budget');
     assert.equal(element('address').value, 'E1:E3');
     element('named-ranges').click();
-    assert.equal(document.querySelector('[data-edit-name]'), null);
+    assertNoNode(document.querySelector('[data-edit-name]'));
     assert.equal(element('range-scope').disabled, true);
     const rows = element('named-range-list').querySelectorAll('[data-name-scope="sheet"]');
     assert.equal(rows.length, 4);
@@ -256,20 +285,32 @@ test('worksheet names navigate independently in the name box, list and command s
     assert.equal(workbook.requests.length, 1);
 });
 
-test('validation only offers workbook names and names from the sheet being validated', async t => {
+test('validation limits names and pauses sheet navigation in search and the footer', async t => {
     const workbook = await openWorkbook(t, scopedView(1, { LocalSales: 'D1:D3' }, { LocalRates: 'F1:F2' }));
     const { element } = workbook;
     function sources() {
-        element('validation-tools-button').click();
+        element('editor-tab-data').click();
         element('data-validation').click();
         workbook.input(element('validation-type'), 'list');
+        assert.ok(element('sheet-picker').disabled);
+        assert.ok([...element('sheets').children].every(tab => tab.disabled));
+        assert.match(element('sheet-picker').title, /Finish editing in the side pane/);
         const options = [...element('validation-source').options].map(option => option.value);
-        element('structure-cancel').click();
+        const search = workbook.document.querySelector('.editor-command-input');
+        workbook.key('q', { altKey: true }, element('validation-type'));
+        workbook.input(search, options.includes('LocalSales') ? 'LocalRates' : 'LocalSales');
+        const other = element('editor-command-results').querySelector('[role="option"]');
+        assert.equal(other.getAttribute('aria-disabled'), 'true');
+        assert.match(other.textContent, /Finish editing in the side pane/);
+        workbook.key('Escape', {}, search);
+        element('inspector-cancel').click();
         return options;
     }
     assert.deepEqual(sources(), ['', 'Regions', 'LocalSales']);
     await Promise.resolve();
-    assert.equal(element('validation-tools').hidden, true);
+    assert.equal(element('worksheet-inspector').hidden, true);
+    assert.equal(element('sheet-picker').disabled, false);
+    assert.ok([...element('sheets').children].every(tab => !tab.disabled));
     workbook.select('Regional_Sales');
     assert.deepEqual(sources(), ['', 'Regions', 'LocalRates']);
 });
@@ -326,7 +367,7 @@ test('editing a name on another worksheet preserves scope and retries a rejected
     assert.equal(element('address').value, 'E1:E3');
     const name = element('range-name');
     const range = element('range-address');
-    assert.equal(document.activeElement, name);
+    assertSameNode(document.activeElement, name);
     assert.equal(name.value.slice(name.selectionStart, name.selectionEnd), 'Budget');
     assert.equal(element('range-scope').disabled, true);
     assert.equal(element('range-scope').value, 'sheet');
@@ -422,7 +463,7 @@ test('dropdown authoring keeps literal options and edits or removes the whole ru
     const { document, requests, element } = workbook;
     workbook.select('B2:C4');
     searchWorkbookTools(workbook, 'dropdown');
-    assert.equal(document.activeElement, element('dropdown-options'));
+    assertSameNode(document.activeElement, element('dropdown-options'));
     assert.equal(element('remove-dropdown').hidden, true);
     for (const invalid of ['One,Two', 'One\n\nTwo', 'One\n ', 'One\n', 'One\tTwo', 'A'.repeat(253) + '\n"']) {
         workbook.input(element('dropdown-options'), invalid);

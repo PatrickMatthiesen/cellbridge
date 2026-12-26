@@ -10,6 +10,38 @@ public sealed class SharedDocumentAccessRecheckTests
     private const DocumentAccess ReadWrite = DocumentAccess.Read | DocumentAccess.Write;
 
     [Fact]
+    public async Task BrowserPresenceReadsOneHeadForTheSenderAndPeersAndObservesRevocationOnTheNextRead()
+    {
+        var (storage, repository) = CountingStorage();
+        var service = new CellBridgeDocumentService(storage);
+        var created = Assert.IsType<DocumentHead>(await service.CreateAsync("/presence-read.docx", [], Owner));
+        Assert.Equal(DocumentSharingUpdateStatus.Applied, await service.SetRecipientGrantAsync(created.ResourceId,
+            created.LifecycleGeneration, created.AuthorityGeneration, Owner, Peer.Identity, ReadWrite));
+        var fencedPeer = Peer with
+        {
+            AccessLimit = new(created.ResourceId, DocumentAccess.Read) { LifecycleGeneration = created.LifecycleGeneration },
+        };
+
+        var before = repository.MetadataReads;
+        var (head, access) = await service.ReadBrowserPresenceAsync(created.ResourceId, fencedPeer, default);
+        Assert.NotNull(access);
+        Assert.Equal(DocumentAccess.Read, access(fencedPeer));
+        Assert.Equal(ReadWrite, access(Owner));
+        Assert.Equal(before + 1, repository.MetadataReads);
+
+        Assert.Equal(DocumentSharingUpdateStatus.Applied, await service.SetRecipientGrantAsync(head.ResourceId,
+            head.LifecycleGeneration, head.AuthorityGeneration, Owner, Peer.Identity, DocumentAccess.None));
+        before = repository.MetadataReads;
+        var (_, afterRevoke) = await service.ReadBrowserPresenceAsync(created.ResourceId, Owner, default);
+        Assert.NotNull(afterRevoke);
+        Assert.Equal(DocumentAccess.None, afterRevoke(fencedPeer));
+        Assert.Equal(before + 1, repository.MetadataReads);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            service.ReadBrowserPresenceAsync(created.ResourceId, fencedPeer, default).AsTask());
+        Assert.Equal(before + 2, repository.MetadataReads);
+    }
+
+    [Fact]
     public async Task RecheckReadsOnceForMultipleActorsAndReselectsGrantsOnTheNextOperation()
     {
         var (storage, repository) = CountingStorage();
@@ -63,6 +95,10 @@ public sealed class SharedDocumentAccessRecheckTests
         var before = repository.MetadataReads;
         Assert.Null(await service.PrepareSharedAccessRecheckAsync(observed, default));
         Assert.Equal(before, repository.MetadataReads);
+
+        var (_, snapshotAccess) = await service.ReadBrowserPresenceAsync(observed.ResourceId, Owner, default);
+        Assert.Null(snapshotAccess);
+        Assert.Equal(before + 2, repository.MetadataReads);
     }
 
     private static (StorageProvider Storage, CountingRepository Repository) CountingStorage()

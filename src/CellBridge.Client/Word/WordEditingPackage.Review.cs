@@ -41,10 +41,11 @@ internal static partial class WordEditingPackage
         {
             if (reuse?.Matches(_documentPath, _blocks.Length) != true)
                 reuse = null;
+            var useBasicStyles = EnsureStylePreviews();
             var blocks = new WordBlockLayout[_blocks.Length];
             var view = new WordEditingView(Project(layouts: blocks, reuse: reuse),
-                ReadRevisions(MaxRuns, MaxText, "The document exceeds the browser's revision limit."),
-                ReadComments(), _locked, _trackChanges, new WordLayout(ReadPageLayout(), blocks, ReadStyles()),
+                ReadRevisions(MaxRuns, MaxText, "The document exceeds the browser's revision limit."), ReadComments(), _locked, _trackChanges,
+                new WordLayout(ReadPageLayout(), blocks, useBasicStyles ? [] : ReadStyles(), useBasicStyles),
                 TryGetEditablePageSetup(out _));
             if (appendStructure is not null)
                 AppendDocumentStructure(appendStructure);

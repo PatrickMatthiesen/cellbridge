@@ -23,32 +23,20 @@ public sealed partial class CellBridgeDocumentService
             kind == DocumentPartitionKind.Metadata && CellSubRequestDataValidation.TryGetBoolean(attributes, "Coalesce", out var coalesce) && coalesce)
             return Wrap(Failure(operation.RequestId, CellErrorCode.RequestNotSupported, "Only file and application metadata uploads are supported."), initial);
         // The caller retains its request buffers. Own them before computing the retry identity.
-        var owned = new DataElementPackage();
-        foreach (var element in package.DataElements)
-            owned.DataElements.Add(new(element.DataElementType,
-                new(element.DataElementExtendedGuid.Value, element.DataElementExtendedGuid.Guid),
-                new(element.SerialNumber.Guid, element.SerialNumber.Value)) { Data = element.Data?.ToArray() });
+        IndexedPartitionSavePreparer.OwnedRequest owned;
+        var requestId = operation.RequestId;
         SaveOperationIdentity identity;
         string digest;
         ImmutableArray<IndexedMappingKey> keys;
         SaveGraphReadRequest graphRequest;
         try
         {
-            (identity, digest) = IndexedPartitionSavePreparer.Identify(initial.LifecycleGeneration, (int)kind, operation, owned);
-            var proposed = owned.DataElements.FirstOrDefault(element => element.DataElementExtendedGuid.Equals(put.StorageIndex));
-            var scope = new IndexedGraphScope(id, initial.LifecycleGeneration, (int)kind);
-            keys = proposed is null ? [] : IndexedDocumentGraph.ReadMetadata(scope, proposed).Mappings.Select(mapping => mapping.Key).Distinct().ToImmutableArray();
-            if (kind == DocumentPartitionKind.FileContents && proposed is not null)
-                keys = keys.Add(new(IndexedMappingKind.Manifest)).Distinct().ToImmutableArray();
-            graphRequest = new(
-                owned.DataElements.Select(element => IndexedDocumentGraph.Capture(element.DataElementExtendedGuid)).Distinct().ToImmutableArray(),
-                proposed?.Data is { } indexBytes
-                    ? StorageIndexMappingSerials.Read(indexBytes).Select(serial => new SerialId(serial.Guid, serial.Value))
-                        .Where(serial => serial.Guid != Guid.Empty || serial.Value != 0).Distinct().ToImmutableArray()
-                    : []);
+            owned = new(new(id, initial.LifecycleGeneration, (int)kind), requestId, put, package);
+            (identity, digest) = owned.Identity;
+            (keys, graphRequest) = owned.ReadGraphRequest();
         }
         catch (Exception error) when (error is InvalidDataException or ArgumentException or OverflowException)
-        { return Wrap(Failure(operation.RequestId, CellErrorCode.InvalidObject, error.Message), initial); }
+        { return Wrap(Failure(requestId, CellErrorCode.InvalidObject, error.Message), initial); }
 
         CoordinationState? originalCoordination = null;
         for (var attempt = 0; attempt < 4; attempt++)
@@ -61,14 +49,11 @@ public sealed partial class CellBridgeDocumentService
             actor = await AuthorizeActorAsync(actor, head, DocumentAccess.Write, cancellationToken);
             if (!Access(actor, head).HasFlag(DocumentAccess.Write)) return Wrap(CellBridgeAuthorization.Denied(operation), head);
             if (head.LifecycleGeneration != initial.LifecycleGeneration)
-                return Wrap(Failure(operation.RequestId, CellErrorCode.CoherencyFailure, "The document lifecycle changed."), head);
-            if (expectedPackage is not null && (expectedPackage.ResourceId != head.ResourceId ||
-                expectedPackage.LifecycleGeneration != head.LifecycleGeneration ||
-                expectedPackage.RevisionNumber != head.LatestRevisionNumber ||
-                expectedPackage.Root.StorageIndex != head.Package.Root.StorageIndex))
-                return Wrap(Failure(operation.RequestId, CellErrorCode.CoherencyFailure, "The selected file version changed."), head);
+                return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The document lifecycle changed."), head);
+            if (expectedPackage is not null && !MatchesPackageRevision(expectedPackage, head))
+                return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The selected file version changed."), head);
             if (preparation.Receipt is not null)
-                return await RepeatSaveAsync(id, identity, digest, operation.RequestId, actor, canAppend, cancellationToken);
+                return await RepeatSaveAsync(id, identity, digest, requestId, actor, canAppend, cancellationToken);
             if (!MatchesEtag(attributes, head)) return new(new(), head, "CellRequestFail");
             // Retry may move a graph root, but it cannot replace the lease authority
             // observed when this binary operation was admitted.
@@ -98,9 +83,8 @@ public sealed partial class CellBridgeDocumentService
             IndexedPreparedSave prepared;
             try
             {
-                prepared = await IndexedPartitionSavePreparer.PrepareAsync(preparation, operation, owned, admission,
-                    attributes, provider.Documents, stagingContent,
-                    provider.Limits, cancellationToken, canAppend: canAppend);
+                prepared = await owned.PrepareAsync(preparation, admission, attributes, provider.Documents,
+                    stagingContent, provider.Limits, cancellationToken, canAppend);
             }
             catch (StagingAdmissionChangedException) { continue; }
             if (prepared.ErrorCode is { } preparationError) return new(prepared.Response, head, preparationError);
@@ -115,25 +99,25 @@ public sealed partial class CellBridgeDocumentService
                 },
             };
             if (!canAppend(prepared.Response.DataElementPackage))
-                return Wrap(Failure(operation.RequestId, CellErrorCode.RequestNotSupported, "The save response exceeds the combined response budget."), head);
+                return Wrap(Failure(requestId, CellErrorCode.RequestNotSupported, "The save response exceeds the combined response budget."), head);
             PublicationResult result;
             try { result = await stagingContent.PublishAsync(publication, cancellationToken); }
             catch (Exception error) when (error is StorageUnavailableException || error is OperationCanceledException && cancellationToken.IsCancellationRequested)
             {
                 var receipt = await provider.Documents.ReadReceiptAsync(id, identity, CancellationToken.None);
                 if (receipt?.Receipt is null) throw;
-                var recovered = await RepeatSaveAsync(id, identity, digest, operation.RequestId, actor, canAppend, CancellationToken.None);
+                var recovered = await RepeatSaveAsync(id, identity, digest, requestId, actor, canAppend, CancellationToken.None);
                 if (!recovered.HasAcceptedSave) throw;
                 return recovered with { IsCancelled = error is OperationCanceledException };
             }
             if (result.Status == PublicationStatus.Reprepare) continue;
             if (result.Status == PublicationStatus.Replay)
-                return await RepeatSaveAsync(id, identity, digest, operation.RequestId, actor, canAppend, cancellationToken);
+                return await RepeatSaveAsync(id, identity, digest, requestId, actor, canAppend, cancellationToken);
             if (result.Status == PublicationStatus.ProtocolError)
             {
                 if (result.ErrorCode is "AccessDenied" or "FileUnauthorizedAccess") return Wrap(CellBridgeAuthorization.Denied(operation), result.Current);
                 if (result.ErrorCode == "CoherencyFailure")
-                    return Wrap(Failure(operation.RequestId, CellErrorCode.CoherencyFailure, result.ErrorMessage ?? "An affected mapping changed."), result.Current);
+                    return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, result.ErrorMessage ?? "An affected mapping changed."), result.Current);
                 return new(new(), result.Current, result.ErrorCode ?? "CellRequestFail");
             }
             return new(prepared.Response, result.Current)
@@ -143,7 +127,7 @@ public sealed partial class CellBridgeDocumentService
                         { LifecycleGeneration = result.Current.LifecycleGeneration }] : [],
             };
         }
-        return Wrap(Failure(operation.RequestId, CellErrorCode.CoherencyFailure, "The document changed while preparing the save."),
+        return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The document changed while preparing the save."),
             await CurrentAsync(id, cancellationToken));
 
         async ValueTask<CellExecution> LostLeaseAsync(DocumentHead current)
@@ -151,7 +135,7 @@ public sealed partial class CellBridgeDocumentService
             // A concurrent copy of this exact operation may already have committed.
             var receipt = await provider.Documents.ReadReceiptAsync(id, identity, cancellationToken);
             return receipt?.Receipt is not null
-                ? await RepeatSaveAsync(id, identity, digest, operation.RequestId, actor, canAppend, cancellationToken)
+                ? await RepeatSaveAsync(id, identity, digest, requestId, actor, canAppend, cancellationToken)
                 : new(new(), current, "InvalidCoauthSession");
         }
     }

@@ -1,7 +1,8 @@
 import { bindFontPicker } from '../../editor-fonts.js';
 import { cellWritable, drafts, editing, writeBlocked } from '../access.js';
-import { byId, controls, linkDialog } from '../controls.js';
+import { byId, controls, linkDialog, setControlAttribute } from '../controls.js';
 import { activeMark, activeValue, changeParagraph, editableSelection, formatCommand, mixedValue } from '../document/commands.js';
+import { updateExport } from '../document/export.js';
 import { headingSizes, highlightColors, paragraphGeometry, sameSpacing, settingLocks, validSpacing } from '../document/format.js';
 import { schema } from '../document/schema.js';
 import { nativeFormattingTargetIsProtected, protectedFormattingTarget, protectedPreview } from '../document/selection.js';
@@ -9,12 +10,27 @@ import { protectedHeadings, updateCurrentHeading } from '../outline.js';
 import { updateHistoryButtons } from '../save/history.js';
 import { view } from '../session.js';
 import { updateAuthoringToolbar } from '../tables/selection.js';
+import { updateClipboard } from './clipboard.js';
 import { closeLink, currentLinkTarget } from './links.js';
 import { formatPainter, setFormatPainter } from './painter.js';
+import { updateParagraphFields } from './paragraph.js';
 import { toolbarPicker } from './picker.js';
 import { protectedStyleBlock, updateStyle } from './style-gallery.js';
 
 let nativeFormattingTargetProtected = false;
+const pointSizes = [...controls.size.options].map(option => Number(option.value)).filter(value => value > 0);
+
+function nextSize(grow) {
+    const current = parseFloat(controls.size.selectedOptions[0]?.textContent);
+    return grow ? pointSizes.find(size => size > current) : pointSizes.findLast(size => size < current);
+}
+
+export function stepFontSize(grow) {
+    const size = nextSize(grow);
+    if (size && !controls.size.disabled && !writeBlocked() && !view.composing) {
+        formatCommand({ size })(view.state, view.dispatch);
+    }
+}
 
 function updateSelect(select, value, inherited, unit = '') {
     const mixed = value === mixedValue || (value === null && inherited === mixedValue);
@@ -23,7 +39,7 @@ function updateSelect(select, value, inherited, unit = '') {
     const reset = select.options[0];
     const resetText = source === 'inherited' ? `${inherited}${unit}` : unit ? 'Use style size' : 'Use style font';
     if (reset.textContent !== resetText) reset.textContent = resetText;
-    select.dataset.source = source;
+    setControlAttribute(select, 'data-source', source);
     if (mixed) {
         select.selectedIndex = 1;
     } else {
@@ -40,8 +56,8 @@ function updateSelect(select, value, inherited, unit = '') {
     const description = mixed ? 'Mixed values' : source === 'inherited'
         ? `${inherited}${unit} inherited from the paragraph style`
         : `${value}${unit} applied directly. Choose "${resetText}" to reset.`;
-    select.title = `${label}: ${description}`;
-    select.setAttribute('aria-description', description);
+    setControlAttribute(select, 'title', `${label}: ${description}`);
+    setControlAttribute(select, 'aria-description', description);
 }
 
 function inheritedTypography(blocks, property) {
@@ -63,9 +79,9 @@ function updateHighlight(state) {
     const chosen = highlightPicker.setSelected(option => option.dataset.highlight === value);
     const name = value === mixedValue ? 'Mixed colors' : chosen?.getAttribute('aria-label') ??
         (value === 'none' ? 'No color' : value.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase());
-    controls.highlight.setAttribute('aria-description', name);
-    controls.highlight.title = `Text highlight color: ${name}`;
-    controls.highlight.dataset.value = value === mixedValue ? 'mixed' : value;
+    setControlAttribute(controls.highlight, 'aria-description', name);
+    setControlAttribute(controls.highlight, 'title', `Text highlight color: ${name}`);
+    setControlAttribute(controls.highlight, 'data-value', value === mixedValue ? 'mixed' : value);
     controls.highlight.style.setProperty('--highlight-color', highlightColors[value] ?? '');
 }
 
@@ -85,7 +101,7 @@ function updateSpacing(blocks) {
     let label = inherited ? inheritedSpacing(first) : '';
     const mixed = blocks.some(({ block }) => !sameSpacing(block.attrs, first) ||
         inherited && inheritedSpacing(block.attrs) !== label);
-    for (const option of byId('spacing-options').children) option.setAttribute('aria-disabled', String(locked));
+    for (const option of byId('spacing-options').children) setControlAttribute(option, 'aria-disabled', locked);
     const selected = spacingPicker.setSelected(option => !locked && !mixed && (inherited
         ? option.dataset.spacing === 'inherit' : Number(option.dataset.spacing) === first.lineSpacing));
     let description = label;
@@ -106,14 +122,14 @@ function updateSpacing(blocks) {
     }
     if (spacingValue.textContent !== label) spacingValue.textContent = label;
     controls.spacing.toggleAttribute('data-inherited', !locked && !mixed && inherited);
-    controls.spacing.setAttribute('aria-description', description);
-    controls.spacing.title = selected ? `Line spacing: ${description}` : description;
+    setControlAttribute(controls.spacing, 'aria-description', description);
+    setControlAttribute(controls.spacing, 'title', selected ? `Line spacing: ${description}` : description);
 }
 
 export function updateMarkButtons(state, enabled) {
     for (const button of controls.marks) {
         button.disabled = !enabled;
-        button.setAttribute('aria-pressed', enabled ? activeMark(state, schema.marks[button.dataset.mark]) : 'false');
+        setControlAttribute(button, 'aria-pressed', enabled ? activeMark(state, schema.marks[button.dataset.mark]) : false);
     }
 }
 
@@ -127,25 +143,28 @@ export function updateToolbar() {
     controls.painter.disabled = !layoutEnabled || Boolean(drafts.review || drafts.comment || drafts.object);
     if (formatPainter && (controls.painter.disabled || formatPainter.doc !== state.doc)) setFormatPainter(null);
     updateHistoryButtons();
+    updateClipboard();
+    updateExport();
     updateStyle(blocks, enabled, layoutEnabled);
     if (drafts.object?.rich) updateMarkButtons(drafts.object.rich.state, cellWritable(drafts.object));
     else updateMarkButtons(state, marksEnabled);
     for (const button of controls.scripts) {
         button.disabled = !layoutEnabled;
         const mark = schema.marks.verticalAlign.create({ value: button.id });
-        button.setAttribute('aria-pressed', marksEnabled ? activeMark(state, mark) : 'false');
+        setControlAttribute(button, 'aria-pressed', marksEnabled ? activeMark(state, mark) : false);
     }
     controls.link.disabled = !layoutEnabled || blocks.some(({ block }) => block.attrs.notes?.length);
     if (linkDialog.open && (controls.link.disabled || !currentLinkTarget(state))) closeLink(false);
     for (const button of controls.alignments) {
         button.disabled = !enabled;
-        button.setAttribute('aria-pressed', String(enabled && blocks.every(({ block }) => block.attrs.align === button.dataset.align)));
+        setControlAttribute(button, 'aria-pressed', enabled && blocks.every(({ block }) => block.attrs.align === button.dataset.align));
     }
     for (const control of [controls.font, controls.size, controls.color, controls.clear, controls.highlight]) {
         control.disabled = !marksEnabled;
     }
     byId('font-family-button').disabled = !marksEnabled || !window.CellBridgeMenu;
     controls.spacing.disabled = !layoutEnabled;
+    updateParagraphFields(blocks, layoutEnabled);
     const hasLockedIndent = blocks.some(({ block }) => block.attrs.settingLocks & settingLocks.leftTwips);
     controls.increaseIndent.disabled = controls.decreaseIndent.disabled = !layoutEnabled || hasLockedIndent;
     controls.pageBreak.disabled = !layoutEnabled || !state.selection.$from.parent.isTextblock ||
@@ -153,18 +172,21 @@ export function updateToolbar() {
     const direct = mark => focusedHeading ? null : activeValue(state, mark);
     updateSelect(controls.font, direct(schema.marks.font), inheritedTypography(blocks, 'font'));
     updateSelect(controls.size, direct(schema.marks.size), inheritedTypography(blocks, 'size'), ' pt');
+    controls.grow.disabled = !layoutEnabled || !nextSize(true);
+    controls.shrink.disabled = !layoutEnabled || !nextSize(false);
     const color = direct(schema.marks.color) ?? inheritedTypography(blocks, 'color');
     controls.color.value = color === mixedValue ? '#000000' : color;
     controls.color.parentElement.toggleAttribute('data-mixed', color === mixedValue);
-    controls.color.parentElement.title = color === mixedValue ? 'Mixed text colors' : `Text color: ${color}`;
+    setControlAttribute(controls.color.parentElement, 'title', color === mixedValue ? 'Mixed text colors' : `Text color: ${color}`);
     controls.color.parentElement.style.setProperty('--text-color', controls.color.value);
     updateHighlight(focusedHeading ? null : state);
     updateSpacing(blocks);
     for (const [list, button] of [['bullet', controls.bullet], ['ordered', controls.ordered]]) {
         button.disabled = !marksEnabled;
-        button.setAttribute('aria-pressed', String(marksEnabled && blocks.every(({ block }) => block.attrs.list === list)));
+        setControlAttribute(button, 'aria-pressed', marksEnabled && blocks.every(({ block }) => block.attrs.list === list));
     }
-    controls.findToggle.disabled = false;
+    controls.findToggle.disabled = controls.navigation.disabled = false;
+    controls.replaceToggle.disabled = !editing.canEdit || writeBlocked() || Boolean(drafts.object);
     updateAuthoringToolbar();
     updateCurrentHeading(state, focusedHeading);
 }

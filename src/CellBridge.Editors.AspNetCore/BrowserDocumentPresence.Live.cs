@@ -205,7 +205,7 @@ internal static partial class BrowserDocumentEndpoints
             {
                 deadline.CancelAfter(PresenceIoTimeout);
                 var token = deadline.Token;
-                var head = await documents.GetDocumentMetadataAsync(connection.Room.ResourceId, actor, token);
+                var (head, snapshotAccess) = await documents.ReadBrowserPresenceAsync(connection.Room.ResourceId, actor, token);
                 if (head.LifecycleGeneration != connection.Room.Generation || CheckFormat(head, format) is not null)
                     return;
 
@@ -215,7 +215,7 @@ internal static partial class BrowserDocumentEndpoints
                     presence.UpdatePosition(connection, position, version);
 
                 var collaborators = await ReadCollaboratorsAsync(documents, head, presence, connection.Room,
-                    connection.Tab.Subject, version, token);
+                    connection.Tab.Subject, version, snapshotAccess, token);
                 alone = collaborators.Length == 0;
                 if (authExpiry <= presence.UtcNow || !presence.IsAttached(connection)) return;
                 var snapshot = JsonSerializer.SerializeToUtf8Bytes(new { version, collaborators }, PresenceJson);

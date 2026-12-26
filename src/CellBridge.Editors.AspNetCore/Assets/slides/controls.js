@@ -2,24 +2,29 @@ import { outlineStyleLabel } from './dialogs.js';
 import {
     alignObjects, byId, changeLayoutButton, duplicateObjectButton,
     duplicateSlideButton, findButton, findText, layoutButton, lineStyleButton, linkButton, newSlideButton,
-    objectActions, objectSelectionCount, paintButtons, presentButton, slideActions, thumbnails,
+    objectActions, objectSelectionCount, paintButtons, presentButton, slideActions, thumbnails, workspace,
 } from './dom.js';
 import { paintDraftDirty } from './drafts.js';
 import { updateTextTools } from './formatting.js';
 import { canRenameSection, mayAuthor, slideActionAvailable } from './guards.js';
-import { future, history } from './history.js';
 import { canDraw } from './insert.js';
+import { ribbonReferences } from './menus.js';
 import { paintChoices } from './paint.js';
-import { colorHex, editableSize } from './paragraphs.js';
+import { colorHex } from './paragraphs.js';
 import { session } from './session.js';
 import {
     canAddShapeText, canArrange, canCopyObject, canDeleteObject, canEditGradient, canEditObjectBounds, canFlip, canPaint,
     canSelectTogether, canStyleOutline, canTransform, copyUnavailable,
 } from './shapes.js';
-import { dirty, drafts, interaction, model, notesDrafts, saveState, selection } from './state.js';
+import { dirty, drafts, interaction, model, saveState, selection } from './state.js';
 import { updateSaveStatus } from './status.js';
+import { updateHistoryButtons } from './undo.js';
 
-export function createControls({ chartEditor, dialogs, finder, pictures, shapePaint, speakerNotes, tables }) {
+export function createControls({ chartEditor, dialogs, finder, objectClipboard, pictures, shapePaint, speakerNotes, tables }) {
+    const paintTools = Array.from(paintButtons, button => ({
+        button, placements: [button, ...ribbonReferences(button)],
+    }));
+
     document.addEventListener('editorsaveavailabilitychange', () => {
         if (model.deck) {
             updateSaveStatus();
@@ -31,18 +36,7 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
         if (drafts.cell) drafts.cell.field.readOnly = drafts.cell.saving || !mayAuthor();
         if (drafts.chart) chartEditor.updateChartEditor();
         if (drafts.authoring) dialogs.updateAuthoringDialog();
-        const last = history.at(-1);
-        const committing = saveState.savingText && (last?.key === 'fontSize' && !editableSize(last.before) ||
-            last === saveState.savingMixedFormatBarrier);
-        const next = future.at(-1);
-        const blocked = !mayAuthor() || saveState.savingNotes || notesDrafts.size || Boolean(saveState.savingShapeText || drafts.picture);
-        const unavailable = action => !action || Boolean(action.restore && (
-            saveState.savingText || model.peerRefreshPending || !model.historyToken ||
-            model.deck.slideManagementReadOnly &&
-                ['slideMove', 'slideDuplicate', 'slideInsert', 'slideDelete', 'slideLayout', 'renameSection'].includes(action.edit)
-        ));
-        byId('undo').disabled = blocked || Boolean(committing) || unavailable(last);
-        byId('redo').disabled = blocked || unavailable(next);
+        updateHistoryButtons();
         updateAuthoringControls();
         speakerNotes.updateNotesPane();
         updateSaveStatus();
@@ -89,35 +83,42 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
         changeLayoutButton.title = !hasLayout && count
             ? 'Open this slide in PowerPoint to change its layout.'
             : 'Change the layout of this slide and keep its content.';
-        newSlideButton.title = model.index + 1 < count
+        newSlideButton.title = drafts.chart ? 'Apply or cancel the chart edit first.' : model.index + 1 < count
             ? 'Insert a slide after this one.'
             : 'Add a slide at the end.';
         const navigatingBlocked = Boolean(saveState.authoring && !drafts.cell?.leaving);
         byId('previous').disabled = navigatingBlocked || model.index === 0;
         byId('next').disabled = navigatingBlocked || model.index + 1 >= count;
         presentButton.disabled = !count || Boolean(saveState.authoring);
-        byId('presenter-view').disabled = presentButton.disabled;
-        findButton.disabled = !model.deck || Boolean(saveState.authoring);
+        byId('present-first').disabled = byId('presenter-view').disabled = presentButton.disabled;
+        byId('print').disabled = !count || Boolean(saveState.authoring) || !window.print;
+        byId('thumbnails-toggle').disabled = workspace.inert;
+        findButton.disabled = !model.deck || Boolean(saveState.authoring) || workspace.inert;
         findText.readOnly = Boolean(saveState.authoring);
         slideActions.disabled = !enabled || !count;
         duplicateSlideButton.disabled = !slideActionAvailable('slideDuplicate');
         const movable = slideManagementEnabled && count > 1;
+        const moveTitle = movable ? 'Drag or press Shift and an arrow key to move.' : null;
+        const commands = (newSlideButton.disabled ? '' : ' Control+m Meta+m Control+d Meta+d') +
+            (movable ? ' Shift+ArrowUp Shift+ArrowDown Shift+ArrowLeft Shift+ArrowRight' : '');
+        const shortcuts = 'ContextMenu Shift+F10' + commands;
+        const sectionShortcuts = 'ContextMenu Shift+F10 F2' + commands;
         for (const [button, { slide }] of thumbnails) {
-            button.draggable = movable;
-            const shortcuts = ['ContextMenu', 'Shift+F10'];
+            if (button.draggable !== movable) button.draggable = movable;
+            if (button.getAttribute('title') !== moveTitle) {
+                if (movable) button.title = moveTitle;
+                else button.removeAttribute('title');
+            }
             const section = button.lastElementChild;
+            let keys = shortcuts;
             if (section.classList.contains('thumbnail-section')) {
                 const editable = canRenameSection(slide);
                 section.toggleAttribute('data-editable', editable);
-                section.title = section.textContent + (editable ? ' · Double-click or press F2 to rename' : '');
-                if (editable) shortcuts.push('F2');
+                const title = section.textContent + (editable ? ' · Double-click or press F2 to rename' : '');
+                if (section.title !== title) section.title = title;
+                if (editable) keys = sectionShortcuts;
             }
-            if (!newSlideButton.disabled) shortcuts.push('Control+m', 'Meta+m', 'Control+d', 'Meta+d');
-            if (movable) {
-                button.title = 'Drag or press Shift and an arrow key to move.';
-                shortcuts.push('Shift+ArrowUp', 'Shift+ArrowDown', 'Shift+ArrowLeft', 'Shift+ArrowRight');
-            } else button.removeAttribute('title');
-            button.setAttribute('aria-keyshortcuts', shortcuts.join(' '));
+            if (button.getAttribute('aria-keyshortcuts') !== keys) button.setAttribute('aria-keyshortcuts', keys);
         }
         byId('theme-colors').disabled = !enabled || !count || !model.deck?.themePalettes?.length;
         byId('theme-colors').title = enabled && count && !model.deck.themePalettes?.length
@@ -127,6 +128,14 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
         }
         if (!canDraw()) interaction.cancelDrawing?.();
         const multiple = selection.objects.length > 1;
+        const shape = selection.shape;
+        // A structural save briefly clears the selection before restoring the edited object.
+        if (!saveState.authoring) {
+            window.CellBridgeRibbon?.context('shape', multiple || Boolean(shape && !shape.table && !shape.chart));
+            window.CellBridgeRibbon?.context('table', Boolean(shape?.table));
+        }
+        chartEditor.syncChartSelection();
+        objectClipboard.updateClipboard();
         const editingReason = !model.deck ? 'Load a presentation first.' : !model.canEdit ? 'This presentation is read-only.' :
             model.presenting ? 'Exit the slideshow to edit.' : 'Editing is temporarily unavailable.';
         linkButton.disabled = !enabled || selection.shape?.canEditLink !== true;
@@ -138,19 +147,32 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
             canAddShapeText(selection.shape) || selection.shape?.canEditTextBox === true ||
             canFlip(selection.shape) || canEditGradient(selection.shape));
         objectActions.title = enabled ? arrangeTooltip() : editingReason;
+        const bounds = byId('object-bounds');
+        bounds.disabled = !enabled || !canEditObjectBounds(shape);
+        bounds.title = !enabled ? editingReason : bounds.disabled ? 'Select a movable or resizable shape, picture or chart.' :
+            'Set object size and position in points';
+        const rotate = byId('rotate-object');
+        rotate.disabled = !enabled || !shape || !canTransform(shape, 'rotate');
+        rotate.title = !enabled ? editingReason : rotate.disabled ? 'Select a shape or picture that supports rotation.' :
+            'Rotate object 90° clockwise';
+        const deleteChart = byId('delete-chart');
+        deleteChart.disabled = !enabled || !shape?.chart || !canDeleteObject();
+        deleteChart.title = !enabled ? editingReason : deleteChart.disabled ? 'This chart cannot be deleted here.' :
+            'Delete the selected chart';
         lineStyleButton.hidden = !canStyleOutline(selection.shape);
         lineStyleButton.disabled = !enabled || lineStyleButton.hidden;
         if (!lineStyleButton.hidden) {
             const label = lineStyleButton.querySelector('span');
             const name = outlineStyleLabel(selection.shape);
-            if (label.textContent !== name) {
-                label.textContent = name;
+            if (lineStyleButton.getAttribute('aria-label') !== name) {
+                lineStyleButton.setAttribute('aria-label', name);
+                if (label) label.textContent = name;
                 lineStyleButton.title = selection.shape.drawing.geometry === 'line' ? 'Line width, dashes and arrowheads' :
                     'Shape outline width and dash pattern';
             }
         }
         const slide = model.deck?.slides[model.index];
-        for (const button of paintButtons) {
+        for (const { button, placements } of paintTools) {
             const kind = button.dataset.slidePaint;
             const [label, , readColor] = paintChoices[kind];
             const available = slide && canPaint(kind, selection.shape);
@@ -159,8 +181,11 @@ export function createControls({ chartEditor, dialogs, finder, pictures, shapePa
             button.disabled = !enabled || !available;
             button.title = !enabled ? editingReason : !available ? label + ' · Select an editable shape.' :
                 gradient ? label + ' · Linear gradient' : label;
-            button.style.setProperty('--paint-color', colorHex.test(current) ? current : '');
-            button.toggleAttribute('data-empty', !colorHex.test(current));
+            const color = colorHex.test(current) ? current : '';
+            for (const placement of placements) {
+                placement.style.setProperty('--paint-color', color);
+                placement.toggleAttribute('data-empty', !color);
+            }
         }
         if (drafts.paint && !paintDraftDirty() && (!enabled || drafts.paint.slide !== model.deck.slides[model.index] ||
             drafts.paint.version !== model.version || drafts.paint.shape && drafts.paint.shape !== selection.shape)) shapePaint.closePaintTools(true);

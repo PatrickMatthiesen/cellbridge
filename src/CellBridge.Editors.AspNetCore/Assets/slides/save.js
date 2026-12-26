@@ -1,5 +1,5 @@
 import { chartEdits } from './chart-data.js';
-import { byId, chartDialog, notesField } from './dom.js';
+import { byId, notesField } from './dom.js';
 import { cellDraftDirty } from './drafts.js';
 import { busy, canSavePictureDraft } from './guards.js';
 import {
@@ -142,8 +142,9 @@ export function createSaveController({
                     const destination = replay.redo ? history : future;
                     destination.push({ ...replay.action, restore: model.historyToken });
                 } else historyUnavailable();
-            } else if (data.version !== previousVersion) recordAuthoring(edit, previousSlides, model.deck.slides, previousIndex);
-            else retainHistory();
+            } else if (data.version !== previousVersion) {
+                job.historyAction = recordAuthoring(edit, previousSlides, model.deck.slides, previousIndex);
+            } else retainHistory();
             job.completed = true;
             return true;
         } catch (error) {
@@ -199,7 +200,7 @@ export function createSaveController({
             saveState.failure = { conflict };
             const recovery = session.recoveryMessage;
             if (!conflict && !recovery && notesDrafts.get(slideId).text === before) notesDrafts.delete(slideId);
-            if (dirty()) session.setRecoveryNeeded(true, chartDialog.open ? chartDialog : drafts.authoring?.dialog);
+            if (dirty()) session.setRecoveryNeeded(true, drafts.authoring?.dialog);
             showError(recovery || error.message + (conflict ? ' Copy your edits before reloading.' : ''), !conflict && !recovery);
             return false;
         } finally {
@@ -279,7 +280,7 @@ export function createSaveController({
         } catch (error) {
             if (session.isSaveUnavailable(error)) return false;
             if (session.recoveryMessage) saveState.uncertainChanges = changes;
-            session.setRecoveryNeeded(true, chartDialog.open ? chartDialog : drafts.authoring?.dialog);
+            session.setRecoveryNeeded(true, drafts.authoring?.dialog);
             const conflict = error.status === 409;
             saveState.failure = { conflict };
             const message = session.recoveryMessage || error.message + (conflict ? ' Copy your edits before reloading.' : '');

@@ -150,6 +150,7 @@ internal static partial class WordEditingPackage
         private readonly OfficePackageLimits _limits;
         private readonly string _packageError;
         private readonly XDocument _types;
+        private readonly XDocument _rootRelationships;
         private readonly string _documentPath;
         private readonly XDocument _document;
         private readonly XElement _body;
@@ -180,7 +181,7 @@ internal static partial class WordEditingPackage
             _limits = limits;
             _packageError = packageError;
             _types = ReadXml(ContentTypesPath, ContentTypes + "Types");
-            var rootRelationships = ReadXml(RootRelationshipsPath, Relationships + "Relationships");
+            _rootRelationships = ReadXml(RootRelationshipsPath, Relationships + "Relationships");
             using var stream = new MemoryStream(bytes, writable: false);
             using var package = WordprocessingDocument.Open(stream, false, new OpenSettings
             {
@@ -205,7 +206,7 @@ internal static partial class WordEditingPackage
                 throw new InvalidDataException();
             LoadNumbering(main.NumberingDefinitionsPart);
 
-            _locked = _zip.ContainsPathPrefix("_xmlsignatures/") || rootRelationships.Root!.Elements().Any(relationship =>
+            _locked = _zip.ContainsPathPrefix("_xmlsignatures/") || _rootRelationships.Root!.Elements().Any(relationship =>
                 ((string?)relationship.Attribute("Type"))?.StartsWith(Relationships.NamespaceName + "/digital-signature/",
                     StringComparison.Ordinal) == true) || _types.Root!.Elements().Any(type =>
                 ((string?)type.Attribute("ContentType"))?.Contains("digital-signature", StringComparison.OrdinalIgnoreCase) == true);
@@ -225,11 +226,11 @@ internal static partial class WordEditingPackage
                     _ => true
                 };
             }
+            _hasStylesWithEffects = main.StylesWithEffectsPart is not null;
             if (main.StyleDefinitionsPart is { } stylesPart)
             {
                 _stylesPath = PartPath(stylesPart);
                 _styles = ReadXml(_stylesPath, W("styles"));
-                _hasStylesWithEffects = main.StylesWithEffectsPart is not null;
                 _displayableDefaults = !HasHiddenFormatting(_styles.Root!.Element(W("docDefaults")));
                 IndexStyles();
             }
@@ -255,9 +256,9 @@ internal static partial class WordEditingPackage
 
         private string? AttributeValue(XElement? element) => (string?)element?.Attribute(W("val"));
 
-        private XDocument ReadXml(string path, XName root)
+        private XDocument ReadXml(string path, XName root, PackageMemoryBudget? budget = null)
         {
-            var xml = _zip.ReadXml(path, _budget, _limits.MaxXmlDepth);
+            var xml = _zip.ReadXml(path, budget ?? _budget, _limits.MaxXmlDepth);
             return xml.Root?.Name == root ? xml : throw new InvalidDataException();
         }
 
@@ -942,12 +943,14 @@ internal static partial class WordEditingPackage
             var properties = element.Element(W("pPr"));
             if (paragraph.Style != (before?.Style ?? DefaultStyleKind))
             {
+                var newStyleId = paragraph.Style != DefaultStyleKind || _defaultStyleId is null && _idsByStyle.ContainsKey("normal")
+                    ? EnsureStyle(paragraph.Style) : null;
                 properties ??= AddParagraphProperties(element);
                 properties.Element(W("pStyle"))?.Remove();
                 if (ReadOutlineLevel(properties) is not null)
                     properties.Element(W("outlineLvl"))?.Remove();
-                if (paragraph.Style != DefaultStyleKind || _defaultStyleId is null && _idsByStyle.ContainsKey("normal"))
-                    properties.AddFirst(ValueElement("pStyle", EnsureStyle(paragraph.Style)));
+                if (newStyleId is not null)
+                    properties.AddFirst(ValueElement("pStyle", newStyleId));
                 changed = true;
             }
 
@@ -1082,27 +1085,27 @@ internal static partial class WordEditingPackage
             if (_idsByStyle.TryGetValue(kind, out var existing))
                 return existing;
 
+            var id = BuiltInStyleId(kind);
+            if (!_stylesById.ContainsKey(id))
+                EnsureStylePreviews();
+            if (!_stylesById.TryGetValue(id, out var style) || style.Parent is not null)
+                throw new InvalidDataException("Choose an applicable paragraph style in this document.");
+            IncludeStyleDefinition(style);
+            return id;
+        }
+
+        private XElement CreateBuiltInStyle(string kind, string id, string? normal)
+        {
             var name = kind switch
             {
                 "normal" => "Normal",
                 "quote" => "Quote",
                 _ => "heading " + kind[^1]
             };
-            var preferredId = kind is "normal" or "quote" ? name : "Heading" + kind[^1];
-            var id = preferredId;
-            for (var suffix = 1; _stylesById.ContainsKey(id); suffix++)
-                id = "CellBridge" + preferredId + suffix.ToString(CultureInfo.InvariantCulture);
-
             var style = new XElement(W("style"), new XAttribute(W("type"), "paragraph"), new XAttribute(W("styleId"), id),
                 ValueElement("name", name));
-            if (kind == "normal" && _defaultStyleId is null)
+            if (normal is not null)
             {
-                style.SetAttributeValue(W("default"), "1");
-                _defaultStyleId = id;
-            }
-            if (kind != "normal")
-            {
-                var normal = DefaultStyleKind == "normal" && _defaultStyleId is { } defaultId ? defaultId : EnsureStyle("normal");
                 style.Add(ValueElement("basedOn", normal), ValueElement("next", normal), new XElement(W("qFormat")));
                 if (kind == "quote")
                 {
@@ -1125,15 +1128,7 @@ internal static partial class WordEditingPackage
                         })));
                 }
             }
-
-            if (_styles is null)
-                CreateStylesPart();
-            _styles!.Root!.Add(style);
-            _stylesById.Add(id, style);
-            _styleInheritance.Clear();
-            _idsByStyle.Add(kind, id);
-            _changes[_stylesPath!] = _styles;
-            return id;
+            return style;
         }
 
         private void CreateStylesPart()

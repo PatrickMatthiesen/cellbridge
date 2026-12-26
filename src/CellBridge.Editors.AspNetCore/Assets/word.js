@@ -1,4 +1,5 @@
 import { drafts, editing } from './word/access.js';
+import { bindExport } from './word/document/export.js';
 import { bindSearch } from './word/document/search.js';
 import { model } from './word/document/sources.js';
 import { bindSaveControls, load } from './word/load.js';
@@ -16,7 +17,9 @@ import { recoveryReport } from './word/save/recovery.js';
 import { save } from './word/save/save.js';
 import { startSession } from './word/session.js';
 import { bindTableNavigation } from './word/tables/navigation.js';
+import { bindClipboard } from './word/toolbar/clipboard.js';
 import { bindToolbarCommands } from './word/toolbar/commands.js';
+import { bindObjectCommands } from './word/toolbar/context.js';
 import { bindLinks } from './word/toolbar/links.js';
 import { bindCommandPalette } from './word/toolbar/palette.js';
 import { bindParagraphSettings } from './word/toolbar/paragraph.js';
@@ -30,16 +33,19 @@ startSession({
     downloadVersion: () => !editing.reviewing && !drafts.review && !drafts.comment && !drafts.object && model.revision?.version,
 });
 bindSaveControls();
+bindExport();
 bindContents();
 bindPageSetup();
 bindInsertion();
 bindTableNavigation();
+bindObjectCommands();
 bindPictures();
 bindObjectForm();
 bindComments();
 bindReviewNavigation({ beginDraft, submitReview });
 bindNavigation();
 bindToolbarCommands();
+bindClipboard();
 bindLinks();
 bindToolbarPickers();
 bindParagraphSettings();

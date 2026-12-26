@@ -14,6 +14,46 @@ public sealed class WordNoteEditingTests
     private static readonly XNamespace W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     private const string TextParagraph = "<w:p><w:r><w:t>Body</w:t></w:r></w:p>";
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(35)]
+    public void DanglingFootnoteStyleIsReservedWithOrWithoutAParsedNoteTree(int wrappers)
+    {
+        const string paragraph = """<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Note</w:t></w:r></w:p>""";
+        var nested = string.Concat(Enumerable.Repeat("<w:customXml>", wrappers)) + paragraph +
+            string.Concat(Enumerable.Repeat("</w:customXml>", wrappers));
+        using var original = Package(TextParagraph, footnotes: $"""<w:footnote w:id="1">{nested}</w:footnote>""");
+        var view = View(original);
+        Assert.False(view.Layout.UseBasicStyles);
+        Assert.Equal(new[] { "Normal", "Heading2", "Heading3", "Quote" }, view.Layout.Styles.Select(style => style.Id));
+
+        original.Position = 0;
+        Assert.Throws<InvalidDataException>(() => WordEditingPackage.EditStyle(original, new("applyStyle", "Heading1", [0])));
+        original.Position = 0;
+        using var saved = WordEditingPackage.EditStyle(original, new("applyStyle", "Heading2", [0]));
+        Assert.Equal(Entry(original, "word/footnotes.xml"), Entry(saved, "word/footnotes.xml"));
+        Assert.Equal(view.Layout.Styles, View(saved).Layout.Styles);
+    }
+
+    [Fact]
+    public void PreparedNoteEditReturnsTheSameBytesAndProjectsTheSavedNote()
+    {
+        using var original = Package(TextParagraph);
+        var edit = new WordReferenceEdit("insertFootnote", 0, "A note", Offset: 2);
+        using var direct = Edit(original, edit);
+        original.Position = 0;
+        var (candidate, read) = WordEditingPackage.PrepareReferenceEdit(original, edit);
+        using var saved = candidate;
+        Assert.Equal(direct.ToArray(), saved.ToArray());
+
+        var structure = new List<string?>();
+        var view = Assert.IsType<Func<Action<string?>?, WordEditingView>>(read)(structure.Add);
+        Assert.Equal(new WordFootnoteLayout(2, "1", "A note", Id: 1, CanEdit: true),
+            Assert.Single(view.Layout.Blocks[0].Footnotes!));
+        Assert.Equal("/word/document.xml", structure[0]);
+        Assert.Equal(direct.ToArray(), saved.ToArray());
+    }
+
     [Fact]
     public void CreatesNativePartsAndUsesUtf16OffsetsAndSeparateNumbering()
     {

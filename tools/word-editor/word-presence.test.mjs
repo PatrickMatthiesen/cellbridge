@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const markup = await readAsset('Word.html');
 const { outputFiles: [script] } = await build({
@@ -33,7 +33,7 @@ function open(t, { editable = true, text = 'Alpha', table } = {}) {
     })), model);
     word.mountBodyView(editor, { state: word.EditorState.create({ doc: model.baseline }), editable: () => editable });
     const { view } = word;
-    t.after(() => { view.destroy(); window.close(); });
+    closeAfterTest(t, window, undefined, view);
     const selection = document.getSelection();
     const [first, protectedBlock, last] = Array.from(view.dom.children, element => element.firstChild.firstChild ?? element.firstChild);
     Object.defineProperties(document.documentElement, { clientHeight: { value: 700 }, clientWidth: { value: 900 } });
@@ -41,7 +41,7 @@ function open(t, { editable = true, text = 'Alpha', table } = {}) {
     Object.defineProperty(document.getElementById('word-status-bar'), 'offsetHeight', { value: 40 });
     const measured = [];
     window.Range.prototype.getClientRects = function () {
-        assert.equal(this.startContainer, this.endContainer);
+        assertSameNode(this.startContainer, this.endContainer);
         measured.push([this.startContainer, this.startOffset, this.endOffset]);
         return [new window.DOMRect(80 + this.startOffset * 12, this.startContainer === first ? 200 : 450,
             (this.endOffset - this.startOffset) * 12, 24)];
@@ -126,6 +126,11 @@ test('Word maps caret offsets across a local insertion and skips paragraphs with
     assert.equal(presence.describe({ anchor: 4, head: 4 }), 'Paragraph 2');
 });
 
+function assertMeasurement([node, from, to], expected, start, end) {
+    assertSameNode(node, expected);
+    assert.deepEqual([from, to], [start, end]);
+}
+
 test('Word measures the head and selected text in both directions without highlighting protected blocks', t => {
     const { presence, first, last, measured } = open(t);
     const forward = presence.markers({ anchor: 3, head: 12 });
@@ -133,11 +138,13 @@ test('Word measures the head and selected text in both directions without highli
     assert.equal(forward[0].rect.left, 116);
     assert.equal(forward[0].rect.top, 450);
     assert.deepEqual({ ...forward[0].clip }, { top: 110, bottom: 652, left: 0, right: 900 });
-    assert.deepEqual(measured.slice(-2), [[last, 0, 3], [first, 2, 5]]);
+    assertMeasurement(measured.at(-2), last, 0, 3);
+    assertMeasurement(measured.at(-1), first, 2, 5);
     const reverse = presence.markers({ anchor: 12, head: 3 });
     assert.equal(reverse[0].rect.left, 104);
     assert.equal(reverse[0].rect.top, 200);
-    assert.deepEqual(measured.slice(-2), [[first, 2, 5], [last, 0, 3]]);
+    assertMeasurement(measured.at(-2), first, 2, 5);
+    assertMeasurement(measured.at(-1), last, 0, 3);
 });
 
 test('Word skips zero-width widgets without dropping adjacent selected characters', t => {
@@ -168,7 +175,7 @@ test('Word limits range measurements and rejects invalid positions before measur
     }
     assert.equal(measured.length, 0);
     assert.equal(presence.markers({ anchor: 1, head: 50001 }).length, 2);
-    assert.deepEqual(measured.at(-1), [first, 50000 - 4096, 50000]);
+    assertMeasurement(measured.at(-1), first, 50000 - 4096, 50000);
 });
 
 test('Word scrolls once below the toolbar, preserving focus, selection, and draft', t => {
@@ -186,7 +193,7 @@ test('Word scrolls once below the toolbar, preserving focus, selection, and draf
     assert.deepEqual(scrolls, [{ top: 1129, left: 0, behavior: 'instant' }]);
     assert.equal(view.state, state);
     assert.equal(drafts.comment, draft);
-    assert.equal(window.document.activeElement, view.dom);
+    assertSameNode(window.document.activeElement, view.dom);
     assert.equal(selection.anchorOffset, 3);
     assert.equal(selection.focusOffset, 1);
 

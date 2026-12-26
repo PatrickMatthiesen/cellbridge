@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'editor-toolbar.js', 'workbook-client.js', 'workbook-charts.js',
@@ -15,12 +15,12 @@ const cell = (address, value, rawType = 'string', formula = null) =>
 const rect = (startRow, startColumn, endRow, endColumn) => ({ startRow, startColumn, endRow, endColumn });
 const table = (name, range) => ({ name, range, header: true, showRowStripes: true });
 
-async function openWorkbook(t, { cells = [], layout = {}, otherTables = [] } = {}) {
+async function openWorkbook(t, { cells = [], layout = {}, otherTables = [], responses = [] } = {}) {
     const url = '/api/workbooks/' + id;
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', url), {
         url: 'https://cellbridge.test/workbook/' + id, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, Event, KeyboardEvent } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -47,12 +47,14 @@ async function openWorkbook(t, { cells = [], layout = {}, otherTables = [] } = {
     };
     window.fetch = async (_, { method, body }) => {
         if (method === 'POST') posts.push(JSON.parse(body));
+        const response = responses[posts.length - 1];
         return Response.json({
             name: 'Workbook', canWrite: true, canEdit: true, version: 'v' + (posts.length + 1), csrfToken: 'token',
             sheets: [
-                { name: sheetName, readOnly: false, cells, readOnlyRanges: [], layout },
+                { name: sheetName, readOnly: false, cells, readOnlyRanges: [], layout, ...response?.sheet },
                 { name: 'Archive', readOnly: false, cells: [], readOnlyRanges: [], layout: { tables: otherTables } },
             ],
+            history: response?.history,
         });
     };
     for (const script of scripts) window.eval(script);
@@ -69,6 +71,9 @@ async function openWorkbook(t, { cells = [], layout = {}, otherTables = [] } = {
 
     return {
         element, dialog, range, headers, name, apply, posts, select,
+        key(key, target = grid, modifiers = {}) {
+            return !target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...modifiers }));
+        },
         open(selection) {
             select(selection);
             const button = document.querySelector('[data-structure-command="createTable"]');
@@ -77,7 +82,7 @@ async function openWorkbook(t, { cells = [], layout = {}, otherTables = [] } = {
             assert.equal(button.disabled, false);
             button.click();
             assert.equal(dialog.open, true);
-            assert.equal(document.activeElement, range);
+            assertSameNode(document.activeElement, range);
         },
         input(field, value) {
             field.value = value;
@@ -205,15 +210,20 @@ test('header validation uses pending values, supports blank names, and clears wh
     assert.equal(apply.disabled, false);
     for (const [value, message] of [
         ['C1:C2', /C1 needs plain text/], ['D1:D2', /D1 needs plain text/], ['E1:E2', /255 characters/],
-        ['H1:I2', /different headers in H1 and I1/],
     ]) {
         workbook.input(range, value);
         assert.match(workbook.error(headers), message);
         assert.equal(apply.disabled, true);
     }
+    workbook.input(range, 'H1:I2');
+    const warning = workbook.element('structureTableHeaderRenames');
+    assert.match(warning.textContent, /I1  "city" → "city2"/);
+    assert.equal(warning.hidden, false);
+    assert.equal(apply.disabled, false);
     headers.click();
     assert.equal(workbook.error(headers), '');
     assert.equal(apply.disabled, false);
+    assert.equal(warning.hidden, true);
     workbook.input(range, 'G1:G2');
     assert.match(workbook.error(range), /G2 contains a formula/);
     assert.equal(apply.disabled, true);
@@ -222,4 +232,56 @@ test('header validation uses pending values, supports blank names, and clears wh
     assert.equal(workbook.error(headers), '');
     assert.equal(apply.disabled, false);
     assert.deepEqual(posts, []);
+});
+
+test('Ctrl+T previews the duplicate header, Enter creates the table, and Undo restores the original header', async t => {
+    const cells = [cell('A1', 'a'), cell('B1', 'b'), cell('C1', 'b')];
+    const workbook = await openWorkbook(t, { cells, responses: [
+        { history: 'h2', sheet: { cells: [...cells.slice(0, 2), cell('C1', 'b2')],
+            layout: { tables: [table('Table1', rect(1, 1, 2, 3))] } } },
+        { history: 'h3', sheet: { cells } },
+    ] });
+    const { dialog, element, key, posts, range } = workbook;
+    workbook.select('A1:C2');
+    assert.equal(key('t', element('grid'), { ctrlKey: true }), true);
+    assert.equal(dialog.open, true);
+    assert.equal(range.value, 'A1:C2');
+    assertSameNode(range.ownerDocument.activeElement, range);
+    const warning = element('structureTableHeaderRenames');
+    assert.equal(warning.hidden, false);
+    assert.match(warning.textContent, /C1  "b" → "b2"/);
+    assert.equal(posts.length, 0);
+
+    assert.equal(key('Enter', range), true);
+    await setImmediate();
+    assert.equal(dialog.open, false);
+    assert.deepEqual(posts[0], { version: 'v1', edit: { kind: 'createTable', sheet: sheetName, range: 'A1:C2',
+        header: true, headerRenames: [{ address: 'C1', oldName: 'b', newName: 'b2' }] } });
+    assert.equal(element('cell-C1').textContent, 'b2');
+    assert.equal(element('undo').disabled, false);
+    element('undo').click();
+    await setImmediate();
+    assert.deepEqual(posts[1], { version: 'v2', history: 'h2', restore: 'h2' });
+    assert.equal(element('cell-C1').textContent, 'b');
+});
+
+test('header renames reserve later originals and blank names, and never rename a read-only cell', async t => {
+    const long = 'x'.repeat(253) + '😀';
+    const workbook = await openWorkbook(t, { cells: [
+        cell('A1', 'a'), cell('B1', 'b'), cell('C1', 'B'), cell('D1', 'b2'),
+        cell('F1', 'Column'), cell('G1', 'Column'), cell('H1', 'Column5'),
+        cell('I1', long), cell('J1', long), cell('K1', 'b'), { ...cell('L1', 'b'), readOnly: true },
+        cell('M1', 'Column'), cell('N1', 'Column'), cell('P1', 'Column2'),
+    ] });
+    workbook.open('A1:J2');
+    const warning = workbook.element('structureTableHeaderRenames');
+    assert.deepEqual(warning.textContent.split('\n').slice(1), [
+        'C1  "B" → "B3"', 'G1  "Column" → "Column2"', `J1  "${long}" → "${'x'.repeat(253)}2"`,
+    ]);
+    workbook.input(workbook.range, 'M1:P2');
+    assert.match(warning.textContent, /N1  "Column" → "Column4"/);
+    workbook.input(workbook.range, 'K1:L2');
+    assert.equal(warning.hidden, true);
+    assert.match(workbook.error(workbook.headers), /L1 is read-only/);
+    assert.equal(workbook.apply.disabled, true);
 });

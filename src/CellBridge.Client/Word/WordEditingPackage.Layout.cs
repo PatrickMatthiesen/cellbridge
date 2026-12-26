@@ -6,7 +6,7 @@ using DocumentFormat.OpenXml.Packaging;
 namespace CellBridge.Client.Word;
 
 // Presentation data travels only on reads. Save compares the original source blocks and runs.
-internal sealed record WordLayout(WordPageLayout? Page, WordBlockLayout[] Blocks, WordStyleLayout[] Styles);
+internal sealed record WordLayout(WordPageLayout? Page, WordBlockLayout[] Blocks, WordStyleLayout[] Styles, bool UseBasicStyles);
 internal sealed record WordBlockLayout(WordParagraphLayout? Paragraph = null, WordTableLayout? Table = null,
     WordPictureLayout? Picture = null, WordChartLayout? Chart = null, bool PageBreak = false,
     WordFootnoteLayout[]? Footnotes = null, int? Bookmark = null, int? BookmarkLink = null,
@@ -21,6 +21,10 @@ internal sealed record WordPageLine(string Text, WordParagraphLayout? Paragraph,
 
 internal static partial class WordEditingPackage
 {
+    internal static WordEditingView ReadView(byte[] bytes, long maxSessionBytes) =>
+        WithDocument(bytes, ProjectionLimits with { MaxSessionBytes = maxSessionBytes }, MaxParagraphs, ProjectionPackageError,
+            static document => document.ReadView(null, null), layout: LayoutMode.Display);
+
     private sealed partial class Document
     {
         private (string? Default, string? First) _headerPaths;
@@ -101,27 +105,55 @@ internal static partial class WordEditingPackage
             var columns = canEditSetup || !HasSectionBreaks() ? ReadPageColumns() : null;
             if (columns is { } layout && !WordPageSetup.HasUsableColumnWidths(width, left, right, layout.Count, layout.Gap))
                 columns = null;
-            var header = canEditSetup ? ReadEditablePageStory("header") : null;
-            var footer = canEditSetup ? ReadEditablePageStory("footer") : null;
             var differentFirstPage = HasDifferentFirstPage;
-            var firstHeaderShared = differentFirstPage && IsShared(_headerPaths);
-            var firstFooterShared = differentFirstPage && IsShared(_footerPaths);
-            var firstHeader = canEditSetup && differentFirstPage ?
-                firstHeaderShared ? header : ReadEditablePageStory("header", "first") : null;
-            var firstFooter = canEditSetup && differentFirstPage ?
-                firstFooterShared ? footer : ReadEditablePageStory("footer", "first") : null;
-            var headerLines = ReadLines(_headerPaths.Default, "hdr");
-            var footerLines = ReadLines(_footerPaths.Default, "ftr");
+            // Optional editing checks may scan every relationship part. Give
+            // the two default stories first use of the remaining XML budget.
+            var headerRoot = ReadStoryRoot(_headerPaths.Default, "header");
+            var footerRoot = ReadStoryRoot(_footerPaths.Default, "footer");
+            var header = ProjectStory(_headerPaths.Default, headerRoot, "header", "default");
+            var footer = ProjectStory(_footerPaths.Default, footerRoot, "footer", "default");
+            var headerShared = IsShared(_headerPaths);
+            var footerShared = IsShared(_footerPaths);
+            var firstHeader = headerShared ? header :
+                ProjectStory(_headerPaths.First, ReadStoryRoot(_headerPaths.First, "header"), "header", "first");
+            var firstFooter = footerShared ? footer :
+                ProjectStory(_footerPaths.First, ReadStoryRoot(_footerPaths.First, "footer"), "footer", "first");
             return new(width, height, Points(margin, "top", defaults.Top, 0, maxVerticalMargin), right,
                 Points(margin, "bottom", defaults.Bottom, 0, maxVerticalMargin), left,
                 Points(margin, "header", WordPageSetup.DefaultStoryDistance, 0, maxVerticalMargin),
                 Points(margin, "footer", WordPageSetup.DefaultStoryDistance, 0, maxVerticalMargin),
-                headerLines, footerLines,
-                _headerPaths.First == _headerPaths.Default ? headerLines : ReadLines(_headerPaths.First, "hdr"),
-                _footerPaths.First == _footerPaths.Default ? footerLines : ReadLines(_footerPaths.First, "ftr"),
-                differentFirstPage, header?.Text, footer?.Text, UsesDefaultPageNumbers() ? footer?.Numbering : null,
-                firstHeader?.Text, firstFooter?.Text, firstHeaderShared, firstFooterShared,
+                header.Lines, footer.Lines, firstHeader.Lines, firstFooter.Lines,
+                differentFirstPage, header.Text, footer.Text, UsesDefaultPageNumbers() ? footer.Numbering : null,
+                differentFirstPage ? firstHeader.Text : null, differentFirstPage ? firstFooter.Text : null,
+                differentFirstPage && headerShared, differentFirstPage && footerShared,
                 Columns: columns?.Count ?? WordPageSetup.DefaultColumns, ColumnGap: columns?.Gap ?? WordPageSetup.DefaultColumnGap);
+
+            XElement? ReadStoryRoot(string? path, string kind)
+            {
+                if (path is null) return null;
+                try
+                {
+                    return _budget.ChargeOnSuccess(budget => ReadXml(path, PageStoryRootName(kind), budget).Root);
+                }
+                catch (Exception error) when (error is InvalidDataException or IOException or XmlException)
+                {
+                    return null;
+                }
+            }
+
+            (WordPageLine[] Lines, string? Text, string? Numbering) ProjectStory(
+                string? path, XElement? root, string kind, string referenceType)
+            {
+                var editable = canEditSetup && (referenceType == "default" || differentFirstPage) ?
+                    ReadEditablePageStory(kind, referenceType, ReadRoot) : null;
+                // Capture editor values before projecting fields into the display tree.
+                var text = editable?.Text;
+                var numbering = editable?.Numbering;
+                return (ReadLines(root), text, numbering);
+
+                XElement? ReadRoot(string resolvedPath) =>
+                    string.Equals(path, resolvedPath, StringComparison.OrdinalIgnoreCase) ? root : null;
+            }
 
             static bool IsShared((string? Default, string? First) paths) => paths.First is not null &&
                 string.Equals(paths.First, paths.Default, StringComparison.OrdinalIgnoreCase);
@@ -133,13 +165,12 @@ internal static partial class WordEditingPackage
             }
         }
 
-        private WordPageLine[] ReadLines(string? path, string root)
+        private WordPageLine[] ReadLines(XElement? story)
         {
-            if (path is null) return [];
+            if (story is null) return [];
             try
             {
                 var lines = new List<WordPageLine>();
-                var story = ReadXml(path, W(root)).Root!;
                 var paragraphs = story.Elements(W("p")).Take(4).ToArray();
                 if (UsesDefaultPageNumbers())
                     ProjectComplexPageFields(story, paragraphs);
