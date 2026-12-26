@@ -115,6 +115,11 @@ response construction rather than serialization, so its numbers do not measure
 the proposed optimization and are excluded from the decision. All 4,483 candidate
 ACKs passed final historical verification, and its process exited zero.
 
+That result describes the original reservation experiment. The current binary
+writer sizes large request and response buffers after serializing the variable
+parts once. It can transfer the completed array to the caller without copying
+it. The historical HTTP numbers above do not measure that implementation.
+
 ### Retained-code aged component check
 
 The existing history-scaling diagnostic checked 1, 250 and 999 retained revisions,

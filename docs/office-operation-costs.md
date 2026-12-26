@@ -180,12 +180,19 @@ partition and catalog snapshot. QueryChanges uses those mappings instead of
 opening another coherent read. The provider reuses the already selected current
 sequence; historical selections still resolve the matching mapping intervals.
 
-For a cell query, PostgreSQL and SQL Server read the selected revision's object
-definitions in batches of up to 256 groups. The closure walk reuses that revision
-and resolves ancestors and referenced cells as needed. Each page still performs
-this work. A browser save requests the current file cell first. Inherited and
-BLOB-backed files can need a second, unscoped query because general graph
-resolution validates every mapping in the index.
+For a cell query, PostgreSQL and SQL Server batch the groups declared by the
+selected revision when it declares more than one, up to 256 groups per batch.
+The closure walk reads groups inherited from ancestors or reached through
+other cells individually as needed. Each page still loads the visible element
+catalog and index mappings. Partial responses need to detect ambiguous serial
+numbers across the catalog.
+
+A browser save first queries the current file cell. The temporary session
+checks the package length and digest from the ordered chunks. It skips the
+metadata and editor list queries used by a regular client session. Inherited
+and BLOB-backed files can need a second, unscoped query because general graph
+resolution validates every mapping in the index. Undo and Redo open the target
+revision and use the same commit checks on the current revision.
 
 These changes preserve fresh authorization reads, document-scoped staging,
 payload hash checks and the final locked publication fence. They do not make
