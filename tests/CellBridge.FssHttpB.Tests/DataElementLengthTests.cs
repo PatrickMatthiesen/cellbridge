@@ -60,5 +60,95 @@ public sealed class DataElementLengthTests
         long largeBytes = Measure(large);
         Assert.InRange(largeBytes, 0, smallBytes + 16 * 1024);
         Assert.True(largeBytes < 1024 * 1024, $"Length measurement allocated {largeBytes} bytes.");
+        Assert.Equal(0L, smallBytes);
+        Assert.Equal(0L, largeBytes);
+    }
+
+    [Theory]
+    [InlineData(FsshttpbSerializationProfile.Current)]
+    [InlineData(FsshttpbSerializationProfile.SharePoint13_11)]
+    public void PackageAndResponseSerializationAvoidPerElementTemporariesAndPreserveWire(FsshttpbSerializationProfile profile)
+    {
+        var package = CreatePackage(320);
+        int expectedPackageLength = (profile == FsshttpbSerializationProfile.SharePoint13_11 ? 2 + 1 + 1 : 4 + 1 + 2)
+            + checked((int)package.DataElements.Sum(e => e.GetSerializedLength(profile)));
+
+        // Warm up JIT before measuring allocations on the direct-write path.
+        var warmup = new BinaryWriterEx(expectedPackageLength);
+        package.Serialize(warmup, profile);
+        Assert.Equal(expectedPackageLength, warmup.Length);
+
+        var directWriter = new BinaryWriterEx(expectedPackageLength);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        package.Serialize(directWriter, profile);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(0L, allocated);
+        Assert.Equal(expectedPackageLength, directWriter.Length);
+
+        byte[] packageWire = directWriter.ToArray();
+        var decodedPackage = DataElementPackage.Deserialize(new BinaryReaderEx(packageWire));
+        Assert.Equal(320, decodedPackage.DataElements.Count);
+        for (int i = 0; i < 320; i++)
+        {
+            Assert.Equal(package.DataElements[i].DataElementExtendedGuid, decodedPackage.DataElements[i].DataElementExtendedGuid);
+            Assert.Equal(package.DataElements[i].SerialNumber, decodedPackage.DataElements[i].SerialNumber);
+            Assert.Equal(package.DataElements[i].DataElementType, decodedPackage.DataElements[i].DataElementType);
+            Assert.Equal(package.DataElements[i].Data, decodedPackage.DataElements[i].Data);
+        }
+
+        var response = new FsshttpbResponse
+        {
+            DataElementPackage = package,
+            SubResponses =
+            {
+                new FsshttpbSubResponse
+                {
+                    RequestId = 7,
+                    RequestType = RequestTypes.QueryChanges,
+                    Data = new QueryChangesSubResponseData
+                    {
+                        StorageIndexExtendedGuid = new ExGuid(400, Guid.Parse("11111111-2222-3333-4444-555555555555")),
+                        CellKnowledgeCellGuid = Guid.Parse("66666666-7777-8888-9999-aaaaaaaaaaaa"),
+                        CellKnowledgeTo = 90000,
+                        Waterline = 92000,
+                    },
+                },
+            },
+        };
+
+        var baselineWriter = new BinaryWriterEx();
+        response.Serialize(baselineWriter, profile);
+        byte[] expectedWire = baselineWriter.ToArray();
+
+        byte[] serializedWire = response.ToByteArray(profile);
+        Assert.Equal(expectedWire, serializedWire);
+        Assert.Equal(Convert.ToBase64String(expectedWire), response.ToBase64(profile));
+
+        // Returned buffers must be caller-owned and independent of cached DataElement arrays.
+        serializedWire[0] ^= 0xFF;
+        Assert.Equal(expectedWire, response.ToByteArray(profile));
+        Assert.Throws<ArgumentOutOfRangeException>(() => response.ToByteArray((FsshttpbSerializationProfile)99));
+        Assert.Throws<ArgumentOutOfRangeException>(() => response.ToBase64((FsshttpbSerializationProfile)99));
+    }
+
+    private static DataElementPackage CreatePackage(int count)
+    {
+        uint[] indices = [0, 31, 32, 1023, 1024, 131071, 131072, uint.MaxValue];
+        var guid = Guid.Parse("01234567-89ab-cdef-0123-456789abcdef");
+        var serialGuid = Guid.Parse("fedcba98-7654-3210-fedc-ba9876543210");
+        byte[] smallBlob = StorageManifestBuilder.BuildObjectDataBlobDataElement(
+            new ExGuid(1, guid), SerialNumber.Null, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }).Data!;
+        var package = new DataElementPackage();
+        for (int i = 0; i < count; i++)
+        {
+            ExGuid id = i % 17 == 0 ? ExGuid.Null : new ExGuid(indices[i % indices.Length], guid);
+            SerialNumber serial = i % 13 == 0 ? SerialNumber.Null : new SerialNumber(serialGuid, (ulong)(i + 1));
+            byte[]? data = i % 5 == 0 ? null : smallBlob;
+            package.DataElements.Add(new DataElement(DataElementType.ObjectDataBLOBDataElementData, id, serial)
+            {
+                Data = data,
+            });
+        }
+        return package;
     }
 }

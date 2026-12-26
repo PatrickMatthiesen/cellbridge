@@ -15,29 +15,47 @@ public sealed class DataElementPackage
     /// <summary>The data elements in the package.</summary>
     public List<DataElement> DataElements { get; set; }
 
+    // A conservative buffer hint, independent of wire length calculation.
+    // Count payload bytes once, allowing 64 bytes per element for headers,
+    // type, identity and serial. No payload or metadata is serialized here.
+    internal long EstimateCapacity()
+    {
+        long bytes = 7L + 64L * DataElements.Count;
+        foreach (var element in DataElements) bytes += element.Data?.Length ?? 0;
+        return bytes;
+    }
+
     /// <summary>Serializes the package to the writer.</summary>
     public void Serialize(BinaryWriterEx writer) => Serialize(writer, FsshttpbSerializationProfile.Current);
 
     /// <summary>Serializes the package using the selected wire profile.</summary>
     public void Serialize(BinaryWriterEx writer, FsshttpbSerializationProfile profile)
     {
+        bool legacy = profile.UsesSharePointLegacyDataElementFraming();
+
+        if (writer.Capacity == 0)
+        {
+            long estimate = EstimateCapacity();
+            if (estimate <= Array.MaxLength) writer.GetSpan((int)estimate);
+        }
+
         // Length covers this compound object's immediate preamble only. Its
         // nested DataElements follow the reserved byte and precede the end
         // header; they are not part of the declared length.
-        if (profile.UsesSharePointLegacyDataElementFraming())
-            new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.DataElementPackage, 1).Serialize(writer);
+        if (legacy)
+            StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.DataElementPackage, 1);
         else
-            new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.DataElementPackage, 1).Serialize(writer);
+            StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.DataElementPackage, 1);
         writer.WriteByte(0); // Reserved
         foreach (var dataElement in DataElements)
         {
             dataElement.Serialize(writer, profile);
         }
 
-        if (profile.UsesSharePointLegacyDataElementFraming())
-            new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.DataElementPackage).Serialize(writer);
+        if (legacy)
+            StreamObjectHeaderEnd.WriteEnd8Bit(writer, StreamObjectTypeHeaderEnd.DataElementPackage);
         else
-            new StreamObjectHeaderEnd16Bit(StreamObjectTypeHeaderEnd.DataElementPackage).Serialize(writer);
+            StreamObjectHeaderEnd.WriteEnd16Bit(writer, StreamObjectTypeHeaderEnd.DataElementPackage);
     }
 
     /// <summary>Deserializes a data element package from the reader.</summary>
@@ -127,9 +145,10 @@ public sealed class DataElement
     /// <summary>Serializes the data element using the selected wire profile.</summary>
     public void Serialize(BinaryWriterEx writer, FsshttpbSerializationProfile profile)
     {
-        WritePrefix(writer, profile);
+        bool legacy = profile.UsesSharePointLegacyDataElementFraming();
+        WritePrefix(writer, legacy);
         if (Data is not null) writer.WriteBytes(Data);
-        WriteEnd(writer, profile);
+        WriteEnd(writer, legacy);
     }
 
     /// <summary>Measures the wire length without copying the type-specific payload.</summary>
@@ -138,37 +157,43 @@ public sealed class DataElement
     /// <summary>Measures the wire length for the selected framing profile.</summary>
     public long GetSerializedLength(FsshttpbSerializationProfile profile)
     {
-        var writer = new BinaryWriterEx();
-        WritePrefix(writer, profile);
-        WriteEnd(writer, profile);
-        return checked(writer.Length + (Data?.LongLength ?? 0));
+        bool legacy = profile.UsesSharePointLegacyDataElementFraming();
+        int metadataLength = GetMetadataLength();
+        int startHeaderSize = legacy && metadataLength <= StreamObjectHeaderStart.Max16BitLength
+            ? 2
+            : StreamObjectHeaderStart.Get32BitHeaderSize(metadataLength);
+        int endHeaderSize = legacy ? 1 : 2;
+        return checked((long)startHeaderSize + metadataLength + (Data?.LongLength ?? 0) + endHeaderSize);
     }
 
-    private void WritePrefix(BinaryWriterEx writer, FsshttpbSerializationProfile profile)
+    private int GetMetadataLength() =>
+        DataElementExtendedGuid.GetSerializedLength() +
+        SerialNumber.GetSerializedLength() +
+        Compact64bitInt.GetSerializedLength((ulong)DataElementType);
+
+    private void WritePrefix(BinaryWriterEx writer, bool legacy)
     {
-        var metadataWriter = new BinaryWriterEx();
-        DataElementExtendedGuid.Serialize(metadataWriter);
-        SerialNumber.Serialize(metadataWriter);
-        new Compact64bitInt((ulong)DataElementType).Serialize(metadataWriter);
-        byte[] metadata = metadataWriter.ToArray();
+        int metadataLength = GetMetadataLength();
 
         // The DataElement start length covers only the immediate metadata
         // fields. DataElementData follows that region and the compound end
         // header terminates the complete element. This is the framing used by
         // the Microsoft Interop-TestSuites parser.
-        if (profile.UsesSharePointLegacyDataElementFraming() && metadata.Length <= StreamObjectHeaderStart.Max16BitLength)
-            new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.DataElement, metadata.Length).Serialize(writer);
+        if (legacy && metadataLength <= StreamObjectHeaderStart.Max16BitLength)
+            StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.DataElement, metadataLength);
         else
-            new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.DataElement, metadata.Length).Serialize(writer);
-        writer.WriteBytes(metadata);
+            StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.DataElement, metadataLength);
+        DataElementExtendedGuid.Serialize(writer);
+        SerialNumber.Serialize(writer);
+        Compact64bitInt.Write(writer, (ulong)DataElementType);
     }
 
-    private static void WriteEnd(BinaryWriterEx writer, FsshttpbSerializationProfile profile)
+    private static void WriteEnd(BinaryWriterEx writer, bool legacy)
     {
-        if (profile.UsesSharePointLegacyDataElementFraming())
-            new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.DataElement).Serialize(writer);
+        if (legacy)
+            StreamObjectHeaderEnd.WriteEnd8Bit(writer, StreamObjectTypeHeaderEnd.DataElement);
         else
-            new StreamObjectHeaderEnd16Bit(StreamObjectTypeHeaderEnd.DataElement).Serialize(writer);
+            StreamObjectHeaderEnd.WriteEnd16Bit(writer, StreamObjectTypeHeaderEnd.DataElement);
     }
 
     /// <summary>Deserializes a data element from the reader (data kept raw).</summary>

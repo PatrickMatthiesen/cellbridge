@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+
 namespace CellBridge.FssHttpB;
 
 /// <summary>
@@ -26,6 +28,8 @@ public sealed class SerialNumber
     /// <summary>Whether this serial number represents the null encoding.</summary>
     public bool IsNull => Guid == System.Guid.Empty;
 
+    internal int GetSerializedLength() => IsNull ? 1 : 25;
+
     /// <summary>Serializes the serial number to the writer.</summary>
     public void Serialize(BinaryWriterEx writer)
     {
@@ -35,9 +39,11 @@ public sealed class SerialNumber
             return;
         }
 
-        writer.WriteByte(0x80);
-        ExGuid.WriteGuid(writer, Guid);
-        writer.WriteUInt64(Value);
+        Span<byte> span = writer.GetSpan(25);
+        span[0] = 0x80;
+        Guid.TryWriteBytes(span[1..17]);
+        BinaryPrimitives.WriteUInt64LittleEndian(span[17..], Value);
+        writer.Advance(25);
     }
 
     /// <summary>Deserializes a serial number from the reader.</summary>

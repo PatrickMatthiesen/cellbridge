@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+
 namespace CellBridge.FssHttpB;
 
 /// <summary>
@@ -24,70 +26,48 @@ public sealed class Compact64bitInt
     /// <summary>Implicitly converts a Compact64bitInt to an ulong.</summary>
     public static implicit operator ulong(Compact64bitInt c) => c.Value;
 
+    /// <summary>Returns the encoded wire byte length of <paramref name="v"/>.</summary>
+    internal static int GetSerializedLength(ulong v) => v switch
+    {
+        <= 0x7FUL => 1,
+        <= 0x3FFFUL => 2,
+        <= 0x1FFFFFUL => 3,
+        <= 0xFFFFFFFUL => 4,
+        <= 0x7FFFFFFFFUL => 5,
+        <= 0x3FFFFFFFFFFUL => 6,
+        <= 0x1FFFFFFFFFFFFUL => 7,
+        _ => 9,
+    };
+
     /// <summary>
     /// Serializes the compact integer to the writer.
     /// The type prefix is k zero bits followed by a 1 bit (i.e. the type value
     /// 2^k written in k+1 bits), followed by the value in 7*(k+1) bits
     /// (64 bits for k=7). A value of 0 is encoded as 8 zero bits.
     /// </summary>
-    public void Serialize(BinaryWriterEx writer)
+    public void Serialize(BinaryWriterEx writer) => Write(writer, Value);
+
+    internal static void Write(BinaryWriterEx writer, ulong v)
     {
-        var bits = new BitWriter(writer);
-        ulong v = Value;
-
-        if (v == 0)
+        if (v <= 0x7F)
         {
-            bits.WriteBits(0, 8);
-        }
-        else if (v <= 0x7F)
-        {
-            bits.WriteBits(1, 1);
-            bits.WriteBits((uint)v, 7);
-        }
-        else if (v <= 0x3FFF)
-        {
-            bits.WriteBits(0, 1);
-            bits.WriteBits(1, 1);
-            bits.WriteBits((uint)(v & 0x3FFF), 14);
-        }
-        else if (v <= 0x1FFFFF)
-        {
-            bits.WriteBits(0, 2);
-            bits.WriteBits(1, 1);
-            bits.WriteBits((uint)(v & 0x1FFFFF), 21);
-        }
-        else if (v <= 0xFFFFFFF)
-        {
-            bits.WriteBits(0, 3);
-            bits.WriteBits(1, 1);
-            bits.WriteBits((uint)(v & 0xFFFFFFF), 28);
-        }
-        else if (v <= 0x7FFFFFFFF)
-        {
-            bits.WriteBits(0, 4);
-            bits.WriteBits(1, 1);
-            bits.WriteBits(v, 35);
-        }
-        else if (v <= 0x3FFFFFFFFFF)
-        {
-            bits.WriteBits(0, 5);
-            bits.WriteBits(1, 1);
-            bits.WriteBits(v, 42);
-        }
-        else if (v <= 0x1FFFFFFFFFFFF)
-        {
-            bits.WriteBits(0, 6);
-            bits.WriteBits(1, 1);
-            bits.WriteBits(v, 49);
-        }
-        else
-        {
-            bits.WriteBits(0, 7);
-            bits.WriteBits(1, 1);
-            bits.WriteBits(v, 64);
+            writer.WriteByte(v == 0 ? (byte)0 : (byte)((v << 1) | 1));
+            return;
         }
 
-        bits.Flush();
+        int width = GetSerializedLength(v);
+        if (width == 9)
+        {
+            writer.WriteByte(0x80);
+            writer.WriteUInt64(v);
+            return;
+        }
+
+        // For widths 2..7 the low bit of the prefix is at width - 1.
+        // Store only the indicated little-endian bytes of the packed value.
+        Span<byte> encoded = stackalloc byte[sizeof(ulong)];
+        BinaryPrimitives.WriteUInt64LittleEndian(encoded, (v << width) | (1UL << (width - 1)));
+        writer.WriteBytes(encoded[..width]);
     }
 
     /// <summary>

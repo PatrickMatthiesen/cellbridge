@@ -2,7 +2,9 @@ using System.Collections.Immutable;
 using System.Text.Json;
 using CellBridge.AspNetCore;
 using CellBridge.FssHttp;
+using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
+using CellBridge.Storage.InMemory;
 using CellBridge.TestFixtures;
 
 namespace CellBridge.Storage.Tests;
@@ -13,16 +15,66 @@ public sealed class CoordinationChangeTests
     public async Task MetadataReadDoesNotLoadHistoryOrChangeThePublishedPackage()
     {
         var memory = StorageTestDocuments.Memory();
-        var provider = new StorageProvider(new ControlOnlyRepository(memory.Documents), memory.Content);
+        var repository = new ControlOnlyRepository(memory.Documents);
+        var provider = new StorageProvider(repository, memory.Content);
         var service = new CellBridgeDocumentService(provider);
         var state = (await service.CreateAsync("/read-history.docx", MinimalDocx.Create(), TestActor.Value))!;
-        var file = HostIntegrationTests.File(state.ResourceId, SubRequestType.WhoAmI, SubRequestType.LockStatus);
-        var result = await new CellBridgeRequestProcessor(service).ExecuteAsync(new() { Requests = { file } }, "https://host.test", TestActor.Value);
-        Assert.All(result.Response.Responses[0].SubResponses, response => Assert.Equal("Success", response.ErrorCode));
+        var file = HostIntegrationTests.File(state.ResourceId, SubRequestType.WhoAmI, SubRequestType.LockStatus,
+            SubRequestType.ServerTime, SubRequestType.Cell);
+        var query = new FsshttpbCellRequest
+        {
+            SubRequests = { new(RequestTypes.QueryAccess) { RequestId = 41, Data = new QueryAccessSubRequestData() } },
+        };
+        HostIntegrationTests.SetBinary(file.SubRequests[3], query.ToByteArray());
+        var reader = TestActor.Value with { AccessLimit = new(state.ResourceId, DocumentAccess.Read) };
+        var result = await new CellBridgeRequestProcessor(service).ExecuteAsync(new() { Requests = { file } }, "https://host.test", reader);
+        var operations = Assert.Single(result.Response.Responses).SubResponses;
+        Assert.All(operations, response => Assert.Equal("Success", response.ErrorCode));
+        Assert.Equal(reader.Identity.Login, operations[0].SubResponseDataAttributes["UserLogin"]);
+        var binary = FsshttpbResponse.FromBytes(operations[3].SubResponseDataBase64!);
+        var access = Assert.IsType<QueryAccessSubResponseData>(Assert.Single(binary.SubResponses).Data);
+        Assert.Null(access.ReadAccessError);
+        Assert.Equal(CellBridgeAuthorization.AccessDeniedHResult, access.WriteAccessError!.ErrorCode);
+        Assert.Equal(0, repository.Mutations);
         var after = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!;
         Assert.Equal(state.StateVersion, after.StateVersion);
         Assert.Equal(state.Package, after.Package);
         Assert.Equal(state.Counters.Revisions, after.Counters.Revisions);
+    }
+
+    [Fact]
+    public async Task ServerTimePublishesDueEditorExpiryOnlyOnce()
+    {
+        var clock = new ManualClock();
+        var content = new InMemoryContentStore();
+        var repository = new ControlOnlyRepository(new InMemoryDocumentRepository(content, clock: clock));
+        var service = new CellBridgeDocumentService(new(repository, content));
+        var state = (await service.CreateAsync("/expire.docx", MinimalDocx.Create(), TestActor.Value))!;
+        var processor = new CellBridgeRequestProcessor(service);
+        var join = HostIntegrationTests.File(state.ResourceId, SubRequestType.EditorsTable);
+        join.SubRequests[0].SubRequestDataAttributes["EditorsTableRequestType"] = "JoinEditingSession";
+        join.SubRequests[0].SubRequestDataAttributes["ClientID"] = Guid.NewGuid().ToString();
+        join.SubRequests[0].SubRequestDataAttributes["Timeout"] = "3600";
+        join.SubRequests[0].SubRequestDataAttributes["AsEditor"] = "true";
+        await Execute(join);
+        Assert.Equal(0, repository.ControlReads);
+        Assert.Equal(1, repository.Mutations);
+        var current = (await repository.ReadControlAsync(state.ResourceId))!;
+        clock.Now = new DateTimeOffset(Assert.Single(current.Editors).ExpiresUtc).AddSeconds(1);
+        var file = HostIntegrationTests.File(state.ResourceId, SubRequestType.ServerTime, SubRequestType.WhoAmI);
+        var response = await Execute(file);
+        Assert.Equal(clock.Now.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            response.SubResponses[0].SubResponseDataAttributes["ServerTime"]);
+        Assert.Equal(2, repository.Mutations);
+        Assert.Empty((await repository.ReadControlAsync(state.ResourceId))!.Editors);
+
+        async Task<FssHttpResponse> Execute(FssHttpRequest request)
+        {
+            var result = await processor.ExecuteAsync(new() { Requests = { request } }, "https://host.test", TestActor.Value);
+            var response = Assert.Single(result.Response.Responses);
+            Assert.All(response.SubResponses, sub => Assert.Equal("Success", sub.ErrorCode));
+            return response;
+        }
     }
 
     [Fact]
@@ -72,8 +124,29 @@ public sealed class CoordinationChangeTests
         }
     }
 
+    private sealed class ManualClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = new(2040, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
     private sealed class ControlOnlyRepository(IDocumentRepository inner) : RepositoryTestProxy(inner)
     {
+        public int ControlReads { get; private set; }
+        public int Mutations { get; private set; }
+
+        public override ValueTask<DocumentControlRead?> ReadControlAsync(Guid id, CancellationToken ct = default)
+        {
+            ControlReads++;
+            return Inner.ReadControlAsync(id, ct);
+        }
+
+        public override ValueTask<ControlResult> ExecuteControlAsync(DocumentControlCommand command, CancellationToken ct = default)
+        {
+            Mutations++;
+            return Inner.ExecuteControlAsync(command, ct);
+        }
+
         public override ValueTask<DocumentRevisionPage?> ReadRevisionsAsync(Guid id, int offset, int limit, ulong? beforeRevision = null, CancellationToken ct = default) => throw new InvalidOperationException("Metadata reads must not load history.");
         public override ValueTask<DocumentRevisionSelection?> ReadRevisionAsync(Guid id, ulong number, CancellationToken ct = default) => throw new InvalidOperationException("Metadata reads must not load history.");
         public override ValueTask<PartitionRead?> ReadPartitionAsync(Guid id, PartitionReadRequest request, CancellationToken ct = default) => throw new InvalidOperationException("Metadata reads must not load graph records.");

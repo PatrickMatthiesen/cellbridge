@@ -9,20 +9,60 @@ public sealed partial class CellBridgeDocumentService
         CellBridgeActor actor, CancellationToken cancellationToken,
         (long LifecycleGeneration, ulong RevisionNumber)? observedRevision = null)
     {
-        for (var attempt = 0; attempt < 4; attempt++)
+        var requiredAccess = CellBridgeAuthorization.RequiredAccess(request);
+        DocumentHead? headForMutation = null;
+
+        if (IsReadOnlyControl(request))
         {
             var current = await provider.Documents.ReadControlAsync(resourceId, cancellationToken) ?? throw MissingDocument();
-            actor = await AuthorizeActorAsync(actor, current.Head, CellBridgeAuthorization.RequiredAccess(request), cancellationToken);
-            if (!Access(actor, current.Head).HasFlag(CellBridgeAuthorization.RequiredAccess(request)))
+            var hadAdmission = actor.Authorization is not null;
+            actor = await AuthorizeActorAsync(actor, current.Head, requiredAccess, cancellationToken);
+            if (!hadAdmission && actor.Authorization is not null)
+                current = await provider.Documents.ReadControlAsync(resourceId, cancellationToken) ?? throw MissingDocument();
+            if (!Access(actor, current.Head).HasFlag(requiredAccess))
                 return new(current, false) { ErrorCode = "FileUnauthorizedAccess" };
-            var admission = Admission(actor, current.Head);
+
+            var preview = DocumentControlReducer.Apply(current,
+                new DocumentControlCommand.Office(resourceId, Admission(actor, current.Head), request)
+                    { ObservedRevision = observedRevision },
+                provider.Limits);
+            if (!preview.Changed) return preview;
+            headForMutation = current.Head;
+        }
+
+        ControlResult? lastResult = null;
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            var head = headForMutation ?? await CurrentAsync(resourceId, cancellationToken);
+            headForMutation = null;
+            actor = await AuthorizeActorAsync(actor, head, requiredAccess, cancellationToken);
+            if (!Access(actor, head).HasFlag(requiredAccess))
+                return new(await provider.Documents.ReadControlAsync(resourceId, cancellationToken) ?? throw MissingDocument(), false)
+                    { ErrorCode = "FileUnauthorizedAccess" };
+            var admission = Admission(actor, head);
             var result = await provider.Documents.ExecuteControlAsync(
                 new DocumentControlCommand.Office(resourceId, admission, request) { ObservedRevision = observedRevision },
                 cancellationToken);
-            if (!result.Changed && result.Current.Head.StateVersion != admission.StateVersion) continue;
+            if (!result.Changed && result.Current.Head.StateVersion != admission.StateVersion)
+            {
+                if (result.Current.Head.IsDeleted) throw MissingDocument();
+                headForMutation = result.Current.Head;
+                lastResult = result;
+                continue;
+            }
             return result;
         }
-        var latest = await provider.Documents.ReadControlAsync(resourceId, cancellationToken) ?? throw MissingDocument();
+        var latest = lastResult?.Current ?? await provider.Documents.ReadControlAsync(resourceId, cancellationToken) ?? throw MissingDocument();
         return new(latest, false) { ErrorCode = "SubRequestFail" };
     }
+
+    private static bool IsReadOnlyControl(FssHttpSubRequest request) => request.Type switch
+    {
+        SubRequestType.WhoAmI or SubRequestType.ServerTime or SubRequestType.GetDocMetaInfo or
+            SubRequestType.LockStatus or SubRequestType.AmIAlone => true,
+        SubRequestType.SchemaLock => request.SubRequestDataAttributes.GetValueOrDefault("SchemaLockRequestType") == "CheckLockAvailability",
+        SubRequestType.ExclusiveLock => request.SubRequestDataAttributes.GetValueOrDefault("ExclusiveLockRequestType") == "CheckLockAvailability",
+        SubRequestType.Coauth => request.SubRequestDataAttributes.GetValueOrDefault("CoauthRequestType") is "GetCoauthoringStatus" or "CheckLockAvailability",
+        _ => false,
+    };
 }

@@ -28,50 +28,42 @@ public sealed class ExGuid
     /// <summary>Whether this ExGuid represents the null encoding.</summary>
     public bool IsNull => Guid == System.Guid.Empty;
 
+    internal int GetSerializedLength() =>
+        Guid == System.Guid.Empty ? 1 : Value switch
+        {
+            <= 0x1Fu => 17,
+            <= 0x3FFu => 18,
+            <= 0x1FFFFu => 19,
+            _ => 21,
+        };
+
     /// <summary>Serializes the ExGuid to the writer.</summary>
     public void Serialize(BinaryWriterEx writer)
     {
-        var bits = new BitWriter(writer);
-
         if (Guid == System.Guid.Empty)
         {
-            bits.WriteBits(0, 8);
-            bits.Flush();
+            writer.WriteByte(0);
             return;
         }
 
-        uint v = Value;
-        if (v <= 0x1F)
+        // The three compact forms use the low 3, 6 or 7 bits for the
+        // prefix. The full form has a separate prefix byte.
+        if (Value <= 0x1F)
+            writer.WriteByte((byte)(0x04 | (Value << 3)));
+        else if (Value <= 0x3FF)
+            writer.WriteUInt16((ushort)(0x20 | (Value << 6)));
+        else if (Value <= 0x1FFFF)
         {
-            // 2 zero bits then a 1 (type value 4 in 3 bits), then a 5-bit value.
-            bits.WriteBits(0, 2);
-            bits.WriteBits(1, 1);
-            bits.WriteBits(v, 5);
-        }
-        else if (v <= 0x3FF)
-        {
-            // 5 zero bits then a 1 (type value 32 in 6 bits), then a 10-bit value.
-            bits.WriteBits(0, 5);
-            bits.WriteBits(1, 1);
-            bits.WriteBits(v, 10);
-        }
-        else if (v <= 0x1FFFF)
-        {
-            // 6 zero bits then a 1 (type value 64 in 7 bits), then a 17-bit value.
-            bits.WriteBits(0, 6);
-            bits.WriteBits(1, 1);
-            bits.WriteBits(v, 17);
+            uint encoded = 0x40 | (Value << 7);
+            writer.WriteUInt16((ushort)encoded);
+            writer.WriteByte((byte)(encoded >> 16));
         }
         else
         {
-            // 7 zero bits then a 1 (type value 128 in 8 bits), then a 32-bit value.
-            bits.WriteBits(0, 7);
-            bits.WriteBits(1, 1);
-            bits.WriteBits(v, 32);
+            writer.WriteByte(0x80);
+            writer.WriteUInt32(Value);
         }
-
-        bits.Flush();
-        WriteGuid(writer, Guid);
+        writer.WriteGuid(Guid);
     }
 
     /// <summary>Deserializes an ExGuid from the reader.</summary>
@@ -109,13 +101,7 @@ public sealed class ExGuid
     }
 
     /// <summary>Writes a GUID in the MS-FSSHTTPB wire order (mixed-endian).</summary>
-    internal static void WriteGuid(BinaryWriterEx writer, Guid guid)
-    {
-        byte[] bytes = guid.ToByteArray();
-        // .NET Guid.ToByteArray is already in the mixed-endian order the
-        // protocol uses (3 little-endian uints followed by 8 big-endian bytes).
-        writer.WriteBytes(bytes);
-    }
+    internal static void WriteGuid(BinaryWriterEx writer, Guid guid) => writer.WriteGuid(guid);
 
     /// <summary>Reads a GUID in the MS-FSSHTTPB wire order.</summary>
     internal static Guid ReadGuid(BinaryReaderEx reader)

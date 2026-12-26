@@ -138,10 +138,11 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
             // Each operation has its own publication boundary. Queries keep
             // their own knowledge/constraints and share a union of immutable payloads.
             var queries = new QueryChangesResponseAssembler(response, provider.Limits.MaxGraphBytes, request.HashOptions, hashing);
-            foreach (var operation in request.SubRequests)
+            for (var index = 0; index < request.SubRequests.Count; index++)
             {
+                var operation = request.SubRequests[index];
                 cancellationToken.ThrowIfCancellationRequested();
-                state = await CurrentAsync(id, cancellationToken);
+                if (index > 0) state = await CurrentAsync(id, cancellationToken);
                 operationActor = await AuthorizeActorAsync(actor, state,
                     operation.RequestType == RequestTypes.QueryAccess ? DocumentAccess.None :
                     operation.RequestType is RequestTypes.PutChanges or RequestTypes.AllocateExtendedGuidRange
