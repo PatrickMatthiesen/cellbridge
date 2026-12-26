@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { assertNoNode, assertNotSameNode, assertSameNode } from './test-assets.mjs';
+import { assertNoNode, assertNotSameNode, assertSameNode, cleanupAfterTest } from './test-assets.mjs';
 import {
     cell, sheet, view, conflict, offline, base, internalLink, mouse, openWorkbook,
     openWorkbookWithResponder, clipboardEvent,
@@ -476,7 +476,7 @@ test('arrow navigation writes selection only to the cells that change', async t 
     const grid = editor.element('grid');
     const { MutationObserver } = grid.ownerDocument.defaultView;
     const observer = new MutationObserver(() => {});
-    t.after(() => observer.disconnect());
+    cleanupAfterTest(t, () => observer.disconnect());
     observer.observe(rows, { subtree: true, attributes: true, attributeFilter: ['aria-selected'] });
     const query = t.mock.method(rows, 'querySelectorAll');
     const changed = () => observer.takeRecords().map(record => record.target.id).sort();

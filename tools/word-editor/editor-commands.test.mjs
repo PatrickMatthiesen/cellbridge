@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
-import { assertNoNode, assertSameNode, assertSameNodes } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, assertSameNodes, closeAfterTest } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const [iconsScript, toolbarScript, commandsScript] = await Promise.all(['editor-icons.js', 'editor-toolbar.js', 'editor-commands.js']
@@ -25,9 +25,8 @@ async function setup(t, name, { platform = 'Linux', scheme, recent } = {}) {
     const trigger = document.querySelector('.editor-command-trigger');
     const panel = document.getElementById(trigger.getAttribute('aria-controls'));
     const input = panel.querySelector('[role="combobox"]');
-    t.after(() => {
-        if (!panel.hidden) trigger.click();
-        window.close();
+    closeAfterTest(t, window, undefined, {
+        close() { if (!panel.hidden) trigger.click(); },
     });
     const key = (node, key, options = {}) => {
         const event = new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });

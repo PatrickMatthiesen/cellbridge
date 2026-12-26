@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { assertNoNode, assertSameNode, assertSameNodes, readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, assertSameNodes, assertSameNodeSet, readAsset } from './test-assets.mjs';
 import {
     shape, conflict, get, change, post, postEdit, proof, chained, restore, firstSlide, secondSlide,
     thirdSlide, identifiedRevision, placeholderShape, withAppendedSlide, openEditor, assertThumbnailLabel,
@@ -697,7 +697,7 @@ test('Slides labels every sectioned thumbnail and updates membership after a mov
 
     const [previous, selected, next] = rail.children;
     assertSameNodes(rail.children, [second, first, third]);
-    assert.deepEqual(editor.thumbnailObserver.targets, new Set([first, second, third]));
+    assertSameNodeSet(editor.thumbnailObserver.targets, [first, second, third]);
     assertSameNode(first.querySelector('.shape'), firstPreview);
     assertSameNode(second.querySelector('.shape'), secondPreview);
     assertNoNode(third.querySelector('.shape'));

@@ -53,6 +53,14 @@ export function assertSameNodes(actual, expected, message) {
     }
 }
 
+// Observer targets are unordered. Report the missing node without handing
+// the assertion formatter a Set containing an entire jsdom document.
+export function assertSameNodeSet(actual, nodes) {
+    const expected = new Set(nodes);
+    assert.equal(actual.size, expected.size);
+    for (const node of expected) assert.ok(actual.has(node), `Missing ${describeNode(node)}`);
+}
+
 // jsdom evaluates classic scripts. Compile each editor once per test file from
 // source so individual tests can supply the session or chart helpers they use.
 export function readAsset(name) {
@@ -68,21 +76,24 @@ export function readAsset(name) {
     return bundles.get(name);
 }
 
-// Node keeps after hooks for the whole file. Isolate the hook from the editor
-// fixture's closures and release each jsdom window as soon as its test ends.
-export function closeAfterTest(t, window, unexpectedRequests, extra) {
+// Node retains after hooks for the whole file. Drop each fixture's closure
+// once its resources are closed, even when cleanup fails.
+export function cleanupAfterTest(t, dispose) {
     t.after(() => {
-        const resource = extra;
-        extra = undefined;
+        const run = dispose;
+        dispose = undefined;
+        return run();
+    });
+}
+
+export function closeAfterTest(t, window, unexpectedRequests, extra) {
+    cleanupAfterTest(t, () => {
         try {
-            if (typeof resource?.destroy === 'function') resource.destroy();
-            else resource?.close?.();
+            if (typeof extra?.destroy === 'function') extra.destroy();
+            else extra?.close?.();
         } finally {
             window?.close();
-            window = undefined;
         }
-        const requests = unexpectedRequests;
-        unexpectedRequests = undefined;
-        if (requests) assert.deepEqual(requests, []);
+        if (unexpectedRequests) assert.deepEqual(unexpectedRequests, []);
     });
 }

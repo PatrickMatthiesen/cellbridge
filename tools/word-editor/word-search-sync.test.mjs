@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
-import { assertNoNode, assertSameNode } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, cleanupAfterTest } from './test-assets.mjs';
 import {
     run, paragraph, typography, imported, conflictResponse, openWord, textNode, select, typeText,
     saveShortcut, press, hidePage, plain, mergeable, remote, collaborative, revision, comment,
@@ -34,7 +34,7 @@ async function openFind(t, text = 'Ab.1 ab.2 AbX3') {
                 });
             `, { eval: true, workerData: blob });
             this.thread.on('message', data => this.onmessage({ data }));
-            t.after(() => this.thread.terminate());
+            cleanupAfterTest(t, () => this.thread.terminate());
         }
         postMessage(data) { this.thread.postMessage(data); }
         terminate() { this.thread.terminate(); }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
-import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
+import { assertSameNode, assertSameNodeSet, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const script = await readAsset('editor-session.js');
@@ -50,7 +50,7 @@ test('panels keep focus on the trigger until the editor moves it and follow the 
     assert.equal(window.getComputedStyle(dialog).position, 'fixed');
     assert.equal(window.getComputedStyle(dialog).overflow, 'auto');
     assert.equal(recovery.hasAttribute('data-editor-panel'), false);
-    assert.deepEqual(observed, new Set([dialog, anchor]));
+    assertSameNodeSet(observed, [dialog, anchor]);
     assert.deepEqual(position(), ['80px', '95px']);
     rect.x = 750;
     rect.y = 510;

@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
 import { closeAfterTest, readAsset } from './test-assets.mjs';
 
@@ -18,12 +16,7 @@ export const sessionScript = await readAsset('editor-session.js');
 export const toolbarScript = await readFile(new URL('editor-toolbar.js', assets), 'utf8');
 export const menuScript = await readFile(new URL('editor-menu.js', assets), 'utf8');
 // jsdom does not execute module scripts. Bundle the same entry point in memory.
-const { outputFiles: [script] } = await build({
-    entryPoints: [fileURLToPath(new URL('word.js', assets))],
-    bundle: true,
-    format: 'iife',
-    write: false,
-});
+const script = await readAsset('word.js');
 export const run = (text, sourceRun, formatting = {}) => ({
     text, sourceRun, bold: false, italic: false, underline: false, strike: false,
     font: null, size: null, color: null, ...formatting,
@@ -174,7 +167,7 @@ export async function openWord(t, {
     window.eval(sessionScript);
     window.eval(menuScript);
     if (loadToolbar) window.eval(toolbarScript);
-    window.eval(script.text);
+    window.eval(script);
     await setImmediate();
     const byId = id => document.getElementById(id);
     const status = () => byId('save-status').dataset.state;

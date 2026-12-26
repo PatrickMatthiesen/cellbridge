@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { assertNoNode, assertNotSameNode, assertSameNode, assertSameNodes } from './test-assets.mjs';
+import { assertNoNode, assertNotSameNode, assertSameNode, assertSameNodes, assertSameNodeSet } from './test-assets.mjs';
 import {
     shape, revision, conflict, get, change, post, postEdit, proof, chained, restore, firstSlide, secondSlide,
     identifiedRevision, withAppendedSlide, openEditor, assertThumbnailLabel, notesRevision, slideCommands,
@@ -1408,7 +1408,7 @@ test('Slides removes thumbnail observations on undo and restores them after page
     assert.equal(removed.isConnected, false);
     observer.show(removed, true);
     assertSameNodes(rail.children, [first, second]);
-    assert.deepEqual(observer.targets, new Set([first, second]));
+    assertSameNodeSet(observer.targets, [first, second]);
     assertSameNode(second.querySelector('img'), picture);
     observer.show(second, false);
     observer.show(second, true);
