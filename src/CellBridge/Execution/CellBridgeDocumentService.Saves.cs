@@ -62,10 +62,7 @@ public sealed partial class CellBridgeDocumentService
             if (!Access(actor, head).HasFlag(DocumentAccess.Write)) return Wrap(CellBridgeAuthorization.Denied(operation), head);
             if (head.LifecycleGeneration != initial.LifecycleGeneration)
                 return Wrap(Failure(operation.RequestId, CellErrorCode.CoherencyFailure, "The document lifecycle changed."), head);
-            if (expectedPackage is not null && (expectedPackage.ResourceId != head.ResourceId ||
-                expectedPackage.LifecycleGeneration != head.LifecycleGeneration ||
-                expectedPackage.RevisionNumber != head.LatestRevisionNumber ||
-                expectedPackage.Root.StorageIndex != head.Package.Root.StorageIndex))
+            if (expectedPackage is not null && !MatchesPackageRevision(expectedPackage, head))
                 return Wrap(Failure(operation.RequestId, CellErrorCode.CoherencyFailure, "The selected file version changed."), head);
             if (preparation.Receipt is not null)
                 return await RepeatSaveAsync(id, identity, digest, operation.RequestId, actor, canAppend, cancellationToken);

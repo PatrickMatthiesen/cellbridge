@@ -339,13 +339,16 @@ public sealed class DocumentSessionScenarioTests
             CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, new()
             {
                 Mode = CellBridgeDocumentSessionMode.EagerWriter,
-                QueryPageBytes = whilePaging ? 1024UL : 4 * 1024 * 1024,
+                // A stale page may omit its index. The server must reject it before
+                // the client runs out of pages, even if the old cell still exists.
+                QueryPageBytes = 1024,
+                MaxQueryPages = whilePaging ? 2 : 1,
                 HostManagedCommit = (Guid.NewGuid(), first.Package),
             }));
         Assert.NotNull(published);
         Assert.NotEqual(first.Package.Root.Cell, published.Package.Root.Cell);
         Assert.NotEqual(first.Package.Root.StorageIndex, published.Package.Root.StorageIndex);
-        Assert.Equal(removeOldCell ? "HostCommitFileScopeUnavailable" : "CoherencyFailure", error.ErrorCode);
+        Assert.Equal("CoherencyFailure", error.ErrorCode);
         Assert.Equal(whilePaging ? 2 : 1, fileQueries);
     }
 

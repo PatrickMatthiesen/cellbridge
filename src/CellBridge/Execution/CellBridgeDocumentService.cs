@@ -202,7 +202,8 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                 }
                 if (operation.RequestType == RequestTypes.QueryChanges)
                 {
-                    var query = await QueryPartitionAsync(id, selectedKind, operation, operationActor, cancellationToken);
+                    var query = await QueryPartitionAsync(id, selectedKind, operation, operationActor,
+                        selectedKind == DocumentPartitionKind.FileContents ? expectedPackage : null, cancellationToken);
                     state = query.State;
                     queries.Append(query.Response, operation.Data as QueryChangesSubRequestData);
                     continue;
@@ -249,6 +250,10 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
     private ValueTask<DocumentHead> CurrentAsync(Guid id, CancellationToken cancellationToken) => GetCurrentAsync(id, cancellationToken);
     private async ValueTask<DocumentHead> GetCurrentAsync(Guid id, CancellationToken cancellationToken) =>
         await provider.Documents.FindAsync(new DocumentIdentity.Resource(id), cancellationToken) ?? throw MissingDocument();
+    private static bool MatchesPackageRevision(DocumentPackage expected, DocumentHead head) =>
+        expected.ResourceId == head.ResourceId && expected.LifecycleGeneration == head.LifecycleGeneration &&
+        expected.RevisionNumber == head.LatestRevisionNumber && expected.Root.StorageIndex == head.Package.Root.StorageIndex;
+
     private static CellExecution Wrap(FsshttpbSubResponse response, DocumentHead state)
     {
         var result = new FsshttpbResponse(); result.SubResponses.Add(response); return new(result, state);

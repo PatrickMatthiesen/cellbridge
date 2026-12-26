@@ -16,7 +16,6 @@ namespace CellBridge.Client;
 public sealed class CellBridgeDocumentSession : IAsyncDisposable
 {
     public const string ExcelSchemaLockId = "{29358EC1-E813-4793-8E70-ED0344E7B73C}";
-    internal const string HostCommitFileScopeUnavailable = "HostCommitFileScopeUnavailable";
 
     private const string EndpointProperty = "RealtimeTypingEndpointUrl";
     private const string TokenProperty = "DocumentAccessToken";
@@ -622,11 +621,8 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         var knowledge = current?.Knowledge;
         // A one-shot browser save already knows its file cell. Query its complete
         // dependency graph without loading payloads from unrelated revisions.
-        var hostRoot = partition == Guid.Empty ? _options.HostManagedCommit?.ExpectedPackage.Root : null;
-        var cell = scopeHostFile && hostRoot is not null ? IndexedDocumentGraph.Restore(hostRoot.Cell) : null;
-        var expectedIndex = purpose == QueryPurpose.Sync && hostRoot is not null
-            ? IndexedDocumentGraph.Restore(hostRoot.StorageIndex)
-            : null;
+        var hostPackage = partition == Guid.Empty ? _options.HostManagedCommit?.ExpectedPackage : null;
+        var cell = scopeHostFile && hostPackage is not null ? IndexedDocumentGraph.Restore(hostPackage.Root.Cell) : null;
         for (int page = 0; page < _options.MaxQueryPages; page++)
         {
             var binary = new FsshttpbCellRequest
@@ -647,7 +643,12 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                     },
                 },
             };
-            var outer = await SendSingleAsync(CreateRequest(CreateCellRequest(partition, binary)), cancellationToken);
+            var request = CreateRequest(CreateCellRequest(partition, binary));
+            // Partial pages can omit their storage index. Bind every page of the
+            // initial read to the same revision as the subsequent host upload.
+            if (purpose == QueryPurpose.Sync)
+                request.ExpectedPackage = hostPackage;
+            var outer = await SendSingleAsync(request, cancellationToken);
             if (purpose != QueryPurpose.Sync)
             {
                 if (outer.FailedCoalesceHResult is { } hresult)
@@ -657,20 +658,9 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                     throw new InvalidDataException("The file query did not establish that its data was persisted.");
             }
             var (response, operation) = ReadCell(outer, RequestTypes.QueryChanges);
-            if (expectedIndex is not null && cell is not null && operation.Status && operation.Error is
-                { Type: ErrorType.Cell, ErrorCode: (ulong)CellErrorCode.RequestNotSupported } error)
-                throw new CellBridgeProtocolException(HostCommitFileScopeUnavailable, error.ErrorMessage);
             CheckCellError(operation.Status, operation.Error);
             var query = operation.Data as QueryChangesSubResponseData ??
                 throw new InvalidDataException("Query response did not include QueryChanges data.");
-            // A publication can change the selected index between pages. Check before
-            // interpreting payloads that were selected for the old file cell.
-            if (expectedIndex is not null && !query.StorageIndexExtendedGuid.IsNull &&
-                !query.StorageIndexExtendedGuid.Equals(expectedIndex))
-            {
-                _ = DocumentSessionGraph.ReadKnowledge(query.KnowledgeBytes);
-                throw new CellBridgeProtocolException(nameof(CellErrorCode.CoherencyFailure), "The selected file version changed.");
-            }
 
             var elements = response.DataElementPackage?.DataElements ?? [];
             // A server can omit storage-index mappings already covered by client knowledge.

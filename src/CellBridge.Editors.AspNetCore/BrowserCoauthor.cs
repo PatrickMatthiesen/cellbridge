@@ -105,16 +105,6 @@ internal static class BrowserCoauthor
                     await session.NotifySavedAsync(deadline.Token);
                 return accepted.Package;
             }
-            catch (CellBridgeProtocolException error) when (error.ErrorCode == CellBridgeDocumentSession.HostCommitFileScopeUnavailable)
-            {
-                // A removed cell can reject a scoped query before it reports its index.
-                var documents = services.GetRequiredService<CellBridgeDocumentService>();
-                var latest = await documents.GetDocumentMetadataAsync(expected.ResourceId, boundActor, deadline.Token);
-                if (latest.Package.Root.StorageIndex == expected.Root.StorageIndex) throw;
-                if (!(await documents.GetAccessAsync(boundActor, latest, deadline.Token)).HasFlag(SaveAccess))
-                    throw Failure(HttpStatusCode.Forbidden, error);
-                throw Failure(HttpStatusCode.Conflict, error);
-            }
             finally
             {
                 try
@@ -257,7 +247,7 @@ internal static class BrowserCoauthor
                 operation.SubRequestDataAttributes.GetValueOrDefault("SchemaLockRequestType") == "GetLock")
                 LeaseAttempted = true;
 
-            if (request.ExpectedPackage is null)
+            if (operation.IsCellUpload != true)
                 return await host.ExecuteAsync(request, actor, origin, pathBase, cancellationToken);
 
             if (UploadAttempted) throw Failure(HttpStatusCode.ServiceUnavailable, outcomeUnknown: true);

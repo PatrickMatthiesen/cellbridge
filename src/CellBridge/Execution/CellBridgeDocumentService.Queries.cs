@@ -8,7 +8,8 @@ namespace CellBridge.AspNetCore;
 public sealed partial class CellBridgeDocumentService
 {
     private async ValueTask<CellExecution> QueryPartitionAsync(Guid id, DocumentPartitionKind kind,
-        FsshttpbCellSubRequest operation, CellBridgeActor actor, CancellationToken cancellationToken)
+        FsshttpbCellSubRequest operation, CellBridgeActor actor, DocumentPackage? expectedPackage,
+        CancellationToken cancellationToken)
     {
         var request = operation.Data as QueryChangesSubRequestData;
         ulong? revisionNumber = null;
@@ -61,6 +62,12 @@ public sealed partial class CellBridgeDocumentService
         }
         if (read.Current.IsDeleted) throw MissingDocument();
         Demand(actor, read.Current, DocumentAccess.Read);
+        // A host-managed save can race a replacement between query pages. Check
+        // the authorized snapshot before following the old cell or reading payloads.
+        if (expectedPackage is not null && (!MatchesPackageRevision(expectedPackage, read.Current) ||
+            read.Partition.StorageIndex != expectedPackage.Root.StorageIndex))
+            return Wrap(Failure(operation.RequestId, CellErrorCode.CoherencyFailure,
+                "The selected file version changed.", RequestTypes.QueryChanges), read.Current);
         if (unsupportedControls)
             return new(FileQueryResponseBuilder.Unsupported(operation.RequestId), read.Current);
         var partition = read.Partition;
