@@ -22,11 +22,10 @@ export function bindToolbarCommands() {
     toolstrip.addEventListener('mousedown', event => {
         if (event.button === 0 && event.target.closest('button')) event.preventDefault();
     });
-    for (const button of [controls.undo, controls.redo]) {
+    for (const [button, undoing] of [[controls.undo, true], [controls.redo, false]]) {
         button.addEventListener('mousedown', event => { if (event.button === 0) event.preventDefault(); });
+        button.addEventListener('click', () => applyHistory(undoing));
     }
-    bindCommand(controls.undo, () => applyHistory(true));
-    bindCommand(controls.redo, () => applyHistory(false));
     controls.painter.addEventListener('click', toggleFormatPainter);
     controls.editor.addEventListener('pointerup', event => {
         if (formatPainter && event.button === 0) paintSelection();

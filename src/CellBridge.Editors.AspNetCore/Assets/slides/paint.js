@@ -38,8 +38,10 @@ export function createShapePaint({ runEdit }) {
         const anchor = shape && canvas.contains(trigger) ? objects.get(shape) : ribbonAnchor(trigger);
         byId('slide-paint-label').textContent = label;
         paintReset.textContent = reset;
+        const documentColors = kind === 'background' ? model.deck.slides
+            .map(item => item.background).filter(color => colorHex.test(color)).map(color => color.toLowerCase()) : [];
         const { first, hex } = window.CellBridgeColors.render(paintPalette,
-            colorHex.test(current) ? current.toLowerCase() : '', applyPaint, 'slide-paint');
+            colorHex.test(current) ? current.toLowerCase() : '', applyPaint, 'slide-paint', { documentColors });
         drafts.paint = { kind, shape, slide, version: model.version, anchor, trigger, hex, initial: hex.value };
         const supportsGradient = kind === 'shapeFill' && canEditGradient(shape);
         // A grouped solid fill can become a gradient. Plain color edits on that

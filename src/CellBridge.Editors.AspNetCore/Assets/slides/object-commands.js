@@ -1,3 +1,4 @@
+import { cellInRange, rangeForCells } from './cell-range.js';
 import { outlineStyleLabel } from './dialogs.js';
 import {
     addTextButton, alignObjects, byId, canvas, duplicateObjectButton, lineStyleButton, objectActions, objects, rail,
@@ -156,15 +157,20 @@ export function createObjectCommands({
         const anchor = cell ?? handle ?? box;
         selectObject(shape);
         const row = Number(cell?.dataset.row), column = Number(cell?.dataset.column);
-        if (cell && (row !== selection.cell?.row || column !== selection.cell.column)) tables.selectCell(row, column);
+        const range = rangeForCells();
+        if (cell && !(range && cellInRange(row, column, cell.rowSpan, cell.colSpan, range))) tables.selectCell(row, column);
+        const activeCell = selection.cell;
 
         const onObject = run => (...args) => {
             if (anchor.isConnected && objects.get(shape) === box && selection.shape === shape && mayAuthor() &&
-                (!cell || selection.cell?.row === row && selection.cell.column === column)) run(...args);
+                (!cell || selection.cell === activeCell)) run(...args);
         };
         const items = [];
         if (cell) {
-            items.push({ label: 'Edit cell', run: onObject(() => cellEditor.openCellEditor()) });
+            items.push({ label: 'Edit cell', run: onObject(() => {
+                tables.selectCell(row, column);
+                cellEditor.openCellEditor();
+            }) }, objectClipboard.cellCopyMenuItem(shape, onObject));
             if (canChangeTableLayout(shape)) items.push(null, ...tables.tableMenuItems(onObject(tables.tableAction)));
             if (shape.table.canSeparateObjects) items.push(null, { label: 'Separate objects', run: onObject(tables.separateTableObjects) });
             const copyItems = objectClipboard.objectCopyMenuItems(shape, onObject);

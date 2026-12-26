@@ -17,6 +17,7 @@ export const toolbar = document.querySelector('.editor-toolbar[data-editor="work
 
 export const structureShortcuts = [...toolbar.querySelectorAll('[data-structure-command]')];
 export const tableTools = element('table-tools');
+export const tableCreateButton = element('table-tools-button');
 export const chartTools = element('chart-tools');
 
 export const fillHandle = element('fill-handle');
@@ -148,8 +149,8 @@ export const increaseDecimal = element('increase-decimal');
 export const groupDigits = element('group-digits');
 export const decreaseDecimal = element('decrease-decimal');
 export const colorTools = [
-    { property: 'color', id: 'font-color', label: 'font color', fallback: '#000000' },
-    { property: 'fill', id: 'fill-color', label: 'fill color', fallback: '#FFFF00' }
+    { property: 'color', id: 'font-color', label: 'font color' },
+    { property: 'fill', id: 'fill-color', label: 'fill color' }
 ].map(tool => ({
     ...tool,
     wrapper: element(tool.id + '-tool'),

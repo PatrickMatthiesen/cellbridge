@@ -7,18 +7,18 @@ import {
 import { paintDraftDirty } from './drafts.js';
 import { updateTextTools } from './formatting.js';
 import { canRenameSection, mayAuthor, slideActionAvailable } from './guards.js';
-import { future, history } from './history.js';
 import { canDraw } from './insert.js';
 import { ribbonReferences } from './menus.js';
 import { paintChoices } from './paint.js';
-import { colorHex, editableSize } from './paragraphs.js';
+import { colorHex } from './paragraphs.js';
 import { session } from './session.js';
 import {
     canAddShapeText, canArrange, canCopyObject, canDeleteObject, canEditGradient, canEditObjectBounds, canFlip, canPaint,
     canSelectTogether, canStyleOutline, canTransform, copyUnavailable,
 } from './shapes.js';
-import { dirty, drafts, interaction, model, notesDrafts, saveState, selection } from './state.js';
+import { dirty, drafts, interaction, model, saveState, selection } from './state.js';
 import { updateSaveStatus } from './status.js';
+import { updateHistoryButtons } from './undo.js';
 
 export function createControls({ chartEditor, dialogs, finder, objectClipboard, pictures, shapePaint, speakerNotes, tables }) {
     const paintTools = Array.from(paintButtons, button => ({
@@ -36,18 +36,7 @@ export function createControls({ chartEditor, dialogs, finder, objectClipboard, 
         if (drafts.cell) drafts.cell.field.readOnly = drafts.cell.saving || !mayAuthor();
         if (drafts.chart) chartEditor.updateChartEditor();
         if (drafts.authoring) dialogs.updateAuthoringDialog();
-        const last = history.at(-1);
-        const committing = saveState.savingText && (last?.key === 'fontSize' && !editableSize(last.before) ||
-            last === saveState.savingMixedFormatBarrier);
-        const next = future.at(-1);
-        const blocked = !mayAuthor() || saveState.savingNotes || notesDrafts.size || Boolean(saveState.savingShapeText || drafts.picture);
-        const unavailable = action => !action || Boolean(action.restore && (
-            saveState.savingText || model.peerRefreshPending || !model.historyToken ||
-            model.deck.slideManagementReadOnly &&
-                ['slideMove', 'slideDuplicate', 'slideInsert', 'slideDelete', 'slideLayout', 'renameSection'].includes(action.edit)
-        ));
-        byId('undo').disabled = blocked || Boolean(committing) || unavailable(last);
-        byId('redo').disabled = blocked || unavailable(next);
+        updateHistoryButtons();
         updateAuthoringControls();
         speakerNotes.updateNotesPane();
         updateSaveStatus();

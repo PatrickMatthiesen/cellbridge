@@ -6,7 +6,7 @@ function validTableCellStyle(cell) {
     const validPaint = value => value == null || typeof value === 'string' && tablePaintHex.test(value);
     const validBold = value => value == null || typeof value === 'boolean';
     if (![cell.fill, cell.border, cell.textColor].every(validPaint) || !validBold(cell.bold) ||
-        !validFormat(cell.format, tablePaintHex) || cell.formatReadOnly != null && typeof cell.formatReadOnly !== 'boolean' ||
+        !validFormat(cell.format, tablePaintHex) || !validBold(cell.formatReadOnly) || !validBold(cell.fillReadOnly) ||
         cell.borderColors != null && (!Array.isArray(cell.borderColors) || cell.borderColors.length !== 4 ||
             !cell.borderColors.every(validPaint))) return false;
     if (cell.paragraphs != null) {
@@ -36,6 +36,7 @@ function validTable(table) {
     return table == null || typeof table.canEdit === 'boolean' &&
         (table.textOnly == null || typeof table.textOnly === 'boolean') &&
         (table.canSeparateObjects == null || typeof table.canSeparateObjects === 'boolean') &&
+        (table.canCopy == null || typeof table.canCopy === 'boolean') &&
         Array.isArray(table.columns) && table.columns.length > 0 &&
         table.columns.every(width => Number.isFinite(width) && width > 0) &&
         Array.isArray(table.rows) && table.rows.length > 0 &&

@@ -22,12 +22,13 @@ async function restoreHistory(source, undoing) {
         // An undo of saved typing is itself a pending paragraph save. Finish
         // it first so the reverse proof includes precisely those changes.
         if (!await session.flush() || dirty() || writeBlocked() || sync.peerRefreshPending ||
-            source.at(-1) !== target || !editing.canReview || !model.revision.history) return;
+            source.at(-1) !== target || !editing.canReview || model.revision.canWrite === false || !model.revision.history) return;
         const data = await post(session, { restore: target.restore });
         const local = recordServerChange(data, source);
         clearTableCell();
         installServerRevision(data, local);
         review.status.textContent = undoing ? 'Change undone.' : 'Change redone.';
+        return true;
     } catch (error) {
         if (error.status === 409) {
             sync.failure = { conflict: true };
@@ -37,8 +38,7 @@ async function restoreHistory(source, undoing) {
     } finally {
         editing.reviewing = false;
         updateReviewControls();
-        // A disabled history button or a removed table cell can lose focus
-        // while the save is pending. Respect a move to another control.
+        // A restored document can remove the focused cell or protected block.
         if (returnToEditor && document.activeElement === document.body && editorIsEditable()) view.focus();
     }
 }

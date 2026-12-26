@@ -138,6 +138,10 @@
                     <div class="editor-stack">
                         <div class="editor-row">
                             <button type="button" id="slidePaint-shapeFill" data-slide-paint="shapeFill" data-icon="fill" aria-label="Shape fill" aria-haspopup="dialog" aria-controls="slide-paint-tools" disabled></button>
+                            <label class="color-picker slide-cell-fill" data-icon="fill" hidden>
+                                <span>Cell fill</span>
+                                <input type="color" id="table-fill-home" data-command-ref="table-fill" aria-label="Cell fill" value="#ffffff" disabled>
+                            </label>
                         </div>
                         <div class="editor-row">
                             <button type="button" id="slidePaint-shapeOutline" data-slide-paint="shapeOutline" data-icon="shape-outline" aria-label="Shape outline" aria-haspopup="dialog" aria-controls="slide-paint-tools" disabled></button>
@@ -237,6 +241,7 @@
                 <div class="editor-group" role="group" aria-label="Table">
                     <button type="button" id="table-tools-button" data-icon="table" data-size="large" aria-label="Table tools" title="Table tools" data-tool-panel aria-controls="table-tools" aria-expanded="false" disabled></button>
                     <button type="button" data-command-ref="table-edit-cell" data-icon="edit" data-size="large" data-label="Edit cell"></button>
+                    <button type="button" id="copy-table" data-icon="copy" data-size="large" data-label="Copy table" disabled></button>
                 </div>
                 <div class="editor-group" role="group" aria-label="Rows">
                     <button type="button" data-command-ref="tableCommand-rowBefore" data-icon="row-above" data-size="large" data-label="Insert above"></button>
@@ -255,7 +260,10 @@
                             <button type="button" data-command-ref="tableCommand-tableSplit" data-icon="split-cells" aria-label="Split cell"></button>
                         </div>
                         <div class="editor-row">
-                            <button type="button" data-command-ref="table-fill" data-icon="fill" aria-label="Cell fill"></button>
+                            <label class="color-picker slide-cell-fill" data-icon="fill">
+                                <span>Cell fill</span>
+                                <input type="color" id="table-fill-tab" data-command-ref="table-fill" aria-label="Cell fill" value="#ffffff" disabled>
+                            </label>
                             <button type="button" data-command-ref="table-border" data-icon="borders" aria-label="Borders"></button>
                         </div>
                     </div>
@@ -337,7 +345,7 @@
                 <label>Cell border <input id="table-border" type="color" value="#cbd5e1"></label>
             </div>
             <p class="table-hint" id="cell-edit-hint">Enter saves, Shift+Enter adds a line, Tab moves between cells and Escape cancels.</p>
-            <p class="table-hint">Shift-click or use Shift + arrow keys to select multiple cells. Use the text tools to format the selection.</p>
+            <p class="table-hint">Drag, Shift-click, or use Shift + arrow keys to select multiple cells. Press Escape to select the whole table.</p>
             <span class="table-hint" id="table-text-only" hidden>You can edit and format cell text. Layout is locked because this table shares an object ID.</span>
             <button type="button" id="separate-table-objects" hidden disabled
                     title="Give the other shape its own ID so you can arrange both objects independently.">Separate objects</button>

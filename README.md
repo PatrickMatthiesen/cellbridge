@@ -10,11 +10,12 @@ Edit Microsoft Office documents in their desktop apps and save them to your own
 ASP.NET Core server. CellBridge implements MS-FSSHTTP and MS-FSSHTTPB, the
 protocols Office uses to open documents, send changes and coordinate editing.
 
-The repository ships thirteen NuGet packages, one development AppHost and three
-examples. The shipping packages are `CellBridge`, `CellBridge.FssHttpB`,
+The repository ships fourteen libraries and the `CellBridge.Cli` .NET tool
+through NuGet. It also includes a development AppHost and three examples.
+The libraries are `CellBridge`, `CellBridge.FssHttpB`,
 `CellBridge.AspNetCore`, `CellBridge.Client`, `CellBridge.Mcp.AspNetCore`,
 `CellBridge.Storage.InMemory`, `CellBridge.Storage.PostgreSql`, `CellBridge.Storage.SqlServer`,
-`CellBridge.Storage.FileSystem`, `CellBridge.Lists`,
+`CellBridge.Storage.FileSystem`, `CellBridge.Editors.AspNetCore`, `CellBridge.Lists`,
 `CellBridge.Lists.PostgreSql`, `CellBridge.Lists.SqlServer` and
 `CellBridge.Lists.AspNetCore`. The `CellBridge` core package contains SOAP/MTOM
 handling, document execution and storage contracts. `CellBridge.AspNetCore` adds HTTP endpoints,
@@ -124,7 +125,9 @@ Ctrl+Shift+K for links. Use Command in place of Ctrl on macOS. The browser
 remembers your scheme across the three editors and recent actions per editor.
 
 Undo and Redo follow edits in the current tab, including structural edits.
-Restoring a saved structure writes a new revision. Reloading, another
+You can keep clicking or pressing the shortcuts while the editor restores a
+saved change. It processes the requests in order and stops if a restore
+fails. Each successful restore writes a new revision. Reloading, another
 writer's changes or removal of a required revision can end that history.
 In all three editors, drag a supported table divider to resize it or
 double-click it to fit its contents. In Excel, use the row and column
@@ -213,7 +216,9 @@ the reopened file before reapplying edits.
   and footer distances, first-page settings and footer numbering. Choose
   one, two or three equal columns and set the gap in points. On pages with
   multiple columns the browser keeps tables together. Double-click
-  a supported header or footer to edit its text in place. The editor keeps
+  a supported header or footer to edit its text in place. A dashed line
+  separates it from the body while you edit. Press Enter to save or
+  Escape to cancel. The editor keeps
   supported page number fields. Use desktop Word for documents with
   multiple sections, unequal columns or complex headers.
 
@@ -339,8 +344,9 @@ the reopened file before reapplying edits.
   destination formatting. Text inputs keep the browser's native context
   menu. Use the link shortcut to edit an HTTP
   or HTTPS link on a populated cell or link to a cell on a visible sheet.
-  Press Shift+F2 to add a plain-text note to a cell. Notes save in the
-  workbook. Supported imported notes are read-only.
+  Press Shift+F2 to add a plain-text note to a cell. Click the red triangle
+  in a cell's upper-right corner to open its note. Notes save in the workbook.
+  Supported imported notes are read-only.
 
   Select a range with headers and choose **Filter view**, or press Alt+Down
   on a filter arrow. **Only my view** filters one column in this tab.
@@ -349,8 +355,7 @@ the reopened file before reapplying edits.
   my view** for formulas and dates. Filter another column to narrow the result.
   Use **Worksheet view** to clear saved filters or remove the arrows.
 
-  Choose **Print worksheet** beside **Download a copy** in the header or press
-  Ctrl+P or Command+P.
+  Choose **File** > **Print worksheet** or press Ctrl+P or Command+P.
   Preview the active worksheet or the selection, including cells outside
   the screen. Choose orientation and scaling before printing. For more
   than 20,000 cells or 200 pages, select a smaller range.
@@ -362,6 +367,8 @@ the reopened file before reapplying edits.
   displays as `###`, double-click the right edge of its column heading.
   Open **Worksheet view** to toggle
   gridlines or freeze the rows above and columns left of the current cell.
+  The stripe under **Fill color** shows the color the button will apply.
+  Choose a color once and click the button to reuse it on other cells.
   A solid fill, including white, hides default gridlines around a cell.
   Choose **No fill** from the fill color menu to remove the fill and keep
   the cell's other formatting. Explicit borders stay visible.
@@ -369,9 +376,12 @@ the reopened file before reapplying edits.
   rename it or open the
   worksheet menu to move, duplicate or delete a supported sheet.
   Sheets with notes cannot be duplicated in the browser.
-  Open **Table tools** and choose **Create table**. For a single cell, the
+  Select your data and choose **Insert** > **Table** or press Ctrl+T
+  if your browser passes the shortcut to the editor. For a single cell, the
   editor suggests a range. Check it or type one such as `C2:F20`, choose
   whether the first row contains headers and optionally name the table.
+  The dialog previews changes to duplicate headers, such as a second
+  `b` becoming `b2`. Press Enter to accept or cancel to edit the headers.
   Use **Table tools** to rename or resize a table, change its style,
   toggle banded rows or totals, or convert it back to a range. Edit supported
   headers directly in the grid. Renaming a table or header updates supported
@@ -465,6 +475,7 @@ the reopened file before reapplying edits.
   Choose **Text box** to start typing in a new box, or open **Shapes**
   to insert a shape, line or arrow. For precise placement, choose **Draw**
   beside the item, then click to place it or drag to set its size.
+  Drag a line in any direction. A single arrow points where you release.
   Press Escape to cancel. Use **Picture** or **Table**
   to add an image or a table. You can also paste a PNG or JPEG or drop it
   where you want it on the slide. Select a supported picture to crop it,
@@ -487,12 +498,21 @@ the reopened file before reapplying edits.
   focus it and press Shift+F10 to set **Size and position** in points.
   Use **Arrange objects** to change its stacking order or delete it.
   Select a shape for **Shape fill** and **Shape outline**, or choose
-  **Slide background**. Pick a swatch or enter a hex color. In **Shape fill**,
+  **Slide background**. Pick a swatch or enter a hex color. The background
+  picker includes solid colors already used in the presentation under
+  **Recent colors**. In **Shape fill**,
   choose **Gradient** to set the angle, add color stops and adjust their
   positions and opacity. Right-click a supported object to flip it horizontally
   or vertically. Adjust the
-  width and dash pattern of an outline or straight line. Lines also have
-  arrowhead settings.
+  width and dash pattern of an outline or straight line. Drag either end of
+  a line around the other to change its direction. Lines also have arrowhead
+  settings.
+  Drag across table cells, Shift-click or use Shift+Arrow to select a range.
+  Choose **Cell fill** on **Home** or **Table** to color the selection.
+  Press Ctrl+C or Command+C to copy selected cells. Press Ctrl+A or
+  Command+A in a selected cell to select all cells. Choose **Table** >
+  **Copy table** to copy the entire table. You can paste a supported table
+  as an editable object on another slide in the same presentation.
   Right-click a table cell for editing and layout commands. Open **Table tools**
   to insert or delete rows and columns, adjust their sizes, merge or split
   cells, and change cell fills and borders. Select a supported cell to

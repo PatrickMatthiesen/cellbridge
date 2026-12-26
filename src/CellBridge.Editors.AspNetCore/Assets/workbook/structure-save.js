@@ -113,6 +113,7 @@ export async function runStructure(command, { fromForm = false, transaction, und
     }
     let addNameError;
     let focusTab;
+    const focused = document.activeElement;
     authoring.applying = true;
     setNotice();
     valueBar.readOnly = true;
@@ -123,7 +124,7 @@ export async function runStructure(command, { fromForm = false, transaction, und
     } else {
         authoring.stale = false;
         if (nameForm) report('Saving workbook…');
-        else grid.focus({ preventScroll: true });
+        else if (!transaction || document.activeElement === document.body) grid.focus({ preventScroll: true });
         updateStructureDraft();
     }
 
@@ -231,7 +232,7 @@ export async function runStructure(command, { fromForm = false, transaction, und
                     ? submittedDraft : describeStructure(command, direction) };
             session.setRecoveryNeeded(true, surface?.container);
         }
-        if (transaction && error.status === 410) source.length = 0;
+        if (transaction && (error.status === 410 || error.status === 422)) source.length = 0;
         if (error.status === 409) {
             submission.conflictRequiresReload = true;
             setNotice('A newer workbook version is available. Reopen the workbook before applying this command.');
@@ -258,6 +259,8 @@ export async function runStructure(command, { fromForm = false, transaction, und
         updateNotice();
         // Navigation is disabled until the structural save has settled.
         focusTab?.focus({ preventScroll: true });
+        if (transaction && !focused.isConnected && document.activeElement === document.body && !grid.hidden)
+            grid.focus({ preventScroll: true });
         if (nameForm && !sheetNameForm.hidden) sheetNameInput.focus({ preventScroll: true });
         if (addNameError) {
             openSheetName(command.sheet, command.kind === 'addSheet' ? addSheetButton : sheetMenuButton,

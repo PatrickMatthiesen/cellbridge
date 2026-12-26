@@ -22,8 +22,14 @@ export function bindKeyboard({
             return true;
         }
         if (key === 'escape') {
-            objectEditor.selectObject(undefined);
-            canvas.focus({ preventScroll: true });
+            const table = objects.get(selection.shape);
+            if (target.matches('td[data-row]') && table?.contains(target)) {
+                tables.clearCellSelection();
+                table.focus({ preventScroll: true });
+            } else {
+                objectEditor.selectObject(undefined);
+                canvas.focus({ preventScroll: true });
+            }
             return true;
         }
         const vector = { arrowleft: [-1, 0], arrowright: [1, 0], arrowup: [0, -1], arrowdown: [0, 1] }[key];
@@ -71,7 +77,8 @@ export function bindKeyboard({
                 target.querySelector('.slide-chart-data').click();
                 return true;
             }
-            const cell = selection.cell && target.querySelector(`[data-row="${selection.cell.row}"][data-column="${selection.cell.column}"]`);
+            const cell = selectedCellElement() ?? target.querySelector('td[data-row]');
+            if (cell) tables.selectCell(Number(cell.dataset.row), Number(cell.dataset.column));
             (cell ?? target.querySelector('textarea') ?? target).focus({ preventScroll: true });
             return true;
         }
@@ -81,30 +88,46 @@ export function bindKeyboard({
         }
         if (!vector) return false;
         const [dx, dy] = vector;
-        if (tableCell && selection.cell) {
-            const row = selection.cell.row + (dy > 0 ? selection.cell.rowSpan : dy);
-            const column = selection.cell.column + (dx > 0 ? selection.cell.colSpan : dx);
+        if (tableCell) {
+            const cell = selection.cell;
+            if (!cell) return true;
+            const row = dy ? cell.row + (dy > 0 ? cell.rowSpan : dy) : cell.gridRow;
+            const column = dx ? cell.column + (dx > 0 ? cell.colSpan : dx) : cell.gridColumn;
             tables.selectCell(row, column, event.shiftKey);
             selectedCellElement()?.focus({ preventScroll: true });
         } else if (mayAuthor()) {
             const edge = target.dataset.handle ?? 'move';
             if (edge === 'rotate') gestures.turnObject(selection.shape, (dx || dy) * (event.shiftKey ? 15 : 1));
-            else if (canTransform(selection.shape, edge))
-                gestures.transformObject(selection.shape, transformBounds(selection.shape, edge, dx * step, dy * step));
+            else if (canTransform(selection.shape, edge)) {
+                if (edge.startsWith('line-')) gestures.moveLineEndpoint(selection.shape, edge, dx * step, dy * step);
+                else gestures.transformObject(selection.shape, transformBounds(selection.shape, edge, dx * step, dy * step));
+            }
         }
         return true;
     }
 
     document.addEventListener('keydown', event => {
         const { target } = event;
-        if (!model.deck || saveState.authoring || event.isComposing || event.altKey || event.defaultPrevented ||
+        if (!model.deck || event.isComposing || event.altKey || event.defaultPrevented ||
             target.closest?.('dialog, #chart-pane') || window.CellBridgeMenu?.isOpen) return;
         const key = event.key.toLowerCase();
+        if ((!saveState.authoring || saveState.authoring.replay) && !model.presenting && (event.ctrlKey || event.metaKey) &&
+            (key === 'z' || key === 'y') && !(target instanceof HTMLInputElement)) {
+            event.preventDefault();
+            moveHistory(key === 'y' || event.shiftKey);
+            return;
+        }
+        if (saveState.authoring) return;
         if (key === 'escape' && document.querySelector('.slide-dialog[open]')) return;
         if (event.ctrlKey || event.metaKey) {
             const thumbnail = target.closest?.('.thumbnail');
             const textControl = target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])');
-            if ((window.CellBridgeCommands?.isLinkShortcut?.(event) ?? (key === 'k' && !event.shiftKey && event.keyCode !== 229)) &&
+            if (key === 'a' && !event.shiftKey && selection.cell && target.matches?.('td[data-row]') &&
+                objects.get(selection.shape)?.contains(target)) {
+                document.getSelection()?.removeAllRanges();
+                tables.selectAllCells();
+                selectedCellElement()?.focus({ preventScroll: true });
+            } else if ((window.CellBridgeCommands?.isLinkShortcut?.(event) ?? (key === 'k' && !event.shiftKey && event.keyCode !== 229)) &&
                 !linkButton.disabled && !interaction.composingField && notesField.compositionSlide == null &&
                 (objectClipboard.focusedObjectTarget(target) || target === fields.get(selection.paragraph))) {
                 if (!event.repeat) dialogs.openLinkEditor(textControl ?? objects.get(selection.shape));
@@ -123,7 +146,6 @@ export function bindKeyboard({
                 const mark = key === 'b' ? 'bold' : key === 'i' ? 'italic' : 'underline';
                 textEditor.applyFormat(mark, !selectedTextFormat()[mark]);
             } else if (event.target instanceof HTMLInputElement) return;
-            else if (!model.presenting && (key === 'z' || key === 'y')) moveHistory(key === 'y' || event.shiftKey);
             else return;
         } else if (key === 'escape' && interaction.gesture) gestures.cancelGesture();
         else if (key === 'escape' && drafts.picture && !model.presenting) pictures.closePictureEdit(true);

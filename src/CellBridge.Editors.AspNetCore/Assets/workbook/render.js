@@ -268,7 +268,15 @@ function renderCell(row, column, bottom, right) {
     }
     if (model.sheet.notes.has(cellAddress)) {
         cell.classList.add('has-note');
-        cell.append(gridItem('note-corner', 'presentation'));
+        const note = document.createElement('button');
+        note.type = 'button';
+        note.className = 'note-corner';
+        note.tabIndex = -1;
+        note.title = 'Open note in ' + cellAddress;
+        note.setAttribute('aria-label', note.title);
+        note.setAttribute('aria-haspopup', 'dialog');
+        note.setAttribute('aria-controls', 'structure-dialog');
+        cell.append(note);
         cell.setAttribute('aria-keyshortcuts', [cell.getAttribute('aria-keyshortcuts'), 'Shift+F2'].filter(Boolean).join(' '));
     }
     if (row !== bottom) cell.setAttribute('aria-rowspan', bottom - row + 1);

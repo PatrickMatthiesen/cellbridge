@@ -80,10 +80,18 @@ export function configureStructure() {
     } else if (kind === 'createTable') {
         // Structure drafts track field values, so include the checkbox state in its value.
         tableCreateHeaders.value = String(tableCreateHeaders.checked);
-        const { nameError, rangeError, headerError, rows, columns, header } = tableCreationFields();
+        const { nameError, rangeError, headerError, headerRenames, rows, columns, header } = tableCreationFields();
         showFieldError(tableCreateRange, rangeError);
         showFieldError(tableCreateHeaders, headerError);
         showFieldError(tableCreateName, nameError);
+        const warning = element('structureTableHeaderRenames');
+        const renames = !rangeError && headerRenames?.length
+            ? ['Duplicate headers will be renamed when you create the table.',
+                ...headerRenames.map(({ address, oldName, newName }) =>
+                    address + '  ' + JSON.stringify(oldName) + ' → ' + JSON.stringify(newName))].join('\n')
+            : '';
+        if (warning.textContent !== renames) warning.textContent = renames;
+        warning.hidden = !renames;
         tableInvalid = Boolean(nameError || rangeError || headerError);
         tableDescription = rows
             ? rows + (rows === 1 ? ' row × ' : ' rows × ') + columns + (columns === 1 ? ' column. ' : ' columns. ') +

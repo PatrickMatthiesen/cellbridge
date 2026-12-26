@@ -179,8 +179,14 @@ svg:where(:not(.chart-graphic)) {
 .color-picker { position: relative; justify-content: center; width: var(--editor-control-size); }
 .color-picker:has(input:enabled):hover { background: var(--cb-bg-hover); }
 .point-size:focus-within, .color-picker:has(input:focus-visible) { outline: 2px solid var(--cb-accent); outline-offset: 1px; }
-#text-color { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; }
-#text-color:enabled { cursor: pointer; }
+.editor-toolstrip .color-picker.slide-cell-fill {
+    inline-size: max-content;
+    padding-inline: 5px;
+    gap: 4px;
+    white-space: nowrap;
+}
+.color-picker input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; }
+.color-picker input:enabled { cursor: pointer; }
 .color-picker .color-stripe { stroke: var(--text-color, currentColor); }
 #format-unavailable {
     position: absolute;
@@ -756,10 +762,7 @@ body:has(#canvas.transforming) #picture-tools { visibility: hidden; }
     pointer-events: none;
 }
 .object-frame[data-line] { border: 0; outline: none; }
-.object-frame[data-line] .object-handle:is([data-handle="nw"], [data-handle="ne"]) { top: 0; }
-.object-frame[data-line] .object-handle:is([data-handle="sw"], [data-handle="se"]) { top: 100%; }
-.object-frame[data-line] .object-handle:is([data-handle="nw"], [data-handle="sw"]) { left: 0; }
-.object-frame[data-line] .object-handle:is([data-handle="ne"], [data-handle="se"]) { left: 100%; }
+.object-handle[data-handle^="line-"] { cursor: crosshair; }
 .object-frame[data-multi] { border-style: dashed; }
 .object-frame input[data-handle="radius"] {
     appearance: none;
@@ -898,6 +901,8 @@ button.object-handle[data-handle="rotate"] { left: 50%; border-radius: 50%; }
 .shape-table td > .table-paragraphs { white-space: normal; }
 .table-paragraphs > div { white-space: pre-wrap; min-height: 1.1em; }
 #canvas .shape-table [data-row] { cursor: cell; }
+#canvas .shape-table [data-row]:not(:has(> textarea)) { touch-action: none; }
+#canvas .shape-table[data-range-dragging] { user-select: none; }
 #canvas [data-table-axis] {
     position: absolute;
     touch-action: none;
@@ -921,8 +926,7 @@ button.object-handle[data-handle="rotate"] { left: 50%; border-radius: 50%; }
 #canvas [data-table-axis]:is(:hover, :active) { background-color: var(--cb-accent); }
 #canvas [data-multi-selected] [data-table-axis] { display: none; }
 #canvas .shape[data-selected] td[data-cell-selected] > div {
-    background: var(--cb-selection);
-    box-shadow: inset 0 0 0 2px var(--cb-accent);
+    box-shadow: inset 0 0 0 1px var(--cb-paper), inset 0 0 0 3px var(--cb-accent);
 }
 #canvas .shape-table td:focus-visible { outline: 2px solid var(--cb-accent); outline-offset: -2px; }
 #table-tools {

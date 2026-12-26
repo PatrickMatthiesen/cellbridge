@@ -114,6 +114,45 @@ public sealed class SlidesLineAuthoringTests
     }
 
     [Theory]
+    [InlineData("line", "horizontal", 90, 0, true, false)]
+    [InlineData("lineArrow", "vertical", 0, 60, false, true)]
+    [InlineData("lineDoubleArrow", "both", 90, 60, true, true)]
+    public void InsertsNativeConnectorsInTheDrawnDirection(string type, string flip, int width, int height,
+        bool flipHorizontal, bool flipVertical)
+    {
+        using var source = new MemoryStream(SlidesTestDeck.CreateWithContent());
+        var edit = JsonSerializer.Deserialize<BrowserSlideEdit>(
+            $$"""{"kind":"insertShape","slide":0,"type":"{{type}}","x":20,"y":30,"width":{{width}},"height":{{height}},"lineFlip":"{{flip}}"}""",
+            JsonSerializerOptions.Web)!;
+        using var inserted = Edit(source, edit);
+        var shape = Read(inserted).Slides[0].Shapes[^1];
+        var (start, end) = LinePoints(shape);
+        AssertPoint((20 + (flipHorizontal ? width : 0), 30 + (flipVertical ? height : 0)), start);
+        AssertPoint((20 + (flipHorizontal ? 0 : width), 30 + (flipVertical ? 0 : height)), end);
+        Assert.Equal(type == "lineDoubleArrow" ? "triangle" : null, shape.Drawing!.Head);
+        Assert.Equal(type == "line" ? null : "triangle", shape.Drawing.Tail);
+
+        using var document = OpenValidated(inserted);
+        var connector = XElement.Parse(Assert.Single(Tree(document).Elements<P.ConnectionShape>()).OuterXml);
+        var transform = Assert.Single(connector.Descendants(Drawing + "xfrm"));
+        Assert.Equal(flipHorizontal ? "1" : null, (string?)transform.Attribute("flipH"));
+        Assert.Equal(flipVertical ? "1" : null, (string?)transform.Attribute("flipV"));
+        var extent = transform.Element(Drawing + "ext")!;
+        Assert.Equal((width * 12700, height * 12700), ((int)extent.Attribute("cx")!, (int)extent.Attribute("cy")!));
+    }
+
+    [Theory]
+    [InlineData("insertShape", "rect", "horizontal")]
+    [InlineData("slideDuplicate", "line", "vertical")]
+    [InlineData("insertShape", "line", "diagonal")]
+    public void RejectsLineFlipOutsideConnectorInsertionOrWithAnInvalidValue(string kind, string type, string flip)
+    {
+        using var source = NativeLine(120, 0);
+        var edit = new BrowserSlideEdit(kind, 0, Type: type, LineFlip: flip);
+        Assert.Throws<InvalidDataException>(() => Edit(source, edit));
+    }
+
+    [Theory]
     [InlineData("rect")]
     [InlineData("ellipse")]
     [InlineData("hexagon")]
@@ -264,6 +303,129 @@ public sealed class SlidesLineAuthoringTests
     }
 
     [Theory]
+    [InlineData("start", 45, 50)]
+    [InlineData("end", 180, 160)]
+    public void MovesAnImportedRotatedAndReflectedEndpointWithoutChangingItsAnchorOrArrows(string end, double x, double y)
+    {
+        using var source = NativeLine(120, 72, flipVertical: true);
+        var before = Project(source, LineId);
+        Assert.True(before.Drawing!.CanEditLineEndpoints);
+        Assert.True(before.Drawing.FlipHorizontal);
+        Assert.True(before.Drawing.FlipVertical);
+        var (start, tail) = LinePoints(before);
+        using var original = OpenValidated(source);
+        var originalLine = XElement.Parse(Tree(original).Elements<P.Shape>().Last().OuterXml);
+        var edit = JsonSerializer.Deserialize<BrowserSlideEdit>(FormattableString.Invariant($$"""
+            {"kind":"lineEndpoint","slide":0,"shape":{{LineId}},"lineEndpoint":{"end":"{{end}}","x":{{x}},"y":{{y}} } }
+            """), JsonSerializerOptions.Web)!;
+
+        using var saved = Edit(source, edit);
+        var after = Project(saved, LineId);
+        var (savedStart, savedTail) = LinePoints(after);
+        AssertPoint(end == "start" ? (x, y) : start, savedStart);
+        AssertPoint(end == "end" ? (x, y) : tail, savedTail);
+        Assert.Equal(10, after.Drawing!.Rotation);
+        Assert.Equal(("triangle", "oval"), (after.Drawing.Head, after.Drawing.Tail));
+        using var document = OpenValidated(saved);
+        var savedLine = XElement.Parse(Tree(document).Elements<P.Shape>().Last().OuterXml);
+        savedLine.Descendants(Drawing + "xfrm").Single().ReplaceWith(originalLine.Descendants(Drawing + "xfrm").Single());
+        Assert.True(XNode.DeepEquals(originalLine, savedLine));
+    }
+
+    [Fact]
+    public void StraightConnectorEndpointsSaveFlatAtTheSlideEdges()
+    {
+        using var initial = new MemoryStream(SlidesTestDeck.CreateWithContent());
+        using var source = Edit(initial, new("insertShape", 0, Type: "lineDoubleArrow", X: 60, Y: 40, Width: 30, Height: 20));
+        var shape = Read(source).Slides[0].Shapes[^1];
+        Assert.True(shape.Drawing!.CanEditLineEndpoints);
+
+        using var horizontal = Edit(source, new("lineEndpoint", 0, shape.Id, LineEndpoint: new("end", 0, 40)));
+        var flat = Project(horizontal, shape.Id);
+        Assert.Equal((0d, 40d, 60d, 0d), (flat.X, flat.Y, flat.Width, flat.Height));
+        Assert.True(flat.Drawing!.FlipHorizontal);
+        Assert.Equal(((60d, 40d), (0d, 40d)), LinePoints(flat));
+        using var unchanged = Edit(horizontal, new("lineEndpoint", 0, shape.Id, LineEndpoint: new("end", 0, 40)));
+        Assert.Equal(horizontal.ToArray(), unchanged.ToArray());
+
+        var deck = Read(horizontal);
+        using var vertical = Edit(horizontal, new("lineEndpoint", 0, shape.Id, LineEndpoint: new("start", 0, deck.Height)));
+        flat = Project(vertical, shape.Id);
+        Assert.Equal((0d, 40d, 0d, deck.Height - 40), (flat.X, flat.Y, flat.Width, flat.Height));
+        Assert.True(flat.Drawing!.FlipVertical);
+        Assert.Equal(((0d, deck.Height), (0d, 40d)), LinePoints(flat));
+        using var document = OpenValidated(vertical);
+        Assert.Single(Tree(document).Elements<P.ConnectionShape>());
+    }
+
+    [Fact]
+    public void MovesAnEndpointWithinAnImportedGroupInSlideCoordinates()
+    {
+        using var source = Deck(tree =>
+        {
+            var group = new P.GroupShape($"""
+                <p:grpSp xmlns:p="{Presentation}" xmlns:a="{Drawing}">
+                  <p:nvGrpSpPr><p:cNvPr id="11" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+                  <p:grpSpPr><a:xfrm rot="1200000" flipV="1">
+                    <a:off x="1270000" y="1270000"/><a:ext cx="2540000" cy="1270000"/>
+                    <a:chOff x="0" y="0"/><a:chExt cx="1270000" cy="1270000"/>
+                  </a:xfrm></p:grpSpPr>
+                </p:grpSp>
+                """);
+            group.Append(PresetShape("line", "<a:ln><a:solidFill><a:srgbClr val=\"222222\"/></a:solidFill></a:ln>"));
+            tree.Append(group);
+        });
+        var before = Project(source, LineId);
+        Assert.NotNull(before.GroupMatrix);
+        Assert.True(before.Drawing!.CanEditLineEndpoints);
+        var (_, anchor) = LinePoints(before);
+        using var saved = Edit(source, new("lineEndpoint", 0, LineId, LineEndpoint: new("start", 70, 180)));
+        var after = Project(saved, LineId);
+        var (start, end) = LinePoints(after);
+        AssertPoint((70, 180), start, 2d / 12700);
+        AssertPoint(anchor, end, 2d / 12700);
+        Assert.Equal(before.GroupPath, after.GroupPath);
+        Assert.Equal(before.Drawing.Rotation, after.Drawing!.Rotation);
+        using var document = OpenValidated(saved);
+        Assert.Single(Tree(document).Elements<P.GroupShape>());
+    }
+
+    [Fact]
+    public void RejectsDegenerateOutOfRangeAndMixedLineEndpointRequests()
+    {
+        using var source = NativeLine(120, 72);
+        var deck = Read(source);
+        var (start, _) = LinePoints(Project(source, LineId));
+        var edit = new BrowserSlideEdit("lineEndpoint", 0, LineId, LineEndpoint: new("end", 20, 40));
+        foreach (var endpoint in new BrowserSlideLineEndpoint?[] { null,
+            new("first", 20, 40), new("end", -1, 40), new("end", deck.Width + 1, 40),
+            new("end", 20, -1), new("end", 20, deck.Height + 1), new("end", 20, double.PositiveInfinity),
+            new("end", double.NaN, 40), new("end", start.X, start.Y) })
+            Assert.Throws<InvalidDataException>(() => Edit(source, edit with { LineEndpoint = endpoint }));
+        Assert.Throws<InvalidDataException>(() => Edit(source, edit with { Shape = SlidesTestDeck.TextShapeId }));
+        Assert.Throws<InvalidDataException>(() => Edit(source, edit with { X = 10 }));
+        Assert.Throws<InvalidDataException>(() => Edit(source, edit with { Kind = "transform", X = 10 }));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BrowserSlideEdit>(
+            """{"kind":"lineEndpoint","slide":0,"shape":10,"lineEndpoint":{"end":"end","x":20}}""", JsonSerializerOptions.Web));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BrowserSlideEdit>(
+            """{"kind":"lineEndpoint","slide":0,"shape":10,"lineEndpoint":{"end":"end","x":"20","y":40}}""", JsonSerializerOptions.Web));
+    }
+
+    [Theory]
+    [InlineData("noMove")]
+    [InlineData("noResize")]
+    [InlineData("noChangeAspect")]
+    [InlineData("noRot")]
+    [InlineData("noEditPoints")]
+    public void LineEndpointAuthoringHonorsNativeLocks(string name)
+    {
+        using var source = Deck(tree => tree.Append(PresetShape("line", locks: $"""<a:spLocks {name}="1"/>""")));
+        Assert.False(Project(source, LineId).Drawing!.CanEditLineEndpoints);
+        Assert.Throws<InvalidDataException>(() =>
+            Edit(source, new("lineEndpoint", 0, LineId, LineEndpoint: new("start", 80, 95))));
+    }
+
+    [Theory]
     [InlineData("straightConnector1", true)]
     [InlineData("bentConnector2", false)]
     public void AttachedAndBentConnectorsKeepTheirEditingRestrictions(string preset, bool attached)
@@ -283,7 +445,9 @@ public sealed class SlidesLineAuthoringTests
         var drawing = Project(source, LineId).Drawing!;
         Assert.False(drawing.CanEditLineStyle);
         Assert.False(drawing.CanCopyLine);
+        Assert.False(drawing.CanEditLineEndpoints);
         Assert.Throws<InvalidDataException>(() => Edit(source, new("lineStyle", 0, LineId, LineStyle: new(Width: 3))));
+        Assert.Throws<InvalidDataException>(() => Edit(source, new("lineEndpoint", 0, LineId, LineEndpoint: new("end", 10, 10))));
         Assert.Throws<InvalidDataException>(() => Edit(source, new("shapeOutline", 0, LineId, Color: "#abcdef")));
         Assert.Throws<InvalidDataException>(() => Edit(source, new("transform", 0, LineId, X: 10)));
         Assert.Throws<InvalidDataException>(() => Edit(source, new("copyObject", 0, LineId)));
@@ -307,7 +471,7 @@ public sealed class SlidesLineAuthoringTests
             """{"kind":"lineStyle","slide":0,"shape":10,"lineStyle":{"widht":3}}""", JsonSerializerOptions.Web));
     }
 
-    private static MemoryStream NativeLine(double width, double height, bool lockAspect = false) =>
+    private static MemoryStream NativeLine(double width, double height, bool lockAspect = false, bool flipVertical = false) =>
         Deck(tree => tree.Append(new P.Shape(FormattableString.Invariant($$"""
             <p:sp xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
                   xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
@@ -315,7 +479,7 @@ public sealed class SlidesLineAuthoringTests
                 <p:cNvSpPr>{{(lockAspect ? """<a:spLocks noChangeAspect="1"/>""" : "")}}</p:cNvSpPr><p:nvPr/>
               </p:nvSpPr>
               <p:spPr>
-                <a:xfrm rot="600000" flipH="1">
+                <a:xfrm rot="600000" flipH="1" flipV="{{(flipVertical ? 1 : 0)}}">
                   <a:off x="152400" y="304800"/><a:ext cx="{{width * 12700}}" cy="{{height * 12700}}"/>
                 </a:xfrm>
                 <a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:noFill/>
@@ -364,6 +528,27 @@ public sealed class SlidesLineAuthoringTests
 
     private static BrowserShape Project(MemoryStream stream, int id) =>
         Assert.Single(Read(stream).Slides[0].Shapes, shape => shape.Id == id);
+
+    private static ((double X, double Y) Start, (double X, double Y) End) LinePoints(BrowserShape shape)
+    {
+        if (shape.GroupMatrix is { } matrix)
+            return ((shape.X, shape.Y), (shape.X + matrix.A * shape.Width + matrix.C * shape.Height,
+                shape.Y + matrix.B * shape.Width + matrix.D * shape.Height));
+        var drawing = shape.Drawing!;
+        var (sin, cos) = Math.SinCos(drawing.Rotation * Math.PI / 180);
+        var w = drawing.FlipHorizontal ? -shape.Width : shape.Width;
+        var h = drawing.FlipVertical ? -shape.Height : shape.Height;
+        var dx = cos * w - sin * h;
+        var dy = sin * w + cos * h;
+        return ((shape.X + (shape.Width - dx) / 2, shape.Y + (shape.Height - dy) / 2),
+            (shape.X + (shape.Width + dx) / 2, shape.Y + (shape.Height + dy) / 2));
+    }
+
+    private static void AssertPoint((double X, double Y) expected, (double X, double Y) actual, double tolerance = 1d / 12700)
+    {
+        Assert.InRange(actual.X, expected.X - tolerance, expected.X + tolerance);
+        Assert.InRange(actual.Y, expected.Y - tolerance, expected.Y + tolerance);
+    }
 
     private static BrowserDeck Read(MemoryStream stream)
     {

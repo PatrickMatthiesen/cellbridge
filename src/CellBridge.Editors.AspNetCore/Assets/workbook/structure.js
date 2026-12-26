@@ -319,7 +319,8 @@ function structureEdit() {
         const fields = tableCreationFields();
         const error = fields.rangeError || fields.headerError || fields.nameError;
         if (error) throw new Error(error);
-        return { kind, sheet, range: fields.range, header: fields.header, ...(fields.name && { name: fields.name }) };
+        return { kind, sheet, range: fields.range, header: fields.header, ...(fields.name && { name: fields.name }),
+            ...(fields.header && { headerRenames: fields.headerRenames }) };
     }
     const formData = new FormData(structureSurface().form);
     if (kind === 'resizeTable') {
@@ -418,6 +419,13 @@ export function bindStructure() {
     }
     dialogSurface.form.addEventListener('input', updateSheetActions);
     dialogSurface.form.addEventListener('change', updateSheetActions);
+    dialogSurface.form.addEventListener('keydown', event => {
+        if (event.defaultPrevented || event.isComposing || event.key !== 'Enter' || event.altKey || event.ctrlKey ||
+            event.metaKey || authoring.target?.kind !== 'createTable' ||
+            ![tableCreateRange, tableCreateHeaders, tableCreateName].includes(event.target)) return;
+        event.preventDefault();
+        if (!event.repeat && !dialogSurface.apply.disabled) dialogSurface.form.requestSubmit(dialogSurface.apply);
+    });
     for (const id of ['structure-chart-type', 'structure-rule-type']) {
         element(id).addEventListener('change', configureStructure);
     }

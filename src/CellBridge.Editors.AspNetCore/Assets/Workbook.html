@@ -90,7 +90,7 @@
                                         <button class="editor-icon" id="apply-fill-color" data-icon="fill-color" type="button" aria-label="Apply fill color" title="Apply fill color" disabled></button>
                                         <label class="color-picker" title="Choose fill color">
                                             <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m3 5 3 3 3-3"/></svg>
-                                            <input type="color" id="fill-color" data-color-reset="no-fill" aria-label="Choose fill color" value="#ffff00" disabled>
+                                            <input type="color" id="fill-color" data-color-reset="no-fill" data-color-remembered aria-label="Choose fill color" value="#ffff00" disabled>
                                         </label>
                                     </div>
                                     <div class="color-tool editor-split" id="font-color-tool">
@@ -171,7 +171,8 @@
                     <div class="editor-tab-panel" data-tab="Insert" hidden>
                         <div class="editor-group" role="group" aria-label="Tables">
                             <button id="table-tools-button" type="button" data-structure-command="createTable" data-icon="table" data-size="large" data-label="Table"
-                                    aria-label="Create table" title="Create a table from a range" aria-haspopup="dialog" aria-controls="structure-dialog" disabled></button>
+                                    aria-label="Create table" title="Create a table from a range (Ctrl+T when available)"
+                                    aria-keyshortcuts="Control+t Meta+t" aria-haspopup="dialog" aria-controls="structure-dialog" disabled></button>
                         </div>
                         <div class="editor-group" role="group" aria-label="Charts">
                             <button id="chart-tools-button" type="button" data-structure-command="addChart" data-icon="chart" data-size="large" data-label="Chart"
@@ -508,15 +509,17 @@
                     <fieldset data-commands="createTable" hidden disabled>
                         <label class="structure-field">Table range
                             <input id="structureTableRange" name="range" maxlength="32" autocomplete="off"
-                                   autocapitalize="characters" spellcheck="false" aria-describedby="structure-help structureTableRangeError" required>
+                                   autocapitalize="characters" spellcheck="false"
+                                   aria-describedby="structure-help structureTableRangeError structureTableHeaderRenames" required>
                         </label>
                         <p class="structure-table-error" id="structureTableRangeError" role="status" hidden></p>
                         <label class="structure-table-headers">
                             <input id="structureTableHeaders" name="header" type="checkbox" value="true"
-                                   aria-describedby="structureTableHeadersError" checked>
+                                   aria-describedby="structureTableHeadersError structureTableHeaderRenames" checked>
                             Use first row as headers
                         </label>
                         <p class="structure-table-error" id="structureTableHeadersError" role="status" hidden></p>
+                        <p class="worksheet-warning" id="structureTableHeaderRenames" role="status" hidden></p>
                         <label class="structure-field">Table name <span class="structure-optional">Optional</span>
                             <input id="structureTableName" name="name" maxlength="255" autocomplete="off"
                                    spellcheck="false" aria-describedby="structureTableNameError">
@@ -1007,14 +1010,15 @@
                 <ul>
                     <li>Type, double-click or press <kbd>F2</kbd> to edit. Press <kbd>Enter</kbd> on a worksheet link to follow it.</li>
                     <li>Press <kbd id="hyperlink-shortcut">Ctrl+K</kbd> on a cell with content to link to a web address or a place in this workbook. Right-click a worksheet link to manage it without following it.</li>
-                    <li>Press <kbd>Shift+F2</kbd> to add or read a cell note. Save with <kbd>Ctrl+Enter</kbd> or <kbd>⌘+Enter</kbd>. Press <kbd>Esc</kbd> to cancel.</li>
+                    <li>Click a cell's red triangle to read its note, or press <kbd>Shift+F2</kbd> to add or read a note. Save with <kbd>Ctrl+Enter</kbd> or <kbd>⌘+Enter</kbd>. Press <kbd>Esc</kbd> to cancel.</li>
                     <li>Use <kbd>Ctrl</kbd> or <kbd>Cmd</kbd> with <kbd>F</kbd> to find, <kbd>B</kbd> to bold, <kbd>I</kbd> to italicize or <kbd>U</kbd> to underline. Use <kbd>Ctrl+H</kbd> to replace text in editable values.</li>
                     <li>Drag the fill handle to repeat cells. Select a range and use <kbd>Ctrl+D</kbd> to fill down or <kbd>Ctrl+R</kbd> to fill right. Relative references adjust with fill and paste.</li>
                     <li>Choose Home to change fonts, text style or alignment. Clear a font field to restore its default. Open Format for automatic alignment and indent settings.</li>
-                    <li>Choose No fill from the fill color palette or Format to remove a cell's background color. White is a solid fill.</li>
+                    <li>The Fill color button applies the color shown under it. Choose No fill from the palette or Format to remove a cell's background color. White is a solid fill.</li>
                     <li>Use Number on Home to choose a currency, change decimal places or toggle the thousands separator.</li>
                     <li>Open Paste for fill and paste options. Paste values uses the results available when you copied the cells. Paste formatting keeps destination values and formulas. Transpose swaps rows and columns, including formatting. Paste text reads the system clipboard.</li>
-                    <li>Select a cell in a table to show the Table tab. Select an editable chart and press <kbd>F2</kbd> or choose Edit chart in the Chart tab.</li>
+                    <li>Choose Insert &gt; Table or press <kbd>Ctrl+T</kbd> if your browser allows it. Check any duplicate header changes before pressing <kbd>Enter</kbd>. Select a cell in a table to show the Table tab.</li>
+                    <li>Select an editable chart and press <kbd>F2</kbd> or choose Edit chart in the Chart tab.</li>
                     <li>Drag a heading divider to resize. Use Undo to reverse a resize or row insertion.</li>
                     <li>Sort moves values and keeps formatting in place. Check the sort range includes related columns.</li>
                 </ul>

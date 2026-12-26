@@ -221,6 +221,27 @@ export function createRevisionInstaller({
         return true;
     }
 
+    function patchRestoreThumbnails(data) {
+        if (model.presenting || !model.canEdit || !data.canEdit || model.canWrite !== data.canWrite ||
+            model.presenceScope !== data.presenceScope || textDirty()) return false;
+        const { slides, ...settings } = model.deck;
+        const { slides: nextSlides, ...nextSettings } = data.deck;
+        const buttons = [...rail.children];
+        if (JSON.stringify(settings) !== JSON.stringify(nextSettings) ||
+            buttons.length !== slides.length || slides.length !== nextSlides.length || !slideOrder(slides) ||
+            nextSlides.some((slide, i) => slide.slideId !== slides[i].slideId || thumbnails.get(buttons[i])?.slide !== slides[i])) return false;
+
+        model.deck = data.deck;
+        for (const [i, slide] of nextSlides.entries()) {
+            // Notes and section labels update outside the slide canvas.
+            const { notes: oldNotes, sectionName: oldSection, canRenameSection: oldRename, ...previous } = slides[i];
+            const { notes, sectionName, canRenameSection, ...current } = slide;
+            if (JSON.stringify(previous) === JSON.stringify(current)) slide.shapes = previous.shapes;
+            thumbnailRail.replaceThumbnailSlide(buttons[i], slide);
+        }
+        return true;
+    }
+
     function install(data, edit, copiedShape) {
         data.deck.slides.forEach(prepareParagraphs);
         if (patchObjectEdit(data, edit)) {
@@ -253,7 +274,7 @@ export function createRevisionInstaller({
         const box = shape && previousField.closest('.shape-text');
         const boxScroll = box && { scrollLeft: box.scrollLeft, scrollTop: box.scrollTop };
 
-        const keepThumbnails = patchSlideThumbnails(data, edit);
+        const keepThumbnails = edit?.kind === 'restore' ? patchRestoreThumbnails(data) : patchSlideThumbnails(data, edit);
         if (!keepThumbnails) model.deck = data.deck;
         useRevision(data);
         changed.clear();
@@ -271,7 +292,8 @@ export function createRevisionInstaller({
         const target = restoreSlide ? edit.target : insertedSlide ? Math.min(edit.slide + 1, model.deck.slides.length - 1) :
             edit?.kind === 'slideMove' ? edit.target : ['transform', 'moveObjects'].includes(edit?.kind) ? edit.slide :
                 nextIndex < 0 ? previousIndex : nextIndex;
-        const keepCanvas = keepThumbnails && edit.kind === 'slideMove' && target === nextIndex;
+        const keepCanvas = keepThumbnails && target === nextIndex &&
+            (edit.kind === 'slideMove' || edit.kind === 'restore' && previousSlide.shapes === model.deck.slides[target]?.shapes);
         selectSlide(target, false, { keepCanvas, keepThumbnails });
         finder.refreshFind();
         updateControls();
@@ -300,13 +322,16 @@ export function createRevisionInstaller({
             const object = added || previousObject && refreshedShape(previousSlide, newSlide, previousObject);
             if (objects.has(object)) {
                 objectEditor.selectObject(object);
-                if (previousCell && object.table?.canEdit && !added) {
-                    const row = edit?.kind === 'tableMerge' ? edit.row : previousCell.row;
-                    const column = edit?.kind === 'tableMerge' ? edit.column : previousCell.column;
-                    const preserveRange = edit?.kind === 'tableTextFormat' || saveState.authoring?.replay?.action.edit === 'tableTextFormat';
-                    if (preserveRange) selection.anchor = cellAt(previousAnchor.row, previousAnchor.column);
-                    tables.selectCell(Math.min(row, object.table.rows.length - 1), Math.min(column, object.table.columns.length - 1),
-                        preserveRange);
+                if (object.table?.canEdit && !added) {
+                    if (previousCell) {
+                        const row = edit?.kind === 'tableMerge' ? edit.row : previousCell.gridRow;
+                        const column = edit?.kind === 'tableMerge' ? edit.column : previousCell.gridColumn;
+                        const formattingEdit = saveState.authoring?.replay?.action.edit ?? edit?.kind;
+                        const preserveRange = previousAnchor && ['tableTextFormat', 'tableFill'].includes(formattingEdit);
+                        if (preserveRange) selection.anchor = cellAt(previousAnchor.row, previousAnchor.column);
+                        tables.selectCell(Math.min(row, object.table.rows.length - 1), Math.min(column, object.table.columns.length - 1),
+                            preserveRange);
+                    } else tables.clearCellSelection();
                 }
                 if (handle) {
                     // The save keeps controls disabled until the request finishes.

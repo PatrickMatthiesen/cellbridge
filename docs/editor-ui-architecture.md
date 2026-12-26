@@ -16,7 +16,10 @@ Use its ID or the existing mark, alignment or structural command key. Mark
 standalone controls outside the ribbon, such as a formula bar action, with
 `data-editor-command`. A second placement uses
 `<button type="button" data-command-ref="…">` to invoke the same command
-and reflect its availability. Never copy a document operation,
+and reflect its availability. A native color input that anchors a picker
+in a second location also uses `data-command-ref` to keep one search result.
+Bind all its placements to the same selection state and change handler.
+Never copy a document operation,
 duplicate a control ID or move live controls on tab, width or layout changes.
 
 The palette consumes this registry across tabs and keeps the
@@ -24,6 +27,12 @@ The palette consumes this registry across tabs and keeps the
 operations and reasons. Recheck availability at execution. Reveal the
 owning tab before opening an anchored control. Preserve the active edit,
 keyboard scheme, Alt+F10, Escape and focus restoration.
+
+Route shortcuts and the pinned history buttons through `editor-history.js`.
+Each editor applies local changes immediately. During a server restore the
+queue holds directions in order. The editor must install the new revision
+and reverse proof before the queue can apply the next step. A failed
+restore clears the queue and refreshes both buttons.
 
 * Put `data-editor-app="word|workbook|slides"` and
   `data-editor-user="{{editorUser}}"` on the body. The permanent

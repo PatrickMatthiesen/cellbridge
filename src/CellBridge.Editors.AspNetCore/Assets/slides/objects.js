@@ -149,22 +149,22 @@ export function createObjectEditor({ gestures, pictures, runEdit, textEditor, up
             selection.frame.toggleAttribute('data-multi', multiple);
             if (Number.isFinite(selection.shape?.drawing?.cornerRadius))
                 selection.frame.append(cornerHandle(selection.shape));
-            layoutFrame(multiple ? selectionBounds(shapes) : selection.shape);
             if (multiple) addHandle(shapes[0], 'move', 'Move selected objects');
             else if (canTransform(selection.shape, 'move')) addHandle(selection.shape, 'move', 'Move selected object');
-            if (!multiple && canTransform(selection.shape, 'e')) {
+            if (!multiple) {
                 if (selection.shape.drawing?.geometry === 'line') {
-                    // The frame rotates with the line. Account for reflected endpoints separately.
-                    const { flipHorizontal, flipVertical } = selection.shape.drawing;
                     selection.frame.dataset.line = '';
-                    addHandle(selection.shape, (flipVertical ? 's' : 'n') + (flipHorizontal ? 'e' : 'w'), 'Resize line start');
-                    addHandle(selection.shape, (flipVertical ? 'n' : 's') + (flipHorizontal ? 'w' : 'e'), 'Resize line end');
+                    if (canTransform(selection.shape, 'line-start')) {
+                        addHandle(selection.shape, 'line-start', 'Resize line start');
+                        addHandle(selection.shape, 'line-end', 'Resize line end');
+                    }
                 } else {
                     for (const [edge, name] of Object.entries(directions))
                         if (canTransform(selection.shape, edge)) addHandle(selection.shape, edge, 'Resize ' + name);
                 }
             }
             if (!multiple && canTransform(selection.shape, 'rotate')) addHandle(selection.shape, 'rotate', 'Rotate object');
+            layoutFrame(multiple ? selectionBounds(shapes) : selection.shape);
             canvas.append(selection.frame);
             if (selection.shape?.table?.canEdit) {
                 const firstRow = selection.shape.table.rows.findIndex(row => row.cells.length > 0);

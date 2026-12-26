@@ -161,13 +161,15 @@ export function updateFormatControls(resetBorder = false) {
         button.title = custom ? help : date ? 'Choose a number format to change decimal places.'
             : button.getAttribute('aria-label') + (disabled ? '' : '. ' + detail);
     }
-    for (const { property, label, fallback, wrapper, button, input } of colorTools) {
+    for (const { property, label, wrapper, button, input } of colorTools) {
         const selected = selection[property] === mixedFormat ? 'mixed' : selection[property];
-        const swatch = hexColor.test(format[property]) ? format[property] : fallback;
+        // Fill keeps the last choice in its picker, even on a mixed or unfilled selection.
+        if (!input.hasAttribute('data-color-remembered'))
+            input.value = hexColor.test(format[property]) ? format[property] : input.defaultValue;
+        const swatch = input.value.toUpperCase();
         const state = selected === 'mixed' ? 'Mixed ' + label + 's. '
             : selected === 'none' ? 'No fill. ' : selected === 'unsupported' ? 'Unsupported fill. ' : '';
         input.disabled = button.disabled = disabled;
-        input.value = swatch;
         input.setAttribute('aria-label', state + 'Choose ' + label);
         input.parentElement.title = state + 'Choose ' + label;
         button.title = state + 'Apply ' + label + ' ' + swatch;

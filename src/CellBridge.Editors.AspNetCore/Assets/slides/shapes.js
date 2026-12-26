@@ -60,6 +60,7 @@ function validObjectSize(shape) {
 }
 
 export function canTransform(shape, edge) {
+    if (edge === 'line-start' || edge === 'line-end') return shape.drawing?.canEditLineEndpoints === true;
     if (shape.chart) {
         const permission = shape.chartTransform;
         if (edge === 'move') return permission?.canMove === true;
@@ -113,7 +114,8 @@ export function canFlip(shape) {
 
 export function canCopyObject(shape) {
     if (!shape || !canSelectTogether(shape) || shape.placeholder) return false;
-    if (shape.table?.canEdit || shape.drawing?.image != null || shape.drawing?.canCopyLine) return true;
+    if (shape.table) return shape.table.canCopy === true;
+    if (shape.drawing?.image != null || shape.drawing?.canCopyLine) return true;
     return canStyleShape(shape) && shape.drawing?.geometry !== 'custom' &&
         shape.paragraphs.every(paragraph => !paragraph.readOnly);
 }

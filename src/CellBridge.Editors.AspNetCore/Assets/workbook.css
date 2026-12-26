@@ -79,9 +79,9 @@ button:is([aria-pressed="true"], [aria-expanded="true"]):enabled { background: v
     }
 }
 .workbook-tool-help { color: var(--cb-text-muted); }
-.color-stripe { fill: var(--swatch); stroke: var(--swatch); stroke-width: 1; }
-.color-tool[data-state="mixed"] .color-stripe { fill: none; stroke: currentColor; stroke-dasharray: 2 2; }
-.color-tool[data-state="none"] .color-stripe { fill: none; stroke: currentColor; }
+.color-stripe { fill: var(--swatch, currentColor); stroke: var(--swatch, currentColor); stroke-width: 1; }
+.color-tool:not(#fill-color-tool)[data-state="mixed"] .color-stripe { fill: none; stroke: currentColor; stroke-dasharray: 2 2; }
+.color-tool:not(#fill-color-tool)[data-state="none"] .color-stripe { fill: none; stroke: currentColor; }
 .color-picker {
     display: grid;
     position: relative;
@@ -322,6 +322,7 @@ dialog.structure-dialog[data-editor-panel] header { display: flex; align-items: 
 .structure-table-headers { display: flex; align-items: center; gap: 8px; width: fit-content; min-height: 28px; }
 .structure-table-headers input { width: 16px; height: 16px; margin: 0; accent-color: var(--cb-accent); }
 .structure-table-error { margin-top: -2px; color: var(--cb-danger); overflow-wrap: anywhere; }
+#structureTableHeaderRenames { white-space: pre-wrap; overflow-wrap: anywhere; }
 .structure-field [aria-invalid="true"] { border-color: var(--cb-danger); outline-color: var(--cb-danger); }
 #dropdown-options, #validation-choices { height: auto; padding-block: 6px; resize: vertical; }
 #remove-dropdown, #remove-validation { justify-self: start; }
@@ -727,14 +728,22 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
     pointer-events: none;
 }
 .cell.internal-link { cursor: pointer; }
-.cell > .note-corner {
+.cell > button.note-corner {
     position: absolute;
     inset: 0 0 auto auto;
-    border-top: 7px solid var(--cb-danger);
-    border-left: 7px solid transparent;
-    pointer-events: none;
+    width: 10px;
+    height: 10px;
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: var(--cb-danger);
+    clip-path: polygon(0 0, 100% 0, 100% 100%);
+    cursor: pointer;
 }
-.cell.has-note.validated-input::after { right: 8px; }
+.cell:has(> .filter-arrow) > .note-corner { right: min(20px, max(0px, 100% - 10px)); }
+.cell.has-note:not(:has(> .filter-arrow)).validated-input::after { right: 11px; }
 .cell.internal-link:hover { text-decoration: underline; }
 .cell.external-link > .cell-label { text-decoration: underline; text-underline-offset: 2px; }
 #follow-web-link, #follow-sheet-link, #hyperlink.has-link {
@@ -1073,12 +1082,13 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
     .find-bar { padding-block: 6px; }
     .status-bar { column-gap: 6px; font-size: 11px; }
     .input-navigation, #input-restriction { flex-basis: 100%; }
-    #input-count { flex: 1; }
+    #input-count { flex: 1 0 max-content; }
 }
 @media (max-width: 520px) {
     .formula-bar:has(#hyperlink.has-link) { gap: 3px; }
     .formula-bar:has(#hyperlink.has-link) .address { width: 76px; }
     .worksheet-status { gap: 2px 6px; }
+    .worksheet-status:has(.input-navigation:not([hidden])) { flex-basis: 100%; }
 }
 @media (pointer: coarse), (max-width: 680px) {
     #follow-web-link { min-height: 40px; }
@@ -1102,6 +1112,7 @@ dialog.structure-dialog[data-editor-panel] footer button { height: 32px; padding
 }
 @media (forced-colors: active) {
     .color-stripe { stroke: currentColor; }
+    .cell > button.note-corner { forced-color-adjust: none; background: ButtonText; }
     .cell.selected:not(:is(.has-fill, .has-conditional-fill)), .column-header.selected, .row-header.selected { background: Highlight; color: HighlightText; }
 }
 

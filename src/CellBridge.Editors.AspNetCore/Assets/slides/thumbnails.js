@@ -125,6 +125,18 @@ export function createThumbnailRail({ renderer, runEdit, selectSlide }) {
         }
     }
 
+    function replaceThumbnailSlide(button, slide) {
+        const thumbnail = thumbnails.get(button);
+        const { slide: previous } = thumbnail;
+        if (previous.shapes !== slide.shapes && thumbnail.rendered) {
+            clearThumbnailPreview(thumbnail);
+            renderer.render(thumbnail.preview, slide, true);
+        }
+        thumbnail.slide = slide;
+        if (previous.sectionName !== slide.sectionName || previous.canRenameSection !== slide.canRenameSection)
+            updateThumbnailSection(button, slide);
+    }
+
     function observeThumbnailVisibility(entries) {
         if (pageAway) return;
         for (const { target, isIntersecting } of entries) {
@@ -231,7 +243,7 @@ export function createThumbnailRail({ renderer, runEdit, selectSlide }) {
     rail.addEventListener('dragend', clearThumbnailDrag);
 
     return {
-        addThumbnail, updateThumbnailSection, renameSection, updateThumbnail, clearThumbnails, revealThumbnail,
+        addThumbnail, updateThumbnailSection, renameSection, updateThumbnail, replaceThumbnailSlide, clearThumbnails, revealThumbnail,
         moveSlide, clearThumbnailDrag,
     };
 }

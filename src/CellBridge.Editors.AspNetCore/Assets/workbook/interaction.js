@@ -1,4 +1,4 @@
-import { canOpenContextMenu, isContextMenuKey, worksheetDialogOpen } from './actions.js';
+import { canOpenContextMenu, isContextMenuKey, worksheetActionAvailable, worksheetDialogOpen } from './actions.js';
 import { address, positionFromCell, positionFromEvent } from './addresses.js';
 import { chartTargets, occupiedChartRange } from './chart-model.js';
 import { clearSelectionContents, openCellContextMenu } from './context-menu.js';
@@ -6,7 +6,7 @@ import { updateControls, updateValueBar } from './controls.js';
 import { setNotice } from './draft.js';
 import {
     cellChoices, chartLayer, editor, element, fillDown, fillRight, formatToggles, grid, hyperlinkButton, nameBox,
-    formulaBar, nextInput, noteButton, showFormulaBar, toggleFormulaBar, toggleHeadings, valueBar
+    formulaBar, nextInput, noteButton, showFormulaBar, tableCreateButton, toggleFormulaBar, toggleHeadings, valueBar
 } from './elements.js';
 import { readOnlySheet, validationAt } from './entries.js';
 import { fillSelection } from './fill.js';
@@ -87,7 +87,13 @@ function scheduleRender() {
     });
 }
 
+function activatesNote(event) {
+    return event.button === 0 && event.target.closest('.note-corner') && !cursor.extending &&
+        !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
+}
+
 export function bindGridEvents() {
+    let pressedNote;
     bindZoom(element('zoom'), value => setZoom(Number(value)), fitScale);
     element('zoom-fit').addEventListener('click', () => {
         if (!model.sheet || inputState.edit) return;
@@ -143,6 +149,7 @@ export function bindGridEvents() {
     grid.addEventListener('mousedown', event => {
         inputState.referenceClick = false;
         gesture.pressedLink = null;
+        pressedNote = false;
         if (event.button === 2 && inputState.edit && event.target.closest('.cell, .row-header, .column-header, .workbook-chart')) {
             event.preventDefault();
         }
@@ -150,6 +157,11 @@ export function bindGridEvents() {
         if (event.button !== 0 || !position) return;
         event.preventDefault();
         if (inputState.edit?.composing || startReferencePick(event, position)) return;
+        // Select on click so the marker survives any redraw from committing an edit.
+        if (activatesNote(event)) {
+            pressedNote = true;
+            return;
+        }
         const viewedSheet = model.sheet.name;
         if (!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !cursor.extending) {
             const link = model.sheet.internalLinks.get(address(position));
@@ -200,6 +212,8 @@ export function bindGridEvents() {
 
     // Touch and assistive activation can send a click without a preceding mouse event.
     grid.addEventListener('click', event => {
+        const notePress = pressedNote;
+        pressedNote = undefined;
         if (inputState.referenceClick) {
             inputState.referenceClick = false;
             event.preventDefault();
@@ -211,8 +225,20 @@ export function bindGridEvents() {
         if (!position) return;
         if (inputState.edit?.composing || startReferencePick(event, position)) return;
         const viewedSheet = model.sheet.name;
-        const link = model.sheet.internalLinks.get(address(position));
         const directActivation = event.detail === 0 || event.pointerType === 'touch';
+        if ((notePress ?? directActivation) && activatesNote(event)) {
+            event.preventDefault();
+            if (!worksheetActionAvailable()) return;
+            const openNote = () => {
+                if (model.sheet.name !== viewedSheet || !model.sheet.notes.has(address(position))) return;
+                inputState.leaveGrid = false;
+                select(position);
+                openStructure('setNote', { first: position, last: position });
+            };
+            if (finishEdit(false, openNote)) openNote();
+            return;
+        }
+        const link = model.sheet.internalLinks.get(address(position));
         const activatesLink = startingLink === undefined ? directActivation :
             startingLink?.link === link && (directActivation || event.detail === 1);
         if (event.button === 0 && link && activatesLink && (!inputState.edit || inputState.edit.sheet === viewedSheet) &&
@@ -235,7 +261,7 @@ export function bindGridEvents() {
             autoFitAxis(hit.dataset.axis, Number(hit.dataset.index));
             return;
         }
-        if (!formulaOperand() && positionFromEvent(event) && finishEdit()) beginEdit(editor);
+        if (!activatesNote(event) && !formulaOperand() && positionFromEvent(event) && finishEdit()) beginEdit(editor);
     });
     grid.addEventListener('contextmenu', event => {
         const position = positionFromEvent(event);
@@ -362,6 +388,9 @@ export function bindGridEvents() {
             if (linkKey && !hyperlinkButton.disabled) {
                 event.preventDefault();
                 if (!event.repeat) openStructure('setHyperlink');
+            } else if (key.toLowerCase() === 't' && !event.altKey && !shiftKey && !tableCreateButton.disabled) {
+                event.preventDefault();
+                if (!event.repeat) openStructure('createTable');
             } else if (key.toLowerCase() === 'z' || key.toLowerCase() === 'y') {
                 event.preventDefault();
                 applyHistory(key.toLowerCase() === 'z' && !shiftKey);

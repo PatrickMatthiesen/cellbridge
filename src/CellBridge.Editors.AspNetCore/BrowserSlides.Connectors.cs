@@ -19,11 +19,19 @@ internal static partial class BrowserSlides
                 throw new InvalidDataException("Use a connector stroke color in #RRGGBB format.");
 
             var bounds = ObjectBounds(edit, new Bounds(36, 36, 144, 36));
+            var transform = NewObjectTransform(bounds);
+            if (edit.LineFlip is { } axis)
+            {
+                if (axis is not ("horizontal" or "vertical" or "both"))
+                    throw new InvalidDataException("Use horizontal, vertical, or both for a line flip.");
+                if (axis is "horizontal" or "both") transform.SetAttributeValue("flipH", "1");
+                if (axis is "vertical" or "both") transform.SetAttributeValue("flipV", "1");
+            }
             var stroke = (edit.Color?[1..] ?? "4472C4").ToUpperInvariant();
             return new XElement(P + "cxnSp",
                 new XElement(P + "nvCxnSpPr", NewObjectIdentity(id, "Connector"),
                     new XElement(P + "cNvCxnSpPr"), new XElement(P + "nvPr")),
-                new XElement(P + "spPr", NewObjectTransform(bounds),
+                new XElement(P + "spPr", transform,
                     new XElement(A + "prstGeom", new XAttribute("prst", "straightConnector1"), new XElement(A + "avLst")),
                     new XElement(A + "ln", Emu("w", 2),
                         new XElement(A + "solidFill", new XElement(A + "srgbClr", new XAttribute("val", stroke))),

@@ -1710,7 +1710,7 @@ for (const [reason, latest, initial = base] of [
     });
 }
 
-test('the fill palette distinguishes white, mixed and no fill and clears only the fill in one undo step', async t => {
+test('the fill palette shows the last chosen color across selections and No fill is one undo step', async t => {
     const formatted = (version, fill) => view(version, [sheet('Sheet1', [
         cell('A1', 'Keep', { format: { bold: true, fill } }), cell('B1', 'Normal'),
     ])]);
@@ -1724,21 +1724,28 @@ test('the fill palette distinguishes white, mixed and no fill and clears only th
         return editor.element('editor-color-palette');
     };
     const checked = '[aria-pressed="true"]';
-    assert.equal(open().querySelector(checked).dataset.color, '#ffffff');
+    const wrapper = editor.element('fill-color-tool');
+    assert.equal(wrapper.style.getPropertyValue('--swatch'), '#FFFF00');
+    assert.equal(open().querySelector(checked).dataset.color, '#ffff00');
+    editor.element('editor-color-palette').querySelector('[data-color="#ffffff"]').click();
+    assert.equal(wrapper.style.getPropertyValue('--swatch'), '#FFFFFF');
     editor.select('A1:B1');
     const mixed = open();
-    assert.equal(mixed.querySelector(checked), null);
-    assert.equal(mixed.querySelector('input').value, '');
+    assert.equal(mixed.querySelector(checked).dataset.color, '#ffffff');
+    assert.equal(mixed.querySelector('input').value, '#FFFFFF');
     mixed.querySelector('.editor-color-reset').click();
     assert.equal(editor.element('editor-color-palette'), null);
     assert.equal(document.activeElement, editor.element('grid'));
     assert.equal(editor.element('cell-A1').style.fontWeight, 'bold');
     assert.equal(editor.element('fill-color-tool').dataset.state, 'none');
     assert.equal(editor.element('no-fill').disabled, true);
-    const none = open().querySelector(checked);
+    const palette = open();
+    const none = palette.querySelector('.editor-color-reset');
     assert.equal(none.textContent, 'No fill');
     assert.equal(none.getAttribute('aria-disabled'), 'true');
-    assert.equal(document.activeElement, none);
+    assert.equal(none.getAttribute('aria-pressed'), 'false');
+    assert.equal(document.activeElement, palette.querySelector(checked));
+    assert.equal(document.activeElement.dataset.color, '#ffffff');
     none.click();
     editor.element('undo').click();
     assert.equal(editor.element('cell-A1').style.getPropertyValue('--cell-fill'), '#FFFFFF');
@@ -1749,6 +1756,9 @@ test('the fill palette distinguishes white, mixed and no fill and clears only th
     assert.deepEqual(editor.requests[1].body.changes, [
         { sheet: 'Sheet1', address: 'A1', value: '', formatOnly: true, format: { fill: 'none' } },
     ]);
+    editor.select('B1');
+    editor.element('apply-fill-color').click();
+    assert.equal(editor.element('cell-B1').style.getPropertyValue('--cell-fill'), '#FFFFFF');
 });
 
 test('range formatting shows mixed state, undoes as a range and sends sparse format-only patches', async t => {

@@ -44,6 +44,12 @@ internal static partial class BrowserSlides
                 return;
             }
 
+            if (edit.Kind == "lineEndpoint")
+            {
+                EditLineEndpoint(slide, edit);
+                return;
+            }
+
             if (edit.Kind is "setHyperlink" or "removeHyperlink")
             {
                 EditObjectHyperlink(slide, edit);

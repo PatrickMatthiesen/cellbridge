@@ -60,7 +60,8 @@
         button.type = 'button';
         button.className = 'editor-color-reset';
         button.textContent = action.textContent.trim();
-        button.setAttribute('aria-pressed', String(!!input.closest('.color-tool[data-state="none"]')));
+        button.setAttribute('aria-pressed', String(!input.hasAttribute('data-color-remembered') &&
+            !!input.closest('.color-tool[data-state="none"]')));
         // Keep the current choice focusable even when there's nothing to clear.
         button.setAttribute('aria-disabled', String(action.disabled));
         button.tabIndex = -1;
@@ -74,7 +75,7 @@
 
     // Both the floating picker and the slide paint panel use the same keyboard
     // navigation, hex validation and recent colors, with one surface at a time.
-    function render(container, current, onChoose, id = 'editor-color', reset) {
+    function render(container, current, onChoose, id = 'editor-color', { reset, documentColors = [] } = {}) {
         container.replaceChildren();
         const swatches = [];
         if (reset) {
@@ -112,7 +113,10 @@
         }
         group('Theme colors', theme);
         group('Standard colors', standard);
-        if (recent.length) group('Recent colors', recent.map(color => ['Recent', color]));
+        // Document suggestions fill unused slots without displacing user picks
+        // or leaking into other palettes when the document changes.
+        const colors = [...new Set([...recent, ...documentColors])].slice(0, columns);
+        if (colors.length) group('Recent colors', colors.map(color => ['Recent', color]));
 
         const custom = document.createElement('div');
         custom.className = 'editor-color-custom';
@@ -216,8 +220,9 @@
             if (!available(input)) close();
         });
         const origin = input.closest('.color-picker') && document.activeElement.closest('.ProseMirror, #canvas textarea, #grid');
-        const mixed = input.closest('.color-picker[data-mixed], .color-tool[data-state]:not([data-state="color"])');
-        const controls = render(palette, mixed ? '' : input.value, choose, 'editor-color', resetButton(input));
+        const mixed = !input.hasAttribute('data-color-remembered') &&
+            input.closest('.color-picker[data-mixed], .color-tool[data-state]:not([data-state="color"])');
+        const controls = render(palette, mixed ? '' : input.value, choose, 'editor-color', { reset: resetButton(input) });
         active = { input, origin, listeners, observer, ...controls };
         palette.setAttribute('aria-label', input.getAttribute('aria-label') || input.labels[0]?.textContent.trim() || 'Choose color');
         input.setAttribute('aria-controls', palette.id);

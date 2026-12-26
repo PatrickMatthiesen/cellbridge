@@ -1,16 +1,20 @@
+import { rangeForCells } from './cell-range.js';
 import { byId, canvas, duplicateObjectButton, fields, notesField, notesPane, objects, rail } from './dom.js';
 import { mayAuthor, objectCommandBlocked } from './guards.js';
 import { commandModifier, menuIcon } from './menus.js';
 import { canCopyObject, copyUnavailable } from './shapes.js';
 import { drafts, interaction, model, notesDrafts, saveState, selection, textDirty } from './state.js';
 import { objectMessage } from './status.js';
+import { tableClipboardData } from './table-clipboard.js';
 
 export function createObjectClipboard({ pictures, runEdit }) {
     let copiedObject;
     let menuClipboardWrite;
     let textTarget;
+    let clipboardFocus;
     const cut = byId('cut');
     const copy = byId('copy');
+    const copyTable = byId('copy-table');
     const paste = byId('paste');
 
     const objectClipboardType = 'application/x-cellbridge-slide-object';
@@ -31,10 +35,15 @@ export function createObjectClipboard({ pictures, runEdit }) {
         const selected = field && field.selectionStart !== field.selectionEnd;
         const clipboard = navigator.clipboard;
         const canWrite = Boolean(clipboard?.writeText);
-        const objectReason = !field && copyObjectReason(selection.shape);
+        const shape = selection.shape;
+        const tableReason = shape?.table ? tableCopyReason(shape) : '';
+        const objectReason = !field && (shape?.table ? tableReason : copyObjectReason(shape));
         copy.disabled = field ? !selected || !canWrite : Boolean(objectReason);
         copy.title = field ? !canWrite ? 'Use the keyboard shortcut to copy text.' : 'Copy selected text' :
-            objectReason || 'Copy the selected object within this presentation';
+            objectReason || (shape?.table ? (copyWholeTable(clipboardFocus) ? 'Copy table' : 'Copy selected cells') :
+                'Copy the selected object within this presentation');
+        copyTable.disabled = !shape?.table || Boolean(tableReason);
+        copyTable.title = tableReason || 'Copy the whole table';
         cut.disabled = !selected || !canWrite || !canChange(field);
         cut.title = canWrite ? 'Cut selected text' : 'Use the keyboard shortcut to cut text.';
         if (field) {
@@ -76,7 +85,10 @@ export function createObjectClipboard({ pictures, runEdit }) {
         if (action.disabled) return;
         const field = currentField();
         const slide = model.deck.slides[model.index];
-        if (!field && action === copy) return copyObjectToClipboard(selection.shape);
+        if (!field && action === copy) {
+            const shape = selection.shape;
+            return shape?.table ? copyTableToClipboard(shape, copyWholeTable(clipboardFocus)) : copyObjectToClipboard(shape);
+        }
         try {
             if (!field) return await pasteGraphic(slide);
             const { selectionStart: start, selectionEnd: end, value } = field;
@@ -140,8 +152,63 @@ export function createObjectClipboard({ pictures, runEdit }) {
             (uniqueSlideNumber(model.deck.slides[model.index]?.slideId) !== model.index ? 'This slide has no unique object clipboard address.' : '');
     }
 
+    function tableCopyReason(shape) {
+        return model.presenting || !shape?.table || shape !== selection.shape || !objects.has(shape)
+            ? 'Select a table or a range of cells to copy.' :
+            drafts.cell ? 'Save the cell text before copying the table.' : '';
+    }
+
+    function copyWholeTable(target) {
+        return !selection.cell || Boolean(target && focusedObjectTarget(target));
+    }
+
+    function createObjectCopy(shape) {
+        return { version: model.version, slideId: model.deck.slides[model.index].slideId, shape: shape.id,
+            token: crypto.getRandomValues(new Uint32Array(4)).join('-') };
+    }
+
+    async function copyTableToClipboard(shape, whole, clipboard) {
+        const reason = tableCopyReason(shape);
+        if (reason) return objectMessage(reason, true);
+        const { table } = shape;
+        const range = !whole && rangeForCells() || { row: 0, column: 0, rows: table.rows.length, columns: table.columns.length };
+        const full = range.rows === table.rows.length && range.columns === table.columns.length;
+        const copy = full && !copyObjectReason(shape) ? createObjectCopy(shape) : undefined;
+        copiedObject = copy;
+        const payload = { ...tableClipboardData(table, range), copy };
+        try {
+            let wroteHtml = true;
+            if (clipboard) writeClipboard(clipboard, payload);
+            else if (!writeMenuClipboard(payload)) wroteHtml = await writeSystemTable(payload);
+            objectMessage(copy ? (wroteHtml ? 'Table copied. Paste on a slide to keep it editable.' :
+                'Table text copied. Use Paste object on the slide menu to keep the table editable.') :
+                full ? 'Table copied as cells.' : 'Selected cells copied.');
+        } catch {
+            objectMessage(copy ? 'System clipboard access is unavailable. Use Paste object on the slide menu for the editable table.' :
+                'Clipboard access is unavailable. Use the keyboard shortcut to copy cells.', true);
+        } finally {
+            updateClipboard();
+        }
+    }
+
+    async function writeSystemTable({ html, text, copy }) {
+        if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+            try {
+                await navigator.clipboard.write([new ClipboardItem({
+                    'text/html': new Blob([clipboardHtml(html, copy)], { type: 'text/html' }),
+                    'text/plain': new Blob([text], { type: 'text/plain' }),
+                })]);
+                return true;
+            } catch {
+                // Plain text remains useful in browsers that reject HTML clipboard writes.
+            }
+        }
+        await navigator.clipboard.writeText(text);
+        return false;
+    }
+
     function copyObjectToClipboard(shape, clipboard) {
-        const slide = model.deck.slides[model.index];
+        if (shape?.table) return copyTableToClipboard(shape, true, clipboard);
         const reason = copyObjectReason(shape);
         if (reason) {
             copiedObject = undefined;
@@ -149,25 +216,36 @@ export function createObjectClipboard({ pictures, runEdit }) {
             objectMessage(reason, true);
             return false;
         }
-        copiedObject = { version: model.version, slideId: slide.slideId, shape: shape.id,
-            token: crypto.getRandomValues(new Uint32Array(4)).join('-') };
-        if (clipboard) writeObjectClipboard(clipboard, copiedObject);
-        else {
-            // A menu click can write the same clipboard marker as the native Copy shortcut.
-            menuClipboardWrite = copiedObject;
-            try { document.execCommand?.('copy'); }
-            catch { /* The in-presentation Paste command can still use the local copy. */ }
-            finally { menuClipboardWrite = undefined; }
-        }
+        copiedObject = createObjectCopy(shape);
+        if (clipboard) writeClipboard(clipboard, { copy: copiedObject });
+        else writeMenuClipboard({ copy: copiedObject });
         objectMessage('Object copied. Choose a slide and use Paste.');
         updateClipboard();
         return true;
     }
 
-    function writeObjectClipboard(clipboard, copy) {
-        clipboard.setData(objectClipboardType, copy.token);
-        // Some browsers preserve only standard clipboard types. This marker carries no deck data.
-        clipboard.setData('text/html', `<span data-cellbridge-slide-object="${copy.token}"></span>`);
+    function writeMenuClipboard(payload) {
+        // The menu and toolbar can use the same event as the platform Copy shortcut.
+        menuClipboardWrite = payload;
+        try {
+            document.execCommand?.('copy');
+            return menuClipboardWrite === undefined;
+        } catch {
+            return false;
+        } finally {
+            menuClipboardWrite = undefined;
+        }
+    }
+
+    function clipboardHtml(html, copy) {
+        // Some browsers preserve only standard clipboard types.
+        return (copy ? `<span data-cellbridge-slide-object="${copy.token}"></span>` : '') + html;
+    }
+
+    function writeClipboard(clipboard, { copy, html = '', text }) {
+        if (copy) clipboard.setData(objectClipboardType, copy.token);
+        clipboard.setData('text/html', clipboardHtml(html, copy));
+        if (text !== undefined) clipboard.setData('text/plain', text);
     }
 
     function pasteObjectReason(slide) {
@@ -211,21 +289,36 @@ export function createObjectClipboard({ pictures, runEdit }) {
     }
 
     function clipboardTarget(event) {
-        // Firefox can dispatch on body when a non-editable slide control owns focus.
-        return event.target === document.body ? document.activeElement : event.target;
+        // Firefox dispatches on body. Chromium can dispatch at the collapsed
+        // selection in a child paragraph even when its slide or cell has focus.
+        const active = document.activeElement;
+        if (event.target === document.body || (active === canvas || focusedObjectTarget(active) ||
+            focusedTableCell(active)) && active.contains(event.target)) return active;
+        return event.target;
+    }
+
+    function focusedTableCell(target) {
+        if (target?.matches?.('td[data-row]') && objects.get(selection.shape)?.contains(target))
+            return selection.shape;
     }
 
     function clipboardCopy(event) {
         if (event.defaultPrevented || !event.clipboardData) return;
         if (menuClipboardWrite) {
-            writeObjectClipboard(event.clipboardData, menuClipboardWrite);
+            writeClipboard(event.clipboardData, menuClipboardWrite);
+            menuClipboardWrite = undefined;
             event.preventDefault();
             return;
         }
-        const shape = focusedObjectTarget(clipboardTarget(event));
+        const target = clipboardTarget(event);
+        const shape = focusedObjectTarget(target) ?? focusedTableCell(target);
         if (!model.presenting && shape && !window.CellBridgeMenu?.isOpen && !document.querySelector('dialog[open]') &&
             document.getSelection()?.isCollapsed !== false) {
-            if (copyObjectToClipboard(shape, event.clipboardData))
+            if (shape.table) {
+                if (tableCopyReason(shape)) return;
+                event.preventDefault();
+                void copyTableToClipboard(shape, copyWholeTable(target), event.clipboardData);
+            } else if (copyObjectToClipboard(shape, event.clipboardData))
                 event.preventDefault();
         } else if (copiedObject) {
             copiedObject = undefined;
@@ -239,7 +332,8 @@ export function createObjectClipboard({ pictures, runEdit }) {
             window.CellBridgeMenu?.isOpen || document.querySelector('dialog[open]') ||
             document.getSelection()?.isCollapsed === false) return;
         const target = clipboardTarget(event);
-        if (target !== canvas && target !== rail.children[model.index] && !focusedObjectTarget(target)) return;
+        const tableCell = focusedTableCell(target);
+        if (target !== canvas && target !== rail.children[model.index] && !focusedObjectTarget(target) && !tableCell) return;
         if (copiedObject) {
             const token = event.clipboardData.getData(objectClipboardType);
             if (matchesObject(copiedObject, token, event.clipboardData.getData('text/html'))) {
@@ -251,7 +345,7 @@ export function createObjectClipboard({ pictures, runEdit }) {
             updateClipboard();
             objectMessage('');
         }
-        pictures.transferPicture(event, event.clipboardData);
+        if (!tableCell) pictures.transferPicture(event, event.clipboardData);
     }
 
     function pasteMenuItem(run) {
@@ -263,16 +357,24 @@ export function createObjectClipboard({ pictures, runEdit }) {
     }
 
     function objectCopyMenuItems(shape, onObject) {
-        if (!canCopyObject(shape)) return [];
-        return [
-            { label: 'Duplicate object', icon: duplicateObjectButton.querySelector('svg'), shortcut: commandModifier + 'D',
-                title: 'Duplicate this object.',
-                run: onObject(() => duplicateObject(shape)) },
-            { label: 'Copy', icon: menuIcon('M8 8h13v13H8zM5 16H3V3h13v2'), shortcut: commandModifier + 'C',
-                title: 'Copy this object within the presentation.',
+        const editable = canCopyObject(shape);
+        if (!editable && !shape.table) return [];
+        const items = [];
+        if (editable) items.push({ label: 'Duplicate object', icon: duplicateObjectButton.querySelector('svg'),
+            shortcut: commandModifier + 'D', title: 'Duplicate this object.',
+            run: onObject(() => duplicateObject(shape)) });
+        items.push(
+            { label: shape.table ? 'Copy table' : 'Copy', icon: menuIcon('M8 8h13v13H8zM5 16H3V3h13v2'),
+                shortcut: shape.table ? undefined : commandModifier + 'C',
+                title: shape.table ? 'Copy the whole table.' : 'Copy this object within the presentation.',
                 run: onObject(() => copyObjectToClipboard(shape)) },
-            pasteMenuItem(onObject(pasteObject)),
-        ];
+            pasteMenuItem(onObject(pasteObject)));
+        return items;
+    }
+
+    function cellCopyMenuItem(shape, onObject) {
+        return { label: 'Copy cells', icon: menuIcon('M8 8h13v13H8zM5 16H3V3h13v2'), shortcut: commandModifier + 'C',
+            run: onObject(() => copyTableToClipboard(shape, false)) };
     }
 
     document.addEventListener('copy', clipboardCopy);
@@ -283,8 +385,10 @@ export function createObjectClipboard({ pictures, runEdit }) {
         });
         action.addEventListener('click', () => void editClipboard(action));
     }
+    copyTable.addEventListener('click', () => void copyTableToClipboard(selection.shape, true));
     document.addEventListener('focusin', event => {
         if (event.target.closest('.editor-toolbar, .editor-command-panel, .editor-command-trigger')) return;
+        clipboardFocus = event.target;
         textTarget = event.target instanceof HTMLTextAreaElement ? event.target : undefined;
         updateClipboard();
     });
@@ -301,6 +405,6 @@ export function createObjectClipboard({ pictures, runEdit }) {
 
     return {
         duplicateObject, copyObjectReason, copyObjectToClipboard, pasteCommand, updateClipboard,
-        pasteObject, focusedObjectTarget, pasteMenuItem, objectCopyMenuItems,
+        pasteObject, focusedObjectTarget, pasteMenuItem, objectCopyMenuItems, cellCopyMenuItem,
     };
 }

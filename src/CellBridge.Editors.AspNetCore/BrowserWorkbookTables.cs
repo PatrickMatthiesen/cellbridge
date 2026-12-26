@@ -14,7 +14,8 @@ internal static partial class BrowserWorkbookTables
     private static readonly Regex R1C1Reference = new(@"\AR[0-9]*C[0-9]*\z",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
-    internal static void Apply(WorkbookPart book, WorksheetPart sheet, BrowserWorkbookEdit edit, IEnumerable<CellRange> validations)
+    internal static void Apply(WorkbookPart book, WorksheetPart sheet, BrowserWorkbookEdit edit,
+        IEnumerable<CellRange> validations, Func<CellAddress, bool>? canRenameHeader)
     {
         if (!ExcelPlainTable.TryRange(edit.Range, out var range) ||
             !BrowserWorkbook.Grid.Contains(range.Start) || !BrowserWorkbook.Grid.Contains(range.End))
@@ -33,7 +34,7 @@ internal static partial class BrowserWorkbookTables
         {
             BrowserWorkbook.RejectValidationOverlap(validations, range);
             RejectOverlap(sheet, tables, range);
-            Create(book, sheet, range, edit);
+            Create(book, sheet, range, edit, canRenameHeader);
             return;
         }
 
@@ -94,7 +95,8 @@ internal static partial class BrowserWorkbookTables
         return parts.Select(part => new TableEntry(part, ReadRange(Definition(part).Reference))).ToArray();
     }
 
-    private static void Create(WorkbookPart book, WorksheetPart sheet, CellRange range, BrowserWorkbookEdit edit)
+    private static void Create(WorkbookPart book, WorksheetPart sheet, CellRange range, BrowserWorkbookEdit edit,
+        Func<CellAddress, bool>? canRenameHeader)
     {
         var workbook = book.Workbook ?? throw new InvalidDataException("The workbook has no workbook data.");
         var worksheet = WorksheetRoot(sheet);
@@ -127,7 +129,7 @@ internal static partial class BrowserWorkbookTables
         var style = edit.Type is null ? "TableStyleMedium2" : ChooseStyle(edit.Type);
         var cells = new SheetCells(sheet);
         RejectCalculatedRange(cells, range);
-        var headers = ReadHeaders(book, sheet, cells, range, edit.Header);
+        var headers = ReadHeaders(book, sheet, cells, range, edit.Header, canRenameHeader, edit.HeaderRenames);
         var columns = new TableColumns();
         foreach (var header in headers)
             columns.Append(new TableColumn { Id = (uint)columns.ChildElements.Count + 1, Name = ExcelPackage.EncodeString(header) });
@@ -309,17 +311,20 @@ internal static partial class BrowserWorkbookTables
         node.Name.LocalName == "worksheetSource" && node.Attribute("name") is { } source && name.IsMatch(source.Value) ||
         node.Name.LocalName == "hyperlink" && node.Attribute("location") is { } link && name.IsMatch(link.Value);
 
-    private static string[] ReadHeaders(WorkbookPart book, WorksheetPart sheet, SheetCells cells, CellRange range, bool hasHeader)
+    private static string[] ReadHeaders(WorkbookPart book, WorksheetPart sheet, SheetCells cells, CellRange range,
+        bool hasHeader, Func<CellAddress, bool>? canRenameHeader = null, BrowserTableHeaderRename[]? reviewedRenames = null)
     {
         var names = new string[Width(range)];
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var duplicates = new List<int>();
         var row = range.Start.Row;
+        CellAddress HeaderAddress(int index) => new(row, range.Start.Column + index);
         if (hasHeader)
         {
             SharedStringItem[]? shared = null;
             for (var index = 0; index < names.Length; index++)
             {
-                var address = new CellAddress(row, range.Start.Column + index);
+                var address = HeaderAddress(index);
                 var cell = cells.Find(address);
                 if (cell is null)
                     continue;
@@ -340,14 +345,22 @@ internal static partial class BrowserWorkbookTables
                 if (string.IsNullOrEmpty(text))
                     continue;
                 text = ExcelPackage.DecodeString(text);
-                if (text.Length > 255 || !used.Add(text))
-                    throw BrowserWorkbook.InputError("Table headers must be unique and at most 255 characters.");
+                if (text.Length > 255)
+                    throw BrowserWorkbook.InputError("Table headers must be at most 255 characters.");
+                if (!used.Add(text))
+                {
+                    if (canRenameHeader is null)
+                        throw BrowserWorkbook.InputError("Table headers must be unique.");
+                    if (!canRenameHeader(address))
+                        throw BrowserWorkbook.InputError($"{address} is read-only and its duplicate header cannot be renamed.");
+                    duplicates.Add(index);
+                }
                 names[index] = text;
             }
         }
 
         var worksheet = WorksheetRoot(sheet);
-        var wroteHeader = false;
+        var writes = new List<int>();
         for (var index = 0; index < names.Length; index++)
         {
             if (names[index] is not null)
@@ -355,20 +368,37 @@ internal static partial class BrowserWorkbookTables
             names[index] = GenerateHeader(used, index);
             if (!hasHeader)
                 continue;
-            var address = new CellAddress(row, range.Start.Column + index);
+            var address = HeaderAddress(index);
             if (worksheet.GetFirstChild<Hyperlinks>()?.Elements<Hyperlink>().Any(link =>
                     ReadRange(link.Reference).Contains(address)) == true)
                 throw BrowserWorkbook.InputError("Choose table headers without blank hyperlink cells.");
             if (worksheet.GetFirstChild<DataValidations>()?.Elements<DataValidation>().Any(rule =>
                     rule.SequenceOfReferences?.Items.Any(reference => ReadRange(reference.Value).Contains(address)) == true) == true)
                 throw BrowserWorkbook.InputError("Choose table headers outside validated input cells.");
-            var cell = cells.GetOrCreate(address);
+            writes.Add(index);
+        }
+
+        var renames = new List<BrowserTableHeaderRename>();
+        foreach (var index in duplicates)
+        {
+            var oldName = names[index];
+            var newName = GenerateDuplicateHeader(used, oldName);
+            names[index] = newName;
+            writes.Add(index);
+            renames.Add(new(HeaderAddress(index).ToString(), oldName, newName));
+        }
+        if (!renames.SequenceEqual(reviewedRenames ?? []))
+            throw BrowserWorkbook.InputError("The header changes differ from the preview. Give the duplicate headers unique names and try again.");
+
+        foreach (var index in writes)
+        {
+            var cell = cells.GetOrCreate(HeaderAddress(index));
             cell.DataType = CellValues.InlineString;
             cell.CellValue = null;
-            cell.InlineString = new InlineString(new Text(names[index]));
-            wroteHeader = true;
+            cell.InlineString = new InlineString(new Text(ExcelPackage.EncodeString(names[index]))
+                { Space = SpaceProcessingModeValues.Preserve });
         }
-        if (wroteHeader && book.Workbook is { } workbook)
+        if (writes.Count > 0 && book.Workbook is { } workbook)
             BrowserWorkbook.RequestRecalculation(workbook);
         return names;
     }
@@ -379,6 +409,21 @@ internal static partial class BrowserWorkbookTables
         do
         {
             name = "Column" + (++index).ToString(CultureInfo.InvariantCulture);
+        } while (!names.Add(name));
+        return name;
+    }
+
+    private static string GenerateDuplicateHeader(HashSet<string> names, string original)
+    {
+        var number = 2;
+        string name;
+        do
+        {
+            var suffix = (number++).ToString(CultureInfo.InvariantCulture);
+            var length = Math.Min(original.Length, 255 - suffix.Length);
+            if (length < original.Length && char.IsHighSurrogate(original[length - 1]))
+                length--;
+            name = original[..length] + suffix;
         } while (!names.Add(name));
         return name;
     }

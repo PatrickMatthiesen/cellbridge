@@ -1,6 +1,6 @@
 import { canvas, objects } from './dom.js';
-import { layout, layoutFrame, slidePoints } from './drawing.js';
-import { alignmentAnchors, moveObjectsEdit, selectionBounds, transformBounds, transformEdit } from './geometry.js';
+import { drawingSize, layout, layoutFrame, slidePoints } from './drawing.js';
+import { alignmentAnchors, lineEndpointChange, moveObjectsEdit, selectionBounds, transformBounds, transformEdit } from './geometry.js';
 import { mayAuthor } from './guards.js';
 import { canAddShapeText, canSelectTogether, canTransform } from './shapes.js';
 import { drafts, interaction, model, saveState, selection } from './state.js';
@@ -49,19 +49,18 @@ export function createGestures({ runEdit, selectObject, textEditor }) {
         const preview = { ...shape, ...bounds };
         layout(box, preview);
         const drawing = box.querySelector('.shape-drawing');
-        if (drawing && shape.drawing.geometry === 'line') {
-            drawing.setAttribute('viewBox', `0 0 ${preview.width || 1} ${preview.height || 1}`);
+        if (!drawing) return;
+        const { width, height } = drawingSize(preview);
+        drawing.style.width = slidePoints(width);
+        drawing.style.height = slidePoints(height);
+        if (shape.drawing.geometry === 'line') {
+            drawing.setAttribute('viewBox', `0 0 ${width} ${height}`);
             for (const line of drawing.querySelectorAll('line')) {
                 line.setAttribute('x2', preview.width);
                 line.setAttribute('y2', preview.height);
             }
-        }
-        if (drawing) {
-            drawing.style.width = slidePoints(preview.width || 1);
-            drawing.style.height = slidePoints(preview.height || 1);
-            if (bounds?.width != null) drawing.setAttribute('preserveAspectRatio', 'none');
-            else drawing.removeAttribute('preserveAspectRatio');
-        }
+        } else if (bounds?.width != null) drawing.setAttribute('preserveAspectRatio', 'none');
+        else drawing.removeAttribute('preserveAspectRatio');
     }
 
     function alignDrag(axis, delta, tolerance) {
@@ -123,6 +122,16 @@ export function createGestures({ runEdit, selectObject, textEditor }) {
             selection.frame.style.setProperty('--counter-rotation', -rotation + 'deg');
             return;
         }
+        if (interaction.gesture.edge.startsWith('line-')) {
+            const { shape, edge, scaleX, scaleY } = interaction.gesture;
+            const change = lineEndpointChange(shape, edge.slice(5), dx * scaleX, dy * scaleY, model.deck);
+            interaction.gesture.lineEdit = change?.edit;
+            if (change) {
+                previewBounds(shape, change.preview);
+                layoutFrame(change.preview);
+            }
+            return;
+        }
         let horizontal = { delta: dx * interaction.gesture.scaleX }, vertical = { delta: dy * interaction.gesture.scaleY };
         if (interaction.gesture.anchors && !event.altKey) {
             horizontal = alignDrag(0, horizontal.delta, 6 * interaction.gesture.scaleX);
@@ -155,7 +164,7 @@ export function createGestures({ runEdit, selectObject, textEditor }) {
     function finishGesture(event) {
         if (event.pointerId !== interaction.gesture?.pointer) return;
         if (event.type === 'pointerup') moveGesture(event);
-        const { shape, shapes, bounds, clickTarget, textInterior, edge, rotation } = interaction.gesture;
+        const { shape, shapes, bounds, clickTarget, textInterior, edge, rotation, lineEdit } = interaction.gesture;
         if (event.type === 'pointerup' && edge === 'rotate') {
             if (rotation == null) {
                 cancelGesture();
@@ -163,6 +172,8 @@ export function createGestures({ runEdit, selectObject, textEditor }) {
             } else if (rotation !== shape.drawing.rotation) {
                 void runEdit({ kind: 'rotate', shape: shape.id, rotation }, undefined, shapes);
             }
+        } else if (event.type === 'pointerup' && lineEdit) {
+            void runEdit(lineEdit, undefined, shapes);
         } else if (event.type === 'pointerup' && bounds) {
             const edit = shapes.length > 1 ? moveObjectsEdit(shapes, bounds) : transformEdit(shape, bounds[0], .00008);
             if (edit) void runEdit(edit, undefined, shapes);
@@ -174,6 +185,11 @@ export function createGestures({ runEdit, selectObject, textEditor }) {
 
     function transformObject(shape, bounds) {
         const edit = transformEdit(shape, bounds, .00008);
+        if (edit) void runEdit(edit);
+    }
+
+    function moveLineEndpoint(shape, edge, dx, dy) {
+        const edit = lineEndpointChange(shape, edge.slice(5), dx, dy, model.deck)?.edit;
         if (edit) void runEdit(edit);
     }
 
@@ -226,7 +242,7 @@ export function createGestures({ runEdit, selectObject, textEditor }) {
     });
 
     return {
-        startGesture, previewBounds, turnObject, cancelGesture, transformObject, moveObjects, alignSelectedObjects,
+        startGesture, previewBounds, turnObject, cancelGesture, transformObject, moveLineEndpoint, moveObjects, alignSelectedObjects,
         distributeObjects,
     };
 }

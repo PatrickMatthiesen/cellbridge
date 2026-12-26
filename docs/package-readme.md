@@ -115,7 +115,8 @@ current file changed, reload the history before deciding whether to restore.
   indents, spacing and exact or minimum line heights. Use **Page setup**
   to edit dimensions, margins, one to three equal columns, a different
   first page and footer numbering.
-  Double-click supported headers and footers to edit their text on the page.
+  Double-click a supported header or footer to edit it above or below the
+  dashed guide. Press Enter to save or Escape to cancel.
   Edit a linked heading in place. Matching contents labels follow it on save.
   Use the table of contents button to insert or update links and browser
   page numbers from heading styles. Open its options to reorder or customize
@@ -139,9 +140,11 @@ current file changed, reload the history before deciding whether to restore.
   the cell, or double-click to fit the contents, including your draft.
   Open **fx** with Shift+F3 to look up a function or insert it.
   **Edit formula** returns to an invalid formula. Unrelated results stay
-  visible while you fix it. Use **Worksheet view** to freeze panes and toggle gridlines.
+  visible while you fix it. Use **View** to freeze panes and toggle gridlines.
   Choose **Named ranges** beside the address box to define and edit workbook
-  or worksheet names. Use **Table tools** to rename a table, change banded
+  or worksheet names. Choose **Insert** > **Table** to preview a range
+  and any duplicate header changes before creating a table.
+  Use **Table tools** to rename a table, change banded
   rows or replace a calculated column with its verified values.
   Open **Validation options** and choose **Dropdown** on a simple worksheet to create a
   list of allowed values. Use **Data validation** to set number limits
@@ -149,7 +152,8 @@ current file changed, reload the history before deciding whether to restore.
   tab or save value filters in the workbook on supported worksheet ranges.
   Choose **Page Layout** > **Print worksheet** or press Ctrl+P or Command+P
   to preview the worksheet or selection. Press
-  Shift+F2 on a cell to add a note that saves in the workbook.
+  Shift+F2 on a cell to add a note that saves in the workbook. Click
+  the cell's red triangle to open the note.
   Set font, fill, alignment, wrapping and number format on editable cells.
   Choose **No fill** in the fill color menu to restore default gridlines
   without clearing the rest of the formatting.
@@ -178,12 +182,15 @@ current file changed, reload the history before deciding whether to restore.
   menu with right-click or Shift+F10. Press Ctrl+D or Command+D with a
   thumbnail focused to duplicate its slide or with an object selected
   to duplicate the object. **Change slide layout** keeps populated fields.
-  Drag a table by its border or adjust a rounded rectangle with its
-  diamond handle. Use the ribbon to change shape fills, linear gradients,
+  Drag a table by its border. Drag across cells to copy them or apply
+  **Cell fill**. Choose **Table** > **Copy table** for the whole table.
+  Adjust a rounded rectangle with its diamond handle.
+  Use the ribbon to change shape fills, linear gradients,
   outlines and slide backgrounds. Use **Theme colors** to change the accent
   palette across supported presentations. In **Align objects**, distribute
   three or more selected objects evenly between the outer two.
   Flip a supported object from its context menu.
+  Drag either endpoint of a straight line to change its direction.
   Edit line widths, dash patterns and arrowheads. Crop or
   replace a supported picture and change its alternative text. Use the
   link shortcut to attach a web link to a supported object. Double-click

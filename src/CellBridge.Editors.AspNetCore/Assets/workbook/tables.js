@@ -1,7 +1,7 @@
 import { address, columnCount, gridRange, parseAddress, rangeAddress, rangeLabel, rowCount } from './addresses.js';
 import { tableCreateHeaders, tableCreateName, tableCreateRange } from './elements.js';
 import {
-    containsValidation, hasFormulaOutput, originalEntry, populatedPositions, rangeHasMerges, sameValue,
+    containsValidation, hasFormulaOutput, originalEntry, populatedPositions, rangeHasMerges, readOnlyCell, sameValue,
     validationAt
 } from './entries.js';
 import { heightOf, widthOf } from './geometry.js';
@@ -97,8 +97,30 @@ export function tableNameError(name, current) {
     return '';
 }
 
-function tableHeaderError({ top, left, right }) {
-    const used = new Map();
+function foldHeader(header) {
+    // OrdinalIgnoreCase uses simple uppercase and keeps non-ASCII letters separate from ASCII.
+    return Array.from(header, letter => {
+        const code = letter.codePointAt(0);
+        const upper = letter.toUpperCase();
+        if (upper.length === letter.length && !(code > 0x7f && upper.codePointAt(0) <= 0x7f)) return upper;
+        // JavaScript gives full uppercase for these Greek letters with a subscript iota.
+        if (code >= 0x1f80 && code <= 0x1fa7 && (code & 8) === 0) return String.fromCodePoint(code + 8);
+        if (code === 0x1fb3 || code === 0x1fc3 || code === 0x1ff3) return String.fromCodePoint(code + 9);
+        return letter;
+    }).join('');
+}
+
+function headerWithSuffix(name, suffix) {
+    let length = 255 - suffix.length;
+    const last = name.charCodeAt(length - 1);
+    if (name.length > length && last >= 0xd800 && last <= 0xdbff) length--;
+    return name.slice(0, length) + suffix;
+}
+
+function tableHeaderPlan({ top, left, right }) {
+    const used = new Set();
+    const blanks = [];
+    const duplicates = [];
     const drafts = edits.pending.get(model.sheet.name);
     for (let column = left; column <= right; column++) {
         const key = address({ row: top, column });
@@ -108,19 +130,39 @@ function tableHeaderError({ top, left, right }) {
         const value = changed ? draft.value : cell?.value ?? '';
         const formula = changed ? draft.formula : hasFormulaOutput(cell);
         const plain = changed ? !draft.numeric : !cell?.rawType || ['blank', 'string'].includes(cell.rawType);
-        if (formula || (value && !plain)) return key + ' needs plain text or a blank cell to be a header.';
+        if (formula || (value && !plain)) return { headerError: key + ' needs plain text or a blank cell to be a header.' };
         if (!value) {
-            if (model.sheet.internalLinks.has(key) || validationAt(model.sheet, key)) {
-                return key + ' cannot be filled with a header. Choose a different range or clear the headers checkbox.';
+            if (model.sheet.internalLinks.has(key) || model.sheet.links.has(key) ||
+                model.sheet.blockedLinks.has(key) || validationAt(model.sheet, key)) {
+                return { headerError: key + ' cannot be filled with a header. Choose a different range or clear the headers checkbox.' };
             }
+            blanks.push(column - left + 1);
             continue;
         }
-        if (value.length > 255) return 'The header in ' + key + ' must be 255 characters or fewer.';
-        const folded = value.toUpperCase();
-        if (used.has(folded)) return 'Use different headers in ' + used.get(folded) + ' and ' + key + '.';
-        used.set(folded, key);
+        if (value.length > 255) return { headerError: 'The header in ' + key + ' must be 255 characters or fewer.' };
+        const folded = foldHeader(value);
+        if (used.has(folded)) {
+            if (readOnlyCell(model.sheet, key) || model.sheet.blockedLinks.has(key))
+                return { headerError: key + ' is read-only and its duplicate header cannot be renamed.' };
+            duplicates.push({ address: key, oldName: value });
+        }
+        used.add(folded);
     }
-    return '';
+    // Give blanks their usual names before assigning suffixes to duplicate headers.
+    for (let index of blanks) {
+        while (used.has('COLUMN' + index)) index++;
+        used.add('COLUMN' + index);
+    }
+    const headerRenames = duplicates.map(duplicate => {
+        let next = 2;
+        let newName;
+        do {
+            newName = headerWithSuffix(duplicate.oldName, String(next++));
+        } while (used.has(foldHeader(newName)));
+        used.add(foldHeader(newName));
+        return { ...duplicate, newName };
+    });
+    return { headerRenames };
 }
 
 export function tableCreationFields() {
@@ -138,7 +180,7 @@ export function tableCreationFields() {
         return { nameError, rangeError: 'Enter the top-left cell first, then the bottom-right cell.' };
     }
     let rangeError = tableRangeConflict(range);
-    const headerError = !rangeError && header ? tableHeaderError(range) : '';
+    const { headerError, headerRenames } = !rangeError && header ? tableHeaderPlan(range) : {};
     if (!rangeError && !headerError) {
         const drafts = edits.pending.get(model.sheet.name);
         for (const { key } of populatedPositions(range)) {
@@ -150,6 +192,6 @@ export function tableCreationFields() {
             }
         }
     }
-    return { name, header, range: rangeAddress(first, last), nameError, rangeError, headerError,
+    return { name, header, range: rangeAddress(first, last), nameError, rangeError, headerError, headerRenames,
         rows: range.bottom - range.top + 1, columns: range.right - range.left + 1 };
 }

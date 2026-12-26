@@ -82,7 +82,7 @@ async function openWord(t, {
         if (!options.method) return Response.json(revision);
         const body = JSON.parse(options.body);
         requests.push({ ...body, token: options.headers['X-CellBridge-CSRF'] });
-        const response = respond?.(body, revision);
+        const response = await respond?.(body, revision);
         if (response instanceof Response) return response;
         revision = { ...revision, ...response, version: `v${requests.length + 1}`, csrfToken: `token-${requests.length + 1}` };
         return Response.json(revision);
@@ -2126,10 +2126,15 @@ test('JPEG insertion respects the page height and needs no confirmation', async 
 
 test('table deletion and picture insertion share undo proofs and redo without another upload', async t => {
     const previous = new Map();
-    const word = await openWord(t, { respond(body, revision) {
+    const restores = Array.from({ length: 4 }, () => Promise.withResolvers());
+    let restored = 0;
+    const word = await openWord(t, { async respond(body, revision) {
         const history = 'proof-' + revision.version;
         previous.set(history, revision);
-        if (body.restore) return { ...previous.get(body.restore), history };
+        if (body.restore) {
+            await restores[restored++].promise;
+            return { ...previous.get(body.restore), history };
+        }
         const { paragraphs, layout } = structuredClone(revision);
         if (body.tableEdit) {
             paragraphs.splice(1, 1);
@@ -2140,7 +2145,7 @@ test('table deletion and picture insertion share undo proofs and redo without an
         }
         return { history, layout, paragraphs: paragraphs.map((block, source) => ({ ...block, source })) };
     } });
-    const { editor, requests } = word;
+    const { byId, document, editor, requests, window } = word;
     word.selectCell(1, 2);
     word.click('word-table-layout');
     tableAction(word, 'deleteTable').click();
@@ -2151,19 +2156,35 @@ test('table deletion and picture insertion share undo proofs and redo without an
     await waitForUpload(word);
     assert.ok(editor.querySelector('img'));
     assert.equal(requests[1].history, 'proof-v1');
-    for (const [command, restored, hasTable, hasPicture] of [
-        ['undo', 2, false, false], ['undo', 1, true, false],
-        ['redo', 4, false, false], ['redo', 3, false, true],
-    ]) {
-        word.click(command);
-        await setImmediate();
-        const n = requests.length;
-        assert.deepEqual(requests.at(-1), {
-            version: 'v' + n, token: 'token-' + n, history: 'proof-v' + (n - 1), restore: 'proof-v' + restored,
+
+    editor.focus();
+    word.click('undo');
+    await setImmediate();
+    assert.equal(byId('undo').disabled, false);
+    assert.equal(byId('redo').disabled, false);
+    const historyKey = (key, shiftKey = false) => editor.dispatchEvent(new window.KeyboardEvent('keydown', {
+        key, ctrlKey: true, shiftKey, repeat: true, bubbles: true, cancelable: true,
+    }));
+    assert.equal(historyKey('z'), false);
+    word.click('redo');
+    assert.equal(historyKey('z', true), false);
+    assert.equal(requests.length, 3);
+
+    for (const [i, [target, hasTable, hasPicture]] of [
+        [2, false, false], [1, true, false], [4, false, false], [3, false, true],
+    ].entries()) {
+        const n = i + 3;
+        assert.equal(requests.length, n);
+        assert.deepEqual(requests[n - 1], {
+            version: 'v' + n, token: 'token-' + n, history: 'proof-v' + (n - 1), restore: 'proof-v' + target,
         });
+        restores[i].resolve();
+        await setImmediate();
         assert.equal(Boolean(editor.querySelector('.word-table')), hasTable);
         assert.equal(Boolean(editor.querySelector('img')), hasPicture);
+        assert.equal(document.activeElement, editor);
     }
+    assert.equal(byId('redo').disabled, true);
 });
 
 test('unsupported and over-limit files cannot be submitted', async t => {

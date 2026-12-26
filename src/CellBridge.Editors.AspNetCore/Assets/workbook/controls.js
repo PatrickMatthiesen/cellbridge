@@ -1,22 +1,22 @@
 import {
     bandingLabel, canAuthorStructure, canEditHeader, canEditSelection, canHideRange, canManageSheet,
     canNameSelection, canOpenContextMenu, canOpenInteractiveWorksheetAction, canResizeAxis, canSortSelection,
-    canUseHistory, directTableSort, hasFilterArrow, historyBlocked, linkShortcut, selectedHyperlink,
-    selectedNote, selectionTarget, sheetNavigationReason, submittedUndoCell, tableActions, validationTarget, worksheetDialogOpen
+    directTableSort, hasFilterArrow, linkShortcut, selectedHyperlink,
+    selectedNote, selectionTarget, sheetNavigationReason, tableActions, validationTarget, worksheetDialogOpen
 } from './actions.js';
 import { address, positionIndex, rangeAddress, rangeLabel } from './addresses.js';
 import { cancelChartDrag, chartTargetMatches, chartTargets, paintChartSelection } from './chart-model.js';
 import { updateCalculationStatus, updateSummary } from './display.js';
-import { dirty, editChanged, editWorksheet, updateSaveStatus } from './draft.js';
+import { dirty, editWorksheet, updateSaveStatus } from './draft.js';
 import {
     addSheetButton, autoSumButton, chartLayer, chartTools, copyCellsButton, editor, element,
     extendButton, fillDown, fillHandle, fillRight, filterButton, filterClear, findBar,
     findButton, findNext, findPrevious, findText, followSheetLink, freezeFirstColumn, freezeFirstRow,
     freezePanes, grid, hyperlinkButton, inspector, nameBox, namesButton, noteButton, pasteButtons, pasteTextButton,
-    pasteToolsButton, redoButton, removeAutoFilter, replaceAll, replaceButton, replaceRow, saveButton,
+    pasteToolsButton, removeAutoFilter, replaceAll, replaceButton, replaceRow, saveButton,
     setAutoFilter, sheetMenuButton, sheetNameApply, sheetNameCancel, sheetNameForm, sheetNameInput,
     sheetPicker, sortAscending, sortDescending, structureDialog, structureOpen, structureShortcuts, tableTools, tabs,
-    toggleGridlines, toggleReplace, undoButton, unfreezePanes, valueBar
+    toggleGridlines, toggleReplace, unfreezePanes, valueBar
 } from './elements.js';
 import {
     containsValidation, entryAt, hasValidationReferences, mergeAt, originalEntry, overlapsTable,
@@ -31,10 +31,11 @@ import {
 import {
     cancelAxisResize, closeWorksheetContextMenu, updateContextHeaderStops, worksheetContextAnchor
 } from './grid-view.js';
+import { updateHistoryButtons } from './history.js';
 import { updateCellChoices } from './inputs.js';
 import { refreshPanelTarget } from './panels.js';
 import { session } from './session.js';
-import { authoring, cursor, gesture, inputState, model, redo, submission, transfer, undo } from './state.js';
+import { authoring, cursor, gesture, inputState, model, submission, transfer } from './state.js';
 import { keepStructureOpen } from './structure-draft.js';
 
 const structureButton = element('structure');
@@ -115,9 +116,7 @@ export function updateControls() {
     if (canOpenContextMenu(grid)) grid.setAttribute('aria-keyshortcuts', 'Shift+F10 ContextMenu');
     else grid.removeAttribute('aria-keyshortcuts');
     updateDataControls();
-    undoButton.disabled = !inspector.hidden || !canUseHistory(undo.at(-1)) ||
-        (!editChanged() && (historyBlocked(undo.at(-1)) || Boolean(submittedUndoCell(undo.at(-1)))));
-    redoButton.disabled = !inspector.hidden || !canUseHistory(redo.at(-1)) || historyBlocked(redo.at(-1));
+    updateHistoryButtons();
     findButton.disabled = !model.sheet;
     updateSaveStatus(changed);
 }

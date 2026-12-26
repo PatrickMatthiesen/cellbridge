@@ -380,7 +380,7 @@ for (const [command, options, expected, selection = 'B2:C4', prepareView] of [
         initial.sheets[0].layout.merges = [{ startRow: 6, startColumn: 5, endRow: 7, endColumn: 6 }];
     }],
     ['border', { color: '#104a6b' }, { color: '#104A6B' }],
-    ['createTable', {}, { header: true }, 'E2:F4'],
+    ['createTable', {}, { header: true, headerRenames: [] }, 'E2:F4'],
     ['resizeTable', { range: '$B$2:$D$6' }, { range: 'B2:D6' }, 'C3'],
     ['styleTable', { type: 'TableStyleMedium9' }, { type: 'TableStyleMedium9' }],
     ['toggleTableTotals', {}, {}, 'C3'],
@@ -639,40 +639,45 @@ function insertedRowView(revision, history, moved = 'Original', first = '') {
 
 test('Undo and Redo restore a row insert with the current history and serialize repeated clicks', async t => {
     const undoReply = Promise.withResolvers();
+    const redoReply = Promise.withResolvers();
     const workbook = await openWorkbook(t, view(), insertedRowView(2, 'h2'), () => undoReply.promise,
-        insertedRowView(4, 'h4'));
-    const { dialog, element, requests } = workbook;
+        () => redoReply.promise);
+    const { dialog, document, element, grid, requests } = workbook;
     workbook.clickCommand('insertRow');
     await setImmediate();
     assert.equal(element('cell-A2').textContent, 'Original');
     assert.equal(element('undo').disabled, false);
 
+    grid.focus();
+    grid.scrollTop = 5;
     element('undo').click();
     await setImmediate();
     assert.deepEqual(requests[2], {
         method: 'POST', token: 'token-2', body: { version: 'v2', history: 'h2', restore: 'h2' },
     });
-    assert.equal(element('undo').disabled, true);
-    assert.equal(element('redo').disabled, true);
+    assert.equal(element('undo').disabled, false);
+    assert.equal(element('redo').disabled, false);
     assert.equal(dialog.open, false);
     element('undo').click();
-    workbook.key('z', { ctrlKey: true });
+    workbook.key('z', { ctrlKey: true, repeat: true });
+    workbook.key('z', { ctrlKey: true, shiftKey: true, repeat: true });
     assert.equal(requests.length, 3);
 
     undoReply.resolve(Response.json({ ...view(3), history: 'h3' }));
     await setImmediate();
     assert.equal(element('cell-A1').textContent, 'Original');
     assert.equal(element('cell-A2').textContent, '');
-    assert.equal(element('redo').disabled, false);
-    element('redo').click();
-    await setImmediate();
     assert.deepEqual(requests[3], {
         method: 'POST', token: 'token-3', body: { version: 'v3', history: 'h3', restore: 'h3' },
     });
+    redoReply.resolve(Response.json(insertedRowView(4, 'h4')));
+    await setImmediate();
     assert.equal(element('cell-A2').textContent, 'Original');
     assert.equal(element('undo').disabled, false);
     assert.equal(element('redo').disabled, true);
     assert.equal(dialog.open, false);
+    assert.equal(document.activeElement, grid);
+    assert.equal(grid.scrollTop, 5);
     assert.equal(requests.length, 4);
 });
 
@@ -969,9 +974,13 @@ test('a peer version blocks stale row undo during refresh and clears the history
     assert.equal(requests.length, 4);
 });
 
-test('a pruned row revision drops the unavailable history and leaves the worksheet editable', async t => {
+for (const [status, error] of [
+    [410, 'The workbook revision needed for this undo or redo is no longer available.'],
+    [422, 'The workbook restore proof is missing or invalid.'],
+]) test(`an unavailable row restore (${status}) clears the queued history and leaves the worksheet editable`, async t => {
+    const pending = Promise.withResolvers();
     const workbook = await openWorkbook(t, view(), insertedRowView(2, 'h2'),
-        () => Response.json({ error: 'The workbook revision needed for this undo or redo is no longer available.' }, { status: 410 }),
+        () => pending.promise,
         insertedRowView(3, 'h3', 'Original', 'Keep editing'));
     const { dialog, document, element, requests } = workbook;
     workbook.clickCommand('insertRow');
@@ -979,9 +988,13 @@ test('a pruned row revision drops the unavailable history and leaves the workshe
     assert.equal(element('undo').disabled, false);
     element('undo').click();
     await setImmediate();
+    element('undo').click();
+    element('redo').click();
+    pending.resolve(Response.json({ error }, { status }));
+    await setImmediate();
     assert.deepEqual(requests[2].body, { version: 'v2', history: 'h2', restore: 'h2' });
     assert.equal(element('cell-A2').textContent, 'Original');
-    assert.match(element('notice-text').textContent, /no longer available/);
+    assert.equal(element('notice-text').textContent, error);
     assert.equal(element('undo').disabled, true);
     assert.equal(element('redo').disabled, true);
     assert.equal(recoveryAction(document), null);
@@ -1713,6 +1726,46 @@ function noteView(revision, notes) {
     Object.assign(data.sheets[0], { notes, canEditNotes: true });
     return data;
 }
+
+test('note corners open the clicked cell while cell clicks still follow links or select inputs', async t => {
+    const data = noteView(1, { B1: 'Linked note', C1: 'Input note' });
+    Object.assign(data.sheets[0].layout, {
+        internalLinks: [{ address: 'B1', targetSheet: sheetName, targetAddress: 'D1' }],
+        validations: [{ ranges: [{ startRow: 1, startColumn: 3, endRow: 1, endColumn: 3 }],
+            minimum: 1, maximum: 3, allowBlank: true }],
+    });
+    const { dialog, element, window, requests } = await openWorkbook(t, data);
+    const pointerClick = target => {
+        for (const type of ['mousedown', 'mouseup', 'click']) {
+            target.dispatchEvent(new window.MouseEvent(type, { bubbles: true, cancelable: true, detail: 1 }));
+        }
+    };
+    const link = () => element('cell-B1');
+    assert.equal(element('address').value, 'A1');
+    pointerClick(link().querySelector('.note-corner'));
+    assert.equal(dialog.open, true);
+    assert.equal(element('note-text').value, 'Linked note');
+    assert.equal(element('address').value, 'B1');
+    element('structure-cancel').click();
+    pointerClick(link());
+    assert.equal(element('address').value, 'D1');
+
+    const input = element('cell-C1');
+    assert.ok(input.matches('.validated-input'));
+    input.querySelector('.note-corner').click();
+    assert.equal(dialog.open, true);
+    assert.equal(element('note-text').value, 'Input note');
+    assert.equal(element('address').value, 'C1');
+    element('structure-cancel').click();
+    pointerClick(element('cell-C1'));
+    assert.equal(dialog.open, false);
+    element('extend').click();
+    assert.equal(element('extend').getAttribute('aria-pressed'), 'true');
+    pointerClick(link().querySelector('.note-corner'));
+    assert.equal(element('address').value, 'B1:C1');
+    assert.equal(dialog.open, false);
+    assert.equal(requests.length, 1);
+});
 
 test('cell notes on empty cells use single commands, preserve whitespace and follow server history', async t => {
     const first = '  <Check>\n\t€ & 📝  ';
