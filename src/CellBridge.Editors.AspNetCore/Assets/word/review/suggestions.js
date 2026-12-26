@@ -42,8 +42,18 @@ export function suggestionTarget(tr, state) {
         ? { index: drafts.review.index, last: drafts.review.index + draftSize(state.doc) - 1 }
         : suggestSelection(state, tr.getMeta(suggestionSelection) ?? state.selection);
     if (!selection) return null;
-    const { index, last } = selection;
+    let { index, last } = selection;
     const delta = tr.doc.childCount - state.doc.childCount;
+    // Exclude retained bookmark nodes before opening the draft. Later edits
+    // stay on the same side even if pasted text repeats the heading.
+    if (!active && index < last) {
+        for (let i = index; i < last && state.doc.child(i) === tr.doc.maybeChild(i); i++) {
+            if (bookmarked(state.doc.child(i))) index = i + 1;
+        }
+        for (let i = last; i > index && state.doc.child(i) === tr.doc.maybeChild(i + delta); i--) {
+            if (bookmarked(state.doc.child(i))) last = i - 1;
+        }
+    }
     const end = last + 1 + delta;
     if (end <= index || !tr.doc.child(index).sameMarkup(state.doc.child(index)) ||
         tr.doc.children.some((block, i) => {
@@ -54,7 +64,7 @@ export function suggestionTarget(tr, state) {
     const original = state.doc.children.slice(index, last + 1);
     const text = suggestionText(tr.doc.children.slice(index, end));
     if (suggestionText(original) === text) return null;
-    return { index, original, text };
+    return { index, original, range: selection.index !== selection.last };
 }
 
 export function replaceSuggestion(editor, lines, selection = editor.state.selection) {
@@ -142,16 +152,6 @@ function suggestionRange(blocks, before, after) {
 export function suggestionSpan(blocks, initial, text) {
     const { start, oldEnd, newEnd } = suggestionRange(blocks, initial, text);
     return { start, newEnd, first: suggestionPoint(blocks, start), last: suggestionPoint(blocks, oldEnd) };
-}
-
-// A multi-paragraph paste may leave a bookmarked prefix or suffix intact.
-function changesBookmark({ original, text }) {
-    const blocks = drafts.review?.originals ?? original;
-    if (!blocks.some(bookmarked)) return false;
-    const initial = drafts.review?.initial ?? suggestionText(blocks);
-    if (text === initial) return false;
-    const { first, last } = suggestionSpan(blocks, initial, text);
-    return blocks.slice(first.index, last.index + 1).some(bookmarked);
 }
 
 function decorateSuggestion(decorations, doc) {
@@ -287,32 +287,31 @@ export function suggestDelete(editor, backward) {
     return true;
 }
 
-function showSuggestionNotice() {
+function showSuggestionNotice(containsBookmark = false) {
     if (writeBlocked()) return;
-    review.status.textContent = inlineDraft() ? 'Submit or cancel this suggestion before editing outside its paragraphs.'
-        : 'To suggest a change, select text in consecutive editable paragraphs.';
+    if (containsBookmark || bookmarked(view.state.selection.$from.parent)) {
+        review.status.textContent = editing.allowEditing
+            ? 'Edit bookmarked text in Editing mode or open the document in Word to suggest changes.'
+            : 'Open the document in Word to suggest changes to bookmarked text.';
+    } else {
+        review.status.textContent = inlineDraft() ? 'Submit or cancel this suggestion before editing outside its paragraphs.'
+            : 'To suggest a change, select text in consecutive editable paragraphs.';
+    }
     showNotice(review.status.textContent);
 }
 
 export function applySuggestion(transaction, onStart) {
     const originalState = view.state;
     const target = suggestionTarget(transaction, originalState);
-    if (!target) {
-        showSuggestionNotice();
-        return;
-    }
-    if (changesBookmark(target)) {
-        review.status.textContent = editing.allowEditing
-            ? 'Edit bookmarked text in Editing mode or open the document in Word to suggest changes.'
-            : 'Open the document in Word to suggest changes to bookmarked text.';
-        showNotice(review.status.textContent);
+    if (!target || target.original.some(bookmarked)) {
+        showSuggestionNotice(Boolean(target));
         return;
     }
     const starting = !inlineDraft();
     let state = originalState;
     if (starting) {
-        const { index, original } = target;
-        drafts.review = { key: original[0].attrs.key, change: { kind: 'suggest' }, index, originals: original,
+        const { index, original, range } = target;
+        drafts.review = { key: original[0].attrs.key, change: { kind: 'suggest' }, index, originals: original, range,
             initial: suggestionText(original), originalState };
         // Give the draft its own undo history. Cancel restores the original editor state.
         state = state.reconfigure({ plugins: state.plugins.filter(plugin => plugin !== editorHistory) })

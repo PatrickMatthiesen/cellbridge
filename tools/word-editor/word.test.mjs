@@ -1232,6 +1232,34 @@ test('a pasted paragraph starting with the next bookmarked heading is inserted b
     });
 });
 
+test('later draft edits stay on the original side of a bookmark even when the new text repeats its heading', async t => {
+    const body = (source, text) => paragraph(source, [run(text, 0)]);
+    const fixture = await openWord(t, {
+        data: { ...bookmarkedReview, paragraphs: [...bookmarkedReview.paragraphs, body(2, 'Third')] },
+        reviewResponse: () => ({ paragraphs: [...bookmarkedReview.paragraphs, body(2, 'Second'), body(3, 'Third')] }),
+    });
+    const { editor, byId } = fixture;
+    change(fixture, byId('review-mode'), 'suggesting');
+    select(fixture, textNode(fixture, editor, 'First'), 0, textNode(fixture, editor, 'Third'), 5);
+    pasteSuggestion(fixture, 'First\nSecond\nOther');
+    const other = textNode(fixture, editor, 'Other');
+    select(fixture, other, 0, other, other.length);
+    pasteSuggestion(fixture, 'Second\nThird');
+    const heading = editor.querySelector('h1#word-bookmark-1');
+    assert.equal(heading.textContent, 'Second');
+    assert.equal(heading.querySelectorAll('.suggest-insert').length, 0);
+    assert.equal(heading.nextElementSibling.querySelector('.suggest-insert').textContent, 'Second');
+    select(fixture, heading.firstChild, 0);
+    pasteSuggestion(fixture, 'Blocked');
+    assert.equal(heading.textContent, 'Second');
+    assert.match(byId('notice-text').textContent, /bookmarked text/);
+    byId('suggest-submit').click();
+    await setImmediate();
+    assertReviewSave(fixture, 1, {
+        kind: 'suggest', source: 2, start: 0, endSource: 2, end: 0, replacementParagraphs: ['Second', ''],
+    });
+});
+
 test('a backward selection across editable paragraphs supports typing, undo, redo and one review save', async t => {
     const fixture = await openWord(t, {
         data: reviewable,

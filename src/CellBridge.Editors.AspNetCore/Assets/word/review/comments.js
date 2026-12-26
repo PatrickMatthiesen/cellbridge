@@ -215,7 +215,7 @@ export function submitSuggestion() {
     if (!inlineDraft() || view.composing || suggestion.submit.disabled) return;
     const blocks = suggestedBlocks(view.state.doc);
     const text = suggestionText(blocks);
-    if (drafts.review.originals.length === 1 && blocks.length === 1) {
+    if (!drafts.review.range && blocks.length === 1) {
         void submitReview(drafts.review.key, { kind: 'suggest', text });
         return;
     }
