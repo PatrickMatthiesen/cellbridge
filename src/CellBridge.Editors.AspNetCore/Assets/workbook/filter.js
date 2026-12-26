@@ -26,6 +26,8 @@ const clearSaved = element('filter-clear-saved');
 const message = element('filter-message');
 
 export function clearFilter() {
+    // Reset in the filter dialog is allowed. Other tools own their draft range.
+    if (!filterDialog.open && worksheetDialogOpen()) return;
     if (!cursor.filterView || authoring.applying || !finishEdit()) return;
     cursor.filterView = undefined;
     if (filterDialog.open) filterDialog.close();

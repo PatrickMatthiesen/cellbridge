@@ -9,8 +9,8 @@ import {
     chartTools, element, followSheetLink, freezeFirstColumn, freezeFirstRow, freezePanes, hyperlinkAddress,
     hyperlinkButton, namesButton, noteButton, noteText, openInternalLink, rangeAddressInput, rangeName,
     removeAutoFilter, removeDropdown, removeHyperlink, removeNote, removeValidation, rows, setAutoFilter,
-    structureApply, structureDialog, structureForm, structureShortcuts, toggleGridlines, toolbar,
-    unfreezePanes, viewNamesButton, viewToolsButton
+    structureApply, structureDialog, structureForm, structureOpen, structureShortcuts, toggleGridlines, toolbar,
+    unfreezePanes
 } from './elements.js';
 import { finishSelectionEdit } from './formulas.js';
 import { bounds } from './geometry.js';
@@ -37,9 +37,12 @@ function updateLinkShortcut() {
     if (!inputState.edit && (model.sheet?.links.has(address(cursor.active)) || model.sheet?.internalLinks.has(address(cursor.active)))) updateValueBar();
 }
 
+function ribbonAnchor(button) {
+    return window.CellBridgeRibbon?.anchor(button) ?? button;
+}
+
 function changeView(button, kind, range) {
-    if (button.disabled || button.closest('[hidden]') || !canOpenWorksheetAction() || !finishSelectionEdit()) return;
-    viewToolsButton.setAttribute('aria-expanded', 'false');
+    if (button.disabled || button.hidden || button.closest('.editor-tool-panel[hidden]') || !canOpenWorksheetAction() || !finishSelectionEdit()) return;
     void runStructure({ kind, sheet: model.sheet.name, range });
 }
 
@@ -51,8 +54,13 @@ export function bindWorksheetTools() {
     freezeFirstRow.addEventListener('click', () => changeView(freezeFirstRow, 'freezePanes', 'A2'));
     freezeFirstColumn.addEventListener('click', () => changeView(freezeFirstColumn, 'freezePanes', 'B1'));
     unfreezePanes.addEventListener('click', () => changeView(unfreezePanes, 'freezePanes', 'A1'));
-    toggleGridlines.addEventListener('click', () =>
-        changeView(toggleGridlines, model.sheet?.layout?.showGridLines === false ? 'showGridlines' : 'hideGridlines', 'A1'));
+    toggleGridlines.addEventListener('change', () => {
+        // This preference is saved with the workbook. Reflect only the server's
+        // accepted layout if a save fails or editing is currently blocked.
+        const kind = toggleGridlines.checked ? 'showGridlines' : 'hideGridlines';
+        toggleGridlines.checked = model.sheet?.layout?.showGridLines !== false;
+        changeView(toggleGridlines, kind, 'A1');
+    });
     setAutoFilter.addEventListener('click', () => changeView(setAutoFilter, 'setAutoFilter', rangeLabel(bounds())));
     const clearFilters = element('clear-auto-filter-criteria');
     clearFilters.addEventListener('click', () => {
@@ -65,15 +73,15 @@ export function bindWorksheetTools() {
     for (const button of structureShortcuts) {
         button.addEventListener('click', () => {
             const kind = button.dataset.structureCommand;
-            if (button.disabled || button.closest('[hidden]')) return;
+            if (button.disabled || button.hidden || button.closest('.editor-tool-panel[hidden]')) return;
             const panel = button.closest('.editor-tool-panel');
-            const anchor = panel ? toolbar.querySelector('[aria-controls="' + panel.id + '"]') : button;
+            const anchor = panel ? toolbar.querySelector('[aria-controls="' + panel.id + '"]') : ribbonAnchor(button);
             if (panel) anchor.setAttribute('aria-expanded', 'false');
-            if (chartTools.contains(button) && kind !== 'addChart') openSelectedChartCommand(kind, undefined, anchor);
+            if (chartTools.contains(button)) openSelectedChartCommand(kind, undefined, anchor);
             else startStructure(kind, selectionTarget(), anchor);
         });
     }
-    namesButton.addEventListener('click', () => openStructure('defineName', selectionTarget(), { anchor: namesButton }));
+    namesButton.addEventListener('click', () => openStructure('defineName', selectionTarget(), { anchor: ribbonAnchor(namesButton) }));
     for (const input of [rangeName, rangeAddressInput]) {
         input.addEventListener('keydown', event => {
             if (event.key !== 'Enter' || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -81,23 +89,19 @@ export function bindWorksheetTools() {
             if (!event.repeat && !structureApply.disabled) structureForm.requestSubmit(structureApply);
         });
     }
-    viewNamesButton.addEventListener('click', () => {
-        viewToolsButton.setAttribute('aria-expanded', 'false');
-        namesButton.click();
-    });
     for (const [button, tool] of [[removeDropdown, 'Dropdown'], [removeValidation, 'Validation']]) {
         button.addEventListener('click', () => {
-            if (!structureDialog.open || authoring.target.kind !== 'set' + tool || !authoring.target.rule ||
+            if (!structureOpen() || authoring.target.kind !== 'set' + tool || !authoring.target.rule ||
                 button.disabled || panelReview(authoring.target) || submission.changes) return;
             const { first, last, sheet } = authoring.target;
-            void runStructure({ kind: 'remove' + tool, sheet, range: rangeAddress(first, last) }, { dialog: true });
+            void runStructure({ kind: 'remove' + tool, sheet, range: rangeAddress(first, last) }, { fromForm: true });
         });
     }
     followSheetLink.addEventListener('click', () => {
         const link = selectedHyperlink()?.internal;
         if (link && !followSheetLink.hidden && worksheetActionAvailable()) followInternalLink(link);
     });
-    hyperlinkButton.addEventListener('click', () => openStructure('setHyperlink', selectionTarget(), { anchor: hyperlinkButton }));
+    hyperlinkButton.addEventListener('click', () => openStructure('setHyperlink', selectionTarget(), { anchor: ribbonAnchor(hyperlinkButton) }));
     hyperlinkAddress.addEventListener('change', () => {
         const position = parseAddress(hyperlinkAddress.value);
         if (position) hyperlinkAddress.value = address(position);
@@ -111,7 +115,7 @@ export function bindWorksheetTools() {
     removeNote.addEventListener('click', () => {
         if (!structureDialog.open || !authoring.target.note?.editable || !authoring.target.note.text ||
             removeNote.disabled || panelReview(authoring.target) || submission.changes) return;
-        void runStructure({ kind: 'removeNote', sheet: authoring.target.sheet, range: authoring.target.note.range }, { dialog: true });
+        void runStructure({ kind: 'removeNote', sheet: authoring.target.sheet, range: authoring.target.note.range }, { fromForm: true });
     });
     openInternalLink.addEventListener('click', () => {
         const link = authoring.target?.link?.internal;
@@ -125,6 +129,6 @@ export function bindWorksheetTools() {
         if (!structureDialog.open || !link?.editable || !(link.url || link.internal) ||
             removeHyperlink.disabled || panelReview(authoring.target) || structureFieldsChanged() || submission.changes) return;
         const kind = link.internal ? 'removeInternalLink' : 'removeHyperlink';
-        void runStructure({ kind, sheet: authoring.target.sheet, range: link.range }, { dialog: true });
+        void runStructure({ kind, sheet: authoring.target.sheet, range: link.range }, { fromForm: true });
     });
 }

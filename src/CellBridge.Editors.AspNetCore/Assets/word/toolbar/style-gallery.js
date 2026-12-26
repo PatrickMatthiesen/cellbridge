@@ -1,5 +1,6 @@
 import { drafts, editing, objectEditsAvailable } from '../access.js';
 import { byId, controls, editStyle, toolstrip } from '../controls.js';
+import { headingSizes } from '../document/format.js';
 import { protectedPreview } from '../document/selection.js';
 import { model } from '../document/sources.js';
 import { view } from '../session.js';
@@ -12,6 +13,10 @@ export function sameDefinition(definition) {
 export const styleGallery = byId('word-style-gallery');
 export const styleGroup = styleGallery.parentElement;
 const basicStyles = [...styleGallery.children];
+for (const button of basicStyles) {
+    button.dataset.preview = 'Aptos, ' + (headingSizes[button.dataset.style] ?? 12) + ' pt';
+    button.title = 'Apply ' + button.textContent + ' style';
+}
 export let styleButtons = basicStyles;
 export let nativeStyles = new Map();
 export let currentStyle = styleButtons[0];
@@ -42,9 +47,12 @@ export function renderStyleGallery(styles) {
         if (['Normal', 'Heading1', 'Heading2', 'Heading3', 'Quote'].includes(style.id)) {
             button.id = 'style-' + style.id.toLowerCase();
         }
-        button.title = button.ariaLabel = 'Apply ' + style.name + ' style';
+        const label = /^Heading[1-9]$/.test(style.id) ? style.name.replace(/^heading ([1-9])$/, 'Heading $1') : style.name;
+        button.title = button.ariaLabel = 'Apply ' + label + ' style';
+        const { font, size } = style.paragraph ?? {};
+        button.dataset.preview = [font, size && size + ' pt'].filter(Boolean).join(', ') || 'Default';
         const sample = document.createElement('span');
-        sample.textContent = style.name;
+        sample.textContent = label;
         stylePreview(sample, style.paragraph, style.align);
         button.append(sample);
         const edit = editStyle.cloneNode(true);
@@ -53,7 +61,7 @@ export function renderStyleGallery(styles) {
         edit.dataset.editStyle = style.id;
         edit.hidden = true;
         edit.tabIndex = -1;
-        edit.title = edit.ariaLabel = 'Edit ' + style.name + ' style';
+        edit.title = edit.ariaLabel = 'Edit ' + label + ' style';
         tile.append(button, edit);
         return tile;
     });
@@ -125,6 +133,7 @@ export function collapseStyleGallery(restoreFocus = false) {
 
 function positionStyleGallery() {
     if (!styleGallery.hasAttribute('data-expanded')) return;
+    if (styleGroup.closest('[hidden]')) return collapseStyleGallery();
     const anchor = controls.style.getBoundingClientRect();
     const strip = toolstrip.getBoundingClientRect();
     if (strip.width && (anchor.right <= strip.left || anchor.left >= strip.right)) {

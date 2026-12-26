@@ -20,6 +20,12 @@ export function updateReviewControls() {
     document.body.dataset.mode = editing.mode;
     review.mode.value = editing.mode;
     review.mode.disabled = busy || (!editing.canReview && !editing.allowEditing);
+    for (const button of review.modes) {
+        const mode = button.dataset.wordMode;
+        const option = review.mode.querySelector('option[value="' + mode + '"]');
+        button.disabled = review.mode.disabled || option.disabled;
+        button.setAttribute('aria-pressed', String(editing.mode === mode));
+    }
     updateCommentButton(documentDetails?.hasParagraph);
     updateReviewNavigation();
     if (!inlineDraft()) controls.copy.textContent = drafts.object?.kind === 'text' ? 'Copy table draft' : 'Copy document text';

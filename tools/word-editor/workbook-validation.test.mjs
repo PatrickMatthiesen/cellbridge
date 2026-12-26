@@ -31,7 +31,7 @@ async function openWorkbook(t, initial, ...responses) {
         return [new window.DOMRect(0, 0, 32, 32)];
     };
 
-    const dialog = element('structure-dialog');
+    const inspector = element('worksheet-inspector');
     const requests = [];
     window.fetch = async (_, { body }) => {
         requests.push({ body: body && JSON.parse(body) });
@@ -50,7 +50,7 @@ async function openWorkbook(t, initial, ...responses) {
         target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...modifiers }));
     }
     return {
-        window, element, document, dialog, grid, requests, input, key,
+        window, element, document, inspector, grid, requests, input, key,
         select(range) {
             const box = element('address');
             box.focus();
@@ -58,14 +58,15 @@ async function openWorkbook(t, initial, ...responses) {
             key('Enter', {}, box);
         },
         open() {
-            element('validation-tools-button').click();
+            element('editor-tab-data').click();
             element('data-validation').click();
-            assert.ok(dialog.open);
+            assert.equal(inspector.hidden, false);
+            assert.equal(element('inspector-cancel').disabled, false);
         },
         field(name, value) { input(element('validation-' + name), value); },
         async apply() {
-            assert.equal(element('structure-apply').disabled, false, element('validation-error').textContent);
-            element('structure-apply').click();
+            assert.equal(element('inspector-apply').disabled, false, element('validation-error').textContent);
+            element('inspector-apply').click();
             await setImmediate();
         },
     };
@@ -88,31 +89,31 @@ function view(revision, validations = [], layout = {}) {
     };
 }
 
-test('Data validation opens from the palette beside the selected merge and saves and removes only its original rule', async t => {
+test('Data validation opens from the palette for the selected merge and saves and removes only its original rule', async t => {
     const merged = { merges: [range(8, 4, 8, 6)] };
     const changed = { ...decimal, formula1: '-1.25', minimum: -1.25 };
     const workbook = await openWorkbook(t, view(1, [decimal], merged), view(2, [changed], merged),
         view(3, [], merged), view(4, [changed], merged), view(5, [], merged));
-    const { document, element, dialog, requests, field, key } = workbook;
+    const { document, element, inspector, requests, field, key } = workbook;
     workbook.select('F8');
-    element('cell-D8').getBoundingClientRect = () => ({ top: 100, left: 80, right: 300, bottom: 130 });
     key('q', { altKey: true });
     const search = document.querySelector('.editor-command-input');
     workbook.input(search, 'Data validation');
     key('Enter', {}, search);
-    assert.ok(dialog.hasAttribute('data-editor-panel'));
-    assert.equal(dialog.style.left, '305px');
+    assert.equal(inspector.hidden, false);
+    assert.equal(inspector.parentElement, element('grid').parentElement);
+    assert.equal(element('structure-dialog').open, false);
     assert.equal(document.activeElement, element('validation-type'));
-    assert.equal(element('structure-selection').textContent, 'Overview · D8');
+    assert.equal(element('inspector-selection').textContent, 'Overview · D8');
     assert.equal(element('validation-formula2').value, '1000000000');
     assert.equal(element('validation-allow-blank').checked, false);
-    assert.equal(element('structure-apply').disabled, true);
+    assert.equal(element('inspector-apply').disabled, true);
     field('formula1', '-1.25');
     assert.equal(element('remove-validation').disabled, true);
     await workbook.apply();
     assert.deepEqual(requests[1].body.edit, { kind: 'setValidation', sheet: 'Overview', range: 'D8',
         validation: { type: 'decimal', operator: 'between', formula1: '-1.25', formula2: '1000000000', allowBlank: false } });
-    assert.equal(dialog.open, false);
+    assert.equal(inspector.hidden, true);
     assert.match(element('notice-text').textContent, /Saved validation for Overview!D8/);
     workbook.open();
     element('remove-validation').click();
@@ -124,7 +125,7 @@ test('Data validation opens from the palette beside the selected merge and saves
     assert.deepEqual(requests[3].body, { version: 'v3', history: 'h3', restore: 'h3' });
     workbook.open();
     assert.equal(element('validation-formula1').value, '-1.25');
-    element('structure-cancel').click();
+    element('inspector-cancel').click();
     element('redo').click();
     await setImmediate();
     assert.deepEqual(requests[4].body, { version: 'v4', history: 'h4', restore: 'h4' });
@@ -142,19 +143,19 @@ test('invalid bounds, changed selections and server refusals keep the draft avai
     field('formula2', '20');
     for (const bad of ['3.1', '1,000', '0x10', '21', '1000000000000000']) {
         field('formula1', bad);
-        assert.equal(element('structure-apply').disabled, true, bad);
+        assert.equal(element('inspector-apply').disabled, true, bad);
         assert.equal(element('validation-error').hidden, false);
     }
     field('formula1', '9');
     field('operator', 'greaterThanOrEqual');
     assert.ok(element('validation-formula2').closest('[hidden]'));
     workbook.select('B2');
-    assert.equal(element('structure-apply').disabled, true);
+    assert.equal(element('inspector-apply').disabled, true);
     workbook.select('B2:C5');
     await workbook.apply();
-    assert.equal(element('structure-dialog').open, true);
-    assert.equal(element('structure-message').getAttribute('role'), 'status');
-    assert.match(element('structure-message').textContent, /Cell B2/);
+    assert.equal(element('worksheet-inspector').hidden, false);
+    assert.equal(element('inspector-message').getAttribute('role'), 'status');
+    assert.match(element('inspector-message').textContent, /Cell B2/);
     assert.equal(element('validation-formula1').value, '9');
     field('formula1', '7');
     await workbook.apply();
@@ -162,7 +163,7 @@ test('invalid bounds, changed selections and server refusals keep the draft avai
         validation: { type: 'whole', operator: 'greaterThanOrEqual', formula1: '7', allowBlank: true } });
     workbook.select('C3');
     workbook.open();
-    assert.equal(element('structure-selection').textContent, 'Overview · B2:C5');
+    assert.equal(element('inspector-selection').textContent, 'Overview · B2:C5');
     assert.equal(element('validation-operator').value, 'greaterThanOrEqual');
 });
 
@@ -177,7 +178,7 @@ test('literal lists retain their options and named lists use the workbook name w
     for (const bad of ['One,Two', 'One\n', 'One\n\nTwo', '"'.repeat(128)]) {
         field('choices', bad);
         assert.equal(element('validation-choices').getAttribute('aria-invalid'), 'true');
-        assert.equal(element('structure-apply').disabled, true);
+        assert.equal(element('inspector-apply').disabled, true);
     }
     field('choices', ' A \nB');
     await workbook.apply();
@@ -195,6 +196,33 @@ test('literal lists retain their options and named lists use the workbook name w
     workbook.open();
     assert.equal(element('validation-source').value, 'Regions');
     assert.ok(element('validation-choices').closest('[hidden]'));
+});
+
+test('a validation draft stays on the original range across tab and selection changes', async t => {
+    const workbook = await openWorkbook(t, view(1));
+    const { document, element, field, grid, inspector, key, requests } = workbook;
+    workbook.select('B2:B4');
+    workbook.open();
+    field('formula1', '2');
+    field('formula2', '5');
+    assert.equal(element('inspector-apply').disabled, false);
+    element('editor-tab-home').click();
+    for (const id of ['bold', 'align-left', 'rule-tools-button', 'print', 'freeze-first-row'])
+        assert.equal(element(id).disabled, true, id);
+    workbook.select('D2');
+    assert.equal(inspector.hidden, false);
+    assert.match(element('inspector-review').textContent, /Return to B2:B4/);
+    assert.equal(element('inspector-apply').disabled, true);
+    assert.equal(element('validation-formula1').value, '2');
+    workbook.select('B2:B4');
+    assert.equal(element('inspector-review').hidden, true);
+    assert.equal(element('inspector-apply').disabled, false);
+    key('Escape');
+    assert.equal(inspector.hidden, true);
+    assert.equal(document.activeElement, grid);
+    assert.equal(element('bold').disabled, false);
+    assert.equal(element('save').disabled, true);
+    assert.equal(requests.length, 1);
 });
 
 test('validation authoring requires a supported sheet and a single editable rule or an available range', async t => {
@@ -255,7 +283,7 @@ test('a replaced rule after a preliminary cell save blocks the pending validatio
     await workbook.apply();
     assert.equal(requests.length, 2);
     assert.equal(requests[1].body.changes[0].value, 'Updated');
-    assert.match(element('structure-message').textContent, /range changed/);
+    assert.match(element('inspector-message').textContent, /range changed/);
     assert.equal(element('validation-formula1').value, '8');
-    assert.equal(element('structure-apply').disabled, true);
+    assert.equal(element('inspector-apply').disabled, true);
 });

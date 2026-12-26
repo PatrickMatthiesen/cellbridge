@@ -3,10 +3,10 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { closeAfterTest, readAsset } from './test-assets.mjs';
 
-const [markup, sessionScript, toolbarScript, colorsScript, chartScript, menuScript, slidesScript] = await Promise.all(
-    ['Slides.html', 'editor-session.js', 'editor-toolbar.js', 'editor-colors.js', 'workbook-charts.js', 'editor-menu.js', 'slides.js']
+const [markup, sessionScript, iconsScript, toolbarScript, colorsScript, chartScript, menuScript, slidesScript] = await Promise.all(
+    ['Slides.html', 'editor-session.js', 'editor-icons.js', 'editor-toolbar.js', 'editor-colors.js', 'workbook-charts.js', 'editor-menu.js', 'slides.js']
         .map(readAsset));
 
 const shape = paragraphs => ({
@@ -83,7 +83,8 @@ async function openEditor(t, responders, {
     const { window } = new JSDOM(markup.replace('{{apiUrl}}', '/api/slides'), {
         url: 'https://cellbridge.test/slides', runScripts: 'outside-only', pretendToBeVisual: collaboration,
     });
-    t.after(() => window.close());
+    const unexpected = [];
+    closeAfterTest(t, window, unexpected);
     if (collaboration) {
         t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
         Object.assign(window, { setTimeout, clearTimeout, setInterval, clearInterval });
@@ -134,8 +135,6 @@ async function openEditor(t, responders, {
     let peerVersion = responders[0]?.version;
     let online = true;
     Object.defineProperty(window.navigator, 'onLine', { get: () => online });
-    const unexpected = [];
-    t.after(() => assert.deepEqual(unexpected, []));
     window.TextEncoder = TextEncoder;
     window.fetch = (url, options) => {
         if (collaboration && new URL(url, window.location.href).pathname === '/api/slides/presence') {
@@ -167,6 +166,7 @@ async function openEditor(t, responders, {
             return session;
         };
     }
+    window.eval(iconsScript);
     window.eval(toolbarScript);
     window.eval(colorsScript);
     window.eval(chartScript);
@@ -207,6 +207,7 @@ async function openEditor(t, responders, {
         openTableTools() {
             const button = byId('table-tools-button');
             if (button.disabled) return false;
+            window.CellBridgeRibbon.select('Table');
             if (byId('table-tools').hidden) button.click();
             return !byId('table-tools').hidden;
         },
@@ -273,6 +274,55 @@ function slideCommands(document) {
     return { ...detail, command: id => detail.items.find(item => item.id === id),
         destinations: detail.items.filter(item => item.navigate) };
 }
+
+test('Slides prints each slide from the current deck without notes, edit controls or selection changes', async t => {
+    const data = notesRevision('v1', 'Keep these notes private');
+    data.deck.slides[1].background = '#fedcba';
+    const editor = await openEditor(t, [data]);
+    const { document, byId, requests } = editor;
+    const window = document.defaultView;
+    const field = editor.fields()[0];
+    editor.edit(0, 'Updated title');
+    field.focus();
+    const output = byId('print-slides');
+    window.print = () => window.dispatchEvent(new window.Event('beforeprint'));
+    byId('print').click();
+    assert.equal(output.children.length, 2);
+    assert.equal(output.children[0].textContent, 'Updated title');
+    assert.equal(output.children[1].textContent, secondSlide[1]);
+    assert.equal(output.children[1].firstElementChild.style.backgroundColor, 'rgb(254, 220, 186)');
+    assert.equal(output.querySelector('button, input, textarea, .selectable, .object-frame'), null);
+    window.dispatchEvent(new window.Event('afterprint'));
+    assert.equal(output.children.length, 0);
+    assert.equal(document.activeElement, field);
+    assert.equal(byId('position').value, 'Slide 1 of 2');
+    assert.deepEqual(requests, [get]);
+});
+
+test('Slides returns to the initiating Slide Show command and can hide and restore thumbnails', async t => {
+    const { document, byId, key } = await openEditor(t, [revision('v1')]);
+    const ribbon = document.defaultView.CellBridgeRibbon;
+    ribbon.select('View');
+    byId('thumbnails-toggle').click();
+    assert.equal(byId('thumbnails').hidden, true);
+    assert.equal(byId('thumbnails-toggle').getAttribute('aria-pressed'), 'false');
+    byId('next').click();
+    ribbon.select('Slide Show');
+    const current = document.querySelector('[data-command-ref="present"]');
+    current.focus();
+    current.click();
+    assert.equal(byId('position').value, 'Slide 2 of 2');
+    key(byId('canvas'), 'Escape');
+    assert.equal(document.activeElement, current);
+    byId('present-first').click();
+    assert.equal(byId('position').value, 'Slide 1 of 2');
+    byId('exit').click();
+    assert.equal(document.activeElement, byId('present-first'));
+    ribbon.select('View');
+    byId('thumbnails-toggle').click();
+    assert.equal(byId('thumbnails').hidden, false);
+    assert.equal(byId('thumbnails-toggle').getAttribute('aria-pressed'), 'true');
+});
 
 test('Slides palette navigates by number, live title and section without losing text or notes', async t => {
     const data = notesRevision('v1');
@@ -363,7 +413,7 @@ test('Slides palette switches from object size and text to alignment on multiple
     const [first, second] = byId('canvas').querySelectorAll('.selectable');
     first.focus();
     const single = slideCommands(document);
-    single.command('object-bounds').run();
+    assert.equal(document.defaultView.CellBridgeRibbon.commands.get('object-bounds').execute(), true);
     const dialog = byId('object-bounds-dialog');
     assert.ok(dialog.open);
     assert.equal(document.activeElement, dialog.querySelector('input:enabled'));
@@ -373,7 +423,7 @@ test('Slides palette switches from object size and text to alignment on multiple
     assert.equal(document.activeElement, editor.fields()[0]);
     objectClick(second, { shiftKey: true });
     const multiple = slideCommands(document);
-    assert.equal(multiple.command('object-bounds'), undefined);
+    assert.equal(document.defaultView.CellBridgeRibbon.commands.get('object-bounds').isDisabled(), true);
     assert.ok(multiple.suggested.includes('align-left'));
     multiple.command('align-left').run();
     await setImmediate();
@@ -691,8 +741,9 @@ test('Slides uses chart shape geometry in all slide views and opens the saved ch
     assert.equal(document.activeElement, button);
     assert.equal(key(button, 'Enter'), true);
     button.click();
-    const dialog = byId('chart-dialog');
-    assert.equal(dialog.open, true);
+    const pane = byId('chart-pane');
+    assert.equal(pane.hidden, false);
+    assert.ok(pane.matches('main > aside'));
     assert.equal(byId('chart-heading').textContent, projectedChart.title);
     assert.equal(byId('chart-data-status').textContent, 'Saved chart data. This chart is read-only.');
     assert.deepEqual([...byId('chart-values').rows].map(row => [...row.cells].map(cell => cell.textContent)), [
@@ -701,8 +752,9 @@ test('Slides uses chart shape geometry in all slide views and opens the saved ch
         ['South', '0.0 L', 'No value'],
     ]);
     assert.equal(byId('chart-values').querySelectorAll('th[scope="row"]').length, 2);
-    dialog.querySelector('form').dispatchEvent(new document.defaultView.Event('submit', { cancelable: true }));
-    assert.equal(dialog.open, false);
+    byId('chart-close').click();
+    assert.equal(pane.hidden, true);
+    assert.equal(document.activeElement, button);
     byId('present').click();
     assert.equal(canvas.querySelector('.shape-chart svg').outerHTML, graphic.outerHTML);
     assert.equal(canvas.querySelector('.slide-chart-data, .chart-has-action'), null);
@@ -741,9 +793,10 @@ test('Slides moves a chart, replots at the new size and keeps Chart data separat
     assert.equal(canvas.querySelector('.shape-chart').style.width, '70%');
     const trigger = canvas.querySelector('.slide-chart-data');
     trigger.click();
-    assert.equal(byId('chart-dialog').open, true);
+    assert.equal(byId('chart-pane').hidden, false);
     assert.equal(document.activeElement, byId('chart-close'));
-    assert.equal(canvas.querySelector('.object-frame'), null);
+    assert.ok(canvas.querySelector('.object-frame'));
+    assert.equal(byId('editor-tab-chart').hidden, false);
     assert.deepEqual(requests, [get, postEdit('v1', 'transform', 0, { shape: 8, x: 11 }),
         chained(postEdit('v2', 'transform', 0, { shape: 8, width: 80 })), restore('v3')]);
 });
@@ -786,7 +839,7 @@ test('Slides uses cached series precision for chart data and keeps the axis form
     assert.deepEqual([...canvas.querySelectorAll('.shape-chart svg text[text-anchor="end"]:not([font-size])')]
         .map(tick => tick.textContent), ['80%', '90%', '100%']);
     canvas.querySelector('.slide-chart-data').click();
-    assert.equal(byId('chart-dialog').open, true);
+    assert.equal(byId('chart-pane').hidden, false);
     assert.deepEqual([...byId('chart-values').tBodies[0].rows].map(row => [...row.cells].map(cell => cell.textContent)), [
         ['Apr', '96.0%', '93.4%'],
         ['Jul', '96.0%', '89.8%'],
@@ -826,7 +879,7 @@ function openPointChart(editor) {
 }
 
 function submitSeriesStyle(editor) {
-    const form = editor.byId('chart-dialog').querySelector('form');
+    const form = editor.byId('chart-pane').querySelector('form');
     form.dispatchEvent(new editor.document.defaultView.SubmitEvent('submit', {
         cancelable: true, submitter: editor.byId('chart-point-apply'),
     }));
@@ -840,13 +893,67 @@ function styledChart(version, style = {}) {
     return data;
 }
 
+test('Slides Chart tab follows selection and keeps an edited series bound to its original chart', async t => {
+    const data = styledChart('v1');
+    data.deck.slides[3].shapes[1].chartTransform = { canMove: true };
+    const editor = await openEditor(t, [data]);
+    const { byId, document, key, requests } = editor;
+    const ribbon = document.defaultView.CellBridgeRibbon;
+    assert.equal(ribbon.select('Chart'), false);
+    byId('thumbnails').children[3].click();
+    const chart = byId('canvas').querySelector('.shape-chart');
+    chart.focus();
+    assert.equal(ribbon.select('Chart'), true);
+    byId('chart-format').click();
+    assert.equal(byId('chart-pane').hidden, false);
+    assert.equal(byId('chart-format-view').hidden, false);
+    assert.equal(byId('chart-data-view').hidden, true);
+    byId('chart-series-list').lastElementChild.click();
+    byId('chart-series-dashed').click();
+    assert.equal(byId('chart-show-data').disabled, true);
+    assert.equal(unloadBlocked(editor), true);
+    ribbon.select('Home');
+    assert.ok(byId('new-slide').disabled);
+    assert.ok(byId('insert-image').disabled);
+    assert.ok(byId('delete-chart').disabled);
+    assert.equal(ribbon.commands.get('new-slide').execute(), false);
+    assert.equal(byId('chart-point-apply').disabled, false);
+    byId('canvas').click();
+    assert.equal(ribbon.select('Chart'), false);
+    assert.equal(byId('chart-pane').hidden, false);
+    submitSeriesStyle(editor);
+    await setImmediate();
+    assert.match(byId('chart-point-status').textContent, /original chart/);
+    byId('previous').click();
+    byId('next').click();
+    assert.ok(byId('canvas').querySelector('.shape-chart[data-selected]'));
+    assert.ok(byId('chart-series-dashed').checked);
+    assert.equal(ribbon.select('Chart'), true);
+    key(byId('chart-series-dashed'), 'Escape');
+    assert.equal(unloadBlocked(editor), false);
+    assert.equal(byId('new-slide').disabled, false);
+    byId('chart-show-data').click();
+    assert.equal(byId('chart-data-view').hidden, false);
+    assert.equal(key(byId('chart-show-data'), 'Home'), true);
+    assert.equal(byId('position').value, 'Slide 4 of 4');
+    key(byId('chart-show-data'), 'Escape');
+    assert.equal(byId('chart-pane').hidden, true);
+    assert.equal(document.activeElement, byId('chart-format'));
+    byId('chart-data').click();
+    byId('canvas').click();
+    assert.equal(byId('chart-pane').hidden, true);
+    assert.equal(ribbon.select('Chart'), false);
+    assert.deepEqual(requests, [get]);
+});
+
 test('Slides styles the rendered series in Chart data and restores its appearance through Undo and Redo', async t => {
     const changes = { color: '#2058AE', dashed: true, markers: false };
     const editor = await openEditor(t, [styledChart('v1'), proof(styledChart('v2', changes)),
         proof(styledChart('v3')), proof(styledChart('v4', changes))]);
     const { byId, document, requests } = editor;
     const value = openPointChart(editor).querySelector('button');
-    const styles = () => byId('chart-values').querySelectorAll('.chart-series-edit');
+    byId('chart-show-format').click();
+    const styles = () => byId('chart-series-list').querySelectorAll('.chart-series-edit');
     styles()[1].click();
     assert.equal(byId('chart-series-name').textContent, 'Actual');
     assert.equal(document.activeElement, byId('chart-series-color'));
@@ -861,7 +968,7 @@ test('Slides styles the rendered series in Chart data and restores its appearanc
     submitSeriesStyle(editor);
     assert.equal(byId('chart-series-markers').disabled, true);
     await setImmediate();
-    assert.equal(byId('chart-dialog').open, true);
+    assert.equal(byId('chart-pane').hidden, false);
     assert.equal(byId('chart-series-editor').hidden, true);
     assert.equal(document.activeElement, styles()[1]);
     assert.equal(unloadBlocked(editor), false);
@@ -890,7 +997,8 @@ test('Slides exposes only permitted series fields and submits only the changed l
     const editor = await openEditor(t, [data('v1', false), proof(data('v2', true))]);
     const { byId, document } = editor;
     openPointChart(editor);
-    const [target, actual] = byId('chart-values').querySelectorAll('.chart-series-edit');
+    byId('chart-show-format').click();
+    const [target, actual] = byId('chart-series-list').querySelectorAll('.chart-series-edit');
     assert.doesNotMatch(byId('chart-data-status').textContent, /read-only/);
     target.click();
     assert.ok(byId('chart-series-dashed').parentElement.hidden);
@@ -920,7 +1028,8 @@ test('Slides keeps section and chart style commands out of read-only presentatio
     const editor = await openEditor(t, [data], { status: 'Read-only' });
     const { byId, document } = editor;
     openPointChart(editor);
-    assert.equal(byId('chart-values').querySelector('.chart-series-edit'), null);
+    assert.equal(byId('chart-modes').hidden, true);
+    assert.equal(byId('chart-series-list').querySelector('.chart-series-edit'), null);
     byId('chart-close').click();
     const label = byId('thumbnails').querySelector('.thumbnail-section');
     label.dispatchEvent(new document.defaultView.MouseEvent('dblclick', { bubbles: true }));
@@ -934,16 +1043,17 @@ test('Slides recovers updated series controls after a rejected save and allows r
         proof(styledChart('v2', { markers: false, dashed: true }))]);
     const { byId } = editor;
     openPointChart(editor);
-    byId('chart-values').querySelectorAll('.chart-series-edit')[1].click();
+    byId('chart-show-format').click();
+    byId('chart-series-list').querySelectorAll('.chart-series-edit')[1].click();
     byId('chart-series-markers').click();
     submitSeriesStyle(editor);
     await setImmediate();
     assert.equal(byId('chart-point-status').textContent, 'Rejected');
     assert.equal(byId('chart-series-markers').checked, false);
     byId('chart-series-dashed').click();
-    byId('chart-dialog').querySelector('[aria-controls="editor-recovery"]').click();
+    editor.document.querySelector('.editor-recovery-action button').click();
     const recovery = byId('editor-recovery');
-    assert.match(recovery.querySelector('textarea').value, /markers: false[\s\S]*Current dialog draft[\s\S]*dashed: true/);
+    assert.match(recovery.querySelector('textarea').value, /markers: false[\s\S]*Current chart draft[\s\S]*dashed: true/);
     recovery.close();
     submitSeriesStyle(editor);
     await setImmediate();
@@ -957,13 +1067,14 @@ test('Slides rejects a style saved to the wrong series and recovers the attempte
     const editor = await openEditor(t, [styledChart('v1'), wrong]);
     const { byId } = editor;
     openPointChart(editor);
-    byId('chart-values').querySelectorAll('.chart-series-edit')[1].click();
+    byId('chart-show-format').click();
+    byId('chart-series-list').querySelectorAll('.chart-series-edit')[1].click();
     editor.input('chart-series-color', '#abcdef');
     submitSeriesStyle(editor);
     await setImmediate();
     assert.equal(byId('save-status').textContent, 'Reload required');
     assert.ok(byId('chart-series-color').disabled);
-    byId('chart-dialog').querySelector('[aria-controls="editor-recovery"]').click();
+    editor.document.querySelector('.editor-recovery-action button').click();
     const [local, original] = byId('editor-recovery').querySelectorAll('textarea');
     assert.match(local.value, /Series 2 · Actual\ncolor: #ABCDEF/);
     assert.match(original.value, /color: #AABBCC/);
@@ -1098,7 +1209,7 @@ test('Slides commits a chart blur once and opens the clicked cell only after the
     cell.querySelector('button').click();
     const field = cell.querySelector('#chart-point-value');
     assert.equal(document.activeElement, field);
-    assert.equal(byId('chart-point-apply').hidden, true);
+    assert.equal(byId('chart-point-apply').hidden, false);
     input(field.id, '95.6%');
     const other = table.rows[1].cells[1].querySelector('button');
     other.focus();
@@ -1177,7 +1288,8 @@ test('Slides switches from an unchanged chart value to another cell or series co
     next.querySelector('button').click();
     assert.equal(document.activeElement, next.querySelector('input'));
     assert.equal(document.activeElement.value, '93.4');
-    table.querySelector('.chart-series-edit').click();
+    byId('chart-show-format').click();
+    byId('chart-series-list').querySelector('.chart-series-edit').click();
     assert.equal(document.activeElement, byId('chart-series-color'));
     assert.equal(table.querySelector('input'), null);
     assert.deepEqual(requests, [get]);
@@ -1205,7 +1317,7 @@ test('Slides validates label drafts and keeps the text for recovery if a differe
     await setImmediate();
     assert.equal(byId('chart-point-value').readOnly, true);
     assert.equal(byId('save-status').textContent, 'Reload required');
-    byId('chart-dialog').querySelector('[aria-controls="editor-recovery"]').click();
+    editor.document.querySelector('.editor-recovery-action button').click();
     const [local, original] = byId('editor-recovery').querySelectorAll('textarea');
     assert.match(local.value, /Category Apr .*\nProposed label: April/);
     assert.match(original.value, /Original label: Apr/);
@@ -1241,7 +1353,7 @@ test('Slides saves one percent chart point by native address and reverses the sa
     editor.key(editor.byId('chart-point-value'), 'Enter');
     await setImmediate();
     assert.deepEqual(requests, [get, chartPointPost('v1', 0.95, 0.956)]);
-    assert.equal(byId('chart-dialog').open, true);
+    assert.equal(byId('chart-pane').hidden, false);
     assert.equal(byId('chart-point-value'), null);
     assert.equal(byId('chart-point-status').textContent, 'Value saved.');
     assert.equal(document.activeElement.textContent, '95.6%');
@@ -1281,9 +1393,9 @@ test('Slides preserves extra percent digits and rejects invalid input, no-ops an
     assert.equal(document.activeElement, button);
     button.click();
     editor.input('chart-point-value', '99');
-    assert.equal(byId('chart-dialog').dispatchEvent(new document.defaultView.Event('cancel', { cancelable: true })), false);
+    assert.equal(editor.key(byId('chart-point-value'), 'Escape'), false);
     assert.equal(byId('chart-point-value'), null);
-    assert.equal(byId('chart-dialog').open, true);
+    assert.equal(byId('chart-pane').hidden, false);
     assert.equal(document.activeElement, button);
     assert.deepEqual(requests, [get]);
 });
@@ -1317,7 +1429,7 @@ test('Slides keeps a failed chart draft open and allows an explicit retry', asyn
     editor.input('chart-point-value', '95.6');
     editor.key(editor.byId('chart-point-value'), 'Tab', { shiftKey: true });
     await setImmediate();
-    assert.equal(editor.byId('chart-dialog').open, true);
+    assert.equal(editor.byId('chart-pane').hidden, false);
     assert.equal(editor.byId('chart-point-value').value, '95.6');
     assert.equal(editor.byId('chart-point-status').textContent, 'The value could not be saved.');
     assert.equal(editor.byId('chart-point-value').readOnly, false);
@@ -1348,11 +1460,11 @@ test('Slides drafts warn for unsent chart edits and export newer text after a re
     await setImmediate();
     assert.equal(byId('chart-point-value').readOnly, false);
     editor.input('chart-point-value', '96');
-    byId('chart-dialog').querySelector('[aria-controls="editor-recovery"]').focus();
-    byId('chart-dialog').querySelector('[aria-controls="editor-recovery"]').click();
+    editor.document.querySelector('.editor-recovery-action button').focus();
+    editor.document.querySelector('.editor-recovery-action button').click();
     const recovery = byId('editor-recovery');
     const [local, original] = recovery.querySelectorAll('textarea');
-    assert.match(local.value, /Proposed raw value: 0.956[\s\S]*Current dialog draft[\s\S]*Proposed raw value: 0.96/);
+    assert.match(local.value, /Proposed raw value: 0.956[\s\S]*Current chart draft[\s\S]*Proposed raw value: 0.96/);
     assert.match(original.value, /Original raw value: 0.95/);
     recovery.close();
     byId('chart-point-cancel').click();
@@ -1374,11 +1486,11 @@ test('Slides stops chart replay on conflicts and rejects a saved result for anot
             editor.input('chart-point-value', '95.6');
             editor.key(editor.byId('chart-point-value'), 'Enter');
             await setImmediate();
-            assert.equal(editor.byId('chart-dialog').open, true);
+            assert.equal(editor.byId('chart-pane').hidden, false);
             assert.equal(editor.byId('chart-point-value').readOnly, true);
             assert.equal(editor.byId('undo').disabled, true);
             assert.equal(editor.byId('save-status').textContent, 'Reload required');
-            editor.byId('chart-dialog').querySelector('[aria-controls="editor-recovery"]').click();
+            editor.document.querySelector('.editor-recovery-action button').click();
             const [local, original] = editor.byId('editor-recovery').querySelectorAll('textarea');
             assert.match(local.value, /Slide 4[\s\S]*On-time delivery\nSeries Actual \(ID 17\)\nCategory Sep \(point 3\)\nProposed raw value: 0.956/);
             assert.match(original.value, /Original raw value: 0.95$/);
@@ -3680,16 +3792,22 @@ test('Slides leaves navigation keys available to toolbar controls and presentati
     const toolbar = editor.document.querySelector('.editor-toolbar[data-editor="slides"]');
     assert.equal(byId('table-tools').parentElement, toolbar);
     const [, second] = selectTwoObjects(editor);
-    assert.equal(key(byId('duplicate-slide'), 'ArrowRight'), true);
-    assert.equal(key(byId('duplicate-slide'), 'End'), true);
+    assert.equal(key(byId('duplicate-slide'), 'ArrowRight'), false);
+    assert.equal(editor.document.activeElement, byId('slide-actions'));
+    assert.equal(key(byId('slide-actions'), 'End'), false);
+    assert.equal(editor.document.activeElement, byId('find'));
     assert.equal(canvas.getAttribute('aria-label'), 'Slide 1');
     assert.ok(second.hasAttribute('data-selected'));
 
     byId('present').click();
+    assert.equal(editor.document.activeElement, canvas);
+    assert.equal(key(canvas, 'Tab', { shiftKey: true }), false);
+    assert.equal(editor.document.activeElement, byId('exit'));
     key(byId('next'), 'ArrowRight');
     assert.equal(canvas.getAttribute('aria-label'), 'Slide 2');
     key(byId('previous'), 'Escape');
     assert.equal(editor.document.body.classList.contains('presenting'), false);
+    assert.equal(editor.document.activeElement, byId('present'));
 });
 
 test('Slides keeps permanent toolbar controls in place and disables inapplicable actions', async t => {
@@ -3700,7 +3818,7 @@ test('Slides keeps permanent toolbar controls in place and disables inapplicable
     const editor = await openEditor(t, [revision('v1'), withTextBox, withRect]);
     const { byId, document, fields } = editor;
 
-    for (const id of ['bold', 'object-actions', 'align-objects', 'table-tools-button']) {
+    for (const id of ['bold', 'object-actions', 'align-objects']) {
         assert.equal(byId(id).closest('[hidden]'), null);
         assert.equal(byId(id).disabled, true);
     }
@@ -3778,6 +3896,7 @@ test('Slides inserts a line from the palette and anchors line style to its toolb
     assert.ok(command('insert-line') && command('insert-lineDoubleArrow'));
     command('insert-lineArrow').run();
     await setImmediate();
+    document.defaultView.CellBridgeRibbon.select('Shape');
     const trigger = byId('line-style');
     trigger.getBoundingClientRect = () => new document.defaultView.DOMRect(80, 20, 120, 32);
     trigger.click();
@@ -3785,22 +3904,23 @@ test('Slides inserts a line from the palette and anchors line style to its toolb
     assert.ok(dialog.open && dialog.hasAttribute('data-editor-panel'));
     assert.equal(trigger.getAttribute('aria-expanded'), 'true');
     assert.equal(dialog.style.top, '57px');
-    const outline = document.querySelector('[data-slide-paint="shapeOutline"]');
+    const outline = document.querySelector('[data-command-ref="slidePaint-shapeOutline"]');
     outline.focus();
     assert.equal(dialog.open, false);
     assert.equal(trigger.getAttribute('aria-expanded'), 'false');
     assert.equal(document.activeElement, outline);
-    key(outline, 'ArrowDown');
+    assert.equal(key(outline, 'ArrowDown'), false);
+    await setImmediate();
     assert.equal(outline.getAttribute('aria-expanded'), 'true');
     assert.ok(byId('slide-paint-tools').contains(document.activeElement));
     key(document.activeElement, 'Escape');
-    assert.equal(document.activeElement, outline);
+    assert.ok(document.activeElement.matches('#canvas .shape-line[data-selected]'));
     trigger.focus();
     key(trigger, 'ArrowDown');
     assert.equal(document.activeElement, dialog.querySelector('[name="width"]'));
     key(document.activeElement, 'Escape');
     assert.equal(dialog.open, false);
-    assert.equal(document.activeElement, trigger);
+    assert.ok(document.activeElement.matches('#canvas .shape-line[data-selected]'));
     trigger.click();
     assert.match(byId('line-color-hint').textContent, /no color/);
     dialog.querySelector('[value="apply"]').click();
@@ -3907,7 +4027,7 @@ test('Slides respects separate line permissions and rejects collapsing the final
     assert.equal(byId('line-style').hidden, true);
     assert.equal(document.querySelector('[data-slide-paint="shapeOutline"]').disabled, true);
     assert.ok(line.querySelector('.line-hit'));
-    slideCommands(document).command('object-bounds').run();
+    document.defaultView.CellBridgeRibbon.commands.get('object-bounds').execute();
     const dialog = byId('object-bounds-dialog');
     dialog.querySelector('[name="height"]').value = '0';
     dialog.querySelector('[value="apply"]').click();
@@ -3941,7 +4061,7 @@ test('Slides moves a horizontal line by its stroke and resizes either dimension 
     assert.equal(line.querySelector('line').getAttribute('y2'), '10');
     pointer(canvas, 'pointerup', 80);
     await setImmediate();
-    slideCommands(document).command('object-bounds').run();
+    document.defaultView.CellBridgeRibbon.commands.get('object-bounds').execute();
     const dialog = byId('object-bounds-dialog');
     dialog.querySelector('[name="width"]').value = '0';
     dialog.querySelector('[value="apply"]').click();
@@ -4156,7 +4276,8 @@ test('Slides offers chart deletion only when the server can safely remove the as
         const actions = slideMenuItems(editor.document);
         assert.ok(actions.has('Chart data'));
         assert.equal(actions.has('Delete chart'), deletable);
-        actions.get('Delete chart')?.click();
+        if (deletable) actions.get('Delete chart').click();
+        else editor.key(editor.document.activeElement, 'Escape');
         await setImmediate();
         assert.deepEqual(editor.requests, deletable ? [get, postEdit('v1', 'deleteObject', 0, { shape: 8 })] : [get]);
     }
@@ -4718,7 +4839,7 @@ test('Slides right-click selects the thumbnail and saves dirty text before dupli
     assert.deepEqual(editor.values(), [secondSlide[1]]);
     const items = slideMenuItems(editor.document);
     assert.deepEqual([...items.keys()], ['New slide', 'New slide with layout', 'Change slide layout', 'Duplicate slide',
-        'Move slide earlier', 'Move slide later', 'Delete slide', 'Paste', 'Slide background…', 'Present from here']);
+        'Move slide earlier', 'Move slide later', 'Delete slide', 'Paste object', 'Slide background…', 'Present from here']);
     const menuItems = editor.byId('slide-context-menu').querySelectorAll('[role="menuitem"]');
     assert.equal(menuItems.length, items.size);
     for (const item of menuItems) {
@@ -5074,17 +5195,26 @@ function dragFile(target, type, transfer) {
     return target.dispatchEvent(event);
 }
 
-for (const mode of ['clipboard item', 'clipboard file', 'drop']) {
+for (const mode of ['clipboard item', 'clipboard file', 'drop', 'ribbon paste']) {
     test(`Slides inserts a picture on the active slide from a ${mode} and supports Undo`, async t => {
-        const saved = proof(revision('v2'));
+        const [current, saved, undone] = [revision('v1'), proof(revision('v2')), proof(revision('v3'))];
+        for (const data of [current, saved, undone]) {
+            data.deck.slides.forEach((slide, index) => slide.slideId = 256 + index);
+        }
         const position = mode === 'drop' ? { x: 25, y: 30 } : {};
         saved.deck.images = ['data:image/png;base64,' + picture];
         saved.deck.slides[1].shapes.push({ ...shape([]), id: 2, drawing: { image: 0 }, ...position });
-        const editor = await openEditor(t, [revision('v1'), saved, proof(revision('v3'))]);
+        const editor = await openEditor(t, [current, saved, undone]);
         const { document, byId, requests } = editor;
         const window = document.defaultView;
         const canvas = byId('canvas');
         const file = pictureFile(window);
+        if (mode === 'ribbon paste') {
+            // A later copy from another application supersedes the local object.
+            const box = canvas.querySelector('.selectable');
+            box.focus();
+            assert.equal(objectClipboard().dispatch(box, 'copy'), false);
+        }
         byId('next').click();
         canvas.focus();
         if (mode === 'drop') {
@@ -5094,6 +5224,13 @@ for (const mode of ['clipboard item', 'clipboard file', 'drop']) {
             assert.equal(transfer.dropEffect, 'copy');
             transfer.files = [file];
             assert.equal(dragFile(editor.fields()[0], 'drop', transfer), false);
+        } else if (mode === 'ribbon paste') {
+            window.navigator.clipboard = {
+                read: async () => [{ types: ['image/png'], getType: async type => type === 'image/png' && file }],
+            };
+            canvas.dispatchEvent(new window.Event('focusin', { bubbles: true }));
+            assert.equal(byId('paste').disabled, false);
+            byId('paste').click();
         } else {
             const transfer = mode === 'clipboard item' ? { items: [{ kind: 'file', getAsFile: () => file }] } : { files: [file] };
             assert.equal(objectClipboard().dispatch(document.body, 'paste', transfer), false);
@@ -5188,7 +5325,7 @@ for (const mode of ['toolbar', 'ctrlKey', 'metaKey', 'menu']) {
     });
 }
 
-for (const mode of ['menu', 'clipboard', 'html', 'palette']) {
+for (const mode of ['menu', 'clipboard', 'html', 'palette', 'ribbon']) {
     test(`Slides copies from one slide and pastes on another using ${mode}`, async t => {
         const editor = await openEditor(t, [identifiedRevision('v1'), objectCopyRevision(1)], { collaboration: true });
         const { byId, document, requests } = editor;
@@ -5207,7 +5344,16 @@ for (const mode of ['menu', 'clipboard', 'html', 'palette']) {
             rightClick(box);
             slideMenuItems(document).get('Copy').click();
             rightClick(destination);
-            slideMenuItems(document).get('Paste').click();
+            slideMenuItems(document).get('Paste object').click();
+        } else if (mode === 'ribbon') {
+            box.focus();
+            assert.equal(byId('cut').disabled, true);
+            assert.equal(byId('copy').disabled, false);
+            byId('copy').click();
+            destination.focus();
+            destination.click();
+            assert.equal(byId('paste').disabled, false);
+            byId('paste').click();
         } else {
             const clipboard = objectClipboard();
             box.focus();
@@ -5227,6 +5373,71 @@ for (const mode of ['menu', 'clipboard', 'html', 'palette']) {
         assert.ok(document.activeElement.hasAttribute('data-selected'));
     });
 }
+
+test('Slides uses the Home clipboard for a text selection and records cut and paste in Undo', async t => {
+    const { document, byId, fields, requests } = await openEditor(t, [revision('v1')]);
+    const window = document.defaultView;
+    let text;
+    window.navigator.clipboard = {
+        writeText: async value => { text = value; },
+        readText: async () => text,
+    };
+    const [field] = fields();
+    field.focus();
+    field.setSelectionRange(1, 4);
+    field.dispatchEvent(new window.Event('select', { bubbles: true }));
+    assert.equal(byId('copy').disabled, false);
+    assert.equal(byId('cut').disabled, false);
+    byId('copy').click();
+    await setImmediate();
+    assert.equal(text, 'itl');
+    assert.equal(field.value, 'Title');
+    byId('cut').click();
+    await setImmediate();
+    assert.equal(field.value, 'Te');
+    assert.equal(document.activeElement, field);
+    assert.equal(byId('cut').disabled, true);
+    assert.equal(byId('undo').disabled, false);
+    text = 'op\r\nlin';
+    byId('paste').click();
+    await setImmediate();
+    assert.equal(field.value, 'Top\nline');
+    assert.equal(field.selectionStart, 7);
+    byId('undo').click();
+    assert.equal(field.value, 'Te');
+    byId('undo').click();
+    assert.equal(field.value, 'Title');
+    assert.deepEqual([field.selectionStart, field.selectionEnd], [1, 4]);
+    assert.deepEqual(requests, [get]);
+});
+
+test('Slides preserves text on denied clipboard access and ignores a late paste after navigation', async t => {
+    const { document, byId, fields, requests } = await openEditor(t, [revision('v1')]);
+    const window = document.defaultView;
+    const [field] = fields();
+    field.focus();
+    field.select();
+    field.dispatchEvent(new window.Event('select', { bubbles: true }));
+    assert.ok(['cut', 'copy', 'paste'].every(id => byId(id).disabled));
+    const pending = Promise.withResolvers();
+    window.navigator.clipboard = {
+        writeText: async () => { throw new Error('Permission denied'); },
+        readText: () => pending.promise,
+    };
+    field.dispatchEvent(new window.Event('select', { bubbles: true }));
+    byId('cut').click();
+    await setImmediate();
+    assert.equal(field.value, 'Title');
+    assert.match(byId('object-command-status').textContent, /keyboard shortcut/);
+    byId('paste').click();
+    byId('next').click();
+    pending.resolve('Wrong slide');
+    await setImmediate();
+    assert.equal(fields()[0].value, 'Another slide');
+    byId('previous').click();
+    assert.equal(fields()[0].value, 'Title');
+    assert.deepEqual(requests, [get]);
+});
 
 test('Slides undoes and redoes pasted objects across saved text and formatting on the copy', async t => {
     const pasted = version => proof({ ...objectCopyRevision(1), version, csrfToken: 'token-' + version });
@@ -5418,7 +5629,7 @@ test('Slides rejects stale and unrelated object clipboard markers and ignores un
     assert.equal(clipboard.dispatch(byId('canvas'), 'paste'), false);
     assert.match(byId('object-command-status').textContent, /changed.*copy.*again/i);
     rightClick(byId('canvas'));
-    assert.equal(isMenuItemDisabled(slideMenuItems(editor.document).get('Paste')), true);
+    assert.equal(isMenuItemDisabled(slideMenuItems(editor.document).get('Paste object')), true);
     assert.deepEqual(requests, [get, get]);
 });
 
@@ -5721,21 +5932,29 @@ test('Slides flip commands toggle each axis by slide ID from menus and search, r
 test('Slides closes clean panels without redirecting outside focus and opens cell text on the slide', async t => {
     const editor = await openEditor(t, [tableDraftRevision('v1')]);
     const { byId, document, key, requests } = editor;
-    for (const [open, id, field, anchor] of [
-        [() => editor.menuAction('insert-shape', 'Customize shape…'), 'shape-dialog', 'shape-type', 'insert-shape'],
-        [() => byId('insert-table').click(), 'table-dialog', 'table-rows', 'insert-table'],
-        [() => editor.menuAction('slide-actions', 'Slide background…'), 'slide-paint-tools', '.editor-color-swatch', 'slide-actions'],
+    for (const [tab, trigger, menuItem, id, field] of [
+        ['Home', 'insert-shape', 'Customize shape…', 'shape-dialog', 'shape-type'],
+        ['Insert', 'insert-table', null, 'table-dialog', 'table-rows'],
+        ['Home', 'slide-actions', 'Slide background…', 'slide-paint-tools', '.editor-color-swatch'],
     ]) {
+        const ribbon = document.defaultView.CellBridgeRibbon;
+        ribbon.select(tab);
+        const anchor = ribbon.anchor(byId(trigger));
+        const open = () => {
+            anchor.click();
+            if (menuItem) slideMenuItems(document).get(menuItem).click();
+        };
         const panel = byId(id);
-        byId(anchor).getBoundingClientRect = () => ({ top: 60, bottom: 92, left: 90, right: 150 });
+        anchor.getBoundingClientRect = () => ({ top: 60, bottom: 92, left: 90, right: 150 });
         open();
+        assert.equal(anchor.closest('[hidden]'), null);
         assert.ok(panel.open && panel.hasAttribute('data-editor-panel'));
         assert.equal(panel.style.top, '97px');
         const focused = field.startsWith('.') ? panel.querySelector(field) : byId(field);
         assert.equal(document.activeElement, focused);
         key(focused, 'Escape');
         assert.equal(panel.open, false);
-        assert.equal(document.activeElement, byId(anchor));
+        assert.equal(document.activeElement, byId('canvas'));
         open();
         byId('next').focus();
         assert.equal(panel.open, false);
@@ -5786,16 +6005,16 @@ test('Slides rejects chart and insert panel submissions after switching slides',
     const editor = await openEditor(t, [chartPointRevision('v1')]);
     const { byId, requests } = editor;
     openPointChart(editor).querySelector('button').click();
-    const chart = byId('chart-dialog');
-    assert.ok(chart.hasAttribute('data-editor-panel'));
+    const chart = byId('chart-pane');
+    assert.equal(chart.hidden, false);
     editor.input('chart-point-value', '1');
     byId('previous').click();
     editor.key(editor.byId('chart-point-value'), 'Enter');
-    assert.ok(chart.open);
+    assert.equal(chart.hidden, false);
     assert.match(byId('chart-point-status').textContent, /original chart/);
     assert.equal(byId('chart-point-value').value, '1');
     byId('chart-point-cancel').click();
-    byId('chart-close').click();
+    assert.equal(chart.hidden, true);
     byId('insert-table').click();
     editor.input('table-rows', '7');
     byId('previous').click();

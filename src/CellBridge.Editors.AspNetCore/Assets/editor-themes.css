@@ -1,0 +1,122 @@
+/* Keep the scheme on the root so native controls, scrollbars, dialogs and
+   popovers all follow the editor. Without an override, follow the OS. */
+:root {
+    --cb-ui-scheme: light dark;
+    color-scheme: var(--cb-ui-scheme);
+    --cb-font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    --cb-font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    --cb-font-size: 13px;
+    --cb-font-size-small: 12px;
+    --cb-font-size-title: 15px;
+    --cb-font: var(--cb-font-size)/1.4 var(--cb-font-ui);
+    --cb-pane-width: 272px;
+    --cb-radius-control: 5px;
+    --cb-radius-popover: 10px;
+
+    --cb-bg-app: light-dark(#f5f7fa, #202328);
+    --cb-bg-ribbon: light-dark(#fcfdff, #2a2e34);
+    --cb-bg-surface: light-dark(#fff, #25292f);
+    --cb-bg-elevated: light-dark(#fff, #30353d);
+    --cb-bg-canvas: light-dark(#e9edf2, #191c20);
+    --cb-bg-hover: light-dark(#e9edf3, #3c424b);
+    --cb-bg-pressed: light-dark(#dce3ed, #48505c);
+    --cb-bg-input: light-dark(#fff, #20242a);
+    --cb-bg-disabled: light-dark(#eff2f6, #292d33);
+    --cb-text-primary: light-dark(#202732, #f1f3f7);
+    --cb-text-muted: light-dark(#536173, #bac3d1);
+    --cb-text-disabled: light-dark(#717c8a, #9aa5b5);
+    --cb-text-placeholder: light-dark(#627084, #b8c5d6);
+    --cb-text-inverse: light-dark(#fff, #101820);
+    --cb-border-subtle: light-dark(#dce2ea, #40464f);
+    --cb-border-strong: light-dark(#b6c0cd, #626b78);
+    --cb-border-input: light-dark(#c3ccd8, #545d69);
+    --cb-scrollbar: light-dark(#aeb9c8, #636f7f);
+
+    --cb-accent-word: light-dark(#2458bc, #a8caff);
+    --cb-accent-workbook: light-dark(#066b50, #6ad8ae);
+    --cb-accent-slides: light-dark(#aa3f23, #ffb799);
+    --cb-accent: var(--cb-accent-word);
+    --cb-accent-hover: color-mix(in srgb, var(--cb-accent) 87%, var(--cb-text-primary));
+    --cb-accent-pressed: color-mix(in srgb, var(--cb-accent) 76%, var(--cb-text-primary));
+    --cb-accent-soft: color-mix(in srgb, var(--cb-accent) 13%, var(--cb-bg-surface));
+    --cb-accent-soft-hover: color-mix(in srgb, var(--cb-accent) 19%, var(--cb-bg-surface));
+    --cb-focus-ring: var(--cb-accent);
+    --cb-selection: color-mix(in srgb, var(--cb-accent) 26%, transparent);
+    --cb-selection-border: var(--cb-accent);
+    --cb-icon-primary: light-dark(#354154, #dfe5ef);
+    --cb-icon-accent: var(--cb-accent);
+    --cb-icon-media: light-dark(#047ca1, #69d7f0);
+    --cb-icon-edit: light-dark(#aa5b07, #ffc16a);
+    --cb-icon-format: light-dark(#8150bc, #c0a3ff);
+    --cb-icon-highlight: light-dark(#efb51e, #ffcf52);
+
+    --cb-danger: light-dark(#ae253d, #ff9ca9);
+    --cb-danger-soft: light-dark(#fff0f2, #452930);
+    --cb-danger-pressed: light-dark(#ffdee3, #5b2b35);
+    --cb-warning: light-dark(#884700, #ffbf6a);
+    --cb-warning-soft: light-dark(#fff4de, #43341f);
+    --cb-success: light-dark(#096c4a, #75dfb3);
+    --cb-success-soft: light-dark(#e1f6ed, #193e33);
+    --cb-comment: light-dark(#78460d, #ffd88c);
+    --cb-comment-soft: light-dark(#fff5cf, #463a23);
+    --cb-comment-active: light-dark(#ffe597, #66502b);
+    --cb-find-highlight: light-dark(#ffeda1, #665111);
+    --cb-find-current: light-dark(#ffca77, #894f09);
+    --cb-peer-text: #fff;
+
+    --cb-backdrop: light-dark(#18243938, #05080d80);
+    --cb-shadow-sm: 0 1px 3px light-dark(#12233d1a, #0004);
+    --cb-shadow: 0 2px 6px light-dark(#12233d0f, #0003), 0 10px 28px light-dark(#12233d21, #0005);
+    --cb-shadow-pane: -3px 0 12px light-dark(#12233d0d, #0003);
+    --cb-shadow-dialog: 0 4px 12px light-dark(#12233d14, #0004), 0 20px 60px light-dark(#12233d2b, #0006);
+    --cb-shadow-paper: 0 1px 3px light-dark(#12233d17, #0004), 0 5px 16px light-dark(#12233d0d, #0003);
+
+    /* Document colors are independent of chrome and screen-only page previews. */
+    --cb-paper: #fff;
+    --cb-ink: #000;
+    --cb-paper-dark: #303338;
+    --cb-ink-dark: #f0f2f5;
+    --cb-preview-ink: light-dark(currentColor, oklch(from currentColor max(l, .8) c h));
+    --cb-preview-fill-overlay: color-mix(in srgb, var(--cb-ink) 74%, transparent);
+
+    accent-color: var(--cb-accent);
+    color: var(--cb-text-primary);
+    font-family: var(--cb-font-ui);
+}
+
+:root:has(> body[data-editor-app="workbook"]) { --cb-accent: var(--cb-accent-workbook); }
+:root:has(> body[data-editor-app="slides"]) { --cb-accent: var(--cb-accent-slides); }
+
+/* SVGs are decoration, including when a command is reused in search. */
+.cb-icon { flex: none; pointer-events: none; }
+:not([data-value="none"]) > .cb-icon > .highlight-unset { display: none; }
+
+@media screen {
+    :root:has(> body[data-editor-theme="light"]) { --cb-ui-scheme: light; }
+    :root:has(> body[data-editor-theme="dark"]) { --cb-ui-scheme: dark; }
+    :where(body[data-editor-app]) { background-color: var(--cb-bg-app); font: var(--cb-font); }
+    :where(body[data-editor-app]) :is(input, textarea)::placeholder {
+        color: var(--cb-text-placeholder);
+        opacity: 1;
+    }
+    :where(dialog, [popover]) {
+        background-color: var(--cb-bg-elevated);
+        color: var(--cb-text-primary);
+        font: var(--cb-font);
+    }
+    :where(dialog)::backdrop { background: var(--cb-backdrop); }
+}
+
+@media (forced-colors: active) {
+    :root {
+        --cb-focus-ring: Highlight;
+        --cb-selection-border: Highlight;
+        --cb-border-strong: ButtonText;
+        --cb-text-disabled: GrayText;
+        --cb-icon-accent: currentColor;
+    }
+}
+
+@media print {
+    :root { --cb-ui-scheme: light; }
+}

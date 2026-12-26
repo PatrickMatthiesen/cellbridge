@@ -1,10 +1,13 @@
 import { bindZoom } from './editor-zoom.js';
 
 const focusButton = document.getElementById('focus-mode');
+const exitFocus = document.getElementById('word-exit-focus');
 const zoom = document.getElementById('zoom');
 const printButton = document.getElementById('print');
+const pdfButton = document.getElementById('word-export-pdf');
 const editor = document.getElementById('editor');
 const findPanel = document.getElementById('find-panel');
+const navigation = document.getElementById('outline');
 const chrome = document.getElementById('editor-chrome');
 const workspace = document.getElementById('workspace');
 const column = editor.parentElement;
@@ -28,7 +31,9 @@ function pages() {
 }
 
 function viewportTop() {
-    return Math.max(0, chrome.getBoundingClientRect().bottom) + 8;
+    const top = Math.max(0, chrome.getBoundingClientRect().bottom);
+    return (!navigation.hidden && getComputedStyle(navigation).position === 'fixed'
+        ? Math.max(top, navigation.getBoundingClientRect().bottom) : top) + 8;
 }
 
 function viewportBottom() {
@@ -131,7 +136,7 @@ function scheduleRefresh() {
     refreshFrame = requestAnimationFrame(() => {
         refreshFrame = null;
         if (print.matches) return;
-        for (const control of [focusButton, printButton, zoom]) {
+        for (const control of [focusButton, printButton, pdfButton, zoom]) {
             if (control.disabled !== workspace.hidden) control.disabled = workspace.hidden;
         }
         if (zoom.value === 'fit-width') fitWidth();
@@ -182,16 +187,21 @@ pageNav.addEventListener('submit', event => {
 });
 
 function setFocusMode(enabled) {
+    if (enabled && !findPanel.hidden) document.getElementById('find-close').click();
     document.body.classList.toggle('focused', enabled);
+    exitFocus.hidden = !enabled;
+    focusButton.setAttribute('aria-pressed', String(enabled));
     const name = enabled ? 'Exit focus mode' : 'Focus mode';
     focusButton.setAttribute('aria-label', name);
     focusButton.title = enabled ? `${name} (Escape)` : name;
 }
 
-focusButton.addEventListener('click', () => {
+function toggleFocus() {
     setFocusMode(!document.body.classList.contains('focused'));
     editor.querySelector('.ProseMirror')?.focus({ preventScroll: true });
-});
+}
+focusButton.addEventListener('click', toggleFocus);
+exitFocus.addEventListener('click', toggleFocus);
 
 // Restore the tools before the toolbar handles Alt+F10 at document capture.
 window.addEventListener('keydown', event => {
@@ -210,4 +220,5 @@ const syncZoom = bindZoom(zoom, () => {
     zoomAnchor = (fit ? fitWidth() : setZoom(zoom.value)) ? anchor : null;
 }, () => Number(rootStyle.getPropertyValue('--zoom')) || 1);
 printButton.addEventListener('click', () => window.print());
+pdfButton.addEventListener('click', () => printButton.click());
 scheduleRefresh();

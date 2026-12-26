@@ -1,5 +1,5 @@
 import { drafts, editing, writeBlocked } from '../access.js';
-import { byId, controls, paragraphDialog } from '../controls.js';
+import { byId, controls, linkDialog, paragraphDialog } from '../controls.js';
 import { editableSelection, editParagraphLayout, mixedValue } from '../document/commands.js';
 import {
     directParagraphSettings, maxTwips, minTwips, paragraphMeasures, pointSpacingRules, sameSpacing, settingLocks,
@@ -17,7 +17,84 @@ const paragraphLineRule = byId('paragraph-line-rule');
 const paragraphLineValue = byId('paragraph-line-value');
 const paragraphPageBreak = byId('paragraph-page-break');
 const paragraphFields = new Map(Object.entries(paragraphMeasures).map(([field, name]) => [field, byId('paragraph-' + name)]));
+const ribbonFields = new Map(Object.entries(paragraphMeasures).map(([field, name]) => [field, byId('word-layout-' + name)]));
+const ribbonSettings = byId('word-paragraph-settings');
 let paragraphDialogTarget;
+
+function bounds(input, name) {
+    input.min = name === 'beforeTwips' || name === 'afterTwips' ? 0 : minTwips / 20;
+    input.max = maxTwips / 20;
+}
+
+function units(input, scale) {
+    return input.value === '' ? null : Math.sign(input.valueAsNumber) * Math.round(Math.abs(input.valueAsNumber) * scale) || 0;
+}
+
+function setRibbonField(input, name, blocks) {
+    const first = blocks[0]?.block.attrs;
+    const direct = first?.settings?.[name] ?? null;
+    const inherited = ({ layout }) => (layout?.paragraph?.inherited ?? layout?.paragraph)?.[paragraphMeasures[name]];
+    const fromStyle = first && inherited(first);
+    const mixed = blocks.some(({ block: { attrs } }) =>
+        (attrs.settings?.[name] ?? null) !== direct || direct == null && inherited(attrs) !== fromStyle);
+    input.value = mixed || direct == null ? '' : direct / 20;
+    input.placeholder = mixed ? 'Mixed' : Number.isFinite(fromStyle) ? String(fromStyle) : 'Style';
+    const locked = blocks.some(({ block }) => block.attrs.settingLocks & settingLocks[name]);
+    input.disabled = ribbonSettings.disabled || locked;
+    input.title = locked ? 'Imported setting' : mixed ? 'Mixed values. Enter a value to apply it to the selection.'
+        : direct == null ? Number.isFinite(fromStyle) ? fromStyle + ' pt from style' : 'Use style'
+            : 'Clear to use the paragraph style';
+}
+
+export function updateParagraphFields(blocks, enabled) {
+    ribbonSettings.disabled = !enabled || Boolean(drafts.object);
+    for (const [name, input] of ribbonFields) {
+        // A selection transaction or a remote refresh must not retarget a pending edit.
+        if (input !== document.activeElement || ribbonSettings.disabled) setRibbonField(input, name, blocks);
+    }
+}
+
+function bindRibbonField(input, name) {
+    bounds(input, name);
+    let target;
+    input.addEventListener('focus', () => { target = view.state; });
+    const reset = () => {
+        target = view.state;
+        setRibbonField(input, name, editableSelection(target));
+    };
+    function commit() {
+        const { state } = view;
+        const blocks = editableSelection(state);
+        if (input.disabled || drafts.object || paragraphDialog.open || linkDialog.open ||
+            !editing.canEdit || writeBlocked() || view.composing || protectedFormattingTarget(state) ||
+            target && (state.doc !== target.doc || !state.selection.eq(target.selection)) ||
+            blocks.some(({ block }) => block.attrs.settingLocks & settingLocks[name])) {
+            reset();
+            return;
+        }
+        if (!input.reportValidity()) return;
+        const value = units(input, 20);
+        editParagraphLayout(attrs => ({
+            ...attrs, settings: directParagraphSettings({ ...attrs.settings, [name]: value }),
+        }));
+        reset();
+    }
+    input.addEventListener('change', commit);
+    input.addEventListener('blur', () => {
+        reset();
+        target = null;
+    });
+    input.addEventListener('keydown', event => {
+        if (event.isComposing || !['Escape', 'Enter'].includes(event.key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === 'Enter') {
+            if (!input.reportValidity()) return;
+            commit();
+        } else reset();
+        view.focus();
+    });
+}
 
 function updateParagraphLineField() {
     const rule = paragraphLineRule.value;
@@ -32,7 +109,7 @@ function updateParagraphLineField() {
     paragraphLineValue.max = maxTwips / units;
 }
 
-export function openParagraphSettings() {
+export function openParagraphSettings(anchor = controls.spacing) {
     spacingPicker.close();
     if (paragraphDialog.open) {
         paragraphCancel.focus();
@@ -54,8 +131,7 @@ export function openParagraphSettings() {
         input.dataset.stylePlaceholder = Number.isFinite(inherited) ? `${inherited} pt from style` : 'Use style';
         input.placeholder = input.disabled ? 'Imported setting' : values === mixedValue ? 'Mixed'
             : input.dataset.stylePlaceholder;
-        input.min = name === 'beforeTwips' || name === 'afterTwips' ? 0 : minTwips / 20;
-        input.max = maxTwips / 20;
+        bounds(input, name);
     }
     const mixedLine = blocks.some(attrs => !sameSpacing(attrs, first));
     paragraphLineRule.disabled = locked('line');
@@ -74,7 +150,7 @@ export function openParagraphSettings() {
     updateParagraphLineField();
     paragraphCancel.textContent = 'Cancel';
     paragraphError.textContent = '';
-    window.CellBridgePanel.open(paragraphDialog, controls.spacing, { keepOpen: () => changedParagraphFields.size > 0 });
+    window.CellBridgePanel.open(paragraphDialog, anchor, { keepOpen: () => changedParagraphFields.size > 0 });
     updateHistoryButtons();
     window.addEventListener('beforeunload', warnAboutDraft);
     paragraphDialog.querySelector(':is(input, select):enabled:not([hidden] *)')?.focus();
@@ -95,7 +171,9 @@ export function confirmParagraphDiscard() {
 }
 
 export function bindParagraphSettings() {
-    paragraphSettings.addEventListener('click', openParagraphSettings);
+    for (const [name, input] of ribbonFields) bindRibbonField(input, name);
+    paragraphSettings.addEventListener('click', () => openParagraphSettings());
+    ribbonSettings.addEventListener('click', () => openParagraphSettings(ribbonSettings));
     paragraphCancel.addEventListener('click', closeParagraphSettings);
     paragraphDialog.addEventListener('cancel', event => {
         event.preventDefault();
@@ -135,8 +213,6 @@ export function bindParagraphSettings() {
             return;
         }
         const changed = input => !input.disabled && changedParagraphFields.has(input);
-        const units = (input, scale) => input.value === '' ? null
-            : Math.sign(input.valueAsNumber) * Math.round(Math.abs(input.valueAsNumber) * scale) || 0;
         const settings = {};
         for (const [name, input] of paragraphFields) {
             if (changed(input)) settings[name] = units(input, 20);

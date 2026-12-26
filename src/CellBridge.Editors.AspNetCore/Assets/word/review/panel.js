@@ -38,11 +38,11 @@ export function updateReviewPanel() {
     const changed = panelDraftChanged();
     const writable = editing.canReview && editing.mode !== 'viewing';
     review.summary.hidden = Boolean(pending) || !review.navigation.hidden;
+    review.emptyHelp.hidden = review.summary.hidden || !writable || review.comment.disabled;
     const tuckedAway = changed && review.panel.hidden;
     review.toggle.toggleAttribute('data-draft', tuckedAway);
-    review.toggle.title = tuckedAway ? 'Review (draft kept)' : 'Review';
-    if (tuckedAway) review.toggle.setAttribute('aria-label', 'Review, draft kept');
-    else review.toggle.removeAttribute('aria-label');
+    review.toggle.title = tuckedAway ? 'Comments and changes (draft kept)' : 'Comments and changes';
+    review.toggle.setAttribute('aria-label', review.toggle.title);
     if (!pending) return;
     const { change } = pending;
     const value = review.input.value;

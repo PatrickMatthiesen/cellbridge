@@ -5,9 +5,9 @@ import { record } from './cells.js';
 import { changeNumberPreset, dateEntry } from './display.js';
 import { setNotice } from './draft.js';
 import {
-    alignments, applyBorder, borderColor, borderEdge, borderStyle, colorTools, currencyButton, decreaseDecimal,
+    alignmentButtons, alignments, applyBorder, borderColor, borderEdge, borderStyle, colorTools, currencyButton, decreaseDecimal,
     element, fontInputs, fontMenus, formatError, formatPanel, formatToggles, formatToolsButton, grid,
-    groupDigits, increaseDecimal, indentInput, noFillButton, numberCodeInput, numberFormat, resetFontButtons
+    groupDigits, increaseDecimal, indentInput, noFillButton, numberCodeInput, numberFormat, percentStyle, resetFontButtons
 } from './elements.js';
 import { entryAt, readOnlyCell, sameFormatValue, selectedAddresses, validationAt } from './entries.js';
 import {
@@ -138,6 +138,17 @@ export function bindFormatting() {
         });
     }
 
+    for (const button of alignmentButtons) {
+        const axis = button.dataset.horizontal ? 'horizontal' : 'vertical';
+        button.addEventListener('click', () => {
+            if (button.disabled) return;
+            const reset = axis === 'horizontal' && button.getAttribute('aria-pressed') === 'true';
+            applyFormat(axis, reset ? 'general' : button.dataset[axis]);
+        });
+    }
+    percentStyle.addEventListener('click', () => {
+        if (!percentStyle.disabled) applyFormat('numberFormat', 'percent');
+    });
     bindFontPicker(fontInputs.fontName, 'Default', () => prepareFormatChoice(fontMenus.fontName, name => {
         if (validFontName(name)) applyFormat('fontName', name);
     }));

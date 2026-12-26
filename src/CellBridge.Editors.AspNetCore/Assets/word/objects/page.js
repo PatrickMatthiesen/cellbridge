@@ -22,10 +22,10 @@ export function openPageSetup(anchor = pageSetup.button, focusField) {
         if (input.type === 'checkbox') input.checked = page[field] === true;
         else input.value = page[field] ?? '';
     }
-    const storiesOnly = Boolean(focusField && focusField !== pageOptions.columns);
+    const storiesOnly = Boolean(focusField?.closest('.page-story, .page-distance'));
     pageSetup.fields.toggleAttribute('data-stories-only', storiesOnly);
     updatePageFields();
-    drafts.object = { kind: 'pageSetup', trigger: pageSetup.button, initial: objectValues('pageSetup') };
+    drafts.object = { kind: 'pageSetup', trigger: anchor, initial: objectValues('pageSetup') };
     objects.pictureFields.hidden = authoring.tableFields.hidden = authoring.palette.hidden = authoring.uploadFields.hidden = true;
     objects.title.textContent = storiesOnly ? 'Header and footer' : 'Page setup';
     objects.error.textContent = objects.status.textContent = '';
@@ -39,6 +39,13 @@ export function openPageSetup(anchor = pageSetup.button, focusField) {
 
 export function bindPageSetup() {
     pageSetup.button.addEventListener('click', () => openPageSetup());
+    for (const command of pageSetup.commands) {
+        const key = command.dataset.pageField;
+        command.addEventListener('click', () => {
+            if (command.disabled || key in pageOptions && model.revision.layout?.page?.[key] == null) return;
+            openPageSetup(command, pageOptions[key] ?? pageSetup[key]);
+        });
+    }
     controls.editor.addEventListener('word-pagination', () => {
         const story = drafts.object?.story;
         if (!story || story.input.isConnected) return;

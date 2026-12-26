@@ -1,33 +1,48 @@
 .editor-font-picker {
-    --font-arrow-size: 24px;
-    inline-size: 110px;
+    --font-arrow-size: 22px;
+    display: inline-flex;
+    align-items: center;
+    inline-size: 124px;
     block-size: var(--editor-control-size);
+    border: 1px solid var(--cb-border-input);
+    border-radius: var(--cb-radius-control);
+    background: var(--cb-bg-input);
+    color: var(--cb-text-primary);
+    font: var(--cb-font);
 }
-
+.editor-font-picker:hover { border-color: var(--cb-border-strong); }
+.editor-font-picker:focus-within { border-color: var(--cb-focus-ring); }
 .editor-font-picker :is(#font-family, #font-name) {
     appearance: none;
+    flex: 1;
+    min-inline-size: 0;
     inline-size: calc(100% - var(--font-arrow-size));
     block-size: 100%;
+    min-block-size: 0;
     padding-inline: 6px 0;
     border: 0;
     background: transparent;
+    color: inherit;
+    font: inherit;
     text-overflow: ellipsis;
 }
-
-.editor-font-picker input::placeholder { color: var(--muted); }
+.editor-font-picker input::placeholder { color: var(--cb-text-placeholder); }
 
 .editor-toolbar .editor-font-picker button {
+    flex: none;
     inline-size: var(--font-arrow-size);
+    min-inline-size: 0;
     block-size: 100%;
+    min-block-size: 0;
     padding: 0;
+    color: var(--cb-icon-primary);
 }
-
 .editor-toolbar .editor-font-picker button svg { inline-size: 12px; block-size: 12px; }
-#font-family-menu, #font-name-menu { width: 196px; height: min(360px, 60dvh); }
+#font-family-menu, #font-name-menu { inline-size: 208px; block-size: min(360px, 60dvh); }
 
-@media (pointer: coarse), (max-width: 780px) {
+@media (pointer: coarse), (width <= 780px) {
     .editor-font-picker {
         --font-arrow-size: var(--editor-control-size);
-        inline-size: 132px;
+        inline-size: 144px;
     }
 }

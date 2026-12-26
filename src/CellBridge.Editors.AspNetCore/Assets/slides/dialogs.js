@@ -4,10 +4,18 @@ import { changedDialogFields, lineStyleValues } from './drafts.js';
 import { renderDrawing } from './drawing.js';
 import { transformEdit } from './geometry.js';
 import { canOpenSlidePanel, mayAuthor } from './guards.js';
-import { bindToolbarMenuTrigger, commandModifier } from './menus.js';
+import { bindToolbarMenuTrigger, commandModifier, ribbonAnchor } from './menus.js';
 import { boundsKeys, canStyleOutline, canTransform, emuPerPoint, insertion, validLineSize } from './shapes.js';
 import { drafts, interaction, model, saveState, selection } from './state.js';
 import { updateDraftWarning } from './status.js';
+
+export function focusAfterDialog(anchor) {
+    // Keep an inline edit or the newly inserted object. A ribbon button
+    // positions the dialog but does not own the slide selection.
+    const target = canvas.contains(anchor) && !anchor.closest('[hidden]') && !anchor.matches(':disabled')
+        ? anchor : selectedCellElement() ?? objects.get(selection.shape) ?? canvas;
+    target.focus({ preventScroll: true });
+}
 
 // Match Workbook's raw address checks. URL parsing alone drops empty userinfo.
 export function safeWebAddress(value) {
@@ -219,13 +227,11 @@ export function createDialogs({ runEdit }) {
             drafts.authoring = undefined;
             updateDraftWarning();
             if (!window.CellBridgePanel.redirected(dialog) &&
-                (document.activeElement === document.body || dialog.contains(document.activeElement))) {
-                const target = anchor.isConnected ? anchor : selectedCellElement() ?? objects.get(selection.shape) ?? canvas;
-                target.focus({ preventScroll: true });
-            }
+                (document.activeElement === document.body || dialog.contains(document.activeElement))) focusAfterDialog(anchor);
         });
         return (anchor, command) => {
             if (!mayAuthor() || !anchor || !canOpenSlidePanel()) return;
+            anchor = ribbonAnchor(anchor);
             drafts.authoring = { dialog, anchor, inputs, buttons, initial: values(), getEdit: submitter => getEdit(command, submitter),
                 slide: model.deck.slides[model.index], number: model.index, shape: command && selection.shape };
             message.textContent = '';

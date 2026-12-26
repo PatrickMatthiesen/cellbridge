@@ -1,14 +1,12 @@
 import { canAuthorStructure } from './actions.js';
 import { rangeAddress } from './addresses.js';
 import { updateSaveStatus } from './draft.js';
-import { element, structureDialog, structureForm } from './elements.js';
+import { element, structureOpen } from './elements.js';
 import { validationOperators } from './entries.js';
 import { session } from './session.js';
 import { authoring, recovery } from './state.js';
+import { structureSurface } from './structure-surface.js';
 
-const structureMessage = element('structure-message');
-
-export const structureInputs = [...structureForm.querySelectorAll('[data-commands] :is(input, select, textarea)[name]')];
 export const structureDefaults = new Map();
 
 export const structureCommandLabels = {
@@ -66,26 +64,31 @@ export const structureCommandLabels = {
 };
 
 export function showStructureMessage(message, saving = false) {
+    const structureMessage = structureSurface().message;
     structureMessage.textContent = message;
     structureMessage.hidden = !message;
     structureMessage.dataset.state = saving ? 'saving' : 'error';
 }
 
 function visibleStructureInputs() {
-    return structureInputs.filter(input => !input.closest('[hidden]'));
+    return structureSurface().inputs.filter(input => !input.closest('[hidden]'));
 }
 
 export function structureFieldsChanged() {
-    return structureDialog.open && visibleStructureInputs().some(input =>
+    return structureOpen() && visibleStructureInputs().some(input =>
         input.value !== structureDefaults.get(input) || input.validity.badInput);
 }
 
 export function failedStructureCommandIsOpen() {
-    return structureDialog.open && recovery.command && recovery.command.target === authoring.target;
+    return structureOpen() && recovery.command && recovery.command.target === authoring.target;
+}
+
+export function keepStructureOpen() {
+    return authoring.applying || structureFieldsChanged() || failedStructureCommandIsOpen();
 }
 
 export function updateStructureDraft(event) {
-    if (event && !structureMessage.hidden && !authoring.applying && !authoring.stale && canAuthorStructure()) {
+    if (event && !structureSurface().message.hidden && !authoring.applying && !authoring.stale && canAuthorStructure()) {
         showStructureMessage('');
     }
     const hadDraft = session.draftDirty;

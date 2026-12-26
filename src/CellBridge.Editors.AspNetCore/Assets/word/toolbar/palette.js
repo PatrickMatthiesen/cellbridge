@@ -1,10 +1,10 @@
 import { drafts, editing, reviewNavigationBusy, writeBlocked } from '../access.js';
 import {
-    authoring, byId, controls, editStyle, noteEdit, pageDistances, pageOptions, pageSetup, pageStories, references, review,
+    authoring, byId, controls, editStyle, noteEdit, pageDistances, pageOptions, pageSetup, references, review,
 } from '../controls.js';
 import { protectedPreview } from '../document/selection.js';
 import { model } from '../document/sources.js';
-import { objectCommands, referenceAction } from '../objects/menu.js';
+import { referenceAction } from '../objects/menu.js';
 import { noteCommands } from '../objects/notes.js';
 import { pageOptionLabels } from '../objects/page-fields.js';
 import { openPageSetup } from '../objects/page.js';
@@ -13,13 +13,17 @@ import { openReviewItem, reviewLists, showReviewLocation } from '../review/cards
 import { reviewName } from '../review/labels.js';
 import { session, sync, view } from '../session.js';
 import { selectedTableCell } from '../tables/selection.js';
-import { openParagraphSettings } from './paragraph.js';
 import { currentStyle, nativeStyles, styleButtons } from './style-gallery.js';
 import { openStyleEditor } from './styles.js';
 
 function wordCommandReason(node) {
     if (!node.disabled) return;
     if (!view) return 'Open a document first.';
+    if (node.dataset.reason) return node.dataset.reason;
+    if (node.hasAttribute('data-word-object') && !drafts.object) {
+        return node.closest('[data-context="picture"]') ? 'Select an editable picture that supports this change.' :
+            'Select an editable table cell that supports this change.';
+    }
     if (node === controls.save && session.saveBlock) return session.saveBlock;
     if (node === review.comment && !editing.canReview) return 'You do not have permission to comment.';
     if (drafts.object) return 'Finish the current edit first.';
@@ -39,7 +43,7 @@ function wordCommandReason(node) {
         ? 'Select editable body paragraphs outside lists and fields.' : 'This style cannot be applied.';
     if (node === references.button || node === references.options) return 'Contents editing is unavailable for this document.';
     if (node === noteEdit.button) return 'Place the caret in an editable body paragraph that supports notes.';
-    if (node === pageSetup.button) return 'Page setup is unavailable for this document.';
+    if (node === pageSetup.button || pageSetup.commands.includes(node)) return 'This page setting is unavailable for this document.';
     if (node === controls.link) return 'Choose an editable paragraph without footnotes or endnotes.';
     if (controls.spacing.disabled && controls.tools.contains(node)) return 'Choose editable paragraph text.';
     if (node === controls.pageBreak || node === controls.increaseIndent || node === controls.decreaseIndent) {
@@ -119,26 +123,14 @@ export function bindCommandPalette() {
                 reason: wordCommandReason(controls.style), run: () => openStyleEditor(definition),
             });
         }
-        const outlineReason = !headings.length ? 'Add a heading to show the outline.' :
-            document.body.classList.contains('focused') ? 'Exit focus mode to show the outline.' : undefined;
-        items.push({
-            id: 'word-outline', label: 'Toggle document outline', aliases: 'headings sidebar navigation pane',
-            disabled: Boolean(outlineReason), reason: outlineReason,
-            icon: 'heading', run: () => { controls.outline.open = !controls.outline.open; },
-        }, {
-            id: 'word-paragraph-settings', label: 'Paragraph settings', aliases: 'indentation line spacing page break before',
-            icon: 'edit', submenu: true, disabled: controls.spacing.disabled || Boolean(drafts.object),
-            reason: wordCommandReason(controls.spacing), run: openParagraphSettings,
-        });
         for (const [field, input] of Object.entries(pageOptions)) {
-            if (field === 'columnGap') continue;
+            if (field === 'columnGap' || pageSetup.commands.some(button => button.dataset.pageField === field)) continue;
             const available = model.revision.layout?.page?.[field] != null;
             const kind = field.replace(/Text$/, '');
-            const label = field in pageStories ? 'Edit ' + kind : pageOptionLabels[field];
+            const label = pageOptionLabels[field];
             items.push({
                 id: 'word-edit-' + kind, label, aliases: 'page setup insert change ' +
-                    (field === 'columns' ? 'layout one two three column spacing gap'
-                        : field in pageDistances ? 'distance position' : field === 'footerPageNumbering' ? 'numbering total' : 'text'),
+                    (field in pageDistances ? 'distance position' : 'first page'),
                 icon: 'page', submenu: true,
                 disabled: pageSetup.button.disabled || !available,
                 reason: wordCommandReason(pageSetup.button) ?? (available ? undefined : 'This setting cannot be edited here.'),
@@ -157,18 +149,10 @@ export function bindCommandPalette() {
         const target = origin?.closest('[data-object-edit]') ?? selectedTableCell?.cell;
         const preview = protectedPreview(target);
         if (preview && editing.canEdit && !writeBlocked() && !drafts.object && !target.closest('[inert]')) {
-            const node = view.state.doc.nodeAt(view.posAtDOM(preview, 0, -1));
-            const context = objectCommands(node, target, true);
-            if (context) {
-                const picture = target.dataset.objectEdit === 'picture';
-                for (const item of context.items) {
-                    if (item) items.push({ ...item, icon: picture ? 'edit' : 'table' });
-                }
-                if (picture) suggested.push('word-picture-properties', 'word-replace-picture', authoring.insertPicture, controls.findToggle);
-                else suggested.push('word-edit-cell', authoring.layout, 'word-table-rowAfter', 'word-table-columnAfter',
-                    'word-paragraph-below-table');
-                return;
-            }
+            if (target.dataset.objectEdit === 'picture') suggested.push('word-picture-properties', 'word-replace-picture', authoring.insertPicture, controls.findToggle);
+            else suggested.push('word-edit-cell', authoring.layout, 'word-table-rowAfter', 'word-table-columnAfter',
+                'word-paragraph-below-table');
+            return;
         }
         if (!editing.canEdit || protectedPreview(origin)) suggested.push(controls.findToggle, 'word-outline', review.toggle, 'print', 'download-copy');
         else if (!view.state.selection.empty) suggested.push(controls.link, review.comment, controls.highlight, controls.clear, controls.findToggle);

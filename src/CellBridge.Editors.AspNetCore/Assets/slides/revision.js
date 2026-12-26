@@ -1,6 +1,6 @@
 import { cellAt } from './cell-range.js';
 import {
-    byId, canvas, duplicateObjectButton, fields, findButton, formatTools, objectActions, objects, rail,
+    byId, canvas, duplicateObjectButton, fields, isFormatControl, objectActions, objects, rail,
     slideActions, stage, thumbnails,
 } from './dom.js';
 import { layout, layoutFrame, renderDrawing } from './drawing.js';
@@ -273,7 +273,6 @@ export function createRevisionInstaller({
                 nextIndex < 0 ? previousIndex : nextIndex;
         const keepCanvas = keepThumbnails && edit.kind === 'slideMove' && target === nextIndex;
         selectSlide(target, false, { keepCanvas, keepThumbnails });
-        findButton.disabled = false;
         finder.refreshFind();
         updateControls();
         byId('notice').hidden = true;
@@ -282,7 +281,7 @@ export function createRevisionInstaller({
             const nextShape = refreshedShape(previousSlide, model.deck.slides[nextIndex], shape);
             const paragraph = nextShape?.paragraphs[paragraphIndex];
             const field = fields.get(paragraph);
-            const focusedTool = formatTools.contains(active);
+            const focusedTool = isFormatControl(active);
             if (field) {
                 textEditor.selectParagraph(paragraph);
                 if (active === previousField) field.focus({ preventScroll: true });

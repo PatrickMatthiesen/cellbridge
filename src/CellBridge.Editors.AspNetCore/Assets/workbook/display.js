@@ -108,8 +108,21 @@ function* selectedValues(range) {
 
 export function updateSummary(range) {
     const { top, bottom, left, right } = range;
-    element('summary').textContent = !hasVisibleSelection() || (top === bottom && left === right)
-        ? '' : workbookSummary(selectedValues(range));
+    const summary = element('summary');
+    const selection = !hasVisibleSelection() || (top === bottom && left === right)
+        ? null : workbookSummary(selectedValues(range));
+    // Let a narrow status bar wrap between complete label/value pairs.
+    const text = selection?.text ?? '';
+    if (summary.textContent !== text) {
+        summary.replaceChildren();
+        if (text) for (const part of text.split(' · ')) {
+            if (summary.firstChild) summary.append(' · ');
+            const metric = document.createElement('span');
+            metric.textContent = part;
+            summary.append(metric);
+        }
+    }
+    summary.title = selection?.title ?? '';
 }
 
 export function decimalCount(format, key) {

@@ -5,18 +5,19 @@ import {
 } from './actions.js';
 import { address, columnCount, gridRange, parseAddress, rangeAddress, rowCount } from './addresses.js';
 import { chartIdentity, chartPositionBox, chartTargetMatches, occupiedChartRange } from './chart-model.js';
-import { updateControls, updateDirectLink } from './controls.js';
+import { updateControls, updateDirectLink, updateSheetActions } from './controls.js';
 import { setNotice } from './draft.js';
 import {
     chartFields, chartLayer, dropdownOptions, editor, element, grid, hyperlinkAddress, hyperlinkKind,
     hyperlinkSheet, hyperlinkUrl, nameList, namesButton, noteText, openHyperlink, rangeAddressInput, rangeName,
-    rangeScope, structureApply, structureCancel, structureDialog, structureForm, tableCreateHeaders,
+    rangeScope, inspector, inspectorClose, structureDialog, structureOpen, tableCreateHeaders,
     tableCreateName, tableCreateRange, tableRenameInput
 } from './elements.js';
 import { conditionalRangeContains, containsValidation, tableAt } from './entries.js';
 import {
     chartChanges, dropdownError, namedRangeFields, prepareChartFields, prepareValidation, validationFields
 } from './fields.js';
+import { updateFormatControls } from './format-controls.js';
 import { tableStyles } from './format.js';
 import { beginEdit, finishSelectionEdit } from './formulas.js';
 import { displayedSizes, hasVisibleSelection, maximumAxisSize } from './geometry.js';
@@ -25,17 +26,18 @@ import { noteError, safeWebAddress } from './index-workbook.js';
 import { internalDestination, namedRangeLocation } from './names.js';
 import { renderedCell } from './paint.js';
 import { configureStructure } from './panels.js';
-import { reveal } from './render.js';
+import { reveal, revealChart } from './render.js';
 import { keepSizeWithEdits, recordDimensions, setAxisVisibility } from './resize.js';
 import { prepareRule, removeRule, resetRule, ruleChanges, ruleFields, ruleList } from './rules.js';
 import { session } from './session.js';
 import { goToRange, tabFor } from './sheets.js';
 import { authoring, cursor, model, submission } from './state.js';
 import {
-    failedStructureCommandIsOpen, prefillStructureInput, ruleLabel, showStructureMessage,
-    structureCommandLabels, structureDefaults, structureFieldsChanged, structureInputs, updateStructureDraft
+    keepStructureOpen, prefillStructureInput, ruleLabel, showStructureMessage,
+    structureCommandLabels, structureDefaults, structureFieldsChanged, updateStructureDraft
 } from './structure-draft.js';
 import { runStructure } from './structure-save.js';
+import { closeStructure, dialogSurface, inspectorSurface, structureSurface } from './structure-surface.js';
 import { suggestedTableRange, tableCreationFields, tableNameError } from './tables.js';
 
 function renderNamedRanges() {
@@ -82,7 +84,7 @@ function renderNamedRanges() {
             remove.addEventListener('click', () => {
                 if (!available() || submission.changes || !canNameSelection()) return;
                 void runStructure({ kind: 'removeName', sheet, range: selection, name: item.name,
-                    ...(item.local && { type: 'sheet' }) }, { dialog: true });
+                    ...(item.local && { type: 'sheet' }) }, { fromForm: true });
             });
             row.append(remove);
         }
@@ -188,6 +190,7 @@ export function openStructure(kind, target = selectionTarget(), { chartTarget, a
     const cellAction = kind === 'setHyperlink' || kind === 'setNote';
     const names = kind === 'defineName' || kind === 'editName';
     if (!worksheetActionAvailable() || (!cellAction && !names && !canAuthorStructure()) || !finishSelectionEdit()) return;
+    if (cursor.filterView && (kind === 'addRule' || kind === 'addChart')) return setNotice('Clear the filter view first.');
     if (kind === 'defineName') target = { ...selectionTarget(), editable: canNameSelection() };
     if (kind === 'editRule') {
         const rules = model.sheet.conditionalFormats?.editable;
@@ -197,10 +200,6 @@ export function openStructure(kind, target = selectionTarget(), { chartTarget, a
     if (kind === 'setDropdown' || kind === 'setValidation') {
         target = validationTarget(kind === 'setDropdown');
         if (!target) return;
-        if (kind === 'setValidation') {
-            reveal(cursor.active);
-            anchor = renderedCell(cursor.active) ?? grid;
-        }
     }
     const link = kind === 'setHyperlink' ? selectedHyperlink() : undefined;
     const note = kind === 'setNote' ? selectedNote() : undefined;
@@ -219,35 +218,49 @@ export function openStructure(kind, target = selectionTarget(), { chartTarget, a
     authoring.target = { ...panelSelection(), anchor, kind, sheet: model.sheet.name, ...target,
         table, tableRange, chartTarget, link, note };
     authoring.stale = false;
-    structureDialog.classList.toggle('note-panel', Boolean(note));
-    structureForm.reset();
-    element('structure-heading').textContent = kind === 'defineName' ? 'Named ranges' : kind === 'setDropdown' && target.rule ? 'Edit dropdown' :
-        (link ?? note)?.label ?? structureCommandLabels[kind];
-    element('structure-review').textContent = '';
-    element('structure-review').hidden = true;
-    element('structure-selection').textContent = kind === 'createTable' || kind === 'deleteSheet' ? model.sheet.name :
+    const surface = structureSurface();
+    surface.form.reset();
+    surface.heading.textContent = kind === 'defineName' ? 'Named ranges' : kind === 'setDropdown' && target.rule ? 'Edit dropdown' :
+        kind === 'editRule' || kind === 'addRule' ? 'Conditional formatting' : (link ?? note)?.label ?? structureCommandLabels[kind];
+    surface.review.textContent = '';
+    surface.review.hidden = true;
+    surface.selection.textContent = kind === 'createTable' || kind === 'deleteSheet' ? model.sheet.name :
         model.sheet.name + ' · ' + (chartTarget?.title ?? rangeAddress(first, last));
-    for (const input of structureInputs) structureDefaults.set(input, input.value);
+    for (const input of surface.inputs) structureDefaults.set(input, input.value);
     setNotice();
     showStructureMessage('');
     prepareStructureFields();
-    if (note) {
-        reveal(cursor.active);
-        anchor = renderedCell(cursor.active) ?? grid;
-    }
-    anchor ??= renderedCell(cursor.active) ?? grid;
     updateDirectLink();
-    window.CellBridgePanel.open(structureDialog, names ? namesButton.parentElement : anchor, {
-        side: grid.contains(anchor) ? 'right' : 'bottom',
-        avoid: names || kind === 'createTable' || kind === 'renameTable' || kind === 'resizeTable'
-            ? () => visibleRangeRect(first, last) : undefined,
-        keepOpen: () => authoring.applying || structureFieldsChanged() || failedStructureCommandIsOpen()
-    });
+    if (surface === inspectorSurface) {
+        inspector.hidden = false;
+        inspector.querySelector('.inspector-content').scrollTop = 0;
+        if (kind === 'updateChart') revealChart(anchor);
+        else if (kind === 'setValidation' || kind === 'addRule') reveal(cursor.active);
+        updateFormatControls();
+        updateControls();
+    } else {
+        structureDialog.classList.toggle('note-panel', Boolean(note));
+        if (note) {
+            reveal(cursor.active);
+            anchor = renderedCell(cursor.active) ?? grid;
+        }
+        anchor ??= renderedCell(cursor.active) ?? grid;
+        if (names && anchor === namesButton) {
+            anchor = window.CellBridgeRibbon?.anchor(namesButton) ?? namesButton;
+            if (anchor === namesButton) anchor = namesButton.parentElement;
+        }
+        window.CellBridgePanel.open(structureDialog, anchor, {
+            side: grid.contains(anchor) ? 'right' : 'bottom',
+            avoid: names || kind === 'createTable' || kind === 'renameTable' || kind === 'resizeTable'
+                ? () => visibleRangeRect(first, last) : undefined,
+            keepOpen: keepStructureOpen
+        });
+    }
     updateStructureDraft();
     const input = link ? link.allowWeb ? hyperlinkUrl : hyperlinkAddress :
-        structureForm.querySelector('fieldset:not([hidden]) :is(input, select, textarea):enabled');
+        surface.form.querySelector('fieldset:not([hidden]) :is(input, select, textarea):enabled');
     const firstName = names ? nameList.querySelector('button:enabled') : null;
-    (input ?? firstName ?? structureCancel).focus();
+    (input ?? firstName ?? surface.cancel).focus();
     if (note?.editable) noteText.setSelectionRange(noteText.value.length, noteText.value.length);
     else if (note) noteText.setSelectionRange(0, 0);
     else input?.select?.();
@@ -308,7 +321,7 @@ function structureEdit() {
         if (error) throw new Error(error);
         return { kind, sheet, range: fields.range, header: fields.header, ...(fields.name && { name: fields.name }) };
     }
-    const formData = new FormData(structureForm);
+    const formData = new FormData(structureSurface().form);
     if (kind === 'resizeTable') {
         const positions = formData.get('range').split(':').map(parseAddress);
         const [start, end] = positions;
@@ -357,7 +370,8 @@ function structureEdit() {
 
 function applyStructure(event) {
     event.preventDefault();
-    if (!structureDialog.open || authoring.applying || structureApply.disabled || !canAuthorStructure() ||
+    const surface = structureSurface();
+    if (!structureOpen() || event.target !== surface.form || authoring.applying || surface.apply.disabled || !canAuthorStructure() ||
         panelReview(authoring.target) || submission.changes) return;
     let command;
     try {
@@ -373,7 +387,7 @@ function applyStructure(event) {
         else showStructureMessage('Resize fewer rows or columns, or save your pending changes first.');
         return;
     }
-    void runStructure(command, { dialog: true, chartTarget: authoring.target.chartTarget,
+    void runStructure(command, { fromForm: true, chartTarget: authoring.target.chartTarget,
         tableTarget: command.kind === 'renameTable' ? authoring.target : undefined });
 }
 
@@ -385,15 +399,25 @@ export function bindStructure() {
         ruleList.focus();
     });
     removeRule.addEventListener('click', () => {
-        if (!structureDialog.open || authoring.target.kind !== 'editRule' || removeRule.disabled ||
+        if (inspector.hidden || authoring.target.kind !== 'editRule' || removeRule.disabled ||
             panelReview(authoring.target) || submission.changes) return;
         const { sheet, rule } = authoring.target;
-        void runStructure({ kind: 'removeRule', sheet, range: '', rule: { id: rule.priority } }, { dialog: true });
+        void runStructure({ kind: 'removeRule', sheet, range: '', rule: { id: rule.priority } }, { fromForm: true });
     });
 
-    structureForm.addEventListener('submit', applyStructure);
-    structureForm.addEventListener('input', updateStructureDraft);
-    structureForm.addEventListener('change', updateStructureDraft);
+    for (const { form, cancel, container } of [dialogSurface, inspectorSurface]) {
+        form.addEventListener('submit', applyStructure);
+        form.addEventListener('input', updateStructureDraft);
+        form.addEventListener('change', updateStructureDraft);
+        cancel.addEventListener('click', () => {
+            if (authoring.applying || container !== structureSurface().container) return;
+            closeStructure();
+            updateStructureDraft();
+        });
+        container.addEventListener('close', finishStructure);
+    }
+    dialogSurface.form.addEventListener('input', updateSheetActions);
+    dialogSurface.form.addEventListener('change', updateSheetActions);
     for (const id of ['structure-chart-type', 'structure-rule-type']) {
         element(id).addEventListener('change', configureStructure);
     }
@@ -402,28 +426,33 @@ export function bindStructure() {
         field.addEventListener('input', configureStructure);
         field.addEventListener('change', configureStructure);
     }
-    structureCancel.addEventListener('click', () => {
-        structureDialog.close();
-        updateStructureDraft();
+    inspectorClose.addEventListener('click', () => inspectorSurface.cancel.click());
+    document.addEventListener('keydown', event => {
+        if (inspector.hidden || event.key !== 'Escape' || event.defaultPrevented || event.isComposing ||
+            event.target !== grid && !inspector.contains(event.target)) return;
+        event.preventDefault();
+        inspectorSurface.cancel.click();
     });
     structureDialog.addEventListener('cancel', event => {
         if (authoring.applying) event.preventDefault();
     });
-    structureDialog.addEventListener('close', () => {
-        if (structureDialog.open) return;
-        const target = authoring.target;
-        authoring.target = undefined;
-        if (target?.kind === 'defineName') nameList.replaceChildren();
-        openHyperlink.removeAttribute('href');
-        updateStructureDraft();
-        session.changed();
-        updateControls();
-        if (window.CellBridgePanel.redirected(structureDialog) || !target) return;
-        if (target.kind === 'deleteSheet') {
-            (target.anchor?.isConnected ? target.anchor : tabFor(model.sheet.name))?.focus({ preventScroll: true });
-            return;
-        }
-        const chart = target.chartTarget && chartLayer.querySelector('.chart-selected');
-        (chart ? chart.querySelector('.chart-select') : grid).focus({ preventScroll: true });
-    });
+}
+
+function finishStructure(event) {
+    if (structureOpen()) return;
+    if (event.target === inspector) updateFormatControls();
+    const target = authoring.target;
+    authoring.target = undefined;
+    if (target?.kind === 'defineName') nameList.replaceChildren();
+    openHyperlink.removeAttribute('href');
+    updateStructureDraft();
+    session.changed();
+    updateControls();
+    if (!target || event.target === structureDialog && window.CellBridgePanel.redirected(structureDialog)) return;
+    if (target.kind === 'deleteSheet') {
+        (target.anchor?.isConnected ? target.anchor : tabFor(model.sheet.name))?.focus({ preventScroll: true });
+        return;
+    }
+    const chart = target.chartTarget && chartLayer.querySelector('.chart-selected');
+    (chart ? chart.querySelector('.chart-select') : grid).focus({ preventScroll: true });
 }

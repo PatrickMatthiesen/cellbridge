@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { closeAfterTest, readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const documentId = '19e24826-d120-4747-9e4b-c67676760c17';
@@ -58,7 +58,7 @@ async function openWord(t, {
         referrer,
         runScripts: 'outside-only',
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const saves = [];
     const reads = [];
@@ -72,16 +72,19 @@ async function openWord(t, {
         t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
         Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
     }
-    const phoneHeader = Object.assign(new window.EventTarget(), { matches: phone });
-    window.matchMedia = query => {
-        if (query === '(max-width: 780px)') return phoneHeader;
-        return Object.assign(new window.EventTarget(), { matches: false });
-    };
+    window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: false });
     window.Element.prototype.getClientRects = function () {
         if (!this.isConnected || this.closest('[hidden], [inert]')) return [];
         return [new window.DOMRect(0, 0, 32, 32)];
     };
-    window.ResizeObserver = class { observe() {} };
+    const main = document.querySelector('main');
+    let workspaceWidth = phone ? 390 : 1440;
+    let resizeWorkspace;
+    Object.defineProperty(main, 'clientWidth', { get: () => workspaceWidth });
+    window.ResizeObserver = class {
+        constructor(callback) { this.callback = callback; }
+        observe(node) { if (node === main) resizeWorkspace = this.callback; }
+    };
     // jsdom does not implement a dialog's top layer or default Escape action.
     window.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
     window.HTMLDialogElement.prototype.close ??= function () { this.open = false; };
@@ -176,9 +179,9 @@ async function openWord(t, {
     assert.ok(editor);
     return {
         window, document, byId, editor, reads, saves, status, presence,
-        resizeHeader(narrow) {
-            phoneHeader.matches = narrow;
-            phoneHeader.dispatchEvent(new window.Event('change'));
+        resizeEditor(width) {
+            workspaceWidth = width;
+            resizeWorkspace();
         },
         connection(connected, version = peerVersion) {
             online = connected;
@@ -1770,7 +1773,7 @@ test('Word commands navigate read-only headings, footnotes and comment threads',
     const { byId, window, document, editor, saves } = fixture;
     const { items, reason } = wordCommands(fixture);
     assert.match(reason(byId('word-link')), /read-only/);
-    assert.equal(items.find(item => item.id === 'word-edit-header').disabled, true);
+    assert.equal(byId('word-edit-header').disabled, true);
     let scrolled;
     window.HTMLElement.prototype.scrollIntoView = function () { scrolled = this; };
     byId('find-toggle').focus();
@@ -2210,7 +2213,7 @@ test('native style definition uses a nonmodal draft, sparse properties and refre
             leftBorder: { width: 2.5, color: '#334455', space: 8 } } } });
     assert.equal(dialog.open, false);
     assert.equal(status(), 'saved');
-    assert.equal(document.activeElement, edit);
+    assert.equal(document.activeElement, editor);
     assert.equal(editor.firstElementChild.style.fontSize, '13.5pt');
     assert.equal(document.querySelector('[data-style="Note"] span').style.fontStyle, 'italic');
     byId('undo').click();
@@ -2451,7 +2454,7 @@ test('Alt+F10 and Escape work without the shared toolbar script', async t => {
     const node = textNode(fixture, editor.lastElementChild, 'Second');
     select(fixture, node, 1, node, 5);
     press(fixture, editor, 'F10', { altKey: true });
-    assert.equal(document.activeElement, byId('style-normal'));
+    assert.equal(document.activeElement, byId('format-painter'));
     press(fixture, document.activeElement, 'Escape');
     assert.equal(document.activeElement, editor);
     assert.equal(document.getSelection().toString(), 'econ');
@@ -3244,28 +3247,25 @@ test('ordinary imported text is editable and retains its font, size, color and s
     });
 });
 
-test('phone header keeps the same controls and document when moving the outline', async t => {
+test('phone header keeps the same controls and document and navigation stays in the workspace', async t => {
     const data = {
         ...imported,
         paragraphs: [{ ...paragraph(0, [run('Heading', 0)]), style: 'heading1' }, ...imported.paragraphs.slice(1)],
     };
     const fixture = await openWord(t, { data });
-    const { editor, byId, document, resizeHeader } = fixture;
+    const { editor, byId, document, resizeEditor } = fixture;
     const outline = byId('outline');
-    const summary = outline.querySelector('summary');
-    const headingButton = outline.querySelector('button');
+    const headingButton = byId('outline-items').querySelector('button');
     const mode = byId('review-mode');
-    const tools = byId('tools');
     const modeRow = mode.parentElement;
     const comment = byId('add-comment');
     const review = byId('review-toggle');
 
     mode.focus();
-    resizeHeader(true);
+    resizeEditor(390);
     assert.equal(document.activeElement, mode);
-    assert.equal(outline.parentElement, byId('word-outline-slot'));
-    assert.equal(outline.open, false);
-    assert.ok(byId('editor-chrome').contains(outline));
+    assert.equal(outline.parentElement, byId('workspace'));
+    assert.equal(outline.hidden, true);
     assert.equal(mode.parentElement, modeRow);
     assert.ok(modeRow.contains(comment));
     assert.ok(modeRow.contains(review));
@@ -3277,31 +3277,35 @@ test('phone header keeps the same controls and document when moving the outline'
         assert.equal(byId('style-normal').disabled, true);
         assert.equal(byId('word-insert-table').disabled, true);
         assert.equal(byId('zoom').closest('[hidden]'), null);
-        assert.equal(byId('print').closest('[hidden]'), null);
+        assert.equal(byId('print').closest('[hidden]'), byId('editor-file-menu'));
         assert.equal(comment.disabled, value === 'viewing');
     }
     change(fixture, mode, 'editing');
     assert.equal(byId('style-normal').disabled, false);
     assert.equal(byId('word-insert-table').disabled, false);
 
-    outline.open = true;
+    byId('editor-tab-view').click();
+    byId('word-outline').click();
+    assert.equal(outline.hidden, false);
     headingButton.focus();
     press(fixture, headingButton, 'Escape');
-    assert.equal(document.activeElement, summary);
-    assert.equal(outline.open, false);
-    outline.open = true;
+    assert.equal(document.activeElement, editor);
+    assert.equal(outline.hidden, true);
+    byId('editor-tab-view').click();
+    byId('word-outline').click();
+    assert.equal(outline.hidden, false);
     const heading = editor.querySelector('h1');
     let scrolled = false;
     heading.scrollIntoView = () => { scrolled = true; };
     headingButton.click();
-    assert.equal(outline.open, false);
+    assert.equal(outline.hidden, true);
     assert.equal(scrolled, true);
     assert.equal(document.getSelection().anchorNode.parentElement.closest('h1'), heading);
 
-    resizeHeader(false);
+    resizeEditor(1440);
     assert.equal(outline.parentElement, byId('workspace'));
-    assert.equal(outline.open, true);
-    assert.equal(outline.querySelector('button'), headingButton);
+    assert.equal(outline.hidden, false);
+    assert.equal(byId('outline-items').querySelector('button'), headingButton);
     assert.equal(document.activeElement, editor);
     assert.equal(document.querySelector('.masthead #review-mode'), mode);
 });
@@ -4698,4 +4702,250 @@ test('a pending table insert keeps its dimensions when the document caret moves'
     byId('object-cancel').click();
     await saveShortcut(fixture);
     assert.equal(saves[0].body.paragraphs[1].runs.map(r => r.text).join(''), 'Second!');
+});
+
+test('Word registers File actions and binds alternate ribbon placements to their original commands', async t => {
+    const { document, byId, window } = await openWord(t, { data: plain });
+    const ids = [...document.querySelectorAll('[id]')].map(node => node.id);
+    assert.deepEqual(ids.filter((id, index) => ids.indexOf(id) !== index), []);
+    const { commands } = window.CellBridgeRibbon;
+    const tabs = [...document.querySelectorAll('#editor-tab-list [role="tab"]')];
+    assert.deepEqual(tabs.map(tab => tab.dataset.tab), ['Home', 'Insert', 'Layout', 'References', 'Review', 'View', 'Table', 'Picture']);
+    for (const id of ['print', 'download-copy', 'word-export-html', 'word-export-pdf']) {
+        assert.ok(byId(id).closest('.editor-file-menu'));
+        assert.equal(commands.get(id).node, byId(id));
+    }
+    for (const button of document.querySelectorAll('[data-command-ref]')) {
+        const id = button.dataset.commandRef;
+        assert.equal(commands.get(id).node, byId(id));
+        assert.equal(button.disabled, byId(id).disabled);
+    }
+    assert.ok(byId('word-count').closest('#word-status-bar'));
+    assert.ok(byId('zoom').closest('#word-status-bar'));
+});
+
+test('Home clipboard preserves formatting on paste and only cuts the successfully copied selection', async t => {
+    const fixture = await openWord(t, { data: plain });
+    const { window, byId, editor } = fixture;
+    const copied = [];
+    let incoming = 'Pasted';
+    assert.equal(byId('word-paste').disabled, true);
+    window.navigator.clipboard = {
+        async writeText(text) { copied.push(text); },
+        async readText() { return incoming; },
+    };
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 0, first, 5);
+    byId('word-copy').click();
+    await setImmediate();
+    assert.deepEqual(copied, ['First']);
+    assert.equal(editor.firstElementChild.textContent, 'First');
+    byId('word-cut').click();
+    await setImmediate();
+    assert.deepEqual(copied, ['First', 'First']);
+    assert.equal(editor.firstElementChild.textContent, '');
+    byId('undo').click();
+    assert.equal(editor.firstElementChild.textContent, 'First');
+    byId('word-paste').click();
+    await setImmediate();
+    assert.equal(editor.firstElementChild.textContent, 'Pasted');
+    byId('undo').click();
+    assert.equal(editor.firstElementChild.textContent, 'First');
+    incoming = '<p><strong>Strong</strong><script>hidden</script></p>';
+    window.navigator.clipboard.read = async () => [{ types: ['text/html'], getType: () => new Blob([incoming]) }];
+    byId('word-paste').click();
+    await setImmediate();
+    assert.equal(editor.firstElementChild.textContent, 'Strong');
+    assert.equal(editor.querySelector('strong').textContent, 'Strong');
+    assert.equal(editor.querySelector('script'), null);
+    assert.deepEqual(fixture.saves, []);
+});
+
+test('Word leaves the document intact when clipboard permission fails or the insertion point moves', async t => {
+    const fixture = await openWord(t, { data: plain });
+    const { window, byId, editor } = fixture;
+    const pending = Promise.withResolvers();
+    window.navigator.clipboard = {
+        async writeText() { throw new Error('Permission denied'); },
+        readText() { return pending.promise; },
+    };
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 0, first, 5);
+    byId('word-cut').click();
+    await setImmediate();
+    assert.equal(editor.textContent, 'FirstSecond');
+    assert.match(byId('notice-text').textContent, /keyboard shortcut/);
+    byId('word-paste').click();
+    select(fixture, textNode(fixture, editor, 'Second'), 3);
+    pending.resolve('Wrong place');
+    await setImmediate();
+    assert.equal(editor.textContent, 'FirstSecond');
+    assert.equal(byId('undo').disabled, true);
+    byId('word-mode-viewing').click();
+    assert.equal(byId('word-paste').disabled, true);
+    assert.equal(byId('word-cut').disabled, true);
+});
+
+test('Word HTML export uses live content, native colors and safe links without editor controls or review annotations', async t => {
+    const data = {
+        ...reviewable,
+        paragraphs: [
+            { ...paragraph(0, [run('Heading & text', 0, typography)]), style: 'heading1' },
+            { ...paragraph(1, [run('Website', 0, { link: 'https://example.test/a?b=1' })]), list: 'ordered' },
+            paragraph(2, [run('Protected text', null)], 'Read only'),
+        ],
+        comments: [comment('17', 2, 'Private review note', 0, 3)],
+    };
+    const fixture = await openWord(t, { data });
+    const { byId, window, editor, document } = fixture;
+    document.body.dataset.pageBackground = 'dark';
+    await typeText(fixture, textNode(fixture, editor, 'Heading & text'), 14, '!');
+    let file, download;
+    window.Blob = Blob;
+    window.URL.createObjectURL = blob => { file = blob; return 'blob:export'; };
+    window.URL.revokeObjectURL = () => {};
+    window.HTMLAnchorElement.prototype.click = function () { download = this.download; };
+    byId('word-export-html').click();
+    assert.equal(download, 'Imported.html');
+    assert.match(file.type, /^text\/html/);
+    const html = new window.DOMParser().parseFromString(await file.text(), 'text/html');
+    assert.equal(html.querySelector('h1').textContent, 'Heading & text!');
+    assert.equal(html.querySelector('h1 [style*="color"]').style.color, 'rgb(49, 91, 135)');
+    assert.equal(html.querySelector('ol li a').href, 'https://example.test/a?b=1');
+    assert.equal(html.querySelector('button, input, [tabindex], [contenteditable], [data-comment-id], script'), null);
+    assert.ok(html.body.textContent.includes('Protected text'));
+    assert.doesNotMatch(html.documentElement.outerHTML, /Private review note|token-1|data-page-background/);
+    assert.equal(fixture.status(), 'dirty');
+    assert.deepEqual(fixture.saves, []);
+});
+
+test('Layout fields edit selected paragraphs in points, preserve other settings and undo together', async t => {
+    const data = { ...plain, paragraphs: [
+        { ...plain.paragraphs[0], settings: { leftTwips: 100, beforeTwips: 180 } },
+        { ...plain.paragraphs[1], settings: { leftTwips: 220, afterTwips: 140 } },
+    ] };
+    const fixture = await openWord(t, { data });
+    const { byId, editor, document, saves } = fixture;
+    select(fixture, textNode(fixture, editor, 'First'), 1, textNode(fixture, editor, 'Second'), 3);
+    byId('editor-tab-layout').click();
+    const left = byId('word-layout-left');
+    assert.equal(left.placeholder, 'Mixed');
+    left.focus();
+    left.value = '-2.125';
+    press(fixture, left, 'Enter');
+    assert.equal(document.activeElement, editor);
+    assert.equal(left.value, '-2.15');
+    assert.equal(document.getSelection().toString(), 'irstSec');
+    byId('undo').click();
+    assert.equal(left.placeholder, 'Mixed');
+    byId('redo').click();
+    assert.equal(left.value, '-2.15');
+    const before = byId('word-layout-before');
+    before.focus();
+    before.value = '32';
+    press(fixture, before, 'Escape');
+    assert.equal(before.placeholder, 'Mixed');
+    await saveShortcut(fixture);
+    assert.deepEqual(saves[0].body.paragraphs.map(p => p.settings),
+        [{ leftTwips: -43, beforeTwips: 180 }, { leftTwips: -43, afterTwips: 140 }]);
+    byId('word-mode-viewing').click();
+    assert.equal(left.disabled, true);
+    assert.equal(byId('word-paragraph-settings').disabled, true);
+});
+
+test('Navigation filters live headings and can switch between search and outline without losing text', async t => {
+    const fixture = await openWord(t, { data: { ...plain, paragraphs: plain.paragraphs.map(p => ({ ...p, style: 'heading1' })) } });
+    const { byId, editor, window } = fixture;
+    const filter = byId('outline-filter');
+    const items = [...byId('outline-items').children];
+    filter.value = 'cond';
+    filter.dispatchEvent(new window.Event('input'));
+    assert.deepEqual(items.map(item => item.hidden), [true, false]);
+    filter.value = 'none';
+    filter.dispatchEvent(new window.Event('input'));
+    assert.equal(byId('outline-no-results').hidden, false);
+    byId('word-find').click();
+    assert.equal(byId('word-heading-list').hidden, true);
+    assert.equal(byId('find-panel').hidden, false);
+    byId('word-headings').click();
+    assert.equal(byId('find-panel').hidden, true);
+    assert.equal(filter.value, 'none');
+    byId('find-close').click();
+    assert.equal(byId('outline').hidden, true);
+    assert.equal(editor.textContent, 'FirstSecond');
+    assert.deepEqual(fixture.saves, []);
+});
+
+test('Layout disables only locked paragraph fields and rejects a stale change after a mode switch', async t => {
+    const data = { ...reviewable, paragraphs: [
+        { ...plain.paragraphs[0], settingLocks: 5 }, plain.paragraphs[1],
+    ] };
+    const fixture = await openWord(t, { data });
+    const { editor, byId, saves } = fixture;
+    select(fixture, textNode(fixture, editor, 'First'), 1, textNode(fixture, editor, 'Second'), 3);
+    byId('editor-tab-layout').click();
+    assert.equal(byId('word-layout-left').disabled, true);
+    assert.equal(byId('word-layout-before').disabled, true);
+    assert.equal(byId('word-layout-right').disabled, false);
+    const after = byId('word-layout-after');
+    assert.equal(after.disabled, false);
+    const right = byId('word-layout-right');
+    right.focus();
+    right.value = '10';
+    change(fixture, byId('review-mode'), 'viewing');
+    change(fixture, right, '10');
+    assert.equal(right.disabled, true);
+    assert.equal(editor.firstElementChild.style.marginRight, '');
+    assert.equal(byId('undo').disabled, true);
+    assert.deepEqual(saves, []);
+});
+
+test('Review ribbon navigates tracked changes and only accepts a supported change in an editable mode', async t => {
+    const change1 = { ...revision('1', 0, 'insert', 'First', 0), canReview: false };
+    const change2 = revision('2', 1, 'insert', 'Second', 0);
+    const paragraphs = plain.paragraphs.map(p => ({ ...p, readOnly: true, readOnlyReason: 'Tracked change' }));
+    const fixture = await openWord(t, {
+        data: { ...reviewable, paragraphs, revisions: [change1, change2] },
+        reviewResponse: () => ({ paragraphs: [paragraphs[0], plain.paragraphs[1]], revisions: [change1] }),
+    });
+    const { byId, saves, window } = fixture;
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    byId('editor-tab-review').click();
+    byId('word-next-change').click();
+    assert.equal(byId('review-panel').hidden, false);
+    assert.equal(byId('review-position').textContent, '1 of 2');
+    assert.equal(byId('word-previous-change').disabled, true);
+    assert.equal(byId('word-accept-change').disabled, true);
+    byId('word-next-change').click();
+    assert.equal(byId('review-position').textContent, '2 of 2');
+    assert.equal(byId('word-reject-change').disabled, false);
+    byId('word-mode-viewing').click();
+    assert.equal(byId('review-mode').value, 'viewing');
+    assert.equal(byId('word-accept-change').disabled, true);
+    byId('word-mode-editing').click();
+    assert.equal(byId('review-position').textContent, '2 of 2');
+    byId('word-accept-change').click();
+    await setImmediate();
+    assert.equal(saves.length, 1);
+    assertReviewSave(fixture, 1, { kind: 'accept', id: change2.id, source: 1 });
+});
+
+test('Home font steps use neighboring preset sizes, the document selection and undo', async t => {
+    const fixture = await openWord(t, { data: {
+        ...plain,
+        layout: { blocks: [{ paragraph: { font: 'Calibri', size: 9.5 } }, {}] },
+    } });
+    const { byId, editor, document } = fixture;
+    const first = textNode(fixture, editor, 'First');
+    select(fixture, first, 0, first, 5);
+    byId('word-font-grow').click();
+    assert.equal(byId('font-size').value, '10');
+    assert.equal(document.getSelection().toString(), 'First');
+    byId('undo').click();
+    assert.equal(byId('font-size').selectedOptions[0].textContent, '9.5 pt');
+    byId('word-font-shrink').click();
+    assert.equal(byId('font-size').value, '9');
+    select(fixture, textNode(fixture, editor, 'First'), 1, textNode(fixture, editor, 'Second'), 3);
+    assert.equal(byId('word-font-shrink').disabled, true);
+    assert.equal(byId('word-font-grow').disabled, true);
 });

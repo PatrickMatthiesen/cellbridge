@@ -2,21 +2,21 @@ import {
     bandingLabel, canAuthorStructure, canEditHeader, canEditSelection, canHideRange, canManageSheet,
     canNameSelection, canOpenContextMenu, canOpenInteractiveWorksheetAction, canResizeAxis, canSortSelection,
     canUseHistory, directTableSort, hasFilterArrow, historyBlocked, linkShortcut, selectedHyperlink,
-    selectedNote, selectionTarget, submittedUndoCell, tableActions, validationTarget, worksheetDialogOpen
+    selectedNote, selectionTarget, sheetNavigationReason, submittedUndoCell, tableActions, validationTarget, worksheetDialogOpen
 } from './actions.js';
 import { address, positionIndex, rangeAddress, rangeLabel } from './addresses.js';
 import { cancelChartDrag, chartTargetMatches, chartTargets, paintChartSelection } from './chart-model.js';
 import { updateCalculationStatus, updateSummary } from './display.js';
 import { dirty, editChanged, editWorksheet, updateSaveStatus } from './draft.js';
 import {
-    addSheetButton, autoSumButton, chartLayer, chartTools, chartToolsButton, copyCellsButton, editor, element,
-    extendButton, extendViewButton, fillDown, fillHandle, fillRight, filterButton, filterClear, findBar,
+    addSheetButton, autoSumButton, chartLayer, chartTools, copyCellsButton, editor, element,
+    extendButton, fillDown, fillHandle, fillRight, filterButton, filterClear, findBar,
     findButton, findNext, findPrevious, findText, followSheetLink, freezeFirstColumn, freezeFirstRow,
-    freezePanes, grid, hyperlinkButton, nameBox, namesButton, noteButton, pasteButtons, pasteTextButton,
+    freezePanes, grid, hyperlinkButton, inspector, nameBox, namesButton, noteButton, pasteButtons, pasteTextButton,
     pasteToolsButton, redoButton, removeAutoFilter, replaceAll, replaceButton, replaceRow, saveButton,
     setAutoFilter, sheetMenuButton, sheetNameApply, sheetNameCancel, sheetNameForm, sheetNameInput,
-    sortAscending, sortDescending, structureDialog, structureShortcuts, tableTools, tableToolsButton,
-    toggleGridlines, toggleReplace, undoButton, unfreezePanes, valueBar, viewNamesButton, viewToolsButton
+    sheetPicker, sortAscending, sortDescending, structureDialog, structureOpen, structureShortcuts, tableTools, tabs,
+    toggleGridlines, toggleReplace, undoButton, unfreezePanes, valueBar
 } from './elements.js';
 import {
     containsValidation, entryAt, hasValidationReferences, mergeAt, originalEntry, overlapsTable,
@@ -35,8 +35,11 @@ import { updateCellChoices } from './inputs.js';
 import { refreshPanelTarget } from './panels.js';
 import { session } from './session.js';
 import { authoring, cursor, gesture, inputState, model, redo, submission, transfer, undo } from './state.js';
+import { keepStructureOpen } from './structure-draft.js';
 
 const structureButton = element('structure');
+const rulesButton = element('rule-tools-button');
+const rulesTitle = rulesButton.title;
 
 const hyperlinkLabel = hyperlinkButton.querySelector('span');
 const followWebLink = element('follow-web-link');
@@ -112,15 +115,30 @@ export function updateControls() {
     if (canOpenContextMenu(grid)) grid.setAttribute('aria-keyshortcuts', 'Shift+F10 ContextMenu');
     else grid.removeAttribute('aria-keyshortcuts');
     updateDataControls();
-    undoButton.disabled = !canUseHistory(undo.at(-1)) ||
+    undoButton.disabled = !inspector.hidden || !canUseHistory(undo.at(-1)) ||
         (!editChanged() && (historyBlocked(undo.at(-1)) || Boolean(submittedUndoCell(undo.at(-1)))));
-    redoButton.disabled = !canUseHistory(redo.at(-1)) || historyBlocked(redo.at(-1));
+    redoButton.disabled = !inspector.hidden || !canUseHistory(redo.at(-1)) || historyBlocked(redo.at(-1));
     findButton.disabled = !model.sheet;
     updateSaveStatus(changed);
 }
 
 export function updateSheetActions() {
-    addSheetButton.disabled = !sheetNameForm.hidden || !canManageSheet(model.sheet?.name);
+    // A click outside a clean dialog dismisses it before the footer handles the click.
+    const reason = structureDialog.open && !keepStructureOpen() ? '' : sheetNavigationReason() ?? '';
+    const paused = Boolean(reason);
+    if (sheetPicker.title !== reason || tabs.firstElementChild?.disabled !== paused) {
+        filterClear.disabled = paused;
+        filterClear.title = reason || filterClear.getAttribute('aria-label');
+        addSheetButton.title = reason || addSheetButton.getAttribute('aria-label');
+        sheetMenuButton.title = reason || sheetMenuButton.getAttribute('aria-label');
+        sheetPicker.disabled = paused;
+        sheetPicker.title = reason;
+        for (const tab of tabs.children) {
+            tab.disabled = paused;
+            tab.title = reason || tab.textContent;
+        }
+    }
+    addSheetButton.disabled = !sheetNameForm.hidden || !canManageSheet(model.sheet?.name, reason);
     sheetMenuButton.disabled = addSheetButton.disabled || !window.CellBridgeMenu;
     if (sheetMenuButton.disabled && sheetMenuButton.getAttribute('aria-expanded') === 'true') {
         window.CellBridgeMenu?.close();
@@ -132,13 +150,13 @@ export function updateSheetActions() {
 
 export function updateDataControls() {
     updateClipboardControls();
-    filterButton.disabled = !model.sheet || authoring.applying || !cursor.filterView && !hasVisibleSelection();
+    const busy = !inspector.hidden || authoring.applying;
+    filterButton.disabled = !model.sheet || busy || !cursor.filterView && !hasVisibleSelection();
     filterButton.setAttribute('aria-pressed', String(Boolean(cursor.filterView)));
     filterClear.hidden = !cursor.filterView;
-    filterClear.disabled = authoring.applying;
     const range = bounds();
     const { top, bottom, left, right } = range;
-    const unavailable = !canEditSelection() || authoring.applying;
+    const unavailable = busy || !canEditSelection();
     autoSumButton.disabled = unavailable || top === bottom && left === right && containsValidation(range);
     fillDown.disabled = unavailable || top === bottom;
     fillRight.disabled = unavailable || left === right;
@@ -217,32 +235,35 @@ export function updateWorksheetActions() {
     const visible = hasVisibleSelection();
     const note = selectedNote();
     const noteLabel = note?.label ?? 'Add note';
-    noteButton.disabled = !note || authoring.applying || Boolean(submission.changes);
+    // The inspector remains open when focus returns to the grid. Reflect
+    // commands that cannot run until its draft has been applied or cancelled.
+    const unavailable = !inspector.hidden || authoring.applying || Boolean(submission.changes);
+    noteButton.disabled = !note || unavailable;
     if (noteButton.getAttribute('aria-label') !== noteLabel) {
         noteButton.setAttribute('aria-label', noteLabel);
         noteButton.title = noteLabel + ' (Shift+F2)';
     }
     const link = selectedHyperlink();
     const label = link?.label ?? 'Add link';
-    hyperlinkButton.disabled = !link || authoring.applying || Boolean(submission.changes);
+    hyperlinkButton.disabled = !link || unavailable;
     const linked = Boolean(link?.url || link?.internal);
     hyperlinkButton.classList.toggle('has-link', linked);
-    updateDirectLink(structureDialog.open || hyperlinkButton.disabled ? undefined : link);
+    updateDirectLink(structureOpen() || hyperlinkButton.disabled ? undefined : link);
     if (hyperlinkButton.getAttribute('aria-label') !== label) {
         hyperlinkLabel.hidden = !linked;
         hyperlinkLabel.textContent = linked ? link.editable ? 'Edit' : 'View' : '';
         hyperlinkButton.setAttribute('aria-label', label);
         hyperlinkButton.title = label + ' (' + linkShortcut().label + ')';
     }
-    const blocked = !canAuthorStructure() || authoring.applying || Boolean(submission.changes);
+    const blocked = !canAuthorStructure() || unavailable;
     const chart = chartLayer.querySelector('.chart-selected');
     const chartTarget = chartTargets.get(chart);
     const target = selectionTarget();
     const { first, last } = target;
     const allowStructure = visible && !containsValidation(bounds());
     const allowShift = !model.workbook?.sheets.some(hasValidationReferences);
-    const table = !blocked && visible && !chart && tableAt(first);
-    const tableCommands = table ? tableActions(table, target) : [];
+    const table = visible && !chart && tableAt(first);
+    const tableCommands = !blocked && table ? tableActions(table, target) : [];
     const chartAvailable = !blocked && chartTarget && chartTargetMatches(chartTarget);
     const merged = visible && rangeHasMerges(model.sheet, bounds());
     const touchesTable = visible && overlapsTable(target);
@@ -251,6 +272,8 @@ export function updateWorksheetActions() {
     const available = {
         setDropdown: !blocked && Boolean(validationTarget(true)),
         setValidation: !blocked && Boolean(validationTarget()),
+        addRule: !cursor.filterView,
+        clearRules: !cursor.filterView,
         editRule: Boolean(model.sheet?.conditionalFormats?.editable.length) && !chart && !cursor.filterView && !model.peerRefreshPending,
         rowHeight: true,
         columnWidth: true,
@@ -264,21 +287,18 @@ export function updateWorksheetActions() {
         split: allowStructure && merged,
         border: allowStructure && !merged && !unsupportedSelectionEdges.size,
         createTable: !chart && allowStructure && !merged && !touchesTable,
-        addChart: !chart && dataRows >= 1 && dataRows <= 128 && valueColumns >= 1 && valueColumns <= 6
+        addChart: !cursor.filterView && !chart && dataRows >= 1 && dataRows <= 128 && valueColumns >= 1 && valueColumns <= 6
     };
     structureButton.disabled = blocked;
     const layout = model.sheet?.layout;
-    namesButton.disabled = viewNamesButton.disabled = authoring.applying || Boolean(submission.changes) ||
-        !model.sheet || (!canNameSelection() && !model.workbook.namedRanges.size);
+    namesButton.disabled = unavailable || !model.sheet || (!canNameSelection() && !model.workbook.namedRanges.size);
     const print = element('print');
-    print.disabled = !model.sheet || authoring.applying || Boolean(inputState.edit && inputState.edit.sheet !== model.sheet.name);
-    viewToolsButton.disabled = blocked && viewNamesButton.disabled;
+    print.disabled = !model.sheet || !inspector.hidden || authoring.applying || Boolean(inputState.edit && inputState.edit.sheet !== model.sheet.name);
+    element('print-selection').disabled = print.disabled || !visible;
     freezeFirstRow.disabled = freezeFirstColumn.disabled = toggleGridlines.disabled = blocked;
-    extendViewButton.disabled = blocked || !visible;
     freezePanes.disabled = blocked || !visible || (cursor.active.row === 0 && cursor.active.column === 0);
     unfreezePanes.disabled = blocked || !(layout?.frozenRows || layout?.frozenColumns);
-    const gridlineLabel = layout?.showGridLines === false ? 'Show gridlines' : 'Hide gridlines';
-    if (toggleGridlines.textContent !== gridlineLabel) toggleGridlines.textContent = gridlineLabel;
+    toggleGridlines.checked = layout?.showGridLines !== false;
     const savedFilter = model.sheet?.autoFilter && rangeLabel(model.sheet.autoFilter);
     const clearFilters = element('clear-auto-filter-criteria');
     clearFilters.hidden = !(savedFilter && layout?.autoFilterCriteria?.length);
@@ -293,24 +313,33 @@ export function updateWorksheetActions() {
     const setLabel = (savedFilter ? 'Replace filter range' : 'Add filter arrows') +
         (setAutoFilter.disabled ? '' : ' · ' + filterRange);
     const removeLabel = 'Remove filter arrows' + (savedFilter ? ' · ' + savedFilter : '');
-    if (setAutoFilter.textContent !== setLabel) setAutoFilter.textContent = setLabel;
-    if (removeAutoFilter.textContent !== removeLabel) removeAutoFilter.textContent = removeLabel;
-    tableToolsButton.disabled = blocked || !visible || !!chart;
-    chartToolsButton.disabled = chart ? !chartAvailable : blocked || !visible;
-    tableToolsButton.toggleAttribute('data-selected', !!table);
-    chartToolsButton.toggleAttribute('data-selected', !!chart);
-    element('validation-tools-button').disabled = !available.setDropdown && !available.setValidation;
-    element('rule-tools-button').disabled = blocked || !visible;
+    if (setAutoFilter.getAttribute('aria-label') !== setLabel) {
+        setAutoFilter.setAttribute('aria-label', setLabel);
+        setAutoFilter.title = setAutoFilter.disabled ? 'Select a header row and its data to save filter arrows in the workbook' : setLabel;
+    }
+    if (removeAutoFilter.getAttribute('aria-label') !== removeLabel) {
+        removeAutoFilter.setAttribute('aria-label', removeLabel);
+        removeAutoFilter.title = removeLabel;
+    }
+    window.CellBridgeRibbon?.context('table', Boolean(table));
+    window.CellBridgeRibbon?.context('chart', Boolean(chart));
+    rulesButton.disabled = blocked || !visible || Boolean(cursor.filterView);
+    rulesButton.title = cursor.filterView ? 'Clear the filter view first.' : rulesTitle;
     grid.toggleAttribute('data-can-author', !blocked);
     for (const button of structureShortcuts) {
         const kind = button.dataset.structureCommand;
-        if (tableTools.contains(button) && kind !== 'createTable') {
+        if (button.getAttribute('aria-controls') === inspector.id) {
+            const expanded = String(!inspector.hidden && kind === authoring.target?.kind);
+            if (button.getAttribute('aria-expanded') !== expanded) button.setAttribute('aria-expanded', expanded);
+        }
+        if (tableTools.contains(button)) {
             button.disabled = !tableCommands.includes(kind);
             if (kind === 'toggleTableBandedRows') {
                 const label = bandingLabel(!table?.showRowStripes);
-                if (button.textContent !== label) button.textContent = label;
+                button.setAttribute('aria-label', label);
+                button.setAttribute('aria-pressed', String(Boolean(table?.showRowStripes)));
             }
-        } else if (chartTools.contains(button) && kind !== 'addChart') {
+        } else if (chartTools.contains(button)) {
             button.disabled = !chartAvailable ||
                 (kind === 'updateChart' && !chartTarget.chart.id) ||
                 (kind !== 'deleteChart' && !canOpenInteractiveWorksheetAction());

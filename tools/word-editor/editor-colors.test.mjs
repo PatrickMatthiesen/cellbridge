@@ -220,7 +220,9 @@ test('slide insertion swatches and custom hex stay inside CellBridgePanel and Es
 });
 
 test('Slides table panel stays open on palette interaction, then closes independently', async t => {
-    const { document, find, fire, key, palette } = await setup(t, 'Slides');
+    const { window, document, find, fire, key, palette } = await setup(t, 'Slides');
+    window.CellBridgeRibbon.context('table', true);
+    window.CellBridgeRibbon.select('Table');
     const opener = find('#table-tools-button'), field = find('#table-fill');
     opener.disabled = false;
     opener.click();

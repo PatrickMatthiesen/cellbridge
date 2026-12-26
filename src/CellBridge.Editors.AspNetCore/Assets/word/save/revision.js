@@ -102,7 +102,7 @@ export function installServerRevision(data, local) {
     const focused = document.activeElement;
     const scroll = [document.scrollingElement ?? document.documentElement, controls.outline, byId('review-content')]
         .map(element => ({ element, top: element.scrollTop, left: element.scrollLeft }));
-    const focusFallback = controls.outlineItems.contains(focused) ? controls.outline.querySelector('summary')
+    const focusFallback = controls.outlineItems.contains(focused) ? controls.headingFilter
         : view.dom.contains(focused) || controls.tools.contains(focused) ? view.dom : null;
 
     useRevision(data);

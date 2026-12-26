@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'editor-toolbar.js', 'workbook-client.js', 'workbook-charts.js', 'editor-session.js',
@@ -20,15 +20,6 @@ const view = (revision = 1, value = 'Original') => ({
         tableInputs: [{ ...tableRange, startRow: 3 }],
     } }, { name: 'Another sheet', readOnly: false, cells: [], readOnlyRanges: [] }],
 });
-
-// Node retains test cleanup hooks. Keep the fixture out of the closure and
-// release the closed jsdom window before the next test creates another grid.
-function closeAfterTest(t, window) {
-    t.after(() => {
-        window.close();
-        window = null;
-    });
-}
 
 async function openWorkbook(t, initial, ...responses) {
     const url = '/api/workbooks/' + id;
@@ -64,6 +55,7 @@ async function openWorkbook(t, initial, ...responses) {
         this.dispatchEvent(new Event('close'));
     };
     const dialog = element('structure-dialog');
+    const inspector = element('worksheet-inspector');
     const requests = [];
     let peerVersion = initial.version;
     if (initial.presenceScope) Object.assign(window, { setTimeout, clearTimeout });
@@ -85,7 +77,7 @@ async function openWorkbook(t, initial, ...responses) {
         field.dispatchEvent(new Event('change', { bubbles: true }));
     };
     return {
-        window, element, document, dialog, grid, requests, change,
+        window, element, document, dialog, inspector, grid, requests, change,
         reportPeerVersion(version) { peerVersion = version; },
         pointer(target, type, x, y, options = {}) {
             target.dispatchEvent(new PointerEvent(type, {
@@ -111,8 +103,10 @@ async function openWorkbook(t, initial, ...responses) {
             const button = document.querySelector(`[data-structure-command="${kind}"]`);
             assert.ok(button, `Missing structure command button for ${kind}`);
             const panel = button.closest('.editor-tool-panel');
+            const opener = panel && document.querySelector(`button[data-tool-panel][aria-controls="${panel.id}"]`);
+            const tab = (opener ?? button).closest('.editor-tab-panel');
+            if (tab?.hidden) element(tab.getAttribute('aria-labelledby')).click();
             if (panel?.hidden) {
-                const opener = document.querySelector(`button[data-tool-panel][aria-controls="${panel.id}"]`);
                 assert.ok(opener, `Missing panel opener for #${panel.id}`);
                 assert.equal(opener.disabled, false, `Panel opener #${opener.id} is disabled`);
                 opener.click();
@@ -123,10 +117,11 @@ async function openWorkbook(t, initial, ...responses) {
         },
         open(kind) {
             this.clickCommand(kind);
-            assert.equal(dialog.open, true);
+            if (kind === 'addRule') assert.equal(inspector.hidden, false);
+            else assert.equal(dialog.open, true);
         },
         input(name, value) {
-            const field = dialog.querySelector(`fieldset:not([hidden]) [name="${name}"]:enabled`);
+            const field = (inspector.hidden ? dialog : inspector).querySelector(`fieldset:not([hidden]) [name="${name}"]:enabled`);
             assert.ok(field, name);
             if (field.type === 'checkbox') {
                 if (field.checked !== value) field.click();
@@ -140,7 +135,10 @@ async function openWorkbook(t, initial, ...responses) {
             input.value = value;
             input.dispatchEvent(new Event('input'));
         },
-        submit() { element('structure-form').requestSubmit(element('structure-apply')); },
+        submit() {
+            const prefix = inspector.hidden ? 'structure' : 'inspector';
+            element(prefix + '-form').requestSubmit(element(prefix + '-apply'));
+        },
     };
 }
 
@@ -197,6 +195,83 @@ for (const [command, dimensions, nextCell] of [
     });
 }
 
+test('View hides and restores headings and the formula bar without changing worksheet data', async t => {
+    const workbook = await openWorkbook(t, view());
+    const { document, element, grid, key, requests } = workbook;
+    workbook.select('D4');
+    const box = element('selection').style;
+    const origin = [parseFloat(box.left), parseFloat(box.top)];
+    element('editor-tab-view').click();
+    element('toggle-headings').click();
+    assert.ok(grid.classList.contains('no-headings'));
+    assert.equal(grid.querySelector('.axis-actions[tabindex="0"]'), null);
+    assert.deepEqual([parseFloat(box.left), parseFloat(box.top)], [origin[0] - 46, origin[1] - 28]);
+    element('zoom-in').click();
+    assert.equal(element('toggle-headings').checked, false);
+    assert.deepEqual([box.left, box.top], ['210px', '66px']);
+    element('toggle-headings').click();
+    assert.deepEqual([box.left, box.top], ['256px', '97px']);
+    assert.equal(grid.querySelectorAll('.axis-actions[tabindex="0"]').length, 2);
+    element('toggle-formula-bar').click();
+    assert.equal(element('formula-bar').hidden, true);
+    assert.equal(key('g', { ctrlKey: true }), true);
+    assert.equal(element('toggle-formula-bar').checked, true);
+    assert.equal(document.activeElement, element('address'));
+    assert.equal(element('address').value, 'D4');
+    assert.equal(element('formula-bar').hidden, false);
+    assert.equal(requests.length, 1);
+    assert.equal(element('save').disabled, true);
+});
+
+test('Fit measures used data or the selected range and leaves frozen cells visible', async t => {
+    const data = view();
+    data.sheets[0].cells.push({ ...cells('End')[0], address: 'L8' });
+    Object.assign(data.sheets[0].layout, { frozenColumns: 1, frozenRows: 1 });
+    const workbook = await openWorkbook(t, data);
+    const { element, grid } = workbook;
+    element('zoom-fit').click();
+    assert.equal(element('zoom').value, '89');
+    assert.equal(element('zoom-slider').value, '89');
+    workbook.select('C4:H7');
+    element('zoom-fit').click();
+    const fitted = element('zoom').value;
+    assert.ok(Number(fitted) > 150);
+    element('zoom-fit').click();
+    assert.equal(element('zoom').value, fitted);
+    const selection = element('selection').style;
+    assert.ok(parseFloat(selection.left) + parseFloat(selection.width) - grid.scrollLeft <= grid.clientWidth);
+    assert.ok(parseFloat(selection.top) + parseFloat(selection.height) - grid.scrollTop <= grid.clientHeight);
+    assert.equal(element('address').value, 'C4:H7');
+    assert.equal(grid.scrollLeft, parseFloat(element('cell-B1').style.width));
+    assert.equal(grid.scrollTop, 2 * parseFloat(element('cell-B1').style.height));
+    assert.ok(element('cell-A1').matches('.frozen-row > .frozen-column'));
+    assert.equal(workbook.requests.length, 1);
+});
+
+test('contextual tabs follow selection and Home can open the same table command as Insert', async t => {
+    const workbook = await openWorkbook(t, view());
+    const { document, element, dialog } = workbook;
+    const home = element('editor-tab-home');
+    const table = element('editor-tab-table');
+    assert.equal(table.hidden, true);
+    workbook.select('B3');
+    assert.equal(table.hidden, false);
+    table.click();
+    assert.equal(table.getAttribute('aria-selected'), 'true');
+    workbook.select('D1:E3');
+    assert.equal(table.hidden, true);
+    assert.equal(home.getAttribute('aria-selected'), 'true');
+    const create = document.querySelector('[data-command-ref="table-tools-button"]');
+    await setImmediate();
+    assert.equal(create.disabled, false);
+    create.click();
+    assert.equal(home.getAttribute('aria-selected'), 'true');
+    assert.equal(dialog.open, true);
+    assert.equal(element('structureTableRange').value, 'D1:E3');
+    element('structure-cancel').click();
+    assert.equal(workbook.requests.length, 1);
+});
+
 test('View saves a single freeze origin and restores panes through worksheet history', async t => {
     const pinned = { ...view(2), history: 'h2' };
     Object.assign(pinned.sheets[0].layout, { frozenRows: 2, frozenColumns: 1 });
@@ -206,11 +281,11 @@ test('View saves a single freeze origin and restores panes through worksheet his
     assert.equal(element('freeze-panes').disabled, true);
     assert.equal(element('unfreeze-panes').disabled, true);
     workbook.select('B3:C4');
-    element('view-tools-button').click();
+    element('editor-tab-view').click();
     assert.equal(element('view-tools').hidden, false);
     element('freeze-panes').click();
     await setImmediate();
-    assert.equal(element('view-tools').hidden, true);
+    assert.equal(element('view-tools').hidden, false);
     assert.deepEqual(requests[1].body, { version: 'v1', edit: { kind: 'freezePanes', sheet: sheetName, range: 'B3' } });
     assert.equal(element('unfreeze-panes').disabled, false);
     assert.ok(element('cell-A2').matches('.frozen-row > .frozen-column'));
@@ -235,7 +310,7 @@ test('View shortcuts apply the server response for each sheet and leave rejected
         settings(6, { showGridLines: true }),
         () => Response.json({ error: 'Open this protected worksheet view in Excel to edit it.' }, { status: 400 }));
     async function apply(id, kind, range) {
-        element('view-tools-button').click();
+        element('editor-tab-view').click();
         element(id).click();
         await setImmediate();
         assert.deepEqual(requests.at(-1).body.edit, { kind, range, sheet: sheetName });
@@ -248,10 +323,10 @@ test('View shortcuts apply the server response for each sheet and leave rejected
     await apply('unfreeze-panes', 'freezePanes', 'A1');
     assert.equal(element('sheet').classList.contains('has-panes'), false);
     await apply('toggle-gridlines', 'hideGridlines', 'A1');
-    assert.equal(element('toggle-gridlines').textContent, 'Show gridlines');
+    assert.equal(element('toggle-gridlines').checked, false);
     assert.ok(element('sheet').classList.contains('no-grid-lines'));
     await apply('toggle-gridlines', 'showGridlines', 'A1');
-    assert.equal(element('toggle-gridlines').textContent, 'Hide gridlines');
+    assert.equal(element('toggle-gridlines').checked, true);
     assert.equal(element('sheet').classList.contains('no-grid-lines'), false);
     await apply('freeze-first-row', 'freezePanes', 'A2');
     assert.match(element('notice-text').textContent, /protected worksheet view/);
@@ -343,6 +418,7 @@ for (const [command, options, expected, selection = 'B2:C4', prepareView] of [
         } });
         assert.equal(workbook.requests.length, 2);
         assert.equal(workbook.dialog.open, false);
+        assert.equal(workbook.inspector.hidden, true);
         assert.equal(workbook.element('undo').disabled, false);
         assert.equal(workbook.element('address').value, selection);
         assert.equal(workbook.element('cell-A1').textContent, 'Refreshed');
@@ -404,7 +480,7 @@ test('structure drafts warn on changed visible fields and clear on revert and ca
     change(element('structure-rule-type'), 'comparison');
     change(comparison, '');
     assert.equal(warnsBeforeUnload(workbook), false);
-    element('structure-cancel').click();
+    element('inspector-cancel').click();
 
     workbook.select('B2:C4');
     workbook.open('addChart');
@@ -945,7 +1021,10 @@ for (const [permission, modify] of [
         const workbook = await openWorkbook(t, initial);
         assert.equal(workbook.element('structure').disabled, true);
         assert.equal(workbook.element('print').disabled, false);
-        assert.equal(workbook.element('view-tools-button').disabled, true);
+        assert.equal(workbook.element('toggle-gridlines').disabled, true);
+        assert.equal(workbook.element('freeze-first-row').disabled, true);
+        assert.equal(workbook.element('toggle-headings').disabled, false);
+        assert.equal(workbook.element('toggle-formula-bar').disabled, false);
         assert.equal(workbook.element('table-tools-button').disabled, true);
         assert.equal(workbook.element('chart-tools-button').disabled, true);
         workbook.element('structure').click();
@@ -1521,19 +1600,18 @@ test('toolbar panels focus the first applicable action and return to their trigg
     Object.assign(initial.sheets[0].layout, { canEditDropdowns: true, canEditValidations: true });
     const workbook = await openWorkbook(t, initial);
     const { document, element, key } = workbook;
-    for (const [range, tool, first] of [
-        ['A1', 'table', 'createTable'], ['B2', 'table', 'renameTable'],
-        ['A1', 'chart', null], ['B2:C4', 'chart', 'addChart'],
-        ['D1', 'validation', 'setDropdown'], ['D2', 'rule', 'addRule'],
+    for (const [range, button, first] of [
+        ['A1', 'structure', '[data-structure-command="insertRow"]'],
+        ['D1', 'format-tools-button', '#number-code'],
+        ['D2', 'rule-tools-button', '[data-structure-command="addRule"]'],
     ]) {
         workbook.select(range);
-        const trigger = element(tool + '-tools-button');
-        const panel = element(tool + '-tools');
+        const trigger = element(button);
+        const panel = element(trigger.getAttribute('aria-controls'));
         trigger.focus();
         assert.equal(key('ArrowDown', {}, trigger), true);
         assert.equal(panel.hidden, false);
-        assert.equal(document.activeElement, first ? panel.querySelector(`[data-structure-command="${first}"]`) : panel);
-        if (!first) assert.match(panel.querySelector('.selection-hint').textContent, /header row/);
+        assert.equal(document.activeElement, panel.querySelector(first));
         assert.equal(key('Escape', {}, document.activeElement), true);
         assert.equal(panel.hidden, true);
         assert.equal(document.activeElement, trigger);
@@ -2603,7 +2681,7 @@ test('validation outside the grid leaves tools and table commands available', as
     const command = kind => document.querySelector('[data-structure-command="' + kind + '"]');
     assert.equal(element('input-navigation').hidden, true);
     assert.equal(element('cell-note').disabled, false);
-    assert.equal(element('view-tools-button').disabled, false);
+    assert.equal(element('toggle-gridlines').disabled, false);
     assert.equal(element('bold').disabled, false);
     assert.equal(workbookCommands(workbook).find('Duplicate worksheet').disabled, false);
     assert.equal(workbook.context(element('cell-A1')), true);
@@ -2734,13 +2812,13 @@ test('table actions are searchable and send one cell for a selected table range'
     workbook.select('C3');
     workbook.key('q', { altKey: true });
     assert.equal(document.activeElement, input);
-    assert.match(search('replace calculated column').textContent, /Replace calculated column with valuesTable tools/);
-    assert.match(search('banded rows').textContent, /Hide banded rowsTable tools/);
+    assert.match(search('replace calculated column').textContent, /Replace calculated column with valuesCalculated column/);
+    assert.match(search('banded rows').textContent, /Hide banded rowsTable style/);
     workbook.key('Escape', {}, input);
     workbook.select('B2:C4');
     workbook.key('q', { altKey: true });
     assert.match(search('replace calculated column').textContent, /Select one data cell/);
-    assert.match(search('rename table').textContent, /Rename tableTable tools/);
+    assert.match(search('rename table').textContent, /Rename tableProperties/);
     workbook.key('Enter', {}, input);
     assert.equal(document.activeElement, element('structureRenameTableName'));
     workbook.input('name', 'UpdatedTable');
@@ -2782,7 +2860,8 @@ test('banded rows toggle the saved style directly, including tables with validat
     workbook.select('C3');
     for (const kind of ['renameTable', 'resizeTable', 'clearTableColumnFormula'])
         assert.equal(command(kind).disabled, true, kind);
-    assert.equal(toggle.textContent, 'Hide banded rows');
+    assert.equal(toggle.getAttribute('aria-label'), 'Hide banded rows');
+    assert.equal(toggle.getAttribute('aria-pressed'), 'true');
     assert.equal(fill(), '#83CCEB');
     workbook.open('styleTable');
     assert.equal(element('structure-table-style').value, 'TableStyleMedium9');
@@ -2792,7 +2871,8 @@ test('banded rows toggle the saved style directly, including tables with validat
         assert.equal(dialog.open, false);
         await setImmediate();
         assert.deepEqual(requests.at(-1).body.edit, { kind: 'styleTable', sheet: sheetName, range: 'C3', bandedRows });
-        assert.equal(toggle.textContent, bandedRows ? 'Hide banded rows' : 'Show banded rows');
+        assert.equal(toggle.getAttribute('aria-label'), bandedRows ? 'Hide banded rows' : 'Show banded rows');
+        assert.equal(toggle.getAttribute('aria-pressed'), String(bandedRows));
         assert.equal(fill(), bandedRows ? '#83CCEB' : '#C0E6F5');
     }
     workbook.key('ContextMenu');
@@ -2836,16 +2916,18 @@ test('replace calculated column with values requires a projected data column and
 
 test('table header menu edits in place and undo restores the native column', async t => {
     const workbook = await openWorkbook(t, headerView(), headerView(2, 'Unit price'), headerView(3));
-    const tableButton = workbook.element('table-tools-button');
+    const tableButton = workbook.element('editor-tab-table');
+    const createTable = workbook.element('table-tools-button');
     const tableTools = workbook.element('table-tools');
     const enabledCommands = () => [...tableTools.querySelectorAll('button:not(:disabled)')]
         .map(button => button.dataset.structureCommand);
-    assert.equal(tableButton.hidden, false);
-    assert.equal(tableButton.disabled, false);
-    assert.deepEqual(enabledCommands(), ['createTable']);
+    assert.equal(tableButton.hidden, true);
+    assert.equal(createTable.disabled, false);
+    assert.deepEqual(enabledCommands(), []);
     assert.equal(tableTools.hidden, true);
     workbook.select('B3');
-    assert.equal(tableButton.disabled, false);
+    assert.equal(tableButton.hidden, false);
+    assert.equal(createTable.disabled, true);
     const tableCommands = ['renameTable', 'resizeTable', 'styleTable', 'toggleTableBandedRows'];
     assert.deepEqual(enabledCommands(), [...tableCommands, 'toggleTableTotals', 'setTableColumnFormula', 'deleteTable']);
     workbook.select('B2:C4');
@@ -2853,7 +2935,7 @@ test('table header menu edits in place and undo restores the native column', asy
     workbook.select('B2');
     assert.equal(workbook.element('value').readOnly, false);
     assert.equal(workbook.element('cell-B2').hasAttribute('aria-readonly'), false);
-    assert.deepEqual(enabledCommands(), [...tableCommands, 'renameTableHeader', 'toggleTableTotals', 'deleteTable']);
+    assert.deepEqual(enabledCommands(), ['renameTable', 'resizeTable', 'renameTableHeader', 'styleTable', 'toggleTableBandedRows', 'toggleTableTotals', 'deleteTable']);
     tableButton.click();
     assert.equal(tableTools.hidden, false);
     workbook.element('rename-table-header').click();
@@ -2998,11 +3080,11 @@ for (const duplicate of [false, true]) {
         select.click();
         assert.equal(select.getAttribute('aria-pressed'), 'true');
         const remove = workbook.document.querySelector('.chart-delete');
-        const chartButton = workbook.element('chart-tools-button');
+        const chartButton = workbook.element('editor-tab-chart');
         const chartTools = workbook.element('chart-tools');
         const deleteChart = chartTools.querySelector('[data-structure-command="deleteChart"]');
         assert.equal(chartButton.hidden, false);
-        assert.equal(chartButton.disabled, duplicate);
+        assert.equal(workbook.element('chart-tools-button').disabled, true);
         assert.equal(deleteChart.disabled, duplicate);
         assert.equal(remove.hidden, false);
         assert.equal(remove.disabled, duplicate);
@@ -3142,6 +3224,21 @@ function chartControls(workbook) {
     };
 }
 
+test('zoom keeps a minimum-height chart visible and selectable despite rounded row heights', async t => {
+    const data = chartView(1, { row: 2, column: 5 }, { row: 7, column: 8 });
+    const { document, element, window } = await openWorkbook(t, data);
+    document.querySelector('.chart-select').click();
+    const zoom = element('zoom-slider');
+    for (const percent of [110, 101, 72]) {
+        zoom.value = percent;
+        zoom.dispatchEvent(new window.Event('input'));
+        const chart = document.querySelector('.workbook-chart');
+        assert.ok(chart, `Chart disappeared at ${percent}%`);
+        assert.equal(chart.querySelector('.chart-select').getAttribute('aria-pressed'), 'true');
+        assert.equal(chart.querySelector('svg').getAttribute('viewBox'), '0 0 210 100');
+    }
+});
+
 test('moving a selected chart snaps through scroll and zoom and saves on release', async t => {
     const saved = chartView(2, { row: 4, column: 5 }, { row: 17, column: 11 });
     const workbook = await openWorkbook(t, chartView(), saved);
@@ -3203,8 +3300,8 @@ test('keyboard positioning checks both cell counts and pixels and uses the selec
     initial.sheets[0].layout.rowHeights = { 1: 100, 2: 100 };
     const workbook = await openWorkbook(t, initial, chartView(2));
     const { element, dialog, requests } = workbook;
-    assert.equal(element('chart-tools-button').disabled, false);
-    assert.equal(element('chart-tools').querySelector('[data-structure-command="addChart"]').disabled, true);
+    assert.equal(element('editor-tab-chart').hidden, true);
+    assert.equal(element('chart-tools-button').disabled, true);
     assert.equal(element('chart-tools').querySelector('[data-structure-command="positionChart"]').disabled, true);
     const { move, range } = chartControls(workbook);
     move.click(); // Keyboard activation dispatches a detail-zero click.

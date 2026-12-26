@@ -5,7 +5,7 @@ import { JSDOM } from 'jsdom';
 import { readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
-    'Workbook.html', 'editor-toolbar.js', 'workbook-client.js', 'workbook-charts.js',
+    'Workbook.html', 'editor-toolbar.js', 'editor-colors.js', 'workbook-client.js', 'workbook-charts.js',
     'editor-session.js', 'editor-menu.js', 'workbook.js',
 ].map(readAsset));
 const documentId = '19e24826-d120-4747-9e4b-c67676760c17';
@@ -60,7 +60,7 @@ async function openWorkbook(t, charts = [chart], saved = charts) {
     assert.equal(element('address').value, 'A1', element('notice-text').textContent);
     return {
         document, window, element, posts,
-        panel: element('structure-dialog'), apply: element('structure-apply'),
+        panel: element('worksheet-inspector'), apply: element('inspector-apply'),
         change(id, value) {
             const field = element(id);
             field.value = value;
@@ -74,16 +74,22 @@ test('F2 edits an untitled bar chart beside the plot, sending only changed field
     const { document, element, change, key, posts, panel, apply } = await openWorkbook(t, [chart],
         [{ ...chart, title: 'Stations', legend: false }]);
     const frame = document.querySelector('.workbook-chart');
-    frame.getBoundingClientRect = () => ({ top: 60, left: 80, bottom: 350, right: 520 });
     const select = frame.querySelector('.chart-select');
+    const launcher = document.querySelector('[data-structure-command="updateChart"]');
     select.focus();
     key(select, 'F2');
-    assert.ok(panel.open && panel.hasAttribute('data-editor-panel'));
-    assert.equal(panel.style.left, '525px');
+    assert.equal(panel.hidden, false);
+    assert.equal(launcher.getAttribute('aria-expanded'), 'true');
+    assert.equal(launcher.disabled, true);
+    assert.ok(panel.matches('aside'));
+    assert.equal(panel.parentElement, element('grid').parentElement);
+    assert.equal(element('structure-dialog').open, false);
     assert.equal(document.activeElement, element('chart-title'));
     assert.equal(element('chart-title').value, '');
     assert.equal(element('chart-legend').checked, true);
     assert.equal(element('chart-series-0-color').value, '#cc8811');
+    assert.equal(element('chart-series-0-color').getAttribute('aria-haspopup'), 'dialog');
+    assert.equal(element('chart-category-color'), null);
     assert.equal(element('chart-series-1-color').value, frame.querySelectorAll('svg rect')[1].getAttribute('fill'));
     assert.equal(element('chart-category-sheet').value, 'Stations');
     assert.equal(element('chart-category-range').value, 'A7:A8');
@@ -95,7 +101,7 @@ test('F2 edits an untitled bar chart beside the plot, sending only changed field
     change('chart-category-sheet', sheet);
     change('chart-series-1-range', 'E7:F8');
     apply.click();
-    assert.match(element('structure-message').textContent, /one row or column/);
+    assert.match(element('inspector-message').textContent, /one row or column/);
     assert.equal(posts.length, 0);
     change('chart-series-1-range', '$e$7:$e$8');
     change('chart-series-1-color', '#3a70db');
@@ -105,7 +111,8 @@ test('F2 edits an untitled bar chart beside the plot, sending only changed field
         id: chart.id, title: 'Stations', legend: false, categorySource: { sheet, range: 'A7:A8' },
         series: [{ index: 1, color: '#3A70DB', source: { sheet: 'Stations', range: 'E7:E8' } }],
     } } }]);
-    assert.equal(panel.open, false);
+    assert.equal(panel.hidden, true);
+    assert.equal(launcher.getAttribute('aria-expanded'), 'false');
     assert.equal(document.activeElement, document.querySelector('.chart-select'));
     assert.equal(element('address').value, 'A1');
 });
@@ -115,7 +122,8 @@ test('Chart tools clear one of two identical titles and preserve unsupported sou
     const { document, element, change, posts, apply } = await openWorkbook(t,
         [{ ...chart, title: 'Totals', id: 'first' }, second]);
     document.querySelectorAll('.chart-select')[1].click();
-    element('chart-tools-button').click();
+    assert.equal(element('editor-tab-chart').hidden, false);
+    element('editor-tab-chart').click();
     document.querySelector('[data-structure-command="updateChart"]').click();
     assert.equal(element('chart-title').value, 'Totals');
     assert.ok(element('chart-category-range').closest('[hidden]'));
@@ -127,23 +135,24 @@ test('Chart tools clear one of two identical titles and preserve unsupported sou
 });
 
 test('chart controls cancel edits and target untitled charts by ID when moving and deleting', async t => {
-    const { document, element, change, key, posts, panel, apply } = await openWorkbook(t);
+    const { document, element, change, key, posts, panel } = await openWorkbook(t);
     const select = document.querySelector('.chart-select');
     select.click();
     document.querySelector('.chart-edit').click();
     change('chart-title', 'Unsaved');
     key(element('chart-title'), 'Escape');
-    assert.equal(panel.open, false);
+    assert.equal(panel.hidden, true);
     assert.equal(document.activeElement, select);
     assert.equal(posts.length, 0);
     key(select, 'ContextMenu');
     const edit = [...document.querySelectorAll('[role="menuitem"]')].find(item => item.textContent === 'Edit chart');
     edit.click();
     assert.equal(element('chart-title').value, '');
-    element('structure-cancel').click();
+    element('inspector-cancel').click();
     document.querySelector('.chart-move').click();
+    assert.equal(element('structure-dialog').open, true);
     change('structure-chart-range', 'D5:H16');
-    apply.click();
+    element('structure-apply').click();
     await setImmediate();
     assert.deepEqual(posts[0].edit, { kind: 'positionChart', sheet, range: 'D5:H16', chart: { id: chart.id } });
     document.querySelector('.chart-delete').click();
@@ -158,7 +167,7 @@ test('missing or ambiguous chart IDs cannot open the edit panel', async t => {
     for (const select of document.querySelectorAll('.chart-select')) {
         select.click();
         key(select, 'F2');
-        assert.equal(panel.open, false);
+        assert.equal(panel.hidden, true);
         assert.equal(document.querySelector('[data-structure-command="updateChart"]').disabled, true);
     }
     assert.equal(element('chart-tools-button').disabled, true);
@@ -167,13 +176,13 @@ test('missing or ambiguous chart IDs cannot open the edit panel', async t => {
 });
 
 test('horizontal bars are available for insertion and render signed values in workbook previews', async t => {
-    const { window, document, element, change, key, apply, posts } = await openWorkbook(t, []);
+    const { window, document, element, change, key, posts } = await openWorkbook(t, []);
     change('address', 'A1:C3');
     key(element('address'), 'Enter');
+    element('editor-tab-insert').click();
     element('chart-tools-button').click();
-    document.querySelector('[data-structure-command="addChart"]').click();
     change('structure-chart-type', 'bar');
-    apply.click();
+    element('structure-apply').click();
     await setImmediate();
     assert.deepEqual(posts[0].edit, { kind: 'addChart', type: 'bar', sheet, range: 'A1:C3' });
 

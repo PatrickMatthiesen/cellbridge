@@ -88,6 +88,7 @@ public sealed class StandaloneEditorTests
         Assert.Equal("text/html", page.Content.Headers.ContentType?.MediaType);
         Assert.True(page.Headers.CacheControl is { Private: true, NoStore: true });
         var html = await page.Content.ReadAsStringAsync();
+        Assert.Contains($"data-editor-app=\"{sample.AssetName}\"", html);
         Assert.Contains($"data-api-url=\"{EditorRoot}/api/{route}/{id:D}\"", html);
         Assert.Contains("href=\"/portal/files\"", html);
         await AssertStatusAsync(owner, "/portal/files", HttpStatusCode.OK);
@@ -144,6 +145,12 @@ public sealed class StandaloneEditorTests
         Assert.Contains("href=\"/files?a=&quot;test&quot;&amp;b=2\"", html);
         Assert.DoesNotContain("signed-in", html);
         Assert.DoesNotContain("test-editor-account", html);
+
+        var key = Regex.Match(html, "data-editor-user=\"[a-f0-9]+\"").Value;
+        Assert.NotEmpty(key);
+        Assert.Contains(key, await owner.GetStringAsync($"{EditorRoot}/slides/{Guid.NewGuid():D}"));
+        using var other = CreateClient(app, "another-user");
+        Assert.DoesNotContain(key, await other.GetStringAsync(path));
     }
 
     [Fact]

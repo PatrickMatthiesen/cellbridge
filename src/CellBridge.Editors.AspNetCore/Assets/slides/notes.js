@@ -1,4 +1,4 @@
-import { byId, notesField, notesPane, notesToggle } from './dom.js';
+import { byId, notesField, notesPane, notesToggle, workspace } from './dom.js';
 import { session } from './session.js';
 import { model, notesDrafts, saveState } from './state.js';
 
@@ -9,7 +9,7 @@ export function createSpeakerNotes({ moveHistory, notifyChange }) {
         const slide = model.deck?.slides[model.index];
         const draft = notesDrafts.get(slide?.slideId);
         const notes = slide?.notes;
-        notesToggle.disabled = !slide;
+        notesToggle.disabled = !slide || workspace.inert;
         notesToggle.hidden = model.presenting;
         notesPane.hidden = !notesOpen || !slide || model.presenting;
         notesToggle.setAttribute('aria-expanded', String(!notesPane.hidden));

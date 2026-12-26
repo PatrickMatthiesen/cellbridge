@@ -107,6 +107,20 @@ test('keyboard preview retains unsaved edits, selection and scroll, and direct p
     assert.equal(get('undo').disabled, false);
 });
 
+test('Print selection starts the regular preview with just the highlighted range', async t => {
+    const { get, grid, press, input } = await open(t, [cell('A1', 'Outside'), cell('B2', 'Inside'), cell('B3', 'Also inside')]);
+    input('address', 'B2:B3');
+    press(get('address'), 'Enter');
+    get('print-selection').click();
+    assert.equal(get('print-scope').value, 'selection');
+    assert.equal(get('print-pages').textContent, 'InsideAlso inside');
+    get('print-back').click();
+    assert.equal(grid.ownerDocument.activeElement, grid);
+    assert.equal(get('address').value, 'B2:B3');
+    get('print').click();
+    assert.equal(get('print-pages').textContent, 'OutsideInsideAlso inside');
+});
+
 test('printing respects a personal filter and a disabled print command', async t => {
     const { get, press, input, grid } = await open(t, [cell('A1', 'City'), cell('A2', 'London'), cell('A3', 'Paris')]);
     get('address').focus();

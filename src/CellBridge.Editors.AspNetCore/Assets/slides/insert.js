@@ -3,7 +3,7 @@ import { layout, lineMarker, presetGeometry, svgElement } from './drawing.js';
 import { slidePoint } from './geometry.js';
 import { busy, canOpenSlidePanel } from './guards.js';
 import { bindChartInsertion } from './insert-chart.js';
-import { bindToolbarMenu, menuIcon } from './menus.js';
+import { bindToolbarMenu, menuIcon, ribbonAnchor } from './menus.js';
 import { validLineSize } from './shapes.js';
 import { drafts, interaction, model, saveState, selection } from './state.js';
 
@@ -120,7 +120,7 @@ export function bindInsertion({ dialogs, runEdit }) {
             if (event.key !== 'Escape') return;
             event.preventDefault();
             cancel();
-            shapeButton.focus({ preventScroll: true });
+            ribbonAnchor(shapeButton).focus({ preventScroll: true });
         }, { capture: true, signal });
 
         function cancel() {
@@ -152,8 +152,8 @@ export function bindInsertion({ dialogs, runEdit }) {
             preview.setAttribute('viewBox', `0 0 ${width} ${height}`);
             const geometry = presetGeometry({ drawing, ...bounds }, width, height);
             preview.replaceChildren(geometry);
-            if (type === 'lineDoubleArrow') lineMarker(preview, geometry, 'start', 'triangle', 'var(--accent)');
-            if (line && type !== 'line') lineMarker(preview, geometry, 'end', 'triangle', 'var(--accent)');
+            if (type === 'lineDoubleArrow') lineMarker(preview, geometry, 'start', 'triangle', 'var(--cb-accent)');
+            if (line && type !== 'line') lineMarker(preview, geometry, 'end', 'triangle', 'var(--cb-accent)');
         }
     }
 

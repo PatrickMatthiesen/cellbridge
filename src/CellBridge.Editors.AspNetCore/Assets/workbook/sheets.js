@@ -1,13 +1,13 @@
-import { canManageSheet, isContextMenuKey, selectionTarget, worksheetDialogOpen } from './actions.js';
+import { canManageSheet, isContextMenuKey, selectionTarget, sheetNavigationReason } from './actions.js';
 import { gridRange, parseAddress } from './addresses.js';
 import { selectChart } from './charts.js';
 import { updateControls, updateSheetActions, updateValueBar } from './controls.js';
 import { setNotice } from './draft.js';
 import {
-    addSheetButton, autoSumButton, editor, element, extendButton, extendViewButton, fillDown, fillRight,
+    addSheetButton, autoSumButton, editor, element, extendButton, fillDown, fillRight,
     findBar, findButton, functionButton, functionPanel, grid, nameBox, namesButton, placeholder,
     sheetMenuButton, sheetNameApply, sheetNameCancel, sheetNameForm, sheetNameInput, sheetNameMessage,
-    sheetPicker, sortAscending, sortDescending, tabs, toolbar, valueBar, viewToolsButton
+    sheetPicker, showFormulaBar, sortAscending, sortDescending, tabs, toolbar, valueBar
 } from './elements.js';
 import { readOnlySheet } from './entries.js';
 import { indexMatches } from './find-index.js';
@@ -29,6 +29,11 @@ const worksheetHelp = element('worksheet-help');
 
 const workbookToolHelp = element('workbook-tool-help');
 
+function updateTabEdges() {
+    tabs.toggleAttribute('data-clipped-start', tabs.scrollLeft > 1);
+    tabs.toggleAttribute('data-clipped-end', tabs.scrollLeft + tabs.clientWidth < tabs.scrollWidth - 1);
+}
+
 function revealCurrentTab() {
     const currentTab = tabs.querySelector('[aria-pressed="true"]');
     if (!currentTab) return;
@@ -36,6 +41,7 @@ function revealCurrentTab() {
     const tab = currentTab.getBoundingClientRect();
     if (tab.left < strip.left) tabs.scrollLeft += tab.left - strip.left;
     else if (tab.right > strip.right) tabs.scrollLeft += tab.right - strip.right;
+    updateTabEdges();
 }
 
 export function tabFor(name) {
@@ -183,7 +189,8 @@ export function refreshSheet() {
     valueBar.disabled = nameBox.disabled = extendButton.disabled = element('expand-formula').disabled = !model.sheet;
     if (!model.sheet) {
         fillRight.disabled = fillDown.disabled = autoSumButton.disabled = sortAscending.disabled = sortDescending.disabled = true;
-        nameBox.value = valueBar.value = element('summary').textContent = element('cell-state').textContent = '';
+        nameBox.value = valueBar.value = element('cell-state').textContent = '';
+        element('summary').textContent = element('summary').title = '';
         findBar.hidden = true;
         findButton.setAttribute('aria-expanded', 'false');
     }
@@ -205,7 +212,7 @@ export function refreshSheet() {
 }
 
 export function switchSheet(name, canPick = false) {
-    if (authoring.applying || worksheetDialogOpen()) return false;
+    if (sheetNavigationReason()) return false;
     if (model.sheet?.name === name) return true;
     if (!model.workbook.sheets.some(worksheet => worksheet.name === name)) return false;
     if (canPick && formulaOperand()) {
@@ -255,6 +262,7 @@ function switchReferenceSheet(name) {
     } else {
         switchToSheet(name);
     }
+    showFormulaBar();
     valueBar.focus({ preventScroll: true });
     valueBar.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
     updateFormulaHelp();
@@ -281,7 +289,7 @@ const invalidRange = 'Enter a defined name or a cell or range within ' + gridRan
 
 export function inWorksheetTools(target) {
     return toolbar.contains(target) || worksheetHelp.contains(target) || functionButton.contains(target) ||
-        functionPanel.contains(target) || target?.closest('.editor-command-trigger, .editor-presence');
+        functionPanel.contains(target) || target?.closest('.editor-command-trigger, .editor-presence, .editor-history, #cell-note');
 }
 
 export function bindSheets(handlers) {
@@ -339,11 +347,11 @@ export function bindSheets(handlers) {
             if (inputState.edit && next !== inputState.edit.input && !isFormulaSheetControl(next) && !inWorksheetTools(next)) finishEdit();
         });
     }
+    tabs.addEventListener('scroll', updateTabEdges, { passive: true });
     new ResizeObserver(revealCurrentTab).observe(tabs);
 
-    for (const button of [extendButton, extendViewButton]) button.addEventListener('click', () => {
-        if (button.disabled || !finishEdit()) return;
-        viewToolsButton.setAttribute('aria-expanded', 'false');
+    extendButton.addEventListener('click', () => {
+        if (extendButton.disabled || !finishEdit()) return;
         setExtending(!cursor.extending);
         grid.focus({ preventScroll: true });
     });

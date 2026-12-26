@@ -61,7 +61,7 @@ async function openWorkbook(t, initial, ...responses) {
             key('Enter', {}, box);
         },
         openDropdown() {
-            element('validation-tools-button').click();
+            element('editor-tab-data').click();
             element('dropdown').click();
             assert.ok(dialog.open);
         },
@@ -256,20 +256,32 @@ test('worksheet names navigate independently in the name box, list and command s
     assert.equal(workbook.requests.length, 1);
 });
 
-test('validation only offers workbook names and names from the sheet being validated', async t => {
+test('validation limits names and pauses sheet navigation in search and the footer', async t => {
     const workbook = await openWorkbook(t, scopedView(1, { LocalSales: 'D1:D3' }, { LocalRates: 'F1:F2' }));
     const { element } = workbook;
     function sources() {
-        element('validation-tools-button').click();
+        element('editor-tab-data').click();
         element('data-validation').click();
         workbook.input(element('validation-type'), 'list');
+        assert.ok(element('sheet-picker').disabled);
+        assert.ok([...element('sheets').children].every(tab => tab.disabled));
+        assert.match(element('sheet-picker').title, /Finish editing in the side pane/);
         const options = [...element('validation-source').options].map(option => option.value);
-        element('structure-cancel').click();
+        const search = workbook.document.querySelector('.editor-command-input');
+        workbook.key('q', { altKey: true }, element('validation-type'));
+        workbook.input(search, options.includes('LocalSales') ? 'LocalRates' : 'LocalSales');
+        const other = element('editor-command-results').querySelector('[role="option"]');
+        assert.equal(other.getAttribute('aria-disabled'), 'true');
+        assert.match(other.textContent, /Finish editing in the side pane/);
+        workbook.key('Escape', {}, search);
+        element('inspector-cancel').click();
         return options;
     }
     assert.deepEqual(sources(), ['', 'Regions', 'LocalSales']);
     await Promise.resolve();
-    assert.equal(element('validation-tools').hidden, true);
+    assert.equal(element('worksheet-inspector').hidden, true);
+    assert.equal(element('sheet-picker').disabled, false);
+    assert.ok([...element('sheets').children].every(tab => !tab.disabled));
     workbook.select('Regional_Sales');
     assert.deepEqual(sources(), ['', 'Regions', 'LocalRates']);
 });

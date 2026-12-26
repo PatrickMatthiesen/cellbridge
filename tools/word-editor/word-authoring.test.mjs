@@ -5,7 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { closeAfterTest, readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const markup = (await readFile(new URL('Word.html', assets), 'utf8'))
@@ -13,6 +13,7 @@ const markup = (await readFile(new URL('Word.html', assets), 'utf8'))
     .replaceAll('{{libraryUrl}}', '/library');
 const sessionScript = await readAsset('editor-session.js');
 const menuScript = await readFile(new URL('editor-menu.js', assets), 'utf8');
+const toolbarScript = await readFile(new URL('editor-toolbar.js', assets), 'utf8');
 const { outputFiles: [script] } = await build({
     entryPoints: [fileURLToPath(new URL('word.js', assets))],
     bundle: true,
@@ -42,11 +43,11 @@ const originalPicture = {
 };
 
 async function openWord(t, {
-    canEdit = true, canWrite, canEditStructure = true, initialTable = table, initialPicture, decodeImage, respond, viewport, content,
+    loadToolbar = false, canEdit = true, canWrite, canEditStructure = true, initialTable = table, initialPicture, decodeImage, respond, viewport, content,
     canEditPageSetup = true, page = { width: 600, height: 800, top: 50, right: 50, bottom: 50, left: 50 },
 } = {}) {
     const { window } = new JSDOM(markup, { url: 'https://cellbridge.test/edit', runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const byId = id => document.getElementById(id);
     const requests = [];
@@ -88,6 +89,7 @@ async function openWord(t, {
     };
     window.eval(sessionScript);
     window.eval(menuScript);
+    if (loadToolbar) window.eval(toolbarScript);
     window.eval(script.text);
     await setImmediate();
     const editor = document.querySelector('.ProseMirror');
@@ -164,37 +166,60 @@ function wordCommands({ window, document }) {
 }
 
 test('Word commands target the focused table cell or picture and respect unavailable actions', async t => {
-    const word = await openWord(t, { initialPicture: originalPicture });
-    const { editor, byId, document, requests } = word;
+    const word = await openWord(t, { loadToolbar: true, initialPicture: originalPicture });
+    const { editor, byId, document, requests, window } = word;
+    const { commands } = window.CellBridgeRibbon;
+    const tableTab = byId('editor-tab-table');
+    const pictureTab = byId('editor-tab-picture');
+    assert.equal(tableTab.hidden, true);
+    assert.equal(pictureTab.hidden, true);
     assert.match(wordCommands(word).reason(byId('word-table-layout')), /table cell/);
     editor.querySelector('[data-table-paragraph="2"]').focus();
-    const { items, suggested } = wordCommands(word);
-    const split = items.find(item => item.label === 'Split merged cell');
-    assert.equal(split.disabled, true);
-    assert.match(split.reason, /merged cell/);
-    assert.equal(items.some(item => item.label === 'Table layout'), false);
-    const row = items.find(item => item.label === 'Insert row below');
+    assert.equal(tableTab.hidden, false);
+    const { items, suggested, reason } = wordCommands(word);
+    const split = commands.get('word-table-split');
+    assert.equal(split.isDisabled(), true);
+    assert.match(reason(split.node), /merged cell/);
+    assert.ok(!items.some(item => commands.get(item.id)), 'The palette must not duplicate native commands');
+    const row = commands.get('word-table-rowAfter');
     assert.ok(suggested.includes(row.id));
     assert.equal(row.submenu, false);
-    row.run();
+    tableTab.click();
+    assert.equal(row.node.closest('[hidden]'), null);
+    row.node.click();
     assert.equal(byId('object-dialog').open, false);
     await setImmediate();
     assert.deepEqual(requests[0].tableEdit, { kind: 'insertRow', row: 2, column: 2, source: 1 });
-    editor.querySelector('img[data-object-edit="picture"]').focus();
-    const picture = wordCommands(word);
-    assert.equal(picture.items.some(item => item.label === 'Insert row below'), false);
-    picture.items.find(item => item.label === 'Replace picture').run();
+    const picture = editor.querySelector('img[data-object-edit="picture"]');
+    picture.click();
+    assert.equal(byId('object-dialog').open, true);
+    byId('object-cancel').click();
+    assert.equal(document.activeElement, picture);
+    assert.equal(pictureTab.hidden, false);
+    assert.equal(tableTab.hidden, true);
+    assert.equal(row.isDisabled(), true);
+    pictureTab.click();
+    assert.ok(picture.hasAttribute('data-picture-selected'));
+    assert.equal(byId('word-picture-name').disabled, true);
+    assert.equal(byId('word-remove-picture').disabled, true);
+    byId('word-picture-alt-command').click();
+    assert.equal(document.activeElement, byId('object-alt'));
+    byId('object-cancel').click();
+    byId('word-replace-picture').click();
     assert.equal(document.activeElement, byId('word-picture-file'));
     assert.equal(byId('object-alt').value, originalPicture.alt);
     assert.equal(requests.length, 1);
+    byId('object-cancel').click();
+    editor.focus();
+    assert.equal(picture.hasAttribute('data-picture-selected'), false);
+    assert.equal(pictureTab.hidden, true);
 });
 
 test('Word commands open only supported page stories and preserve the other page settings', async t => {
     const page = { width: 600, height: 800, top: 50, right: 50, bottom: 50, left: 50, headerText: '' };
     const word = await openWord(t, { page });
-    const { items } = wordCommands(word);
-    assert.equal(items.find(item => item.label === 'Edit footer').disabled, true);
-    items.find(item => item.label === 'Edit header').run();
+    assert.equal(word.byId('word-edit-footer').disabled, true);
+    word.click('word-edit-header');
     assert.equal(word.document.activeElement, word.byId('word-page-header'));
     word.input('word-page-header', 'Quarterly update');
     await word.submit();
@@ -205,13 +230,15 @@ test('Word commands leave a pending cell draft in place', async t => {
     const word = await openWord(t);
     const { editor, byId, requests } = word;
     editor.querySelector('[data-table-paragraph="1"]').focus();
-    const insert = wordCommands(word).items.find(item => item.label === 'Insert column right');
+    const insert = byId('word-table-columnAfter');
+    assert.equal(insert.disabled, false);
     editor.querySelector('[data-table-paragraph="1"]').click();
     word.input('word-cell-text', 'Unsaved cell text');
     const { items, reason } = wordCommands(word);
     assert.match(reason(byId('word-link')), /Finish the current edit/);
     assert.ok(!items.some(item => item.navigate || item.id === insert.id));
-    insert.run();
+    assert.equal(insert.disabled, true);
+    insert.click();
     assert.equal(byId('object-dialog').open, false);
     assert.equal(byId('word-cell-text').value, 'Unsaved cell text');
     assert.deepEqual(requests, []);
@@ -695,7 +722,7 @@ test('Page setup opens above the page controls and preserves custom dimensions a
         pageSetup: { ...page, width: page.height, height: page.width } }]);
     assert.equal(document.documentElement.style.getPropertyValue('--page-width'), '612.15pt');
     assert.equal(dialog.open, false);
-    assert.equal(document.activeElement, button);
+    assert.equal(document.activeElement, editor);
     word.click('word-insert-table');
     assert.equal(byId('word-page-fields').hidden, true);
     assert.equal(button.disabled, true);
@@ -762,7 +789,7 @@ test('Page setup edits a numbered footer label, distances and first page with un
             page: body.restore ? page : { ...page, ...body.pageSetup } } };
     } });
     const { document, byId, requests } = word;
-    wordCommands(word).items.find(item => item.label === 'Footer page numbers').run();
+    word.click('word-edit-footerPageNumbering');
     assert.equal(document.activeElement, byId('word-page-footer-numbering'));
     assert.equal(document.activeElement.value, 'page');
     assert.equal(byId('word-page-footer').value, 'Depot');
@@ -853,7 +880,7 @@ test('An empty first footer supports cancellation, validation and saving without
     const word = await openWord(t, { page: { ...storyDimensions, differentFirstPage: true, footerDistance: 36,
         firstFooter: [], firstFooterText: '', footerPageNumbering: null, footerText: null } });
     const { document, byId } = word;
-    assert.equal(wordCommands(word).items.find(item => item.label === 'Footer page numbers').disabled, true);
+    assert.equal(byId('word-edit-footerPageNumbering').disabled, true);
     const first = editPageStory(word, 'footer');
     assert.equal(first.value, '');
     word.input(first.id, 'Draft');
@@ -1457,9 +1484,9 @@ test('Table row controls enforce leading headers and save both states from the k
     } });
     const { editor, window, document, byId, requests } = word;
     word.selectCell(1, 0).focus();
-    const header = wordCommands(word).items.find(item => item.id === 'word-table-rowHeader');
+    const header = byId('word-table-rowHeader');
     assert.equal(header.disabled, true);
-    assert.match(header.reason, /preceding/);
+    assert.match(wordCommands(word).reason(header), /preceding/);
     const text = editor.querySelector('[data-table-paragraph="1"]');
     text.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true }));
     menuItem(word, 'Table layout').click();
@@ -1475,9 +1502,9 @@ test('Table row controls enforce leading headers and save both states from the k
     assert.equal(editor.querySelector('[data-word-cant-split]'), null);
     for (const row of [0, 1]) {
         word.selectCell(row, 0).focus();
-        const command = wordCommands(word).items.find(item => item.id === 'word-table-rowHeader');
+        const command = byId('word-table-rowHeader');
         assert.equal(command.disabled, false);
-        command.run();
+        command.click();
         word.click('word-table-row-setting');
         await word.submit();
         assert.deepEqual(requests.at(-1).tableEdit, { source: 1, row, column: 0, kind: 'rowHeader', enabled: true });
@@ -1526,7 +1553,7 @@ test('Cell margins and alignment use physical cell values and logical coordinate
         ['cellVerticalAlign', 'word-table-cell-align', 'bottom', 'middle'],
         ['tableAlign', 'word-table-align', 'center', 'right'],
     ]) {
-        wordCommands(word).items.find(item => item.id === 'word-table-' + kind).run();
+        word.click('word-table-' + kind);
         assert.equal(document.activeElement, byId(field));
         assert.equal(document.activeElement.value, before);
         assert.equal(byId('object-apply').disabled, true);
@@ -1844,7 +1871,7 @@ test('a narrowing cell stays inline and keeps its draft and actions accessible',
     assert.equal(byId('object-dialog').open, true);
     assert.equal(byId('word-table-context').textContent, 'Row 1, column 3');
     word.click('object-cancel');
-    assert.equal(document.activeElement, toolbarLayout);
+    assert.equal(document.activeElement, cell);
     assert.equal(requests.length, 0);
 
     target.click();
@@ -2061,11 +2088,12 @@ test('Insert picture opens the file chooser directly, cancels cleanly and insert
     let opened = 0;
     const file = byId('word-picture-file');
     file.addEventListener('click', () => opened++);
-    word.selectCell(1, 2);
+    const selected = word.selectCell(1, 2);
     word.click('word-insert-picture');
     assert.equal(opened, 1);
     assert.equal(byId('object-dialog').open, false);
     file.dispatchEvent(new window.Event('cancel', { bubbles: true }));
+    assert.equal(document.activeElement, selected);
     assert.equal(byId('word-insert-picture').disabled, false);
     assert.equal(word.requests.length, 0);
     word.click('word-insert-picture');

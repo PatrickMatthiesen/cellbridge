@@ -104,7 +104,7 @@
                 button.setAttribute('aria-pressed', String(current === color));
                 button.style.backgroundColor = color;
                 const [r, g, b] = color.slice(1).match(/../g).map(value => parseInt(value, 16));
-                button.style.color = r * 299 + g * 587 + b * 114 > 128000 ? 'black' : 'white';
+                button.style.color = r * 299 + g * 587 + b * 114 > 128000 ? 'var(--cb-ink)' : 'var(--cb-paper)';
                 button.tabIndex = -1;
                 grid.append(button);
                 swatches.push(button);
@@ -182,7 +182,7 @@
         };
         return { first, hex, use };
     }
-    window.CellBridgeColors = { render };
+    window.CellBridgeColors = { render, bind };
 
     function position(event) {
         if (!active || event?.composedPath().includes(palette)) return;
@@ -223,7 +223,7 @@
         input.setAttribute('aria-controls', palette.id);
         input.setAttribute('aria-expanded', 'true');
         // Keep focus and pointer events inside the owning panel, outside its form.
-        input.closest('dialog, .editor-tool-panel, .editor-toolbar').append(palette);
+        input.closest('dialog, aside, .editor-tool-panel, .editor-toolbar').append(palette);
         palette.showPopover?.();
         position();
         palette.scrollTop = 0;
@@ -263,7 +263,7 @@
         }
     });
 
-    for (const input of document.querySelectorAll(':is(.color-picker, dialog, .editor-tool-panel) input[type="color"]')) {
+    function bind(input) {
         input.setAttribute('aria-haspopup', 'dialog');
         input.setAttribute('aria-expanded', 'false');
         input.addEventListener('mousedown', event => {
@@ -280,4 +280,6 @@
             if (!event.repeat) open(input);
         });
     }
+
+    document.querySelectorAll(':is(.color-picker, dialog, aside, .editor-tool-panel) input[type="color"]').forEach(bind);
 })();

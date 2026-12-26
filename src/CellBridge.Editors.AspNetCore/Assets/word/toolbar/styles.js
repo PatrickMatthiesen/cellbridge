@@ -58,7 +58,6 @@ export function openStyleEditor(definition) {
     updateStyleFields();
     updateReviewControls();
     updateObjectControls();
-    editStyle.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     openObjectPanel(editStyle);
     styleInputs.font.focus();
     styleInputs.font.select();

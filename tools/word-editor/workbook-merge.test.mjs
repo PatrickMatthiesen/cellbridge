@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'workbook-client.js', 'editor-session.js', 'workbook.js',
@@ -337,7 +337,7 @@ async function openWorkbookWithResponder(t, initial, respond, { initialStatus = 
         .replaceAll('{{apiUrl}}', '/api/workbooks/' + id), {
         url: 'https://cellbridge.test/workbook/' + id, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');

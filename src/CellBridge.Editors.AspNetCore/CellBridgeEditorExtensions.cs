@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
+using CellBridge.AspNetCore;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -115,8 +116,13 @@ public static class CellBridgeEditorExtensions
             if (returnUrls.Count == 1 && returnUrls[0] is { } returnUrl && IsSafeLocalUrl(returnUrl))
                 libraryUrl = returnUrl;
 
+            // Share appearance preferences across editors without putting the account name in the page or storage keys.
+            var subject = CellBridgeActor.FromPrincipal(context.User)?.Identity.Subject;
+            var editorUser = subject is null ? "" :
+                Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{routeBase}\0{subject}")));
             var encoder = HtmlEncoder.Default;
             var html = template.Replace("{{documentId}}", encoder.Encode(id.ToString("D")), StringComparison.Ordinal)
+                .Replace("{{editorUser}}", editorUser, StringComparison.Ordinal)
                 .Replace("{{assets}}", encoder.Encode(assetUrl), StringComparison.Ordinal)
                 .Replace("{{apiUrl}}", encoder.Encode(apiUrl), StringComparison.Ordinal)
                 .Replace("{{libraryUrl}}", encoder.Encode(libraryUrl), StringComparison.Ordinal);

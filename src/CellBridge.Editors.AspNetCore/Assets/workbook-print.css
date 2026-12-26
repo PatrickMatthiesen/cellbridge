@@ -1,7 +1,7 @@
 #print-preview {
     --paper-width: 210mm;
     --paper-height: 297mm;
-    background: var(--hover);
+    background: var(--cb-bg-canvas);
 }
 #print-preview.print-landscape { --paper-width: 297mm; --paper-height: 210mm; }
 .print-page {
@@ -9,7 +9,9 @@
     overflow: hidden;
     width: var(--paper-width);
     height: var(--paper-height);
-    background: white;
+    background: var(--cb-paper);
+    color: var(--cb-ink);
+    color-scheme: light;
 }
 .print-content {
     position: absolute;
@@ -32,8 +34,8 @@
         overflow: auto;
         max-height: 50dvh;
         flex: none;
-        background: white;
-        border-bottom: 1px solid var(--line);
+        background: var(--cb-bg-surface);
+        border-bottom: 1px solid var(--cb-border-subtle);
     }
     .print-heading, .print-settings {
         display: flex;
@@ -45,18 +47,18 @@
         position: sticky;
         top: 0;
         z-index: 1;
-        border-bottom: 1px solid var(--line);
-        background: white;
+        border-bottom: 1px solid var(--cb-border-subtle);
+        background: var(--cb-bg-surface);
     }
     .print-heading h2 { margin: 0; font-size: 16px; }
     #print-confirm {
         margin-left: auto;
         padding-inline: 20px;
-        background: var(--green);
-        color: white;
+        background: var(--cb-accent);
+        color: var(--cb-text-inverse);
         font-weight: 600;
     }
-    #print-confirm:enabled:hover { background: #075d38; }
+    #print-confirm:enabled:hover { background: var(--cb-accent-hover); }
     .print-settings { flex-wrap: wrap; }
     .print-settings label {
         display: flex;
@@ -65,19 +67,19 @@
         gap: 6px;
         min-width: 0;
     }
-    .print-settings select { border-color: var(--line); padding-inline: 6px; max-width: 100%; }
-    #print-status { margin-left: auto; color: var(--muted); overflow-wrap: anywhere; }
+    .print-settings select { border-color: var(--cb-border-subtle); padding-inline: 6px; max-width: 100%; }
+    #print-status { margin-left: auto; color: var(--cb-text-muted); overflow-wrap: anywhere; }
     #print-pages {
         overflow: auto;
         flex: 1;
         padding: 16px;
         overscroll-behavior: contain;
     }
-    #print-pages:focus-visible { outline: 2px solid var(--green); outline-offset: -2px; }
+    #print-pages:focus-visible { outline: 2px solid var(--cb-accent); outline-offset: -2px; }
     .print-page {
         margin: 0 auto 16px;
         zoom: var(--preview-scale, 1);
-        box-shadow: 0 1px 5px #1d273630;
+        box-shadow: var(--cb-shadow-paper);
     }
 }
 @media screen and (max-width: 740px) {
@@ -89,7 +91,7 @@
 @media print {
     @page { size: A4 portrait; margin: 0; }
     @page worksheet-landscape { size: A4 landscape; margin: 0; }
-    html body, #print-preview { height: auto; display: block; overflow: visible; background: white; }
+    html body, #print-preview { height: auto; display: block; overflow: visible; background: var(--cb-paper); }
     body > :not(#print-preview), .print-toolbar { display: none !important; }
     body:has(> #print-preview.print-landscape) { page: worksheet-landscape; }
     .print-page {

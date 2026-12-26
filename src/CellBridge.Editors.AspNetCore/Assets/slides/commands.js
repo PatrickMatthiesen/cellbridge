@@ -1,23 +1,23 @@
 import {
     addTextButton, alignObjects, byId, canvas, changeLayoutButton, duplicateObjectButton,
-    duplicateSlideButton, fields, findButton, formatReason, formatTools, layoutButton, lineStyleButton,
+    duplicateSlideButton, fields, findButton, formatReason, isFormatControl, layoutButton, lineStyleButton,
     linkButton, newSlideButton, notesField, notesToggle, objectActions, objects, presentButton, rail,
-    tableEditCell, tableHeight, tableTools, tableToolsButton, tableWidth, textTools, textToolsButton,
+    tableEditCell, tableHeight, tableTools, tableToolsButton, tableWidth, textTools, textToolsButton, workspace,
 } from './dom.js';
 import { canRenameSection, mayAuthor, slideActionAvailable } from './guards.js';
 import { lineTypes } from './insert.js';
 import { commandModifier } from './menus.js';
 import { session } from './session.js';
 import {
-    canAddShapeText, canChangeTableLayout, canCopyObject, canDeleteObject, canEditGradient, canEditObjectBounds,
-    canEditPicture, canStyleOutline, canTransform,
+    canAddShapeText, canChangeTableLayout, canCopyObject, canDeleteObject, canEditGradient,
+    canEditPicture, canStyleOutline,
 } from './shapes.js';
 import { slideLayouts } from './slide-commands.js';
-import { interaction, model, saveState, selection } from './state.js';
+import { drafts, interaction, model, saveState, selection } from './state.js';
 import { paletteActions } from './themes.js';
 
 export function bindCommands({
-    dialogs, gestures, objectClipboard, objectCommands, pictures, runEdit, selectSlide, shapePaint, slideMenu,
+    objectClipboard, objectCommands, pictures, runEdit, selectSlide, shapePaint, slideMenu,
     thumbnailRail,
 }) {
     function slideCommandReason(node) {
@@ -25,6 +25,11 @@ export function bindCommands({
         if (!model.deck) return 'Load a presentation first.';
         if (node === byId('save') && session.saveBlock) return session.saveBlock;
         if (saveState.authoring) return 'Wait for the save to finish.';
+        if (workspace.inert && [findButton, notesToggle, byId('thumbnails-toggle')].includes(node))
+            return 'Close the chart pane first.';
+        if (drafts.chart) return 'Apply or cancel the chart edit first.';
+        if (['cut', 'copy', 'paste', 'chart-format', 'object-bounds', 'rotate-object', 'delete-chart'].includes(node.id))
+            return node.title;
         if (!model.deck.slides.length && ![newSlideButton, layoutButton].includes(node)) return 'Add a slide first.';
         if (!model.canEdit) return 'This presentation is read-only.';
         if (!mayAuthor()) return 'Editing is temporarily unavailable.';
@@ -42,7 +47,7 @@ export function bindCommands({
         }
         if (selection.cell && node.dataset.list) return 'Lists are unavailable in table cells.';
         if (node === textToolsButton || textTools.contains(node)) return 'Select editable text or a shape with text.';
-        if (formatTools.contains(node)) return formatReason.textContent;
+        if (isFormatControl(node)) return formatReason.textContent;
         if (node === objectActions || node === alignObjects || node === duplicateObjectButton) return node.title;
         if (node.dataset.slidePaint) return 'Select an editable shape.';
     }
@@ -83,21 +88,13 @@ export function bindCommands({
         const field = fields.get(selection.paragraph) ?? box.querySelector('textarea:not([readonly])');
         if (field && !canAddShapeText(shape)) items.push({ id: 'edit-object-text', label: 'Edit object text', aliases: 'shape text box',
             icon: 'edit', run: onObject(() => field.focus({ preventScroll: true })) });
-        if (shape.chart) items.push({ id: 'chart-data', label: 'Chart data', aliases: 'edit graph values labels series names categories',
-            icon: 'table', submenu: true, run: onObject(() => box.querySelector('.slide-chart-data').click()) });
-        if (canEditObjectBounds(shape)) items.push({
-            ...objectCommands.boundsMenuItem(onObject(() => dialogs.openObjectBoundsEditor(shape))),
-            id: 'object-bounds', aliases: 'resize move object shape width height coordinates', submenu: true,
-        });
-        if (canTransform(shape, 'rotate')) items.push({ id: 'rotate-object', label: 'Rotate object 90° clockwise',
-            aliases: 'turn shape right', icon: 'shape', run: onObject(() => gestures.turnObject(shape, 90)) });
         if (canCopyObject(shape)) {
             const reason = objectClipboard.copyObjectReason(shape);
             items.push({ id: 'copy-object', label: 'Copy object', aliases: 'copy shape to another slide',
                 icon: 'copy', shortcut: commandModifier + 'c', disabled: Boolean(reason), reason,
                 run: onObject(() => objectClipboard.copyObjectToClipboard(shape)) });
         }
-        if (canDeleteObject()) {
+        if (canDeleteObject() && !shape.chart) {
             for (const item of objectCommands.arrangeMenuItems(onObject(objectCommands.objectAction))) {
                 items.push({ ...item, aliases: item.destructive ? 'remove shape' : 'arrange object layer order' });
             }

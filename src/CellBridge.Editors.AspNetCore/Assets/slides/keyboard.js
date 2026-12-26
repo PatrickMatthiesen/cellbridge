@@ -98,7 +98,7 @@ export function bindKeyboard({
     document.addEventListener('keydown', event => {
         const { target } = event;
         if (!model.deck || saveState.authoring || event.isComposing || event.altKey || event.defaultPrevented ||
-            target.closest?.('dialog') || window.CellBridgeMenu?.isOpen) return;
+            target.closest?.('dialog, #chart-pane') || window.CellBridgeMenu?.isOpen) return;
         const key = event.key.toLowerCase();
         if (key === 'escape' && document.querySelector('.slide-dialog[open]')) return;
         if (event.ctrlKey || event.metaKey) {
@@ -142,9 +142,10 @@ export function bindKeyboard({
             const source = [...rail.children].indexOf(event.target);
             thumbnailRail.moveSlide(source, source + (key === 'arrowup' || key === 'arrowleft' ? -1 : 1));
         }
-        else if (!model.presenting && event.target.closest?.('.editor-toolbar') &&
+        else if (!model.presenting && event.target.closest?.('.editor-toolbar, .masthead, .editor-zoom') &&
             (key.startsWith('arrow') || ['home', 'end', 'pageup', 'pagedown'].includes(key))) return;
         else if (objectKey(event, key)) { /* The selected object handled the key. */ }
+        else if (model.presenting && key === 'tab' && event.shiftKey && target === canvas) byId('exit').focus();
         else if (model.presenting && key === 'escape') slideShow.exitPresentation();
         else if (['arrowleft', 'arrowup', 'pageup'].includes(key)) selectSlide(model.index - 1);
         else if (['arrowright', 'arrowdown', 'pagedown'].includes(key) ||

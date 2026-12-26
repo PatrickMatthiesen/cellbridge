@@ -1,5 +1,5 @@
 import { address, columnCount, columnName, gridBounds, rangeLabel } from './addresses.js';
-import { filterDialog, grid, mac, sortDialog, structureDialog } from './elements.js';
+import { filterDialog, grid, inspector, mac, sortDialog, structureOpen } from './elements.js';
 import {
     containsValidation, entryAt, hasFormulaOutput, isTableHeader, mergeAt, originalEntry, overlapsTable,
     populatedPositions, rangeHasMerges, readOnlyCell, readOnlySheet, sameValue, tableAt, validationAt
@@ -42,8 +42,8 @@ export function writableSheet(name) {
     return worksheet && !worksheet.readOnly;
 }
 
-export function canManageSheet(name) {
-    return canWriteSheets() && worksheetActionAvailable() && writableSheet(name);
+export function canManageSheet(name, navigationReason = sheetNavigationReason()) {
+    return !navigationReason && !submission.changes && canWriteSheets() && writableSheet(name);
 }
 
 export function historyBlocked(transaction) {
@@ -196,7 +196,13 @@ export function panelReview(target) {
 }
 
 export function worksheetDialogOpen() {
-    return structureDialog.open || sortDialog.open || filterDialog.open;
+    return structureOpen() || sortDialog.open || filterDialog.open;
+}
+
+export function sheetNavigationReason() {
+    if (authoring.applying) return 'Wait for the save to finish.';
+    if (!inspector.hidden) return 'Finish editing in the side pane first.';
+    if (worksheetDialogOpen()) return 'Finish the open dialog first.';
 }
 
 export function canOpenWorksheetAction() {

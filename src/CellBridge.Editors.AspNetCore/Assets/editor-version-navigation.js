@@ -2,21 +2,14 @@ import { bindVersions } from './editor-versions.js';
 
 // Each editor registers its save and draft guards before its first read.
 document.addEventListener('editorsession', ({ detail: { loadedVersion, beforeOpen } }) => {
-    const history = document.querySelector('.editor-history');
+    const button = document.getElementById('version-history');
     const endpoint = document.body.dataset.apiUrl;
-    if (!history || !endpoint) return;
+    if (!button || !endpoint) return;
     const api = new URL(endpoint, location.href);
     if (api.origin !== location.origin || api.username || api.password) return;
     const preview = api.pathname.match(/\/versions\/(\d+)$/);
     const revision = preview?.[1] ?? null;
-    const button = document.createElement('button');
-    button.id = 'version-history';
-    button.type = 'button';
-    button.className = 'editor-icon';
-    button.title = 'Version history';
-    button.setAttribute('aria-label', button.title);
-    button.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5v5h5M3.3 10a9 9 0 1 1 1 6M12 7v5l3 2"/></svg>';
-    history.append(button);
+    button.hidden = false;
 
     let ready = !preview;
     if (preview) {
@@ -32,7 +25,9 @@ document.addEventListener('editorsession', ({ detail: { loadedVersion, beforeOpe
         link.href = latest.href;
         link.title = 'Back to current version';
         link.setAttribute('aria-label', link.title);
-        link.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg><span>Back to current</span>';
+        const caption = document.createElement('span');
+        caption.textContent = 'Back to current';
+        link.append(window.CellBridgeIcons.create('arrow'), caption);
         document.getElementById('save').after(link);
         document.addEventListener('editor-version-ready', () => {
             ready = true;

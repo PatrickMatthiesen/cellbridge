@@ -2,8 +2,8 @@ import { canAuthorStructure, canEditSelection, canWriteSheets, panelReview, sort
 import { address } from './addresses.js';
 import { chartTargetMatches } from './chart-model.js';
 import {
-    chartLegend, element, removeNote, sortApply, sortDialog, sortForm, sortHeader, structureApply,
-    structureCancel, structureDialog, structureForm, structureHelp, tableCreateHeaders, tableCreateName,
+    chartLegend, element, inspectorClose, removeNote, sortApply, sortDialog, sortForm, sortHeader, structureOpen,
+    tableCreateHeaders, tableCreateName,
     tableCreateRange, tableRenameInput
 } from './elements.js';
 import {
@@ -15,9 +15,8 @@ import { authoring, model, submission } from './state.js';
 import {
     showFieldError, structureCommandLabels, structureFieldsChanged, updateStructureDraft
 } from './structure-draft.js';
+import { structureSurface } from './structure-surface.js';
 import { tableCreationFields, tableNameError } from './tables.js';
-
-const structureFields = [...structureForm.querySelectorAll('[data-commands]')];
 
 const sortMessage = element('sort-message');
 
@@ -44,9 +43,9 @@ export function configureSort() {
 export function refreshPanelTarget() {
     if (authoring.applying) return;
     if (sortDialog.open) configureSort();
-    if (structureDialog.open) {
+    if (structureOpen()) {
         const review = panelReview(authoring.target);
-        const warning = element('structure-review');
+        const warning = structureSurface().review;
         if (warning.textContent !== review) {
             warning.textContent = review;
             warning.hidden = !review;
@@ -59,12 +58,14 @@ export function configureStructure() {
     // Returning focus to the grid can fire a pending change on a field after its panel closed.
     if (!authoring.target) return;
     const { kind, first, last, tableRange, chartTarget } = authoring.target;
+    const { apply: structureApply, cancel: structureCancel, help: structureHelp, fields } = structureSurface();
+    inspectorClose.disabled = authoring.applying;
     const singleTableCell = tableRange && address(first) === address(last);
     const locked = authoring.applying || authoring.stale || !canAuthorStructure() ||
         Boolean(chartTarget && !chartTargetMatches(chartTarget));
-    for (const fields of structureFields) {
-        fields.hidden = !fields.dataset.commands.split(' ').includes(kind);
-        fields.disabled = fields.hidden || (locked && kind !== 'defineName' && !authoring.target.link && !authoring.target.note);
+    for (const field of fields) {
+        field.hidden = !field.dataset.commands.split(' ').includes(kind);
+        field.disabled = field.hidden || (locked && kind !== 'defineName' && !authoring.target.link && !authoring.target.note);
     }
     const comparison = element('structure-comparison');
     comparison.hidden = kind !== 'addRule' || element('structure-rule-type').value !== 'comparison';
@@ -111,7 +112,7 @@ export function configureStructure() {
     structureHelp.hidden = !descriptions[kind];
     structureApply.hidden = false;
     structureCancel.textContent = (authoring.target.link ?? authoring.target.note)?.editable === false ? 'Close' : 'Cancel';
-    structureApply.textContent = structureCommandLabels[kind];
+    structureApply.textContent = kind === 'addRule' ? 'Add rule' : structureCommandLabels[kind];
     structureApply.classList.toggle('worksheet-destructive', kind === 'deleteSheet');
     structureApply.disabled = locked || tableInvalid || Boolean(panelReview(authoring.target)) ||
         (kind === 'deleteSheet' && (!canWriteSheets() || model.workbook.sheets.length < 2)) ||

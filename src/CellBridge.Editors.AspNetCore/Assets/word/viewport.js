@@ -1,9 +1,13 @@
 import { drafts } from './access.js';
-import { cellEdit, chrome, review, statusBar } from './controls.js';
+import { cellEdit, chrome, controls, review, statusBar } from './controls.js';
 import { view } from './session.js';
 
+function navigationHeight() {
+    return !controls.outline.hidden && getComputedStyle(controls.outline).position === 'fixed' ? controls.outline.offsetHeight : 0;
+}
+
 export function editorScrollInsets() {
-    const top = chrome.offsetHeight + 10;
+    const top = chrome.offsetHeight + navigationHeight() + 10;
     const bottom = statusBar.offsetHeight + 8 +
         (!review.panel.hidden && getComputedStyle(review.panel).position === 'fixed' ? review.panel.offsetHeight : 0);
     return {
@@ -19,11 +23,12 @@ export function bindCellLayout() {
     window.visualViewport?.addEventListener('resize', positionCellActions);
     const editorInsets = new ResizeObserver(() => {
         document.documentElement.style.setProperty('--chrome-height', `${chrome.offsetHeight}px`);
+        document.documentElement.style.setProperty('--word-navigation-height', `${navigationHeight()}px`);
         document.documentElement.style.setProperty('--review-panel-height', `${review.panel.offsetHeight}px`);
         view?.setProps(editorScrollInsets());
         positionCellActions();
     });
-    for (const element of [chrome, statusBar, review.panel]) editorInsets.observe(element);
+    for (const element of [chrome, statusBar, review.panel, controls.outline]) editorInsets.observe(element);
     new ResizeObserver(updateCellActionHeight).observe(cellEdit.actions);
     new ResizeObserver(() => {
         if (drafts.object?.kind === 'text' && !drafts.object.rich) resizeCellEditor(drafts.object);

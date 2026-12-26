@@ -1,6 +1,6 @@
 import { selectionTarget } from './actions.js';
 import { gridRange, parseAddress, rangeAddress } from './addresses.js';
-import { element, structureApply } from './elements.js';
+import { element, inspectorApply } from './elements.js';
 import { twoValidationBounds } from './entries.js';
 import { authoring } from './state.js';
 import {
@@ -18,7 +18,7 @@ export function prepareRule(rule) {
     authoring.target.rule = rule;
     Object.assign(authoring.target, selectionTarget(rule));
     ruleList.value = String(rule.priority);
-    element('structure-selection').textContent = authoring.target.sheet + ' · ' + rule.range;
+    element('inspector-selection').textContent = authoring.target.sheet + ' · ' + rule.range;
     const set = (name, value) => prefillStructureInput(ruleInput(name), value);
     function check(name, value) {
         ruleInput(name).checked = Boolean(value);
@@ -153,10 +153,10 @@ export function configureRule() {
     for (const input of ruleFields.querySelectorAll('[aria-invalid]')) input.removeAttribute('aria-invalid');
     showFieldError(field ?? ruleInput('range'), error, ruleInput('error'));
     const draft = structureFieldsChanged();
-    ruleList.disabled = removeRule.disabled = structureApply.disabled || draft;
-    resetRule.disabled = structureApply.disabled || !draft;
-    structureApply.disabled ||= Boolean(error) || !changed;
-    structureApply.textContent = 'Save rule';
+    ruleList.disabled = removeRule.disabled = inspectorApply.disabled || draft;
+    resetRule.disabled = inspectorApply.disabled || !draft;
+    inspectorApply.disabled ||= Boolean(error) || !changed;
+    inspectorApply.textContent = 'Save rule';
 }
 
 function chooseRule() {

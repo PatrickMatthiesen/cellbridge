@@ -236,6 +236,13 @@ export function cancelSuggestion() {
 
 export function bindComments() {
     review.mode.addEventListener('change', changeMode);
+    for (const button of review.modes) {
+        button.addEventListener('click', () => {
+            if (button.disabled || review.mode.disabled) return;
+            review.mode.value = button.dataset.wordMode;
+            review.mode.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+    }
     review.toggle.addEventListener('click', () => {
         if (!review.panel.hidden) return closeReviewPanel();
         if (panelDraft()) return focusReviewForm();

@@ -1,15 +1,113 @@
-import { canvas, duplicateObjectButton, objects, rail } from './dom.js';
+import { byId, canvas, duplicateObjectButton, fields, notesField, notesPane, objects, rail } from './dom.js';
 import { mayAuthor, objectCommandBlocked } from './guards.js';
 import { commandModifier, menuIcon } from './menus.js';
 import { canCopyObject, copyUnavailable } from './shapes.js';
-import { model, notesDrafts, saveState, selection, textDirty } from './state.js';
+import { drafts, interaction, model, notesDrafts, saveState, selection, textDirty } from './state.js';
 import { objectMessage } from './status.js';
 
 export function createObjectClipboard({ pictures, runEdit }) {
     let copiedObject;
     let menuClipboardWrite;
+    let textTarget;
+    const cut = byId('cut');
+    const copy = byId('copy');
+    const paste = byId('paste');
 
     const objectClipboardType = 'application/x-cellbridge-slide-object';
+
+    function currentField() {
+        if (textTarget?.isConnected && (textTarget === fields.get(selection.paragraph) ||
+            textTarget === drafts.cell?.field || textTarget === notesField.element && !notesPane.hidden)) return textTarget;
+    }
+
+    function canChange(field) {
+        return mayAuthor() && !field.readOnly && !field.disabled && !interaction.composingField &&
+            !drafts.cell?.composing && notesField.compositionSlide == null;
+    }
+
+    function updateClipboard() {
+        if (!model.deck) return;
+        const field = currentField();
+        const selected = field && field.selectionStart !== field.selectionEnd;
+        const clipboard = navigator.clipboard;
+        const canWrite = Boolean(clipboard?.writeText);
+        const objectReason = !field && copyObjectReason(selection.shape);
+        copy.disabled = field ? !selected || !canWrite : Boolean(objectReason);
+        copy.title = field ? !canWrite ? 'Use the keyboard shortcut to copy text.' : 'Copy selected text' :
+            objectReason || 'Copy the selected object within this presentation';
+        cut.disabled = !selected || !canWrite || !canChange(field);
+        cut.title = canWrite ? 'Cut selected text' : 'Use the keyboard shortcut to cut text.';
+        if (field) {
+            paste.disabled = !canChange(field) || !clipboard?.readText;
+            paste.title = clipboard?.readText ? 'Paste text' : 'Use the keyboard shortcut to paste text.';
+        } else if (clipboard?.read) {
+            paste.disabled = !mayAuthor() || !model.deck.slides[model.index];
+            paste.title = 'Paste a copied object or a PNG or JPEG picture';
+        } else {
+            const reason = pasteObjectReason(currentCopySource(copiedObject));
+            paste.disabled = Boolean(reason);
+            paste.title = reason || 'Paste the object copied in this presentation';
+        }
+    }
+
+    function matchesObject(copy, token, html) {
+        return token ? token === copy.token : html.includes(`data-cellbridge-slide-object="${copy.token}"`);
+    }
+
+    async function pasteGraphic(slide) {
+        // Browsers without clipboard reads still support the presentation's local copy.
+        if (!navigator.clipboard?.read) return pasteObject();
+        const copy = copiedObject;
+        const items = await navigator.clipboard.read();
+        const marker = copy && items.find(item => item.types.includes(objectClipboardType) || item.types.includes('text/html'));
+        const type = marker?.types.includes(objectClipboardType) ? objectClipboardType : 'text/html';
+        const value = marker && await (await marker.getType(type)).text();
+        if (copy !== copiedObject || currentField() || model.deck.slides[model.index] !== slide) return;
+        if (marker && matchesObject(copy, type === objectClipboardType ? value : '', value)) return pasteObject();
+        copiedObject = undefined;
+        const picture = items.find(item => item.types.some(type => type === 'image/png' || type === 'image/jpeg'));
+        if (!picture) return objectMessage('Copy a PNG or JPEG, or select a text box to paste text.', true);
+        const blob = await picture.getType(picture.types.includes('image/png') ? 'image/png' : 'image/jpeg');
+        if (!currentField()) return pictures.insertImage(blob, slide);
+    }
+
+    async function editClipboard(action) {
+        updateClipboard();
+        if (action.disabled) return;
+        const field = currentField();
+        const slide = model.deck.slides[model.index];
+        if (!field && action === copy) return copyObjectToClipboard(selection.shape);
+        try {
+            if (!field) return await pasteGraphic(slide);
+            const { selectionStart: start, selectionEnd: end, value } = field;
+            let text = '';
+            if (action === paste) text = (await navigator.clipboard.readText()).replace(/\r\n?/g, '\n');
+            else {
+                await navigator.clipboard.writeText(value.slice(start, end));
+                copiedObject = undefined;
+                if (action === copy) return;
+            }
+            // Permission prompts can outlive the selection or the current slide.
+            if (currentField() !== field || !canChange(field) || field.value !== value ||
+                field.selectionStart !== start || field.selectionEnd !== end || model.deck.slides[model.index] !== slide) return;
+            if (action === paste && !text) return;
+            if (value.length - (end - start) + text.length > field.maxLength)
+                return objectMessage('The pasted text would exceed the text limit.', true);
+            field.focus({ preventScroll: true });
+            const inputType = action === cut ? 'deleteByCut' : 'insertFromPaste';
+            const init = { bubbles: true, inputType, data: text };
+            if (!field.dispatchEvent(new InputEvent('beforeinput', { ...init, cancelable: true }))) return;
+            field.setRangeText(text, start, end, 'end');
+            field.dispatchEvent(new InputEvent('input', init));
+            objectMessage('');
+        } catch {
+            objectMessage(!field && copiedObject
+                ? 'Clipboard access is unavailable. Use Paste object on the slide menu for the local copy.'
+                : 'Clipboard access is unavailable. Use the keyboard shortcut instead.', true);
+        } finally {
+            updateClipboard();
+        }
+    }
 
     function clipboardBlocked() {
         return objectCommandBlocked() || (saveState.savingText || saveState.savingNotes || textDirty() || notesDrafts.size
@@ -47,6 +145,7 @@ export function createObjectClipboard({ pictures, runEdit }) {
         const reason = copyObjectReason(shape);
         if (reason) {
             copiedObject = undefined;
+            updateClipboard();
             objectMessage(reason, true);
             return false;
         }
@@ -61,6 +160,7 @@ export function createObjectClipboard({ pictures, runEdit }) {
             finally { menuClipboardWrite = undefined; }
         }
         objectMessage('Object copied. Choose a slide and use Paste.');
+        updateClipboard();
         return true;
     }
 
@@ -98,6 +198,7 @@ export function createObjectClipboard({ pictures, runEdit }) {
             const original = model.deck.slides[slide]?.shapes.find(shape => shape.id === copy.shape);
             if (copiedObject === copy && model.deck.slides[slide]?.slideId === copy.slideId &&
                 JSON.stringify(source) === JSON.stringify(original)) copy.version = model.version;
+            updateClipboard();
             objectMessage('Object pasted.');
         }
     }
@@ -128,6 +229,7 @@ export function createObjectClipboard({ pictures, runEdit }) {
                 event.preventDefault();
         } else if (copiedObject) {
             copiedObject = undefined;
+            updateClipboard();
             objectMessage('');
         }
     }
@@ -140,13 +242,13 @@ export function createObjectClipboard({ pictures, runEdit }) {
         if (target !== canvas && target !== rail.children[model.index] && !focusedObjectTarget(target)) return;
         if (copiedObject) {
             const token = event.clipboardData.getData(objectClipboardType);
-            if (token ? token === copiedObject.token : event.clipboardData.getData('text/html')
-                .includes(`data-cellbridge-slide-object="${copiedObject.token}"`)) {
+            if (matchesObject(copiedObject, token, event.clipboardData.getData('text/html'))) {
                 event.preventDefault();
                 void pasteObject();
                 return;
             }
             copiedObject = undefined;
+            updateClipboard();
             objectMessage('');
         }
         pictures.transferPicture(event, event.clipboardData);
@@ -156,7 +258,7 @@ export function createObjectClipboard({ pictures, runEdit }) {
         const stale = copiedObject && currentCopySource(copiedObject) < 0;
         const title = !copiedObject ? 'Copy an object from this presentation first.' : stale ? 'The presentation changed. Copy the object again.' :
             'Paste an object copied in this presentation.';
-        return { label: 'Paste', icon: menuIcon('M9 5H5v16h14V5h-4M9 3h6v4H9zM9 12h6m-6 4h4'),
+        return { label: 'Paste object', icon: menuIcon('M9 5H5v16h14V5h-4M9 3h6v4H9zM9 12h6m-6 4h4'),
             shortcut: commandModifier + 'V', title, run, disabled: !mayAuthor() || !copiedObject || stale };
     }
 
@@ -175,16 +277,30 @@ export function createObjectClipboard({ pictures, runEdit }) {
 
     document.addEventListener('copy', clipboardCopy);
     document.addEventListener('paste', clipboardPaste);
+    for (const action of [cut, copy, paste]) {
+        action.addEventListener('mousedown', event => {
+            if (event.button === 0 && currentField()) event.preventDefault();
+        });
+        action.addEventListener('click', () => void editClipboard(action));
+    }
+    document.addEventListener('focusin', event => {
+        if (event.target.closest('.editor-toolbar, .editor-command-panel, .editor-command-trigger')) return;
+        textTarget = event.target instanceof HTMLTextAreaElement ? event.target : undefined;
+        updateClipboard();
+    });
+    document.addEventListener('selectionchange', updateClipboard);
+    document.addEventListener('select', updateClipboard);
 
     document.addEventListener('cut', event => {
         if (!event.defaultPrevented && copiedObject) {
             copiedObject = undefined;
+            updateClipboard();
             objectMessage('');
         }
     });
 
     return {
-        duplicateObject, copyObjectReason, copyObjectToClipboard, pasteCommand,
+        duplicateObject, copyObjectReason, copyObjectToClipboard, pasteCommand, updateClipboard,
         pasteObject, focusedObjectTarget, pasteMenuItem, objectCopyMenuItems,
     };
 }

@@ -9,16 +9,6 @@ function element(tag, name, text) {
     return node;
 }
 
-function icon(path) {
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('aria-hidden', 'true');
-    const line = document.createElementNS(svg.namespaceURI, 'path');
-    line.setAttribute('d', path);
-    svg.append(line);
-    return svg;
-}
-
 function action(name, label, run) {
     const control = element('button', name, label);
     control.type = 'button';
@@ -60,6 +50,7 @@ function failure(error, restoring = false) {
 }
 
 export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersion }) {
+    const icon = window.CellBridgeIcons.create;
     const endpoint = apiUrl.replace(/\/$/, '') + '/versions';
     const options = { credentials: 'same-origin', redirect: 'error', cache: 'no-store' };
     const panel = element('aside');
@@ -70,11 +61,10 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
     button.setAttribute('aria-expanded', 'false');
 
     const header = element('div', 'header');
-    const dismiss = action('close', '', close);
+    const dismiss = action('close', '', () => close());
     dismiss.setAttribute('aria-label', 'Close version history');
-    dismiss.append(icon('M6 6l12 12M6 18 18 6'));
-    header.append(icon('M3 4v6h6M3.3 10a9 9 0 1 1 2.2 8M12 7v5l3 2'),
-        element('h2', '', 'Version history'), dismiss);
+    dismiss.append(icon('close'));
+    header.append(icon('history'), element('h2', '', 'Version history'), dismiss);
 
     const scroll = element('div', 'scroll');
     const status = element('div', 'status');
@@ -85,7 +75,7 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
     const preview = element('div', 'preview');
     preview.hidden = revision === null;
     const latest = action('latest', 'Return to latest', () => openVersion(null));
-    latest.prepend(icon('M20 12H4m6-6-6 6 6 6'));
+    latest.prepend(icon('back'));
     const restore = action('restore', 'Restore this version', () => {
         if (!canRestore() || reading || opening) return;
         restore.hidden = true;
@@ -157,7 +147,7 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
         details.append(date, byline);
         line.append(details);
         if (current || selected) line.append(element('span', 'badge', current ? 'Current' : 'Preview'));
-        if (!selected) line.append(icon('m9 6 6 6-6 6'));
+        if (!selected) line.append(icon('chevron-right'));
         entry.append(line);
         return entry;
     }
@@ -229,7 +219,7 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
         opening = null;
         updateRestore();
         message(revision !== null && !loadedVersion()
-            ? 'The preview is not ready. Use Back to current in the toolbar to return to the latest version.'
+            ? 'The preview is not ready. Use Back to current to return to the latest version.'
             : 'Finish any pending edits and save your changes before opening another version.', !snapshot);
         scroll.scrollTop = 0;
     }
@@ -258,9 +248,14 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
         }
     }
 
-    const masthead = document.querySelector('.masthead');
+    const chrome = document.querySelectorAll('.masthead, .editor-sync-banner, .editor-toolbar, .editor-chrome');
+    const footer = document.querySelector('#word-status-bar, .slide-status, .workbook-footer');
     function position() {
-        if (!panel.hidden && masthead) panel.style.top = masthead.getBoundingClientRect().bottom + 'px';
+        if (panel.hidden) return;
+        const top = Math.max(0, ...Array.from(chrome, node => node.getBoundingClientRect().bottom));
+        const status = footer?.getBoundingClientRect();
+        panel.style.top = top + 'px';
+        panel.style.bottom = (status?.height ? Math.max(0, window.innerHeight - status.top) : 0) + 'px';
     }
 
     function show() {
@@ -271,18 +266,38 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
         if (!restoring) load(0);
     }
 
-    function close() {
+    function close(restoreFocus = true) {
         reading?.abort();
         opening?.abort();
         reading = opening = null;
         panel.hidden = true;
         button.setAttribute('aria-expanded', 'false');
-        button.focus({ preventScroll: true });
+        // The File menu closes before the pane opens. Focus its visible trigger
+        // or the corresponding command on the current ribbon tab.
+        if (restoreFocus) (window.CellBridgeRibbon?.anchor(button) ?? button).focus({ preventScroll: true });
     }
 
-    if (masthead && window.ResizeObserver) new ResizeObserver(position).observe(masthead);
+    if (window.ResizeObserver) {
+        const observer = new ResizeObserver(position);
+        for (const node of chrome) observer.observe(node);
+        if (footer) observer.observe(footer);
+    }
     window.addEventListener('resize', position);
     button.addEventListener('click', () => panel.hidden ? show() : close());
+    // On a phone the workspace is completely covered. Reveal it before a
+    // command tries to focus a field or the editor behind the pane.
+    document.addEventListener('click', event => {
+        if (panel.hidden || panel.contains(event.target) || event.target.closest('[aria-controls="editor-versions"]')) return;
+        if (panel.offsetWidth === window.innerWidth && event.target.closest('button, input, select, a')) close(false);
+    }, true);
+    // At intermediate widths a keyboard user can return to an existing
+    // inspector. Keep the newly focused control in view, with its draft intact.
+    document.addEventListener('focusin', event => {
+        if (panel.hidden || !event.target.closest('main') || event.target.closest('dialog')) return;
+        const target = event.target.getBoundingClientRect();
+        const pane = panel.getBoundingClientRect();
+        if (target.left >= pane.left && target.bottom > pane.top && target.top < pane.bottom) close(false);
+    });
     document.addEventListener('editor-version-ready', updateRestore);
     panel.addEventListener('keyup', event => event.stopPropagation());
     window.addEventListener('keydown', event => {

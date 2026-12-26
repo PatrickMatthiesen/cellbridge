@@ -9,6 +9,16 @@ internal static partial class Scenarios
 
     internal static ILocator Toolstrip(IPage page) => Toolbar(page).Locator(":scope > .editor-toolstrip");
 
+    internal static ILocator RibbonTab(IPage page, string name) =>
+        Toolbar(page).GetByRole(AriaRole.Tab, new() { Name = name, Exact = true });
+
+    internal static async Task OpenTabAsync(IPage page, string name)
+    {
+        var tab = RibbonTab(page, name);
+        await tab.ClickAsync();
+        await Expect(tab).ToHaveAttributeAsync("aria-selected", "true");
+    }
+
     internal static async Task ChooseMenuActionAsync(IPage page, ILocator trigger, string actionName)
     {
         await Expect(trigger).ToBeVisibleAsync();

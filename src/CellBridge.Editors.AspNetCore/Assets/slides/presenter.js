@@ -19,11 +19,14 @@ function audienceWindow() {
         page.documentElement.lang = document.documentElement.lang;
         page.title = 'Slide show';
         // Use the host's versioned stylesheet URL. The new page only receives slide content.
-        const style = page.createElement('link');
-        style.rel = 'stylesheet';
-        style.href = document.querySelector('link[rel="stylesheet"][href$="/slides.css"]').href;
-        page.head.append(style);
+        for (const source of document.querySelectorAll('link[rel="stylesheet"][href$="/slides.css"], link[rel="stylesheet"][href$="/editor.css"]')) {
+            const style = page.createElement('link');
+            style.rel = 'stylesheet';
+            style.href = source.href;
+            page.head.append(style);
+        }
         page.body.className = 'audience';
+        page.body.dataset.editorTheme = 'dark';
         const frame = element(page.body, 'div', 'audience-frame');
         const slide = element(frame, 'div', 'audience-slide');
         slide.className = 'slide';

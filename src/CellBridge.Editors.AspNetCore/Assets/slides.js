@@ -49,7 +49,8 @@ const gestures = createGestures({ runEdit, selectObject, textEditor });
 const pictures = createPictures({ runEdit, selectObject, selectSlide, updateControls });
 const objectEditor = createObjectEditor({ gestures, pictures, runEdit, textEditor, updateAuthoringControls });
 
-const chartEditor = createChartEditor({ runEdit });
+const chartEditor = createChartEditor({ runEdit, selectObject, updateControls });
+const objectClipboard = createObjectClipboard({ pictures, runEdit });
 const tableResize = createTableResize({ runEdit, selectObject });
 const tables = createTables({ runEdit, tableResize });
 const cellEditor = createCellEditor({ runEdit, selectObject, tables });
@@ -59,9 +60,9 @@ const shapePaint = createShapePaint({ runEdit });
 
 const renderer = createRenderer({ chartEditor, objectEditor, tableRenderer, tableResize, textEditor });
 const thumbnailRail = createThumbnailRail({ renderer, runEdit, selectSlide });
-const controls = createControls({ chartEditor, dialogs, finder, pictures, shapePaint, speakerNotes, tables });
+const controls = createControls({ chartEditor, dialogs, finder, objectClipboard, pictures, shapePaint, speakerNotes, tables });
 const navigation = createNavigation({
-    cellEditor, finder, gestures, renderer, selectObject, shapePaint, speakerNotes, textEditor, thumbnailRail,
+    cellEditor, chartEditor, finder, gestures, renderer, selectObject, shapePaint, speakerNotes, textEditor, thumbnailRail,
     updateAuthoringControls,
 });
 
@@ -76,7 +77,6 @@ const saveController = createSaveController({
 });
 
 const slideShow = createSlideShow({ finder, selectSlide, thumbnailRail, updateControls, renderer });
-const objectClipboard = createObjectClipboard({ pictures, runEdit });
 bindInsertion({ dialogs, runEdit });
 bindThemes(runEdit);
 const objectCommands = createObjectCommands({
@@ -85,7 +85,7 @@ const objectCommands = createObjectCommands({
 });
 const slideMenu = createSlideCommands({ objectCommands, runEdit, selectSlide, slideShow, thumbnailRail });
 bindCommands({
-    dialogs, gestures, objectClipboard, objectCommands, pictures, runEdit, selectSlide, shapePaint, slideMenu,
+    objectClipboard, objectCommands, pictures, runEdit, selectSlide, shapePaint, slideMenu,
     thumbnailRail,
 });
 bindKeyboard({

@@ -104,7 +104,10 @@ function applyCellFormat(cell, format, cellAddress, row, column) {
     if (bold === previous?.bold && italic === previous.italic && color === previous.color && fill === previous.fill) return false;
     if (bold !== (previous?.bold ?? '')) cell.style.fontWeight = bold;
     if (italic !== (previous?.italic ?? '')) cell.style.fontStyle = italic;
-    if (color !== (previous?.color ?? defaultFormat.color)) cell.style.color = color === defaultFormat.color ? '' : color;
+    if (color !== (previous?.color ?? defaultFormat.color)) {
+        cell.classList.toggle('has-font-color', color !== defaultFormat.color);
+        cell.style.color = color === defaultFormat.color ? '' : color;
+    }
     if (fill !== previous?.fill) {
         const filled = hexColor.test(fill);
         cell.classList.toggle('has-fill', filled);
@@ -363,6 +366,7 @@ function applyConditionalFormatting(cell, display, row, column) {
     if (hasStyle || cell.classList.contains('has-conditional-style')) {
         cell.classList.toggle('has-conditional-style', hasStyle);
         cell.classList.toggle('has-conditional-fill', Boolean(fill));
+        cell.classList.toggle('has-conditional-color', Boolean(color));
         const properties = {
             '--conditional-fill': fill,
             '--conditional-color': color,

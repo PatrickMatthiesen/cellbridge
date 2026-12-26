@@ -4,13 +4,14 @@ import {
     chartCategories, chartLegend, chartSeries, dropdownOptions, element, hyperlinkAddress, hyperlinkKind,
     hyperlinkSheet, hyperlinkUrl, nameList, noteText, openHyperlink, openInternalLink, rangeAddressInput,
     rangeName, rangeScope, removeDropdown, removeHyperlink, removeNote, removeValidation, structureApply,
-    structureCancel, structureHelp, validationOperator
+    structureCancel, validationOperator
 } from './elements.js';
 import { twoValidationBounds } from './entries.js';
 import { noteError, safeWebAddress, validValidationBound } from './index-workbook.js';
 import { internalDestination, rangeNameError, resolveNamedRange } from './names.js';
 import { session } from './session.js';
 import { authoring, model, submission } from './state.js';
+import { inspectorSurface } from './structure-surface.js';
 import {
     prefillStructureInput, showFieldError, structureDefaults, structureFieldsChanged
 } from './structure-draft.js';
@@ -147,12 +148,12 @@ export function configureValidation() {
         ? 'Use a named row or column of text values.' : 'Use up to 255 characters across all options, without commas.'
         : validationType.value === 'whole' ? 'Enter whole numbers without thousands separators.' :
             'Use a period for decimals and omit thousands separators.';
-    structureHelp.textContent = help + (rule?.prompt || rule?.error ? ' Existing prompts and error messages stay unchanged.' : '');
-    structureHelp.hidden = false;
+    inspectorSurface.help.textContent = help + (rule?.prompt || rule?.error ? ' Existing prompts and error messages stay unchanged.' : '');
+    inspectorSurface.help.hidden = false;
     removeValidation.hidden = !rule;
-    removeValidation.disabled = !rule || structureApply.disabled || changed;
-    structureApply.textContent = rule ? 'Save validation' : 'Add validation';
-    structureApply.disabled ||= !changed || Boolean(error);
+    removeValidation.disabled = !rule || inspectorSurface.apply.disabled || changed;
+    inspectorSurface.apply.textContent = rule ? 'Save validation' : 'Add validation';
+    inspectorSurface.apply.disabled ||= !changed || Boolean(error);
 }
 
 export function configureHyperlink(link, locked) {

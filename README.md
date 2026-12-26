@@ -94,14 +94,21 @@ changes on the page and **Back** stays in the editor. A compatible coauthor
 can stay connected. If another application holds an incompatible lock, wait
 for it to release the lock and retry.
 
-Each editor has one toolbar. Formatting, insertion and editing controls stay
-in place as you work. Select a table, chart or other object to enable its
-tools. On a narrow screen, swipe the toolbar or use the arrows at its edges
-to reach more commands. Most
-settings open beside the button or object you selected. **Download a copy**
-saves pending edits and downloads the current Office file.
+Use **Home** for formatting and **Insert** to add content. Select a table,
+chart, picture or shape to show its tools. Undo, Redo, search and Save
+stay at the top when you change tabs. The zoom slider and **Fit** sit
+on the status bar.
 
-Open **Version history** beside Undo and Redo to see who saved each
+On desktop, use the arrow at the bottom right of the ribbon to switch
+between **Classic Ribbon** and **Single-Line Ribbon**. Below 1024 CSS pixels
+the ribbon uses one row automatically. Swipe or use the arrows to reach
+more commands. In **View**, choose **System**, **Light** or **Dark**.
+The browser remembers your layout and theme across editors for this account.
+In Word's dark theme, **Switch Background** previews the page on white
+paper without changing the saved document or its printed colors.
+
+Choose **File** > **Download a copy** to save pending edits and download
+the current Office file. Open **File** > **Version history** to see who saved each
 revision and when. Select an earlier version to inspect it read-only or
 download an exact copy. Choose **Back to current** to return. Writers can
 choose **Restore this version** and confirm to make that copy current as a
@@ -125,7 +132,7 @@ headings. In Word and Slides, use the dividers between cells.
 
 Press Tab from the top of the page to reach the **Skip to document**,
 **Skip to worksheet** or **Skip to slide** link. Press Alt+F10 from the editor
-to reach the toolbar. Escape closes an open toolbar menu and returns focus to
+to reach the ribbon. Escape closes an open ribbon menu and returns focus to
 its button. With menus closed, Escape can return focus to the editor.
 
 A browser save takes a shared lock for the duration of the write. When

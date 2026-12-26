@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
-const [toolbarScript, commandsScript] = await Promise.all(['editor-toolbar.js', 'editor-commands.js']
+const [iconsScript, toolbarScript, commandsScript] = await Promise.all(['editor-icons.js', 'editor-toolbar.js', 'editor-commands.js']
     .map(name => readFile(new URL(name, assets), 'utf8')));
 
 async function setup(t, name, { platform = 'Linux', scheme, recent } = {}) {
@@ -17,6 +17,7 @@ async function setup(t, name, { platform = 'Linux', scheme, recent } = {}) {
     window.Element.prototype.getClientRects = function () {
         return this.closest('[hidden], [inert]') ? [] : [new window.DOMRect(0, 0, 32, 32)];
     };
+    window.eval(iconsScript);
     window.eval(toolbarScript);
     window.eval(commandsScript);
 
@@ -147,7 +148,7 @@ test('Word finds Bold and Heading 2, using the original control with the documen
     assert.ok(key(editor, 'q', { altKey: true }).defaultPrevented);
     assert.equal(document.activeElement, input);
     const [option] = query('bold');
-    assert.equal(option.querySelector('.editor-command-description').textContent, 'BoldText formatting');
+    assert.equal(option.querySelector('.editor-command-description').textContent, 'BoldFont');
     assert.deepEqual([...option.querySelectorAll('kbd')].map(key => key.textContent), ['Ctrl', 'B']);
     assert.ok(key(input, 'Enter').defaultPrevented);
     assert.deepEqual(activations, [[editor, 'Selected']]);
@@ -160,7 +161,7 @@ test('Word finds Bold and Heading 2, using the original control with the documen
     trigger.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, cancelable: true }));
     trigger.click();
     const [style] = query('heading 2');
-    assert.match(style.textContent, /Heading 2Paragraph styles/);
+    assert.match(style.textContent, /Heading 2Styles/);
     style.click();
     assert.deepEqual(activations, [[editor, 'Selected'], [editor, 'Selected']]);
     assert.equal(restored, 2);
@@ -170,6 +171,7 @@ test('Word finds Bold and Heading 2, using the original control with the documen
 test('Word opens the original Insert table command and applies a native Zoom choice once', async t => {
     const { document, trigger, panel, input, key, query } = await setup(t, 'Word');
     const table = document.getElementById('word-insert-table');
+    assert.equal(table.closest('[role=tabpanel]').hidden, true);
     table.disabled = false;
     const inserts = [];
     table.addEventListener('click', () => {
@@ -181,6 +183,7 @@ test('Word opens the original Insert table command and applies a native Zoom cho
     assert.deepEqual(inserts, []);
     key(input, 'Enter');
     assert.deepEqual(inserts, [[table, true]]);
+    assert.equal(document.querySelector('[aria-selected=true][role=tab]').textContent, 'Insert');
 
     const zoom = document.getElementById('zoom');
     zoom.disabled = false;
@@ -234,7 +237,7 @@ test('Workbook opens a collapsed panel before invoking Insert row and respects c
     assert.equal(panel.hidden, true);
 });
 
-test('discovers moved history and masthead actions once and renders labels as text', async t => {
+test('discovers pinned history and masthead actions once and renders labels as text', async t => {
     const { document, trigger, query } = await setup(t, 'Word');
     const undo = document.getElementById('undo');
     undo.disabled = false;
@@ -336,4 +339,60 @@ test('Slides isolates arrow keys, hands focus to a menu, and stays closed during
     assert.equal(key(canvas, 'q', { altKey: true }).defaultPrevented, false);
     trigger.click();
     assert.equal(panel.hidden, true);
+});
+
+test('search shares the View settings, keeps the desktop preference and lists the active shortcut scheme', async t => {
+    const { document, trigger, panel, query, window } = await setup(t, 'Word', { scheme: 'modern' });
+    const search = value => {
+        if (panel.hidden) trigger.click();
+        return query(value);
+    };
+    assert.ok(trigger.closest('.masthead'));
+    assert.equal(trigger.querySelector('.editor-command-label').textContent, 'Search tools and actions...');
+    assert.equal(search('switch background').length, 0);
+    search('dark theme')[0].click();
+    assert.equal(document.body.dataset.editorTheme, 'dark');
+    assert.equal(document.getElementById('editor-theme-dark').getAttribute('aria-pressed'), 'true');
+    assert.equal(search('dark theme')[0].getAttribute('aria-description'), 'Active');
+    search('switch background')[0].click();
+    assert.equal(document.body.dataset.pageBackground, 'paper');
+    const layouts = search('single-line ribbon');
+    assert.equal(layouts.length, 1);
+    layouts[0].click();
+    assert.equal(document.body.dataset.ribbonLayout, 'single-line');
+    assert.equal(search('single-line ribbon')[0].getAttribute('aria-description'), 'Active');
+    window.innerWidth = 390;
+    window.dispatchEvent(new window.Event('resize'));
+    await Promise.resolve();
+    assert.equal(search('classic ribbon').length, 0);
+    search('keyboard shortcuts')[0].click();
+    const shortcuts = document.querySelector('.editor-help-dialog');
+    assert.match(shortcuts.textContent, /Ctrl\+K.*Ctrl\+Shift\+P.*Alt\+Q/);
+    assert.equal(panel.hidden, true);
+});
+
+test('Workbook finds File and hidden formula commands once and anchors to the Formulas placement', async t => {
+    const { document, trigger, query, window } = await setup(t, 'Workbook');
+    const formula = document.getElementById('formula-functions');
+    const print = document.getElementById('print');
+    formula.disabled = print.disabled = false;
+    document.getElementById('formula-bar').hidden = true;
+    const calls = [];
+    formula.addEventListener('click', () => calls.push(window.CellBridgeRibbon.anchor(formula)));
+    print.addEventListener('click', () => calls.push(print));
+    await Promise.resolve();
+    trigger.click();
+    const functions = query('function help and insertion');
+    assert.equal(functions.length, 1);
+    functions[0].click();
+    assert.equal(document.querySelector('[role=tab][aria-selected=true]').textContent, 'Formulas');
+    const placement = document.querySelector('[data-command-ref=formula-functions]');
+    assert.equal(document.activeElement, placement);
+    assert.deepEqual(calls, [placement]);
+    trigger.click();
+    const printing = query('print worksheet');
+    assert.equal(printing.length, 1);
+    printing[0].click();
+    assert.ok(print.closest('.editor-file-menu').hidden);
+    assert.deepEqual(calls, [placement, print]);
 });

@@ -6,6 +6,7 @@ import { transform } from 'esbuild';
 import { JSDOM } from 'jsdom';
 
 const source = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/editor-versions.js', import.meta.url);
+const icons = await readFile(new URL('editor-icons.js', source), 'utf8');
 const { code } = await transform(await readFile(source, 'utf8'), {
     format: 'iife', globalName: 'versions', define: { 'window.location.assign': 'recordNavigation' }
 });
@@ -37,6 +38,7 @@ function setup(t, replies, { revision = null, beforeOpen = async () => true, loa
         return { ok: true, json: async () => reply };
     };
     const button = document.querySelector('button');
+    window.eval(icons);
     window.eval(code + '\nwindow.bindVersions = versions.bindVersions;');
     window.bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersion });
     const panel = document.getElementById(button.getAttribute('aria-controls'));

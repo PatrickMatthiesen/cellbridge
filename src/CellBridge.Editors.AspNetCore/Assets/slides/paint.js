@@ -1,8 +1,9 @@
+import { focusAfterDialog } from './dialogs.js';
 import { byId, canvas, gradientForm, objects, paintButtons, paintTools, rail } from './dom.js';
 import { paintDraftDirty } from './drafts.js';
 import { renderDrawing } from './drawing.js';
 import { canOpenSlidePanel, mayAuthor, objectCommandBlocked } from './guards.js';
-import { bindToolbarMenuTrigger } from './menus.js';
+import { bindToolbarMenuTrigger, ribbonAnchor } from './menus.js';
 import { colorHex, tablePaintHex } from './paragraphs.js';
 import { canEditGradient, canPaint, canStyleShape } from './shapes.js';
 import { drafts, model, selection } from './state.js';
@@ -34,18 +35,18 @@ export function createShapePaint({ runEdit }) {
         if (drafts.paint && !paintTools.open) closePaintTools();
         const [label, reset, readColor] = paintChoices[kind];
         const current = readColor(shape, slide);
-        const anchor = shape && canvas.contains(trigger) ? objects.get(shape) : trigger;
+        const anchor = shape && canvas.contains(trigger) ? objects.get(shape) : ribbonAnchor(trigger);
         byId('slide-paint-label').textContent = label;
         paintReset.textContent = reset;
         const { first, hex } = window.CellBridgeColors.render(paintPalette,
             colorHex.test(current) ? current.toLowerCase() : '', applyPaint, 'slide-paint');
-        drafts.paint = { kind, shape, slide, version: model.version, anchor, hex, initial: hex.value };
+        drafts.paint = { kind, shape, slide, version: model.version, anchor, trigger, hex, initial: hex.value };
         const supportsGradient = kind === 'shapeFill' && canEditGradient(shape);
         // A grouped solid fill can become a gradient. Plain color edits on that
         // group member are available only when replacing an existing gradient.
         fillModes.hidden = !supportsGradient || !canStyleShape(shape) && !shape.drawing.gradient;
         showGradient(supportsGradient && (fillModes.hidden || gradient || Boolean(shape.drawing.gradient)));
-        if (anchor.matches('[data-slide-paint]')) anchor.setAttribute('aria-expanded', 'true');
+        if (trigger.matches('[data-slide-paint]')) trigger.setAttribute('aria-expanded', 'true');
         window.CellBridgePanel.open(paintTools, anchor, {
             side: canvas.contains(anchor) || rail.contains(anchor) ? 'right' : 'bottom',
             avoid: shape ? () => objects.get(shape)?.getBoundingClientRect() : undefined,
@@ -56,18 +57,18 @@ export function createShapePaint({ runEdit }) {
     }
 
     function closePaintTools(restoreFocus = false) {
+        finishPaint(restoreFocus && paintTools.contains(document.activeElement));
+    }
+
+    function finishPaint(restoreFocus) {
         if (!drafts.paint) return;
-        const { anchor } = drafts.paint;
-        const hadFocus = paintTools.contains(document.activeElement);
-        if (anchor.matches('[data-slide-paint]')) anchor.setAttribute('aria-expanded', 'false');
+        const { anchor, trigger } = drafts.paint;
+        if (trigger.matches('[data-slide-paint]')) trigger.setAttribute('aria-expanded', 'false');
         clearGradientPreview();
         drafts.paint = undefined;
-        paintTools.close();
+        if (paintTools.open) paintTools.close();
         updateDraftWarning();
-        if (restoreFocus && hadFocus) {
-            const target = anchor.isConnected && !anchor.matches(':disabled') ? anchor : canvas;
-            target.focus({ preventScroll: true });
-        }
+        if (restoreFocus) focusAfterDialog(anchor);
     }
 
     function applyPaint(color, gradient) {
@@ -230,12 +231,7 @@ export function createShapePaint({ runEdit }) {
     byId('slide-paint-close').addEventListener('click', () => closePaintTools(true));
     paintTools.addEventListener('close', () => {
         if (paintTools.open || !drafts.paint) return;
-        const { anchor } = drafts.paint;
-        if (anchor.matches('[data-slide-paint]')) anchor.setAttribute('aria-expanded', 'false');
-        clearGradientPreview();
-        drafts.paint = undefined;
-        updateDraftWarning();
-        if (!window.CellBridgePanel.redirected(paintTools)) anchor.focus({ preventScroll: true });
+        finishPaint(!window.CellBridgePanel.redirected(paintTools));
     });
 
     return { openPaintTools, closePaintTools };

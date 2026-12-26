@@ -292,6 +292,20 @@ function renderCell(row, column, bottom, right) {
     return cell;
 }
 
+// A chart is a floating rectangle, so reveal its whole plot in the space
+// left by the inspector and frozen panes. Keep the near edge for large plots.
+export function revealChart(chart, force = false) {
+    if (!chart?.offsetWidth) return renderGrid(force);
+    const resized = sizePanes();
+    function scroll(start, length, current, viewport, frozen) {
+        const margin = Math.min(8, Math.max(0, Math.floor((viewport - frozen - length) / 2)));
+        return Math.max(0, Math.min(start - frozen - margin, Math.max(current, start + length + margin - viewport)));
+    }
+    grid.scrollLeft = scroll(chart.offsetLeft, chart.offsetWidth, grid.scrollLeft, grid.clientWidth, leftOf(frozenColumns));
+    grid.scrollTop = scroll(chart.offsetTop, chart.offsetHeight, grid.scrollTop, grid.clientHeight, topOf(frozenRows));
+    renderGrid(force || resized);
+}
+
 export function reveal({ row, column }, force = false) {
     const merge = mergeAt({ row, column });
     const left = leftOf(column);

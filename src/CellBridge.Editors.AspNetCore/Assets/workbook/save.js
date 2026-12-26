@@ -5,7 +5,8 @@ import { togglePendingSort, trimStructureHistory } from './cells.js';
 import { updateControls, updateValueBar } from './controls.js';
 import { updateCalculationStatus } from './display.js';
 import { editChanged, setNotice, updateNotice } from './draft.js';
-import { sortDialog, structureDialog } from './elements.js';
+import { sortDialog, structureOpen } from './elements.js';
+import { structureSurface } from './structure-surface.js';
 import {
     containsValidation, formatDifference, hasFormulaOutput, isBlankEntry, originalEntry, originalFormat,
     rangeHasMerges, rangeIndexContains, readOnlyCell, sameValue, validationAcceptsEntry, validationAt
@@ -159,7 +160,7 @@ async function saveWithReconciliation(attempt) {
         submission.validationChanges = undefined;
         updateControls();
         updateNotice();
-        if (structureDialog.open || authoring.applying) authoring.stale = true;
+        if (structureOpen() || authoring.applying) authoring.stale = true;
         attempt.checkSavePermission();
         if (typeof model.workbook.mergeScope !== 'string' || !model.workbook.mergeScope.trim()) throw error;
 
@@ -189,7 +190,7 @@ async function saveWithReconciliation(attempt) {
 
 export async function save(automatic, attempt) {
     if (submission.changes || authoring.posting || submission.conflictRequiresReload || !model.workbook?.canEdit ||
-        (automatic && (inputState.edit || submission.error || structureDialog.open || sortDialog.open))) return false;
+        (automatic && (inputState.edit || submission.error || structureOpen() || sortDialog.open))) return false;
     if (inputState.edit?.header && editChanged()) return !inputState.edit.composing && renameHeader(inputState.edit, attempt);
     if (!finishEdit()) return false;
     return saveCells(automatic, attempt);
@@ -231,7 +232,7 @@ export async function saveCells(automatic, attempt) {
         }
         submission.automatic = automatic;
         if (data !== model.workbook) showWorkbook(data, !reconciled && !submission.sorts.size);
-        session.setRecoveryNeeded(Boolean(recovery.command), structureDialog.open ? structureDialog : undefined);
+        session.setRecoveryNeeded(Boolean(recovery.command), structureOpen() ? structureSurface().container : undefined);
         // End the flush if the user started another draft while this revision was saving.
         if (editChanged()) return false;
     } catch (error) {

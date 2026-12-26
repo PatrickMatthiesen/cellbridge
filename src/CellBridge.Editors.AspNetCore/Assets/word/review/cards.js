@@ -26,6 +26,13 @@ export function updateReviewNavigation() {
     const disabled = !items.length || review.filter.disabled;
     review.previous.setAttribute('aria-disabled', String(disabled || index === 0));
     review.next.setAttribute('aria-disabled', String(disabled || index === items.length - 1));
+    const changes = reviewLists.changes;
+    const selected = changes.indexOf(currentReviewItem);
+    const unavailable = !changes.length || review.filter.disabled;
+    review.previousChange.disabled = unavailable || selected === 0;
+    review.nextChange.disabled = unavailable || selected === changes.length - 1;
+    review.accept.disabled = review.reject.disabled = unavailable || selected < 0 ||
+        currentReviewItem.canReview === false || !editing.canReview || editing.mode === 'viewing' || writeBlocked();
 }
 
 function selectReviewItem(item) {
@@ -110,6 +117,16 @@ function navigateReview(direction, button) {
     const index = current < 0 ? (direction > 0 ? 0 : items.length - 1) : current + direction;
     const item = items[index];
     selectReviewItem(item).scrollIntoView?.({ block: 'nearest' });
+    showReviewLocation(item);
+}
+
+function navigateChange(direction) {
+    if (reviewNavigationBusy()) return;
+    const changes = reviewLists.changes;
+    const current = changes.indexOf(currentReviewItem);
+    const item = changes[current < 0 ? (direction > 0 ? 0 : changes.length - 1) : current + direction];
+    if (!item) return;
+    openReviewItem(item);
     showReviewLocation(item);
 }
 
@@ -325,4 +342,13 @@ export function bindReviewNavigation({ beginDraft, submitReview }) {
     });
     review.previous.addEventListener('click', () => navigateReview(-1, review.previous));
     review.next.addEventListener('click', () => navigateReview(1, review.next));
+    review.previousChange.addEventListener('click', () => navigateChange(-1));
+    review.nextChange.addEventListener('click', () => navigateChange(1));
+    for (const kind of ['accept', 'reject']) {
+        review[kind].addEventListener('click', () => {
+            if (review[kind].disabled || !currentReviewItem?.kind || reviewNavigationBusy()) return;
+            showPanel(true);
+            reviewCards.get(currentReviewItem)?.querySelector('[data-review-action="' + kind + '"]:enabled')?.click();
+        });
+    }
 }

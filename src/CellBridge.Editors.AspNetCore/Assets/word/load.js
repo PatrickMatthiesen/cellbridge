@@ -48,7 +48,7 @@ export async function load() {
                 snapshot: () => model.revision,
                 busy: () => Boolean(drafts.review || drafts.comment || drafts.object || sync.saving || editing.reviewing || sync.reconciling || writeBlocked() ||
                     view.composing || view.dragging || (editing.canEdit && view.state.storedMarks) ||
-                    paragraphDialog.open || linkDialog.open ||
+                    paragraphDialog.open || linkDialog.open || document.activeElement?.closest('.word-measures') ||
                     controls.tools.querySelector(':is([role="combobox"], #word-style-expand)[aria-expanded="true"]')),
                 load: signal => request({ signal }),
                 install: installPeerRevision,

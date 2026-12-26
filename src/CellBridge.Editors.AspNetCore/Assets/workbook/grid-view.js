@@ -2,7 +2,7 @@ import { canAuthorStructure, canOpenContextMenu, isContextMenuKey } from './acti
 import { columnCount, columnName, columnNames, rowCount } from './addresses.js';
 import { element, filterDialog, grid } from './elements.js';
 import {
-    frozenColumns, frozenRows, hasVisibleSelection, leftOf, measurePanes, measureSheet, topOf, widthOf
+    frozenColumns, frozenRows, hasVisibleSelection, headerWidth, leftOf, measurePanes, measureSheet, topOf, widthOf
 } from './geometry.js';
 import { updateInputNavigation } from './inputs.js';
 import { renderedCell, renderedRows } from './paint.js';
@@ -135,7 +135,7 @@ export function filterArrow(column) {
 }
 
 export function updateContextHeaderStops() {
-    const buttons = window.CellBridgeMenu && canAuthorStructure() && hasVisibleSelection()
+    const buttons = headerWidth && window.CellBridgeMenu && canAuthorStructure() && hasVisibleSelection()
         ? [columnHeaders[cursor.active.column], renderedRows.get(cursor.active.row)?.header]
             .map(header => header?.querySelector('button')).filter(Boolean)
         : [];

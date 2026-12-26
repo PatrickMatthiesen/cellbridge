@@ -89,7 +89,7 @@ export function bindNavigation() {
         } else if (key === 'escape' && !review.panel.hidden && review.panel.contains(event.target)) {
             event.preventDefault();
             review.close.click();
-        } else if (!controls.findPanel.hidden && key === 'escape') {
+        } else if (key === 'escape' && (!controls.findPanel.hidden || controls.outline.contains(event.target))) {
             event.preventDefault();
             closeFind();
         } else if (!controls.findPanel.hidden && (key === 'f3' || (key === 'enter' && event.target === controls.findText))) {

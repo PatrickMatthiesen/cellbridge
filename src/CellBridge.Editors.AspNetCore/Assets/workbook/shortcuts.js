@@ -1,7 +1,7 @@
 import { parseAddress } from './addresses.js';
 import { updateControls } from './controls.js';
 import { updateNotice } from './draft.js';
-import { fixFormula, redoButton, saveButton, undoButton, valueBar } from './elements.js';
+import { fixFormula, redoButton, saveButton, showFormulaBar, undoButton, valueBar } from './elements.js';
 import { clearFilter } from './filter.js';
 import { finishEdit } from './formulas.js';
 import { positionVisible } from './geometry.js';
@@ -24,6 +24,7 @@ export function bindSaveControls() {
         if (!position || !switchSheet(invalid.sheet)) return;
         if (cursor.filterView && !positionVisible(position)) clearFilter();
         select(position);
+        showFormulaBar();
         valueBar.focus({ preventScroll: true });
         valueBar.setSelectionRange(valueBar.value.length, valueBar.value.length);
     });

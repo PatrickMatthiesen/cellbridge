@@ -2,9 +2,9 @@ import { canEditSelection } from './actions.js';
 import { address } from './addresses.js';
 import { decimalCount } from './display.js';
 import {
-    alignments, applyBorder, borderColor, borderEdge, borderStyle, colorTools, currencyButton, decreaseDecimal,
+    alignmentButtons, alignments, applyBorder, borderColor, borderEdge, borderStyle, colorTools, currencyButton, decreaseDecimal,
     element, fontInputs, fontMenus, formatError, formatPanel, formatToggles, formatToolsButton, groupDigits,
-    increaseDecimal, indentInput, noFillButton, numberCodeInput, numberFormat, resetFontButtons
+    increaseDecimal, indentInput, inspector, noFillButton, numberCodeInput, numberFormat, percentStyle, resetFontButtons
 } from './elements.js';
 import {
     containsValidation, entryAt, populatedPositions, readOnlyCell, sameFormatValue, selectedAddresses,
@@ -25,7 +25,7 @@ export function updateFormatControls(resetBorder = false) {
     const visible = hasVisibleSelection();
     const format = visible ? entryAt(model.sheet, address(cursor.active)).format : defaultFormat;
     const selection = { ...format };
-    let disabled = !canEditSelection();
+    let disabled = !inspector.hidden || !canEditSelection();
     let custom = false;
     let unsupportedCode = false;
     unsupportedSelectionEdges.clear();
@@ -103,6 +103,11 @@ export function updateFormatControls(resetBorder = false) {
         select.value = selection[property] === mixedFormat ? 'mixed' : selection[property];
         if (property === 'horizontal') select.title = 'Horizontal alignment: ' + select.selectedOptions[0].label;
     }
+    for (const button of alignmentButtons) {
+        const axis = button.dataset.horizontal ? 'horizontal' : 'vertical';
+        button.disabled = disabled;
+        button.setAttribute('aria-pressed', selection[axis] === mixedFormat ? 'mixed' : String(selection[axis] === button.dataset[axis]));
+    }
     for (const [property, input] of Object.entries(fontInputs)) {
         const mixed = selection[property] === mixedFormat;
         input.disabled = resetFontButtons[property].disabled = disabled;
@@ -116,6 +121,8 @@ export function updateFormatControls(resetBorder = false) {
     const help = unsupportedCode ? customFormatHelp : customCodeHelp;
     numberFormat.value = mixedCode ? 'mixed' : selection.numberFormat;
     numberFormat.disabled = disabled || unsupportedCode;
+    percentStyle.disabled = numberFormat.disabled;
+    percentStyle.setAttribute('aria-pressed', mixedCode ? 'mixed' : String(selection.numberFormat === 'percent'));
     numberFormat.title = custom ? help : 'Number format';
     numberFormat.setAttribute('aria-label', unsupportedCode ? 'Number format. ' + help : 'Number format');
     numberCodeInput.disabled = element('apply-number-code').disabled = numberFormat.disabled;

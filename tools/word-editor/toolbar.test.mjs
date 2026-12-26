@@ -2,15 +2,23 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
+import { readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const script = await readFile(new URL('editor-toolbar.js', assets), 'utf8');
+const icons = await readFile(new URL('editor-icons.js', assets), 'utf8');
 
-async function openEditor(t, name, { width = 1280, stripWidth = 320, scrollWidth = 320 } = {}) {
+async function openEditor(t, name, { width = 1280, stripWidth = 320, scrollWidth = 320, preferences, user = 'Maria' } = {}) {
     const markup = await readFile(new URL(name + '.html', assets), 'utf8');
     const { window } = new JSDOM(markup, { url: 'https://cellbridge.test/editor', runScripts: 'outside-only' });
     t.after(() => window.close());
     const { document } = window;
+    window.innerWidth = width;
+    document.body.dataset.editorUser = user;
+    const system = new window.EventTarget();
+    system.matches = false;
+    window.matchMedia = () => system;
+    for (const [key, value] of Object.entries(preferences ?? {})) window.localStorage.setItem(key, value);
 
     const toolbar = document.querySelector('.editor-toolbar[data-editor]');
     const strip = toolbar.querySelector(':scope > .editor-toolstrip');
@@ -55,11 +63,12 @@ async function openEditor(t, name, { width = 1280, stripWidth = 320, scrollWidth
 
     for (const control of toolbar.querySelectorAll('button, input, select')) control.disabled = false;
 
+    window.eval(icons);
     window.eval(script);
 
     const [left, right] = [...toolbar.querySelectorAll('.editor-strip-scroll')];
     return {
-        window, document, strip, editor, skip, left, right,
+        window, document, strip, editor, skip, left, right, toolbar, system, ribbon: window.CellBridgeRibbon,
         panel: trigger => document.getElementById(trigger.getAttribute('aria-controls')),
         key(target, key, options) {
             const event = new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
@@ -67,7 +76,7 @@ async function openEditor(t, name, { width = 1280, stripWidth = 320, scrollWidth
             return event;
         },
         resize(nextWidth, nextStripWidth = size.stripWidth, nextScrollWidth = size.scrollWidth) {
-            width = nextWidth;
+            window.innerWidth = width = nextWidth;
             size.stripWidth = nextStripWidth;
             size.scrollWidth = nextScrollWidth;
             window.dispatchEvent(new window.Event('resize'));
@@ -108,7 +117,11 @@ for (const [name, triggerSelector, panelId] of [
     ['Slides', '#table-tools-button', 'table-tools'],
 ]) {
     test(name + ' opens and dismisses tool panels by keyboard and pointer', async t => {
-        const { window, document, editor, strip, panel, key } = await openEditor(t, name);
+        const { window, document, editor, strip, panel, key, ribbon } = await openEditor(t, name);
+        if (name === 'Slides') {
+            ribbon.context('table', true);
+            ribbon.select('Table');
+        }
         const trigger = strip.querySelector(triggerSelector);
         assert.equal(trigger.getAttribute('aria-controls'), panelId);
         const tools = panel(trigger);
@@ -184,6 +197,7 @@ test('narrow toolstrip shows scroll buttons, preserves formula focus and reveals
     left.click();
     assert.equal(right.getAttribute('aria-disabled'), 'false');
 
+    window.CellBridgeRibbon.select('Data');
     const sortAsc = strip.querySelector('#sort-ascending');
     const sortDesc = strip.querySelector('#sort-descending');
     for (const [control, start, width] of [[sortAsc, 280, 32], [sortDesc, 330, 32]]) {
@@ -214,4 +228,281 @@ test('narrow toolstrip shows scroll buttons, preserves formula focus and reveals
     assert.ok(strip.contains(document.activeElement));
     key(document.activeElement, 'Escape');
     assert.equal(document.activeElement, formula);
+});
+
+test('tabs use roving focus, reveal the selection on resize and restore Home when a context disappears', async t => {
+    const { document, editor, key, ribbon, toolbar, window, resize } = await openEditor(t, 'Slides');
+    const tabs = [...toolbar.querySelectorAll('[role=tab]')];
+    const current = () => toolbar.querySelector('[role=tab][aria-selected=true]');
+    const panel = tab => document.getElementById(tab.getAttribute('aria-controls'));
+    const table = tabs.find(tab => tab.textContent === 'Table');
+    assert.equal(current().textContent, 'Home');
+    assert.ok(table.hidden);
+    assert.equal(ribbon.select('Table'), false);
+    assert.equal(ribbon.select('Missing'), false);
+
+    editor.focus();
+    current().focus();
+    assert.ok(key(current(), 'ArrowRight').defaultPrevented);
+    assert.equal(current().textContent, 'Insert');
+    assert.equal(document.activeElement, current());
+    key(current(), 'End');
+    assert.equal(current().textContent, 'View');
+    key(current(), 'ArrowRight');
+    assert.equal(current().textContent, 'Home');
+    ribbon.context('table', true);
+    assert.ok(!table.hidden);
+    assert.equal(current().textContent, 'Home');
+    key(current(), 'End');
+    assert.equal(current(), table);
+    assert.deepEqual(tabs.filter(tab => tab.tabIndex === 0), [table]);
+    assert.deepEqual(tabs.filter(tab => !panel(tab).hidden), [table]);
+    assert.equal(panel(table).getAttribute('aria-labelledby'), table.id);
+    key(current(), 'ArrowDown');
+    assert.ok(panel(table).contains(document.activeElement));
+    const list = table.parentElement;
+    Object.defineProperties(list, { clientWidth: { value: 260 }, scrollWidth: { value: 530 } });
+    table.getBoundingClientRect = () => new window.DOMRect(480 - list.scrollLeft, 0, 60, 30);
+    resize(390);
+    assert.ok(table.getBoundingClientRect().right <= list.getBoundingClientRect().left + list.clientWidth);
+    ribbon.context('table', false);
+    assert.equal(current().textContent, 'Home');
+    assert.equal(document.activeElement, current());
+    assert.ok(table.hidden && panel(table).hidden);
+    key(current(), 'Escape');
+    assert.equal(document.activeElement, editor);
+});
+
+test('layout changes preserve the original controls and never overwrite the desktop choice on mobile', async t => {
+    const { document, window, toolbar, resize, key, ribbon } = await openEditor(t, 'Word');
+    const layout = document.getElementById('editor-ribbon-layout');
+    const primary = document.querySelector('[data-mark=bold]');
+    const history = document.querySelector('.editor-history');
+    const original = [primary.parentElement, history.parentElement];
+    const value = () => toolbar.dataset.ribbonLayout;
+    assert.equal(value(), 'classic');
+    assert.ok(history.closest('.masthead'));
+    assert.equal(primary.querySelectorAll('svg[aria-hidden=true]').length, 1);
+    layout.focus();
+    key(layout, 'ArrowDown');
+    const [classic, single] = toolbar.querySelectorAll('[role=menuitemradio]');
+    assert.equal(document.activeElement, classic);
+    assert.equal(classic.getAttribute('aria-checked'), 'true');
+    key(classic, 'ArrowDown');
+    assert.equal(document.activeElement, single);
+    single.click();
+    assert.equal(value(), 'single-line');
+    assert.equal(document.activeElement, layout);
+    assert.equal(layout.getAttribute('aria-expanded'), 'false');
+    assert.equal(single.getAttribute('aria-checked'), 'true');
+    const saved = { ...window.localStorage };
+    layout.click();
+    assert.ok(layout.getAttribute('aria-expanded') === 'true');
+    resize(1023);
+    assert.ok(layout.hidden);
+    assert.equal(layout.getAttribute('aria-expanded'), 'false');
+    assert.equal(document.activeElement, toolbar.querySelector('[role=tab][aria-selected=true]'));
+    assert.equal(ribbon.commands.get('ribbon-classic').execute(), false);
+    assert.deepEqual({ ...window.localStorage }, saved);
+    resize(1024);
+    assert.equal(value(), 'single-line');
+    assert.ok(!layout.hidden);
+    ribbon.select('View');
+    toolbar.querySelector('[data-command-ref=ribbon-classic]').click();
+    assert.equal(value(), 'classic');
+    resize(390);
+    assert.equal(value(), 'single-line');
+    resize(1280);
+    assert.equal(value(), 'classic');
+    assert.equal(document.querySelector('[data-mark=bold]'), primary);
+    assert.equal(document.querySelector('.editor-history'), history);
+    assert.deepEqual([primary.parentElement, history.parentElement], original);
+    const reloaded = await openEditor(t, 'Slides', { preferences: saved });
+    const another = await openEditor(t, 'Workbook', { preferences: saved, user: 'Ravi' });
+    assert.equal(reloaded.toolbar.dataset.ribbonLayout, 'single-line');
+    assert.equal(another.toolbar.dataset.ribbonLayout, 'classic');
+});
+
+test('System follows the OS, manual themes persist per user, and paper preview is confined to Word', async t => {
+    const { document, window, ribbon, system } = await openEditor(t, 'Word');
+    const mode = () => document.body.dataset.editorTheme;
+    const background = document.getElementById('switch-background');
+    const scheme = dark => {
+        system.matches = dark;
+        system.dispatchEvent(new window.Event('change'));
+    };
+    ribbon.select('View');
+    assert.equal(mode(), 'light');
+    assert.equal(document.getElementById('editor-theme-system').getAttribute('aria-pressed'), 'true');
+    assert.ok(background.hidden);
+    scheme(true);
+    assert.equal(mode(), 'dark');
+    assert.equal(document.body.dataset.pageBackground, 'dark');
+    assert.ok(!background.hidden);
+    background.click();
+    assert.equal(document.body.dataset.pageBackground, 'paper');
+    assert.equal(background.getAttribute('aria-pressed'), 'true');
+    document.getElementById('editor-theme-dark').click();
+    scheme(false);
+    assert.equal(mode(), 'dark');
+    const saved = { ...window.localStorage };
+    const reloaded = await openEditor(t, 'Word', { preferences: saved });
+    const sheets = await openEditor(t, 'Workbook', { preferences: saved });
+    const another = await openEditor(t, 'Word', { preferences: saved, user: 'Ravi' });
+    assert.equal(reloaded.document.body.dataset.pageBackground, 'paper');
+    assert.equal(sheets.document.body.dataset.editorTheme, 'dark');
+    assert.equal(sheets.document.getElementById('switch-background'), null);
+    assert.equal(sheets.document.body.dataset.pageBackground, undefined);
+    assert.equal(another.document.body.dataset.editorTheme, 'light');
+    document.getElementById('editor-theme-system').click();
+    assert.equal(mode(), 'light');
+    assert.ok(background.hidden);
+});
+
+test('File keeps the selected tab, uses current metadata and restores the editor after closing help', async t => {
+    const { document, window, key, editor, ribbon } = await openEditor(t, 'Word');
+    const trigger = document.getElementById('editor-file-button');
+    const download = document.getElementById('download-copy');
+    const info = document.getElementById('document-info');
+    const shortcuts = document.getElementById('keyboard-shortcuts');
+    const file = download.closest('.editor-file-menu');
+    const dialog = () => document.querySelector('.editor-help-dialog[open]');
+    ribbon.select('Insert');
+    editor.focus();
+    trigger.click();
+    assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+    assert.equal(document.activeElement, download);
+    key(download, 'End');
+    assert.equal(document.activeElement, shortcuts);
+    key(shortcuts, 'Escape');
+    assert.equal(document.activeElement, trigger);
+    assert.ok(file.hidden);
+    trigger.click();
+    editor.dispatchEvent(new window.Event('pointerdown', { bubbles: true }));
+    assert.ok(file.hidden);
+    document.querySelector('.masthead h1').textContent = 'Report <img>.docx';
+    document.getElementById('save-status').textContent = 'Saving…';
+    trigger.click();
+    info.click();
+    assert.ok(file.hidden);
+    assert.match(dialog().textContent, /Report <img>.docx/);
+    assert.match(dialog().textContent, /Saving…/);
+    assert.equal(dialog().querySelector('img'), null);
+    key(document.activeElement, 'Escape');
+    assert.equal(document.activeElement, editor);
+    assert.equal(dialog(), null);
+    trigger.click();
+    shortcuts.click();
+    assert.match(dialog().textContent, /Alt\+F10/);
+    assert.match(dialog().textContent, /Ctrl\+B/);
+    dialog().querySelector('button').click();
+    assert.equal(document.activeElement, editor);
+    assert.equal(document.querySelector('[role=tab][aria-selected=true]').textContent, 'Insert');
+});
+
+test('closing File help before editing focuses the canvas, then File if the canvas is unavailable', async t => {
+    const { document, editor, key } = await openEditor(t, 'Slides');
+    const trigger = document.getElementById('editor-file-button');
+    const zoom = document.getElementById('zoom');
+    zoom.disabled = false;
+    zoom.focus();
+    trigger.click();
+    document.getElementById('document-info').click();
+    key(document.activeElement, 'Escape');
+    assert.equal(document.activeElement, editor);
+    editor.hidden = true;
+    trigger.click();
+    document.getElementById('keyboard-shortcuts').click();
+    key(document.activeElement, 'Escape');
+    assert.equal(document.activeElement, trigger);
+});
+
+test('secondary placements mirror live state, keep their tab and anchor panels to the visible command', async t => {
+    const { document, ribbon, key } = await openEditor(t, 'Slides');
+    const primary = document.getElementById('insert-shape');
+    const placement = document.querySelector('[data-command-ref=insert-shape]');
+    const current = () => document.querySelector('[role=tab][aria-selected=true]').textContent;
+    const anchors = [];
+    primary.addEventListener('click', () => anchors.push(ribbon.anchor(primary)));
+    assert.ok(primary.closest('[role=tabpanel]').hidden);
+    assert.equal(placement.querySelector('.editor-label').textContent, 'Shapes');
+    assert.equal(placement.querySelectorAll('svg[aria-hidden=true]').length, 1);
+    primary.disabled = true;
+    placement.click(); // The observer has not run yet. Recheck the primary now.
+    assert.deepEqual(anchors, []);
+    await Promise.resolve();
+    assert.ok(placement.disabled);
+    primary.disabled = false;
+    primary.setAttribute('aria-pressed', 'mixed');
+    await Promise.resolve();
+    assert.equal(placement.disabled, false);
+    assert.equal(placement.getAttribute('aria-pressed'), 'mixed');
+    placement.click();
+    assert.deepEqual(anchors, [placement]);
+    assert.equal(current(), 'Home');
+    assert.equal(document.activeElement, placement);
+    ribbon.context('shape', true);
+    ribbon.select('Shape');
+    const reference = document.querySelector('[data-command-ref=text-tools-button]');
+    const tools = document.getElementById('text-tools');
+    reference.focus();
+    key(reference, 'ArrowDown');
+    assert.equal(current(), 'Shape');
+    assert.equal(tools.hidden, false);
+    assert.ok(tools.contains(document.activeElement));
+    key(document.activeElement, 'Escape');
+    assert.ok(tools.hidden);
+    assert.equal(document.activeElement, reference);
+});
+
+test('a direct Table command keeps the narrow strip in place and leaves Table tools closed', async t => {
+    const { document, strip, ribbon } = await openEditor(t, 'Slides', { width: 390, scrollWidth: 1050 });
+    const placement = document.querySelector('[data-command-ref=tableCommand-columnAfter]');
+    const primary = document.querySelector('[data-table-command=columnAfter]');
+    const tools = document.getElementById('table-tools');
+    ribbon.context('table', true);
+    ribbon.select('Table');
+    strip.scrollLeft = 400;
+    const clicks = [];
+    primary.addEventListener('click', () => clicks.push([tools.hidden, strip.scrollLeft]));
+    placement.click();
+    assert.deepEqual(clicks, [[true, 400]]);
+    assert.equal(document.querySelector('[role=tab][aria-selected=true]').textContent, 'Table');
+});
+
+test('File and Review share a single version pane and restore focus to the visible command', async t => {
+    const { document, window, ribbon, key } = await openEditor(t, 'Workbook', { width: 390 });
+    const trigger = document.getElementById('editor-file-button');
+    const primary = document.getElementById('version-history');
+    const placement = document.querySelector('[data-command-ref=version-history]');
+    const calls = [];
+    window.fetch = async url => {
+        calls.push(url);
+        return { ok: false, status: 501 };
+    };
+    window.eval(await readAsset('editor-version-navigation.js'));
+    assert.ok(primary.hidden && placement.hidden);
+    document.body.dataset.apiUrl = '/api/document';
+    document.dispatchEvent(new window.CustomEvent('editorsession', {
+        detail: { loadedVersion: () => 'current', beforeOpen: async () => true }
+    }));
+    await Promise.resolve();
+    assert.ok(!primary.hidden && !placement.hidden);
+    assert.equal(placement.getAttribute('aria-controls'), 'editor-versions');
+    const pane = document.getElementById('editor-versions');
+    Object.defineProperty(pane, 'offsetWidth', { value: window.innerWidth });
+    trigger.click();
+    primary.click();
+    assert.ok(primary.closest('.editor-file-menu').hidden);
+    assert.ok(!pane.hidden && pane.contains(document.activeElement));
+    key(document.activeElement, 'Escape');
+    assert.ok(pane.hidden);
+    assert.equal(document.activeElement, trigger);
+    ribbon.select('Review');
+    placement.click();
+    assert.ok(!pane.hidden && pane.contains(document.activeElement));
+    placement.click();
+    assert.ok(pane.hidden);
+    assert.equal(document.activeElement, placement);
+    assert.deepEqual(calls, Array(2).fill('https://cellbridge.test/api/document/versions?offset=0'));
 });

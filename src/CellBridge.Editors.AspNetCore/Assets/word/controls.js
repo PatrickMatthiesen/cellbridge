@@ -6,11 +6,13 @@ export const controls = {
     name: byId('document-name'), status: byId('save-status'), save: byId('save'), tools: byId('tools'),
     undo: byId('undo'), redo: byId('redo'), style: byId('word-style-expand'),
     font: byId('font-family'), size: byId('font-size'), color: byId('text-color'),
+    grow: byId('word-font-grow'), shrink: byId('word-font-shrink'),
     highlight: byId('text-highlight'), spacing: byId('line-spacing'),
     increaseIndent: byId('increase-indent'), decreaseIndent: byId('decrease-indent'), pageBreak: byId('insert-page-break'),
     painter: byId('format-painter'), painterHint: byId('format-painter-hint'),
     clear: byId('clear-format'), bullet: byId('bullet-list'), ordered: byId('ordered-list'),
-    findToggle: byId('find-toggle'), findPanel: byId('find-panel'), findText: byId('find-text'),
+    findToggle: byId('find-toggle'), replaceToggle: byId('replace-toggle'),
+    findPanel: byId('find-panel'), findText: byId('find-text'),
     replaceText: byId('replace-text'), findPrev: byId('find-prev'), findNext: byId('find-next'),
     replaceOne: byId('replace-one'), replaceAll: byId('replace-all'), findClose: byId('find-close'),
     findMatchCase: byId('find-match-case'), findRegex: byId('find-regex'),
@@ -20,14 +22,20 @@ export const controls = {
     alignments: [...document.querySelectorAll('.tools [data-align]')],
     loading: byId('loading-message'), workspace: byId('workspace'), editor: byId('editor'),
     outline: byId('outline'), outlineItems: byId('outline-items'), outlineEmpty: byId('outline-empty'),
+    navigation: byId('word-outline'), headingList: byId('word-heading-list'), headingFilter: byId('outline-filter'),
+    headingsTab: byId('word-headings'), findTab: byId('word-find'),
     wordCount: byId('word-count'),
     notice: byId('notice'), noticeText: byId('notice-text'), retry: byId('retry'), copy: byId('copy-text'),
 };
 
 export const review = {
     mode: byId('review-mode'), toggle: byId('review-toggle'), count: byId('review-count'),
+    modes: [...controls.tools.querySelectorAll('[data-word-mode]')],
+    previousChange: byId('word-previous-change'), nextChange: byId('word-next-change'),
+    accept: byId('word-accept-change'), reject: byId('word-reject-change'),
     panel: byId('review-panel'), close: byId('review-close'), items: byId('review-items'),
     navigation: byId('review-navigation'), filter: byId('review-filter'), summary: byId('review-summary'),
+    emptyHelp: byId('review-empty-help'),
     draftNote: byId('review-draft-note'),
     context: byId('review-context'),
     previous: byId('review-previous'), next: byId('review-next'), position: byId('review-position'),
@@ -52,6 +60,7 @@ export const objects = {
 
 export const pageSetup = {
     button: byId('word-page-setup'), fields: byId('word-page-fields'),
+    commands: [...toolstrip.querySelectorAll('[data-page-field]')],
     storyStatus: byId('word-story-status'),
     size: byId('word-page-size'), orientation: byId('word-page-orientation'), margins: byId('word-page-margins'),
 };

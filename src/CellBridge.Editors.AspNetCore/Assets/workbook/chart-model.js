@@ -1,7 +1,7 @@
 import { canOpenInteractiveWorksheetAction, canOpenWorksheetAction } from './actions.js';
 import { columnCount, rowCount } from './addresses.js';
 import { chartPositionPreview, grid } from './elements.js';
-import { columnsAt100, leftOf, positionVisible, rowsAt100, topOf, zoom } from './geometry.js';
+import { columnsAt100, leftOf, positionVisible, rowsAt100, topOf } from './geometry.js';
 import { cursor, gesture, model } from './state.js';
 
 export const chartTargets = new WeakMap();
@@ -36,10 +36,11 @@ export function paintChartSelection(node, selected) {
     if (select.getAttribute('aria-pressed') !== String(selected)) select.setAttribute('aria-pressed', selected);
     const remove = node.querySelector('.chart-delete');
     const target = chartTargets.get(node);
-    const cannotDelete = !target || !chartTargetMatches(target) || !canOpenWorksheetAction();
+    const current = target && chartTargetMatches(target);
+    const cannotDelete = !current || !canOpenWorksheetAction();
     if (remove.hidden === selected) remove.hidden = !selected;
     if (remove.disabled !== cannotDelete) remove.disabled = cannotDelete;
-    const cannotEdit = !canOpenInteractiveWorksheetAction();
+    const cannotEdit = !current || !canOpenInteractiveWorksheetAction();
     for (const handle of node.querySelectorAll('.chart-edit, .chart-move, .chart-resize')) {
         if (handle.hidden === selected) handle.hidden = !selected;
         if (handle.disabled !== cannotEdit) handle.disabled = cannotEdit;
@@ -47,7 +48,7 @@ export function paintChartSelection(node, selected) {
 }
 
 export function chartTargetMatches(target) {
-    if (cursor.selectedChart !== target.key || model.sheet?.name !== target.sheet || model.peerRefreshPending) return false;
+    if (cursor.filterView || cursor.selectedChart !== target.key || model.sheet?.name !== target.sheet || model.peerRefreshPending) return false;
     return Boolean(savedChartTarget(target.chart, model.sheet.charts, model.sheet.charts));
 }
 
@@ -66,9 +67,8 @@ export function chartPositionBox({ first, last }) {
     const top = topOf(first.row);
     const width = leftOf(last.column + 1) - left;
     const height = topOf(last.row + 1) - top;
-    const scale = zoom / 100;
     if (columnsAt100[last.column + 1] - columnsAt100[first.column] < 132 ||
-        rowsAt100[last.row + 1] - rowsAt100[first.row] < 100 || width / scale < 132 || height / scale < 100) return;
+        rowsAt100[last.row + 1] - rowsAt100[first.row] < 100) return;
     return { left, top, width, height };
 }
 

@@ -167,12 +167,12 @@ test('worksheet AutoFilter commands save only ranges and restore arrows and sele
         layout: empty, responses: [added, replaced, empty, replaced, empty],
     });
     async function apply(id, kind, range) {
-        get('view-tools-button').click();
+        get('editor-tab-data').click();
         assert.equal(get(id).disabled, false);
-        assert.ok(get(id).textContent.includes(range));
+        assert.ok(get(id).getAttribute('aria-label').includes(range));
         get(id).click();
         await setImmediate();
-        assert.equal(get('view-tools').hidden, true);
+        assert.equal(get('editor-tab-data').getAttribute('aria-selected'), 'true');
         assert.equal(document.activeElement, grid);
         assert.deepEqual(requests.at(-1).body.edit, { kind, sheet: 'Plan', range });
     }
@@ -184,7 +184,7 @@ test('worksheet AutoFilter commands save only ranges and restore arrows and sele
     assert.equal(get('set-auto-filter').disabled, true);
     assert.equal(get('address').value, 'A1:B4');
     select('B2:B5');
-    assert.match(get('set-auto-filter').textContent, /Replace/);
+    assert.match(get('set-auto-filter').getAttribute('aria-label'), /Replace/);
     await apply('set-auto-filter', 'setAutoFilter', 'B2:B5');
     assert.equal(document.querySelectorAll('.filter-arrow').length, 1);
     assert.ok(get('cell-B2').querySelector('.filter-arrow'));
@@ -209,7 +209,7 @@ test('worksheet AutoFilter errors preserve the saved range, header editing and p
         layout, responses: [Response.json({ error: 'Choose a range without hidden rows.' }, { status: 422 })],
     });
     select('A2:B5');
-    get('view-tools-button').click();
+    get('editor-tab-data').click();
     get('set-auto-filter').click();
     await setImmediate();
     assert.match(get('notice-text').textContent, /without hidden rows/);
@@ -355,6 +355,20 @@ test('block writes across hidden rows and structural changes, keep visible edits
     const { document, get, grid, press, select, filter, input, requests } = await open(t);
     select('B2');
     filter('red');
+    assert.ok(get('rule-tools-button').disabled);
+    assert.ok(document.querySelector('[data-structure-command="addRule"]').disabled);
+    assert.equal(get('filter-clear').disabled, false);
+    get('hyperlink').click();
+    input(get('hyperlink-url'), 'https://example.test/');
+    assert.ok(get('filter-clear').disabled);
+    assert.equal(get('filter-clear').title, 'Finish the open dialog first.');
+    assert.ok(get('sheets').lastElementChild.disabled);
+    assert.ok(get('add-sheet').disabled);
+    input(get('hyperlink-url'), '');
+    assert.equal(get('filter-clear').disabled, false);
+    assert.equal(get('sheets').lastElementChild.disabled, false);
+    assert.equal(get('add-sheet').disabled, false);
+    get('structure-cancel').click();
     select('A2:A4');
     get('bold').click();
     assert.match(get('notice-text').textContent, /filter view/);
@@ -375,6 +389,7 @@ test('block writes across hidden rows and structural changes, keep visible edits
     assert.equal(get('undo').disabled, false);
     get('undo').click();
     assert.equal(get('filter-clear').hidden, true);
+    assert.equal(get('rule-tools-button').disabled, false);
     select('B2');
     assert.equal(bar.value, 'Red');
     assert.equal(get('save').disabled, true);
@@ -588,7 +603,7 @@ test('saved filters show hidden values, add a second column and clear one or all
     await setImmediate();
     assert.deepEqual(requests[4].body, { version: 'v4', history: 'h4', restore: 'h4' });
     assert.equal(document.querySelectorAll('.filter-arrow.is-filtered').length, 2);
-    get('view-tools-button').click();
+    get('editor-tab-data').click();
     get('clear-auto-filter-criteria').click();
     await setImmediate();
     assert.deepEqual(requests[5].body.edit, clear);

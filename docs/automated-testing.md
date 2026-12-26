@@ -278,8 +278,8 @@ dotnet run --project tests/CellBridge.Editor.BrowserTests
 On Linux, use `install --with-deps chromium` if Chromium's system libraries are
 missing. Append `-- word`, `-- excel` or `-- slides` to run a single editor.
 Each editor has a blank document test and a test with an existing file. The
-runner checks skip links, keyboard focus, access to the toolbar on narrow
-screens and the availability of commands for the current selection.
+runner checks skip links, keyboard focus, pinned actions, ribbon layout
+and theme preferences, narrow screens and selection-specific commands.
 Authoring checks include navigating
 a nested Word table while editing, sorting related Excel columns and selecting
 a chart, and moving PowerPoint objects and slides with Undo. The Slides runner
@@ -293,11 +293,13 @@ checks the downloads with Open XML validation and assertions for the edits.
 Run `npm ci` and `npm run build` in `tools/word-editor` before building the .NET
 projects after JavaScript or CSS changes. The entry points under
 `src/CellBridge.Editors.AspNetCore/Assets/entries` assemble shared controls and
-each editor. The build writes minified files under `Assets/bundles` and rebuilds
+each editor. See the [editor UI architecture](editor-ui-architecture.md)
+for the command registry, tab map and theme tokens.
+The build writes minified files under `Assets/bundles` and rebuilds
 `word-engine.js` and its license notice. CI checks the committed outputs.
 
 Run `npm test` in the same directory for JavaScript checks,
-including toolbar interactions, browser presence, save and recovery. On a machine
+including ribbon interactions, browser presence, save and recovery. On a machine
 with limited memory, run the same tests one file at a time with
 `node --test --test-concurrency=1`.
 
@@ -321,11 +323,15 @@ Use **New document** to create a blank Word document, Excel workbook and
 PowerPoint presentation with fresh names. Open each with **Edit in browser**.
 
 1. At desktop width, Tab to the skip link and activate it. Press Alt+F10 to
-   reach the toolbar. Press Escape to return to the editor. Open a toolbar
-   menu and press Escape to return to its button. Check that the toolbar
-   controls stay in place when you change the selection and that unavailable
-   controls are disabled. Press Alt+Q to find a command, use the arrow keys
-   to navigate results and press Escape to return to the original selection.
+   reach the ribbon. Press Escape to return to the editor. Open **File**
+   and press Escape to return to its button. Change tabs and check that
+   Undo, Redo, search and Save stay visible. Select an object to show its
+   tools. Press Alt+Q to find a command, use the arrow keys to navigate
+   results and press Escape to return to the original selection. Choose
+   **Dark** in **View** and **Single-Line Ribbon** from the layout menu.
+   Reload to check both settings. In Word, try **Switch Background** and
+   check that the document stays saved. Return to **Classic Ribbon** and
+   **System**.
 2. In Word, repeat `This paragraph wraps across several lines.` six times in
    the first paragraph. Type `Spacing control` in the second paragraph.
    Select one word with Shift and the arrow keys. Use Alt+F10 and Tab to reach
@@ -377,7 +383,7 @@ PowerPoint presentation with fresh names. Open each with **Edit in browser**.
    that B1 still shows 11 and its formula now uses `Points`. Leave `=SUM(A1`
    unfinished in B2 and verify that B1 stays at 11. Double-click the column
    divider, correct the formula with **Edit formula** and save.
-   Select C1:C2, open **Validation options** and use **Dropdown** to
+   Select C1:C2, open **Data** and use **Dropdown** to
    add `Ready` and `Done` on separate lines. Choose `Ready` in C2, reload and
    check that the value and both choices remain.
 4. In Slides, type `Formatting check` in the title box and `Body text` in the
@@ -404,11 +410,11 @@ PowerPoint presentation with fresh names. Open each with **Edit in browser**.
    thumbnail and choose **Duplicate slide**. Check that the copy appears
    immediately after it. Check that Undo removes the copy and Redo restores it.
    Focus a thumbnail and check that Ctrl+D duplicates that slide.
-5. At 390 and 320 CSS pixels, use the arrows at each end of the toolbar to
+5. At 390 and 320 CSS pixels, use the arrows at each end of the ribbon to
    reach both ends of the strip. Tab through the controls and check that
    focus stays visible. In Word, check the highlight and spacing pickers and
    edit a narrow table cell. Check that Excel keeps its cell selection and
-   Slides keeps its active paragraph while you scroll the toolbar. Open the
+   Slides keeps its active paragraph while you scroll the ribbon. Open the
    slide layout gallery and check that it fits on screen.
 6. Choose **Save** and wait for confirmation. Use **Back** and reopen each
    file to check the edits. For desktop rendering, open the saved files with

@@ -87,16 +87,16 @@ export function recoveryReport() {
             latest.push('Original picture\n' + draft.original);
         }
     }
-    const draft = recoveryDialogDraft();
-    if (draft) {
-        local.push('Current dialog draft\n' + draft.local);
+    for (const [kind, draft] of [['chart', recoveryChartDraft()], ['dialog', recoveryDialogDraft()]]) {
+        if (!draft) continue;
+        local.push(`Current ${kind} draft\n` + draft.local);
         original.push(draft.original);
-        latest.push('Original state for the dialog draft\n' + draft.original);
+        latest.push(`Original state for the ${kind} draft\n` + draft.original);
     }
     return { local: local.join('\n\n'), comparison: (useLatest ? latest : original).join('\n\n'), latest: useLatest };
 }
 
-function recoveryDialogDraft() {
+function recoveryChartDraft() {
     if (drafts.chart?.address.edit === 'chartSeries') {
         const { series, shape } = drafts.chart.address;
         const changes = seriesChanges();
@@ -112,6 +112,9 @@ function recoveryDialogDraft() {
         return recoveryCommand({ kind: 'chartPoint', slide: drafts.chartView.number, shape,
             chartPoint: { series, point, expected, value } }, drafts.chartView.slide);
     }
+}
+
+function recoveryDialogDraft() {
     if (drafts.authoring?.dialog.open && changedDialogFields(drafts.authoring.submitted ?? drafts.authoring.initial)) {
         const { dialog, getEdit, slide, number, initial } = drafts.authoring;
         const edit = getEdit();

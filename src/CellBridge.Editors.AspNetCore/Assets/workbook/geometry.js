@@ -20,7 +20,8 @@ export let frozenColumns = 0;
 export let rowsAt100;
 export let columnsAt100;
 export let zoom = 100;
-export const headerWidth = parseFloat(style.getPropertyValue('--row-header'));
+const baseHeaderWidth = parseFloat(style.getPropertyValue('--row-header'));
+export let headerWidth = baseHeaderWidth;
 
 export const leftOf = column => columnOffsets[column];
 export const topOf = row => rowOffsets[row];
@@ -71,14 +72,51 @@ export function reconcileSelection() {
     cursor.active = cursor.end = position ? anchorAt(position) : cursor.active;
 }
 
-function offsets(count, start, dimensions, fallback, toPixels, percent = zoom) {
+function axisPixels(axis) {
+    const layout = model.sheet?.layout;
+    const row = axis === 'row';
+    const toPixels = row ? rowPixels : columnPixels;
+    const fallback = row
+        ? layout ? rowPixels(layout.defaultRowHeight ?? 15) : baseRow
+        : layout ? columnPixels(layout.defaultColumnWidth ?? 64 / 7) : baseColumn;
+    const dimensions = displayedSizes(axis);
+    return index => {
+        const size = dimensions?.[index + 1];
+        return Number.isFinite(size) && size >= 0 ? toPixels(size) : fallback;
+    };
+}
+
+function offsets(count, start, pixels, percent = zoom) {
     const values = [start];
     for (let index = 0; index < count; index++) {
-        const size = dimensions?.[index + 1];
-        const pixels = Number.isFinite(size) && size >= 0 ? toPixels(size) : fallback;
-        values.push(values[index] + Math.round(pixels * percent / 100));
+        values.push(values[index] + Math.round(pixels(index) * percent / 100));
     }
     return values;
+}
+
+// Measure from the original dimensions. Scaling the already-rounded offsets
+// can make successive Fit clicks alternate between two clipped ranges.
+export function fitRangeZoom({ top, left, bottom, right }, minimum, maximum) {
+    const width = axisPixels('column');
+    const height = axisPixels('row');
+    const { frozenColumns = 0, frozenRows = 0 } = model.sheet.layout ?? {};
+    function fits(percent, space, pixels, first, last, frozen, hidden) {
+        for (let index = 0; index <= last; index++) {
+            if (index < first && index >= frozen || hidden?.has(index)) continue;
+            space -= Math.round(pixels(index) * percent / 100);
+            if (space < 0) return false;
+        }
+        return true;
+    }
+    while (minimum < maximum) {
+        const percent = Math.ceil((minimum + maximum) / 2);
+        const heading = headingHeight ? Math.round(baseRow * percent / 100) : 0;
+        if (fits(percent, grid.clientWidth - headerWidth - 2, width, left, right, frozenColumns) &&
+            fits(percent, grid.clientHeight - heading - 2, height, top, bottom, frozenRows, cursor.filterView?.hidden)) {
+            minimum = percent;
+        } else maximum = percent - 1;
+    }
+    return minimum;
 }
 
 export function indexAt(values, coordinate) {
@@ -102,7 +140,7 @@ function frozenCount(count, offsets, viewport, reserve) {
 
 export function measurePanes(force) {
     const layout = model.sheet?.layout;
-    const row = frozenCount(layout?.frozenRows, rowOffsets, grid.clientHeight, headingHeight);
+    const row = frozenCount(layout?.frozenRows, rowOffsets, grid.clientHeight, baseRow * zoom / 100);
     const column = frozenCount(layout?.frozenColumns, columnOffsets, grid.clientWidth, baseColumn * zoom / 100);
     if (!force && row === frozenRows && column === frozenColumns) return false;
     frozenRows = row;
@@ -111,16 +149,12 @@ export function measurePanes(force) {
 }
 
 export function measureSheet() {
-    const layout = model.sheet?.layout;
-    const defaultWidth = layout ? columnPixels(layout.defaultColumnWidth ?? 64 / 7) : baseColumn;
-    const defaultHeight = layout ? rowPixels(layout.defaultRowHeight ?? 15) : baseRow;
-    const heights = displayedSizes('row');
-    const widths = displayedSizes('column');
-    rowOffsets = offsets(rowCount, headingHeight, heights, defaultHeight, rowPixels);
-    columnOffsets = offsets(columnCount, headerWidth, widths, defaultWidth, columnPixels);
-    rowsAt100 = zoom === 100 ? rowOffsets : offsets(rowCount, baseRow, heights, defaultHeight, rowPixels, 100);
-    columnsAt100 = zoom === 100 ? columnOffsets
-        : offsets(columnCount, headerWidth, widths, defaultWidth, columnPixels, 100);
+    const heights = axisPixels('row');
+    const widths = axisPixels('column');
+    rowOffsets = offsets(rowCount, headingHeight, heights);
+    columnOffsets = offsets(columnCount, headerWidth, widths);
+    rowsAt100 = zoom === 100 ? rowOffsets : offsets(rowCount, headingHeight ? baseRow : 0, heights, 100);
+    columnsAt100 = zoom === 100 ? columnOffsets : offsets(columnCount, headerWidth, widths, 100);
     hasHiddenRows = rowsAt100.some((value, i) => i > 0 && value === rowsAt100[i - 1]);
     hasHiddenColumns = columnsAt100.some((value, i) => i > 0 && value === columnsAt100[i - 1]);
     // Keep native dimensions for sizing and unhide commands, even at 100% zoom.
@@ -139,9 +173,10 @@ export const columnPixels = width => Math.floor(width * columnDigitWidth);
 export const rowPixels = points => points * 4 / 3;
 export const maximumAxisSize = { row: 409, column: 255 };
 
-export function setZoomLevel(percent) {
+export function setZoomLevel(percent, headings) {
     zoom = percent;
-    headingHeight = Math.round(baseRow * zoom / 100);
+    headingHeight = headings ? Math.round(baseRow * zoom / 100) : 0;
+    headerWidth = headings ? baseHeaderWidth : 0;
 }
 
 export function savedSizes(worksheet, axis) {

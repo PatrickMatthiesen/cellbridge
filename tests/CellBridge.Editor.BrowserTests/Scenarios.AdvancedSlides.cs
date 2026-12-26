@@ -120,6 +120,7 @@ internal static partial class Scenarios
         await Expect(cell).ToHaveTextAsync(OriginalGroupedCell);
         await CheckGroupedHeadingMenuAsync(page);
         await cell.ClickAsync();
+        await OpenTabAsync(page, "Table");
         var tablePanel = await OpenToolPanelAsync(page, page.Locator("#table-tools-button"));
         await tablePanel.Locator("#table-edit-cell").ClickAsync();
         var cellText = page.Locator("#canvas td #cell-text");

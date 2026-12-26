@@ -3,7 +3,7 @@ import { address, parseAddress, rangeLabel } from './addresses.js';
 import { record } from './cells.js';
 import { updateControls, updateValueBar } from './controls.js';
 import { draftEntry, editChanged, editWorksheet, setNotice } from './draft.js';
-import { editor, element, functionButton, grid, sheetPicker, tabs, valueBar } from './elements.js';
+import { editor, element, functionButton, grid, sheetPicker, showFormulaBar, tabs, valueBar } from './elements.js';
 import { entryAt, rangeIndexContains, readOnlyCell, validationAt, validationInputMode } from './entries.js';
 import { refreshFilter } from './filter-view.js';
 import { activeBox, bounds, frozenColumns, frozenRows, hasVisibleSelection, placeBox } from './geometry.js';
@@ -227,13 +227,20 @@ export function showFunctionPanel(event) {
     if (event.key !== 'F3' || !event.shiftKey || event.ctrlKey || event.altKey || event.metaKey ||
         event.isComposing || functionButton.disabled) return false;
     event.preventDefault();
-    if (!event.repeat) formulaHelp.togglePanel(true);
+    if (!event.repeat) {
+        showFormulaBar();
+        formulaHelp.togglePanel(true);
+    }
     return true;
 }
 
 export function bindFormulaEditor(handlers) {
     commands = handlers;
+    // The function catalog lives in the formula bar. A ribbon invocation
+    // must reveal its controls before the catalog computes its position.
+    functionButton.addEventListener('click', showFormulaBar, { capture: true });
     expandFormula.addEventListener('click', () => {
+        showFormulaBar();
         const expanded = expandFormula.getAttribute('aria-expanded') === 'true';
         expandFormula.setAttribute('aria-expanded', !expanded);
         expandFormula.title = expanded ? 'Expand formula bar' : 'Collapse formula bar';

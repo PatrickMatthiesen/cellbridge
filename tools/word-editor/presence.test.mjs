@@ -221,7 +221,7 @@ test('absent scope and a cross-origin API each leave collaboration idle', async 
     }
 });
 
-for (const [name, firstAction] of [['Word', '.word-document-actions'], ['Workbook', '#find'], ['Slides', '#present']]) {
+for (const [name, firstAction] of [['Word', '.review-tools'], ['Workbook', '#cell-note'], ['Slides', '#present']]) {
     test(name + ' discloses all collaborators and is quiet when alone', async t => {
         const names = ['Ada Lovelace', 'Grace Hopper', 'Katherine Johnson', '<jo>', 'Morgan'];
         const page = openSession(t, {

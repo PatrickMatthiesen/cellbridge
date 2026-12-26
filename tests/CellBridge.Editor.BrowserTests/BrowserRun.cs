@@ -9,7 +9,7 @@ namespace CellBridge.Editor.BrowserTests;
 
 internal static partial class BrowserRun
 {
-    private static readonly ViewportSize Desktop = new() { Width = 1440, Height = 1000 };
+    private static readonly ViewportSize Desktop = new() { Width = 1440, Height = 900 };
     private static readonly ViewportSize Laptop = new() { Width = 1280, Height = 720 };
     private static readonly ViewportSize Narrow = new() { Width = 390, Height = 844 };
     private static readonly Scenario[] ScenariosToRun =
@@ -48,15 +48,20 @@ internal static partial class BrowserRun
     {
         using var playwright = await Playwright.CreateAsync();
         await using var browser = await playwright.Chromium.LaunchAsync(new() { Headless = true });
-        await using var context = await browser.NewContextAsync(new()
+        var options = new BrowserNewContextOptions
         {
             // Program checks that this disposable host has a loopback origin.
             IgnoreHTTPSErrors = true,
             ViewportSize = Desktop,
             AcceptDownloads = true,
-        });
-        context.SetDefaultTimeout(15_000);
-        await SignInAsync(context, library, login, password);
+        };
+        // Reuse authentication, but isolate each scenario's ribbon and theme preferences.
+        await using (var loginContext = await browser.NewContextAsync(options))
+        {
+            loginContext.SetDefaultTimeout(15_000);
+            await SignInAsync(loginContext, library, login, password);
+            options.StorageState = await loginContext.StorageStateAsync();
+        }
 
         Directory.CreateDirectory(evidenceDirectory);
         Console.WriteLine($"Evidence directory {evidenceDirectory}");
@@ -64,6 +69,8 @@ internal static partial class BrowserRun
         foreach (var scenario in ScenariosToRun.Where(scenario => filter is null || scenario.Format == filter))
         {
             shutdown.ThrowIfCancellationRequested();
+            await using var context = await browser.NewContextAsync(options);
+            context.SetDefaultTimeout(15_000);
             var page = await context.NewPageAsync();
             var failures = new PageFailures(page);
             Console.WriteLine($"Running {scenario.Name}.");
@@ -214,7 +221,7 @@ internal static partial class BrowserRun
         await Expect(page.Locator(".editor-toolbar")).ToBeVisibleAsync();
         // The toolbar's ResizeObserver updates scroll buttons after viewport changes.
         await page.EvaluateAsync("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
-        var overflow = await page.Locator(".masthead, .editor-toolbar, .slide-status, #word-status-bar, .workbook-footer").EvaluateAllAsync<string[]>(
+        var overflow = await page.Locator(".masthead, .editor-toolbar, .slide-status, #word-status-bar, .workbook-footer, .status-bar").EvaluateAllAsync<string[]>(
             """
             sections => sections.flatMap(section => {
                 const bounds = section.getBoundingClientRect();
@@ -222,17 +229,21 @@ internal static partial class BrowserRun
                 const right = Math.min(document.documentElement.clientWidth, bounds.right);
                 const overflow = [];
                 const strip = section.querySelector('.editor-toolstrip');
-                if (strip && window.innerWidth >= 1280 && (strip.scrollWidth > strip.clientWidth + 1 ||
-                    strip.getBoundingClientRect().height > 46))
-                    overflow.push("Desktop tools must fit on one row");
+                if (strip && window.innerWidth >= 1280 && document.body.dataset.ribbonLayout === 'classic' &&
+                    strip.scrollWidth > strip.clientWidth + 1)
+                    overflow.push(`Classic ribbon (${strip.scrollWidth}px of ${strip.clientWidth}px)`);
+                if (strip && document.body.dataset.ribbonLayout === 'single-line' && strip.clientHeight > 50)
+                    overflow.push(`Single-line ribbon is ${strip.clientHeight}px high`);
                 if (section.scrollWidth > section.clientWidth + 1)
                     overflow.push(`${section.className} (${section.scrollWidth}px of ${section.clientWidth}px)`);
                 for (const control of section.querySelectorAll('a[href], button, input, select, textarea, summary')) {
-                    const rect = control.getBoundingClientRect();
+                    // The Word style strip scrolls independently inside the ribbon.
+                    const gallery = control.closest('#word-style-gallery:not([data-expanded])');
+                    const rect = (gallery ?? control).getBoundingClientRect();
                     if (!rect.width || !rect.height || getComputedStyle(control).visibility !== 'visible') continue;
                     if (rect.left >= left - 1 && rect.right <= right + 1) continue;
-                    const scroller = control.closest('.editor-toolstrip');
-                    if (scroller && window.innerWidth < 1280) {
+                    const scroller = control.closest('.editor-toolstrip, .editor-tab-list');
+                    if (scroller) {
                         const overflowX = getComputedStyle(scroller).overflowX;
                         if (overflowX === 'auto' || overflowX === 'scroll') {
                             const clip = scroller.getBoundingClientRect();
@@ -267,6 +278,12 @@ internal static partial class BrowserRun
         await zoom.SelectOptionAsync(new SelectOptionValue { Label = "125%" });
         if (await canvas.EvaluateAsync<double>("slide => slide.getBoundingClientRect().width") <= width)
             throw new InvalidOperationException("Zooming to 125% did not enlarge the slide.");
+        await page.Locator("#zoom-slider").FillAsync("118");
+        await Expect(zoom).ToHaveValueAsync("1.18");
+        await page.Locator("#zoom-fit").ClickAsync();
+        await Expect(zoom).ToHaveValueAsync("1");
+        if (Math.Abs(await canvas.EvaluateAsync<double>("slide => slide.getBoundingClientRect().width") - width) > 1)
+            throw new InvalidOperationException("Fit did not restore the slide to its original width.");
     }
 
     private static void Validate<T>(string path, Func<string, bool, T> open, Action<T> check) where T : OpenXmlPackage

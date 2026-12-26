@@ -6,10 +6,10 @@
     grid-template-areas: "header side" "current side";
     gap: 10px var(--gap);
     padding: var(--gap);
-    color: #f5f7fb;
+    color: var(--cb-text-primary);
 }
 .presenter #draw-hint { display: none; }
-.presenter .stage { grid-area: current; background: #08090c; }
+.presenter .stage { grid-area: current; background: var(--cb-ink); }
 #presenter-header, #presenter-elapsed, #presenter-live { display: flex; align-items: center; gap: 8px; }
 #presenter-header { grid-area: header; justify-content: space-between; }
 #presenter-live, #presenter-side h2 { margin: 0; font-size: 14px; font-weight: 600; }
@@ -18,10 +18,10 @@
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    background: #61d6a5;
+    background: var(--cb-success);
 }
-#presenter-elapsed, #presenter-end, #presenter-notes[data-empty] { color: #b6c1d1; }
-#presenter-timer { font-size: 20px; font-variant-numeric: tabular-nums; color: white; }
+#presenter-elapsed, #presenter-end, #presenter-notes[data-empty] { color: var(--cb-text-muted); }
+#presenter-timer { font-size: 20px; font-variant-numeric: tabular-nums; color: var(--cb-paper); }
 #presenter-side {
     grid-area: side;
     display: grid;
@@ -52,7 +52,7 @@
 #presenter-end { margin: auto; }
 #presenter-speaker {
     padding: var(--gap);
-    background: #1d222d;
+    background: var(--cb-bg-surface);
     border-radius: 8px;
 }
 #presenter-notes {
@@ -61,9 +61,9 @@
     overflow-wrap: anywhere;
     font-size: clamp(16px, 1.35vw, 22px);
     line-height: 1.5;
-    scrollbar-color: #69758a transparent;
+    scrollbar-color: var(--cb-scrollbar) transparent;
 }
-#presenter-notes:focus-visible, #audience-fullscreen:focus-visible { outline: 2px solid white; outline-offset: 2px; }
+#presenter-notes:focus-visible, #audience-fullscreen:focus-visible { outline: 2px solid var(--cb-paper); outline-offset: 2px; }
 @media (max-width: 680px) and (orientation: portrait) {
     .presenter .workspace {
         grid-template-areas: "header" "current" "side";
@@ -77,15 +77,15 @@
     #presenter-side { grid-template-rows: 46% minmax(0, 1fr); }
 }
 
-body.audience { background: black; overflow: hidden; }
+body.audience { background: var(--cb-ink); overflow: hidden; }
 #audience-fullscreen {
     align-self: flex-end;
     margin: 6px 12px;
     min-height: 40px;
     padding: 0 14px;
-    background: #101216db;
-    color: white;
-    border-color: #ffffff59;
+    background: var(--cb-bg-canvas);
+    color: var(--cb-paper);
+    border-color: var(--cb-border-strong);
 }
-#audience-fullscreen:enabled:hover { background: #303746; }
+#audience-fullscreen:enabled:hover { background: var(--cb-bg-hover); }
 :fullscreen #audience-fullscreen { display: none; }

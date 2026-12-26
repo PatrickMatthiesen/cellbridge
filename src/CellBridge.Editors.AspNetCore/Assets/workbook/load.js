@@ -6,7 +6,7 @@ import { updateControls } from './controls.js';
 import { setNotice } from './draft.js';
 import {
     alignments, colorTools, element, filterDialog, findBar, fontInputs, grid, nameBox, numberFormat,
-    placeholder, retry, sheetNameForm, structureDialog, tabs, toolbar
+    placeholder, retry, sheetNameForm, structureOpen, tabs, toolbar
 } from './elements.js';
 import { readOnlyCell } from './entries.js';
 import { refreshFilter } from './filter-view.js';
@@ -170,9 +170,9 @@ export async function load() {
                 onPeerChange: pending => {
                     if (model.peerRefreshPending === pending) return;
                     model.peerRefreshPending = pending;
-                    if (pending && structureDialog.open && authoring.target?.chartTarget) {
+                    if (pending && structureOpen() && authoring.target?.chartTarget) {
                         authoring.stale = true;
-                        showStructureMessage('The workbook changed. Close this dialog and select the chart again.');
+                        showStructureMessage('The workbook changed. Close this panel and select the chart again.');
                         configureStructure();
                     }
                     updateControls();

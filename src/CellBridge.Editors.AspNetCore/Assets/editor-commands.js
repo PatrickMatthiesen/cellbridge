@@ -2,10 +2,9 @@
     'use strict';
 
     const heading = document.querySelector('.masthead > .editor-heading');
-    const masthead = heading?.parentElement;
     const toolbar = document.querySelector('.editor-toolbar[data-editor]');
-    const strip = toolbar?.querySelector(':scope > .editor-toolstrip');
-    if (!heading || !strip) return;
+    const registry = window.CellBridgeRibbon?.commands;
+    if (!heading || !toolbar || !registry) return;
 
     const editor = toolbar.dataset.editor;
     const schemeKey = 'cellbridge.shortcuts';
@@ -14,7 +13,6 @@
     const modifier = mac ? 'Meta' : 'Control';
     const keyNames = { Control: 'Ctrl', Meta: '⌘', Alt: mac ? '⌥' : 'Alt', Escape: 'Esc' };
     const shortcuts = 'Control+Shift+p Meta+Shift+p Alt+q Alt+/';
-    const controls = 'button[type="button"], select:not([multiple]), input:is([type="color"], [type="number"]), a[download]';
     const concealed = '[hidden], [inert], [aria-hidden="true"]';
 
     function read(key) {
@@ -63,43 +61,11 @@
         return node;
     }
 
-    // Most commands use their existing toolbar glyph. Navigation and contextual
-    // actions use the same 24-unit view box and stroke weight.
-    const paths = {
-        tools: 'M2 5h10M2 10h6M2 15h6m10-1 4 5m-2.5-9a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0',
-        search: 'M15 15l6 6M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0',
-        arrow: 'M4 12h16m-6-6 6 6-6 6',
-        chevron: 'm9 6 6 6-6 6',
-        close: 'M6 6l12 12M6 18 18 6',
-        keyboard: 'M2 5h20v14H2zM5 9h.1M9 9h.1M13 9h.1M17 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8',
-        heading: 'M5 5v14M19 5v14M5 12h14',
-        page: 'M5 3h9l5 5v13H5zM14 3v5h5M8 12h8M8 16h6',
-        sheet: 'M3 4h18v16H3zM3 9h18M3 14h18M9 9v11',
-        range: 'M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5M8 8h8v8H8z',
-        slide: 'M3 5h18v14H3zM6 9h9M6 13h5',
-        shape: 'M3 3h12v6M9 15H3V3M21 15a6 6 0 1 1-12 0 6 6 0 0 1 12 0',
-        column: 'M3 4h18v16H3zM9 4v16M15 4v16',
-        row: 'M3 3h18v18H3zM3 9h18M3 15h18',
-        filter: 'M3 4h18l-7 9v6l-4 2v-8z',
-        table: 'M3 4h18v16H3zM3 9h18M3 14h18M9 4v16M15 4v16',
-        edit: 'M4 16 16 4l4 4L8 20H4zM13 7l4 4',
-        delete: 'M3 6h18M6 6l1 15h10l1-15M9 6V3h6v3m-5 4v7m4-7v7',
-        note: 'M4 3h16v12l-6 6H4zM14 21v-6h6M8 8h8M8 12h4',
-        link: 'M10 14l4-4M7 11l-2 2a4 4 0 0 0 6 6l2-2m4-4 2-2a4 4 0 0 0-6-6l-2 2',
-        copy: 'M8 8h13v13H8zM5 16H3V3h13v2',
-        plus: 'M12 5v14M5 12h14',
-        type: 'M4 7V4h16v3m-8-3v16m-4 0h8',
-        action: 'M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-6 2v4'
-    };
-
     function glyph(source) {
-        const icon = source?.cloneNode ? source.cloneNode(true) : document.createElementNS('http://www.w3.org/2000/svg', 'svg');
         if (!source?.cloneNode) {
-            icon.setAttribute('viewBox', '0 0 24 24');
-            const path = document.createElementNS(icon.namespaceURI, 'path');
-            path.setAttribute('d', paths[source] || paths.action);
-            icon.append(path);
+            return window.CellBridgeIcons?.create(source || 'action') ?? element('span');
         }
+        const icon = source.cloneNode(true);
         icon.removeAttribute('id');
         icon.querySelectorAll('[id]').forEach(node => node.removeAttribute('id'));
         icon.setAttribute('aria-hidden', 'true');
@@ -122,7 +88,7 @@
     trigger.setAttribute('aria-controls', 'editor-command-panel');
     const hint = element('span', 'editor-command-hint');
     hint.setAttribute('aria-hidden', 'true');
-    trigger.append(glyph('tools'), element('span', 'editor-command-label', 'Search tools'), hint);
+    trigger.append(glyph('search'), element('span', 'editor-command-label', 'Search tools and actions...'), hint);
     heading.after(trigger);
 
     const panel = element('dialog', 'editor-command-panel');
@@ -163,7 +129,7 @@
     const schemes = element('div', 'editor-command-schemes');
     schemes.setAttribute('role', 'group');
     schemes.setAttribute('aria-label', 'Shortcut scheme');
-    schemes.append(glyph('keyboard'));
+    schemes.append(glyph('keyboard'), element('span', 'editor-shortcut-label', 'Shortcuts'));
     for (const name of ['Office', 'Modern']) {
         const button = element('button', null, name);
         button.type = 'button';
@@ -188,7 +154,7 @@
         hint.replaceChildren(...keycaps(primary));
         trigger.title = 'Search tools (' + keyParts(primary).join('+') + ', ' +
             (modern ? keyNames[modifier] + '+Shift+P, ' : '') + (mac ? '⌥+Q, ⌥+/' : 'Alt+Q, Alt+/') + ')';
-        trigger.setAttribute('aria-keyshortcuts', shortcuts + (modern ? ' Control+k Meta+k' : ''));
+        trigger.setAttribute('aria-keyshortcuts', (modern ? 'Control+k Meta+k ' : '') + shortcuts);
         for (const button of schemes.querySelectorAll('button')) {
             const isModern = button.dataset.scheme === 'modern';
             button.setAttribute('aria-pressed', String(isModern === modern));
@@ -220,25 +186,8 @@
             node.getClientRects().length > 0 && getComputedStyle(node).visibility === 'visible';
     }
 
-    function reachable(node, toolPanel) {
-        if (!toolPanel?.hidden) return visible(node);
-        // Collapsed toolbar groups remain discoverable. Hidden commands inside
-        // them are distinct from visible but currently disabled commands.
-        if (!node.isConnected || !toolPanel.contains(node) || !visible(toolPanel.parentElement)) return false;
-        for (let part = node; part !== toolPanel; part = part.parentElement) {
-            if (part.matches(concealed) || getComputedStyle(part).display === 'none') return false;
-        }
-        return getComputedStyle(node).visibility === 'visible';
-    }
-
     function disabled(node) {
         return node.matches(':disabled') || Boolean(node.closest('[aria-disabled="true"]'));
-    }
-
-    function name(node) {
-        const references = (node.getAttribute('aria-labelledby') ?? '').split(/\s+/);
-        const labelled = references.map(id => document.getElementById(id)?.textContent?.trim()).filter(Boolean).join(' ');
-        return (labelled || node.getAttribute('aria-label') || node.labels?.[0]?.textContent || '').trim();
     }
 
     const insertionLabels = {
@@ -246,26 +195,15 @@
         'insert-image': 'Insert picture', 'insert-text-box': 'Insert text box',
     };
 
-    function caption(node) {
-        if (Object.hasOwn(insertionLabels, node.id)) return insertionLabels[node.id];
-        const title = node.title.replace(/\s+\((?:Ctrl|Cmd|Alt|Esc|Shift)\b[^()]*\)$/i, '');
-        const text = node.querySelector('.editor-label, .review-label')?.textContent ||
-            node.textContent.trim().replace(/\s+/g, ' ');
-        return name(node) || (text && /[\p{L}]/u.test(text) ? text : title);
-    }
-
-    function shortcut(node) {
-        const keys = (node.getAttribute('aria-keyshortcuts') ?? '').split(/\s+/).filter(Boolean);
-        return keys.find(value => value.startsWith(modifier + '+')) ??
-            keys.find(value => !value.startsWith(mac ? 'Control+' : 'Meta+'));
-    }
-
-    function optionAvailable(option, select) {
-        return option.closest('select') === select && !disabled(option) && !option.matches(concealed) &&
-            !option.closest('optgroup')?.matches(concealed + ', :disabled');
-    }
-
     const aliases = {
+        'editor-theme-system': 'appearance system theme automatic match device',
+        'editor-theme-light': 'appearance light mode theme',
+        'editor-theme-dark': 'appearance dark mode theme',
+        'switch-background': 'appearance paper page preview white dark mode',
+        'ribbon-classic': 'layout ribbon classic stacked rows',
+        'ribbon-single-line': 'layout ribbon single line compact',
+        'keyboard-shortcuts': 'hotkeys key bindings help',
+        'document-info': 'file details properties information',
         'version-history': 'revision history restore previous versions open older copy',
         'download-copy': 'export download file save as local copy',
         'word-link': 'link hyperlink url website insert edit',
@@ -297,16 +235,7 @@
         'find-toggle': 'search replace', find: 'search',
     };
 
-    function controlId(node) {
-        if (node.id) return node.id;
-        for (const key of ['mark', 'align', 'slidePaint', 'structureCommand', 'tableCommand']) {
-            if (node.dataset[key]) return key + '-' + node.dataset[key];
-        }
-    }
-
-    function controlIcon(node, label) {
-        const svg = node.querySelector('svg') ?? node.closest('label')?.querySelector('svg');
-        if (svg) return svg;
+    function controlIcon(label) {
         if (/column/i.test(label)) return 'column';
         if (/\brow/i.test(label)) return 'row';
         if (/table|cells/i.test(label)) return 'table';
@@ -320,44 +249,27 @@
         // action IDs are eligible for persistence, never document destinations.
         const detail = { items: [], suggested: [], origin: returnTarget.node };
         document.dispatchEvent(new CustomEvent('editorcommands', { detail }));
-        const candidates = new Map();
-        for (const root of [strip, heading, ...masthead.querySelectorAll('.review-tools'),
-            ...document.querySelectorAll('.sheet-actions, .editor-zoom')]) {
-            for (const node of root.querySelectorAll(controls)) candidates.set(node, {});
-        }
-        for (const node of masthead.querySelectorAll(':scope > :is(' + controls + ')')) candidates.set(node, {});
-        const more = '#zoom, #word-page-setup, #notes-toggle, #named-ranges, #hyperlink, #formula-functions, #expand-formula';
-        for (const node of document.querySelectorAll(more)) candidates.set(node, {});
-        for (const opener of strip.querySelectorAll('button[data-tool-panel][aria-controls]')) {
-            if (!visible(opener)) continue;
-            const toolPanel = document.getElementById(opener.getAttribute('aria-controls'));
-            if (toolPanel?.parentElement !== toolbar || !toolPanel.matches('.editor-tool-panel')) continue;
-            for (const node of toolPanel.querySelectorAll(controls)) candidates.set(node, { opener, toolPanel });
-        }
-
         const result = [];
-        for (const [node, { opener, toolPanel }] of candidates) {
-            if (node === trigger || !reachable(node, toolPanel) || node.id === 'view-named-ranges' && visible(document.getElementById('named-ranges'))) continue;
-            const label = caption(node);
+        for (const command of registry.values()) {
+            const { id, node, opener } = command;
+            if (!command.isDiscoverable()) continue;
+            const label = Object.hasOwn(insertionLabels, id) ? insertionLabels[id] : command.label;
             if (!label) continue;
-            const id = controlId(node);
-            const section = node.closest('[role="group"]');
-            const group = [toolPanel && name(toolPanel), section && section !== toolPanel && name(section)]
-                .filter(Boolean).join(' · ') || (id === 'zoom' ? 'View' : id === 'word-page-setup' ? 'Page layout' : '');
-            const locked = disabled(node) || Boolean(opener && disabled(opener));
+            const group = command.description;
+            const locked = command.isDisabled();
             const reason = locked && (detail.reason?.(node) || (opener && detail.reason?.(opener)));
             const common = {
-                node, opener, toolPanel, disabled: locked, reason, description: group, title: node.title,
-                icon: controlIcon(node, label)
+                node, command, disabled: locked, reason, description: group, title: node.title,
+                icon: node.dataset.layout ? 'layout-' + node.dataset.layout : command.icon || controlIcon(label),
             };
             result.push({
-                ...common, id, label, aliases: aliases[id], shortcut: shortcut(node),
-                submenu: node.matches('select, input, [aria-haspopup], [data-tool-panel], [popovertarget], #insert-image'),
+                ...common, id, label, aliases: aliases[id], shortcut: command.shortcut, submenu: command.submenu,
+                active: command.isActive(),
             });
             if (!node.matches('select')) continue;
             const seen = new Set();
             for (const option of node.options) {
-                if (!optionAvailable(option, node) || !option.label) continue;
+                if (!registry.optionAvailable(option, node) || !option.label) continue;
                 const description = [group, option.closest('optgroup')?.label].filter(Boolean).join(' · ');
                 const key = option.label + '\n' + description;
                 if (seen.has(key)) continue;
@@ -461,6 +373,10 @@
             keys.append(...keycaps(shortcut));
             row.append(keys);
         } else if (submenu) row.append(glyph('chevron'));
+        else if (command.active) {
+            row.append(glyph('check'));
+            row.setAttribute('aria-description', 'Active');
+        }
         return row;
     }
 
@@ -511,7 +427,8 @@
     }
 
     const observer = new MutationObserver(changes => {
-        if (blocked() || !visible(trigger)) close();
+        if (!toolbar.isConnected) observer.disconnect();
+        else if (blocked() || !visible(trigger)) close();
         else if (changes.some(change => !panel.contains(change.target) && !trigger.contains(change.target))) refresh();
     });
 
@@ -572,8 +489,8 @@
         focus(input);
         observer.observe(document.body, {
             subtree: true, childList: true, attributes: true,
-            attributeFilter: ['aria-controls', 'aria-disabled', 'aria-hidden', 'aria-keyshortcuts', 'aria-label',
-                'aria-labelledby', 'class', 'disabled', 'hidden', 'inert', 'open', 'title'],
+            attributeFilter: ['aria-busy', 'aria-checked', 'aria-controls', 'aria-disabled', 'aria-hidden', 'aria-keyshortcuts',
+                'aria-label', 'aria-labelledby', 'aria-pressed', 'class', 'disabled', 'hidden', 'inert', 'open', 'title'],
         });
         return true;
     }
@@ -601,38 +518,14 @@
             }
             return;
         }
-        const { node, opener, toolPanel, option } = command;
-        const ready = () => !blocked() && (!opener || visible(opener) && !disabled(opener)) &&
-            reachable(node, toolPanel) && !disabled(node) && (!option || optionAvailable(option, node));
-        if (!ready()) {
+        const { command: action, option } = command;
+        if (!action.canExecute(option)) {
             refresh();
             return;
         }
-        const nativePicker = !option && node.matches('select, input');
-        const opensControl = nativePicker || node.matches('[aria-haspopup], [aria-expanded], [popovertarget]');
-        close(opener || opensControl ? opener ?? node : 'origin');
-        if (!ready()) return;
-        // The real opener establishes visibility and focus before a child
-        // runs. Workbook's commands also check that the panel is open.
-        if (toolPanel?.hidden) opener.click();
-        if (blocked() || !visible(node) || disabled(node)) return;
-        remember(command);
-        if (option) {
-            if (node.selectedIndex === option.index) return;
-            node.selectedIndex = option.index;
-            node.dispatchEvent(new Event('input', { bubbles: true }));
-            node.dispatchEvent(new Event('change', { bubbles: true }));
-        } else if (nativePicker) {
-            focus(node);
-            if (node.matches('input[type="color"]')) node.click();
-            else if (node.showPicker && !node.matches('input[type="number"]')) {
-                // Some browsers restrict native pickers to transient user activation.
-                try { node.showPicker(); } catch { /* Leave the native control focused. */ }
-            }
-        } else {
-            if (opener && opensControl) focus(node);
-            node.click();
-        }
+        const anchored = action.opener || !option && (action.submenu || action.node.hasAttribute('aria-expanded'));
+        close(anchored ? undefined : 'origin');
+        if (!blocked() && action.execute(option)) remember(command);
     }
 
     trigger.addEventListener('mousedown', event => {

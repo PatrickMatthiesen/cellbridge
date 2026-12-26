@@ -22,15 +22,17 @@ internal static partial class BrowserRun
 
         await CheckSkipLinkAsync(page, skipName, target);
         await CheckChromeWidthAsync(page);
-        await Expect(page.Locator(".editor-heading #undo")).ToBeInViewportAsync();
-        await Expect(page.Locator(".editor-heading #redo")).ToBeInViewportAsync();
+        await Expect(toolbar).ToHaveAttributeAsync("data-ribbon-layout", "classic");
+        await Expect(Scenarios.RibbonTab(page, "Home")).ToHaveAttributeAsync("aria-selected", "true");
+        await CheckPinnedActionsAsync(page);
 
         await page.Keyboard.PressAsync("Alt+F10");
         await Expect(toolbar.Locator(":focus")).ToHaveCountAsync(1);
         await page.Keyboard.PressAsync("Escape");
         await Expect(editor).ToBeFocusedAsync();
 
-        await CheckPermanentToolsAsync(page, strip, format);
+        await CheckRibbonAsync(page, strip, format);
+        if (format == "word") await CheckAppearanceAsync(page);
         await Expect(scrollLeft).ToBeHiddenAsync();
         await Expect(scrollRight).ToBeHiddenAsync();
 
@@ -38,8 +40,8 @@ internal static partial class BrowserRun
         await page.SetViewportSizeAsync(Narrow.Width, Narrow.Height);
         await Scenarios.ReloadAsync(page);
         await CheckSkipLinkAsync(page, skipName, target);
-        await Expect(strip.Locator("#undo")).ToBeInViewportAsync();
-        await Expect(strip.Locator("#redo")).ToBeInViewportAsync();
+        await Expect(toolbar).ToHaveAttributeAsync("data-ribbon-layout", "single-line");
+        await CheckPinnedActionsAsync(page);
         await CheckChromeWidthAsync(page);
         await CheckToolstripScrollAsync(strip, scrollLeft, scrollRight);
 
@@ -63,6 +65,7 @@ internal static partial class BrowserRun
         }
         else if (format == "slides")
         {
+            await Scenarios.OpenTabAsync(page, "Insert");
             var shapeButton = strip.Locator("#insert-shape");
             await shapeButton.ClickAsync();
             var menu = page.Locator("#slide-shape-menu");
@@ -72,20 +75,52 @@ internal static partial class BrowserRun
             await Expect(shapeButton).ToBeFocusedAsync();
         }
 
+        await Scenarios.OpenTabAsync(page, "Home");
         await page.SetViewportSizeAsync(320, Narrow.Height);
         await CheckChromeWidthAsync(page);
 
-        await page.SetViewportSizeAsync(781, Laptop.Height);
+        await page.SetViewportSizeAsync(900, 700);
+        await Expect(toolbar).ToHaveAttributeAsync("data-ribbon-layout", "single-line");
         await CheckChromeWidthAsync(page);
-        await CheckToolstripScrollAsync(strip, scrollLeft, scrollRight);
+        await page.SetViewportSizeAsync(Laptop.Width, Laptop.Height);
+        await Expect(toolbar).ToHaveAttributeAsync("data-ribbon-layout", "classic");
     }
 
-    private static async Task CheckPermanentToolsAsync(IPage page, ILocator strip, string format)
+    private static async Task CheckPinnedActionsAsync(IPage page)
     {
+        foreach (var selector in new[] { ".library-link", "h1", "#save-status", "#undo", "#redo", ".editor-command-trigger", "#save" })
+            await Expect(page.Locator($".masthead {selector}")).ToBeInViewportAsync();
+        await Expect(page.Locator("#zoom-slider")).ToBeInViewportAsync();
+    }
+
+    private static async Task CheckRibbonAsync(IPage page, ILocator strip, string format)
+    {
+        string[] tabs = format switch
+        {
+            "word" => ["Home", "Insert", "Layout", "References", "Review", "View"],
+            "excel" => ["Home", "Insert", "Page Layout", "Formulas", "Data", "Review", "View"],
+            _ => ["Home", "Insert", "Design", "Slide Show", "Review", "View"]
+        };
+        await Expect(Scenarios.Toolbar(page).GetByRole(AriaRole.Tab)).ToHaveTextAsync(tabs);
+        await Scenarios.OpenTabAsync(page, "Insert");
+        await CheckPinnedActionsAsync(page);
+        await Expect(strip.Locator(format switch
+        {
+            "word" => "#word-insert-table",
+            "excel" => "#table-tools-button",
+            _ => "#insert-shape"
+        })).ToBeVisibleAsync();
+        await page.Locator("#editor-file-button").ClickAsync();
+        await Expect(page.Locator("#download-copy")).ToBeVisibleAsync();
+        await page.Locator("#version-history").ClickAsync();
+        await Expect(page.Locator("aside#editor-versions li").First).ToBeVisibleAsync();
+        await page.Keyboard.PressAsync("Escape");
+        await Expect(page.Locator("#editor-versions")).ToBeHiddenAsync();
+        await Expect(Scenarios.RibbonTab(page, "Insert")).ToHaveAttributeAsync("aria-selected", "true");
+        await Scenarios.OpenTabAsync(page, "Home");
+
         if (format == "word")
         {
-            foreach (var selector in new[] { "#word-style-gallery", "#word-style-expand", "[data-mark='bold']", "#font-family", "#word-insert-table", "#word-insert-picture", "#print" })
-                await Expect(strip.Locator(selector)).ToBeVisibleAsync();
             var expand = strip.Locator("#word-style-expand");
             await expand.ClickAsync();
             await Expect(expand).ToHaveAttributeAsync("aria-expanded", "true");
@@ -93,36 +128,40 @@ internal static partial class BrowserRun
             await page.Keyboard.PressAsync("Escape");
             await Expect(expand).ToBeFocusedAsync();
             await Expect(expand).ToHaveAttributeAsync("aria-expanded", "false");
-            var tableLayout = strip.Locator("#word-table-layout");
-            await Expect(tableLayout).ToBeVisibleAsync();
-            await Expect(tableLayout).ToBeDisabledAsync();
-            return;
         }
-
-        if (format == "excel")
+        else if (format == "slides")
         {
-            foreach (var selector in new[] { "#bold", "#auto-sum", "#structure", "#sort-ascending", "#validation-tools-button", "#rule-tools-button" })
-                await Expect(strip.Locator(selector)).ToBeVisibleAsync();
-            foreach (var selector in new[] { "#table-tools-button", "#chart-tools-button" })
-            {
-                await Expect(strip.Locator(selector)).ToBeVisibleAsync();
-                await Expect(strip.Locator(selector)).ToBeEnabledAsync();
-            }
-            return;
+            await strip.Locator("#slide-actions").ClickAsync();
+            await Expect(page.Locator("#slide-actions-menu").GetByRole(AriaRole.Menuitem,
+                new() { Name = "Delete slide", Exact = true })).ToBeVisibleAsync();
+            await page.Keyboard.PressAsync("Escape");
         }
+    }
 
-        foreach (var selector in new[] { "#previous", "#next", "#position", "#zoom" })
-            await Expect(page.Locator(selector)).ToBeVisibleAsync();
-        foreach (var selector in new[] { "#new-slide", "#new-slide-layout", "#change-slide-layout", "#duplicate-slide", "#insert-text-box", "#insert-shape", "#insert-image", "#insert-table", "#slide-actions" })
-            await Expect(strip.Locator(selector)).ToBeVisibleAsync();
-        await strip.Locator("#slide-actions").ClickAsync();
-        await Expect(page.Locator("#slide-actions-menu").GetByRole(AriaRole.Menuitem,
-            new() { Name = "Delete slide", Exact = true })).ToBeVisibleAsync();
-        await page.Keyboard.PressAsync("Escape");
-        foreach (var selector in new[] { "#object-actions", "#align-objects", "#table-tools-button" })
+    private static async Task CheckAppearanceAsync(IPage page)
+    {
+        var root = page.Locator("body");
+        await Scenarios.OpenTabAsync(page, "View");
+        await page.Locator("#editor-theme-dark").ClickAsync();
+        await Expect(root).ToHaveAttributeAsync("data-editor-theme", "dark");
+        await page.Locator("#switch-background").ClickAsync();
+        await Expect(root).ToHaveAttributeAsync("data-page-background", "paper");
+        await page.Locator("#switch-background").ClickAsync();
+        await SetLayoutAsync("Single-Line Ribbon");
+        await Scenarios.ReloadAsync(page);
+        await Expect(root).ToHaveAttributeAsync("data-editor-theme", "dark");
+        await Expect(root).ToHaveAttributeAsync("data-ribbon-layout", "single-line");
+        await CheckPinnedActionsAsync(page);
+        await CheckChromeWidthAsync(page);
+        await SetLayoutAsync("Classic Ribbon");
+        await Scenarios.OpenTabAsync(page, "View");
+        await page.Locator("#editor-theme-system").ClickAsync();
+        await Scenarios.OpenTabAsync(page, "Home");
+
+        async Task SetLayoutAsync(string name)
         {
-            await Expect(strip.Locator(selector)).ToBeVisibleAsync();
-            await Expect(strip.Locator(selector)).ToBeDisabledAsync();
+            await page.Locator("#editor-ribbon-layout").ClickAsync();
+            await page.GetByRole(AriaRole.Menuitemradio, new() { Name = name, Exact = true }).ClickAsync();
         }
     }
 

@@ -77,7 +77,7 @@ export function createFinder({ selectSlide }) {
     }
 
     function openFind() {
-        if (!model.deck || model.presenting || saveState.authoring) return;
+        if (findButton.disabled || model.presenting) return;
         const opening = findBar.hidden;
         if (opening) {
             focusBeforeFind = document.activeElement;

@@ -2,6 +2,7 @@ import { bindFontPicker } from '../../editor-fonts.js';
 import { cellWritable, drafts, editing, writeBlocked } from '../access.js';
 import { byId, controls, linkDialog } from '../controls.js';
 import { activeMark, activeValue, changeParagraph, editableSelection, formatCommand, mixedValue } from '../document/commands.js';
+import { updateExport } from '../document/export.js';
 import { headingSizes, highlightColors, paragraphGeometry, sameSpacing, settingLocks, validSpacing } from '../document/format.js';
 import { schema } from '../document/schema.js';
 import { nativeFormattingTargetIsProtected, protectedFormattingTarget, protectedPreview } from '../document/selection.js';
@@ -9,12 +10,27 @@ import { protectedHeadings, updateCurrentHeading } from '../outline.js';
 import { updateHistoryButtons } from '../save/history.js';
 import { view } from '../session.js';
 import { updateAuthoringToolbar } from '../tables/selection.js';
+import { updateClipboard } from './clipboard.js';
 import { closeLink, currentLinkTarget } from './links.js';
 import { formatPainter, setFormatPainter } from './painter.js';
+import { updateParagraphFields } from './paragraph.js';
 import { toolbarPicker } from './picker.js';
 import { protectedStyleBlock, updateStyle } from './style-gallery.js';
 
 let nativeFormattingTargetProtected = false;
+const pointSizes = [...controls.size.options].map(option => Number(option.value)).filter(value => value > 0);
+
+function nextSize(grow) {
+    const current = parseFloat(controls.size.selectedOptions[0]?.textContent);
+    return grow ? pointSizes.find(size => size > current) : pointSizes.findLast(size => size < current);
+}
+
+export function stepFontSize(grow) {
+    const size = nextSize(grow);
+    if (size && !controls.size.disabled && !writeBlocked() && !view.composing) {
+        formatCommand({ size })(view.state, view.dispatch);
+    }
+}
 
 function updateSelect(select, value, inherited, unit = '') {
     const mixed = value === mixedValue || (value === null && inherited === mixedValue);
@@ -127,6 +143,8 @@ export function updateToolbar() {
     controls.painter.disabled = !layoutEnabled || Boolean(drafts.review || drafts.comment || drafts.object);
     if (formatPainter && (controls.painter.disabled || formatPainter.doc !== state.doc)) setFormatPainter(null);
     updateHistoryButtons();
+    updateClipboard();
+    updateExport();
     updateStyle(blocks, enabled, layoutEnabled);
     if (drafts.object?.rich) updateMarkButtons(drafts.object.rich.state, cellWritable(drafts.object));
     else updateMarkButtons(state, marksEnabled);
@@ -146,6 +164,7 @@ export function updateToolbar() {
     }
     byId('font-family-button').disabled = !marksEnabled || !window.CellBridgeMenu;
     controls.spacing.disabled = !layoutEnabled;
+    updateParagraphFields(blocks, layoutEnabled);
     const hasLockedIndent = blocks.some(({ block }) => block.attrs.settingLocks & settingLocks.leftTwips);
     controls.increaseIndent.disabled = controls.decreaseIndent.disabled = !layoutEnabled || hasLockedIndent;
     controls.pageBreak.disabled = !layoutEnabled || !state.selection.$from.parent.isTextblock ||
@@ -153,6 +172,8 @@ export function updateToolbar() {
     const direct = mark => focusedHeading ? null : activeValue(state, mark);
     updateSelect(controls.font, direct(schema.marks.font), inheritedTypography(blocks, 'font'));
     updateSelect(controls.size, direct(schema.marks.size), inheritedTypography(blocks, 'size'), ' pt');
+    controls.grow.disabled = !layoutEnabled || !nextSize(true);
+    controls.shrink.disabled = !layoutEnabled || !nextSize(false);
     const color = direct(schema.marks.color) ?? inheritedTypography(blocks, 'color');
     controls.color.value = color === mixedValue ? '#000000' : color;
     controls.color.parentElement.toggleAttribute('data-mixed', color === mixedValue);
@@ -164,7 +185,8 @@ export function updateToolbar() {
         button.disabled = !marksEnabled;
         button.setAttribute('aria-pressed', String(marksEnabled && blocks.every(({ block }) => block.attrs.list === list)));
     }
-    controls.findToggle.disabled = false;
+    controls.findToggle.disabled = controls.navigation.disabled = false;
+    controls.replaceToggle.disabled = !editing.canEdit || writeBlocked() || Boolean(drafts.object);
     updateAuthoringToolbar();
     updateCurrentHeading(state, focusedHeading);
 }

@@ -18,8 +18,6 @@ export const toolbar = document.querySelector('.editor-toolbar[data-editor="work
 export const structureShortcuts = [...toolbar.querySelectorAll('[data-structure-command]')];
 export const tableTools = element('table-tools');
 export const chartTools = element('chart-tools');
-export const tableToolsButton = element('table-tools-button');
-export const chartToolsButton = element('chart-tools-button');
 
 export const fillHandle = element('fill-handle');
 export const fillPreview = element('fill-preview');
@@ -33,7 +31,6 @@ export const chartCategories = chartDataRow('category');
 export const chartSeries = Array.from({ length: 6 }, (_, index) => chartDataRow('series-' + index));
 export const nameBox = element('address');
 export const namesButton = element('named-ranges');
-export const viewNamesButton = element('view-named-ranges');
 export const nameList = element('named-range-list');
 export const rangeName = element('range-name');
 export const rangeScope = element('range-scope');
@@ -45,7 +42,6 @@ export const validationOperator = element('validation-operator');
 
 export const removeValidation = element('remove-validation');
 export const extendButton = element('extend');
-export const extendViewButton = element('extend-view');
 export const fillDown = element('fill-down');
 export const fillRight = element('fill-right');
 export const valueBar = element('value');
@@ -63,19 +59,30 @@ export const previousInput = element('previous-input');
 export const nextInput = element('next-input');
 export const saveButton = element('save');
 
-export const viewToolsButton = element('view-tools-button');
 export const freezePanes = element('freeze-panes');
 export const freezeFirstRow = element('freeze-first-row');
 export const freezeFirstColumn = element('freeze-first-column');
 export const unfreezePanes = element('unfreeze-panes');
 export const toggleGridlines = element('toggle-gridlines');
+export const toggleHeadings = element('toggle-headings');
+export const toggleFormulaBar = element('toggle-formula-bar');
+export const formulaBar = element('formula-bar');
+
+export function showFormulaBar() {
+    toggleFormulaBar.checked = true;
+    formulaBar.hidden = false;
+}
+
 export const setAutoFilter = element('set-auto-filter');
 export const removeAutoFilter = element('remove-auto-filter');
 export const structureDialog = element('structure-dialog');
 export const structureForm = element('structure-form');
-export const structureHelp = element('structure-help');
 export const structureCancel = element('structure-cancel');
 export const structureApply = element('structure-apply');
+export const inspector = element('worksheet-inspector');
+export const inspectorClose = element('inspector-close');
+export const inspectorApply = element('inspector-apply');
+export const structureOpen = () => structureDialog.open || !inspector.hidden;
 
 export const hyperlinkButton = element('hyperlink');
 
@@ -111,6 +118,9 @@ export const formatToggles = {
     wrap: element('wrap-text'), strike: element('strike')
 };
 export const alignments = { horizontal: element('align-horizontal'), vertical: element('align-vertical') };
+
+export const alignmentButtons = [...element('alignment').querySelectorAll('[data-horizontal], [data-vertical]')];
+export const percentStyle = element('percent-style');
 
 export const fontInputs = { fontName: element('font-name'), fontSize: element('font-size') };
 export const fontMenus = { fontName: element('font-name-button'), fontSize: element('font-size-button') };
@@ -180,7 +190,10 @@ function chartDataRow(key) {
     heading.id = 'chart-' + key;
     row.setAttribute('aria-labelledby', heading.id);
     if (key === 'category') color.parentElement.remove();
-    else color.id = color.name = heading.id + '-color';
+    else {
+        color.id = color.name = heading.id + '-color';
+        window.CellBridgeColors?.bind?.(color);
+    }
     sheet.id = sheet.name = heading.id + '-sheet';
     range.id = range.name = heading.id + '-range';
     chartFields.append(row);

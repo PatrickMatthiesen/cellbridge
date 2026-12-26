@@ -5,7 +5,7 @@ import {
 import { svgElement } from './drawing.js';
 import { canRenameSection, mayAuthor, slideActionAvailable } from './guards.js';
 import {
-    bindToolbarMenu, bindToolbarMenuTrigger, commandModifier, isContextMenuKey, menuIcon,
+    bindToolbarMenu, bindToolbarMenuTrigger, commandModifier, isContextMenuKey, menuIcon, ribbonAnchor,
 } from './menus.js';
 import { model, saveState } from './state.js';
 
@@ -70,8 +70,9 @@ export function createSlideCommands({ objectCommands, runEdit, selectSlide, slid
         const slide = model.deck.slides[model.index];
         menu.close();
         if (anchor === trigger) trigger.setAttribute('aria-expanded', 'true');
+        const placement = ribbonAnchor(anchor);
         menu.open({
-            anchor, positionAnchor: anchor === layoutButton ? layoutButton.parentElement : anchor,
+            anchor: placement, positionAnchor: placement === layoutButton ? layoutButton.parentElement : placement,
             event, id: 'slide-layout-gallery', label: trigger.getAttribute('aria-label'), columns: 2,
             items: slideLayouts.map(([type, label, diagram]) => ({
                 label, preview: slideLayoutPreview(type, diagram),

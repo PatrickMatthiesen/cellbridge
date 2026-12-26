@@ -12,7 +12,7 @@ import { dirty } from '../save/changes.js';
 import { showNotice } from '../save/notice.js';
 import { session, sync, view } from '../session.js';
 import { focusCellEditor, mountRichCell } from '../tables/cells.js';
-import { authoringCell, clearTableCell, selectTableCell, tableZoom } from '../tables/selection.js';
+import { authoringCell, clearTableCell, selectedTableCell, selectTableCell, tableZoom } from '../tables/selection.js';
 import { positionCellActions, resizeCellEditor, updateCellActionHeight } from '../viewport.js';
 import { openObjectPanel, updateObjectControls } from './controls.js';
 import {
@@ -200,8 +200,10 @@ export function closeObjectEdit(key = drafts.object.key, { focus = true, destina
     updateReviewControls();
     if (!focus) return;
     if (authored || kind === 'style' || kind === 'pageSetup' || kind === 'reference' && trigger === references.options) {
-        const focus = trigger?.isConnected && !trigger.disabled ? trigger : view.dom;
-        focus.focus({ preventScroll: true });
+        // The text caret can precede a selected table. Preserve that table as
+        // the insertion point when a dialog or file chooser is canceled.
+        if (view.dom.contains(selectedTableCell?.cell)) selectedTableCell.cell.focus({ preventScroll: true });
+        else view.focus();
         return;
     }
     const block = reviewBlock(key);

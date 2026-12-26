@@ -452,7 +452,7 @@ test('font controls commit on Enter, discard on Escape and ignore a late change 
         size.dispatchEvent(new window.Event('input', { bubbles: true }));
     };
     const key = key => size.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
-    for (const id of ['font-name', 'font-size', 'align-horizontal'])
+    for (const id of ['font-name', 'font-size', 'align-left'])
         assert.ok(element(id).closest('.editor-toolstrip'), id);
     size.focus();
     type('16.5');
@@ -470,6 +470,29 @@ test('font controls commit on Enter, discard on Escape and ignore a late change 
     assert.equal(element('cell-B1').style.fontSize, '');
     assert.equal(element('cell-A1').style.fontSize, '16.5pt');
     key('Escape');
+});
+
+test('Home alignment and percent buttons share the format controls and honor mixed selections', async t => {
+    const page = await openWorkbook(t, [cell('A1', '0.5', { rawType: 'number' }), cell('B1', 'Other')]);
+    const { element } = page;
+    element('align-right').click();
+    element('align-top').click();
+    element('percent-style').click();
+    assert.equal(element('align-horizontal').value, 'right');
+    assert.equal(element('align-vertical').value, 'top');
+    assert.equal(element('number-format').value, 'percent');
+    assert.match(element('cell-A1').textContent, /^50(\.0+)?%$/);
+    for (const id of ['align-right', 'align-top', 'percent-style'])
+        assert.equal(element(id).getAttribute('aria-pressed'), 'true');
+    page.select('A1:B1');
+    for (const id of ['align-right', 'align-top', 'percent-style'])
+        assert.equal(element(id).getAttribute('aria-pressed'), 'mixed');
+    element('align-center').click();
+    for (const id of ['cell-A1', 'cell-B1']) assert.equal(element(id).style.textAlign, 'center');
+    element('align-center').click();
+    assert.equal(element('align-horizontal').value, 'general');
+    element('undo').click();
+    assert.equal(element('align-center').getAttribute('aria-pressed'), 'true');
 });
 
 test('native paste and toolbar Paste formatting transfer all editable appearance fields', async t => {
@@ -610,7 +633,9 @@ test('font menus and Format actions close after selection and restore grid focus
         assert.equal(element(id).value, expected);
         assert.equal(window.document.activeElement, grid);
     }
-    for (const id of ['strike', 'align-vertical', 'reset-font-name', 'reset-font-size']) {
+    element('strike').click();
+    assert.equal(element('strike').getAttribute('aria-pressed'), 'true');
+    for (const id of ['align-vertical', 'reset-font-name', 'reset-font-size']) {
         element('format-tools-button').click();
         assert.equal(element('format-tools').hidden, false);
         if (id === 'align-vertical') {
@@ -624,10 +649,10 @@ test('font menus and Format actions close after selection and restore grid focus
     assert.equal(element('cell-A1').dataset.vertical, 'top');
     assert.equal(element('cell-A1').style.fontFamily, '');
     assert.equal(element('cell-A1').style.fontSize, '');
-    element('view-tools-button').click();
-    element('extend-view').click();
+    element('editor-tab-view').click();
+    window.document.querySelector('[data-command-ref="extend"]').click();
     await setImmediate();
-    assert.equal(element('view-tools').hidden, true);
+    assert.equal(element('view-tools').hidden, false);
     assert.equal(element('extend').getAttribute('aria-pressed'), 'true');
     assert.equal(window.document.activeElement, grid);
 });

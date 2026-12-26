@@ -1,6 +1,7 @@
 import { TextSelection } from '../word-engine.js';
 import { byId, controls } from './controls.js';
 import { blockText, headingLevel, headingText } from './document/blocks.js';
+import { closeFind, showHeadings } from './document/search.js';
 import { updateCommentButton } from './review/panel.js';
 import { view } from './session.js';
 
@@ -52,7 +53,7 @@ function outlineHeading(block, index, text, previous) {
             const pos = doc.resolve(0).posAtIndex(heading.index);
             const target = view.nodeDOM(pos);
             if (!target) return;
-            if (phoneHeader.matches) controls.outline.open = false;
+            if (narrow) closeFind(false);
             if (block.isTextblock) {
                 view.dispatch(view.state.tr.setSelection(TextSelection.create(doc, pos + 1)));
                 if (!view.editable) view.dom.focus({ preventScroll: true });
@@ -61,7 +62,7 @@ function outlineHeading(block, index, text, previous) {
                 if (!target.hasAttribute('tabindex')) target.tabIndex = -1;
                 target.focus({ preventScroll: true });
             }
-            target.scrollIntoView({ block: 'start' });
+            target.scrollIntoView?.({ block: 'start' });
         });
         item.append(button);
     }
@@ -88,6 +89,7 @@ function collectDocumentDetails(doc) {
         controls.outlineItems.replaceChildren(items);
     }
     headings = next;
+    filterHeadings();
     return { doc, wordCount, hasParagraph };
 }
 
@@ -102,6 +104,7 @@ export function updateDocumentDetails(previousDoc, edit) {
             if (before !== after) {
                 const heading = headings.find(heading => heading.index === edit.index);
                 heading.button.textContent = after;
+                if (controls.headingFilter.value) filterHeadings();
             }
         }
     }
@@ -116,44 +119,42 @@ export function updateDocumentDetails(previousDoc, edit) {
     updateCommentButton(hasParagraph);
 }
 
-const phoneHeader = window.matchMedia('(max-width: 780px)');
-const outlineSummary = controls.outline.querySelector('summary');
-const outlineHome = document.createComment('');
-let desktopOutlineOpen;
-
-function layoutWordHeader() {
-    const focused = document.activeElement;
-    const outlineFocused = controls.outline.contains(focused);
-    if (phoneHeader.matches) {
-        desktopOutlineOpen = controls.outline.open;
-        controls.outline.open = false;
-        byId('word-outline-slot').append(controls.outline);
-    } else if (desktopOutlineOpen !== undefined) {
-        outlineHome.after(controls.outline);
-        controls.outline.open = desktopOutlineOpen;
+function filterHeadings() {
+    const query = controls.headingFilter.value.trim().toLocaleLowerCase();
+    let matches = 0;
+    for (const { button, item } of headings) {
+        item.hidden = Boolean(query) && !button.textContent.toLocaleLowerCase().includes(query);
+        if (!item.hidden) matches++;
     }
-
-    if (outlineFocused) (controls.outline.open ? focused : outlineSummary).focus({ preventScroll: true });
+    byId('outline-no-results').hidden = !headings.length || matches > 0;
 }
 
-function dismissPhoneOutline(event) {
-    if (phoneHeader.matches && controls.outline.open && !controls.outline.contains(event.target)) {
-        if (controls.outline.contains(document.activeElement)) outlineSummary.focus({ preventScroll: true });
-        controls.outline.open = false;
-    }
-}
+const main = controls.outline.closest('main');
+let narrow = main.clientWidth <= 780;
 
 export function bindOutline() {
-    controls.outline.before(outlineHome);
-    controls.outline.addEventListener('keydown', event => {
-        if (!phoneHeader.matches || !controls.outline.open || event.key !== 'Escape' || event.isComposing) return;
-        event.preventDefault();
-        event.stopPropagation();
-        controls.outline.open = false;
-        outlineSummary.focus({ preventScroll: true });
+    let desktopOpen = true;
+    if (!narrow) showHeadings(false);
+    controls.navigation.addEventListener('click', () => {
+        if (controls.outline.hidden) showHeadings();
+        else closeFind();
     });
-    document.addEventListener('focusin', dismissPhoneOutline);
-    document.addEventListener('pointerdown', dismissPhoneOutline);
-    phoneHeader.addEventListener('change', layoutWordHeader);
-    layoutWordHeader();
+    controls.headingFilter.addEventListener('input', filterHeadings);
+    controls.headingFilter.addEventListener('keydown', event => {
+        if (event.isComposing || event.key !== 'Enter') return;
+        event.preventDefault();
+        headings.find(heading => !heading.item.hidden)?.button.click();
+    });
+    // History can dock alongside the page without resizing the window.
+    new ResizeObserver(() => {
+        const compact = main.clientWidth <= 780;
+        if (narrow === compact) return;
+        narrow = compact;
+        // A live search remains usable when rotating a phone or resizing the window.
+        if (!controls.findPanel.hidden) return;
+        if (narrow) {
+            desktopOpen = !controls.outline.hidden;
+            closeFind(controls.outline.contains(document.activeElement));
+        } else if (desktopOpen) showHeadings(false);
+    }).observe(main);
 }
