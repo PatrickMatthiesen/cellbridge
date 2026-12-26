@@ -8,6 +8,7 @@ using CellBridge.Authentication;
 using CellBridge.Client;
 using CellBridge.Client.Excel;
 using CellBridge.Client.Word;
+using CellBridge.Editors.AspNetCore;
 using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
@@ -26,6 +27,80 @@ public sealed class BrowserCoauthorTests
     private const string Office = "office-writer";
     private const string Origin = "https://localhost";
     private const DocumentAccess ReadWrite = DocumentAccess.Read | DocumentAccess.Write;
+
+    [Fact]
+    public async Task BrowserCommitAdmissionSeparatesDocumentsThatSharedAHashStripe()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var host = new BrowserCoauthor.HostParticipants();
+        var collision = Enumerable.Range(1, 33).Select(CommitDocumentId)
+            .GroupBy(id => (uint)id.GetHashCode() % 32)
+            .First(stripe => stripe.Count() > 1).Take(2).ToArray();
+
+        Task<IDisposable> sameDocument;
+        using (await host.EnterCommitAsync(collision[0], timeout.Token))
+        {
+            sameDocument = host.EnterCommitAsync(collision[0], timeout.Token).AsTask();
+            Assert.False(sameDocument.IsCompleted);
+
+            using (await host.EnterCommitAsync(collision[1], timeout.Token))
+            {
+                Assert.Equal(2, host.TrackedDocumentCount);
+                Assert.False(sameDocument.IsCompleted);
+            }
+            Assert.Equal(1, host.TrackedDocumentCount);
+        }
+
+        using (await sameDocument)
+            Assert.Equal(1, host.TrackedDocumentCount);
+        Assert.Equal(0, host.TrackedDocumentCount);
+    }
+
+    [Fact]
+    public async Task BrowserCommitAdmissionCapsInFlightCommitsAndCleansUpCanceledWaiters()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cancelDocumentWait = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+        using var cancelHostWait = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+        var host = new BrowserCoauthor.HostParticipants();
+        var active = new Stack<IDisposable>();
+        var overflow = CommitDocumentId(33);
+
+        active.Push(await host.EnterCommitAsync(CommitDocumentId(1), timeout.Token));
+        try
+        {
+            var sameDocument = host.EnterCommitAsync(CommitDocumentId(1), cancelDocumentWait.Token).AsTask();
+            Assert.False(sameDocument.IsCompleted);
+
+            for (var index = 2; index <= 32; index++)
+                active.Push(await host.EnterCommitAsync(CommitDocumentId(index), timeout.Token));
+
+            var waitingForHost = host.EnterCommitAsync(overflow, cancelHostWait.Token).AsTask();
+            Assert.False(waitingForHost.IsCompleted);
+            Assert.Equal(33, host.TrackedDocumentCount);
+
+            await cancelHostWait.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waitingForHost);
+            Assert.Equal(32, host.TrackedDocumentCount);
+
+            await cancelDocumentWait.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sameDocument);
+            Assert.Equal(32, host.TrackedDocumentCount);
+
+            var retry = host.EnterCommitAsync(overflow, timeout.Token).AsTask();
+            Assert.False(retry.IsCompleted);
+            active.Pop().Dispose();
+            using (await retry)
+                Assert.Equal(32, host.TrackedDocumentCount);
+        }
+        finally
+        {
+            while (active.TryPop(out var admission)) admission.Dispose();
+        }
+        Assert.Equal(0, host.TrackedDocumentCount);
+    }
+
+    private static Guid CommitDocumentId(int index) => new(index, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
     [Theory]
     [InlineData(true)]
