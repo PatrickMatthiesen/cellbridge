@@ -17,6 +17,7 @@ import { setStatus, showNotice } from './save/notice.js';
 import { installPeerRevision, rebuildSavedBaseline, useRevision } from './save/revision.js';
 import { updateSaveStatus } from './save/status.js';
 import { session, sync, view } from './session.js';
+import { updateAuthoringToolbar } from './tables/selection.js';
 import { updateToolbar } from './toolbar/toolbar.js';
 
 let loading = false;
@@ -56,7 +57,10 @@ export async function load() {
                     installPeerRevision(data);
                 },
                 onPeerChange(pending) {
-                    sync.peerRefreshPending = pending;
+                    if (sync.peerRefreshPending !== pending) {
+                        sync.peerRefreshPending = pending;
+                        updateAuthoringToolbar();
+                    }
                     updateHistoryButtons();
                     session.resumeAutomatic();
                 },
