@@ -131,7 +131,7 @@ public sealed partial class PartitionGraphSnapshot
     {
         ArgumentNullException.ThrowIfNull(elements);
         ArgumentNullException.ThrowIfNull(storageIndex);
-        return Build(CloneElements(elements), storageIndex);
+        return FromOwnedElements(CloneElements(elements), storageIndex);
     }
 
     /// <summary>
@@ -154,7 +154,7 @@ public sealed partial class PartitionGraphSnapshot
             AddElement(merged, element, copyPayload: false);
         }
 
-        var next = Build(merged, storageIndex);
+        var next = FromOwnedElements(merged, storageIndex);
         var cachedObjects = Volatile.Read(ref _selfContainedObjects);
         if (cachedObjects is not null && Equals(_rootObject, next._rootObject) &&
             _objectGroups.SequenceEqual(next._objectGroups) && _objectGroups.All(id =>
@@ -167,6 +167,9 @@ public sealed partial class PartitionGraphSnapshot
     /// <summary>Materializes the object graph selected by the manifest chain.</summary>
     public byte[] Materialize(long maxBytes = int.MaxValue)
         => SelectedObjectGraph().Materialize(_rootObject!, maxBytes);
+
+    internal bool ContentEquals(ReadOnlySpan<byte> expected, long maxBytes)
+        => SelectedObjectGraph().ContentEquals(_rootObject!, expected, maxBytes);
 
     /// <summary>Validates and writes the selected file graph, leaving the destination open.</summary>
     public long MaterializeTo(Stream destination, long maxBytes = int.MaxValue)
@@ -261,7 +264,9 @@ public sealed partial class PartitionGraphSnapshot
         catch (InvalidDataException) { return null; }
     }
 
-    private static PartitionGraphSnapshot Build(Dictionary<ExGuid, DataElement> elements, ExGuid storageIndex)
+    // The session has already checked duplicate identities. It retains immutable payloads
+    // and stages subsequent updates in a new dictionary, so no snapshot clone is needed.
+    internal static PartitionGraphSnapshot FromOwnedElements(Dictionary<ExGuid, DataElement> elements, ExGuid storageIndex)
     {
         var root = ResolveFileRoot(elements, storageIndex);
         foreach (var group in root.Groups)

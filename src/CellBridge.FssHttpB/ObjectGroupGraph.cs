@@ -431,6 +431,18 @@ public sealed class ObjectGroupGraph
         return output;
     }
 
+    internal bool ContentEquals(ExGuid rootObjectGuid, ReadOnlySpan<byte> expected, long maxBytes)
+    {
+        var plan = PlanMaterialization(rootObjectGuid, Math.Min(maxBytes, Array.MaxLength));
+        if (plan.Length != expected.Length) return false;
+        foreach (var chunk in plan.Chunks)
+        {
+            if (!expected.StartsWith(chunk)) return false;
+            expected = expected[chunk.Length..];
+        }
+        return true;
+    }
+
     /// <summary>
     /// Validates the complete selected graph before writing bytes to a writable stream.
     /// The destination need not support seeking and remains open. Destination I/O failures

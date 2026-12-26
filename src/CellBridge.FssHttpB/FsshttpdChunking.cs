@@ -82,6 +82,16 @@ public static class FsshttpdNodeSerializer
             StreamObjectTypeHeaderEnd.RootNodeEnd,
             LegacySignature(content), representedSize);
 
+    // Both nodes represent the complete file, so compute the content signature once.
+    internal static (byte[] Root, byte[] Leaf) SerializeLegacyFile(ReadOnlySpan<byte> content)
+    {
+        var signature = LegacySignature(content);
+        return (SerializeLegacyNode(StreamObjectTypeHeaderStart.IntermediateNodeObject,
+                    StreamObjectTypeHeaderEnd.RootNodeEnd, signature, (ulong)content.Length),
+                SerializeLegacyNode(StreamObjectTypeHeaderStart.LeafNodeObject,
+                    StreamObjectTypeHeaderEnd.IntermediateNodeEnd, signature, (ulong)content.Length));
+    }
+
     /// <summary>Serializes a root for the simple chunking profile.</summary>
     public static byte[] SerializeSimpleRoot(ulong representedSize) =>
         SerializeLegacyNode(StreamObjectTypeHeaderStart.IntermediateNodeObject,
@@ -92,10 +102,13 @@ public static class FsshttpdNodeSerializer
     public static byte[] SerializeSimpleLeaf(FsshttpdChunk chunk)
     {
         ArgumentNullException.ThrowIfNull(chunk);
-        return SerializeLegacyNode(StreamObjectTypeHeaderStart.LeafNodeObject,
-            StreamObjectTypeHeaderEnd.IntermediateNodeEnd,
-            chunk.Signature, chunk.Length);
+        return SerializeSimpleLeaf(chunk.Length, chunk.Signature);
     }
+
+    internal static byte[] SerializeSimpleLeaf(ulong length, byte[] signature) =>
+        SerializeLegacyNode(StreamObjectTypeHeaderStart.LeafNodeObject,
+            StreamObjectTypeHeaderEnd.IntermediateNodeEnd,
+            signature, length);
 
     /// <summary>Creates a leaf node with SHA-1 signature and represented size.</summary>
     public static byte[] SerializeLeaf(FsshttpdChunk chunk) =>

@@ -131,6 +131,94 @@ public sealed class DataElementLengthTests
         Assert.Throws<ArgumentOutOfRangeException>(() => response.ToBase64((FsshttpbSerializationProfile)99));
     }
 
+    [Theory]
+    [InlineData(FsshttpbSerializationProfile.Current)]
+    [InlineData(FsshttpbSerializationProfile.SharePoint13_11)]
+    public void LargePackageUsesOneResponseBuffer(FsshttpbSerializationProfile profile)
+    {
+        var package = CreatePackage(32);
+        package.DataElements[0].Data = [];
+        foreach (int length in new[] { 127, 128, 32766, 32767, 1024 * 1024 })
+        {
+            var data = new byte[length];
+            data[^1] = 0x7F;
+            package.DataElements.Add(StorageManifestBuilder.BuildObjectDataBlobDataElement(
+                new ExGuid((uint)length, Guid.NewGuid()), SerialNumber.Null, data));
+        }
+
+        var response = new FsshttpbResponse
+        {
+            DataElementPackage = package,
+            SubResponses =
+            {
+                new FsshttpbSubResponse
+                {
+                    RequestId = 127,
+                    RequestType = RequestTypes.QueryChanges,
+                    Data = new QueryChangesSubResponseData { Waterline = 32768 },
+                },
+                new FsshttpbSubResponse
+                {
+                    RequestId = 128,
+                    RequestType = RequestTypes.PutChanges,
+                    Status = true,
+                    Error = new ResponseError(ErrorType.HResult, 0x80070005, "Read only"),
+                },
+            },
+        };
+        var baseline = new BinaryWriterEx();
+        response.Serialize(baseline, profile);
+        byte[] expected = baseline.ToArray();
+
+        response.ToByteArray(profile); // Warm up before measuring allocations.
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        byte[] wire = response.ToByteArray(profile);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.InRange(allocated, wire.Length, wire.Length + 16 * 1024L);
+        Assert.Equal(expected, wire);
+        Assert.Equal(expected, FsshttpbResponse.FromBytes(wire).ToByteArray(profile));
+        byte[] padded = [..wire, 0xFF];
+        Assert.Throws<InvalidDataException>(() => FsshttpbResponse.FromBytes(padded));
+
+        wire[^1] ^= 0xFF;
+        Assert.Equal(expected, response.ToByteArray(profile));
+    }
+
+    [Theory]
+    [InlineData(FsshttpbSerializationProfile.Current)]
+    [InlineData(FsshttpbSerializationProfile.SharePoint13_11)]
+    public void CustomSubResponseReceivesTheFullWriterWithALargePackage(FsshttpbSerializationProfile profile)
+    {
+        var data = new LengthDependentSubResponseData();
+        var response = new FsshttpbResponse
+        {
+            DataElementPackage = new DataElementPackage
+            {
+                DataElements =
+                {
+                    new DataElement(DataElementType.None, ExGuid.Null, SerialNumber.Null) { Data = new byte[256 * 1024] },
+                },
+            },
+            SubResponses = { new FsshttpbSubResponse { Data = data } },
+        };
+
+        var writer = new BinaryWriterEx();
+        response.Serialize(writer, profile);
+        Assert.Equal(writer.ToArray(), response.ToByteArray(profile));
+        Assert.Equal(2, data.SerializeCalls);
+    }
+
+    private sealed class LengthDependentSubResponseData : ISubResponseData
+    {
+        public int SerializeCalls { get; private set; }
+
+        public void Serialize(BinaryWriterEx writer)
+        {
+            SerializeCalls++;
+            writer.WriteInt32(writer.Length);
+        }
+    }
+
     private static DataElementPackage CreatePackage(int count)
     {
         uint[] indices = [0, 31, 32, 1023, 1024, 131071, 131072, uint.MaxValue];

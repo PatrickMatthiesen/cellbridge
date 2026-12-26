@@ -25,6 +25,16 @@ public sealed class DataElementPackage
         return bytes;
     }
 
+    internal long GetSerializedLength(FsshttpbSerializationProfile profile)
+    {
+        long length = profile.UsesSharePointLegacyDataElementFraming() ? 2 + 1 + 1 : 4 + 1 + 2;
+        foreach (var element in DataElements)
+        {
+            length += element.GetSerializedLength(profile);
+        }
+        return length;
+    }
+
     /// <summary>Serializes the package to the writer.</summary>
     public void Serialize(BinaryWriterEx writer) => Serialize(writer, FsshttpbSerializationProfile.Current);
 

@@ -9,6 +9,9 @@ namespace CellBridge.FssHttpB;
 /// </summary>
 public sealed class FsshttpbResponse
 {
+    private const int LargePackageThreshold = 128 * 1024;
+    private const int ResponsePrefixLength = 2 + 2 + 8 + 4 + 1;
+
     /// <summary>Constant response signature.</summary>
     public const ulong ResponseSignature = 0x9B069439F329CF9D;
 
@@ -48,6 +51,14 @@ public sealed class FsshttpbResponse
     /// <summary>Serializes the response using the selected wire profile.</summary>
     public void Serialize(BinaryWriterEx writer, FsshttpbSerializationProfile profile)
     {
+        SerializePrefix(writer, profile);
+        if (!Status)
+            DataElementPackage?.Serialize(writer, profile);
+        SerializeSuffix(writer);
+    }
+
+    private void SerializePrefix(BinaryWriterEx writer, FsshttpbSerializationProfile profile)
+    {
         writer.WriteUInt16(profile.ProtocolVersion());
         writer.WriteUInt16(profile.MinimumVersion());
         writer.WriteUInt64(Signature);
@@ -57,7 +68,10 @@ public sealed class FsshttpbResponse
 
         // Status byte: bit 0 = status, bits 1-7 reserved.
         writer.WriteByte(Status ? (byte)0x01 : (byte)0x00);
+    }
 
+    private void SerializeSuffix(BinaryWriterEx writer)
+    {
         if (Status)
         {
             if (Error is null)
@@ -69,8 +83,6 @@ public sealed class FsshttpbResponse
         }
         else
         {
-            DataElementPackage?.Serialize(writer, profile);
-
             foreach (var subResponse in SubResponses)
             {
                 subResponse.Serialize(writer);
@@ -97,9 +109,49 @@ public sealed class FsshttpbResponse
     public byte[] ToByteArray(FsshttpbSerializationProfile profile)
     {
         _ = profile.ProtocolVersion();
-        var writer = new BinaryWriterEx(EstimateInitialCapacity());
+        int initialCapacity = EstimateInitialCapacity(out long packageCapacity);
+        if (initialCapacity > 0 && packageCapacity >= LargePackageThreshold && DataElementPackage is { } package
+            && TrySerializeLargePackage(profile, package, initialCapacity - (int)packageCapacity) is { } bytes)
+        {
+            return bytes;
+        }
+
+        var writer = new BinaryWriterEx(initialCapacity);
         Serialize(writer, profile);
         return writer.ToArray();
+    }
+
+    private byte[]? TrySerializeLargePackage(
+        FsshttpbSerializationProfile profile, DataElementPackage package, int suffixCapacity)
+    {
+        long packageLength = package.GetSerializedLength(profile);
+        if (packageLength < LargePackageThreshold)
+            return null;
+
+        // A custom payload can inspect the complete writer, including the package.
+        // Only stage the suffix when all payloads are independent of earlier bytes.
+        foreach (var subResponse in SubResponses)
+        {
+            if (!subResponse.Status && subResponse.Data is not (
+                null or QueryAccessSubResponseData or QueryChangesSubResponseData or PutChangesSubResponseData
+                or AllocateExtendedGuidRangeSubResponseData or UnknownSubResponseData))
+            {
+                return null;
+            }
+        }
+
+        var suffix = new BinaryWriterEx(suffixCapacity);
+        SerializeSuffix(suffix);
+
+        long length = ResponsePrefixLength + packageLength + suffix.Length;
+        if (length > Array.MaxLength)
+            return null;
+
+        var writer = new BinaryWriterEx((int)length);
+        SerializePrefix(writer, profile);
+        package.Serialize(writer, profile);
+        suffix.CopyTo(writer);
+        return writer.MoveToArray();
     }
 
     /// <summary>Serializes the response to a base64 string (as used in the SOAP payload).</summary>
@@ -109,19 +161,21 @@ public sealed class FsshttpbResponse
     public string ToBase64(FsshttpbSerializationProfile profile)
     {
         _ = profile.ProtocolVersion();
-        var writer = new BinaryWriterEx(EstimateInitialCapacity());
+        var writer = new BinaryWriterEx(EstimateInitialCapacity(out _));
         Serialize(writer, profile);
         return Convert.ToBase64String(writer.WrittenSpan);
     }
 
-    private int EstimateInitialCapacity()
+    private int EstimateInitialCapacity(out long packageCapacity)
     {
+        packageCapacity = 0;
         if (Status)
             return 0;
 
         // Count already encoded payloads without another serialization pass.
         // Leave small variable headers to the growable writer.
-        long estimate = 32 + (DataElementPackage?.EstimateCapacity() ?? 0) + SubResponses.Count * 128L;
+        packageCapacity = DataElementPackage?.EstimateCapacity() ?? 0;
+        long estimate = 32 + packageCapacity + SubResponses.Count * 128L;
         foreach (var response in SubResponses)
         {
             if (response.Data is QueryChangesSubResponseData query)

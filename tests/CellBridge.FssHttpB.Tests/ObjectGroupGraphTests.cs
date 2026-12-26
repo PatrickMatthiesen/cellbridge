@@ -84,10 +84,14 @@ public sealed class ObjectGroupGraphTests
             new ExGuid(7, guid),
             new CellId(new ExGuid(8, guid), new ExGuid(9,
                 StorageManifestBuilder.CellSecondExtendedGuid)), guid);
-        var content = Enumerable.Range(0, 4097).Select(i => (byte)(i % 251)).ToArray();
+        var content = new byte[1024 * 1024 + 1];
+        new Random(42).NextBytes(content);
 
+        var before = GC.GetAllocatedBytesForCurrentThread();
         var response = FileContentPartitionBuilder.BuildQueryChangesResponse(
             1, content, identity, knowledgeSequence: 73507);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.True(allocated < content.LongLength * 2, $"File graph construction allocated {allocated} bytes.");
         var graph = ObjectGroupGraph.FromDataElements(response.DataElementPackage!.DataElements);
 
         Assert.Equal(content, graph.Materialize(identity.ObjectGuid));
@@ -189,6 +193,10 @@ public sealed class ObjectGroupGraphTests
         Assert.Equal(new byte[] { 99, 1, 2, 3, 1, 2, 3 }, bytes.ToArray());
         Assert.True(destination.CanWrite);
         Assert.Equal(new byte[] { 1, 2, 3, 1, 2, 3 }, graph.Materialize(root, maxBytes: 6));
+        Assert.True(graph.ContentEquals(root, [1, 2, 3, 1, 2, 3], maxBytes: 6));
+        Assert.False(graph.ContentEquals(root, [1, 2, 3, 1, 2, 4], maxBytes: 6));
+        Assert.False(graph.ContentEquals(root, [1, 2, 3], maxBytes: 6));
+        Assert.Throws<GraphMaterializationLimitException>(() => graph.ContentEquals(root, [], maxBytes: 5));
     }
 
     [Theory]
@@ -293,6 +301,9 @@ public sealed class ObjectGroupGraphTests
         long materializeBytes = GC.GetAllocatedBytesForCurrentThread() - before;
         Assert.True(materializeBytes < content.LongLength * 2, $"Materialization allocated {materializeBytes} bytes.");
         Assert.Equal(content, result);
+        before = GC.GetAllocatedBytesForCurrentThread();
+        Assert.True(graph.ContentEquals(root, result, result.Length));
+        Assert.True(GC.GetAllocatedBytesForCurrentThread() - before < content.Length);
     }
 
     [Theory]
