@@ -87,6 +87,7 @@ internal static partial class WordEditingPackage
     {
         private readonly bool _hasStylesWithEffects;
         private bool? _hasApplicableStyle;
+        private bool? _useBasicStyles;
         private static readonly string[] ParagraphBorderOrder = ["top", "left", "bottom", "right", "between", "bar"];
 
         private IEnumerable<KeyValuePair<string, XElement>> ParagraphStyles() =>
@@ -111,7 +112,7 @@ internal static partial class WordEditingPackage
 
         private IEnumerable<string> StyleIdentities(string id, XElement style)
         {
-            if (KnownStyle(id) is { } idKind)
+            if (KnownStyle(id.Trim()) is { } idKind)
                 yield return idKind;
             foreach (var name in style.Descendants(W("name")))
                 if (KnownStyle(AttributeValue(name)?.Trim()) is { } nameKind)
@@ -124,25 +125,27 @@ internal static partial class WordEditingPackage
 
         // Index previews for this view without adding them to styles.xml. The same
         // style reader resolves inheritance and eligibility for saved styles and previews.
-        private void IndexStylePreviews()
+        private bool EnsureStylePreviews() => _useBasicStyles ??= IndexStylePreviews();
+
+        private bool IndexStylePreviews()
         {
+            if (!CanChangeStyleDefinitions) return false;
+            var paragraphStyleCount = ParagraphStyles().Count();
+            var remaining = MaxParagraphStyles - paragraphStyleCount;
             // Do not turn an entirely protected or invalid style catalog into an
             // editable one by introducing a new base.
-            if (!CanChangeStyleDefinitions || !HasApplicableStyle) return;
-            var remaining = MaxParagraphStyles - ParagraphStyles().Count();
-            // The basic gallery already handles documents without paragraph styles.
-            if (remaining is 0 or MaxParagraphStyles) return;
+            if (remaining == 0 || paragraphStyleCount > 0 && !HasApplicableStyle) return false;
 
             // Only direct styles can be edited. Reserve IDs and names from
             // compatibility choices and fallbacks too, whichever branch Word selects.
             var occupied = new HashSet<string>(StringComparer.Ordinal);
             var count = 0;
-            foreach (var style in _styles!.Root!.Descendants(W("style")))
+            foreach (var style in _styles?.Root?.Descendants(W("style")) ?? [])
             {
-                if (++count >= MaxWordStyles) return;
+                if (++count >= MaxWordStyles) return false;
                 occupied.UnionWith(StyleIdentities((string?)style.Attribute(W("styleId")) ?? "", style));
             }
-            if (BuiltInStyleKinds.All(occupied.Contains) || !ReserveReferencedBuiltIns(occupied)) return;
+            if (BuiltInStyleKinds.All(occupied.Contains) || !ReserveReferencedBuiltIns(occupied)) return false;
 
             var normal = DefaultStyleKind == "normal" && _defaultStyleId is not null ? _defaultStyleId :
                 _idsByStyle.GetValueOrDefault("normal") ?? ParagraphStyles().FirstOrDefault(pair =>
@@ -165,6 +168,9 @@ internal static partial class WordEditingPackage
                 if (kind == "normal") normal ??= id;
                 if (--remaining == 0) break;
             }
+
+            return paragraphStyleCount == 0 && remaining == MaxParagraphStyles - BuiltInStyleKinds.Length &&
+                count + BuiltInStyleKinds.Length <= MaxWordStyles;
         }
 
         private void IncludeStyleDefinition(XElement style)
@@ -172,8 +178,15 @@ internal static partial class WordEditingPackage
             // These are the only unparented entries in the index. Write just the
             // selected style and, if required, its newly generated Normal base.
             if (AttributeValue(style.Element(W("basedOn"))) is { } id && _stylesById[id].Parent is null)
-                AppendStyleDefinition(_stylesById[id]);
-            AppendStyleDefinition(style);
+                Include(_stylesById[id]);
+            Include(style);
+
+            void Include(XElement definition)
+            {
+                AppendStyleDefinition(definition);
+                var styleId = definition.Attribute(W("styleId"))!.Value;
+                _idsByStyle.TryAdd(KnownStyle(styleId)!, styleId);
+            }
         }
 
         private void AppendStyleDefinition(XElement style)
@@ -194,10 +207,10 @@ internal static partial class WordEditingPackage
 
         private bool LatentStyleAllowsCreation(string kind)
         {
-            foreach (var latent in _styles!.Root!.Elements(W("latentStyles")))
+            foreach (var latent in _styles?.Root?.Descendants(W("latentStyles")) ?? [])
             {
-                var exceptions = latent.Elements(W("lsdException"))
-                    .Where(style => KnownStyle((string?)style.Attribute(W("name"))) == kind).Take(2).ToArray();
+                var exceptions = latent.Descendants(W("lsdException"))
+                    .Where(style => KnownStyle(((string?)style.Attribute(W("name")))?.Trim()) == kind).Take(2).ToArray();
                 if (exceptions.Length > 1 || IsSet("locked", "defLockedState") || IsSet("semiHidden", "defSemiHidden"))
                     return false;
 
@@ -211,17 +224,22 @@ internal static partial class WordEditingPackage
         private bool ReserveReferencedBuiltIns(HashSet<string> occupied)
         {
             // Defining a previously missing ID could activate formatting elsewhere in the package.
-            foreach (var part in new[] { _document, _styles, _numbering })
+            // Reserve the kind as well: Word can regenerate an ID from its built-in name when saving.
+            foreach (var part in new[] { _document, _styles, _numbering, _comments?.Xml })
                 if (part is not null)
                     foreach (var element in part.Descendants())
-                        if (element.Name.Namespace == _word && IsStyleReference(element.Name.LocalName) &&
-                            KnownStyle(AttributeValue(element)) is { } kind)
-                            occupied.Add(kind);
+                        if (IsStyleReference(element.Name.LocalName, element.Name.NamespaceName))
+                        {
+                            Reserve((string?)element.Attribute(element.Name.Namespace + "val"));
+                            Reserve((string?)element.Attribute("val"));
+                        }
 
             try
             {
                 foreach (var path in OtherStyleStoryPaths().Distinct(StringComparer.OrdinalIgnoreCase))
                 {
+                    if (BuiltInStyleKinds.All(occupied.Contains)) break;
+                    if (string.Equals(path, _comments?.Path, StringComparison.OrdinalIgnoreCase)) continue;
                     using var stream = _zip.OpenPart(path);
                     using var reader = XmlReader.Create(stream, new XmlReaderSettings
                     {
@@ -232,9 +250,11 @@ internal static partial class WordEditingPackage
                     {
                         if (reader.Depth > _limits.MaxXmlDepth)
                             return false;
-                        if (reader.NodeType == XmlNodeType.Element && reader.NamespaceURI == _word.NamespaceName &&
-                            IsStyleReference(reader.LocalName) && KnownStyle(reader.GetAttribute("val", reader.NamespaceURI)) is { } kind)
-                            occupied.Add(kind);
+                        if (reader.NodeType == XmlNodeType.Element && IsStyleReference(reader.LocalName, reader.NamespaceURI))
+                        {
+                            Reserve(reader.GetAttribute("val", reader.NamespaceURI));
+                            Reserve(reader.GetAttribute("val", ""));
+                        }
                     }
                 }
                 return true;
@@ -242,6 +262,12 @@ internal static partial class WordEditingPackage
             catch (Exception error) when (error is InvalidDataException or IOException or XmlException)
             {
                 return false;
+            }
+
+            void Reserve(string? value)
+            {
+                if (KnownStyle(value?.Trim()) is { } kind)
+                    occupied.Add(kind);
             }
         }
 
@@ -263,8 +289,9 @@ internal static partial class WordEditingPackage
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document.glossary+xml";
         }
 
-        private static bool IsStyleReference(string name) =>
-            name is "pStyle" or "rStyle" or "tblStyle" or "basedOn" or "next" or "link" or "styleLink" or "numStyleLink";
+        private static bool IsStyleReference(string name, string namespaceUri) =>
+            namespaceUri is Transitional or Strict &&
+            name is "pStyle" or "rStyle" or "tblStyle" or "basedOn" or "next" or "link" or "styleLink" or "numStyleLink" or "style";
 
         private bool CanChangeStyleDefinitions => !_locked && !_trackChanges && !_hasStylesWithEffects && _displayableDefaults;
 
@@ -316,7 +343,7 @@ internal static partial class WordEditingPackage
             if (edit is null || !IsEditableStyleId(edit.Id))
                 throw new InvalidDataException("Choose an editable paragraph style in this document.");
             if (!_stylesById.ContainsKey(edit.Id) && KnownStyle(edit.Id) is { } kind && edit.Id == BuiltInStyleId(kind))
-                IndexStylePreviews();
+                EnsureStylePreviews();
             if (!_stylesById.TryGetValue(edit.Id, out var style) || !CanEditStyleDefinition(edit.Id))
                 throw new InvalidDataException("Choose an editable paragraph style in this document.");
             if (style.Parent is null) IncludeStyleDefinition(style);

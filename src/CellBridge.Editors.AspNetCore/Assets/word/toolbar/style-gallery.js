@@ -22,18 +22,21 @@ export let currentStyle = styleButtons[0];
 let galleryState;
 export let protectedStyleBlock;
 
-export function renderStyleGallery(styles) {
-    if (styles.length === nativeStyles.size &&
+export function renderStyleGallery(styles, useBasicStyles = true) {
+    // Some packages reserve even the built-in names for other document parts.
+    const count = styles.length || (useBasicStyles ? basicStyles.length : 0);
+    if (count === styleButtons.length && styles.length === nativeStyles.size &&
         styles.every((style, index) => style.id === styleButtons[index].dataset.style && sameDefinition(style))) return;
     collapseStyleGallery();
     nativeStyles = new Map(styles.map(style => [style.id, style]));
-    styleStrip.style.setProperty('--style-total', styles.length || basicStyles.length);
+    styleGroup.hidden = count === 0;
+    styleStrip.style.setProperty('--style-total', count);
     styleGallery.toggleAttribute('data-native', !!styles.length);
     editStyle.hidden = !styles.length;
     galleryState = null;
     currentStyle = null;
     if (!styles.length) {
-        styleButtons = basicStyles;
+        styleButtons = useBasicStyles ? basicStyles : [];
         styleGallery.replaceChildren(...styleButtons);
         return;
     }
@@ -208,7 +211,7 @@ export function updateStyle(blocks, enabled, layoutEnabled) {
     if (galleryState?.id === id && galleryState?.writable === writable && galleryState?.applicable === applicable) return;
     galleryState = { id, writable, applicable };
     const selected = styleButtons.find(button => button.dataset.style === id);
-    controls.style.disabled = !writable;
+    controls.style.disabled = !writable || !styleButtons.length;
     controls.style.setAttribute('aria-description', id === null ? 'Mixed styles'
         : id === undefined ? 'No paragraph style' : 'Current style: ' + (selected?.textContent ?? id));
     controls.style.toggleAttribute('data-mixed', id === null);

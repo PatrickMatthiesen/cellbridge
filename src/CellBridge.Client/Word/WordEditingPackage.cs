@@ -225,11 +225,11 @@ internal static partial class WordEditingPackage
                     _ => true
                 };
             }
+            _hasStylesWithEffects = main.StylesWithEffectsPart is not null;
             if (main.StyleDefinitionsPart is { } stylesPart)
             {
                 _stylesPath = PartPath(stylesPart);
                 _styles = ReadXml(_stylesPath, W("styles"));
-                _hasStylesWithEffects = main.StylesWithEffectsPart is not null;
                 _displayableDefaults = !HasHiddenFormatting(_styles.Root!.Element(W("docDefaults")));
                 IndexStyles();
             }
@@ -942,12 +942,14 @@ internal static partial class WordEditingPackage
             var properties = element.Element(W("pPr"));
             if (paragraph.Style != (before?.Style ?? DefaultStyleKind))
             {
+                var newStyleId = paragraph.Style != DefaultStyleKind || _defaultStyleId is null && _idsByStyle.ContainsKey("normal")
+                    ? EnsureStyle(paragraph.Style) : null;
                 properties ??= AddParagraphProperties(element);
                 properties.Element(W("pStyle"))?.Remove();
                 if (ReadOutlineLevel(properties) is not null)
                     properties.Element(W("outlineLvl"))?.Remove();
-                if (paragraph.Style != DefaultStyleKind || _defaultStyleId is null && _idsByStyle.ContainsKey("normal"))
-                    properties.AddFirst(ValueElement("pStyle", EnsureStyle(paragraph.Style)));
+                if (newStyleId is not null)
+                    properties.AddFirst(ValueElement("pStyle", newStyleId));
                 changed = true;
             }
 
@@ -1082,18 +1084,16 @@ internal static partial class WordEditingPackage
             if (_idsByStyle.TryGetValue(kind, out var existing))
                 return existing;
 
-            var preferredId = BuiltInStyleId(kind);
-            var id = preferredId;
-            for (var suffix = 1; _stylesById.ContainsKey(id); suffix++)
-                id = "CellBridge" + preferredId + suffix.ToString(CultureInfo.InvariantCulture);
-
-            var normal = kind == "normal" ? null :
-                DefaultStyleKind == "normal" && _defaultStyleId is { } defaultId ? defaultId : EnsureStyle("normal");
-            AddBuiltInStyle(kind, CreateBuiltInStyle(kind, id, normal, kind == "normal" && _defaultStyleId is null));
+            var id = BuiltInStyleId(kind);
+            if (!_stylesById.ContainsKey(id))
+                EnsureStylePreviews();
+            if (!_stylesById.TryGetValue(id, out var style) || style.Parent is not null)
+                throw new InvalidDataException("Choose an applicable paragraph style in this document.");
+            IncludeStyleDefinition(style);
             return id;
         }
 
-        private XElement CreateBuiltInStyle(string kind, string id, string? normal, bool isDefault = false)
+        private XElement CreateBuiltInStyle(string kind, string id, string? normal)
         {
             var name = kind switch
             {
@@ -1103,8 +1103,6 @@ internal static partial class WordEditingPackage
             };
             var style = new XElement(W("style"), new XAttribute(W("type"), "paragraph"), new XAttribute(W("styleId"), id),
                 ValueElement("name", name));
-            if (isDefault)
-                style.SetAttributeValue(W("default"), "1");
             if (normal is not null)
             {
                 style.Add(ValueElement("basedOn", normal), ValueElement("next", normal), new XElement(W("qFormat")));
@@ -1130,17 +1128,6 @@ internal static partial class WordEditingPackage
                 }
             }
             return style;
-        }
-
-        private void AddBuiltInStyle(string kind, XElement style)
-        {
-            var id = style.Attribute(W("styleId"))!.Value;
-            AppendStyleDefinition(style);
-            _stylesById.Add(id, style);
-            if ((string?)style.Attribute(W("default")) == "1")
-                _defaultStyleId = id;
-            _styleInheritance.Clear();
-            _idsByStyle.Add(kind, id);
         }
 
         private void CreateStylesPart()

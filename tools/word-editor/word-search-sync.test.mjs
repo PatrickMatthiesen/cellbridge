@@ -358,6 +358,7 @@ test('Word autosave merges a pending update before its first write', async t => 
     assert.equal(document.getSelection().anchorOffset, 4);
     assert.equal(document.getSelection().focusOffset, 1);
     assert.equal(status(), 'saved');
+    assert.equal(document.querySelector('.editor-sync-status').textContent, '');
 });
 
 test('Word autosave keeps typing that arrives during its pending-update read', async t => {
@@ -381,6 +382,96 @@ test('Word autosave keeps typing that arrives during its pending-update read', a
     assert.equal(editor.textContent, 'First!?Remote second');
     assert.equal(status(), 'saved');
 });
+
+for (const panel of ['paragraph', 'link']) {
+    test(`Word resumes a pending-update autosave after closing the ${panel} dialog`, async t => {
+        const reading = Promise.withResolvers();
+        const fixture = await openWord(t, { data: pendingBase, fresh: [() => reading.promise, pendingPeer] });
+        const { byId, editor, reads, saves, status } = fixture;
+        await typeBeforePeerHeartbeat(fixture);
+        await fixture.advance(1000);
+        assert.equal(reads.length, 2);
+
+        byId(panel === 'paragraph' ? 'word-paragraph-settings' : 'word-link').click();
+        assert.equal(byId(`${panel}-dialog`).open, true);
+        reading.resolve(pendingPeer);
+        await setImmediate();
+        await fixture.advance(4500);
+        assert.equal(saves.length, 0);
+        assert.equal(reads.length, 2);
+        assert.equal(status(), 'dirty');
+
+        byId(`${panel}-cancel`).click();
+        await setImmediate();
+        await fixture.advance(1500);
+        assert.equal(reads.length, 3);
+        assert.deepEqual(saves.map(save => save.body.version), [pendingPeer.version]);
+        assert.equal(editor.textContent, 'First!Remote second');
+        assert.equal(status(), 'saved');
+    });
+}
+
+test('a fresh Word read-only grant holds the draft until Save confirms that access has returned', async t => {
+    const readOnly = { ...pendingPeer, canWrite: false, canEdit: false, canReview: false };
+    const fixture = await openWord(t, { data: pendingBase, fresh: [readOnly, readOnly, pendingPeer] });
+    const { byId, editor, reads, saves, status } = fixture;
+    await typeBeforePeerHeartbeat(fixture);
+    await fixture.advance(1000);
+
+    assert.equal(status(), 'error');
+    assert.equal(byId('save').disabled, false);
+    assert.match(byId('notice-text').textContent, /Editing access changed.*Use Save when access is restored/);
+    assert.equal(editor.textContent, 'First!Second');
+    await saveShortcut(fixture);
+    assert.equal(reads.length, 3);
+    assert.equal(saves.length, 0);
+
+    await saveShortcut(fixture);
+    assert.equal(reads.length, 4);
+    assert.deepEqual(saves.map(({ body, token }) => [body.version, token]), [[pendingPeer.version, pendingPeer.csrfToken]]);
+    assert.equal(editor.textContent, 'First!Remote second');
+    assert.equal(status(), 'saved');
+});
+
+for (const afterConflict of [false, true]) {
+    test(`Word can save after a reconciliation read times out ${afterConflict ? 'following a 409' : 'before its first write'}`, async t => {
+        const fixture = await openWord(t, {
+            data: pendingBase,
+            fresh: [({ signal }) => new Promise((_, reject) => {
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            }), pendingPeer],
+            beforeSave: number => afterConflict && number === 1 ? conflictResponse() : undefined,
+        });
+        const { byId, document, editor, reads, saves, status } = fixture;
+        const writes = afterConflict ? [pendingBase.version] : [];
+        if (afterConflict) {
+            await typeText(fixture, textNode(fixture, editor, 'First'), 5, '!');
+            await saveShortcut(fixture);
+        } else {
+            await typeBeforePeerHeartbeat(fixture);
+            await fixture.advance(1000);
+        }
+        assert.equal(status(), 'saving');
+        assert.equal(reads.length, 2);
+        assert.deepEqual(saves.map(save => save.body.version), writes);
+        document.querySelector('.library-link').click();
+        await setImmediate();
+
+        await fixture.advance(10000);
+        assert.equal(reads[1].signal.aborted, true);
+        assert.equal(status(), 'error');
+        assert.equal(byId('save').disabled, false);
+        assert.match(byId('notice-text').textContent, /Could not check the latest document.*Use Save/);
+        assert.equal(editor.textContent, 'First!Second');
+        assert.deepEqual(saves.map(save => save.body.version), writes);
+
+        await saveShortcut(fixture);
+        assert.equal(reads.length, 3);
+        assert.deepEqual(saves.map(save => save.body.version), [...writes, pendingPeer.version]);
+        assert.equal(editor.textContent, 'First!Remote second');
+        assert.equal(status(), 'saved');
+    });
+}
 
 test('Word autosave retries a merged write once from the original baseline after another peer update', async t => {
     const reading = Promise.withResolvers();

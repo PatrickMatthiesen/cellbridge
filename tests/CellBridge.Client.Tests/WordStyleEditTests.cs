@@ -19,6 +19,7 @@ public sealed class WordStyleEditTests
         using var input = CreateSimplePackage();
         var blank = WordEditingPackage.ReadView(input);
         Assert.Empty(blank.Layout.Styles);
+        Assert.True(blank.Layout.UseBasicStyles);
 
         blank.Paragraphs[0] = blank.Paragraphs[0] with { Style = "heading1" };
         input.Position = 0;
@@ -54,6 +55,70 @@ public sealed class WordStyleEditTests
             Assert.True(XNode.DeepEquals(ReadBody(textSave)[index], ReadBody(secondSave)[index]));
         Assert.Equal(OtherStyles(firstSave, "Heading2"), OtherStyles(secondSave, "Heading2"));
         AssertValid(secondSave);
+    }
+
+    [Theory]
+    [InlineData(null, "w:val=\"Heading1\"")]
+    [InlineData("""<w:style w:type="character" w:styleId="Emphasis"/>""", "val=\" Heading1 \"")]
+    public void MissingStyleDefinitionsDoNotActivateDanglingHeaderReferences(string? styles, string styleReference)
+    {
+        using var input = CreateSimplePackage(styles,
+            header: $"""<w:p><w:pPr><w:pStyle {styleReference}/></w:pPr><w:r><w:t>Untouched</w:t></w:r></w:p>""");
+        var view = WordEditingPackage.ReadView(input);
+        Assert.False(view.Layout.UseBasicStyles);
+        Assert.Equal(new[] { "Normal", "Heading2", "Heading3", "Quote" }, view.Layout.Styles.Select(style => style.Id));
+        Assert.All(view.Layout.Styles, style => Assert.True(style.CanApply && style.Editable));
+
+        input.Position = 0;
+        Assert.Throws<InvalidDataException>(() => WordEditingPackage.EditStyle(input, new("applyStyle", "Heading1", [0])));
+        input.Position = 0;
+        Assert.Throws<InvalidDataException>(() => WordEditingPackage.EditStyle(input,
+            new("updateStyle", "Heading1", Properties: new(Size: 22))));
+
+        view.Paragraphs[0] = view.Paragraphs[0] with { Style = "heading2" };
+        view.Paragraphs[1] = view.Paragraphs[1] with { Style = "heading1" };
+        input.Position = 0;
+        Assert.Throws<InvalidDataException>(() => WordEditingPackage.Apply(input, view.Paragraphs));
+
+        view.Paragraphs[1] = view.Paragraphs[1] with { Style = "normal" };
+        input.Position = 0;
+        using var direct = WordEditingPackage.Apply(input, view.Paragraphs);
+        input.Position = 0;
+        using var native = WordEditingPackage.EditStyle(input, new("applyStyle", "Heading2", [0]));
+        foreach (var output in new[] { direct, native })
+        {
+            var reopened = WordEditingPackage.ReadView(output);
+            Assert.Equal(view.Layout.Styles, reopened.Layout.Styles);
+            Assert.Equal("heading2", reopened.Paragraphs[0].Style);
+            Assert.DoesNotContain("Heading1", StyleIds(output));
+            Assert.Null(ReadStyle(output, "Normal").Attribute(Word + "default"));
+            Assert.Equal(ReadPart(input, "word/header1.xml"), ReadPart(output, "word/header1.xml"));
+            Assert.True(XNode.DeepEquals(ReadBody(input)[1], ReadBody(output)[1]));
+        }
+    }
+
+    [Fact]
+    public void DanglingNormalInAStylelessFileDisablesTheGalleryAndStillAllowsTextEdits()
+    {
+        using var input = CreateSimplePackage(
+            header: """<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Untouched</w:t></w:r></w:p>""");
+        var view = WordEditingPackage.ReadView(input);
+        Assert.Empty(view.Layout.Styles);
+        Assert.False(view.Layout.UseBasicStyles);
+        Assert.False(view.Layout.Blocks[0].Paragraph?.CanApplyStyle is true);
+
+        view.Paragraphs[0] = view.Paragraphs[0] with { Style = "quote" };
+        input.Position = 0;
+        Assert.Throws<InvalidDataException>(() => WordEditingPackage.Apply(input, view.Paragraphs));
+
+        view.Paragraphs[0] = view.Paragraphs[0] with { Style = "normal", Runs = [new WordRunProjection("Edited body")] };
+        input.Position = 0;
+        using var output = WordEditingPackage.Apply(input, view.Paragraphs);
+        var reopened = WordEditingPackage.ReadView(output);
+        Assert.Equal("Edited body", Assert.Single(reopened.Paragraphs[0].Runs).Text);
+        Assert.False(reopened.Layout.UseBasicStyles);
+        Assert.Empty(reopened.Layout.Styles);
+        Assert.Equal(ReadPart(input, "word/header1.xml"), ReadPart(output, "word/header1.xml"));
     }
 
     [Fact]

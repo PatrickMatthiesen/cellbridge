@@ -86,7 +86,11 @@ export async function openWord(t, {
     };
     // jsdom does not implement a dialog's top layer or default Escape action.
     window.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
-    window.HTMLDialogElement.prototype.close ??= function () { this.open = false; };
+    window.HTMLDialogElement.prototype.close ??= function () {
+        if (!this.open) return;
+        this.open = false;
+        window.queueMicrotask(() => this.dispatchEvent(new window.Event('close')));
+    };
     window.TextEncoder = TextEncoder;
     window.Range.prototype.getBoundingClientRect = () => new window.DOMRect();
     window.Range.prototype.getClientRects = () => [];
@@ -103,7 +107,7 @@ export async function openWord(t, {
         if (options.method === undefined) {
             reads.push(options);
             const next = freshReads[reads.length - 2];
-            if (next) current = typeof next === 'function' ? await next() : next;
+            if (next) current = typeof next === 'function' ? await next(options) : next;
             return Response.json(current);
         }
         assert.equal(options.method, 'POST');

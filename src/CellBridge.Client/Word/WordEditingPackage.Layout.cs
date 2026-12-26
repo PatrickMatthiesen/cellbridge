@@ -6,7 +6,7 @@ using DocumentFormat.OpenXml.Packaging;
 namespace CellBridge.Client.Word;
 
 // Presentation data travels only on reads. Save compares the original source blocks and runs.
-internal sealed record WordLayout(WordPageLayout? Page, WordBlockLayout[] Blocks, WordStyleLayout[] Styles);
+internal sealed record WordLayout(WordPageLayout? Page, WordBlockLayout[] Blocks, WordStyleLayout[] Styles, bool UseBasicStyles);
 internal sealed record WordBlockLayout(WordParagraphLayout? Paragraph = null, WordTableLayout? Table = null,
     WordPictureLayout? Picture = null, WordChartLayout? Chart = null, bool PageBreak = false,
     WordFootnoteLayout[]? Footnotes = null, int? Bookmark = null, int? BookmarkLink = null,

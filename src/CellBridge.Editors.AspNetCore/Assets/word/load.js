@@ -44,16 +44,20 @@ export async function load() {
         if (data.presenceScope) {
             session.collaborate({
                 presence: wordPresence,
-                snapshot: () => model.revision,
+                snapshot: () => sync.writeAccessUnconfirmed ? { ...model.revision, canWrite: false } : model.revision,
                 busy: () => Boolean(drafts.review || drafts.comment || drafts.object || sync.saving || editing.reviewing || sync.reconciling || writeBlocked() ||
                     view.composing || view.dragging || (editing.canEdit && view.state.storedMarks) ||
                     paragraphDialog.open || linkDialog.open || document.activeElement?.closest('.word-measures') ||
                     controls.tools.querySelector(':is([role="combobox"], #word-style-expand)[aria-expanded="true"]')),
                 load: signal => request({ signal }),
-                install: installPeerRevision,
+                install(data) {
+                    sync.writeAccessUnconfirmed = false;
+                    installPeerRevision(data);
+                },
                 onPeerChange(pending) {
                     sync.peerRefreshPending = pending;
                     updateHistoryButtons();
+                    session.resumeAutomatic();
                 },
             });
         }
@@ -68,6 +72,7 @@ export async function load() {
 }
 
 export function bindSaveControls() {
+    for (const dialog of [linkDialog, paragraphDialog]) dialog.addEventListener('close', session.resumeAutomatic);
     document.addEventListener('editorsaveavailabilitychange', () => {
         if (!view) return;
         updateSaveStatus();

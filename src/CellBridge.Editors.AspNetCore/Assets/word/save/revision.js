@@ -49,7 +49,7 @@ export function useRevision(data, reviewResult) {
     const contentsAction = hasContents ? 'Update table of contents' : 'Insert table of contents';
     references.button.setAttribute('aria-label', contentsAction);
     references.button.title = contentsAction + ' from headings (TOC)';
-    renderStyleGallery(data.layout?.styles ?? []);
+    renderStyleGallery(data.layout?.styles ?? [], data.layout?.useBasicStyles);
     setPageSize(data.layout?.page);
     const page = data.layout?.page;
     const availableOptions = ['Page size', 'orientation', 'margins'];

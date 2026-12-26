@@ -72,6 +72,15 @@ test('native style gallery applies exact document IDs to a mixed selection and r
     assert.equal(selected(), 'Lead');
 });
 
+test('a document that reserves all built-in styles keeps ordinary formatting without offering unsafe styles', async t => {
+    const data = { ...plain, layout: { styles: [], blocks: [{}, {}], useBasicStyles: false } };
+    const { document, byId } = await openWord(t, { data });
+    assert.equal(document.querySelector('.word-styles').hidden, true);
+    assert.equal(byId('word-style-expand').disabled, true);
+    assertNoNode(document.querySelector('#word-style-gallery button'));
+    assert.equal(document.querySelector('[data-mark="bold"]').disabled, false);
+});
+
 test('applying Normal to a plain paragraph without a default assigns the native style', async t => {
     const data = styledDocument(['Normal', 'Lead']);
     data.layout.blocks[0].paragraph = { canApplyStyle: true };

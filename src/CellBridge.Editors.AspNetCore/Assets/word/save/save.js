@@ -11,13 +11,18 @@ import { updateDocumentDetails } from '../outline.js';
 import { updateReviewControls } from '../review/controls.js';
 import { session, sync, view } from '../session.js';
 import { updateToolbar } from '../toolbar/toolbar.js';
-import { post, request } from './api.js';
+import { post, readOnlySaveMessage, request } from './api.js';
 import { dirty } from './changes.js';
 import { clearServerHistory } from './history.js';
 import { mergeParagraphs, sameMergeAuthority, sameParagraphShape } from './merge.js';
 import { showNotice } from './notice.js';
 import { installPeerRevision, useRevision } from './revision.js';
 import { updateSaveStatus } from './status.js';
+
+const reconciliationTimeout = 10000;
+const pendingReads = new WeakMap();
+
+class ReconciliationReadError extends Error {}
 
 // A normal heading save can also change the cached text of a linked contents
 // row. Patch only these server-owned leaves, keeping the caret, unsaved typing
@@ -47,11 +52,18 @@ function refreshContentsRows(snapshot, data) {
     }));
 }
 
+function reconciliationBusy() {
+    return view.composing || view.dragging || editing.reviewing || drafts.review || drafts.comment || drafts.object ||
+        linkDialog.open || paragraphDialog.open;
+}
+
+function hasSaveScope(base) {
+    return base.canWrite !== false && typeof base.mergeScope === 'string' && base.mergeScope.trim() !== '';
+}
+
 function canReconcileSave(snapshot, base) {
     return model.revision === base && view.state.doc === snapshot && editing.allowEditing && editing.mode === 'editing' &&
-        base.canWrite !== false && typeof base.mergeScope === 'string' && base.mergeScope.trim() !== '' &&
-        !view.composing && !view.dragging && !editing.reviewing && !drafts.review && !drafts.comment && !drafts.object &&
-        !linkDialog.open && !paragraphDialog.open;
+        hasSaveScope(base) && !reconciliationBusy();
 }
 
 function sameSaveAuthority(base, revision) {
@@ -62,15 +74,35 @@ function documentChanged() {
     return Object.assign(new Error('The document has changed.'), { status: 409 });
 }
 
+async function readForSave(attempt) {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), reconciliationTimeout);
+    try {
+        const fresh = await request({ signal: controller.signal });
+        controller.signal.throwIfAborted();
+        return fresh;
+    } catch {
+        throw new ReconciliationReadError('Could not check the latest document. Use Save to try again.');
+    } finally {
+        window.clearTimeout(timeout);
+        attempt.checkSavePermission();
+    }
+}
+
 async function reconcileSave(attempt, snapshot, original, rejected) {
     attempt.checkSavePermission();
     const { revision: base, paragraphs } = original;
     if (!canReconcileSave(snapshot, base)) return null;
-    const fresh = await request().finally(() => attempt.checkSavePermission());
-    if (!sameSaveAuthority(base, fresh) || fresh.version === '') throw documentChanged();
+    const fresh = await readForSave(attempt);
+    if (fresh.presenceScope !== base.presenceScope || fresh.version === '') throw documentChanged();
+    if (fresh.canWrite === false) {
+        sync.writeAccessUnconfirmed = true;
+        throw new ReconciliationReadError(readOnlySaveMessage);
+    }
+    if (!sameSaveAuthority(base, fresh)) throw documentChanged();
     // Presence also reports grant changes, and its version hint can be stale.
-    if (fresh.version === base.version) return rejected ? null : original;
-    if (fresh.version === rejected?.version) return null;
+    if (rejected && (fresh.version === base.version || fresh.version === rejected.version)) throw rejected.error;
+    if (fresh.version === base.version) return { paragraphs, revision: { ...base, csrfToken: fresh.csrfToken } };
 
     const eligible = canReconcileSave(snapshot, base);
     const merged = eligible && mergeParagraphs(snapshot, paragraphs, base, fresh, model);
@@ -94,7 +126,8 @@ function setReconciling(value) {
 
 export async function save(automatic, attempt) {
     // A review command freezes input while the session saves outstanding edits.
-    if (!editing.allowEditing || !dirty() || sync.saving || writeBlocked() || (automatic && sync.failure)) return false;
+    if (!editing.allowEditing || !dirty() || sync.saving || writeBlocked() || model.revision.canWrite === false ||
+        (automatic && sync.failure)) return false;
     const snapshot = view.state.doc;
     sync.saving = true;
     sync.failure = null;
@@ -105,32 +138,56 @@ export async function save(automatic, attempt) {
         const paragraphs = serialize(snapshot, model);
         const base = model.revision;
         const original = { paragraphs, revision: base };
+        const pending = pendingReads.get(base);
         let submission = original;
+
+        async function prepare(rejected) {
+            try {
+                return await reconcileSave(attempt, snapshot, original, rejected);
+            } catch (error) {
+                if (error instanceof ReconciliationReadError) pendingReads.set(base, { rejected });
+                throw error;
+            }
+        }
+
+        function readyToSend(rejected) {
+            if (submission && canReconcileSave(snapshot, base)) return true;
+            if (hasSaveScope(base) && model.revision === base && reconciliationBusy()) {
+                pendingReads.set(base, { rejected });
+                if (automatic) attempt.deferAutomaticUntil(() => !reconciliationBusy());
+                else throw new ReconciliationReadError('Finish the current edit, then use Save to try again.');
+                return false;
+            }
+            if (rejected) throw rejected.error;
+            return false;
+        }
+
         // Drafts held after reconnect use the explicit Save path.
-        if (automatic && sync.peerRefreshPending && canReconcileSave(snapshot, base)) {
-            submission = await reconcileSave(attempt, snapshot, original);
-            if (!submission || !canReconcileSave(snapshot, base)) return false;
+        if (pending || sync.writeAccessUnconfirmed || (automatic && sync.peerRefreshPending && hasSaveScope(base))) {
+            submission = await prepare(pending?.rejected);
+            if (!readyToSend(pending?.rejected)) return false;
         }
 
         function send() {
             attempt.checkSavePermission();
+            if (submission !== original) sync.writeAccessUnconfirmed = false;
             // Freeze input only while a merged write can replace the editor state.
-            if (submission !== original) setReconciling(true);
+            if (submission.revision.version !== base.version) setReconciling(true);
             return post(attempt, { paragraphs: submission.paragraphs }, submission.revision);
         }
 
-        const data = await send().catch(async error => {
-            if (error.status !== 409) throw error;
+        let data;
+        try {
+            data = await send();
+        } catch (error) {
+            if (error.status !== 409 || pending?.rejected) throw error;
             if (sync.reconciling) setReconciling(false);
-            try {
-                submission = await reconcileSave(attempt, snapshot, original, submission.revision);
-                if (submission && canReconcileSave(snapshot, base)) return await send();
-            } catch (retryError) {
-                if (session.isSaveUnavailable(retryError)) throw retryError;
-            }
-            throw error;
-        });
-        if (submission !== original) {
+            const rejected = { version: submission.revision.version, error };
+            submission = await prepare(rejected);
+            if (!readyToSend(rejected)) return false;
+            data = await send();
+        }
+        if (submission.revision.version !== base.version) {
             const { paragraphs: merged, revision } = submission;
             if (!canReconcileSave(snapshot, base) || !sameSaveAuthority(revision, data) ||
                 data.paragraphs.length !== merged.length ||
@@ -150,6 +207,7 @@ export async function save(automatic, attempt) {
             useRevision(data);
             model.baseline = refreshContentsRows(snapshot, data);
         }
+        pendingReads.delete(base);
         sync.autosaved = automatic;
         session.setRecoveryNeeded(false);
         updateReviewControls();
