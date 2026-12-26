@@ -16,6 +16,8 @@ public sealed class SeparateFreshPresenceTests
     [InlineData(2040, "path")]
     [InlineData(2000, "catalog")]
     [InlineData(2040, "catalog")]
+    [InlineData(2000, "browser")]
+    [InlineData(2040, "browser")]
     public async Task CurrentPresenceUsesProviderTimeAndExpiresItsPublishedEditorPartitionOnce(int year, string firstRead)
     {
         var clock = new ManualClock(year); var content = new InMemoryContentStore();
@@ -41,6 +43,7 @@ public sealed class SeparateFreshPresenceTests
         {
             "metadata" => await service.GetDocumentMetadataAsync(initial.ResourceId, TestActor.Value),
             "path" => (await service.FindDocumentMetadataByPathKeyAsync(initial.PathKey, TestActor.Value, CancellationToken.None))!,
+            "browser" => await BrowserPresenceHeadAsync(),
             _ => await CatalogHeadAsync(),
         };
         Assert.Equal(0, expired.ActiveEditors); Assert.Null(expired.NextEditorExpiryUtc);
@@ -58,6 +61,13 @@ public sealed class SeparateFreshPresenceTests
         Assert.Equal(0, summary.ActiveEditors);
         Assert.Equal(controls, guarded.Controls); Assert.Equal(1, guarded.Expirations);
         NormalizedDocumentRecovery.Validate((await repository.ExportDocumentAsync(initial.ResourceId))!, new());
+
+        async Task<DocumentHead> BrowserPresenceHeadAsync()
+        {
+            var (head, snapshotAccess) = await service.ReadBrowserPresenceAsync(initial.ResourceId, TestActor.Value, default);
+            Assert.Null(snapshotAccess);
+            return head;
+        }
 
         async Task<DocumentHead> CatalogHeadAsync()
         {

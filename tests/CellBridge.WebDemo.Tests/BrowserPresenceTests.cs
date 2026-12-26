@@ -121,7 +121,14 @@ public sealed class BrowserPresenceTests
         var peerView = await ReadViewAsync(peer, path);
         var revokedTab = Guid.NewGuid();
         await AssertPresenceAsync(peer, path, peerView, revokedTab, peerView.Version, canWrite: false, OwnerName);
-        await SetAccessAsync(fixture.Service, id, DocumentAccess.None);
+        using (var pending = await ConnectLiveAsync(server, path, peerCookie, ct))
+        {
+            await SetAccessAsync(fixture.Service, id, DocumentAccess.None);
+            await SendLiveAsync(pending, new { peerView.PresenceScope, tabId = revokedTab }, ct);
+            var rejected = await pending.ReceiveAsync(new byte[64].AsMemory(), ct);
+            Assert.Equal(WebSocketMessageType.Close, rejected.MessageType);
+            Assert.Equal(WebSocketCloseStatus.PolicyViolation, pending.CloseStatus);
+        }
         var denied = await Assert.ThrowsAsync<InvalidOperationException>(() => ConnectLiveAsync(server, path, peerCookie, ct));
         Assert.Contains("403", denied.Message);
 
