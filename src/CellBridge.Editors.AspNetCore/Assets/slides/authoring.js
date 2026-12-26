@@ -3,7 +3,7 @@ import { sizeDraft } from './drafts.js';
 import { layoutFrame } from './drawing.js';
 import { updateFormatControls } from './formatting.js';
 import { selectionBounds } from './geometry.js';
-import { mayAuthor } from './guards.js';
+import { busy, mayAuthor } from './guards.js';
 import { recoveryCommand } from './recovery.js';
 import { session } from './session.js';
 import { insertion } from './shapes.js';
@@ -18,6 +18,7 @@ export function createAuthoringController({ gestures, updateControls }) {
         gestures.cancelGesture(!dragged);
         const initiator = document.activeElement;
         const job = { edit: { slide: model.index, ...command }, replay, dragged,
+            canQueueHistory: !replay && !busy(false),
             copyVersion: command.kind === 'copyObject' && command.target != null ? model.version : undefined,
             focusHandle: selection.frame?.contains(initiator) ? initiator.dataset.handle : undefined };
         const { edit } = job;
@@ -63,6 +64,7 @@ export function createAuthoringController({ gestures, updateControls }) {
                 focus?.focus({ preventScroll: true });
             }
             if (!textDirty()) session.changed();
+            job.releaseHistory?.();
         }
     }
 

@@ -111,7 +111,7 @@ export function bindKeyboard({
         if (!model.deck || event.isComposing || event.altKey || event.defaultPrevented ||
             target.closest?.('dialog, #chart-pane') || window.CellBridgeMenu?.isOpen) return;
         const key = event.key.toLowerCase();
-        if ((!saveState.authoring || saveState.authoring.replay) && !model.presenting && (event.ctrlKey || event.metaKey) &&
+        if (!model.presenting && (event.ctrlKey || event.metaKey) &&
             (key === 'z' || key === 'y') && !(target instanceof HTMLInputElement)) {
             event.preventDefault();
             moveHistory(key === 'y' || event.shiftKey);

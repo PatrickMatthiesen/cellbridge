@@ -33,7 +33,10 @@ export function createThumbnailRail({ renderer, runEdit, selectSlide }) {
         button.append(label, preview);
         updateThumbnailSection(button, slide);
         const thumbnail = { slide, number, numberText, preview, visible: undefined, rendered: false };
-        button.addEventListener('click', () => { if (!saveState.authoring || drafts.cell?.leaving) selectSlide(thumbnail.number); });
+        button.addEventListener('click', () => {
+            const current = thumbnails.get(button);
+            if (current && (!saveState.authoring || drafts.cell?.leaving)) selectSlide(current.number);
+        });
         rail.insertBefore(button, rail.children[number] ?? null);
         thumbnails.set(button, thumbnail);
         if (!thumbnailObserver) updateThumbnail(button);
@@ -125,7 +128,7 @@ export function createThumbnailRail({ renderer, runEdit, selectSlide }) {
         }
     }
 
-    function replaceThumbnailSlide(button, slide) {
+    function replaceThumbnailSlide(button, slide, number) {
         const thumbnail = thumbnails.get(button);
         const { slide: previous } = thumbnail;
         if (previous.shapes !== slide.shapes && thumbnail.rendered) {
@@ -133,8 +136,20 @@ export function createThumbnailRail({ renderer, runEdit, selectSlide }) {
             renderer.render(thumbnail.preview, slide, true);
         }
         thumbnail.slide = slide;
+        if (thumbnail.number !== number) {
+            thumbnail.numberText.nodeValue = `${number + 1} `;
+            thumbnail.number = number;
+        }
         if (previous.sectionName !== slide.sectionName || previous.canRenameSection !== slide.canRenameSection)
             updateThumbnailSection(button, slide);
+    }
+
+    function removeThumbnail(button) {
+        thumbnailObserver?.unobserve(button);
+        const thumbnail = thumbnails.get(button);
+        if (thumbnail.rendered) clearThumbnailPreview(thumbnail);
+        thumbnails.delete(button);
+        button.remove();
     }
 
     function observeThumbnailVisibility(entries) {
@@ -243,7 +258,7 @@ export function createThumbnailRail({ renderer, runEdit, selectSlide }) {
     rail.addEventListener('dragend', clearThumbnailDrag);
 
     return {
-        addThumbnail, updateThumbnailSection, renameSection, updateThumbnail, replaceThumbnailSlide, clearThumbnails, revealThumbnail,
-        moveSlide, clearThumbnailDrag,
+        addThumbnail, removeThumbnail, updateThumbnailSection, renameSection, updateThumbnail, replaceThumbnailSlide,
+        clearThumbnails, revealThumbnail, moveSlide, clearThumbnailDrag,
     };
 }

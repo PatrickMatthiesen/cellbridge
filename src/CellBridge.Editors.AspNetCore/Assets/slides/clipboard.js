@@ -175,7 +175,9 @@ export function createObjectClipboard({ pictures, runEdit }) {
         const full = range.rows === table.rows.length && range.columns === table.columns.length;
         const copy = full && !copyObjectReason(shape) ? createObjectCopy(shape) : undefined;
         copiedObject = copy;
-        const payload = { ...tableClipboardData(table, range), copy };
+        const edit = saveState.authoring?.edit;
+        const pendingFill = edit?.kind === 'tableFill' && edit.slide === model.index && edit.shape === shape.id ? edit : undefined;
+        const payload = { ...tableClipboardData(table, range, pendingFill), copy };
         try {
             let wroteHtml = true;
             if (clipboard) writeClipboard(clipboard, payload);

@@ -157,8 +157,11 @@ export function recordAuthoring(edit, previous, saved, previousIndex) {
         JSON.stringify(slide.shapes.map(shape => shape.id)) === JSON.stringify(saved[edit.slide]?.shapes.map(shape => shape.id))) {
         return retainHistory();
     }
-    if (model.historyToken) record(action);
-    else historyUnavailable();
+    if (model.historyToken) {
+        record(action);
+        return action;
+    }
+    historyUnavailable();
 }
 
 export function historyUnavailable(position = history.length) {

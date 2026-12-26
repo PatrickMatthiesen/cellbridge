@@ -1671,27 +1671,50 @@ test('Slides merges and rebases edits while their thumbnail is offscreen', async
 });
 
 test('Slides removes thumbnail observations on undo and restores them after page navigation', async t => {
-    const editor = await openEditor(t, [revision('v1'), withAppendedSlide(revision('v2')),
-        proof(revision('v3')), withAppendedSlide(revision('v4'))], { observeThumbnails: true });
+    const source = 'data:image/png;base64,AQ==';
+    const replacement = 'data:image/png;base64,Ag==';
+    const withPicture = (version, images, image) => {
+        const data = identifiedRevision(version, [firstSlide, secondSlide]);
+        delete data.presenceScope;
+        data.deck.images = images;
+        data.deck.slides[1].shapes.push({ ...shape([]), id: 2, drawing: { image } });
+        return data;
+    };
+    const editor = await openEditor(t, [withPicture('v1', [source], 0), withAppendedSlide(withPicture('v2', [source], 0)),
+        proof(withPicture('v3', [replacement, source], 1)), withAppendedSlide(withPicture('v4', [replacement], 0))],
+    { observeThumbnails: true });
     const { byId, document, thumbnail, thumbnailObserver: observer } = editor;
     const rail = byId('thumbnails');
     editor.menuAction('slide-actions', 'Add slide at end');
     await setImmediate();
+    assert.equal(rail.children.length, 3, byId('message').textContent);
+    const [first, second] = rail.children;
+    observer.show(first, false);
+    observer.show(second, true);
+    const picture = second.querySelector('img');
     const removed = rail.lastElementChild;
     assert.equal(observer.targets.has(removed), true);
     byId('undo').click();
     await setImmediate();
-    assert.equal(observer.targets.has(removed), false);
+    assert.equal(observer.targets.has(removed), false, byId('message').textContent);
     assert.equal(removed.isConnected, false);
     observer.show(removed, true);
-    assert.equal(rail.children.length, 2);
+    assert.deepEqual([...rail.children], [first, second]);
+    assert.deepEqual(observer.targets, new Set([first, second]));
+    assert.equal(second.querySelector('img'), picture);
+    observer.show(second, false);
+    observer.show(second, true);
+    const remapped = second.querySelector('img');
+    assert.equal(remapped.src, source);
     byId('redo').click();
     await setImmediate();
     assert.deepEqual([...observer.targets], [...rail.children]);
+    assert.equal(rail.children[1], second);
+    assert.notEqual(second.querySelector('img'), remapped);
+    assert.equal(second.querySelector('img').src, replacement);
     assert.equal(rail.lastElementChild.querySelectorAll('.shape').length, 2);
 
     const window = document.defaultView;
-    const [first] = rail.children;
     window.dispatchEvent(new window.Event('pagehide'));
     assert.equal(observer.targets.size, 0);
     observer.show(first, true);
@@ -1699,7 +1722,7 @@ test('Slides removes thumbnail observations on undo and restores them after page
     window.dispatchEvent(new window.Event('pageshow'));
     assert.deepEqual([...observer.targets], [...rail.children]);
     observer.show(first, true);
-    assert.equal(thumbnail(0), 'TitleDetailFooter');
+    assert.equal(thumbnail(0), firstSlide[1]);
 });
 
 test('Slides Find counts literal matches across slides and wraps in both directions', async t => {
@@ -4784,7 +4807,7 @@ function rightClick(target) {
 
 test('Slides can insert and undo the first slide in an empty presentation', async t => {
     const empty = version => identifiedRevision(version, []);
-    const editor = await openEditor(t, [empty('v1'), withAppendedSlide(empty('v2')), proof(empty('v3'))],
+    const editor = await openEditor(t, [empty('v1'), withAppendedSlide(empty('v2')), proof(empty('v3')), withAppendedSlide(empty('v4'))],
         { collaboration: true });
     const { byId, document, requests } = editor;
     byId('new-slide').click();
@@ -4794,7 +4817,10 @@ test('Slides can insert and undo the first slide in an empty presentation', asyn
     byId('undo').click();
     await setImmediate();
     assert.equal(byId('position').value, 'No slides');
-    assert.deepEqual(requests, [get, postEdit('v1', 'slideInsert', 0), restore('v2')]);
+    byId('redo').click();
+    await setImmediate();
+    assert.equal(byId('position').value, 'Slide 1 of 1');
+    assert.deepEqual(requests, [get, postEdit('v1', 'slideInsert', 0), restore('v2'), restore('v3')]);
 });
 
 for (const command of ['New slide', 'Ctrl+M', 'Add slide at end']) {
@@ -4977,8 +5003,12 @@ test('Slides aligns the gallery with New slide and returns focus to its arrow on
 
 test('Slides duplicates the selected slide from the toolbar', async t => {
     const copy = [259, secondSlide[1]];
-    const editor = await openEditor(t, [identifiedRevision('v1'),
-        identifiedRevision('v2', [firstSlide, secondSlide, copy, thirdSlide])],
+    const snapshot = (version, duplicate) => {
+        const data = identifiedRevision(version, [firstSlide, secondSlide, ...(duplicate ? [copy] : []), thirdSlide]);
+        data.deck.slides.at(-1).sectionName = duplicate ? 'Summary' : 'Review';
+        return data;
+    };
+    const editor = await openEditor(t, [snapshot('v1'), proof(snapshot('v2', true)), proof(snapshot('v3')), proof(snapshot('v4', true))],
     { collaboration: true, observeThumbnails: true });
     const rail = editor.byId('thumbnails');
     const [first, second, third] = rail.children;
@@ -5007,6 +5037,22 @@ test('Slides duplicates the selected slide from the toolbar', async t => {
     assert.equal(third.querySelector('.shape'), null);
     third.click();
     assert.deepEqual(editor.values(), [thirdSlide[1]]);
+    editor.byId('undo').click();
+    await setImmediate();
+    assert.deepEqual([...rail.children], [first, second, third]);
+    assertThumbnailLabel(third, 3, 'Review');
+    second.click();
+    third.click();
+    assert.deepEqual(editor.values(), [thirdSlide[1]]);
+    assert.equal(editor.byId('position').value, 'Slide 3 of 3');
+    editor.byId('redo').click();
+    await setImmediate();
+    assert.equal(rail.children[3], third);
+    assertThumbnailLabel(third, 4, 'Summary');
+    first.click();
+    third.click();
+    assert.deepEqual(editor.values(), [thirdSlide[1]]);
+    assert.equal(editor.byId('position').value, 'Slide 4 of 4');
 });
 
 test('Slides right-click selects the thumbnail and saves dirty text before duplicating its slide', async t => {
@@ -5687,15 +5733,22 @@ test('Slides restores a deleted slide and the text history on it, then redoes th
     editor.edit(0, 'Edited');
     slideCommands(editor.document).command('delete-slide').run();
     await setImmediate();
+    const rail = byId('thumbnails');
+    const [first, third] = rail.children;
+    const thirdPreview = third.querySelector('.shape');
     assert.deepEqual(editor.values(), ['Third slide']);
     byId('undo').click();
     await setImmediate();
+    assert.equal(rail.children[0], first);
+    assert.equal(rail.children[2], third);
     assert.deepEqual(editor.values(), ['Edited']);
     byId('undo').click();
     assert.deepEqual(editor.values(), ['Second slide']);
     byId('redo').click();
     byId('redo').click();
     await setImmediate();
+    assert.deepEqual([...rail.children], [first, third]);
+    assert.equal(third.querySelector('.shape'), thirdPreview);
     assert.deepEqual(editor.values(), ['Third slide']);
     assert.deepEqual(editor.requests, [get, post('v1', { ...change(0, 'Edited'), slide: 1 }),
         postEdit('v2', 'slideDelete', 1), restore('v3'), restore('v4')]);
@@ -7427,6 +7480,134 @@ test('Slides expands a selection through a merged cell for clipboard and fill', 
     assert.equal(canvas.querySelectorAll('td[data-cell-selected]').length, 5);
     assert.equal(canvas.ownerDocument.activeElement, canvas.querySelector('[data-row="0"][data-column="2"]'));
 });
+
+test('Slides copies the pending hex fill and queues keyboard Undo and button Redo in proof order', async t => {
+    function table(version, fill) {
+        const data = sizedTable(version);
+        const slide = data.deck.slides[0];
+        slide.slideId = 256;
+        const table = slide.shapes[1].table;
+        table.canCopy = true;
+        for (const { cells } of table.rows) for (const cell of cells) cell.fill = fill;
+        return proof(data);
+    }
+
+    const fillSave = Promise.withResolvers();
+    const undoSave = Promise.withResolvers();
+    const { byId, document, key, requests } = await openEditor(t, [table('v1', '#112233'), () => fillSave.promise,
+        () => undoSave.promise, table('v4', '#A1B2C3')]);
+    const canvas = byId('canvas');
+    const first = canvas.querySelector('td');
+    first.click();
+    key(first, 'a', { ctrlKey: true });
+    const clipboard = objectClipboard();
+    assert.equal(clipboard.dispatch(document.activeElement, 'copy'), false);
+    assert.ok(clipboard.entries.has('application/x-cellbridge-slide-object'));
+    clipboard.entries.clear();
+
+    const fill = byId('table-fill-home');
+    fill.focus();
+    fill.click();
+    const hex = byId('editor-color-palette').querySelector('[aria-label="Hex color"]');
+    hex.value = '#a1b2c3';
+    key(hex, 'Enter');
+    assert.equal(document.activeElement, canvas.querySelector('td[data-cell-selected]:focus'));
+    await setImmediate();
+    const fillRequest = chained(postEdit('v1', 'tableFill', 0,
+        { shape: 8, row: 0, column: 0, rows: 2, columns: 2, color: '#A1B2C3' }));
+    assert.deepEqual(requests, [get, fillRequest]);
+
+    assert.equal(clipboard.dispatch(document.activeElement, 'copy'), false);
+    assert.equal(clipboard.entries.get('text/plain'), 'First\tSecond\nLongest entry\tLast');
+    assert.equal(clipboard.entries.has('application/x-cellbridge-slide-object'), false);
+    const html = document.createElement('template');
+    html.innerHTML = clipboard.entries.get('text/html');
+    assert.deepEqual([...html.content.querySelectorAll('td')].map(cell => cell.style.backgroundColor),
+        Array(4).fill('rgb(161, 178, 195)'));
+    assert.equal(first.style.backgroundColor, 'rgb(17, 34, 51)');
+
+    assert.equal(byId('undo').disabled, false);
+    assert.equal(key(document.activeElement, 'z', { ctrlKey: true }), false);
+    assert.equal(byId('redo').disabled, false);
+    byId('redo').click();
+    assert.deepEqual(requests, [get, fillRequest]);
+    fillSave.resolve(Response.json(table('v2', '#A1B2C3')));
+    await setImmediate();
+    assert.deepEqual(requests, [get, fillRequest, restore('v2')]);
+    assert.equal(canvas.querySelector('td').style.backgroundColor, 'rgb(161, 178, 195)');
+
+    undoSave.resolve(Response.json(table('v3', '#112233')));
+    await setImmediate();
+    assert.deepEqual(requests, [get, fillRequest, restore('v2'), restore('v3')]);
+    assert.equal(canvas.querySelector('td').style.backgroundColor, 'rgb(161, 178, 195)');
+});
+
+test('Slides copies the requested fill only inside the pending range from Table tools', async t => {
+    const pending = Promise.withResolvers();
+    const data = tableDraftRevision('v1');
+    const saved = structuredClone(data);
+    Object.assign(saved, { version: 'v2', csrfToken: 'token-v2' });
+    saved.deck.slides[0].shapes[1].table.rows[0].cells[0].fill = '#A1B2C3';
+    const editor = await openEditor(t, [data, () => pending.promise]);
+    const { byId, document, key } = editor;
+    const canvas = byId('canvas');
+    const first = canvas.querySelector('td');
+    first.click();
+    assert.equal(editor.openTableTools(), true);
+    const fill = byId('table-fill');
+    fill.focus();
+    fill.click();
+    const hex = byId('editor-color-palette').querySelector('[aria-label="Hex color"]');
+    hex.value = '#a1b2c3';
+    key(hex, 'Enter');
+    assert.equal(document.activeElement, first);
+    const clipboard = objectClipboard();
+    assert.equal(clipboard.dispatch(first, 'copy'), false);
+    assert.equal(clipboard.entries.get('text/plain'), 'First');
+    assert.equal(clipboard.dispatch(canvas, 'copy'), false);
+    assert.equal(clipboard.entries.get('text/plain'), 'First\tSecond');
+    const html = document.createElement('template');
+    html.innerHTML = clipboard.entries.get('text/html');
+    assert.deepEqual([...html.content.querySelectorAll('td')].map(cell => cell.style.backgroundColor), ['rgb(161, 178, 195)', '']);
+    pending.resolve(Response.json(saved));
+    await setImmediate();
+    assert.equal(canvas.querySelector('td').style.backgroundColor, 'rgb(161, 178, 195)');
+});
+
+for (const outcome of ['rejected', 'unchanged', 'without proof']) {
+    test(`Slides discards queued Undo after a table fill returns ${outcome}`, async t => {
+        const pending = Promise.withResolvers();
+        const initial = tableDraftRevision('v1');
+        const prior = proof(tableDraftRevision('v2'));
+        const priorCell = prior.deck.slides[0].shapes[1].table.rows[0].cells[0];
+        priorCell.fill = '#112233';
+        const unproven = tableDraftRevision('v3');
+        unproven.deck.slides[0].shapes[1].table.rows[0].cells[0].fill = '#A1B2C3';
+        const editor = await openEditor(t, [initial, prior, () => pending.promise]);
+        const { byId, requests } = editor;
+        byId('canvas').querySelector('td').click();
+        editor.controlValue('table-fill-home', '#112233');
+        await setImmediate();
+        const olderFill = postEdit('v1', 'tableFill', 0,
+            { shape: 8, row: 0, column: 0, rows: 1, columns: 1, color: '#112233' });
+        assert.deepEqual(requests, [get, olderFill]);
+
+        editor.controlValue('table-fill-home', '#a1b2c3');
+        await setImmediate();
+        const newFill = chained(postEdit('v2', 'tableFill', 0,
+            { shape: 8, row: 0, column: 0, rows: 1, columns: 1, color: '#A1B2C3' }));
+        assert.deepEqual(requests, [get, olderFill, newFill]);
+        assert.equal(byId('undo').disabled, false);
+        byId('undo').click();
+        pending.resolve(outcome === 'rejected' ? Response.json({ error: 'Rejected' }, { status: 422 }) :
+            Response.json(outcome === 'unchanged' ? prior : unproven));
+        await setImmediate();
+        assert.deepEqual(requests, [get, olderFill, newFill]);
+        assert.equal(byId('undo').disabled, outcome === 'without proof');
+        assert.equal(byId('canvas').querySelector('td').style.backgroundColor,
+            outcome === 'without proof' ? 'rgb(161, 178, 195)' : 'rgb(17, 34, 51)');
+    });
+}
 
 test('Slides addresses a merged cell by its origin and reports a conflicted range format', async t => {
     const data = sizedTable('v1');

@@ -174,8 +174,8 @@ export function createTables({ objectClipboard, runEdit, tableResize }) {
             if (input.disabled || !mayEditTableLayout()) return;
             const range = rangeForCells();
             if (cellsInRange(selection.shape.table, range).some(({ cell }) => cell.fillReadOnly)) return;
-            // Return keyboard ribbon users to the range before the revision replaces its cells.
-            if (!tableTools.contains(input) && input === document.activeElement) selectedCellElement()?.focus({ preventScroll: true });
+            // Return focus to the range so shortcuts work while the fill saves.
+            if (input === document.activeElement) selectedCellElement()?.focus({ preventScroll: true });
             void runEdit(tableEdit('tableFill', { ...range, color: input.value.toUpperCase() }));
         });
     }

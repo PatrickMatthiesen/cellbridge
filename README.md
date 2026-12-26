@@ -511,8 +511,10 @@ the reopened file before reapplying edits.
   Choose **Cell fill** on **Home** or **Table** to color the selection.
   Press Ctrl+C or Command+C to copy selected cells. Press Ctrl+A or
   Command+A in a selected cell to select all cells. Choose **Table** >
-  **Copy table** to copy the entire table. You can paste a supported table
-  as an editable object on another slide in the same presentation.
+  **Copy table** to copy the entire table. If a fill is still saving,
+  copied cells include the new color. To paste a supported table as an
+  editable object on another slide in the same presentation, wait for
+  **Saved** before copying the whole table.
   Right-click a table cell for editing and layout commands. Open **Table tools**
   to insert or delete rows and columns, adjust their sizes, merge or split
   cells, and change cell fills and borders. Select a supported cell to

@@ -142,8 +142,9 @@ export function createSaveController({
                     const destination = replay.redo ? history : future;
                     destination.push({ ...replay.action, restore: model.historyToken });
                 } else historyUnavailable();
-            } else if (data.version !== previousVersion) recordAuthoring(edit, previousSlides, model.deck.slides, previousIndex);
-            else retainHistory();
+            } else if (data.version !== previousVersion) {
+                job.historyAction = recordAuthoring(edit, previousSlides, model.deck.slides, previousIndex);
+            } else retainHistory();
             job.completed = true;
             return true;
         } catch (error) {
