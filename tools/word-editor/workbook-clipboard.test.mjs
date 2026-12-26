@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'editor-toolbar.js', 'editor-menu.js', 'workbook-client.js',
@@ -20,7 +20,7 @@ async function openWorkbook(t, cells, layout, { canEdit = true } = {}) {
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', url), {
         url: 'https://cellbridge.test/workbook/' + id, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, Event, KeyboardEvent } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -201,7 +201,7 @@ test('context Copy uses the native snapshot and Paste text and external clipboar
     let copied;
     window.document.execCommand = command => {
         assert.equal(command, 'copy');
-        assert.equal(window.document.activeElement, page.grid);
+        assertSameNode(window.document.activeElement, page.grid);
         copied = clipboard('copy');
         return true;
     };
@@ -536,10 +536,10 @@ test('the Format panel opens from Custom, cancels with Escape and applies codes 
     element('number-format').value = 'edit-custom';
     element('number-format').dispatchEvent(new window.Event('change', { bubbles: true }));
     assert.equal(element('format-tools').hidden, false);
-    assert.equal(window.document.activeElement, code);
+    assertSameNode(window.document.activeElement, code);
     code.value = 'mmm';
     key(code, 'Escape');
-    assert.equal(window.document.activeElement, trigger);
+    assertSameNode(window.document.activeElement, trigger);
     key(trigger, 'ArrowDown');
     assert.equal(code.value, '');
     code.value = '0.0%;[Red](0.0%);0.0%';
@@ -547,7 +547,7 @@ test('the Format panel opens from Custom, cancels with Escape and applies codes 
     await setImmediate();
     assert.equal(element('cell-A1').textContent, '(25.0%)');
     assert.equal(element('format-tools').hidden, true);
-    assert.equal(window.document.activeElement, grid);
+    assertSameNode(window.document.activeElement, grid);
     trigger.click();
     const indent = element('cell-indent');
     indent.focus();
@@ -555,7 +555,7 @@ test('the Format panel opens from Custom, cancels with Escape and applies codes 
     key(indent, 'Enter');
     await setImmediate();
     assert.equal(element('cell-A1').style.paddingLeft, '6ch');
-    assert.equal(window.document.activeElement, grid);
+    assertSameNode(window.document.activeElement, grid);
     page.clipboard('copy');
     page.select('B1');
     element('paste-formatting').click();
@@ -631,7 +631,7 @@ test('font menus and Format actions close after selection and restore grid focus
         menu.querySelector('[aria-label="' + label + '"]').click();
         assert.equal(button.getAttribute('aria-expanded'), 'false');
         assert.equal(element(id).value, expected);
-        assert.equal(window.document.activeElement, grid);
+        assertSameNode(window.document.activeElement, grid);
     }
     element('strike').click();
     assert.equal(element('strike').getAttribute('aria-pressed'), 'true');
@@ -644,7 +644,7 @@ test('font menus and Format actions close after selection and restore grid focus
         } else element(id).click();
         await setImmediate();
         assert.equal(element('format-tools').hidden, true);
-        assert.equal(window.document.activeElement, grid);
+        assertSameNode(window.document.activeElement, grid);
     }
     assert.equal(element('cell-A1').dataset.vertical, 'top');
     assert.equal(element('cell-A1').style.fontFamily, '');
@@ -654,7 +654,7 @@ test('font menus and Format actions close after selection and restore grid focus
     await setImmediate();
     assert.equal(element('view-tools').hidden, false);
     assert.equal(element('extend').getAttribute('aria-pressed'), 'true');
-    assert.equal(window.document.activeElement, grid);
+    assertSameNode(window.document.activeElement, grid);
 });
 
 test('Paste and fill works without copied cells and returns focus to the grid', async t => {
@@ -667,12 +667,12 @@ test('Paste and fill works without copied cells and returns focus to the grid', 
         page.select(range);
         element('paste-tools-button').click();
         const button = element(id);
-        assert.equal(button.closest('.editor-tool-panel'), element('paste-tools'));
+        assertSameNode(button.closest('.editor-tool-panel'), element('paste-tools'));
         assert.equal(button.getAttribute('aria-keyshortcuts'), key);
         button.click();
         await Promise.resolve();
         assert.equal(element('paste-tools').hidden, true);
-        assert.equal(window.document.activeElement, grid);
+        assertSameNode(window.document.activeElement, grid);
         assert.equal(element('cell-' + destination).textContent, 'Hello');
     }
 });
@@ -695,7 +695,7 @@ test('currency menu preserves precision and formatting paste restores the exact 
     button.click();
     assert.equal(element('currency-menu').querySelectorAll('[role=menuitem]').length, 12);
     element('currency-menu').querySelector('[aria-label^="EUR"]').click();
-    assert.equal(window.document.activeElement, grid);
+    assertSameNode(window.document.activeElement, grid);
     assert.equal(button.getAttribute('aria-expanded'), 'false');
     assert.equal(element('currency-code').textContent, 'EUR');
     assert.equal(element('cell-A1').textContent, '-€1,235');

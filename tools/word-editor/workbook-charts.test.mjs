@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
+import { assertNoNode, closeAfterTest } from './test-assets.mjs';
 
 const script = await readFile(new URL('../../src/CellBridge.Editors.AspNetCore/Assets/workbook-charts.js', import.meta.url), 'utf8');
 const chart = {
@@ -21,7 +22,7 @@ const chart = {
 
 function render(t, source, columns = [60, 120, 470], rows = [36, 80, 460], options) {
     const { window } = new JSDOM('', { runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     window.eval(script);
     const fragment = window.CellBridgeWorkbookCharts.render([source], columns, rows, 125, options);
     window.document.body.append(fragment);
@@ -48,7 +49,7 @@ test('line chart uses zoomed grid offsets, describes saved data, and leaves gaps
     assert.equal(markers[0].getAttribute('cx'), axis.getAttribute('x1'));
     assert.equal(markers[1].getAttribute('cx'), axis.getAttribute('x2'));
     assert.match(graphic.textContent, /May.*Jun.*Jul.*Measured.*Includes saved chart data/);
-    assert.equal(graphic.querySelector('.chart-value-label'), null);
+    assertNoNode(graphic.querySelector('.chart-value-label'));
 });
 
 test('line chart insets categories and labels only the requested series below its markers', t => {
@@ -86,7 +87,7 @@ test('malformed value label metadata leaves the line and markers visible', t => 
     });
     assert.ok(body.querySelector('path[stroke="#00756B"]'));
     assert.equal(body.querySelectorAll('circle[r="3"]').length, 2);
-    assert.equal(body.querySelector('.chart-value-label'), null);
+    assertNoNode(body.querySelector('.chart-value-label'));
 });
 
 test('line labels skip point overrides, marker collisions and positions outside the plot', t => {
@@ -217,7 +218,7 @@ test('pie draws one value as a circle and shows a message if the values are zero
     assert.equal(single.querySelectorAll('rect').length, 0);
 
     const empty = render(t, { ...chart, kind: 'pie', series: [{ name: 'Measured', values: [0, null, 0] }] });
-    assert.equal(empty.querySelector('circle, path'), null);
+    assertNoNode(empty.querySelector('circle, path'));
     assert.match(empty.textContent, /No nonzero values/);
 });
 

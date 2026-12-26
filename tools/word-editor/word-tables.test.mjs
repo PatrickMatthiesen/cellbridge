@@ -3,13 +3,14 @@ import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
 import { DOMSerializer } from 'prosemirror-model';
 import { tableDOM } from '../../src/CellBridge.Editors.AspNetCore/Assets/word-tables.js';
+import { assertNoNode, closeAfterTest } from './test-assets.mjs';
 
 const paragraph = (offset, ...runs) => ({ offset, runs, style: 'normal', align: 'left' });
 const cell = (...paragraphs) => ({ colSpan: 1, rowSpan: 1, paragraphs });
 
 function render(t, table, matches) {
     const { window } = new JSDOM();
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     return DOMSerializer.renderSpec(window.document, tableDOM(table, matches)).dom;
 }
 
@@ -46,7 +47,7 @@ test('renders column widths, merged cells and rich paragraphs as an HTML table',
     assert.equal(heading.querySelector('em strong span').style.color, 'rgb(49, 91, 135)');
     assert.equal(heading.querySelectorAll('p')[1].textContent, 'Line\nTwo');
     assert.equal(table.rows[1].cells[0].localName, 'td');
-    assert.equal(table.tHead, null, 'A merged cell can span a header and a body row');
+    assertNoNode(table.tHead, 'A merged cell can span a header and a body row');
     assert.equal(table.tBodies[0].rows.length, 2);
 });
 
@@ -128,7 +129,7 @@ test('renders text literally and accepts only known CSS types', t => {
     });
 
     assert.equal(table.textContent, '<img src=x>');
-    assert.equal(table.querySelector('img'), null);
+    assertNoNode(table.querySelector('img'));
     assert.equal(table.querySelector('td').getAttribute('style'), null);
     assert.equal(table.querySelector('td').getAttribute('colspan'), null);
     for (const element of [table, ...table.querySelectorAll('*')]) {

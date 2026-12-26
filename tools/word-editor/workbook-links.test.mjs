@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'editor-toolbar.js', 'editor-commands.js', 'workbook-client.js',
@@ -30,7 +30,7 @@ async function openWorkbook(t, ...responses) {
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', url), {
         url: 'https://cellbridge.test/workbook/' + id, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, Event, KeyboardEvent } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -99,7 +99,7 @@ test('worksheet links on merged anchors use the link shortcut, menu, single-cell
     assert.equal(element('hyperlink-kind').value, 'internal');
     assert.equal(element('hyperlink-kind').disabled, true);
     assert.equal(element('hyperlink-url').disabled, true);
-    assert.equal(document.activeElement, element('hyperlink-address'));
+    assertSameNode(document.activeElement, element('hyperlink-address'));
     input('hyperlink-sheet', targetSheet);
     input('hyperlink-address', '$a$4');
     await apply();

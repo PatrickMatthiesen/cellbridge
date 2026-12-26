@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'editor-toolbar.js', 'workbook-client.js', 'workbook-charts.js',
@@ -20,7 +20,7 @@ async function openWorkbook(t, { cells = [], layout = {}, otherTables = [], resp
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', url), {
         url: 'https://cellbridge.test/workbook/' + id, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, Event, KeyboardEvent } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -82,7 +82,7 @@ async function openWorkbook(t, { cells = [], layout = {}, otherTables = [], resp
             assert.equal(button.disabled, false);
             button.click();
             assert.equal(dialog.open, true);
-            assert.equal(document.activeElement, range);
+            assertSameNode(document.activeElement, range);
         },
         input(field, value) {
             field.value = value;
@@ -246,7 +246,7 @@ test('Ctrl+T previews the duplicate header, Enter creates the table, and Undo re
     assert.equal(key('t', element('grid'), { ctrlKey: true }), true);
     assert.equal(dialog.open, true);
     assert.equal(range.value, 'A1:C2');
-    assert.equal(range.ownerDocument.activeElement, range);
+    assertSameNode(range.ownerDocument.activeElement, range);
     const warning = element('structureTableHeaderRenames');
     assert.equal(warning.hidden, false);
     assert.match(warning.textContent, /C1  "b" → "b2"/);

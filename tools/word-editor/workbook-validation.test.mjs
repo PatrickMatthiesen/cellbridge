@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'editor-toolbar.js', 'editor-commands.js', 'workbook-client.js',
@@ -15,7 +15,7 @@ async function openWorkbook(t, initial, ...responses) {
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', url), {
         url: 'https://cellbridge.test/workbook/' + id, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, Event, KeyboardEvent } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -101,9 +101,9 @@ test('Data validation opens from the palette for the selected merge and saves an
     workbook.input(search, 'Data validation');
     key('Enter', {}, search);
     assert.equal(inspector.hidden, false);
-    assert.equal(inspector.parentElement, element('grid').parentElement);
+    assertSameNode(inspector.parentElement, element('grid').parentElement);
     assert.equal(element('structure-dialog').open, false);
-    assert.equal(document.activeElement, element('validation-type'));
+    assertSameNode(document.activeElement, element('validation-type'));
     assert.equal(element('inspector-selection').textContent, 'Overview · D8');
     assert.equal(element('validation-formula2').value, '1000000000');
     assert.equal(element('validation-allow-blank').checked, false);
@@ -219,7 +219,7 @@ test('a validation draft stays on the original range across tab and selection ch
     assert.equal(element('inspector-apply').disabled, false);
     key('Escape');
     assert.equal(inspector.hidden, true);
-    assert.equal(document.activeElement, grid);
+    assertSameNode(document.activeElement, grid);
     assert.equal(element('bold').disabled, false);
     assert.equal(element('save').disabled, true);
     assert.equal(requests.length, 1);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [html, ...scripts] = await Promise.all(['Slides.html', 'editor-session.js', 'editor-toolbar.js',
     'editor-colors.js', 'workbook-charts.js', 'slides.js'].map(readAsset));
@@ -12,7 +12,7 @@ async function openEditor(t) {
         url: 'https://cellbridge.test/slides', runScripts: 'outside-only',
     });
     const audience = new JSDOM().window;
-    t.after(() => { window.close(); audience.close(); });
+    closeAfterTest(t, window, undefined, audience);
     const shape = { id: 1, x: 0, y: 0, width: 80, height: 45, fontSize: 10, paragraphs: [] };
     const slides = ['First', 'Second'].map((text, index) => ({
         slideId: index + 256, notes: { text: 'Private ' + text },
@@ -58,7 +58,7 @@ test('Presenter view shares only the current slide, keeps drafts private and nav
     get('#presenter-view').click();
     assert.equal(page.querySelector('link').href, 'https://cellbridge.test/assets/v1/slides.css');
     assert.equal(page.querySelector('#audience-slide img').src, get('#canvas img').src);
-    assert.equal(page.querySelector('textarea, input, script, .selectable'), null);
+    assertNoNode(page.querySelector('textarea, input, script, .selectable'));
     assert.doesNotMatch(page.documentElement.outerHTML, /Private|Second|Water use/);
     assert.equal(get('#presenter-notes').textContent, draft);
     assert.equal(get('#presenter-notes b'), null);
@@ -78,7 +78,7 @@ test('Presenter view shares only the current slide, keeps drafts private and nav
     key(audience, 'Escape');
     stopped();
     assert.equal(get('#presenter-side'), null);
-    assert.equal(window.document.activeElement, get('#presenter-view'));
+    assertSameNode(window.document.activeElement, get('#presenter-view'));
     assert.equal(get('#notes-text').value, draft);
     assert.equal(get('#save-status').textContent, 'Unsaved changes');
     assert.equal(audience.document, undefined);
@@ -97,7 +97,7 @@ test('blocked pop-ups preserve field selection and leave one-screen presentation
     get('#present').click();
     assert.ok(get('body.presenting:not(.presenter)'));
     key(window, 'Escape');
-    assert.equal(window.document.activeElement, get('#present'));
+    assertSameNode(window.document.activeElement, get('#present'));
     stopped();
 });
 

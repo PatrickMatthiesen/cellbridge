@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'editor-toolbar.js', 'editor-colors.js', 'editor-commands.js', 'editor-menu.js',
@@ -21,7 +21,7 @@ async function openWorkbook(t, initial, ...saves) {
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', url), {
         url: 'https://cellbridge.test/workbook/' + id, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, Event, KeyboardEvent } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -104,9 +104,9 @@ test('the palette opens the rules pane, selects the active cell and preserves or
     input(search, 'Manage conditional formatting rules');
     key(search, 'Enter');
     assert.equal(panel.hidden, false);
-    assert.equal(panel.parentElement, grid.parentElement);
+    assertSameNode(panel.parentElement, grid.parentElement);
     assert.equal(element('structure-dialog').open, false);
-    assert.equal(document.activeElement, list);
+    assertSameNode(document.activeElement, list);
     assert.deepEqual([...list.options].map(option => option.value), ['1', '2', '3', '4', '5', '6', '7']);
     assert.equal(list.value, '7');
     assert.equal(element('rule-text').value, 'Resolve gaps');

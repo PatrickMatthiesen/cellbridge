@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [html, ...scripts] = await Promise.all(['Slides.html', 'editor-session.js', 'editor-toolbar.js',
     'editor-commands.js', 'editor-menu.js', 'editor-colors.js', 'workbook-charts.js', 'slides.js'].map(readAsset));
 
 async function editor(t, reply) {
     const { window } = new JSDOM(html, { url: 'https://cellbridge.test/slides', runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     window.TextEncoder = TextEncoder;
     window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: false });
     const edits = [];
@@ -56,7 +56,7 @@ test('keyboard opens an anchored panel and a TSV paste submits a single chart fo
     const { button, dialog, edits, get, key, input, type, cell, paste, submit, error } = await editor(t);
     key(button, 'ArrowDown');
     assert.ok(dialog.matches('[open][data-editor-panel]'));
-    assert.equal(dialog.ownerDocument.activeElement, get('#insert-chart-types :checked'));
+    assertSameNode(dialog.ownerDocument.activeElement, get('#insert-chart-types :checked'));
     type('line');
     input(get('#insert-chart-title'), 'Sales');
     paste('\tWest\tEast\r\nJan\t12\t-3.5\r\nFeb\t1e2\t0\r\n');
@@ -106,7 +106,7 @@ test('a pasted replacement can be undone and Enter moves between values without 
     assert.equal(cell('Category 1, series 1').value, '84');
     assert.equal(cell('Series 2').value, 'South');
     assert.equal(key(cell('Category 1, series 1'), 'Enter'), false);
-    assert.equal(dialog.ownerDocument.activeElement, cell('Category 2, series 1'));
+    assertSameNode(dialog.ownerDocument.activeElement, cell('Category 2, series 1'));
     assert.equal(edits.length, 0);
 });
 

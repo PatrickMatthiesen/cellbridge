@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
-import { readAsset as read } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset as read } from './test-assets.mjs';
 
 const scripts = await Promise.all(['editor-session.js', 'editor-toolbar.js', 'editor-colors.js'].map(read));
 
 async function setup(t, name) {
     const { window } = new JSDOM(await read(name + '.html'), { runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const find = selector => document.querySelector(selector);
     const anchor = new window.DOMRect(80, 60, 34, 34);
@@ -55,7 +55,7 @@ for (const name of ['Word', 'Workbook', 'Slides']) {
             assert.deepEqual(events.splice(0), [[field, 'input', '#ff0000'], [field, 'change', '#ff0000']]);
             assert.equal(palette(), null);
             assert.equal(field.getAttribute('aria-expanded'), 'false');
-            assert.equal(document.activeElement, field);
+            assertSameNode(document.activeElement, field);
             if (field.closest('dialog')) field.closest('dialog').open = false;
         }
     });
@@ -72,12 +72,12 @@ test('arrow keys move one tab stop without applying, Escape restores the toolbar
     for (const [command, index] of [['Home', 0], ['ArrowRight', 1], ['ArrowDown', 9], ['ArrowLeft', 8],
         ['ArrowUp', 0], ['End', buttons.length - 1]]) {
         assert.equal(key(command), false);
-        assert.equal(document.activeElement, buttons[index]);
+        assertSameNode(document.activeElement, buttons[index]);
         assert.equal(palette().querySelectorAll('[tabindex="0"]').length, 1);
     }
     assert.equal(key('Escape'), false);
     assert.equal(field.value, '#000000');
-    assert.equal(document.activeElement, field);
+    assertSameNode(document.activeElement, field);
     assert.equal(palette(), null);
     assert.equal(key(' '), false);
     const outside = find('.editor-skip');
@@ -87,7 +87,7 @@ test('arrow keys move one tab stop without applying, Escape restores the toolbar
     assert.equal(key('Enter'), false);
     outside.focus();
     assert.equal(palette(), null);
-    assert.equal(document.activeElement, outside);
+    assertSameNode(document.activeElement, outside);
 });
 
 test('No fill shares keyboard navigation with colors without emitting a fallback color', async t => {
@@ -106,18 +106,18 @@ test('No fill shares keyboard navigation with colors without emitting a fallback
     assert.equal(document.activeElement.dataset.color, '#ffffff');
     key('ArrowRight');
     key('ArrowUp');
-    assert.equal(document.activeElement, reset);
+    assertSameNode(document.activeElement, reset);
     key('ArrowDown');
     assert.equal(document.activeElement.dataset.color, '#ffffff');
     key('Home');
-    assert.equal(document.activeElement, reset);
+    assertSameNode(document.activeElement, reset);
     assert.equal(palette().querySelectorAll('[tabindex="0"]').length, 1);
     key('Escape');
-    assert.equal(document.activeElement, field);
+    assertSameNode(document.activeElement, field);
     assert.deepEqual(events, []);
     key('Enter');
     find('.editor-color-reset').click();
-    assert.equal(document.activeElement, field);
+    assertSameNode(document.activeElement, field);
     assert.equal(palette(), null);
     assert.deepEqual(events, ['reset']);
     field.click();
@@ -208,7 +208,7 @@ test('a pointer choice restores Word editor focus and can apply the fallback col
     assert.equal(find('#editor-color-palette [aria-pressed="true"]'), null);
     find('[data-color="#000000"]').click();
     assert.deepEqual(events, ['restore', '#000000']);
-    assert.equal(document.activeElement, editor);
+    assertSameNode(document.activeElement, editor);
 });
 
 test('slide insertion swatches and custom hex stay inside CellBridgePanel and Escape dismisses one level', async t => {
@@ -218,13 +218,13 @@ test('slide insertion swatches and custom hex stay inside CellBridgePanel and Es
     field.focus();
     field.click();
     assert.ok(dialog.contains(palette()));
-    assert.equal(dialog.querySelector('dialog, [aria-modal="true"]'), null);
+    assertNoNode(dialog.querySelector('dialog, [aria-modal="true"]'));
     const swatch = find('[data-color="#107349"]');
     fire(swatch, 'pointerdown');
     swatch.focus();
     swatch.click();
     assert.equal(field.value, '#107349');
-    assert.equal(document.activeElement, field);
+    assertSameNode(document.activeElement, field);
     assert.equal(dialog.open, true);
     field.click();
     find('#editor-color-hex').focus();
@@ -247,7 +247,7 @@ test('Slides table panel stays open on palette interaction, then closes independ
     fire(button, 'pointerdown');
     button.click();
     assert.equal(field.value, '#ff9900');
-    assert.equal(document.activeElement, field);
+    assertSameNode(document.activeElement, field);
     assert.equal(find('#table-tools').hidden, false);
     assert.equal(palette(), null);
     assert.equal(key('Escape'), false);

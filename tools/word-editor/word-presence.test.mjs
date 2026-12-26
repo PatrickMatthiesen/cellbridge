@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const markup = await readAsset('Word.html');
 const { outputFiles: [script] } = await build({
@@ -33,7 +33,7 @@ function open(t, { editable = true, text = 'Alpha', table } = {}) {
     })), model);
     word.mountBodyView(editor, { state: word.EditorState.create({ doc: model.baseline }), editable: () => editable });
     const { view } = word;
-    t.after(() => { view.destroy(); window.close(); });
+    closeAfterTest(t, window, undefined, view);
     const selection = document.getSelection();
     const [first, protectedBlock, last] = Array.from(view.dom.children, element => element.firstChild.firstChild ?? element.firstChild);
     Object.defineProperties(document.documentElement, { clientHeight: { value: 700 }, clientWidth: { value: 900 } });
@@ -186,7 +186,7 @@ test('Word scrolls once below the toolbar, preserving focus, selection, and draf
     assert.deepEqual(scrolls, [{ top: 1129, left: 0, behavior: 'instant' }]);
     assert.equal(view.state, state);
     assert.equal(drafts.comment, draft);
-    assert.equal(window.document.activeElement, view.dom);
+    assertSameNode(window.document.activeElement, view.dom);
     assert.equal(selection.anchorOffset, 3);
     assert.equal(selection.focusOffset, 1);
 

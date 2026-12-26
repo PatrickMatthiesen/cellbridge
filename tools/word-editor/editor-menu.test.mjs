@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
+import { assertNoNode, assertSameNode, closeAfterTest } from './test-assets.mjs';
 
 const script = await readFile(new URL('../../src/CellBridge.Editors.AspNetCore/Assets/editor-menu.js', import.meta.url), 'utf8');
 
@@ -9,7 +10,7 @@ function setup(t, { width = 800, height = 600, menuWidth = 224, menuHeight = 120
     const { window } = new JSDOM('<button id="anchor">Actions</button><button id="outside">Outside</button>', {
         runScripts: 'outside-only',
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const anchor = document.querySelector('#anchor');
     const outside = document.querySelector('#outside');
@@ -63,10 +64,10 @@ test('menu names, separators, decorations and disabled commands use safe DOM nod
     assert.equal(command.querySelector('.editor-menu-text').textContent, label);
     assert.equal(command.getAttribute('aria-keyshortcuts'), 'Control+D');
     assert.ok(command.querySelector('.editor-menu-icon[aria-hidden="true"] svg'));
-    assert.equal(menu.querySelector('img'), null);
-    assert.equal(icon.parentElement, anchor);
+    assertNoNode(menu.querySelector('img'));
+    assertSameNode(icon.parentElement, anchor);
 
-    assert.equal(document.activeElement, disabled);
+    assertSameNode(document.activeElement, disabled);
     assert.equal(disabled.getAttribute('aria-disabled'), 'true');
     key('Enter');
     disabled.click();
@@ -74,7 +75,7 @@ test('menu names, separators, decorations and disabled commands use safe DOM nod
     assert.equal(api.isOpen, true);
 
     key('ArrowDown');
-    assert.equal(document.activeElement, command);
+    assertSameNode(document.activeElement, command);
     key(' ');
     assert.deepEqual(calls, ['closed', 'anchor']);
     assert.equal(api.isOpen, false);
@@ -93,18 +94,18 @@ test('gallery rows navigate with arrow keys, Home and End and isolate document s
     assert.ok(menu.classList.contains('editor-menu-gallery'));
     assert.equal(menu.style.getPropertyValue('--editor-menu-columns'), '2');
     assert.ok(buttons.every(button => button.firstElementChild.matches('.editor-menu-preview[aria-hidden="true"]')));
-    assert.equal(document.activeElement, buttons[0]);
+    assertSameNode(document.activeElement, buttons[0]);
     for (const [pressed, expected] of [['ArrowUp', 6], ['ArrowRight', 7], ['ArrowDown', 1], ['ArrowLeft', 0],
         ['End', 7], ['Home', 0]]) {
         assert.ok(key(pressed).defaultPrevented);
-        assert.equal(document.activeElement, buttons[expected]);
+        assertSameNode(document.activeElement, buttons[expected]);
     }
     key('Delete');
     key('s', { ctrlKey: true });
     assert.ok(key('Escape').defaultPrevented);
     assert.equal(editorKeys, 0);
     assert.equal(api.isOpen, false);
-    assert.equal(document.activeElement, anchor);
+    assertSameNode(document.activeElement, anchor);
 });
 
 test('Tab continues from the anchor and pointer and focus dismissal leave focus alone', t => {
@@ -113,7 +114,7 @@ test('Tab continues from the anchor and pointer and focus dismissal leave focus 
         open();
         assert.equal(key('Tab', { shiftKey }).defaultPrevented, false);
         assert.equal(api.isOpen, false);
-        assert.equal(document.activeElement, anchor);
+        assertSameNode(document.activeElement, anchor);
     }
 
     const focus = anchor.focus.bind(anchor);
@@ -125,7 +126,7 @@ test('Tab continues from the anchor and pointer and focus dismissal leave focus 
     open();
     outside.focus();
     assert.equal(api.isOpen, false);
-    assert.equal(document.activeElement, outside);
+    assertSameNode(document.activeElement, outside);
     assert.equal(anchorFocus, 0);
 });
 
@@ -143,7 +144,7 @@ test('a menu button can toggle its own open popup with a second click', t => {
     assert.equal(api.isOpen, true);
     anchor.click();
     assert.equal(api.isOpen, false);
-    assert.equal(document.activeElement, anchor);
+    assertSameNode(document.activeElement, anchor);
 });
 
 test('inside pointer use and focus loss without an outside target leave the menu open', t => {
@@ -157,7 +158,7 @@ test('inside pointer use and focus loss without an outside target leave the menu
     assert.equal(api.isOpen, true);
     button.click();
     assert.equal(runs, 1);
-    assert.equal(document.activeElement, anchor);
+    assertSameNode(document.activeElement, anchor);
 });
 
 test('opening uses context-menu coordinates only and fits the viewport', t => {
@@ -231,7 +232,7 @@ test('resize, anchor scroll, detachment and replacement clean up the active menu
     open({ onClose });
     api.close(true);
     assert.equal(closed, 4);
-    assert.equal(document.querySelector('.editor-menu'), null);
+    assertNoNode(document.querySelector('.editor-menu'));
 });
 
 test('a command can restore a non-tabbable context anchor before opening a dialog', t => {
@@ -250,9 +251,9 @@ test('a command can restore a non-tabbable context anchor before opening a dialo
     } }] });
     key('Enter');
     assert.equal(focusBeforeCommand, anchor);
-    assert.equal(document.activeElement, field);
+    assertSameNode(document.activeElement, field);
     dialog.open = false;
     anchor.focus();
-    assert.equal(document.activeElement, anchor);
+    assertSameNode(document.activeElement, anchor);
     assert.equal(anchor.tabIndex, -1);
 });

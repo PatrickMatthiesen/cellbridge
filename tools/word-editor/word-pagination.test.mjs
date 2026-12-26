@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
+import { assertNoNode, assertSameNode, assertSameNodes, closeAfterTest } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const { outputFiles: [script] } = await build({
@@ -184,7 +185,7 @@ function editorFixture(t, data, { wrapAt = Infinity, appendOrigin = false, ignor
         }),
         attributes: { style: 'padding: 16px' },
     });
-    t.after(() => { view.destroy(); window.close(); });
+    closeAfterTest(t, window, undefined, view);
     function flush() {
         for (const [id, callback] of [...queue]) {
             queue.delete(id);
@@ -327,7 +328,7 @@ test('typing and undo repaginate without replacing unchanged blocks or adding un
     assert.deepEqual(footers(), ['Page 1 of 1']);
     assert.equal(word.undoDepth(view.state), 0);
     assert.equal(frames()[0], frame);
-    assert.equal(view.dom.firstElementChild, block);
+    assertSameNode(view.dom.firstElementChild, block);
 });
 
 test('ordinary typing maps break and dot leader decorations and measures only the edited paragraph', t => {
@@ -349,10 +350,10 @@ test('ordinary typing maps break and dot leader decorations and measures only th
 
     assert.deepEqual(pages(), [['Axy', 'B', 'C', 'D'], ['E\t'], ['F']]);
     assert.equal(view.state.doc.firstChild.firstChild.marks[0].type.name, 'origin');
-    assert.deepEqual([...paper.querySelectorAll('.word-page-gap')], gaps);
-    assert.equal(paper.querySelector('.word-dot-leader'), leader);
+    assertSameNodes([...paper.querySelectorAll('.word-page-gap')], gaps);
+    assertSameNode(paper.querySelector('.word-dot-leader'), leader);
     assert.equal(decorationBuilds(), builds);
-    assert.deepEqual(measurements.filter(({ element }) => element !== view.dom).map(({ element }) => element), [block]);
+    assertSameNodes(measurements.filter(({ element }) => element !== view.dom).map(({ element }) => element), [block]);
 });
 
 test('wraps reuse paragraph bounds, remap earlier typing and skip measuring unchanged page breaks', t => {
@@ -438,7 +439,7 @@ test('a wrap concealed by minimum height, paragraph spacing, and toggling a dot 
     expectFullMeasurement(view.state.tr.insertText('\t', end));
     assert.equal(paper.querySelector('.word-dot-leader').textContent, 'Tab\t');
     expectFullMeasurement(view.state.tr.delete(end, end + 1));
-    assert.equal(paper.querySelector('.word-dot-leader'), null);
+    assertNoNode(paper.querySelector('.word-dot-leader'));
 });
 
 test('gap resize feedback and chrome styles do not schedule layout, but width and zoom do', async t => {
@@ -524,7 +525,7 @@ test('table breaks keep overlapping row spans together and repeat headers withou
         { offset: 0, end: 6, className: 'find-match find-active' },
     ])).dom;
     word.retainTableBreaks(rendered, found);
-    assert.equal(found.querySelector('.word-repeated-header .find-active'), null);
+    assertNoNode(found.querySelector('.word-repeated-header .find-active'));
     assert.deepEqual([...found.querySelectorAll('.word-table-gap')].map(gap => gap.style.height),
         [...rendered.querySelectorAll('.word-table-gap')].map(gap => gap.style.height));
 
@@ -537,7 +538,7 @@ test('table breaks keep overlapping row spans together and repeat headers withou
     assert.equal(rowsMeasured.length, new Set(rowsMeasured).size);
     assert.equal(frames().length, 1);
     assert.equal(rendered.querySelectorAll('.word-table-gap, .word-repeated-header').length, 0);
-    assert.deepEqual([...rendered.querySelectorAll('[data-object-edit]')], originals);
+    assertSameNodes([...rendered.querySelectorAll('[data-object-edit]')], originals);
     assert.equal(word.undoDepth(view.state), 0);
 });
 
@@ -550,11 +551,11 @@ test('a header section taller than the page can break at its own row boundaries'
     flush();
     assert.deepEqual(frames().map(frame => frame.style.height), ['144px', '144px']);
     assert.equal(paper.querySelector('.word-table-gap').nextSibling.textContent, 'E');
-    assert.equal(paper.querySelector('.word-repeated-header'), null);
+    assertNoNode(paper.querySelector('.word-repeated-header'));
     resize(12);
     flush();
     assert.equal(frames().length, 1);
-    assert.equal(paper.querySelector('.word-table-gap'), null);
+    assertNoNode(paper.querySelector('.word-table-gap'));
 });
 
 const tableParagraph = (text, tableParagraph, options) => ({
@@ -570,11 +571,11 @@ test('switching columns clears and restores table splits without replacing the t
     assert.ok(row);
     setPage({ columns: 2 });
     flush();
-    assert.equal(paper.querySelector('.word-split-row, .word-table-continuation, .word-row-extension'), null);
+    assertNoNode(paper.querySelector('.word-split-row, .word-table-continuation, .word-row-extension'));
     assert.deepEqual(frames().map(frame => frame.style.height), ['176px']);
     setPage({ columns: 1 });
     flush();
-    assert.equal(paper.querySelector('.word-split-row'), row);
+    assertSameNode(paper.querySelector('.word-split-row'), row);
     assert.equal(frames().length, 2);
 });
 
@@ -594,8 +595,8 @@ test('one tall row continues inside the original cells and repeats an inert head
     assert.equal(row.cells[0].textContent, 'A0A1A2A3A4A5A6A7A8A9');
     assert.equal(row.cells[1].textContent, 'B');
     assert.equal(row.cells[0].querySelectorAll('p.word-shifted-text').length, 8);
-    assert.equal(row.cells[1].querySelector('.word-shifted-text'), null);
-    assert.deepEqual([...paper.querySelectorAll('[data-object-edit]')], original);
+    assertNoNode(row.cells[1].querySelector('.word-shifted-text'));
+    assertSameNodes([...paper.querySelectorAll('[data-object-edit]')], original);
     assert.equal(paper.querySelectorAll('.word-table-continuation[inert][aria-hidden="true"]').length, 3);
     assert.equal(paper.querySelectorAll('.word-table-continuation table').length, 3);
     assert.equal(word.undoDepth(view.state), 0);
@@ -605,8 +606,8 @@ test('one tall row continues inside the original cells and repeats an inert head
     resize(8);
     flush();
     assert.equal(frames().length, 1);
-    assert.equal(paper.querySelector('.word-split-row, .word-shifted-text, .word-table-continuation, .word-row-extension'), null);
-    assert.deepEqual([...paper.querySelectorAll('[data-object-edit]')], original);
+    assertNoNode(paper.querySelector('.word-split-row, .word-shifted-text, .word-table-continuation, .word-row-extension'));
+    assertSameNodes([...paper.querySelectorAll('[data-object-edit]')], original);
 });
 
 test('splits a wrapped paragraph between lines and retains rich text, selection and find across a break', t => {
@@ -652,7 +653,7 @@ test('oversized cantSplit rows, vertical merges with long content and rows with 
     ].map(table => ['', 'div', { table: { columns: [1000], ...table } }]);
     const { paper, flush, frames } = editorFixture(t, tables);
     flush();
-    assert.equal(paper.querySelector('.word-table-continuation, .word-split-row'), null);
+    assertNoNode(paper.querySelector('.word-table-continuation, .word-split-row'));
     assert.equal(frames().length, 3);
     assert.ok(frames().every(frame => parseFloat(frame.style.height) > 144));
 });
@@ -685,8 +686,8 @@ test('an oversized merged group breaks between source rows and keeps text, selec
     assert.deepEqual(frames().map(frame => frame.style.height), Array(5).fill('144px'));
     assert.equal(merged.rowSpan, 10);
     assert.equal(rendered.tBodies[0].rows.length, 10);
-    assert.deepEqual([...rendered.querySelectorAll('[data-object-edit]')], originals);
-    assert.equal(selection.anchorNode, text);
+    assertSameNodes([...rendered.querySelectorAll('[data-object-edit]')], originals);
+    assertSameNode(selection.anchorNode, text);
     assert.equal(selection.anchorOffset, 5);
     assert.equal(selection.toString(), 'erge');
     assert.equal(word.undoDepth(view.state), 0);
@@ -714,16 +715,16 @@ test('an oversized merged group breaks between source rows and keeps text, selec
     assert.equal(found.querySelector('[rowspan] .find-active').textContent, 'Merged');
     assert.equal(found.textContent, rendered.textContent);
     assert.equal(next.querySelectorAll('.word-table-continuation').length, 3);
-    assert.equal(next.querySelector('.word-table-continuation .find-match'), null);
+    assertNoNode(next.querySelector('.word-table-continuation .find-match'));
     assert.equal(found.querySelector('[rowspan]').style.getPropertyValue('--word-merged-cell-offset'),
         merged.style.getPropertyValue('--word-merged-cell-offset'));
 
     resize(6);
     flush();
     assert.equal(frames().length, 1);
-    assert.equal(paper.querySelector('.word-merged-row, .word-table-continuation'), null);
-    assert.deepEqual([...rendered.querySelectorAll('[data-object-edit]')], originals);
-    assert.equal(selection.anchorNode, text);
+    assertNoNode(paper.querySelector('.word-merged-row, .word-table-continuation'));
+    assertSameNodes([...rendered.querySelectorAll('[data-object-edit]')], originals);
+    assertSameNode(selection.anchorNode, text);
 });
 
 test('a merged group stays together when its text crosses every usable cut', t => {
@@ -737,7 +738,7 @@ test('a merged group stays together when its text crosses every usable cut', t =
     flush();
     assert.equal(frames().length, 1);
     assert.equal(frames()[0].style.height, '176px');
-    assert.equal(paper.querySelector('.word-merged-row, .word-table-continuation'), null);
+    assertNoNode(paper.querySelector('.word-merged-row, .word-table-continuation'));
 });
 
 test('a merged group stays together if the browser cannot extend rows by the planned height', t => {
@@ -748,6 +749,6 @@ test('a merged group stays together if the browser cannot extend rows by the pla
     const { paper, flush, frames } = editorFixture(t, [['', 'div', { table }]], { ignoreMergedHeight: true });
     flush();
     assert.deepEqual(frames().map(frame => frame.style.height), ['176px']);
-    assert.equal(paper.querySelector('.word-merged-row, .word-table-continuation'), null);
+    assertNoNode(paper.querySelector('.word-merged-row, .word-table-continuation'));
     assert.equal(paper.querySelector('[rowspan]').rowSpan, 6);
 });

@@ -5,7 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const markup = (await readFile(new URL('Word.html', assets), 'utf8')).replaceAll('{{apiUrl}}', '/word');
@@ -16,7 +16,7 @@ const { outputFiles: [editorScript] } = await build({
 
 async function openPicture(t, { properties, table = false, canWrite = true, status } = {}) {
     const { window } = new JSDOM(markup, { url: 'https://cellbridge.test/edit', runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const byId = id => document.getElementById(id);
     const picture = {
@@ -79,7 +79,7 @@ test('picture properties open from the keyboard, preview alignment and save only
     image().focus();
     image().dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     assert.ok(byId('object-dialog').matches('[data-editor-panel][open]'));
-    assert.equal(document.activeElement, byId('object-name'));
+    assertSameNode(document.activeElement, byId('object-name'));
     assert.equal(byId('object-name').value, 'Photo 1');
     assert.equal(byId('object-alignment').value, 'left');
     assert.equal(byId('object-apply').disabled, true);
@@ -89,7 +89,7 @@ test('picture properties open from the keyboard, preview alignment and save only
     assert.equal(image().closest('[data-align]').dataset.align, 'left');
     await apply();
     assert.deepEqual(requests, [{ version: 'v1', objectEdit: { source: 1, name: 'Front & side', alignment: 'center' } }]);
-    assert.equal(document.activeElement, image());
+    assertSameNode(document.activeElement, image());
     assert.equal(image().alt, 'Depot entrance');
     assert.equal(image().getAttribute('aria-description'), 'Front & side');
     assert.equal(image().closest('[data-align]').dataset.align, 'center');
@@ -101,14 +101,14 @@ test('invalid names and alignments stay local and a valid 256 character name can
     for (const name of ['', '   ', 'x'.repeat(257), 'invalid\x01', '\ud800']) {
         input('object-name', name);
         await apply();
-        assert.equal(document.activeElement, byId('object-name'));
+        assertSameNode(document.activeElement, byId('object-name'));
         assert.match(byId('object-error').textContent, /picture name/);
     }
     const name = 'x'.repeat(254) + '🏠';
     input('object-name', name);
     input('object-alignment', 'justify');
     await apply();
-    assert.equal(document.activeElement, byId('object-alignment'));
+    assertSameNode(document.activeElement, byId('object-alignment'));
     assert.equal(requests.length, 0);
     input('object-alignment', 'left');
     await apply();
@@ -148,11 +148,11 @@ test('only explicit confirmation removes a body picture and undo restores it', a
     const { window, document, byId, image, requests } = await openPicture(t);
     image().click();
     byId('word-picture-remove').click();
-    assert.equal(document.activeElement, byId('object-cancel'));
+    assertSameNode(document.activeElement, byId('object-cancel'));
     assert.equal(byId('word-picture-question').hidden, false);
     byId('object-form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
     byId('object-cancel').click();
-    assert.equal(document.activeElement, image());
+    assertSameNode(document.activeElement, image());
     image().click();
     assert.equal(byId('word-picture-confirm').hidden, true);
     assert.equal(requests.length, 0);

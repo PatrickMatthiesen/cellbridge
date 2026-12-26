@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertNotSameNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'workbook-client.js', 'workbook-charts.js', 'editor-session.js',
@@ -50,7 +50,7 @@ async function open(t, initial = view()) {
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', api + query), {
         url: 'https://cellbridge.test/workbook/' + id, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -145,7 +145,7 @@ test('one invalid formula preserves unrelated results and offers a direct route 
     assert.equal(editor.requests.length, 1);
     assert.equal(editor.element('save-status').textContent, 'Fix formula');
     editor.element('fix-formula').click();
-    assert.equal(editor.document.activeElement, editor.value);
+    assertSameNode(editor.document.activeElement, editor.value);
     assert.equal(editor.value.value, '=MONTH(C2');
     assert.equal(editor.value.selectionStart, editor.value.value.length);
     editor.edit('=MONTH(C2)');
@@ -371,8 +371,8 @@ test('debounced previews replace cross-sheet formula results and charts without 
     assert.equal(editor.cell('A1'), '12.00');
     assert.equal(editor.cell('B1'), '=UNSUPPORTED()');
     assert.equal(editor.element('cell-A1'), formula);
-    assert.equal(formula.firstElementChild, formulaLabel);
-    assert.equal(formula.parentElement, row);
+    assertSameNode(formula.firstElementChild, formulaLabel);
+    assertSameNode(formula.parentElement, row);
     assert.equal(editor.element('cell-B1'), unchanged);
     assert.equal(editor.element('cell-C1'), cached);
     assert.equal(cached.textContent, '12');
@@ -384,7 +384,7 @@ test('debounced previews replace cross-sheet formula results and charts without 
     assert.doesNotMatch(editor.chartLabel(), /pending|saved/i);
     assert.notEqual(editor.element('workbook-charts').querySelector('circle[r="3"]').getAttribute('cy'), savedPoint);
     assert.equal(editor.value.value, 'draft');
-    assert.equal(editor.document.activeElement, editor.value);
+    assertSameNode(editor.document.activeElement, editor.value);
     assert.deepEqual([editor.value.selectionStart, editor.value.selectionEnd], [1, 4]);
     assert.equal(editor.element('address').value, address);
     assert.equal(editor.requests.length, 1);
@@ -571,7 +571,7 @@ test('merged and table fills follow visible neighbors across hidden rows and vie
     assert.match(element('cell-B3').style.getPropertyValue('--grid-right'), /transparent 0px 40px/);
     assert.ok(has('C5', 'hide-grid-bottom') && has('B8', 'hide-grid-right'));
     editor.select('A100');
-    assert.equal(element('cell-C3'), null);
+    assertNoNode(element('cell-C3'));
     assert.equal(has('C1', 'hide-grid-bottom'), false);
     editor.select('C3');
     assert.ok(has('C1', 'hide-grid-bottom'));
@@ -617,10 +617,10 @@ test('value and format edits reuse merged cells, rows, and labels through undo a
     assert.equal(anchor.classList.contains('match'), true);
 
     assert.equal(editor.element('cell-A1'), anchor);
-    assert.equal(anchor.firstElementChild, label);
-    assert.equal(anchor.parentElement, row);
+    assertSameNode(anchor.firstElementChild, label);
+    assertSameNode(anchor.parentElement, row);
     assert.equal(editor.element('cell-C1'), neighbour);
-    assert.equal(editor.element('cell-B2'), null);
+    assertNoNode(editor.element('cell-B2'));
     assert.deepEqual([anchor.style.left, anchor.style.width, anchor.style.height], [left, width, height]);
     assert.equal(anchor.getAttribute('aria-rowspan'), '2');
     assert.equal(anchor.getAttribute('aria-colspan'), '2');
@@ -674,7 +674,7 @@ test('unchanged formula results stay visible through a second edit and clear whe
     editor.undo();
     editor.undo();
     assert.equal(editor.element('cell-B1'), formula);
-    assert.equal(formula.firstElementChild, label);
+    assertSameNode(formula.firstElementChild, label);
     assert.equal(editor.element('cell-C1'), cached);
     assert.equal(formula.textContent, '4');
     assert.equal(cached.textContent, '6');
@@ -776,7 +776,7 @@ test('ordinary save updates formula results and conditional ranges in the scroll
     const label = formula.firstElementChild;
     const merged = editor.element('cell-M24');
     assert.equal(formula.style.getPropertyValue('--data-bar-width'), '50%');
-    assert.equal(editor.element('cell-L44'), null);
+    assertNoNode(editor.element('cell-L44'));
 
     editor.edit('5');
     await editor.advance();
@@ -794,10 +794,10 @@ test('ordinary save updates formula results and conditional ranges in the scroll
     await setImmediate();
 
     assert.equal(editor.element('cell-L24'), input);
-    assert.equal(input.parentElement, row);
+    assertSameNode(input.parentElement, row);
     assert.equal(input.textContent, '5');
     assert.equal(editor.element('cell-L25'), formula);
-    assert.equal(formula.firstElementChild, label);
+    assertSameNode(formula.firstElementChild, label);
     assert.equal(formula.textContent, '30');
     assert.equal(formula.style.getPropertyValue('--data-bar-width'), '30%');
     assert.equal(formula.classList.contains('limited-result'), false);
@@ -806,7 +806,7 @@ test('ordinary save updates formula results and conditional ranges in the scroll
     assert.equal(merged.getAttribute('aria-readonly'), 'true');
     assert.deepEqual([grid.scrollLeft, grid.scrollTop], scroll);
     assert.equal(grid.getAttribute('aria-activedescendant'), 'cell-L24');
-    assert.equal(editor.document.activeElement, editor.value);
+    assertSameNode(editor.document.activeElement, editor.value);
     assert.equal(editor.value.value, 'draft');
     assert.deepEqual([editor.value.selectionStart, editor.value.selectionEnd], [1, 3]);
 });
@@ -855,7 +855,7 @@ test('a pending edit updates the chart status in place and leaves unchanged cell
     await setImmediate();
     observer.disconnect();
     assert.equal(editor.cell('C1'), 'memo');
-    assert.equal(editor.element('workbook-charts').querySelector('svg'), graphic);
+    assertSameNode(editor.element('workbook-charts').querySelector('svg'), graphic);
     assert.equal(editor.element('cell-D4'), untouched);
     assert.deepEqual(changes.map(r => r.attributeName ?? r.type), []);
 });
@@ -885,12 +885,12 @@ test('saving keeps the selected chart and its focus when only a sibling chart ch
     editor.requests[1].respond(saved);
     await setImmediate();
 
-    assert.equal(layer.firstElementChild, total);
-    assert.equal(total.querySelector('svg'), graphic);
-    assert.equal(editor.document.activeElement, select);
+    assertSameNode(layer.firstElementChild, total);
+    assertSameNode(total.querySelector('svg'), graphic);
+    assertSameNode(editor.document.activeElement, select);
     assert.equal(select.getAttribute('aria-pressed'), 'true');
     assert.equal(total.querySelector('.chart-delete').disabled, false);
-    assert.notEqual(layer.lastElementChild, other);
+    assertNotSameNode(layer.lastElementChild, other);
     assert.notEqual(layer.lastElementChild.querySelector('circle[r="3"]').getAttribute('cy'),
         other.querySelector('circle[r="3"]').getAttribute('cy'));
 });
@@ -1058,7 +1058,7 @@ test('a completed preview stays visible during autosave and clears on conflict',
     const save = editor.requests[1];
     assert.equal(save.path, api + query);
     assert.equal(editor.cell('A1'), '5.00');
-    assert.equal(charts.querySelector('svg'), chart);
+    assertSameNode(charts.querySelector('svg'), chart);
     save.respond({ error: 'Conflict' }, { status: 409 });
     await editor.advance();
     assert.equal(editor.cell('A1'), '=Inputs!A1');
@@ -1217,7 +1217,7 @@ test('conditional formula styles and bars use live previews, including offscreen
     const second = editor.element('cell-B2');
     const length = () => second.style.getPropertyValue('--data-bar-width');
     const literalLength = () => editor.element('cell-B4').style.getPropertyValue('--data-bar-width');
-    assert.equal(editor.element('cell-B20'), null);
+    assertNoNode(editor.element('cell-B20'));
     assert.equal(editor.element('cell-B3').classList.contains('has-data-bar'), false);
     assert.equal(statusCell.style.getPropertyValue('--conditional-fill'), '#D9EDE1');
     assert.equal(length(), '50%');
@@ -1299,7 +1299,7 @@ test('color scales recalculate offscreen percentiles and extrema for visible cel
     const first = editor.element('cell-A1');
     const second = editor.element('cell-B1');
     const fill = cell => cell.style.getPropertyValue('--conditional-fill');
-    assert.equal(editor.element('cell-A20'), null);
+    assertNoNode(editor.element('cell-A20'));
     assert.equal(fill(first), '#55FF55');
     assert.equal(fill(second), '#808080');
     assert.equal(fill(editor.element('cell-A4')), '');

@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
+import { assertSameNode, closeAfterTest } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const markup = await readFile(new URL('Word.html', assets), 'utf8');
@@ -53,7 +54,7 @@ function open(t, rows = [['A😀BC', notes], ['Plain']]) {
         state: api.EditorState.create({ doc: model.baseline, plugins: [guard, api.editorHistory] }),
     });
     const { view } = api;
-    t.after(() => { view.destroy(); window.close(); });
+    closeAfterTest(t, window, undefined, view);
     const select = pos => view.dispatch(view.state.tr.setSelection(api.TextSelection.create(view.state.doc, pos)));
     const run = command => assert.ok(command(view.state, view.dispatch));
     const paragraphs = () => structuredClone(api.serialize(view.state.doc, model));
@@ -77,7 +78,7 @@ test('editable note widgets stay out of text and carry only native anchors throu
     body.textContent = 'Draft';
     api.editing.canEdit = false;
     view.setProps({ editable: () => false });
-    assert.equal(row.querySelector('.word-footnote'), body);
+    assertSameNode(row.querySelector('.word-footnote'), body);
     assert.equal(body.textContent, 'Draft');
     api.editing.canEdit = true;
     const widgets = guard.props.decorations(view.state).find();

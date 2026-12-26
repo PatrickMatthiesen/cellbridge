@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readAsset } from './test-assets.mjs';
+import { assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
 
@@ -7,7 +7,7 @@ const [markup, script] = await Promise.all(['Word.html', 'word-workspace.js'].ma
 
 function openWorkspace(t) {
     const { window } = new JSDOM(markup, { runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     const byId = id => document.getElementById(id);
     const workspace = byId('workspace');
@@ -121,7 +121,7 @@ test('browser page navigation follows scroll and pagination without measuring ev
     workspace.paginate(1);
     assert.equal(workspace.nav.hidden, false);
     assert.equal(workspace.pageNumber.disabled, true);
-    assert.equal(workspace.zoom.ownerDocument.activeElement, workspace.zoom);
+    assertSameNode(workspace.zoom.ownerDocument.activeElement, workspace.zoom);
 });
 
 test('page jumps validate the input and keep the requested page selected when scrolling clamps', t => {

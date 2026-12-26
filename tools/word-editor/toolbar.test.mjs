@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, assertSameNodes, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const script = await readFile(new URL('editor-toolbar.js', assets), 'utf8');
@@ -11,7 +11,7 @@ const icons = await readFile(new URL('editor-icons.js', assets), 'utf8');
 async function openEditor(t, name, { width = 1280, stripWidth = 320, scrollWidth = 320, preferences, user = 'Maria' } = {}) {
     const markup = await readFile(new URL(name + '.html', assets), 'utf8');
     const { window } = new JSDOM(markup, { url: 'https://cellbridge.test/editor', runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     window.innerWidth = width;
     document.body.dataset.editorUser = user;
@@ -89,7 +89,7 @@ for (const name of ['Word', 'Workbook', 'Slides']) {
         const { document, strip, editor, skip, key } = await openEditor(t, name);
         skip.focus();
         skip.click();
-        assert.equal(document.activeElement, editor);
+        assertSameNode(document.activeElement, editor);
         assert.equal(document.location.hash, '');
 
         let focusedAtTarget;
@@ -104,11 +104,11 @@ for (const name of ['Word', 'Workbook', 'Slides']) {
         assert.equal(bubbled, false);
 
         assert.equal(key(document.activeElement, 'Escape').defaultPrevented, true);
-        assert.equal(document.activeElement, editor);
+        assertSameNode(document.activeElement, editor);
 
         editor.addEventListener('keydown', event => event.preventDefault(), { once: true });
         key(editor, 'F10', { altKey: true });
-        assert.equal(document.activeElement, editor);
+        assertSameNode(document.activeElement, editor);
     });
 }
 
@@ -138,16 +138,16 @@ for (const [name, triggerSelector, panelId] of [
         assert.equal(key(document.activeElement, 'Escape').defaultPrevented, true);
         assert.equal(tools.hidden, true);
         assert.equal(trigger.getAttribute('aria-expanded'), 'false');
-        assert.equal(document.activeElement, trigger);
+        assertSameNode(document.activeElement, trigger);
 
         assert.equal(key(trigger, 'Escape').defaultPrevented, true);
-        assert.equal(document.activeElement, editor);
+        assertSameNode(document.activeElement, editor);
 
         trigger.click();
         assert.equal(tools.hidden, false);
         trigger.click();
         assert.equal(tools.hidden, true);
-        assert.equal(document.activeElement, trigger);
+        assertSameNode(document.activeElement, trigger);
 
         trigger.click();
         editor.dispatchEvent(new window.Event('pointerdown', { bubbles: true }));
@@ -184,7 +184,7 @@ test('narrow toolstrip shows scroll buttons, preserves formula focus and reveals
     })), false);
     right.click();
     assert.ok(strip.scrollLeft > 0);
-    assert.equal(document.activeElement, formula);
+    assertSameNode(document.activeElement, formula);
     assert.equal(formula.selectionStart, 5);
     assert.equal(formula.selectionEnd, 7);
     assert.equal(left.getAttribute('aria-disabled'), 'false');
@@ -227,7 +227,7 @@ test('narrow toolstrip shows scroll buttons, preserves formula focus and reveals
     assert.equal(key(formula, 'F10', { altKey: true }).defaultPrevented, true);
     assert.ok(strip.contains(document.activeElement));
     key(document.activeElement, 'Escape');
-    assert.equal(document.activeElement, formula);
+    assertSameNode(document.activeElement, formula);
 });
 
 test('tabs use roving focus, reveal the selection on resize and restore Home when a context disappears', async t => {
@@ -245,7 +245,7 @@ test('tabs use roving focus, reveal the selection on resize and restore Home whe
     current().focus();
     assert.ok(key(current(), 'ArrowRight').defaultPrevented);
     assert.equal(current().textContent, 'Insert');
-    assert.equal(document.activeElement, current());
+    assertSameNode(document.activeElement, current());
     key(current(), 'End');
     assert.equal(current().textContent, 'View');
     key(current(), 'ArrowRight');
@@ -267,10 +267,10 @@ test('tabs use roving focus, reveal the selection on resize and restore Home whe
     assert.ok(table.getBoundingClientRect().right <= list.getBoundingClientRect().left + list.clientWidth);
     ribbon.context('table', false);
     assert.equal(current().textContent, 'Home');
-    assert.equal(document.activeElement, current());
+    assertSameNode(document.activeElement, current());
     assert.ok(table.hidden && panel(table).hidden);
     key(current(), 'Escape');
-    assert.equal(document.activeElement, editor);
+    assertSameNode(document.activeElement, editor);
 });
 
 test('layout changes preserve the original controls and never overwrite the desktop choice on mobile', async t => {
@@ -286,13 +286,13 @@ test('layout changes preserve the original controls and never overwrite the desk
     layout.focus();
     key(layout, 'ArrowDown');
     const [classic, single] = toolbar.querySelectorAll('[role=menuitemradio]');
-    assert.equal(document.activeElement, classic);
+    assertSameNode(document.activeElement, classic);
     assert.equal(classic.getAttribute('aria-checked'), 'true');
     key(classic, 'ArrowDown');
-    assert.equal(document.activeElement, single);
+    assertSameNode(document.activeElement, single);
     single.click();
     assert.equal(value(), 'single-line');
-    assert.equal(document.activeElement, layout);
+    assertSameNode(document.activeElement, layout);
     assert.equal(layout.getAttribute('aria-expanded'), 'false');
     assert.equal(single.getAttribute('aria-checked'), 'true');
     const saved = { ...window.localStorage };
@@ -301,7 +301,7 @@ test('layout changes preserve the original controls and never overwrite the desk
     resize(1023);
     assert.ok(layout.hidden);
     assert.equal(layout.getAttribute('aria-expanded'), 'false');
-    assert.equal(document.activeElement, toolbar.querySelector('[role=tab][aria-selected=true]'));
+    assertSameNode(document.activeElement, toolbar.querySelector('[role=tab][aria-selected=true]'));
     assert.equal(ribbon.commands.get('ribbon-classic').execute(), false);
     assert.deepEqual({ ...window.localStorage }, saved);
     resize(1024);
@@ -314,9 +314,9 @@ test('layout changes preserve the original controls and never overwrite the desk
     assert.equal(value(), 'single-line');
     resize(1280);
     assert.equal(value(), 'classic');
-    assert.equal(document.querySelector('[data-mark=bold]'), primary);
-    assert.equal(document.querySelector('.editor-history'), history);
-    assert.deepEqual([primary.parentElement, history.parentElement], original);
+    assertSameNode(document.querySelector('[data-mark=bold]'), primary);
+    assertSameNode(document.querySelector('.editor-history'), history);
+    assertSameNodes([primary.parentElement, history.parentElement], original);
     const reloaded = await openEditor(t, 'Slides', { preferences: saved });
     const another = await openEditor(t, 'Workbook', { preferences: saved, user: 'Ravi' });
     assert.equal(reloaded.toolbar.dataset.ribbonLayout, 'single-line');
@@ -351,7 +351,7 @@ test('System follows the OS, manual themes persist per user, and paper preview i
     const another = await openEditor(t, 'Word', { preferences: saved, user: 'Ravi' });
     assert.equal(reloaded.document.body.dataset.pageBackground, 'paper');
     assert.equal(sheets.document.body.dataset.editorTheme, 'dark');
-    assert.equal(sheets.document.getElementById('switch-background'), null);
+    assertNoNode(sheets.document.getElementById('switch-background'));
     assert.equal(sheets.document.body.dataset.pageBackground, undefined);
     assert.equal(another.document.body.dataset.editorTheme, 'light');
     document.getElementById('editor-theme-system').click();
@@ -371,11 +371,11 @@ test('File keeps the selected tab, uses current metadata and restores the editor
     editor.focus();
     trigger.click();
     assert.equal(trigger.getAttribute('aria-expanded'), 'true');
-    assert.equal(document.activeElement, download);
+    assertSameNode(document.activeElement, download);
     key(download, 'End');
-    assert.equal(document.activeElement, shortcuts);
+    assertSameNode(document.activeElement, shortcuts);
     key(shortcuts, 'Escape');
-    assert.equal(document.activeElement, trigger);
+    assertSameNode(document.activeElement, trigger);
     assert.ok(file.hidden);
     trigger.click();
     editor.dispatchEvent(new window.Event('pointerdown', { bubbles: true }));
@@ -387,16 +387,16 @@ test('File keeps the selected tab, uses current metadata and restores the editor
     assert.ok(file.hidden);
     assert.match(dialog().textContent, /Report <img>.docx/);
     assert.match(dialog().textContent, /Saving…/);
-    assert.equal(dialog().querySelector('img'), null);
+    assertNoNode(dialog().querySelector('img'));
     key(document.activeElement, 'Escape');
-    assert.equal(document.activeElement, editor);
+    assertSameNode(document.activeElement, editor);
     assert.equal(dialog(), null);
     trigger.click();
     shortcuts.click();
     assert.match(dialog().textContent, /Alt\+F10/);
     assert.match(dialog().textContent, /Ctrl\+B/);
     dialog().querySelector('button').click();
-    assert.equal(document.activeElement, editor);
+    assertSameNode(document.activeElement, editor);
     assert.equal(document.querySelector('[role=tab][aria-selected=true]').textContent, 'Insert');
 });
 
@@ -409,12 +409,12 @@ test('closing File help before editing focuses the canvas, then File if the canv
     trigger.click();
     document.getElementById('document-info').click();
     key(document.activeElement, 'Escape');
-    assert.equal(document.activeElement, editor);
+    assertSameNode(document.activeElement, editor);
     editor.hidden = true;
     trigger.click();
     document.getElementById('keyboard-shortcuts').click();
     key(document.activeElement, 'Escape');
-    assert.equal(document.activeElement, trigger);
+    assertSameNode(document.activeElement, trigger);
 });
 
 test('secondary placements mirror live state, keep their tab and anchor panels to the visible command', async t => {
@@ -429,7 +429,7 @@ test('secondary placements mirror live state, keep their tab and anchor panels t
     assert.equal(placement.querySelectorAll('svg[aria-hidden=true]').length, 1);
     primary.disabled = true;
     placement.click(); // The observer has not run yet. Recheck the primary now.
-    assert.deepEqual(anchors, []);
+    assertSameNodes(anchors, []);
     await Promise.resolve();
     assert.ok(placement.disabled);
     primary.disabled = false;
@@ -438,9 +438,9 @@ test('secondary placements mirror live state, keep their tab and anchor panels t
     assert.equal(placement.disabled, false);
     assert.equal(placement.getAttribute('aria-pressed'), 'mixed');
     placement.click();
-    assert.deepEqual(anchors, [placement]);
+    assertSameNodes(anchors, [placement]);
     assert.equal(current(), 'Home');
-    assert.equal(document.activeElement, placement);
+    assertSameNode(document.activeElement, placement);
     ribbon.context('shape', true);
     ribbon.select('Shape');
     const reference = document.querySelector('[data-command-ref=text-tools-button]');
@@ -452,7 +452,7 @@ test('secondary placements mirror live state, keep their tab and anchor panels t
     assert.ok(tools.contains(document.activeElement));
     key(document.activeElement, 'Escape');
     assert.ok(tools.hidden);
-    assert.equal(document.activeElement, reference);
+    assertSameNode(document.activeElement, reference);
 });
 
 test('a direct Table command keeps the narrow strip in place and leaves Table tools closed', async t => {
@@ -497,12 +497,12 @@ test('File and Review share a single version pane and restore focus to the visib
     assert.ok(!pane.hidden && pane.contains(document.activeElement));
     key(document.activeElement, 'Escape');
     assert.ok(pane.hidden);
-    assert.equal(document.activeElement, trigger);
+    assertSameNode(document.activeElement, trigger);
     ribbon.select('Review');
     placement.click();
     assert.ok(!pane.hidden && pane.contains(document.activeElement));
     placement.click();
     assert.ok(pane.hidden);
-    assert.equal(document.activeElement, placement);
+    assertSameNode(document.activeElement, placement);
     assert.deepEqual(calls, Array(2).fill('https://cellbridge.test/api/document/versions?offset=0'));
 });

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [html, ...scripts] = await Promise.all([
     'Workbook.html', 'editor-toolbar.js', 'editor-commands.js', 'workbook-client.js',
@@ -20,7 +20,7 @@ async function open(t, { cells = data, layout = {}, readOnly = false, responses 
     const { window } = new JSDOM(html.replaceAll('{{documentId}}', id).replaceAll('{{apiUrl}}', '/api/workbooks/' + id), {
         runScripts: 'outside-only', pretendToBeVisual: true, url: 'https://cellbridge.test/workbook/' + id,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, KeyboardEvent, Event } = window;
     const get = id => document.getElementById(id);
     const grid = get('grid');
@@ -98,7 +98,7 @@ test('worksheet AutoFilter arrows open the private view at the chosen column wit
     const arrow = get('cell-B6').querySelector('.filter-arrow');
     assert.ok(arrow.closest('.frozen-row'));
     assert.equal(get('cell-B6').textContent, 'Team');
-    assert.equal(get('cell-B7').querySelector('.filter-arrow'), null);
+    assertNoNode(get('cell-B7').querySelector('.filter-arrow'));
     assert.equal(get('set-auto-filter').disabled, true);
     assert.equal(get('remove-auto-filter').disabled, true);
     arrow.getBoundingClientRect = () => new window.DOMRect(360, 140, 18, 20);
@@ -119,7 +119,7 @@ test('worksheet AutoFilter arrows open the private view at the chosen column wit
     input(get('filter-search'), 'Blue');
     press(get('filter-search'), 'Escape');
     await setImmediate();
-    assert.equal(document.activeElement, grid);
+    assertSameNode(document.activeElement, grid);
     assert.equal(get('address').value, 'C7:D8');
     assert.ok(get('cell-B7'));
     select('B7');
@@ -173,7 +173,7 @@ test('worksheet AutoFilter commands save only ranges and restore arrows and sele
         get(id).click();
         await setImmediate();
         assert.equal(get('editor-tab-data').getAttribute('aria-selected'), 'true');
-        assert.equal(document.activeElement, grid);
+        assertSameNode(document.activeElement, grid);
         assert.deepEqual(requests.at(-1).body.edit, { kind, sheet: 'Plan', range });
     }
     assert.equal(get('set-auto-filter').disabled, true);
@@ -190,7 +190,7 @@ test('worksheet AutoFilter commands save only ranges and restore arrows and sele
     assert.ok(get('cell-B2').querySelector('.filter-arrow'));
     select('C3');
     await apply('remove-auto-filter', 'removeAutoFilter', 'B2:B5');
-    assert.equal(document.querySelector('.filter-arrow'), null);
+    assertNoNode(document.querySelector('.filter-arrow'));
     get('undo').click();
     await setImmediate();
     assert.deepEqual(requests.at(-1).body, { version: 'v4', history: 'h4', restore: 'h4' });
@@ -199,7 +199,7 @@ test('worksheet AutoFilter commands save only ranges and restore arrows and sele
     get('redo').click();
     await setImmediate();
     assert.deepEqual(requests.at(-1).body, { version: 'v5', history: 'h5', restore: 'h5' });
-    assert.equal(document.querySelector('.filter-arrow'), null);
+    assertNoNode(document.querySelector('.filter-arrow'));
     assert.equal(get('address').value, 'C3');
 });
 
@@ -250,7 +250,7 @@ test('Filter view opens from command search, detects a region and only changes t
     press(search, 'Enter');
     assert.equal(get('filter-dialog').open, true);
     assert.equal(get('filter-dialog').dataset.editorPanel, '');
-    assert.equal(document.activeElement, get('filter-search'));
+    assertSameNode(document.activeElement, get('filter-search'));
     assert.equal(get('filter-range').textContent, 'A1:B5');
     assert.match(get('filter-help').textContent, /never saved or exported/);
     input(get('filter-column'), '1', 'change');
@@ -258,7 +258,7 @@ test('Filter view opens from command search, detects a region and only changes t
     input(get('filter-search'), 'reD');
     get('filter-apply').click();
     await setImmediate();
-    assert.equal(document.activeElement, grid);
+    assertSameNode(document.activeElement, grid);
     assert.equal(get('filter-view').getAttribute('aria-pressed'), 'true');
     assert.match(get('filter-clear').textContent, /1 of 3/);
     assert.equal(get('cell-A1').style.width, width);
@@ -393,7 +393,7 @@ test('block writes across hidden rows and structural changes, keep visible edits
     select('B2');
     assert.equal(bar.value, 'Red');
     assert.equal(get('save').disabled, true);
-    assert.equal(document.activeElement, grid);
+    assertSameNode(document.activeElement, grid);
     assert.equal(requests.length, 1);
 });
 
@@ -608,7 +608,7 @@ test('saved filters show hidden values, add a second column and clear one or all
     await setImmediate();
     assert.deepEqual(requests[5].body.edit, clear);
     assert.equal(document.querySelectorAll('.filter-arrow').length, 2);
-    assert.equal(document.activeElement, grid);
+    assertSameNode(document.activeElement, grid);
 });
 
 test('search, cancel, private views and mismatched ranges never change saved filters', async t => {
@@ -691,7 +691,7 @@ test('saving a filter flushes an edited value first and stops if the cell save f
     assert.match(get('notice-text').textContent, /Fix the pending cell/);
     assert.equal(get('value').value, 'Green');
     assert.equal(get('save').disabled, false);
-    assert.equal(get('cell-B1').querySelector('.is-filtered'), null);
+    assertNoNode(get('cell-B1').querySelector('.is-filtered'));
 });
 
 test('excessive saved criteria can be narrowed without losing the open menu or posting', async t => {

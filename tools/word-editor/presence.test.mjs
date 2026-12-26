@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const script = await readAsset('editor-session.js');
@@ -26,7 +26,7 @@ function openSession(t, {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const markup = templates[name].replaceAll('{{apiUrl}}', apiUrl).replaceAll('{{libraryUrl}}', '/library');
     const { window } = new JSDOM(markup, { url: origin + '/editor', runScripts: 'outside-only', pretendToBeVisual: true });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     window.setTimeout = setTimeout;
     window.clearTimeout = clearTimeout;
@@ -152,7 +152,7 @@ test('live collaboration publishes only coordinates, combines rapid moves and ju
     const details = page.document.querySelector('.editor-presence');
     const jump = details.querySelector('.editor-peer-jump');
     assert.equal(jump.title, 'Jump to Alice <Editor> at Paragraph 5');
-    assert.equal(details.querySelector('editor'), null);
+    assertNoNode(details.querySelector('editor'));
     const marker = () => page.document.querySelector('.editor-peer-marker');
     assert.equal(marker().style.left, '5px');
     details.open = true;
@@ -181,7 +181,7 @@ test('a closed socket falls back to fresh coordinates on the next access check',
     move(10);
     await page.advance(5000);
     assert.deepEqual(page.posts[1].body.location, { anchor: 10, head: 10 });
-    assert.equal(page.document.querySelector('.editor-peer-layer'), null);
+    assertNoNode(page.document.querySelector('.editor-peer-layer'));
     assert.equal(page.message, '');
     page.edit('Save without the socket');
     assert.equal(await page.session.flush(), true);
@@ -194,7 +194,7 @@ test('a live update never draws another revision or replaces an unsaved draft', 
     sockets[0].receive([peer]);
     page.edit('Keep this');
     sockets[0].receive([peer], 'v2');
-    assert.equal(page.document.querySelector('.editor-peer-marker'), null);
+    assertNoNode(page.document.querySelector('.editor-peer-marker'));
     assert.equal(page.document.querySelector('.editor-peer-jump').disabled, true);
     assert.equal(page.document.querySelector('.editor-peer-address').textContent, 'Different saved version');
     await page.advance(0);
@@ -240,7 +240,7 @@ for (const [name, firstAction] of [['Word', '.review-tools'], ['Workbook', '#cel
         await setImmediate();
 
         const details = page.document.querySelector('.masthead > .editor-presence');
-        assert.equal(details.nextElementSibling, page.document.querySelector(firstAction));
+        assertSameNode(details.nextElementSibling, page.document.querySelector(firstAction));
         assert.equal(details.hidden, false);
         const summary = details.querySelector('summary');
         assert.match(summary.getAttribute('aria-label'), /Also here.*5/);
@@ -251,10 +251,10 @@ for (const [name, firstAction] of [['Word', '.review-tools'], ['Workbook', '#cel
         assert.equal(details.querySelector('h2').textContent, 'Also here');
         assert.deepEqual([...details.querySelectorAll('.editor-peer-name')].map(item => item.textContent), names);
         assert.equal(details.querySelector('.editor-peer-address').textContent, 'No position shared');
-        assert.equal(details.querySelector('jo'), null);
+        assertNoNode(details.querySelector('jo'));
         summary.dispatchEvent(new page.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
         assert.equal(details.open, false);
-        assert.equal(page.document.activeElement, summary);
+        assertSameNode(page.document.activeElement, summary);
 
         await page.advance(4999);
         assert.equal(page.posts.length, 1);
@@ -829,7 +829,7 @@ test('restoring write access lets a user save their draft without automatically 
     assert.match(page.session.saveBlock, /editing access changed/i);
     const warning = page.document.querySelector('.editor-sync-status').firstChild;
     await page.advance(5000);
-    assert.equal(page.document.querySelector('.editor-sync-status').firstChild, warning);
+    assertSameNode(page.document.querySelector('.editor-sync-status').firstChild, warning);
     assert.deepEqual(blocks, [page.session.saveBlock]);
     assert.equal(await page.session.flush(), false);
 

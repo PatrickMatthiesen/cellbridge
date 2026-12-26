@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const [markup, ...scripts] = await Promise.all([
     'Workbook.html', 'editor-toolbar.js', 'editor-colors.js', 'workbook-client.js', 'workbook-charts.js',
@@ -25,7 +25,7 @@ async function openWorkbook(t, charts = [chart], saved = charts) {
     const { window } = new JSDOM(markup.replaceAll('{{documentId}}', documentId).replaceAll('{{apiUrl}}', url), {
         url: 'https://cellbridge.test/workbook/' + documentId, runScripts: 'outside-only', pretendToBeVisual: true,
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document, Event, KeyboardEvent } = window;
     const element = id => document.getElementById(id);
     const grid = element('grid');
@@ -82,14 +82,14 @@ test('F2 edits an untitled bar chart beside the plot, sending only changed field
     assert.equal(launcher.getAttribute('aria-expanded'), 'true');
     assert.equal(launcher.disabled, true);
     assert.ok(panel.matches('aside'));
-    assert.equal(panel.parentElement, element('grid').parentElement);
+    assertSameNode(panel.parentElement, element('grid').parentElement);
     assert.equal(element('structure-dialog').open, false);
-    assert.equal(document.activeElement, element('chart-title'));
+    assertSameNode(document.activeElement, element('chart-title'));
     assert.equal(element('chart-title').value, '');
     assert.equal(element('chart-legend').checked, true);
     assert.equal(element('chart-series-0-color').value, '#cc8811');
     assert.equal(element('chart-series-0-color').getAttribute('aria-haspopup'), 'dialog');
-    assert.equal(element('chart-category-color'), null);
+    assertNoNode(element('chart-category-color'));
     assert.equal(element('chart-series-1-color').value, frame.querySelectorAll('svg rect')[1].getAttribute('fill'));
     assert.equal(element('chart-category-sheet').value, 'Stations');
     assert.equal(element('chart-category-range').value, 'A7:A8');
@@ -113,7 +113,7 @@ test('F2 edits an untitled bar chart beside the plot, sending only changed field
     } } }]);
     assert.equal(panel.hidden, true);
     assert.equal(launcher.getAttribute('aria-expanded'), 'false');
-    assert.equal(document.activeElement, document.querySelector('.chart-select'));
+    assertSameNode(document.activeElement, document.querySelector('.chart-select'));
     assert.equal(element('address').value, 'A1');
 });
 
@@ -142,7 +142,7 @@ test('chart controls cancel edits and target untitled charts by ID when moving a
     change('chart-title', 'Unsaved');
     key(element('chart-title'), 'Escape');
     assert.equal(panel.hidden, true);
-    assert.equal(document.activeElement, select);
+    assertSameNode(document.activeElement, select);
     assert.equal(posts.length, 0);
     key(select, 'ContextMenu');
     const edit = [...document.querySelectorAll('[role="menuitem"]')].find(item => item.textContent === 'Edit chart');
@@ -171,7 +171,7 @@ test('missing or ambiguous chart IDs cannot open the edit panel', async t => {
         assert.equal(document.querySelector('[data-structure-command="updateChart"]').disabled, true);
     }
     assert.equal(element('chart-tools-button').disabled, true);
-    assert.equal(document.querySelector('.chart-edit'), null);
+    assertNoNode(document.querySelector('.chart-edit'));
     assert.equal(posts.length, 0);
 });
 

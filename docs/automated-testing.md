@@ -299,9 +299,12 @@ The build writes minified files under `Assets/bundles` and rebuilds
 `word-engine.js` and its license notice. CI checks the committed outputs.
 
 Run `npm test` in the same directory for JavaScript checks,
-including ribbon interactions, browser presence, save and recovery. On a machine
-with limited memory, run the same tests one file at a time with
-`node --test --test-concurrency=1`.
+including ribbon interactions, browser presence, save and recovery. The runner
+limits execution to two test files at once and each V8 old generation to
+640 MiB. On smaller machines, use `npm test -- --test-concurrency=1`.
+Keep large JSDOM suites split by feature so each worker can exit and release its
+windows. Use the node identity helpers in `test-assets.mjs` to avoid printing a
+DOM tree on assertion failure.
 
 For manual checks with the same disposable setup, run
 `dotnet run --project tests/CellBridge.Editor.BrowserTests -- --serve`.

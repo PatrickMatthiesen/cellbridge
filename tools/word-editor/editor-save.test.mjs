@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { readAsset } from './test-assets.mjs';
+import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const id = '19e24826-d120-4747-9e4b-c67676760c17';
 const origin = 'https://cellbridge.test';
@@ -42,7 +42,7 @@ async function openEditor(t, name, data, post, { fakeTimers = false } = {}) {
         .replaceAll('{{apiUrl}}', '/api/editor')
         .replaceAll('{{libraryUrl}}', '/library');
     const { window } = new JSDOM(markup, { url: origin + '/edit/' + id, runScripts: 'outside-only' });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     const { document } = window;
     window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
     window.HTMLDialogElement.prototype.close = function () {
@@ -142,7 +142,7 @@ test('Session protects unsent drafts independently of the save lifecycle', async
     const { window } = new JSDOM('<header class="masthead"><a class="library-link" href="/library">Back</a></header>', {
         url: origin + '/edit/' + id, runScripts: 'outside-only',
     });
-    t.after(() => window.close());
+    closeAfterTest(t, window);
     t.mock.timers.enable({ apis: ['setTimeout'] });
     Object.assign(window, { setTimeout, clearTimeout });
     const visited = [];
@@ -193,7 +193,7 @@ test('Session protects unsent drafts independently of the save lifecycle', async
     assert.equal(unloadBlocked(), true);
     session.setDraftDirty(false);
     assert.equal(unloadBlocked(), false);
-    assert.equal(window.document.querySelector('.editor-file-status'), null);
+    assertNoNode(window.document.querySelector('.editor-file-status'));
     window.document.querySelector('.library-link').click();
     await setImmediate();
     assert.deepEqual(visited, ['library']);
@@ -468,8 +468,8 @@ for (const [name, data] of [['Word', word], ['Slides', slides]]) {
         const focus = document.activeElement;
         editor.saveShortcut();
         assert.equal(warning.hasAttribute('data-save-attempt'), true);
-        assert.equal(document.activeElement, focus);
-        assert.equal(document.querySelector('dialog[open]'), null);
+        assertSameNode(document.activeElement, focus);
+        assertNoNode(document.querySelector('dialog[open]'));
         await editor.advance(1500);
         assert.equal(warning.hasAttribute('data-save-attempt'), false);
         assert.equal(status.textContent, 'Save blocked');

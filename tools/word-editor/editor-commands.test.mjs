@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
+import { assertNoNode, assertSameNode, assertSameNodes } from './test-assets.mjs';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const [iconsScript, toolbarScript, commandsScript] = await Promise.all(['editor-icons.js', 'editor-toolbar.js', 'editor-commands.js']
@@ -58,7 +59,7 @@ test('the shortcut scheme swaps link and search keys without taking Print or Alt
     for (const [letter, modifiers] of [['œ', { altKey: true, code: 'KeyQ' }], ['/', { altKey: true, shiftKey: true }],
         ['÷', { altKey: true, code: 'Slash' }], ['P', { ...meta, shiftKey: true }]]) {
         assert.ok(key(document.body, letter, modifiers).defaultPrevented);
-        assert.equal(document.activeElement, input);
+        assertSameNode(document.activeElement, input);
         key(input, 'Escape');
     }
     trigger.click();
@@ -71,10 +72,10 @@ test('the shortcut scheme swaps link and search keys without taking Print or Alt
     assert.ok(link.isLinkShortcut(key(document.body, 'K', { ...meta, shiftKey: true })));
     assert.ok(panel.hidden);
     assert.ok(key(document.body, 'k', meta).defaultPrevented);
-    assert.equal(document.activeElement, input);
+    assertSameNode(document.activeElement, input);
     const sheets = await setup(t, 'Workbook', { scheme: window.localStorage.getItem('cellbridge.shortcuts') });
     assert.ok(sheets.key(sheets.document.body, 'k', { ctrlKey: true }).defaultPrevented);
-    assert.equal(sheets.document.activeElement, sheets.input);
+    assertSameNode(sheets.document.activeElement, sheets.input);
     assert.equal(sheets.panel.querySelector('[data-scheme=modern]').getAttribute('aria-pressed'), 'true');
 });
 
@@ -95,7 +96,7 @@ test('the palette groups live destinations and unavailable tools, and remembers 
     assert.match(group('Navigate').textContent, /Slide example/);
     const rows = query('Example');
     assert.equal(rows.length, 3);
-    assert.equal(rows.at(-1).parentElement, group('Unavailable'));
+    assertSameNode(rows.at(-1).parentElement, group('Unavailable'));
     assert.match(rows.at(-1).textContent, /Select a shape/);
     rows.at(-1).click();
     assert.deepEqual(activated, []);
@@ -146,7 +147,7 @@ test('Word finds Bold and Heading 2, using the original control with the documen
         activations.push([document.activeElement, selection.toString()]);
     });
     assert.ok(key(editor, 'q', { altKey: true }).defaultPrevented);
-    assert.equal(document.activeElement, input);
+    assertSameNode(document.activeElement, input);
     const [option] = query('bold');
     assert.equal(option.querySelector('.editor-command-description').textContent, 'BoldFont');
     assert.deepEqual([...option.querySelectorAll('kbd')].map(key => key.textContent), ['Ctrl', 'B']);
@@ -253,7 +254,7 @@ test('discovers pinned history and masthead actions once and renders labels as t
     assert.ok(others.every(item => !item.textContent.startsWith('UndoHistory')));
     const [saveResult] = query(label);
     assert.match(saveResult.textContent, /<img src=x onerror=alert\(1\)>/);
-    assert.equal(saveResult.querySelector('img'), null);
+    assertNoNode(saveResult.querySelector('img'));
 });
 
 test('Workbook Escape returns to the formula draft and leaves its keyboard handling alone', async t => {
@@ -289,7 +290,7 @@ test('Workbook Escape returns to the formula draft and leaves its keyboard handl
     query('italic');
     assert.ok(key(input, 'Escape').defaultPrevented);
     assert.equal(escaped, false);
-    assert.equal(document.activeElement, draft);
+    assertSameNode(document.activeElement, draft);
     assert.equal(draft.value, '=SUM(A1:');
     assert.deepEqual([draft.selectionStart, draft.selectionEnd, draft.selectionDirection], [5, 7, 'backward']);
     assert.equal(committed, false);
@@ -328,7 +329,7 @@ test('Slides isolates arrow keys, hands focus to a menu, and stays closed during
     trigger.click();
     canvas.dispatchEvent(new window.Event('pointerdown', { bubbles: true }));
     assert.equal(panel.hidden, true);
-    assert.equal(document.activeElement, canvas);
+    assertSameNode(document.activeElement, canvas);
     const dialog = document.getElementById('shape-dialog');
     dialog.open = true;
     assert.equal(key(canvas, 'q', { altKey: true }).defaultPrevented, false);
@@ -387,12 +388,12 @@ test('Workbook finds File and hidden formula commands once and anchors to the Fo
     functions[0].click();
     assert.equal(document.querySelector('[role=tab][aria-selected=true]').textContent, 'Formulas');
     const placement = document.querySelector('[data-command-ref=formula-functions]');
-    assert.equal(document.activeElement, placement);
-    assert.deepEqual(calls, [placement]);
+    assertSameNode(document.activeElement, placement);
+    assertSameNodes(calls, [placement]);
     trigger.click();
     const printing = query('print worksheet');
     assert.equal(printing.length, 1);
     printing[0].click();
     assert.ok(print.closest('.editor-file-menu').hidden);
-    assert.deepEqual(calls, [placement, print]);
+    assertSameNodes(calls, [placement, print]);
 });
