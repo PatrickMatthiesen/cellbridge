@@ -578,6 +578,18 @@ test('vertical scrolling retains rows, pending formatting, and merged anchors wi
     assert.equal(editor.element('cell-A1').classList.contains('active'), true);
 });
 
+test('the name box computes range details once and preserves mixed precision within a shared format', async t => {
+    const editor = await openWorkbook(t, view(1, [sheet('Sheet1', [
+        cell('A1', '1', { rawType: 'number' }), cell('B1', '0.5', { rawType: 'number' }),
+    ])]));
+    const writes = t.mock.method(editor.element('bold'), 'setAttribute');
+    editor.select('b1:a1');
+    assert.equal(editor.element('address').value, 'A1:B1');
+    assert.match(editor.element('decrease-decimal').title, /Mixed decimal places/);
+    assert.equal(editor.element('summary').textContent, 'Count: 2 · Sum: 1.5 · Average: 0.75');
+    assert.equal(writes.mock.callCount(), 1);
+});
+
 test('drag updates selection immediately and computes range details once on mouseup outside the grid', async t => {
     const editor = await openWorkbook(t, view(1, [sheet('Sheet1', [
         cell('A1', '1', { format: { bold: true } }), cell('B1', '2'), cell('C2', '3'),

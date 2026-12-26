@@ -2,6 +2,13 @@ import { verticalTags } from './document/format.js';
 
 export const objectMenuId = 'word-object-menu';
 export const byId = id => document.getElementById(id);
+
+// Selection updates run on every keystroke. Avoid waking ribbon observers for unchanged controls.
+export function setControlAttribute(control, name, value) {
+    const text = String(value);
+    if (control.getAttribute(name) !== text) control.setAttribute(name, text);
+}
+
 export const controls = {
     name: byId('document-name'), status: byId('save-status'), save: byId('save'), tools: byId('tools'),
     undo: byId('undo'), redo: byId('redo'), style: byId('word-style-expand'),

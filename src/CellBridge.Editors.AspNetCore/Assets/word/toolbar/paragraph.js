@@ -1,5 +1,5 @@
 import { drafts, editing, writeBlocked } from '../access.js';
-import { byId, controls, linkDialog, paragraphDialog } from '../controls.js';
+import { byId, controls, linkDialog, paragraphDialog, setControlAttribute } from '../controls.js';
 import { editableSelection, editParagraphLayout, mixedValue } from '../document/commands.js';
 import {
     directParagraphSettings, maxTwips, minTwips, paragraphMeasures, pointSpacingRules, sameSpacing, settingLocks,
@@ -38,12 +38,12 @@ function setRibbonField(input, name, blocks) {
     const mixed = blocks.some(({ block: { attrs } }) =>
         (attrs.settings?.[name] ?? null) !== direct || direct == null && inherited(attrs) !== fromStyle);
     input.value = mixed || direct == null ? '' : direct / 20;
-    input.placeholder = mixed ? 'Mixed' : Number.isFinite(fromStyle) ? String(fromStyle) : 'Style';
+    setControlAttribute(input, 'placeholder', mixed ? 'Mixed' : Number.isFinite(fromStyle) ? fromStyle : 'Style');
     const locked = blocks.some(({ block }) => block.attrs.settingLocks & settingLocks[name]);
     input.disabled = ribbonSettings.disabled || locked;
-    input.title = locked ? 'Imported setting' : mixed ? 'Mixed values. Enter a value to apply it to the selection.'
+    setControlAttribute(input, 'title', locked ? 'Imported setting' : mixed ? 'Mixed values. Enter a value to apply it to the selection.'
         : direct == null ? Number.isFinite(fromStyle) ? fromStyle + ' pt from style' : 'Use style'
-            : 'Clear to use the paragraph style';
+            : 'Clear to use the paragraph style');
 }
 
 export function updateParagraphFields(blocks, enabled) {

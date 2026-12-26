@@ -754,7 +754,14 @@ test('a highlight chosen at the caret is saved only when new text uses it', asyn
     byId('highlight-dark-yellow').click();
     assert.equal(status(), 'saved');
     assert.equal(byId('text-highlight').dataset.value, 'darkYellow');
+    let optionChanges = 0;
+    const observer = new fixture.window.MutationObserver(records => { optionChanges += records.length; });
+    for (const id of ['highlight-options', 'spacing-options']) {
+        observer.observe(byId(id), { subtree: true, attributeFilter: ['aria-selected', 'aria-disabled'] });
+    }
     await typeText(fixture, first, 2, '!');
+    observer.disconnect();
+    assert.equal(optionChanges, 0, 'typing with the same format leaves the picker options alone');
     await saveShortcut(fixture);
     assert.deepEqual(saves[0].body.paragraphs[0], paragraph(0, [
         run('Fi', 0), run('!', 0, { highlight: 'darkYellow' }), run('rst', 0),

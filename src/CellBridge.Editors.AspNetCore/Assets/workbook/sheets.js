@@ -1,5 +1,5 @@
 import { canManageSheet, isContextMenuKey, selectionTarget, sheetNavigationReason } from './actions.js';
-import { gridRange, parseAddress } from './addresses.js';
+import { gridRange, parseAddress, rangeLabel } from './addresses.js';
 import { selectChart } from './charts.js';
 import { updateControls, updateSheetActions, updateValueBar } from './controls.js';
 import { setNotice } from './draft.js';
@@ -12,7 +12,7 @@ import {
 import { readOnlySheet } from './entries.js';
 import { indexMatches } from './find-index.js';
 import { finishEdit, formulaOperand, isFormulaSheetControl, updateFormulaHelp } from './formulas.js';
-import { anchorAt, hasVisibleSelection, positionVisible, reconcileSelection } from './geometry.js';
+import { anchorAt, bounds, hasVisibleSelection, positionVisible, reconcileSelection } from './geometry.js';
 import { closeWorksheetContextMenu, sizeSheet } from './grid-view.js';
 import { resolveNamedRange } from './names.js';
 import { conditionalStats } from './paint.js';
@@ -365,7 +365,9 @@ export function bindSheets(handlers) {
         if (event.relatedTarget?.closest('.editor-command-panel, .editor-command-trigger')) return;
         nameBox.removeAttribute('aria-invalid');
         if (submission.notice === invalidRange) setNotice();
-        updateValueBar();
+        // Selection changes already updated the toolbar and summary. Only the
+        // name box kept the typed text while it had focus.
+        if (model.sheet) nameBox.value = rangeLabel(bounds());
     });
     nameBox.addEventListener('keydown', event => {
         if (!event.isComposing && event.altKey && event.key === 'ArrowDown') {

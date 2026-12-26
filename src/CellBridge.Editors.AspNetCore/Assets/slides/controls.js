@@ -98,22 +98,27 @@ export function createControls({ chartEditor, dialogs, finder, objectClipboard, 
         slideActions.disabled = !enabled || !count;
         duplicateSlideButton.disabled = !slideActionAvailable('slideDuplicate');
         const movable = slideManagementEnabled && count > 1;
+        const moveTitle = movable ? 'Drag or press Shift and an arrow key to move.' : null;
+        const commands = (newSlideButton.disabled ? '' : ' Control+m Meta+m Control+d Meta+d') +
+            (movable ? ' Shift+ArrowUp Shift+ArrowDown Shift+ArrowLeft Shift+ArrowRight' : '');
+        const shortcuts = 'ContextMenu Shift+F10' + commands;
+        const sectionShortcuts = 'ContextMenu Shift+F10 F2' + commands;
         for (const [button, { slide }] of thumbnails) {
-            button.draggable = movable;
-            const shortcuts = ['ContextMenu', 'Shift+F10'];
+            if (button.draggable !== movable) button.draggable = movable;
+            if (button.getAttribute('title') !== moveTitle) {
+                if (movable) button.title = moveTitle;
+                else button.removeAttribute('title');
+            }
             const section = button.lastElementChild;
+            let keys = shortcuts;
             if (section.classList.contains('thumbnail-section')) {
                 const editable = canRenameSection(slide);
                 section.toggleAttribute('data-editable', editable);
-                section.title = section.textContent + (editable ? ' · Double-click or press F2 to rename' : '');
-                if (editable) shortcuts.push('F2');
+                const title = section.textContent + (editable ? ' · Double-click or press F2 to rename' : '');
+                if (section.title !== title) section.title = title;
+                if (editable) keys = sectionShortcuts;
             }
-            if (!newSlideButton.disabled) shortcuts.push('Control+m', 'Meta+m', 'Control+d', 'Meta+d');
-            if (movable) {
-                button.title = 'Drag or press Shift and an arrow key to move.';
-                shortcuts.push('Shift+ArrowUp', 'Shift+ArrowDown', 'Shift+ArrowLeft', 'Shift+ArrowRight');
-            } else button.removeAttribute('title');
-            button.setAttribute('aria-keyshortcuts', shortcuts.join(' '));
+            if (button.getAttribute('aria-keyshortcuts') !== keys) button.setAttribute('aria-keyshortcuts', keys);
         }
         byId('theme-colors').disabled = !enabled || !count || !model.deck?.themePalettes?.length;
         byId('theme-colors').title = enabled && count && !model.deck.themePalettes?.length

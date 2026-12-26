@@ -57,8 +57,7 @@ export function updateValueBar() {
     updateCalculationStatus();
     if (!model.sheet) return;
     const range = bounds();
-    const { top, bottom, left, right } = range;
-    const first = address({ row: top, column: left });
+    const { bottom, right } = range;
     const last = address({ row: bottom, column: right });
     const browsing = inputState.edit && inputState.edit.sheet !== model.sheet.name;
     const cellAddress = browsing ? inputState.edit.address : address(cursor.active);
@@ -71,7 +70,7 @@ export function updateValueBar() {
     fillHandle.classList.toggle('beside-filter', Boolean(hasFilterArrow(bottom, right)));
     fillHandle.classList.toggle('below-note', model.sheet.notes.has(last) && heightOf(bottom) < 28);
     const validation = readOnly ? undefined : validationAt(worksheet, cellAddress);
-    if (document.activeElement !== nameBox) nameBox.value = first === last ? first : first + ':' + last;
+    if (document.activeElement !== nameBox) nameBox.value = rangeLabel(range);
     if (inputState.edit?.input !== valueBar) valueBar.value = inputState.edit?.input.value ?? entry.value;
     valueBar.setAttribute('aria-label', header ? 'Table header for ' + cellAddress
         : browsing ? 'Formula for ' + inputState.edit.sheet + '!' + cellAddress

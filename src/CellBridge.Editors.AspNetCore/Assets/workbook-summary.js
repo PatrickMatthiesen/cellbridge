@@ -18,7 +18,8 @@ export function workbookSummary(values) {
             sum *= 10n ** BigInt(places - scale);
             scale = places;
         }
-        sum += BigInt(value.replace(".", "")) * 10n ** BigInt(scale - places);
+        const units = BigInt(point === -1 ? value : value.replace(".", ""));
+        sum += places === scale ? units : units * 10n ** BigInt(scale - places);
         numericCount++;
     }
 

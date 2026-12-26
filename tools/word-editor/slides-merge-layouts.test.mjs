@@ -774,7 +774,11 @@ test('Slides updates thumbnail names when a saved or refreshed revision clears s
     const rail = editor.byId('thumbnails');
     const [first, second] = rail.children;
 
+    const observer = new rail.ownerDocument.defaultView.MutationObserver(() => {});
+    observer.observe(second, { subtree: true, attributeFilter: ['aria-keyshortcuts', 'draggable', 'title'] });
     editor.edit(0, localFirst[1]);
+    assert.equal(observer.takeRecords().length, 0, 'Typing should leave other thumbnail controls untouched');
+    observer.disconnect();
     editor.save();
     await setImmediate();
 
