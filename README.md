@@ -155,6 +155,10 @@ cursor or selection.
 People on a different saved version stay listed without a jump target.
 Position updates contain no draft text. Desktop Office users do not
 appear in the list. Collaborators must connect to the same host process.
+Each host tracks live cursors for up to 32 tabs per file, eight per person
+in that file and 2,048 across all files. Additional tabs can still open
+the editor and check for saved changes. They join live presence as space
+becomes available. Concurrent writes still need a matching document version.
 Hidden tabs stop checking and try to leave. An entry
 expires after 20 seconds without a check-in, or sooner if sign-in expires.
 Checks resume when the tab is visible and back online. A host restart or
@@ -176,8 +180,10 @@ the reopened file before reapplying edits.
 
 * **Word.** Create a `.docx`, type a heading and choose **Heading 1**.
   Scroll the style previews or choose **Expand paragraph styles** to see
-  the full gallery. Use **Edit style** to change a supported paragraph
-  style throughout the document. For a custom heading style, set
+  the full gallery. The built-in choices stay available after the first
+  save. Select a preview to apply it. Choose the pencil beside a supported
+  style or focus it and press F2 to change that style throughout the document.
+  For a custom heading style, set
   **Outline level** to include it in the outline and table of contents.
   Choose **Body text** to exclude it. Use
   **Text highlight color** on selected text or set it
