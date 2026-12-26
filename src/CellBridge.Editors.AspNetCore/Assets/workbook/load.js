@@ -8,7 +8,7 @@ import {
     alignments, colorTools, element, filterDialog, findBar, fontInputs, grid, nameBox, numberFormat,
     placeholder, retry, sheetNameForm, structureOpen, tabs, toolbar
 } from './elements.js';
-import { readOnlyCell } from './entries.js';
+import { hasFormulaOutput, readOnlyCell } from './entries.js';
 import { refreshFilter } from './filter-view.js';
 import { indexMatches } from './find-index.js';
 import { worksheetContextAnchor } from './grid-view.js';
@@ -24,31 +24,44 @@ import { showStructureMessage } from './structure-draft.js';
 
 const { documentId, apiUrl } = document.body.dataset;
 
-function canReuseViewport(data, worksheet) {
+function canReuseViewport(data, worksheet, nameSave) {
     if (!worksheet || worksheet.name !== model.sheet?.name || !renderedWindow ||
         data.canEdit !== model.workbook.canEdit || data.canWrite !== model.workbook.canWrite ||
         data.sheets.length !== model.workbook.sheets.length ||
         data.sheets.some((sheet, index) => sheet.name !== model.workbook.sheets[index].name) ||
-        gesture.dragging || gesture.fillDrag || worksheetContextAnchor || worksheetDialogOpen()) return false;
+        gesture.dragging || gesture.fillDrag || gesture.axisResize || worksheetContextAnchor ||
+        (!nameSave && worksheetDialogOpen())) return false;
     const previous = model.sheet;
-    const { appearances: oldStyles, ...oldLayout } = previous.layout ?? {};
-    const { appearances: newStyles, ...newLayout } = worksheet.layout ?? {};
+    const { appearances: oldStyles, namedRanges: oldNames, localNamedRanges: oldLocalNames,
+        ...oldLayout } = previous.layout ?? {};
+    const { appearances: newStyles, namedRanges: newNames, localNamedRanges: newLocalNames,
+        ...newLayout } = worksheet.layout ?? {};
     if (previous.readOnly !== worksheet.readOnly || previous.date1904 !== worksheet.date1904 ||
+        (!nameSave && (JSON.stringify(oldNames) !== JSON.stringify(newNames) ||
+            JSON.stringify(oldLocalNames) !== JSON.stringify(newLocalNames))) ||
         JSON.stringify(oldLayout) !== JSON.stringify(newLayout) ||
         JSON.stringify(previous.readOnlyRows) !== JSON.stringify(worksheet.readOnlyRows) ||
         JSON.stringify([...previous.links]) !== JSON.stringify([...worksheet.links]) ||
         JSON.stringify([...previous.notes]) !== JSON.stringify([...worksheet.notes]) ||
         JSON.stringify([...previous.internalLinks]) !== JSON.stringify([...worksheet.internalLinks])) return false;
 
-    // A save can add or renumber styles even when only bold, fill, or a number format changed.
-    // Compare the properties painted by applyBorders once per style. updateCellContent
-    // refreshes numberCode and the editable formatting separately.
+    // Input navigation includes offscreen cells and depends on their presence and editability.
+    if (nameSave && worksheet.validations.length) {
+        if (previous.cells.size !== worksheet.cells.size) return false;
+        for (const [key, cell] of previous.cells) {
+            const next = worksheet.cells.get(key);
+            if (!next || cell.readOnly !== next.readOnly || hasFormulaOutput(cell) !== hasFormulaOutput(next)) return false;
+        }
+    }
+
+    // Name edits can reuse cells with unchanged appearances. A cell save can
+    // also change formatting that updateCellContent knows how to repaint.
     const signatures = new Map();
     function signature(style) {
         if (!style) return '';
         if (!signatures.has(style)) {
             const { top, right, bottom, left, indent } = style;
-            signatures.set(style, JSON.stringify([top, right, bottom, left, indent]));
+            signatures.set(style, JSON.stringify(nameSave ? style : [top, right, bottom, left, indent]));
         }
         return signatures.get(style);
     }
@@ -83,14 +96,14 @@ function refreshSavedCells() {
     renderCharts();
 }
 
-export function showWorkbook(data, ownCellSave = false, view) {
+export function showWorkbook(data, { ownCellSave = false, nameSave = false, view } = {}) {
     const name = view?.sheet ?? model.sheet?.name;
     const worksheet = data.sheets.find(worksheet => worksheet.name === name) ?? data.sheets[0];
-    if (!ownCellSave || worksheet?.name !== model.sheet?.name) {
+    const reuse = (ownCellSave || nameSave) && canReuseViewport(data, worksheet, nameSave);
+    if ((!ownCellSave && !(nameSave && reuse)) || worksheet?.name !== model.sheet?.name) {
         cursor.filterView = undefined;
         if (filterDialog.open) filterDialog.close();
     }
-    const reuse = ownCellSave && canReuseViewport(data, worksheet);
     if (reuse) {
         worksheet.merges = model.sheet.merges;
         worksheet.validations = model.sheet.validations;
@@ -111,8 +124,8 @@ export function showWorkbook(data, ownCellSave = false, view) {
         heading.title = data.name;
         document.title = data.name + ' · CellBridge';
     }
-    if (reuse) refreshSavedCells();
-    else refreshSheet();
+    if (reuse && !nameSave) refreshSavedCells();
+    else refreshSheet(reuse ? refreshSavedCells : undefined);
     refreshFilter();
 }
 

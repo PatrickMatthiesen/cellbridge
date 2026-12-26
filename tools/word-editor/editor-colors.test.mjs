@@ -170,6 +170,22 @@ test('custom hex validates, normalizes shorthand and shares deduplicated recent 
     assert.equal(fill.value, '#123456');
 });
 
+test('Slides keeps the current background and imported colors alongside a full row of recent choices', async t => {
+    const { window, document } = await setup(t, 'Slides');
+    const panel = document.createElement('div');
+    const render = (current, documentColors) => window.CellBridgeColors.render(panel, current, () => {}, 'paint', { documentColors });
+    render('');
+    const choices = [...panel.querySelectorAll('[aria-label="Standard colors"] button')];
+    for (const choice of choices) choice.click();
+    const imported = Array.from({ length: 10 }, (_, i) => '#12345' + i);
+    const current = imported.at(-1);
+    render(current, imported);
+    const recent = [...panel.querySelectorAll('[aria-label="Recent colors"] button')].map(button => button.dataset.color);
+    assert.deepEqual(recent.slice(0, 8), choices.reverse().map(button => button.dataset.color));
+    assert.ok(recent.includes(current) && recent.includes(imported[0]));
+    assert.equal(new Set(recent).size, recent.length);
+});
+
 test('a pointer choice restores Word editor focus and can apply the fallback color to a mixed selection', async t => {
     const { document, find, fire } = await setup(t, 'Word');
     const editor = document.createElement('div');

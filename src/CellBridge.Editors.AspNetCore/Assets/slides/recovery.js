@@ -192,6 +192,17 @@ export function recoveryCommand(edit, slide) {
             details.push(key + ': ' + value);
             original.push(key + ': ' + (initial[key] || 'custom'));
         }
+    } else if (edit.kind === 'lineEndpoint') {
+        const { end, x, y } = edit.lineEndpoint;
+        details.push(`Proposed ${end}: ${positionText(x, y)}`);
+    } else if (edit.kind === 'insertShape' && edit.type?.startsWith('line') && edit.x != null) {
+        const { type, x, y, width, height, lineFlip } = edit;
+        const flipX = lineFlip === 'horizontal' || lineFlip === 'both';
+        const flipY = lineFlip === 'vertical' || lineFlip === 'both';
+        details.push('type: ' + type, 'Origin: ' + positionText(x, y),
+            'Proposed start: ' + positionText(x + (flipX ? width : 0), y + (flipY ? height : 0)),
+            'Proposed end: ' + positionText(x + (flipX ? 0 : width), y + (flipY ? 0 : height)));
+        if (lineFlip) details.push('lineFlip: ' + lineFlip);
     } else if (edit.kind === 'moveObjects') {
         for (const { shape: id, x, y } of edit.positions) {
             const index = slide?.shapes.findIndex(shape => shape.id === id) ?? -1;

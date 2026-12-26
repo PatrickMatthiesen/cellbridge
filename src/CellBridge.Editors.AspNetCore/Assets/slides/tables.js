@@ -1,4 +1,4 @@
-import { cellAt, cellInRange, cellsInRange, mayEditTableLayout, rangeForCells, tableEdit } from './cell-range.js';
+import { cellAt, cellInRange, cellsInRange, mayEditTableLayout, rangeForCells, selectedCellElement, tableEdit } from './cell-range.js';
 import { byId, objects, tableEditCell, tableHeight, tableTools, tableToolsButton, tableWidth } from './dom.js';
 import { updateFormatControls } from './formatting.js';
 import { mayAuthor } from './guards.js';
@@ -174,6 +174,8 @@ export function createTables({ objectClipboard, runEdit, tableResize }) {
             if (input.disabled || !mayEditTableLayout()) return;
             const range = rangeForCells();
             if (cellsInRange(selection.shape.table, range).some(({ cell }) => cell.fillReadOnly)) return;
+            // Return keyboard ribbon users to the range before the revision replaces its cells.
+            if (!tableTools.contains(input) && input === document.activeElement) selectedCellElement()?.focus({ preventScroll: true });
             void runEdit(tableEdit('tableFill', { ...range, color: input.value.toUpperCase() }));
         });
     }

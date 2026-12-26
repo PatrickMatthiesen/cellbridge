@@ -2,6 +2,8 @@ import { address, gridRange, parseAddress } from './addresses.js';
 import { mergeAt } from './entries.js';
 import { model } from './state.js';
 
+export const nameCommands = new Set(['defineName', 'editName', 'removeName']);
+
 export function namedRangeKey(name, localSheet) {
     return (localSheet ? localSheet + '!' + name : name).toUpperCase();
 }

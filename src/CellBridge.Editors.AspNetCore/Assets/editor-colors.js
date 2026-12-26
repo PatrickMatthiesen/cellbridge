@@ -113,10 +113,15 @@
         }
         group('Theme colors', theme);
         group('Standard colors', standard);
-        // Document suggestions fill unused slots without displacing user picks
-        // or leaking into other palettes when the document changes.
-        const colors = [...new Set([...recent, ...documentColors])].slice(0, columns);
-        if (colors.length) group('Recent colors', colors.map(color => ['Recent', color]));
+        // Leave a second row for the current background and other document
+        // colors. Only explicit picks carry over into other palettes.
+        const colors = new Set(recent);
+        if (documentColors.includes(current)) colors.add(current);
+        for (const color of documentColors) {
+            if (colors.size === columns * 2) break;
+            colors.add(color);
+        }
+        if (colors.size) group('Recent colors', Array.from(colors, color => ['Recent', color]));
 
         const custom = document.createElement('div');
         custom.className = 'editor-color-custom';
@@ -219,7 +224,8 @@
         const observer = new MutationObserver(() => {
             if (!available(input)) close();
         });
-        const origin = input.closest('.color-picker') && document.activeElement.closest('.ProseMirror, #canvas textarea, #grid');
+        const origin = input.closest('.color-picker') &&
+            document.activeElement.closest('.ProseMirror, #canvas textarea, #canvas td[data-row], #grid');
         const mixed = !input.hasAttribute('data-color-remembered') &&
             input.closest('.color-picker[data-mixed], .color-tool[data-state]:not([data-state="color"])');
         const controls = render(palette, mixed ? '' : input.value, choose, 'editor-color', { reset: resetButton(input) });

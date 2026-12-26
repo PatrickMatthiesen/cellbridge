@@ -52,15 +52,20 @@ export function lineEndpointChange(shape, end, dx, dy, deck) {
     const y = Math.max(0, Math.min(deck.height, movingY + dy));
     if (x === movingX && y === movingY) return { preview: shape };
 
-    // Pull the directed start-to-end vector back into the original shape axes.
-    // Its signs determine reflections. Its magnitudes are the new extents.
+    // Locked lines can scale along their existing axis without changing the reflections.
     const direction = moveStart ? -1 : 1;
+    const alongAxis = drawing.canResizeLineAlongAxis === true;
+    const scale = alongAxis ? direction * ((x - anchorX) * vx + (y - anchorY) * vy) / (vx * vx + vy * vy) : 1;
+    if (scale <= 0) return;
+    // For free endpoints, the signs of the local vector determine the reflections.
     const determinant = a * d - b * c;
-    const localX = direction * (d * (x - anchorX) - c * (y - anchorY)) / determinant;
-    const localY = direction * (a * (y - anchorY) - b * (x - anchorX)) / determinant;
+    const localX = alongAxis ? width * scale : direction * (d * (x - anchorX) - c * (y - anchorY)) / determinant;
+    const localY = alongAxis ? height * scale : direction * (a * (y - anchorY) - b * (x - anchorX)) / determinant;
     if (!Number.isFinite(localX + localY) || !validLineSize(Math.abs(localX), Math.abs(localY))) return;
     const w = Math.round(Math.abs(localX) * emuPerPoint) / emuPerPoint;
     const h = Math.round(Math.abs(localY) * emuPerPoint) / emuPerPoint;
+    if (alongAxis && (w === width && h === height || width > 0 && w === 0 || height > 0 && h === 0))
+        return { preview: shape };
     const fx = w && localX < 0 ? -1 : 1, fy = h && localY < 0 ? -1 : 1;
     const nextDrawing = { ...drawing, flipHorizontal: sx * fx < 0, flipVertical: sy * fy < 0 };
     const preview = { ...shape, width: w, height: h, drawing: nextDrawing };
@@ -74,7 +79,9 @@ export function lineEndpointChange(shape, end, dx, dy, deck) {
         preview.x = nextStartX + (nextVx - w) / 2;
         preview.y = nextStartY + (nextVy - h) / 2;
     }
-    return { preview, edit: { kind: 'lineEndpoint', shape: shape.id, lineEndpoint: { end, x, y } } };
+    const edit = alongAxis ? transformEdit(shape, { x: preview.x, y: preview.y, width: w, height: h }, .5 / emuPerPoint) :
+        { kind: 'lineEndpoint', shape: shape.id, lineEndpoint: { end, x, y } };
+    return { preview, edit };
 }
 
 export function alignmentAnchors(shape) {

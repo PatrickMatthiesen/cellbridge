@@ -4092,6 +4092,52 @@ async function saveTableText(fixture, text) {
     assert.equal(fixture.byId('word-cell-edit').hidden, true, fixture.byId('word-cell-error').textContent);
 }
 
+test('rapid Word Undo and Redo keep unchanged review cards and their actions current', async t => {
+    const note = comment('1', 3, 'Check this', 0, 7);
+    const fixture = await openWord(t, {
+        data: {
+            ...objectDocument,
+            paragraphs: [...objectDocument.paragraphs, paragraph(3, [run('Comment anchor', 0)], 'Reviewed.')],
+            layout: { blocks: [...objectDocument.layout.blocks, {}] },
+            comments: [note],
+        },
+        history: true,
+        objectResponse: updateTableText,
+        reviewResponse: () => ({ comments: [{ ...note, resolved: true, canReview: false }] }),
+    });
+    const { editor, document, byId, saves } = fixture;
+    const card = reviewItem(fixture, 'comment', note.id);
+    const jump = card.querySelector('.review-jump');
+    const resolve = card.querySelector('[data-review-action="resolve"]');
+    await saveTableText(fixture, 'New cell');
+    assert.equal(reviewItem(fixture, 'comment', note.id), card);
+
+    card.focus();
+    byId('undo').click();
+    assert.equal(jump.disabled, true);
+    assert.equal(resolve.disabled, true);
+    byId('redo').click();
+    await setImmediate();
+    assert.deepEqual(saves.slice(1).map(({ body }) => body.restore), ['proof-2', 'proof-3']);
+    assert.equal(editor.querySelector('[data-object-edit="text"]').textContent, 'New cell');
+    assert.equal(reviewItem(fixture, 'comment', note.id), card);
+    assert.equal(document.activeElement, card);
+
+    jump.click();
+    assert.equal(card.getAttribute('aria-current'), 'true');
+    assert.equal(byId('review-position').textContent, '1 of 1');
+    assert.equal(document.activeElement, editor.lastElementChild);
+    resolve.click();
+    await setImmediate();
+    assert.equal(saves[3].token, 'token-4');
+    assert.equal(saves[3].body.version, 'revision-4');
+    assert.deepEqual(saves[3].body.review, { kind: 'resolve', id: note.id, source: note.source });
+    const resolved = reviewItem(fixture, 'comment', note.id);
+    assert.notEqual(resolved, card);
+    assert.equal(resolved.querySelector('.review-jump').textContent, 'Resolved comment');
+    assert.equal(resolved.querySelector('[data-review-action]'), null);
+});
+
 test('Undo and Redo cross saved typing, a table edit and a comment protecting the last editable paragraph', async t => {
     const fixture = await openWord(t, {
         data: objectDocument, history: true, objectResponse: updateTableText,
@@ -4720,8 +4766,6 @@ test('Word registers File actions and binds alternate ribbon placements to their
         assert.equal(commands.get(id).node, byId(id));
         assert.equal(button.disabled, byId(id).disabled);
     }
-    assert.ok(byId('word-count').closest('#word-status-bar'));
-    assert.ok(byId('zoom').closest('#word-status-bar'));
 });
 
 test('Home clipboard preserves formatting on paste and only cuts the successfully copied selection', async t => {

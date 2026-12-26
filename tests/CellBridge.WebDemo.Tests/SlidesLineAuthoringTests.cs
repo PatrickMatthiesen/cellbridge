@@ -296,8 +296,15 @@ public sealed class SlidesLineAuthoringTests
     public void AspectLockAllowsAFlatLineToGetLongerOnItsOriginalAxis()
     {
         using var source = NativeLine(120, 0, lockAspect: true);
+        var before = Project(source, LineId).Drawing!;
+        Assert.False(before.CanEditLineEndpoints);
+        Assert.True(before.CanResizeLineAlongAxis);
         using var resized = Edit(source, new("transform", 0, LineId, Width: 144));
-        Assert.Equal(144, Project(resized, LineId).Width);
+        var after = Project(resized, LineId);
+        Assert.Equal(144, after.Width);
+        Assert.Equal(0, after.Height);
+        Assert.Equal(before.Rotation, after.Drawing!.Rotation);
+        Assert.Equal(before.FlipHorizontal, after.Drawing.FlipHorizontal);
         Assert.Throws<InvalidDataException>(() => Edit(source, new("transform", 0, LineId, Height: 20)));
         Assert.Throws<InvalidDataException>(() => Edit(source, new("transform", 0, LineId, Width: 0, Height: 120)));
     }
@@ -310,6 +317,7 @@ public sealed class SlidesLineAuthoringTests
         using var source = NativeLine(120, 72, flipVertical: true);
         var before = Project(source, LineId);
         Assert.True(before.Drawing!.CanEditLineEndpoints);
+        Assert.False(before.Drawing.CanResizeLineAlongAxis);
         Assert.True(before.Drawing.FlipHorizontal);
         Assert.True(before.Drawing.FlipVertical);
         var (start, tail) = LinePoints(before);
@@ -412,15 +420,17 @@ public sealed class SlidesLineAuthoringTests
     }
 
     [Theory]
-    [InlineData("noMove")]
-    [InlineData("noResize")]
-    [InlineData("noChangeAspect")]
-    [InlineData("noRot")]
-    [InlineData("noEditPoints")]
-    public void LineEndpointAuthoringHonorsNativeLocks(string name)
+    [InlineData("noMove", false)]
+    [InlineData("noResize", false)]
+    [InlineData("noChangeAspect", true)]
+    [InlineData("noRot", true)]
+    [InlineData("noEditPoints", false)]
+    public void LineEndpointAuthoringHonorsNativeLocks(string name, bool canResizeAlongAxis)
     {
         using var source = Deck(tree => tree.Append(PresetShape("line", locks: $"""<a:spLocks {name}="1"/>""")));
-        Assert.False(Project(source, LineId).Drawing!.CanEditLineEndpoints);
+        var drawing = Project(source, LineId).Drawing!;
+        Assert.False(drawing.CanEditLineEndpoints);
+        Assert.Equal(canResizeAlongAxis, drawing.CanResizeLineAlongAxis);
         Assert.Throws<InvalidDataException>(() =>
             Edit(source, new("lineEndpoint", 0, LineId, LineEndpoint: new("start", 80, 95))));
     }
@@ -446,6 +456,7 @@ public sealed class SlidesLineAuthoringTests
         Assert.False(drawing.CanEditLineStyle);
         Assert.False(drawing.CanCopyLine);
         Assert.False(drawing.CanEditLineEndpoints);
+        Assert.False(drawing.CanResizeLineAlongAxis);
         Assert.Throws<InvalidDataException>(() => Edit(source, new("lineStyle", 0, LineId, LineStyle: new(Width: 3))));
         Assert.Throws<InvalidDataException>(() => Edit(source, new("lineEndpoint", 0, LineId, LineEndpoint: new("end", 10, 10))));
         Assert.Throws<InvalidDataException>(() => Edit(source, new("shapeOutline", 0, LineId, Color: "#abcdef")));

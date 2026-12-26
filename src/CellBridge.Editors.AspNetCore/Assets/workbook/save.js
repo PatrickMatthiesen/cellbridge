@@ -231,7 +231,7 @@ export async function saveCells(automatic, attempt) {
             }
         }
         submission.automatic = automatic;
-        if (data !== model.workbook) showWorkbook(data, !reconciled && !submission.sorts.size);
+        if (data !== model.workbook) showWorkbook(data, { ownCellSave: !reconciled && !submission.sorts.size });
         session.setRecoveryNeeded(Boolean(recovery.command), structureOpen() ? structureSurface().container : undefined);
         // End the flush if the user started another draft while this revision was saving.
         if (editChanged()) return false;

@@ -18,7 +18,8 @@ internal sealed record BrowserSlideDrawing(string? Geometry, string? Fill, strin
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AltText = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanEditGradient = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanFlip = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanEditLineEndpoints = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanEditLineEndpoints = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool CanResizeLineAlongAxis = false);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 [JsonNumberHandling(JsonNumberHandling.Strict)]
@@ -66,8 +67,8 @@ internal static partial class BrowserSlides
             incomplete |= drawingIncomplete;
             if (!project || drawing is null)
                 return drawing;
-            if (drawing.Geometry == "line" && EditableLineEndpointTransform(slide, shape) is not null)
-                drawing = drawing with { CanEditLineEndpoints = true };
+            if (drawing.Geometry == "line" && ReadLineResize(slide, shape) is { } resize)
+                drawing = drawing with { CanEditLineEndpoints = !resize.AlongAxis, CanResizeLineAlongAxis = resize.AlongAxis };
             if (drawingIncomplete)
                 return drawing;
             drawing = WithAppearanceCapabilities(slide, shape, drawing);

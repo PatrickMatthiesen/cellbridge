@@ -16,7 +16,7 @@ import { anchorAt, hasVisibleSelection, positionVisible, reconcileSelection } fr
 import { closeWorksheetContextMenu, sizeSheet } from './grid-view.js';
 import { resolveNamedRange } from './names.js';
 import { conditionalStats } from './paint.js';
-import { renderGrid, renderSelection, reveal } from './render.js';
+import { renderGrid, renderSelection, reveal, updateActiveDescendant } from './render.js';
 import { cancelFillDrag, select, setExtending, showSelection } from './selection.js';
 import { formulaHelp } from './session.js';
 import { authoring, cursor, gesture, inputState, model, submission, transfer } from './state.js';
@@ -173,13 +173,12 @@ function sheetNameError(name, originalName) {
     }
 }
 
-export function refreshSheet() {
+export function refreshSheet(refreshViewport) {
     formulaHelp?.closePanel();
     functionButton.disabled = !model.sheet || !formulaHelp;
     transfer.pasteTextTarget = undefined;
     closeWorksheetContextMenu();
     cancelFillDrag();
-    conditionalStats.clear();
     gesture.dragging = false;
     gesture.pressedLink = undefined;
     setExtending(false);
@@ -199,14 +198,19 @@ export function refreshSheet() {
     const toolHelp = model.sheet && readOnlySheet(model.sheet) ? 'This sheet is view only.' : '';
     workbookToolHelp.hidden = !toolHelp;
     workbookToolHelp.textContent = toolHelp;
-    sizeSheet();
+    if (!refreshViewport) {
+        conditionalStats.clear();
+        sizeSheet();
+    }
     const previous = cursor.active;
     if (model.sheet) reconcileSelection();
-    indexMatches();
+    if (refreshViewport) refreshViewport();
+    else indexMatches();
     renderTabs();
     renderSelection(true);
-    if (cursor.active !== previous && hasVisibleSelection()) reveal(cursor.active, true);
-    else renderGrid(true);
+    if (cursor.active !== previous && hasVisibleSelection()) reveal(cursor.active, !refreshViewport);
+    else renderGrid(!refreshViewport);
+    if (refreshViewport) updateActiveDescendant();
     updateValueBar();
     updateFormulaHelp();
 }

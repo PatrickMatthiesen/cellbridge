@@ -128,10 +128,20 @@ test('the first named range requires an explicit command and saves pending cell 
 
 test('named ranges use the selected rectangle, prevent replacement and remove only the chosen exact match', async t => {
     const names = { Budget: 'B2:C4', Forecast: 'B2:C4' };
-    const initial = rangeView(1, { Forecast: 'B2:C4' });
-    const workbook = await openWorkbook(t, initial, rangeView(2, names),
-        rangeView(3, initial.sheets[0].layout.namedRanges), rangeView(4, names));
-    const { element, document, requests } = workbook;
+    const remaining = { Forecast: 'B2:C4' };
+    function view(revision, names, result) {
+        const data = rangeView(revision, names);
+        const sheet = data.sheets[0];
+        sheet.layout.autoFilter = { startRow: 1, startColumn: 1, endRow: 4, endColumn: 2 };
+        sheet.cells.push(...['Red', 'Blue', 'Red'].map((value, row) => ({
+            ...cells(value)[0], address: 'B' + (row + 2)
+        })), { address: 'A2', value: result, formula: '=IFERROR(ROWS(Budget),0)', rawType: 'formula',
+            resultType: 'number', calculated: true, readOnly: false });
+        return data;
+    }
+    const workbook = await openWorkbook(t, view(1, remaining, '0'), view(2, names, '3'),
+        view(3, remaining, '0'), view(4, names, '3'), view(5, remaining, '0'), view(6, names, '3'));
+    const { element, document, requests, grid } = workbook;
     workbook.select('C4:B2');
     searchWorkbookTools(workbook, 'named ranges');
     assert.equal(document.activeElement, element('range-name'));
@@ -148,8 +158,10 @@ test('named ranges use the selected rectangle, prevent replacement and remove on
     assert.equal(element('structure-apply').disabled, true);
     assert.match(element('structure-review').textContent, /B2:C4/);
     workbook.select('B2:C4');
+    const cell = element('cell-A1');
     workbook.submit();
     await setImmediate();
+    assert.strictEqual(element('cell-A1'), cell);
     assert.deepEqual(requests[1].body.edit, { kind: 'defineName', sheet: sheetName, range: 'B2:C4', name: 'Budget' });
     workbook.select('B3');
     element('named-ranges').click();
@@ -161,9 +173,26 @@ test('named ranges use the selected rectangle, prevent replacement and remove on
     document.querySelector('[data-remove-name="Budget"]').click();
     await setImmediate();
     assert.deepEqual(requests[2].body.edit, { kind: 'removeName', sheet: sheetName, range: 'B2:C4', name: 'Budget' });
+    element('cell-B1').querySelector('.filter-arrow').click();
+    workbook.input(element('filter-search'), 'Red');
+    element('filter-apply').click();
+    workbook.select('B4');
+    const filteredCell = element('cell-A1');
+    const formula = element('cell-A2');
+    assert.equal(formula.textContent, '0');
+    Object.assign(grid, { scrollLeft: 20, scrollTop: 24 });
+    element('undo').click();
+    element('redo').click();
     element('undo').click();
     await setImmediate();
     assert.deepEqual(requests[3].body, { version: 'v3', history: 'h3', restore: 'h3' });
+    assert.deepEqual(requests[5].body, { version: 'v5', history: 'h5', restore: 'h5' });
+    assert.strictEqual(element('cell-A1'), filteredCell);
+    assert.strictEqual(element('cell-A2'), formula);
+    assert.equal(formula.textContent, '3');
+    assert.equal(element('cell-B3'), null);
+    assert.deepEqual([grid.scrollLeft, grid.scrollTop, element('address').value], [20, 24, 'B2:C4']);
+    assert.equal(grid.getAttribute('aria-activedescendant'), 'cell-B2');
     workbook.select('A1');
     workbook.select('budget');
     assert.equal(element('address').value, 'B2:C4');

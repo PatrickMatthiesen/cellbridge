@@ -4103,6 +4103,42 @@ test('Slides moves a horizontal line by its stroke and resizes either dimension 
     ]);
 });
 
+test('Slides resizes a constrained line along its original axis with pointer and keyboard handles', async t => {
+    const initial = { x: 30, y: 20, width: 20 };
+    const dragged = { x: 27.5, y: 17.5, width: 25 };
+    const nudged = { x: 27, y: 18, width: 26 };
+    const drawing = { rotation: 90, flipHorizontal: true, canEditLineEndpoints: false, canResizeLineAlongAxis: true };
+    const { byId, document, key, requests } = await openEditor(t, [lineRevision('v1', initial, drawing),
+        proof(lineRevision('v2', dragged, drawing)), proof(lineRevision('v3', nudged, drawing))]);
+    const canvas = byId('canvas');
+    const { DOMRect, PointerEvent } = document.defaultView;
+    canvas.getBoundingClientRect = () => new DOMRect(0, 0, 100, 100);
+    const pointer = (target, type, clientX, clientY) => target.dispatchEvent(new PointerEvent(type, {
+        clientX, clientY, pointerId: 5, button: 0, bubbles: true, cancelable: true,
+    }));
+    const line = () => canvas.querySelector('.shape-line');
+    const handle = end => canvas.querySelector(`[data-handle="line-${end}"]`);
+    line().focus();
+    assert.equal(canvas.querySelector('[data-handle="rotate"]'), null);
+    assert.equal(handle('start').style.left, '100%');
+    assert.equal(handle('end').style.left, '0%');
+
+    pointer(handle('end'), 'pointerdown', 40, 10);
+    pointer(canvas, 'pointerup', 65, 35);
+    assert.deepEqual(requests, [get]);
+
+    pointer(handle('end'), 'pointerdown', 40, 10);
+    pointer(canvas, 'pointermove', 65, 5);
+    assert.equal(line().querySelector('line').getAttribute('x2'), '25');
+    assert.equal(line().querySelector('line').getAttribute('y2'), '0');
+    pointer(canvas, 'pointerup', 65, 5);
+    await setImmediate();
+    key(handle('start'), 'ArrowDown');
+    await setImmediate();
+    assert.deepEqual(requests, [get, postEdit('v1', 'transform', 0, { shape: 5, ...dragged }),
+        chained(postEdit('v2', 'transform', 0, { shape: 5, ...nudged }))]);
+});
+
 test('Slides endpoint handles cross both axes at zoom and preserve arrow identity through undo and redo', async t => {
     const initial = { x: 30, y: 35, width: 30, height: 10 };
     const placed = { x: 62.5, y: 42.5, width: 0, height: 25 };
@@ -4174,6 +4210,20 @@ test('Slides endpoint handles cross both axes at zoom and preserve arrow identit
     ]);
 });
 
+test('Slides recovers the proposed line endpoint after a rejected save', async t => {
+    const { byId, document, key, requests } = await openEditor(t, [lineRevision('v1'), conflict]);
+    const canvas = byId('canvas');
+    canvas.querySelector('.shape-line').focus();
+    key(canvas.querySelector('[data-handle="line-end"]'), 'ArrowDown');
+    await setImmediate();
+    assert.deepEqual(requests, [get,
+        postEdit('v1', 'lineEndpoint', 0, { shape: 5, lineEndpoint: { end: 'end', x: 60, y: 21 } })]);
+    document.querySelector('.editor-recovery-action button').click();
+    const [local, original] = byId('editor-recovery').querySelectorAll('textarea');
+    assert.match(local.value, /Proposed end: x 60 pt, y 21 pt/);
+    assert.match(original.value, /x 10 pt, y 20 pt, width 50 pt, height 0 pt/);
+});
+
 for (const [label, type, dx, dy, lineFlip] of [
     ['Line', 'line', 0, 150],
     ['Line arrow', 'lineArrow', -200, 0, 'horizontal'],
@@ -4204,6 +4254,21 @@ for (const [label, type, dx, dy, lineFlip] of [
         assert.deepEqual(editor.requests, [get, postEdit('v1', 'insertShape', 0, { type, ...bounds, ...(lineFlip && { lineFlip }) })]);
     });
 }
+
+test('Slides recovers a rejected reverse line draw with origin and direction', async t => {
+    const editor = await openEditor(t, [drawingRevision('v1'), conflict]);
+    const pointer = drawingPointer(editor);
+    editor.menuAction('insert-shape', 'Draw line arrow');
+    pointer('pointerdown', 500, 420);
+    pointer('pointerup', 100, 120);
+    await setImmediate();
+    assert.deepEqual(editor.requests, [get, postEdit('v1', 'insertShape', 0, {
+        type: 'lineArrow', x: 100, y: 50, width: 200, height: 150, lineFlip: 'both',
+    })]);
+    editor.document.querySelector('.editor-recovery-action button').click();
+    const [local] = editor.byId('editor-recovery').querySelectorAll('textarea');
+    assert.match(local.value, /type: lineArrow\nOrigin: x 100 pt, y 50 pt\nProposed start: x 300 pt, y 200 pt\nProposed end: x 100 pt, y 50 pt\nlineFlip: both/);
+});
 
 test('Slides places a default line arrow when Draw line arrow is clicked on the slide', async t => {
     const bounds = { x: 300, y: 200, width: 144, height: 36 };
@@ -7353,12 +7418,14 @@ test('Slides expands a selection through a merged cell for clipboard and fill', 
     assert.match(clipboard.entries.get('text/html'), /colspan="2"/);
     const fill = byId('table-fill-home');
     assert.equal(fill.disabled, false);
-    fill.value = '#107349';
-    fill.dispatchEvent(new fill.ownerDocument.defaultView.Event('change'));
+    fill.focus();
+    fill.click();
+    byId('editor-color-palette').querySelector('[data-color="#107349"]').click();
     await setImmediate();
     assert.deepEqual(requests, [get, postEdit('v1', 'tableFill', 0,
         { shape: 8, row: 0, column: 0, rows: 2, columns: 3, color: '#107349' })]);
     assert.equal(canvas.querySelectorAll('td[data-cell-selected]').length, 5);
+    assert.equal(canvas.ownerDocument.activeElement, canvas.querySelector('[data-row="0"][data-column="2"]'));
 });
 
 test('Slides addresses a merged cell by its origin and reports a conflicted range format', async t => {

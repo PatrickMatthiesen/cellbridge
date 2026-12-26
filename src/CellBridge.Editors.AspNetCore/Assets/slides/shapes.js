@@ -60,7 +60,8 @@ function validObjectSize(shape) {
 }
 
 export function canTransform(shape, edge) {
-    if (edge === 'line-start' || edge === 'line-end') return shape.drawing?.canEditLineEndpoints === true;
+    if (edge === 'line-start' || edge === 'line-end')
+        return shape.drawing?.canEditLineEndpoints === true || shape.drawing?.canResizeLineAlongAxis === true;
     if (shape.chart) {
         const permission = shape.chartTransform;
         if (edge === 'move') return permission?.canMove === true;

@@ -16,7 +16,7 @@ import { tableAt } from './entries.js';
 import { bounds } from './geometry.js';
 import { indexWorkbook } from './index-workbook.js';
 import { showWorkbook } from './load.js';
-import { internalDestination, namedRangeKey, rangeNameError } from './names.js';
+import { internalDestination, nameCommands, namedRangeKey, rangeNameError } from './names.js';
 import { configureStructure } from './panels.js';
 import { reveal } from './render.js';
 import { saveCells } from './save.js';
@@ -58,7 +58,7 @@ function rangeCommandMatches(command) {
             authoring.target.selection === rangeLabel(bounds()) &&
             JSON.stringify(current) === JSON.stringify(authoring.target.rule);
     }
-    if (kind === 'defineName' || kind === 'editName' || kind === 'removeName') {
+    if (nameCommands.has(kind)) {
         if (!(kind === 'editName' ? canManageNames() : canNameSelection()) ||
             rangeLabel(bounds()) !== authoring.target.selection) return false;
         const localSheet = command.type === 'sheet' && sheet;
@@ -93,7 +93,9 @@ export async function runStructure(command, { fromForm = false, transaction, und
     const report = fromForm ? showStructureMessage : nameForm ? message => { sheetNameMessage.textContent = message; } : setNotice;
     const editingNote = command.kind === 'setNote' || command.kind === 'removeNote';
     const editingInternalLink = command.kind === 'setInternalLink' || command.kind === 'removeInternalLink';
+    const nameSave = nameCommands.has(command.kind);
     if (cursor.filterView && !managingSheets && !editingNote && !editingInternalLink &&
+        !(transaction && nameSave) &&
         !['freezePanes', 'showGridlines', 'hideGridlines', 'setHyperlink', 'removeHyperlink'].includes(command.kind)) {
         report('Clear the filter view before changing worksheet structure.');
         return;
@@ -208,7 +210,7 @@ export async function runStructure(command, { fromForm = false, transaction, und
             setNotice('The workbook was saved, but its undo history is unavailable.');
         }
         transfer.copiedRange = undefined;
-        showWorkbook(data, editingNote || editingInternalLink, nextView);
+        showWorkbook(data, { ownCellSave: editingNote || editingInternalLink, nameSave, view: nextView });
         if (data.history && !submission.notice && (command.kind === 'setValidation' || command.kind === 'removeValidation')) {
             const action = transaction ? undoing ? 'Undid validation change' : 'Redid validation change' :
                 command.kind === 'removeValidation' ? 'Removed validation' : 'Saved validation';

@@ -8,6 +8,7 @@ import { grid, inspector, redoButton, undoButton } from './elements.js';
 import { applyEntryDifference, entryAt } from './entries.js';
 import { clearFilter } from './filter.js';
 import { finishEdit } from './formulas.js';
+import { nameCommands } from './names.js';
 import { changeDimensions } from './resize.js';
 import { session } from './session.js';
 import { switchSheet } from './sheets.js';
@@ -43,7 +44,7 @@ function moveHistory(undoing) {
     if (!switchSheet(transaction.sheet)) return;
     setNotice();
     // Undo may target the edit that just made a row stop matching.
-    if (cursor.filterView && (transaction.restore ||
+    if (cursor.filterView && (transaction.restore ? !nameCommands.has(transaction.command.kind) :
         transaction.changes.some(change => cursor.filterView.hidden.has(parseAddress(change.address).row)))) clearFilter();
     if (transaction.restore) return () => runStructure(transaction.command, { transaction, undoing });
     const restored = transaction.resized ? changeDimensions(transaction.resized, undoing) :

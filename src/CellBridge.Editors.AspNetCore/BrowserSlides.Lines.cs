@@ -48,19 +48,18 @@ internal static partial class BrowserSlides
                 ? OnlyElement(shape, P + "spPr") : null;
         }
 
-        private (XElement Transform, Bounds Bounds, GroupFrame? Parent)? EditableLineEndpointTransform(Slide slide, XElement shape)
+        private (XElement Transform, Bounds Bounds, GroupFrame? Parent, bool AlongAxis)? ReadLineResize(Slide slide, XElement shape)
         {
             if (_locked || slide.AmbiguousIds.Contains(Id(ShapeProperties(shape))) ||
                 !IsSupportedStraightLine(shape) || !TryReadGroupParent(slide, shape, out var parent) ||
                 !TryReadSlideObjectLocks(slide, shape, out var locks) ||
                 HasObjectLock(locks, "noMove") || HasObjectLock(locks, "noResize") ||
-                HasObjectLock(locks, "noChangeAspect") || HasObjectLock(locks, "noRot") ||
                 HasObjectLock(locks, "noEditPoints") ||
                 parent is not null && GroupObjectTransform(parent, locks, isTable: false)?.CanResize != true ||
                 ObjectTransform(shape, isTable: false) is not { } transform || !HasValidOrientation(transform) ||
                 ReadBounds(transform, allowFlatLine: true) is not { } bounds)
                 return null;
-            return (transform, bounds, parent);
+            return (transform, bounds, parent, HasObjectLock(locks, "noChangeAspect") || HasObjectLock(locks, "noRot"));
         }
 
         private void EditLineEndpoint(Slide slide, BrowserSlideEdit edit)
@@ -71,10 +70,10 @@ internal static partial class BrowserSlides
                 !(endpoint.X >= 0 && endpoint.X <= _width && endpoint.Y >= 0 && endpoint.Y <= _height))
                 throw new InvalidDataException("Send a straight line endpoint and coordinates inside the slide.");
             if (FindSlideObject(slide, edit.Shape) is not { } shape ||
-                EditableLineEndpointTransform(slide, shape) is not { } line)
+                ReadLineResize(slide, shape) is not { } line || line.AlongAxis)
                 throw new InvalidDataException("Choose a straight line that permits endpoint editing.");
 
-            var (transform, before, parent) = line;
+            var (transform, before, parent, _) = line;
             var orientation = Orient(transform, before, 1, 1, before.Width / 2, before.Height / 2);
             var (a, b, c, d) = orientation.Matrix;
             var moveStart = endpoint.End == "start";
