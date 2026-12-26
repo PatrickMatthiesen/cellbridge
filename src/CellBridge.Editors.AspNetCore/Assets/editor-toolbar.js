@@ -401,7 +401,8 @@
         const panel = (opener ?? node).closest('.editor-tab-panel');
         const toolPanel = node.closest('.editor-tool-panel');
         const menu = node.closest('.editor-ribbon-menu');
-        const section = node.closest('[role="group"]');
+        // A gallery can have its own accessible name inside a ribbon group.
+        const section = node.closest('.editor-group[role="group"]') ?? node.closest('[role="group"]');
         const contextTab = panel?.dataset.context && tabs.get(panel.dataset.tab);
         const command = {
             id, node, opener, toolPanel,
