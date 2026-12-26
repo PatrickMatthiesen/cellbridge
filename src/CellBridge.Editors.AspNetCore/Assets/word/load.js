@@ -52,6 +52,7 @@ export async function load() {
                 load: signal => request({ signal }),
                 install(data) {
                     sync.writeAccessUnconfirmed = false;
+                    sync.peerRefreshPending = false;
                     installPeerRevision(data);
                 },
                 onPeerChange(pending) {

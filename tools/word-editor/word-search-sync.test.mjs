@@ -361,6 +361,31 @@ test('Word autosave merges a pending update before its first write', async t => 
     assert.equal(document.querySelector('.editor-sync-status').textContent, '');
 });
 
+test('Word autosave keeps a newer heartbeat hint received before the merged write returns', async t => {
+    const writing = Promise.withResolvers();
+    const next = {
+        ...pendingPeer, version: 'next-peer-update',
+        paragraphs: [paragraph(0, [run('First!', 0)]), paragraph(1, [run('Another version', 0)])],
+    };
+    const fixture = await openWord(t, {
+        data: pendingBase, fresh: [pendingPeer, next],
+        beforeSave: number => number === 1 ? writing.promise : undefined,
+    });
+    const { editor, document, saves } = fixture;
+    await typeBeforePeerHeartbeat(fixture);
+    await fixture.advance(1000);
+    assert.equal(saves.length, 1);
+    await fixture.advance(4000, next.version);
+    writing.resolve();
+    await setImmediate();
+    assert.match(document.querySelector('.editor-sync-status').textContent, /An update is pending/);
+    await typeText(fixture, textNode(fixture, editor, 'First!'), 6, '?');
+    await fixture.advance(1500);
+    assert.deepEqual(saves.map(save => save.body.version), [pendingPeer.version, next.version]);
+    assert.equal(editor.textContent, 'First!?Another version');
+    assert.equal(document.querySelector('.editor-sync-status').textContent, '');
+});
+
 test('Word autosave keeps typing that arrives during its pending-update read', async t => {
     const reading = Promise.withResolvers();
     const fixture = await openWord(t, { data: pendingBase, fresh: () => reading.promise });

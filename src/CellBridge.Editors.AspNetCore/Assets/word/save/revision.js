@@ -114,7 +114,6 @@ export function replaceSavedDocument(paragraphs, select, local, reuseBaseline) {
 
 export function installPeerRevision(data) {
     clearServerHistory();
-    sync.peerRefreshPending = false;
     installServerRevision(data);
 }
 
