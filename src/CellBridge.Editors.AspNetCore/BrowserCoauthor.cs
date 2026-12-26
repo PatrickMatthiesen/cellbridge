@@ -82,17 +82,13 @@ internal static class BrowserCoauthor
                         MaxGraphBytes = 128L * 1024 * 1024,
                         HostManagedCommit = (clientId, expected),
                     }, deadline.Token);
-                var snapshot = session.GetSnapshot();
                 var storageIndex = expected.Root.StorageIndex;
-                if (snapshot.Revision != new ExGuid(storageIndex.Value, storageIndex.Guid).ToString() ||
-                    snapshot.Package.LongLength != expected.Length || Hash(snapshot.Package) != expected.Sha256)
-                    throw Failure(HttpStatusCode.Conflict);
-
+                var expectedRevision = new ExGuid(storageIndex.Value, storageIndex.Guid).ToString();
                 var digest = Hash(updated.Span);
                 CellBridgeCommitResult? result = null;
                 try
                 {
-                    result = await session.TryCommitAsync(snapshot.Revision, updated, deadline.Token);
+                    result = await session.TryCommitAsync(expectedRevision, updated, deadline.Token);
                 }
                 catch (Exception error) when (transport.Accepted is not null && IsOperationalFailure(error))
                 {

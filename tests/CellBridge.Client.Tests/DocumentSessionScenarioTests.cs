@@ -247,6 +247,61 @@ public sealed class DocumentSessionScenarioTests
         Assert.Equal(new[] { "30", "20" }, firstWorkbook.ReadRange(sheet, "A1:B1").Select(cell => cell.Value.RawValue));
     }
 
+    [Fact]
+    public async Task HostCommitCanOpenTheCurrentFileWhenPastPayloadsExceedTheSessionLimit()
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        var current = OfficeDocumentTemplates.CreateExcelWorkbook();
+        var head = await host.CreateAsync(AddEntry(current, "custom/old.bin", new byte[1024 * 1024]));
+        await using (var writer = await CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter }))
+        {
+            Assert.True((await writer.TryCommitAsync(writer.GetSnapshot().Revision, current)).Succeeded);
+        }
+
+        var expected = (await host.ReadControlAsync(head.ResourceId)).Head.Package;
+        await using var session = await CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl,
+            new()
+            {
+                Mode = CellBridgeDocumentSessionMode.EagerWriter,
+                MaxGraphBytes = 256 * 1024,
+                HostManagedCommit = (Guid.NewGuid(), expected),
+            });
+        Assert.Equal(current, session.GetSnapshot().Package);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HostCommitRejectsMismatchedPackageBeforeUpload(bool wrongLength)
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: false);
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        var head = await host.CreateAsync(original);
+        var expected = wrongLength
+            ? head.Package with { Length = head.Package.Length + 1 }
+            : head.Package with { Sha256 = new string('0', 64) };
+        var requests = 0;
+        var transport = new InterceptRequests(host.Transport, (_, send) =>
+        {
+            requests++;
+            return send();
+        });
+        await using var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
+            new()
+            {
+                Mode = CellBridgeDocumentSessionMode.EagerWriter,
+                AutomaticallyRenewParticipation = false,
+                EnableRealTime = false,
+                HostManagedCommit = (Guid.NewGuid(), expected),
+            });
+
+        var before = requests;
+        var result = await session.TryCommitAsync(session.GetSnapshot().Revision, original);
+        Assert.Equal(CellBridgeCommitStatus.Conflict, result.Status);
+        Assert.Equal(before, requests);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -268,7 +323,10 @@ public sealed class DocumentSessionScenarioTests
 
         var initial = second.GetSnapshot().Revision;
         Assert.Equal(initial, first.GetSnapshot().Revision);
-        Assert.True((await first.TryCommitAsync(initial, firstEdit)).Succeeded);
+        var submitted = firstEdit.ToArray();
+        Assert.True((await first.TryCommitAsync(initial, submitted)).Succeeded);
+        submitted[0] ^= 1;
+        Assert.Equal(firstEdit, first.GetSnapshot().Package);
         Assert.Equal(CellBridgeCommitStatus.Conflict, (await second.TryCommitAsync(initial, staleEdit)).Status);
 
         await second.SyncAsync();

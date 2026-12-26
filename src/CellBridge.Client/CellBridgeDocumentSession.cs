@@ -1,11 +1,14 @@
 using System.Globalization;
 using System.Net;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Threading.Channels;
 using System.Xml;
 using System.Xml.Linq;
 using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
+using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.Client;
 
@@ -231,13 +234,21 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             if (_pending is { } existing && (existing.Revision != expectedRevision ||
                 !package.Span.SequenceEqual(existing.Package)))
                 throw new InvalidOperationException("A save is unresolved. Retry it with its original revision and package.");
-            if (expectedRevision != current.Revision)
+            // Check the host's immutable package under the gate, without making a public snapshot.
+            if (expectedRevision != current.Revision ||
+                (_options.HostManagedCommit is { ExpectedPackage: var expected } &&
+                    (current.Package.LongLength != expected.Length ||
+                        Convert.ToHexStringLower(SHA256.HashData(current.Package)) != expected.Sha256)))
                 return new(CellBridgeCommitStatus.Conflict, current.Revision);
 
             var pending = _pending;
             if (pending is null)
             {
-                var bytes = package.ToArray();
+                // A one-shot browser commit transfers its exact package. Public callers and slices
+                // need a detached copy for retries and for the new session state.
+                var bytes = _options.HostManagedCommit.HasValue &&
+                    MemoryMarshal.TryGetArray(package, out var segment) && segment.Array is { } owned &&
+                    owned.Length == package.Length ? owned : package.ToArray();
                 var binary = current.File.CreateSave(current.FileCell, bytes,
                     _options.MaxGraphBytes - current.Metadata.Size - current.Editors.Size);
                 var upload = CreateCellRequest(Guid.Empty, binary);
@@ -404,10 +415,8 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
 
     private SessionState VerifySavedFile(SessionState current, DocumentSessionGraph file, byte[] expectedPackage)
     {
-        var (cell, package) = ReadFileSnapshot(file, current);
-        if (!package.AsSpan().SequenceEqual(expectedPackage))
-            throw new InvalidDataException("The file graph does not reproduce the proposed package.");
-        return current with { File = file, FileCell = cell, Package = expectedPackage };
+        var (cell, package) = ReadFileSnapshot(file, current, expectedPackage);
+        return current with { File = file, FileCell = cell, Package = package };
     }
 
     internal async Task NotifySavedAsync(CancellationToken cancellationToken)
@@ -574,10 +583,13 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         return next;
     }
 
-    private (CellId Cell, byte[] Package) ReadFileSnapshot(DocumentSessionGraph file, SessionState? current)
+    private (CellId Cell, byte[] Package) ReadFileSnapshot(DocumentSessionGraph file, SessionState? current,
+        byte[]? expectedPackage = null)
     {
         var graph = file.ReadFile();
-        var package = graph.Materialize(_options.MaxPackageBytes);
+        if (expectedPackage is not null && !graph.ContentEquals(expectedPackage, _options.MaxPackageBytes))
+            throw new InvalidDataException("The file graph does not reproduce the proposed package.");
+        var package = expectedPackage ?? graph.Materialize(_options.MaxPackageBytes);
         if (current is not null && current.File.Index.DataElementExtendedGuid.Equals(file.Index.DataElementExtendedGuid) &&
             !package.AsSpan().SequenceEqual(current.Package))
             throw new InvalidDataException("The file graph returned different package bytes under the same storage index.");
@@ -591,6 +603,11 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     {
         var pages = new DocumentSessionGraph.QueryPages(current, maxGraphBytes);
         var knowledge = current?.Knowledge;
+        // A one-shot browser save already knows its file cell. Query its complete
+        // dependency graph without loading payloads from unrelated revisions.
+        var cell = partition == Guid.Empty && _options.HostManagedCommit is { } host
+            ? IndexedDocumentGraph.Restore(host.ExpectedPackage.Root.Cell)
+            : null;
         for (int page = 0; page < _options.MaxQueryPages; page++)
         {
             var binary = new FsshttpbCellRequest
@@ -604,6 +621,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                         {
                             IncludeStorageManifest = true,
                             IncludeCellChanges = true,
+                            CellId = cell,
                             Knowledge = knowledge,
                             MaxDataElements = _options.QueryPageBytes,
                         },
