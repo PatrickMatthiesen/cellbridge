@@ -25,13 +25,13 @@ internal static partial class BrowserDocumentEndpoints
 
     private static async Task<(MemoryStream? Restored, SaveHistory? History, IResult? Error)> PrepareHistoryAsync(
         HttpContext context, CellBridgeDocumentService documents, CellBridgeActor actor, DocumentFormat format,
-        DocumentDownload opened, IHistorySaveRequest edit, Guid? mount)
+        DocumentHead currentHead, IHistorySaveRequest edit, Guid? mount)
     {
         var hasHistory = edit.History.ValueKind != JsonValueKind.Undefined;
         if (!hasHistory && edit.Mode == HistoryMode.Continue && edit.Restore.ValueKind == JsonValueKind.Undefined)
             return default;
 
-        var head = opened.Package;
+        var head = currentHead.Package;
         var workbook = format.Extension == ".xlsx";
         var protector = context.RequestServices.GetRequiredService<IDataProtectionProvider>()
             .CreateProtector(workbook ? "CellBridge.BrowserWorkbook.History.v1" : "CellBridge.BrowserDocument.History.v1",
@@ -40,7 +40,7 @@ internal static partial class BrowserDocumentEndpoints
         if (!workbook)
             protector = protector.CreateProtector(format.Extension,
                 BrowserPresenceRegistry.Mount(context.Request, mount!.Value, trailingSegments: 3),
-                JsonSerializer.Serialize(opened.Current.Security.AuthorizationPolicy, SaveJson));
+                JsonSerializer.Serialize(currentHead.Security.AuthorizationPolicy, SaveJson));
 
         var prior = ReadHistoryProof(protector, edit.History);
         var current = prior is not null && prior.Revision == head.RevisionNumber && prior.Version == edit.Version;
@@ -64,6 +64,8 @@ internal static partial class BrowserDocumentEndpoints
             }
             catch (KeyNotFoundException)
             {
+                // A missing document still returns 404. Gone applies to the target revision.
+                await documents.GetDocumentMetadataAsync(head.ResourceId, actor, ct);
                 return (null, null, Error(StatusCodes.Status410Gone,
                     $"The {format.Kind} revision needed for this undo or redo is no longer available."));
             }
@@ -71,8 +73,11 @@ internal static partial class BrowserDocumentEndpoints
             await using (historical)
             {
                 if (historical.Current.Package != head || !workbook &&
-                    historical.Current.Security.AuthorizationPolicy != opened.Current.Security.AuthorizationPolicy)
+                    historical.Current.Security.AuthorizationPolicy != currentHead.Security.AuthorizationPolicy)
                     return (null, null, Stale(format));
+                if (CheckDocument(historical.Current, format) is { } changed) return (null, null, changed);
+                await RequireAccessAsync(documents, actor, historical.Current, RestoreAccess, ct);
+
                 var selected = historical.Package;
                 if (selected.ResourceId != head.ResourceId || selected.LifecycleGeneration != head.LifecycleGeneration ||
                     selected.RevisionNumber != target.PreviousRevision || Version(selected) != target.PreviousVersion ||
@@ -91,6 +96,15 @@ internal static partial class BrowserDocumentEndpoints
         Guid? chainId = current ? prior!.ChainId : null;
         if (record) chainId ??= Guid.NewGuid();
         return (null, new(protector, chainId, record, Reset: !current && hasHistory), null);
+    }
+
+    private static void ValidateRestoreHead(DocumentHead head, StorageLimits limits)
+    {
+        var package = head.Package;
+        if (package.ResourceId != head.ResourceId || package.LifecycleGeneration != head.LifecycleGeneration ||
+            package.RevisionNumber != head.LatestRevisionNumber)
+            throw new StorageCorruptionException("Invalid or unsupported current package reconstruction descriptor.");
+        package.ValidateDescriptor(limits.MaxDocumentBytes);
     }
 
     private static HistoryProof? ReadHistoryProof(IDataProtector protector, JsonElement value)

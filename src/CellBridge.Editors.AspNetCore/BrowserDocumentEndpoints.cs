@@ -141,33 +141,34 @@ internal static partial class BrowserDocumentEndpoints
         routes.MapPost(pattern, (Guid id, HttpContext context, CellBridgeDocumentService documents,
             IAntiforgery antiforgery) => RunAsync(context, id, format,
                 actor => WithCurrentDocumentAsync(context, id, actor, documents, antiforgery, format, validate,
-                    (opened, edit) => SaveAsync(context, documents, actor, antiforgery, opened, edit))));
+                    (opened, edit) => SaveAsync(context, documents, actor, antiforgery, opened.Current, opened.Content, edit),
+                    (head, edit) => SaveAsync(context, documents, actor, antiforgery, head, null, edit))));
 
         async Task<IResult> SaveAsync(HttpContext context, CellBridgeDocumentService documents, CellBridgeActor actor,
-            IAntiforgery antiforgery, DocumentDownload opened, TRequest edit)
+            IAntiforgery antiforgery, DocumentHead current, Stream? original, TRequest edit)
         {
             var (restored, history, historyError) = edit is IHistorySaveRequest historyRequest
-                ? await PrepareHistoryAsync(context, documents, actor, format, opened, historyRequest, mount)
+                ? await PrepareHistoryAsync(context, documents, actor, format, current, historyRequest, mount)
                 : default;
             if (historyError is not null) return historyError;
-            var (candidate, project) = restored is null ? apply(opened.Content, edit, actor) : (restored, null);
+            var (candidate, project) = restored is null ? apply(original!, edit, actor) : (restored, null);
             using var updated = candidate;
             if (CheckPackageSize(updated.Length, format) is { } error) return error;
             updated.Position = 0;
-            using var scope = mount.HasValue ? new BrowserMergeScope(opened.Package, format.Extension) : null;
+            using var scope = mount.HasValue ? new BrowserMergeScope(current.Package, format.Extension) : null;
             // A prepared reader must validate the same serialized candidate that we pass to commit.
             var content = project is not null ? project(scope) : read(updated, scope);
             var mergeScope = scope?.Finish();
             if (restored is not null && format.Extension != ".xlsx")
             {
-                var latest = await documents.GetDocumentMetadataAsync(opened.Package.ResourceId, actor, context.RequestAborted);
-                if (latest.Package != opened.Package || latest.Security.AuthorizationPolicy != opened.Current.Security.AuthorizationPolicy)
+                var latest = await documents.GetDocumentMetadataAsync(current.ResourceId, actor, context.RequestAborted);
+                if (latest.Package != current.Package || latest.Security.AuthorizationPolicy != current.Security.AuthorizationPolicy)
                     return Stale(format);
             }
-            var saved = await CommitPackageAsync(context, actor, opened.Package, updated);
-            var view = View(context, antiforgery, opened.Current.Path, saved, actor, true, mergeScope, mount);
+            var saved = await CommitPackageAsync(context, actor, current.Package, updated);
+            var view = View(context, antiforgery, current.Path, saved, actor, true, mergeScope, mount);
             return respond(view, content, ReadImageDigestHeader(context.Request),
-                history?.Complete(saved, view.Version, opened.Package.RevisionNumber, edit.Version!) ?? default);
+                history?.Complete(saved, view.Version, current.Package.RevisionNumber, edit.Version!) ?? default);
         }
     }
 
@@ -185,13 +186,28 @@ internal static partial class BrowserDocumentEndpoints
 
     private static async Task<IResult> WithCurrentDocumentAsync<TRequest>(HttpContext context, Guid id, CellBridgeActor actor,
         CellBridgeDocumentService documents, IAntiforgery antiforgery, DocumentFormat format,
-        Func<TRequest, bool> validate, Func<DocumentDownload, TRequest, Task<IResult>> action) where TRequest : class, ISaveRequest
+        Func<TRequest, bool> validate, Func<DocumentDownload, TRequest, Task<IResult>> action,
+        Func<DocumentHead, TRequest, Task<IResult>>? restore = null) where TRequest : class, ISaveRequest
     {
         var (edit, requestError) = await ReadJsonCommandAsync<TRequest>(context, antiforgery, format, SaveJson,
             $"Send {format.Kind} changes as JSON.");
         if (requestError is not null) return requestError;
         if (edit?.Version is not { Length: > 0 and <= 48 } version || !validate(edit))
             return Error(StatusCodes.Status400BadRequest, format.InvalidEditMessage);
+
+        if (restore is not null && edit is IHistorySaveRequest { Restore.ValueKind: not JsonValueKind.Undefined })
+        {
+            var ct = context.RequestAborted;
+            var head = await documents.GetDocumentMetadataAsync(id, actor, ct);
+            await RequireAccessAsync(documents, actor, head, RestoreAccess, ct);
+            if (CheckDocument(head, format) is { } error) return error;
+            if (Version(head.Package) != version) return Stale(format);
+
+            // The restore opens the target package. Under the save gate, the coauthor commit
+            // checks the current package's storage index, length and digest before upload.
+            ValidateRestoreHead(head, documents.Provider.Limits);
+            return await restore(head, edit);
+        }
 
         return await WithOpenDocumentAsync(context, id, actor, documents, format, version, operations: false,
             (opened, _) => action(opened, edit));
