@@ -185,7 +185,9 @@ the reopened file before reapplying edits.
 * **Word.** Create a `.docx`, type a heading and choose **Heading 1**.
   Scroll the style previews or choose **Expand paragraph styles** to see
   the full gallery. The built-in choices stay available after the first
-  save. Select a preview to apply it. Choose the pencil beside a supported
+  save. In imported files, a choice may be missing if adding it would also
+  reformat other content, such as a header that references a missing style.
+  Select a preview to apply it. Choose the pencil beside a supported
   style or focus it and press F2 to change that style throughout the document.
   For a custom heading style, set
   **Outline level** to include it in the outline and table of contents.

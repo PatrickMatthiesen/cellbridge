@@ -59,6 +59,14 @@ restore clears the queue and refreshes both buttons.
   for a side label. Supply short visible text with `data-label` when it
   differs from the accessible name. Icon-only controls need a name and hint.
   Preserve dedicated inputs, split buttons, color swatches and galleries.
+  Search uses the ribbon caption even when a nested gallery has its own
+  accessible name.
+* Word's gallery uses `WordLayout.Styles` for saved styles and previews of
+  built-ins that the document can safely add. Only show the basic gallery
+  when `UseBasicStyles` is true. An empty list can mean that other document
+  parts already reference those names. Applying or editing a preview writes
+  that definition and its required base. Merely opening the gallery writes
+  nothing to the file.
 * Two CSS layout templates selected by `data-ribbon-layout` render the
   same registry. `classic` shows stacked rows, group dividers and captions.
   `single-line` lays out one row with separators and scroll affordances.
