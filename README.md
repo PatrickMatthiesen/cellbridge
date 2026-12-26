@@ -167,8 +167,12 @@ copy any unsaved edits first. **Reopen in a new tab** lets you check the
 saved file while keeping the original tab open.
 
 If another writer saves first, the browser checks whether it can combine
-your edits with theirs. For example, two people can change different cells
-in the same workbook. If both change the same cell, the browser keeps your
+your edits with theirs. In Word, autosave checks a pending update before
+writing. It can combine edits to different paragraphs if the document
+structure and permissions still match. Sheets can combine edits to
+different cells in the same workbook.
+
+If two people change the same paragraph or cell, the browser keeps your
 draft and reports a conflict. When **Review local edits** appears, compare
 your draft with the original saved state or the latest saved state available
 from the conflict check. **Copy local edits** and **Download local edits**
