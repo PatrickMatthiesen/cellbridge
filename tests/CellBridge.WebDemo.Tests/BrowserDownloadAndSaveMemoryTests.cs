@@ -79,13 +79,19 @@ public sealed class BrowserDownloadAndSaveMemoryTests
         var edit = new BrowserWorkbookEdit("freezePanes", "Sheet1", "B2");
 
         using var sourceForSave = new MemoryStream(original, writable: false);
-        using var forSave = BrowserWorkbook.AuthorForSave(sourceForSave, edit);
+        using var forSave = BrowserWorkbook.AuthorForSave(sourceForSave, edit, int.MaxValue);
         using var sourceForAuthor = new MemoryStream(original, writable: false);
         using var author = BrowserWorkbook.Author(sourceForAuthor, edit);
 
         Assert.False(forSave.CanWrite);
         Assert.False(forSave.TryGetBuffer(out _));
         Assert.True(author.CanWrite);
+
+        // A candidate over the endpoint limit must reach its size check
+        // directly, without allocating a read-only copy of the workbook.
+        using var limitedInput = new MemoryStream(original, writable: false);
+        using var oversized = BrowserWorkbook.AuthorForSave(limitedInput, edit, maxBytes: 1);
+        Assert.True(oversized.CanWrite);
 
         var savedBytes = forSave.ToArray();
         forSave.Position = 0;

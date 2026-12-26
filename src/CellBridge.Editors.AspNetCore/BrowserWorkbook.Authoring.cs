@@ -29,12 +29,12 @@ internal static partial class BrowserWorkbook
     internal static InvalidDataException InputError(string message, Exception? inner = null) =>
         new(message, new InputException(message, inner));
 
-    internal static MemoryStream AuthorForSave(Stream input, BrowserWorkbookEdit edit)
+    internal static MemoryStream AuthorForSave(Stream input, BrowserWorkbookEdit edit, int maxBytes)
     {
         var updated = Author(input, edit);
-        // ZIP rewrites already provide a read-only, owned stream. Open XML
-        // edits need one exact snapshot for both projection and commit.
-        if (!updated.CanWrite) return updated;
+        // Let the endpoint reject oversized edits without copying them first.
+        // ZIP rewrites already provide a read-only, owned stream.
+        if (!updated.CanWrite || updated.Length > maxBytes) return updated;
         using (updated) return BrowserPackageInput.CreateOwnedStream(updated.ToArray());
     }
 

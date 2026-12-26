@@ -19,7 +19,7 @@ internal static partial class BrowserDocumentEndpoints
             WorkbookResponse);
 
     private static MemoryStream ApplyWorkbook(Stream stream, WorkbookSaveRequest edit, CellBridgeActor _) =>
-        edit.Edit is { } authoring ? BrowserWorkbook.AuthorForSave(stream, authoring) :
+        edit.Edit is { } authoring ? BrowserWorkbook.AuthorForSave(stream, authoring, MaxPackageBytes) :
         edit.Dimensions is { Length: > 0 } dimensions ? BrowserWorkbook.Apply(stream, edit.Changes, dimensions) :
         BrowserWorkbook.Apply(stream, edit.Changes!);
 
