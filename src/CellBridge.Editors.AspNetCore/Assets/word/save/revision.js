@@ -10,7 +10,7 @@ import {
 import { makeDocument, mapSavedSources } from '../document/serialization.js';
 import { installSources, model } from '../document/sources.js';
 import { pageSetupAvailable, pageStoryTarget } from '../objects/page-fields.js';
-import { headings, updateDocumentDetails } from '../outline.js';
+import { updateDocumentDetails } from '../outline.js';
 import { renderReviews } from '../review/cards.js';
 import { updateReviewControls } from '../review/controls.js';
 import { commentAnchor } from '../review/panel.js';
@@ -142,10 +142,7 @@ export function installServerRevision(data, local, { preserveUnchangedBody = fal
         preview.focus({ preventScroll: true });
     } else if (document.activeElement !== focused && (fromOutline || fromEditor)) {
         // A replaced heading must not send the next Undo to the filter input.
-        const matches = fromOutline ? headings.filter(({ item, button }) => !item.hidden &&
-            button.textContent === focused.textContent && item.dataset.level === focused.parentElement?.dataset.level) : [];
-        const target = fromOutline && focused.isConnected && !focused.parentElement.hidden ? focused
-            : matches.length === 1 ? matches[0].button : view.dom;
+        const target = fromOutline && focused.isConnected && !focused.parentElement.hidden ? focused : view.dom;
         target.focus({ preventScroll: true });
     }
     if (preview) {

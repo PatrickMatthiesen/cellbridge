@@ -28,7 +28,8 @@ function suggestSelection({ doc }, { $from, $to }) {
     for (let i = index; i <= last; i++) {
         const block = doc.child(i);
         const source = model.sourceByKey.get(block.attrs.key);
-        if (!block.isTextblock || block.attrs.notes?.length || source == null || source !== firstSource + i - index) return null;
+        if (!block.isTextblock || block.attrs.notes?.length || block.attrs.layout?.bookmark != null ||
+            source == null || source !== firstSource + i - index) return null;
     }
     return { index, last };
 }
@@ -253,8 +254,12 @@ export function suggestDelete(editor, backward) {
 
 function showSuggestionNotice() {
     if (writeBlocked()) return;
-    review.status.textContent = inlineDraft() ? 'Submit or cancel this suggestion before editing outside its paragraphs.'
-        : 'To suggest a change, select text in consecutive editable paragraphs.';
+    if (inlineDraft()) review.status.textContent = 'Submit or cancel this suggestion before editing outside its paragraphs.';
+    else if (view.state.selection.$from.parent.attrs.layout?.bookmark != null) {
+        review.status.textContent = editing.allowEditing
+            ? 'Edit bookmarked text in Editing mode or open the document in Word to suggest changes.'
+            : 'Open the document in Word to suggest changes to bookmarked text.';
+    } else review.status.textContent = 'To suggest a change, select text in consecutive editable paragraphs.';
     showNotice(review.status.textContent);
 }
 

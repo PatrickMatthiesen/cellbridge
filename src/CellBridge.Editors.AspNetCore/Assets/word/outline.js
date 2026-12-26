@@ -38,7 +38,7 @@ function words(block) {
     return wordCounts.get(block);
 }
 
-function outlineHeading({ key, index, text, level }, heading) {
+function outlineHeading({ key, index, text, level, heading }) {
     if (!heading) {
         const item = document.createElement('li');
         const button = document.createElement('button');
@@ -71,25 +71,47 @@ function outlineHeading({ key, index, text, level }, heading) {
     return heading;
 }
 
+function uniqueLabels(items, label) {
+    const matches = new Map();
+    for (const item of items) {
+        const key = label(item);
+        matches.set(key, matches.has(key) ? null : item);
+    }
+    return matches;
+}
+
 function collectDocumentDetails(doc) {
     let wordCount = 0;
     let hasParagraph = false;
+    const previous = new Map(headings.map(heading => [heading.key, heading]));
     const rows = [];
     doc.forEach((block, _, index) => {
         wordCount += words(block);
         hasParagraph ||= block.isTextblock;
         const text = headingText(block);
-        if (text) rows.push({ key: block.attrs.key, index, text, level: String(headingLevel(block)) });
+        const { key } = block.attrs;
+        if (text) rows.push({ key, index, text, level: String(headingLevel(block)), heading: previous.get(key) });
     });
-    // Review and object restores can replace every block key without changing the outline.
-    const sameOutline = rows.length === headings.length && rows.every(({ text, level }, index) =>
-        headings[index].button.textContent === text && headings[index].item.dataset.level === level);
-    const previous = sameOutline ? null : new Map(headings.map(heading => [heading.key, heading]));
-    const next = rows.map((row, i) => outlineHeading(row, sameOutline ? headings[i] : previous.get(row.key)));
+    // Server restores can replace all block keys. Only reuse a label unique
+    // in both outlines, and never take a button already matched by key.
+    if (headings.length && rows.some(row => !row.heading)) {
+        const claimed = new Set(rows.map(row => row.heading));
+        const before = uniqueLabels(headings, h => h.item.dataset.level + ':' + h.button.textContent);
+        const after = uniqueLabels(rows, row => row.level + ':' + row.text);
+        for (const [label, row] of after) {
+            const heading = before.get(label);
+            if (row && !row.heading && heading && !claimed.has(heading)) row.heading = heading;
+        }
+    }
+    const next = rows.map(outlineHeading);
     if (next.length !== headings.length || next.some((heading, index) => heading !== headings[index])) {
-        const items = document.createDocumentFragment();
-        for (const heading of next) items.append(heading.item);
-        controls.outlineItems.replaceChildren(items);
+        const retained = new Set(next);
+        for (const heading of headings) if (!retained.has(heading)) heading.item.remove();
+        let current = controls.outlineItems.firstElementChild;
+        for (const { item } of next) {
+            if (current === item) current = current.nextElementSibling;
+            else controls.outlineItems.insertBefore(item, current);
+        }
     }
     headings = next;
     filterHeadings();

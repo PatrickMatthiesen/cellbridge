@@ -1133,7 +1133,7 @@ function pasteSuggestion({ editor, window }, text) {
 }
 
 test('inline suggestion replacements protect other paragraphs and keep draft undo local', async t => {
-    const data = { ...imported, canReview: true, revisions: [], comments: [] };
+    const data = { ...imported, canReview: true, revisions: [], comments: [], layout: { blocks: [{}, {}, { bookmark: 2 }] } };
     const fixture = await openWord(t, { data });
     const { editor, byId, saves } = fixture;
     change(fixture, byId('review-mode'), 'suggesting');
@@ -1142,6 +1142,10 @@ test('inline suggestion replacements protect other paragraphs and keep draft und
     select(fixture, first, 0, next, 4);
     pasteSuggestion(fixture, 'Crossing a protected block');
     assert.equal(editor.querySelector('#suggest-actions'), null);
+    select(fixture, next, 0);
+    pasteSuggestion(fixture, 'Inside a bookmark');
+    assert.match(byId('notice-text').textContent, /bookmarked text/);
+    assert.equal(editor.lastElementChild.textContent, 'Next paragraph');
 
     select(fixture, first, 0, first, 5);
     pasteSuggestion(fixture, 'Beta!');
@@ -4199,6 +4203,36 @@ test('Undo and Redo cross saved typing, a table edit and a comment protecting th
         assert.equal(body.history, index < 2 ? undefined : `proof-${index + 1}`);
         if (body.restore) assert.deepEqual(Object.keys(body), ['version', 'history', 'restore']);
     }
+});
+
+test('Word restore keeps distinct outline targets and falls back to the editor for an ambiguous heading', async t => {
+    const heading = (source, text) => ({ ...paragraph(source, [run(text, 0)]), style: 'heading1' });
+    const paragraphs = [heading(0, 'First'), heading(1, 'Second'), heading(2, 'Last')];
+    const fixture = await openWord(t, {
+        data: { ...reviewable, paragraphs }, history: true,
+        reviewResponse: () => ({ paragraphs: [paragraphs[0], heading(1, 'First'), paragraphs[2]] }),
+    });
+    const { editor, byId, document } = fixture;
+    const buttons = () => byId('outline-items').querySelectorAll('button');
+    change(fixture, byId('review-mode'), 'suggesting');
+    const text = textNode(fixture, editor, 'Second');
+    select(fixture, text, 0, text, text.length);
+    pasteSuggestion(fixture, 'First');
+    press(fixture, editor, 'Enter', { ctrlKey: true });
+    await setImmediate();
+    const [first, duplicate, last] = buttons();
+    assert.equal(first.textContent, duplicate.textContent);
+    duplicate.focus();
+    press(fixture, document.activeElement, 'z', { ctrlKey: true });
+    await setImmediate();
+    assert.equal(document.activeElement, editor);
+    assert.equal(buttons()[1].textContent, 'Second');
+    assert.equal(buttons()[2], last);
+    last.focus();
+    press(fixture, document.activeElement, 'y', { ctrlKey: true });
+    await setImmediate();
+    assert.equal(document.activeElement, last);
+    assert.equal(buttons()[1].textContent, 'First');
 });
 
 test('a conflict on restore keeps the current table and blocks further writes', async t => {
