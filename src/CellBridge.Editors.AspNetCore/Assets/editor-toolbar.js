@@ -711,6 +711,9 @@
 
     function revealFocus(target) {
         if (pointerTarget?.contains(target) || target.contains?.(pointerTarget)) return;
+        // A floating menu can extend past the strip. Scrolling the strip to its
+        // focused item can push the trigger out of view and dismiss the menu.
+        if (target.closest?.('[popover], #word-style-gallery[data-expanded]')) return;
         reveal(strip, target);
         reveal(tabList, target);
     }

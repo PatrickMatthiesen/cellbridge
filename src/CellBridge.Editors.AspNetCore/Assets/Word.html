@@ -186,25 +186,22 @@
                         </div>
                     </div>
                     <div class="editor-group word-styles" role="group" aria-label="Styles">
-                        <div id="word-style-gallery">
-                            <button id="style-normal" type="button" data-style="normal" aria-pressed="true" disabled><span>Normal</span></button>
-                            <button id="style-heading1" type="button" data-style="heading1" aria-pressed="false" tabindex="-1" disabled><span>Heading 1</span></button>
-                            <button id="style-heading2" type="button" data-style="heading2" aria-pressed="false" tabindex="-1" disabled><span>Heading 2</span></button>
-                            <button id="style-heading3" type="button" data-style="heading3" aria-pressed="false" tabindex="-1" disabled><span>Heading 3</span></button>
-                            <button id="style-quote" type="button" data-style="quote" aria-pressed="false" tabindex="-1" disabled><span>Quote</span></button>
+                        <div class="word-style-strip">
+                            <div id="word-style-gallery" role="group" aria-label="Paragraph style previews">
+                                <button id="style-normal" type="button" data-style="normal" aria-pressed="true" disabled><span>Normal</span></button>
+                                <button id="style-heading1" type="button" data-style="heading1" aria-pressed="false" tabindex="-1" disabled><span>Heading 1</span></button>
+                                <button id="style-heading2" type="button" data-style="heading2" aria-pressed="false" tabindex="-1" disabled><span>Heading 2</span></button>
+                                <button id="style-heading3" type="button" data-style="heading3" aria-pressed="false" tabindex="-1" disabled><span>Heading 3</span></button>
+                                <button id="style-quote" type="button" data-style="quote" aria-pressed="false" tabindex="-1" disabled><span>Quote</span></button>
+                            </div>
                         </div>
-                        <div class="editor-stack">
-                            <div class="editor-row">
-                                <button id="word-style-expand" class="editor-icon" type="button" aria-label="Expand paragraph styles" title="Expand paragraph styles"
-                                        aria-expanded="false" aria-controls="word-style-gallery" disabled>
-                                    <span class="gallery-label" aria-hidden="true">Styles</span>
-                                    <svg class="chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
-                                </button>
-                            </div>
-                            <div class="editor-row">
-                                <button id="word-style-edit" class="editor-icon" type="button" aria-label="Edit style" title="Edit style" aria-haspopup="dialog"
-                                        aria-controls="object-dialog" aria-expanded="false" hidden disabled data-icon="edit"></button>
-                            </div>
+                        <div class="word-style-actions">
+                            <button id="word-style-expand" class="editor-icon" type="button" aria-label="Expand paragraph styles" title="Expand paragraph styles"
+                                    aria-expanded="false" aria-controls="word-style-gallery" disabled>
+                                <svg class="chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                            </button>
+                            <button id="word-style-edit" class="editor-icon" type="button" aria-label="Edit style" title="Edit style" aria-haspopup="dialog"
+                                    aria-controls="object-dialog" aria-expanded="false" hidden disabled data-icon="edit"></button>
                         </div>
                     </div>
                     <div class="editor-group" role="group" aria-label="Editing">

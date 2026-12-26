@@ -41,6 +41,7 @@ internal static partial class WordEditingPackage
         {
             if (reuse?.Matches(_documentPath, _blocks.Length) != true)
                 reuse = null;
+            IndexStylePreviews();
             var blocks = new WordBlockLayout[_blocks.Length];
             var view = new WordEditingView(Project(layouts: blocks, reuse: reuse),
                 ReadRevisions(MaxRuns, MaxText, "The document exceeds the browser's revision limit."),

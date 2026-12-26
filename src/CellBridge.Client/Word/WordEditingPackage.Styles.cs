@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Serialization;
+using System.Xml;
 using System.Xml.Linq;
 
 namespace CellBridge.Client.Word;
@@ -26,6 +27,15 @@ internal sealed record WordStyleBorderEdit([property: JsonRequired] double Width
 internal static partial class WordEditingPackage
 {
     private const int MaxStyleSpacingTwips = 31_680;
+    private const int MaxParagraphStyles = 1_024;
+    private static readonly string[] BuiltInStyleKinds = ["normal", "heading1", "heading2", "heading3", "quote"];
+
+    private static string BuiltInStyleId(string kind) => kind switch
+    {
+        "normal" => "Normal",
+        "quote" => "Quote",
+        _ => "Heading" + kind[^1]
+    };
 
     internal static MemoryStream EditStyle(Stream input, WordStyleEdit edit) =>
         WithProjectionDocument(input, document => document.EditStyle(edit),
@@ -79,10 +89,14 @@ internal static partial class WordEditingPackage
 
         private IEnumerable<KeyValuePair<string, XElement>> ParagraphStyles() =>
             _stylesById.Where(pair => (string?)pair.Value.Attribute(W("type")) == "paragraph")
-                .Take(1_024);
+                .Take(MaxParagraphStyles);
 
         private WordStyleLayout[] ReadStyles() =>
-            ParagraphStyles().Select(pair =>
+            ParagraphStyles().OrderBy(pair =>
+            {
+                var kind = StyleIdentities(pair.Key, pair.Value).FirstOrDefault();
+                return kind is null ? BuiltInStyleKinds.Length : Array.IndexOf(BuiltInStyleKinds, kind);
+            }).Select(pair =>
             {
                 var (id, style) = pair;
                 var name = AttributeValue(style.Element(W("name")));
@@ -93,8 +107,143 @@ internal static partial class WordEditingPackage
                     editable && !HasInheritedNumbering(reference), editable, editable && CanEditStyleOutlineLevel(id, style));
             }).ToArray();
 
+        private IEnumerable<string> StyleIdentities(string id, XElement style)
+        {
+            if (KnownStyle(id) is { } idKind)
+                yield return idKind;
+            foreach (var name in style.Elements(W("name")))
+                if (KnownStyle(AttributeValue(name)?.Trim()) is { } nameKind)
+                    yield return nameKind;
+            foreach (var aliases in style.Elements(W("aliases")))
+                foreach (var alias in AttributeValue(aliases)?.Split(',', StringSplitOptions.TrimEntries) ?? [])
+                    if (KnownStyle(alias) is { } aliasKind)
+                        yield return aliasKind;
+        }
+
+        // Index previews for this view without adding them to styles.xml. The same
+        // style reader resolves inheritance and eligibility for saved styles and previews.
+        private void IndexStylePreviews()
+        {
+            // Do not turn an entirely protected or invalid style catalog into an
+            // editable one by introducing a new base.
+            if (!CanChangeStyleDefinitions || !HasApplicableStyle) return;
+            var remaining = MaxParagraphStyles - ParagraphStyles().Count();
+            // The basic gallery already handles documents without paragraph styles.
+            if (remaining is 0 or MaxParagraphStyles) return;
+
+            var occupied = _stylesById.SelectMany(pair => StyleIdentities(pair.Key, pair.Value)).ToHashSet(StringComparer.Ordinal);
+            if (BuiltInStyleKinds.All(occupied.Contains) || !ReserveReferencedBuiltIns(occupied)) return;
+
+            var normal = DefaultStyleKind == "normal" && _defaultStyleId is not null ? _defaultStyleId :
+                _idsByStyle.GetValueOrDefault("normal") ?? ParagraphStyles().FirstOrDefault(pair =>
+                    StyleIdentities(pair.Key, pair.Value).Contains("normal")).Key;
+            foreach (var kind in BuiltInStyleKinds)
+            {
+                if (occupied.Contains(kind) || !LatentStyleAllowsCreation(kind)) continue;
+                var parent = kind == "normal" ? null : normal;
+                if (kind != "normal" && parent is null) continue;
+                var id = BuiltInStyleId(kind);
+                // Never set the default on a prospective style. That would change
+                // paragraphs outside the selection when a new style is first used.
+                _stylesById.Add(id, CreateBuiltInStyle(kind, id, parent));
+                if (!CanEditStyleDefinition(id) || HasInheritedNumbering(StyleReference(id)))
+                {
+                    _stylesById.Remove(id);
+                    continue;
+                }
+                if (kind == "normal") normal ??= id;
+                if (--remaining == 0) break;
+            }
+        }
+
+        private void IncludeStyleDefinition(XElement style)
+        {
+            // These are the only unparented entries in the index. Write just the
+            // selected style and, if required, its newly generated Normal base.
+            if (AttributeValue(style.Element(W("basedOn"))) is { } id && _stylesById[id].Parent is null)
+                _styles!.Root!.Add(_stylesById[id]);
+            _styles!.Root!.Add(style);
+            _changes[_stylesPath!] = _styles;
+        }
+
+        private bool LatentStyleAllowsCreation(string kind)
+        {
+            foreach (var latent in _styles!.Root!.Elements(W("latentStyles")))
+            {
+                var exceptions = latent.Elements(W("lsdException"))
+                    .Where(style => KnownStyle((string?)style.Attribute(W("name"))) == kind).Take(2).ToArray();
+                if (exceptions.Length > 1 || IsSet("locked", "defLockedState") || IsSet("semiHidden", "defSemiHidden"))
+                    return false;
+
+                bool IsSet(string setting, string defaultSetting) =>
+                    ((string?)exceptions.FirstOrDefault()?.Attribute(W(setting)) ??
+                        (string?)latent.Attribute(W(defaultSetting))) is { } value && !IsOff(value);
+            }
+            return true;
+        }
+
+        private bool ReserveReferencedBuiltIns(HashSet<string> occupied)
+        {
+            // Defining a previously missing ID could activate formatting elsewhere in the package.
+            foreach (var part in new[] { _document, _styles, _numbering })
+                if (part is not null)
+                    foreach (var element in part.Descendants())
+                        if (element.Name.Namespace == _word && IsStyleReference(element.Name.LocalName) &&
+                            KnownStyle(AttributeValue(element)) is { } kind)
+                            occupied.Add(kind);
+
+            try
+            {
+                foreach (var path in OtherStyleStoryPaths().Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    using var stream = _zip.OpenPart(path);
+                    using var reader = XmlReader.Create(stream, new XmlReaderSettings
+                    {
+                        DtdProcessing = DtdProcessing.Prohibit,
+                        MaxCharactersInDocument = _zip.PartLength(path)
+                    });
+                    while (reader.Read())
+                    {
+                        if (reader.Depth > _limits.MaxXmlDepth)
+                            return false;
+                        if (reader.NodeType == XmlNodeType.Element && reader.NamespaceURI == _word.NamespaceName &&
+                            IsStyleReference(reader.LocalName) && KnownStyle(reader.GetAttribute("val", reader.NamespaceURI)) is { } kind)
+                            occupied.Add(kind);
+                    }
+                }
+                return true;
+            }
+            catch (Exception error) when (error is InvalidDataException or IOException or XmlException)
+            {
+                return false;
+            }
+        }
+
+        private IEnumerable<string> OtherStyleStoryPaths()
+        {
+            var types = _types.Root!;
+            var defaults = types.Elements(ContentTypes + "Default").Where(IsStoryType)
+                .Select(type => (string?)type.Attribute("Extension")).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            return types.Elements(ContentTypes + "Override").Where(IsStoryType)
+                .Select(type => ((string?)type.Attribute("PartName"))?.TrimStart('/') ?? "")
+                .Concat(_zip.PartPaths.Where(path => defaults.Contains(Path.GetExtension(path).TrimStart('.'))));
+
+            static bool IsStoryType(XElement type) => (string?)type.Attribute("ContentType") is
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml" or
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml" or
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml" or
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml" or
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml" or
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.glossary+xml";
+        }
+
+        private static bool IsStyleReference(string name) =>
+            name is "pStyle" or "rStyle" or "tblStyle" or "basedOn" or "next" or "link" or "styleLink" or "numStyleLink";
+
+        private bool CanChangeStyleDefinitions => !_locked && !_trackChanges && !_hasStylesWithEffects && _displayableDefaults;
+
         private bool CanEditStyleDefinition(string id) =>
-            !_locked && !_trackChanges && !_hasStylesWithEffects && _displayableDefaults && IsEditableStyleId(id) &&
+            CanChangeStyleDefinitions && IsEditableStyleId(id) &&
             StyleAllowsDisplay(id, "paragraph") && ReadAlignment(null, id) is not null &&
             ReadStyleInheritance(id) is { } chain && chain.Styles.All(IsSafeStyleDefinition);
 
@@ -138,8 +287,13 @@ internal static partial class WordEditingPackage
 
         internal MemoryStream EditStyle(WordStyleEdit edit)
         {
-            if (edit is null || !IsEditableStyleId(edit.Id) || !CanEditStyleDefinition(edit.Id))
+            if (edit is null || !IsEditableStyleId(edit.Id))
                 throw new InvalidDataException("Choose an editable paragraph style in this document.");
+            if (!_stylesById.ContainsKey(edit.Id) && KnownStyle(edit.Id) is { } kind && edit.Id == BuiltInStyleId(kind))
+                IndexStylePreviews();
+            if (!_stylesById.TryGetValue(edit.Id, out var style) || !CanEditStyleDefinition(edit.Id))
+                throw new InvalidDataException("Choose an editable paragraph style in this document.");
+            if (style.Parent is null) IncludeStyleDefinition(style);
             return edit.Kind switch
             {
                 "applyStyle" when edit.Properties is null && edit.Sources is { Length: > 0 and <= MaxParagraphs } sources =>

@@ -14,6 +14,209 @@ public sealed class WordStyleEditTests
     private static readonly XNamespace Word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
     [Fact]
+    public void KeepsTheBuiltInGalleryAfterTheFirstHeadingSave()
+    {
+        using var input = CreateSimplePackage();
+        var blank = WordEditingPackage.ReadView(input);
+        Assert.Empty(blank.Layout.Styles);
+
+        blank.Paragraphs[0] = blank.Paragraphs[0] with { Style = "heading1" };
+        input.Position = 0;
+        using var firstSave = WordEditingPackage.Apply(input, blank.Paragraphs);
+        var partial = WordEditingPackage.ReadView(firstSave);
+        Assert.Equal(new[] { "Normal", "Heading1" }, StyleIds(firstSave));
+        Assert.Equal(new[] { "Normal", "Heading1", "Heading2", "Heading3", "Quote" },
+            partial.Layout.Styles.Select(style => style.Id));
+        Assert.All(partial.Layout.Styles, style => Assert.True(style.CanApply && style.Editable));
+        Assert.True(partial.Layout.Blocks[1].Paragraph?.CanApplyStyle);
+        var heading = partial.Layout.Styles[2];
+        Assert.Equal("heading 2", heading.Name);
+        Assert.Equal(15, heading.Paragraph?.Size);
+        Assert.True(heading.Paragraph?.Bold);
+        Assert.True(heading.Paragraph?.KeepNext);
+        Assert.Equal(2, heading.Paragraph?.OutlineLevel);
+        Assert.False(heading.CanEditOutlineLevel);
+        Assert.Equal(18, partial.Layout.Styles[4].Paragraph?.Left);
+        Assert.True(partial.Layout.Styles[4].Paragraph?.Italic);
+
+        partial.Paragraphs[2] = partial.Paragraphs[2] with { Runs = [new WordRunProjection("Edited body")] };
+        firstSave.Position = 0;
+        using var textSave = WordEditingPackage.Apply(firstSave, partial.Paragraphs);
+        Assert.Equal(ReadPart(firstSave, "word/styles.xml"), ReadPart(textSave, "word/styles.xml"));
+        textSave.Position = 0;
+        using var secondSave = WordEditingPackage.EditStyle(textSave, new("applyStyle", "Heading2", [1]));
+        var reopened = WordEditingPackage.ReadView(secondSave);
+        Assert.Equal(new[] { "Normal", "Heading1", "Heading2" }, StyleIds(secondSave));
+        Assert.Equal(partial.Layout.Styles, reopened.Layout.Styles);
+        Assert.Equal("heading2", reopened.Paragraphs[1].Style);
+        Assert.Equal(heading.Paragraph, reopened.Layout.Blocks[1].Paragraph! with { CanApplyStyle = false });
+        foreach (var index in new[] { 0, 2 })
+            Assert.True(XNode.DeepEquals(ReadBody(textSave)[index], ReadBody(secondSave)[index]));
+        Assert.Equal(OtherStyles(firstSave, "Heading2"), OtherStyles(secondSave, "Heading2"));
+        AssertValid(secondSave);
+    }
+
+    [Fact]
+    public void EditsAMissingHeadingWithItsImportedBaseAndLeavesOtherStylesAndParagraphsAlone()
+    {
+        using var input = CreatePackage();
+        var view = WordEditingPackage.ReadView(input);
+        Assert.Equal(new[] { "Normal", "Heading1", "Heading2", "Heading3", "Quote" },
+            view.Layout.Styles.Take(5).Select(style => style.Id));
+        var heading = view.Layout.Styles[3];
+        Assert.Equal(13, heading.Paragraph?.Size);
+        Assert.Equal(1.25, heading.Paragraph?.LineHeight);
+        Assert.Contains(view.Layout.Styles, style => style.Id == "Note" && style.CanApply);
+        Assert.Contains(view.Layout.Styles, style => style.Id == "Locked" && !style.Editable && !style.CanApply);
+
+        input.Position = 0;
+        using var unchanged = WordEditingPackage.EditStyle(input, new("updateStyle", "Heading3", Properties: new(Size: 13)));
+        Assert.Equal(input.ToArray(), unchanged.ToArray());
+
+        input.Position = 0;
+        using var updated = WordEditingPackage.EditStyle(input, new("updateStyle", "Heading3",
+            Properties: new(Size: 21, BeforeTwips: 180, Italic: true, Align: "center")));
+        var reopened = WordEditingPackage.ReadView(updated);
+        var edited = Assert.Single(reopened.Layout.Styles, style => style.Id == "Heading3");
+        Assert.Equal(21, edited.Paragraph?.Size);
+        Assert.Equal(9, edited.Paragraph?.Before);
+        Assert.Equal(1.25, edited.Paragraph?.LineHeight);
+        Assert.True(edited.Paragraph?.Italic);
+        Assert.Equal("center", edited.Align);
+        Assert.Equal(ReadPart(input, "word/document.xml"), ReadPart(updated, "word/document.xml"));
+        Assert.Equal(OtherStyles(input, "Heading3"), OtherStyles(updated, "Heading3"));
+        Assert.Equal(StyleIds(input).Append("Heading3"), StyleIds(updated));
+        AssertValid(updated);
+    }
+
+    [Fact]
+    public void WritesOnlyTheSelectedBuiltInAndItsMissingBase()
+    {
+        using var input = CreateSimplePackage("""
+            <w:style w:type="paragraph" w:styleId="Custom" w:customStyle="1"><w:name w:val="Custom"/></w:style>
+            """);
+        var view = WordEditingPackage.ReadView(input);
+        var quote = Assert.Single(view.Layout.Styles, style => style.Id == "Quote");
+        Assert.True(quote.CanApply);
+
+        input.Position = 0;
+        using var output = WordEditingPackage.EditStyle(input, new("applyStyle", "Quote", [1]));
+        var reopened = WordEditingPackage.ReadView(output);
+        Assert.Equal(new[] { "Custom", "Normal", "Quote" }, StyleIds(output));
+        Assert.Null(ReadStyle(output, "Normal").Attribute(Word + "default"));
+        Assert.Equal("Normal", (string?)ReadStyle(output, "Quote").Element(Word + "basedOn")?.Attribute(Word + "val"));
+        Assert.Equal(view.Layout.Styles, reopened.Layout.Styles);
+        Assert.Null(reopened.Layout.Blocks[0].Paragraph?.StyleId);
+        Assert.Equal("Quote", reopened.Layout.Blocks[1].Paragraph?.StyleId);
+        Assert.True(XNode.DeepEquals(ReadBody(input)[0], ReadBody(output)[0]));
+        Assert.True(XNode.DeepEquals(ReadStyle(input, "Custom"), ReadStyle(output, "Custom")));
+        AssertValid(output);
+    }
+
+    [Fact]
+    public void KeepsImportedStylesAndDoesNotActivateConflictsOrDanglingStoryReferences()
+    {
+        using var input = CreateSimplePackage("""
+            <w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:name w:val="Normal"/></w:style>
+            <w:style w:type="paragraph" w:styleId="ImportedTitle">
+              <w:name w:val="heading 1"/><w:rPr><w:sz w:val="44"/></w:rPr>
+            </w:style>
+            <w:style w:type="paragraph" w:styleId="SideNote" w:customStyle="1">
+              <w:name w:val="Side note"/><w:aliases w:val="Remark, Heading 3"/>
+            </w:style>
+            <w:style w:type="character" w:styleId="QUOTE"><w:rPr><w:i/></w:rPr></w:style>
+            """, header: """<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Untouched</w:t></w:r></w:p>""");
+        var styles = WordEditingPackage.ReadView(input).Layout.Styles;
+        Assert.Equal(new[] { "Normal", "ImportedTitle", "SideNote" }, styles.Select(style => style.Id));
+        Assert.Equal(22, styles[1].Paragraph?.Size);
+        Assert.All(styles, style => Assert.True(style.CanApply && style.Editable));
+        foreach (var id in new[] { "Heading1", "Heading2", "Heading3", "Quote" })
+        {
+            input.Position = 0;
+            Assert.Throws<InvalidDataException>(() => WordEditingPackage.EditStyle(input, new("applyStyle", id, [0])));
+            input.Position = 0;
+            Assert.Throws<InvalidDataException>(() => WordEditingPackage.EditStyle(input,
+                new("updateStyle", id, Properties: new(Size: 22))));
+        }
+    }
+
+    [Theory]
+    [InlineData("<w:locked/>", false)]
+    [InlineData("<w:rPr><w:vanish/></w:rPr>", false)]
+    [InlineData("<w:pPr><w:numPr><w:numId w:val=\"1\"/></w:numPr></w:pPr>", true)]
+    public void DoesNotOfferBuiltInsThatWouldInheritAnUnsafeBase(string normalProperties, bool editable)
+    {
+        using var input = CreateSimplePackage($"""
+            <w:style w:type="paragraph" w:styleId="Normal" w:default="1">
+              <w:name w:val="Normal"/>{normalProperties}
+            </w:style>
+            """);
+        var normal = Assert.Single(WordEditingPackage.ReadView(input).Layout.Styles);
+        Assert.Equal("Normal", normal.Id);
+        Assert.Equal(editable, normal.Editable);
+        Assert.False(normal.CanApply);
+        input.Position = 0;
+        Assert.Throws<InvalidDataException>(() => WordEditingPackage.EditStyle(input, new("applyStyle", "Heading2", [0])));
+    }
+
+    [Theory]
+    [InlineData("<w:documentProtection w:edit=\"readOnly\" w:enforcement=\"1\"/>")]
+    [InlineData("<w:trackRevisions/>")]
+    public void DoesNotOfferMissingBuiltInsWhenStyleEditsAreBlocked(string settings)
+    {
+        using var input = CreateSimplePackage("""
+            <w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:name w:val="Normal"/></w:style>
+            """, settings);
+        var normal = Assert.Single(WordEditingPackage.ReadView(input).Layout.Styles);
+        Assert.False(normal.CanApply);
+        Assert.False(normal.Editable);
+        input.Position = 0;
+        Assert.Throws<InvalidDataException>(() => WordEditingPackage.EditStyle(input,
+            new("updateStyle", "Heading2", Properties: new(Size: 22))));
+    }
+
+    [Fact]
+    public void RespectsLatentStyleRestrictionsAndKeepsDanglingStyleBasesUnresolved()
+    {
+        using var input = CreateSimplePackage("""
+            <w:latentStyles>
+              <w:lsdException w:name="heading 1" w:locked="1"/>
+              <w:lsdException w:name="heading 2" w:semiHidden="1"/>
+            </w:latentStyles>
+            <w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:name w:val="Normal"/></w:style>
+            <w:style w:type="paragraph" w:styleId="Imported"><w:basedOn w:val="Heading3"/></w:style>
+            """);
+        var styles = WordEditingPackage.ReadView(input).Layout.Styles;
+        Assert.Equal(new[] { "Normal", "Quote", "Imported" }, styles.Select(style => style.Id));
+        Assert.False(styles[2].CanApply);
+        foreach (var id in new[] { "Heading1", "Heading2", "Heading3" })
+        {
+            input.Position = 0;
+            Assert.Throws<InvalidDataException>(() => WordEditingPackage.EditStyle(input,
+                new("updateStyle", id, Properties: new(Size: 22))));
+        }
+    }
+
+    [Fact]
+    public void KeepsNativeEntriesWithinTheGalleryLimit()
+    {
+        var styles = string.Concat(Enumerable.Range(1, 1_023).Select(index =>
+            $"""<w:style w:type="paragraph" w:styleId="Custom{index}" w:customStyle="1"/>"""));
+        using var input = CreateSimplePackage(styles);
+        var initial = WordEditingPackage.ReadView(input).Layout.Styles;
+        Assert.Equal(1_024, initial.Length);
+        Assert.Equal("Normal", initial[0].Id);
+        Assert.Equal("Custom1023", initial[^1].Id);
+
+        input.Position = 0;
+        Assert.Throws<InvalidDataException>(() => WordEditingPackage.EditStyle(input, new("applyStyle", "Heading2", [0])));
+        input.Position = 0;
+        using var output = WordEditingPackage.EditStyle(input, new("applyStyle", "Normal", [0]));
+        var reopened = WordEditingPackage.ReadView(output).Layout.Styles;
+        Assert.Equal(initial, reopened);
+    }
+
+    [Fact]
     public void AppliesNativeStyleToSeveralParagraphsAndPreservesItAcrossTextEdits()
     {
         using var input = CreatePackage();
@@ -286,6 +489,33 @@ public sealed class WordStyleEditTests
         return stream;
     }
 
+    private static MemoryStream CreateSimplePackage(string? styles = null, string? settings = null, string? header = null)
+    {
+        var stream = new MemoryStream();
+        using (var package = WordprocessingDocument.Create(stream, WordprocessingDocumentType.Document))
+        {
+            var main = package.AddMainDocumentPart();
+            Feed(main, $"""
+                <w:document xmlns:w="{Word}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                  <w:body>
+                    <w:p><w:r><w:t>Opening</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>Section</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>Body</w:t></w:r></w:p>
+                    {(header is null ? "" : """<w:sectPr><w:headerReference w:type="default" r:id="header"/></w:sectPr>""")}
+                  </w:body>
+                </w:document>
+                """);
+            if (styles is not null)
+                Feed(main.AddNewPart<StyleDefinitionsPart>(), $"""<w:styles xmlns:w="{Word}">{styles}</w:styles>""");
+            if (settings is not null)
+                Feed(main.AddNewPart<DocumentSettingsPart>(), $"""<w:settings xmlns:w="{Word}">{settings}</w:settings>""");
+            if (header is not null)
+                Feed(main.AddNewPart<HeaderPart>("header"), $"""<w:hdr xmlns:w="{Word}">{header}</w:hdr>""");
+        }
+        stream.Position = 0;
+        return stream;
+    }
+
     private static void Feed(OpenXmlPart part, string xml)
     {
         using var content = new MemoryStream(Encoding.UTF8.GetBytes(xml));
@@ -307,6 +537,9 @@ public sealed class WordStyleEditTests
 
     private static XElement ReadStyle(MemoryStream package, string id) =>
         Assert.Single(ReadXml(package, "word/styles.xml").Elements(Word + "style"), style => (string?)style.Attribute(Word + "styleId") == id);
+
+    private static string[] StyleIds(MemoryStream package) =>
+        ReadXml(package, "word/styles.xml").Elements(Word + "style").Select(style => style.Attribute(Word + "styleId")!.Value).ToArray();
 
     private static string[] OtherStyles(MemoryStream package, string id = "Note") =>
         ReadXml(package, "word/styles.xml").Elements(Word + "style")

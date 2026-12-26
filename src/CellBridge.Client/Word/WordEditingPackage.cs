@@ -1082,27 +1082,31 @@ internal static partial class WordEditingPackage
             if (_idsByStyle.TryGetValue(kind, out var existing))
                 return existing;
 
+            var preferredId = BuiltInStyleId(kind);
+            var id = preferredId;
+            for (var suffix = 1; _stylesById.ContainsKey(id); suffix++)
+                id = "CellBridge" + preferredId + suffix.ToString(CultureInfo.InvariantCulture);
+
+            var normal = kind == "normal" ? null :
+                DefaultStyleKind == "normal" && _defaultStyleId is { } defaultId ? defaultId : EnsureStyle("normal");
+            AddBuiltInStyle(kind, CreateBuiltInStyle(kind, id, normal, kind == "normal" && _defaultStyleId is null));
+            return id;
+        }
+
+        private XElement CreateBuiltInStyle(string kind, string id, string? normal, bool isDefault = false)
+        {
             var name = kind switch
             {
                 "normal" => "Normal",
                 "quote" => "Quote",
                 _ => "heading " + kind[^1]
             };
-            var preferredId = kind is "normal" or "quote" ? name : "Heading" + kind[^1];
-            var id = preferredId;
-            for (var suffix = 1; _stylesById.ContainsKey(id); suffix++)
-                id = "CellBridge" + preferredId + suffix.ToString(CultureInfo.InvariantCulture);
-
             var style = new XElement(W("style"), new XAttribute(W("type"), "paragraph"), new XAttribute(W("styleId"), id),
                 ValueElement("name", name));
-            if (kind == "normal" && _defaultStyleId is null)
-            {
+            if (isDefault)
                 style.SetAttributeValue(W("default"), "1");
-                _defaultStyleId = id;
-            }
-            if (kind != "normal")
+            if (normal is not null)
             {
-                var normal = DefaultStyleKind == "normal" && _defaultStyleId is { } defaultId ? defaultId : EnsureStyle("normal");
                 style.Add(ValueElement("basedOn", normal), ValueElement("next", normal), new XElement(W("qFormat")));
                 if (kind == "quote")
                 {
@@ -1125,15 +1129,21 @@ internal static partial class WordEditingPackage
                         })));
                 }
             }
+            return style;
+        }
 
+        private void AddBuiltInStyle(string kind, XElement style)
+        {
+            var id = style.Attribute(W("styleId"))!.Value;
             if (_styles is null)
                 CreateStylesPart();
             _styles!.Root!.Add(style);
             _stylesById.Add(id, style);
+            if ((string?)style.Attribute(W("default")) == "1")
+                _defaultStyleId = id;
             _styleInheritance.Clear();
             _idsByStyle.Add(kind, id);
             _changes[_stylesPath!] = _styles;
-            return id;
         }
 
         private void CreateStylesPart()

@@ -210,11 +210,15 @@ test('native style apply remaps a shifted paragraph after typing and submits the
 });
 
 test('native style wheel scrolls one compact preview and leaves the expanded grid to scroll vertically', async t => {
-    const { window, byId } = await openWord(t, { data: styledDocument(), phone: true });
+    const fixture = await openWord(t, { data: styledDocument() });
+    const { window, byId, document } = fixture;
     const gallery = byId('word-style-gallery');
-    const buttons = gallery.querySelectorAll('[data-style]');
+    const buttons = [...gallery.querySelectorAll('[data-style]')];
     Object.defineProperties(gallery, { scrollWidth: { value: 480 }, clientWidth: { value: 96 } });
     Object.defineProperty(buttons[1], 'offsetLeft', { value: 96 });
+    for (const [index, button] of buttons.entries()) {
+        Object.defineProperty(button, 'offsetTop', { value: 40 * Math.floor(index / 2) });
+    }
     const wheel = () => gallery.dispatchEvent(new window.WheelEvent('wheel', { deltaY: 40, cancelable: true }));
     assert.equal(wheel(), false);
     assert.equal(gallery.scrollLeft, 96);
@@ -222,6 +226,49 @@ test('native style wheel scrolls one compact preview and leaves the expanded gri
     assert.equal(wheel(), true);
     assert.equal(gallery.scrollLeft, 96);
     assert.equal(gallery.querySelector('[data-edit-style="Note"]').hidden, false);
+    assertSameNode(document.activeElement, buttons[2]);
+    press(fixture, buttons[2], 'ArrowUp');
+    assertSameNode(document.activeElement, buttons[0]);
+    press(fixture, buttons[0], 'ArrowDown');
+    assertSameNode(document.activeElement, buttons[2]);
+});
+
+test('a single-style gallery aligns with its strip and keeps both actions in the tab order', async t => {
+    const fixture = await openWord(t, { data: styledDocument(['Normal', 'Normal'], documentStyles.slice(0, 1)) });
+    const { editor, window, document, byId, saves } = fixture;
+    const gallery = byId('word-style-gallery');
+    const strip = gallery.parentElement;
+    const apply = byId('style-normal');
+    const edit = gallery.querySelector('[data-edit-style="Normal"]');
+    const trigger = byId('word-style-expand');
+    strip.getBoundingClientRect = () => new window.DOMRect(92, 56, 120, 48);
+    trigger.getBoundingClientRect = () => new window.DOMRect(216, 64, 36, 36);
+    assert.equal(strip.style.getPropertyValue('--style-total'), '1');
+    assertSameNode(apply.parentElement, edit.parentElement);
+    assert.equal(edit.hidden, true);
+    assert.equal(edit.tabIndex, -1);
+    const node = textNode(fixture, editor.firstElementChild, 'First');
+    select(fixture, node, 1, node, 4);
+    trigger.focus();
+    press(fixture, trigger, 'ArrowDown');
+    assert.equal(gallery.style.getPropertyValue('--gallery-width'), '120px');
+    assert.equal(gallery.style.getPropertyValue('--gallery-left'), '92px');
+    assert.equal(gallery.style.getPropertyValue('--gallery-top'), '56px');
+    assertSameNode(document.activeElement, apply);
+    assert.equal(edit.hidden, false);
+    assert.equal(edit.tabIndex, 0);
+    edit.focus();
+    assert.equal(apply.tabIndex, 0);
+    press(fixture, edit, 'Escape');
+    assertSameNode(document.activeElement, trigger);
+    assert.equal(edit.tabIndex, -1);
+    press(fixture, trigger, 'ArrowDown');
+    press(fixture, apply, 'F2');
+    assert.equal(byId('object-title').textContent, 'Edit style · Normal');
+    byId('object-cancel').click();
+    assertSameNode(document.activeElement, editor);
+    assert.equal(document.getSelection().toString(), 'irs');
+    assert.equal(saves.length, 0);
 });
 
 test('native style palette separates apply and edit, preserving the selected text and exact ID', async t => {
@@ -311,8 +358,15 @@ test('style gallery keyboard navigation preserves selection and applies the focu
     press(fixture, trigger, 'ArrowDown');
     assert.equal(trigger.getAttribute('aria-expanded'), 'true');
     assertSameNode(document.activeElement, normal);
+    // On a phone the floating gallery extends left of the strip's scroll button.
+    const strip = byId('editor-toolstrip');
+    Object.defineProperties(strip, { clientWidth: { value: 250 }, scrollWidth: { value: 900 } });
+    strip.getBoundingClientRect = () => new fixture.window.DOMRect(30, 80, 250, 40);
+    strip.scrollLeft = 600;
+    normal.getBoundingClientRect = () => new fixture.window.DOMRect(8, 84, 100, 40);
     press(fixture, normal, 'End');
     assertSameNode(document.activeElement, byId('style-quote'));
+    assert.equal(strip.scrollLeft, 600);
     press(fixture, document.activeElement, 'Escape');
     assert.equal(trigger.getAttribute('aria-expanded'), 'false');
     assertSameNode(document.activeElement, trigger);
