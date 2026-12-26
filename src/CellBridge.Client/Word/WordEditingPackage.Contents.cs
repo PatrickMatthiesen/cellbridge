@@ -653,11 +653,8 @@ internal static partial class WordEditingPackage
                 new XAttribute(W("leader"), "dot"), new XAttribute(W("pos"), InvariantNumber(WordPageSetup.Twips(width)))));
             var style = new XElement(W("style"), new XAttribute(W("type"), "paragraph"), new XAttribute(W("styleId"), styleId),
                 ValueElement("name", "Contents entry"), new XElement(W("pPr"), tabs));
-            if (_styles is null)
-                CreateStylesPart();
-            _styles!.Root!.Add(style);
+            AppendStyleDefinition(style);
             _stylesById.Add(styleId, style);
-            _changes[_stylesPath!] = _styles;
             return styleId;
         }
 

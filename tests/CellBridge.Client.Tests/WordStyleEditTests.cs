@@ -198,6 +198,53 @@ public sealed class WordStyleEditTests
     }
 
     [Fact]
+    public void ReservesStyleIdsAndNamesInBothMarkupCompatibilityBranches()
+    {
+        using var input = CreateSimplePackage("""
+            <w:style w:type="paragraph" w:styleId="Normal" w:default="1"/>
+            <mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                                 xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+              <mc:Choice Requires="w14">
+                <w:style w:type="paragraph" w:styleId="Heading2"/>
+              </mc:Choice>
+              <mc:Fallback>
+                <w:style w:type="paragraph" w:styleId="Imported"><w:name w:val="heading 3"/></w:style>
+              </mc:Fallback>
+            </mc:AlternateContent>
+            """);
+        Assert.Equal(new[] { "Normal", "Heading1", "Quote" },
+            WordEditingPackage.ReadView(input).Layout.Styles.Select(s => s.Id));
+        input.Position = 0;
+        Assert.Throws<InvalidDataException>(() => WordEditingPackage.EditStyle(input, new("applyStyle", "Heading2", [0])));
+        input.Position = 0;
+        using var output = WordEditingPackage.EditStyle(input, new("applyStyle", "Quote", [0]));
+        var alternate = XNamespace.Get("http://schemas.openxmlformats.org/markup-compatibility/2006") + "AlternateContent";
+        Assert.True(XNode.DeepEquals(ReadXml(input, "word/styles.xml").Element(alternate),
+            ReadXml(output, "word/styles.xml").Element(alternate)));
+    }
+
+    [Theory]
+    [InlineData(4077, true)]
+    [InlineData(4078, false)]
+    public void CountsCharacterStylesAndAGeneratedBaseAgainstTheWordLimit(int characters, bool spaceForNormal)
+    {
+        var styles = string.Concat(Enumerable.Range(1, characters).Select(index =>
+            $"""<w:style w:type="character" w:styleId="C{index}"/>"""));
+        using var input = CreateSimplePackage("""<w:style w:type="paragraph" w:styleId="Custom"/>""" + styles);
+        var gallery = WordEditingPackage.ReadView(input).Layout.Styles;
+        Assert.Equal(spaceForNormal, gallery.Any(style => style.Id == "Normal"));
+        Assert.DoesNotContain(gallery, style => style.Id == "Heading1");
+        input.Position = 0;
+        Assert.Throws<InvalidDataException>(() => WordEditingPackage.EditStyle(input, new("applyStyle", "Heading1", [0])));
+        if (!spaceForNormal) return;
+        input.Position = 0;
+        using var output = WordEditingPackage.EditStyle(input, new("applyStyle", "Normal", [1]));
+        Assert.Equal(4079, StyleIds(output).Length);
+        Assert.Equal("Normal", WordEditingPackage.ReadView(output).Layout.Blocks[1].Paragraph?.StyleId);
+        Assert.True(XNode.DeepEquals(ReadBody(input)[0], ReadBody(output)[0]));
+    }
+
+    [Fact]
     public void KeepsNativeEntriesWithinTheGalleryLimit()
     {
         var styles = string.Concat(Enumerable.Range(1, 1_023).Select(index =>

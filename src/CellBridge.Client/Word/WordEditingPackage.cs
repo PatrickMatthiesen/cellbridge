@@ -1135,15 +1135,12 @@ internal static partial class WordEditingPackage
         private void AddBuiltInStyle(string kind, XElement style)
         {
             var id = style.Attribute(W("styleId"))!.Value;
-            if (_styles is null)
-                CreateStylesPart();
-            _styles!.Root!.Add(style);
+            AppendStyleDefinition(style);
             _stylesById.Add(id, style);
             if ((string?)style.Attribute(W("default")) == "1")
                 _defaultStyleId = id;
             _styleInheritance.Clear();
             _idsByStyle.Add(kind, id);
-            _changes[_stylesPath!] = _styles;
         }
 
         private void CreateStylesPart()

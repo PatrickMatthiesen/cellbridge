@@ -75,7 +75,9 @@ export function selectedStyleId(block) {
     const source = model.sourceByKey.get(key);
     const saved = model.revision.layout.blocks[source]?.paragraph;
     const projection = model.revision.paragraphs[source];
-    if (saved?.styleId && (projection?.source !== source || projection.style === style)) return saved.styleId;
+    // A plain paragraph in a file without a default projects as "normal", but
+    // it has no native style yet. Keep the Normal command actionable.
+    if (saved && (projection?.source !== source || projection.style === style)) return saved.styleId ?? undefined;
     if (layout?.paragraph?.styleId && source == null) return layout.paragraph.styleId;
     return styleButtons.find(button => button.dataset.style.toLowerCase() === style)?.dataset.style;
 }
@@ -207,8 +209,9 @@ export function updateStyle(blocks, enabled, layoutEnabled) {
     galleryState = { id, writable, applicable };
     const selected = styleButtons.find(button => button.dataset.style === id);
     controls.style.disabled = !writable;
-    controls.style.setAttribute('aria-description', selected || id ? 'Current style: ' + (selected?.textContent ?? id) : 'Mixed styles');
-    controls.style.toggleAttribute('data-mixed', !selected);
+    controls.style.setAttribute('aria-description', id === null ? 'Mixed styles'
+        : id === undefined ? 'No paragraph style' : 'Current style: ' + (selected?.textContent ?? id));
+    controls.style.toggleAttribute('data-mixed', id === null);
     if (native) {
         editStyle.disabled = !writable || !nativeStyles.get(id)?.editable;
         editStyle.ariaLabel = editStyle.title = selected ? 'Edit ' + selected.textContent + ' style' : 'Edit style';

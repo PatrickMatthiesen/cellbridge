@@ -28,6 +28,8 @@ internal static partial class WordEditingPackage
 {
     private const int MaxStyleSpacingTwips = 31_680;
     private const int MaxParagraphStyles = 1_024;
+    // MS-OI29500, §17.7.4.17. Word's open limit covers every style type.
+    private const int MaxWordStyles = 4_079;
     private static readonly string[] BuiltInStyleKinds = ["normal", "heading1", "heading2", "heading3", "quote"];
 
     private static string BuiltInStyleId(string kind) => kind switch
@@ -131,7 +133,15 @@ internal static partial class WordEditingPackage
             // The basic gallery already handles documents without paragraph styles.
             if (remaining is 0 or MaxParagraphStyles) return;
 
-            var occupied = _stylesById.SelectMany(pair => StyleIdentities(pair.Key, pair.Value)).ToHashSet(StringComparer.Ordinal);
+            // Only direct styles can be edited. Reserve IDs and names from
+            // compatibility choices and fallbacks too, whichever branch Word selects.
+            var occupied = new HashSet<string>(StringComparer.Ordinal);
+            var count = 0;
+            foreach (var style in _styles!.Root!.Descendants(W("style")))
+            {
+                if (++count >= MaxWordStyles) return;
+                occupied.UnionWith(StyleIdentities((string?)style.Attribute(W("styleId")) ?? "", style));
+            }
             if (BuiltInStyleKinds.All(occupied.Contains) || !ReserveReferencedBuiltIns(occupied)) return;
 
             var normal = DefaultStyleKind == "normal" && _defaultStyleId is not null ? _defaultStyleId :
@@ -141,7 +151,8 @@ internal static partial class WordEditingPackage
             {
                 if (occupied.Contains(kind) || !LatentStyleAllowsCreation(kind)) continue;
                 var parent = kind == "normal" ? null : normal;
-                if (kind != "normal" && parent is null) continue;
+                if (kind != "normal" && (parent is null ||
+                    count == MaxWordStyles - 1 && _stylesById[parent].Parent is null)) continue;
                 var id = BuiltInStyleId(kind);
                 // Never set the default on a prospective style. That would change
                 // paragraphs outside the selection when a new style is first used.
@@ -161,8 +172,23 @@ internal static partial class WordEditingPackage
             // These are the only unparented entries in the index. Write just the
             // selected style and, if required, its newly generated Normal base.
             if (AttributeValue(style.Element(W("basedOn"))) is { } id && _stylesById[id].Parent is null)
-                _styles!.Root!.Add(_stylesById[id]);
-            _styles!.Root!.Add(style);
+                AppendStyleDefinition(_stylesById[id]);
+            AppendStyleDefinition(style);
+        }
+
+        private void AppendStyleDefinition(XElement style)
+        {
+            if (_styles is null) CreateStylesPart();
+            var id = (string)style.Attribute(W("styleId"))!;
+            var count = 0;
+            foreach (var existing in _styles!.Root!.Descendants(W("style")))
+            {
+                if (++count >= MaxWordStyles)
+                    throw new InvalidDataException("This document has reached Word's style limit.");
+                if ((string?)existing.Attribute(W("styleId")) == id)
+                    throw new InvalidDataException("This style is already defined in the document.");
+            }
+            _styles.Root.Add(style);
             _changes[_stylesPath!] = _styles;
         }
 

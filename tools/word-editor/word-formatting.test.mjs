@@ -72,6 +72,21 @@ test('native style gallery applies exact document IDs to a mixed selection and r
     assert.equal(selected(), 'Lead');
 });
 
+test('applying Normal to a plain paragraph without a default assigns the native style', async t => {
+    const data = styledDocument(['Normal', 'Lead']);
+    data.layout.blocks[0].paragraph = { canApplyStyle: true };
+    const fixture = await openWord(t, { data, styleResponse: () => styledDocument(['Normal', 'Lead']) });
+    const { editor, byId, saves } = fixture;
+    select(fixture, textNode(fixture, editor.firstElementChild, 'First'), 2);
+    assert.equal(byId('word-style-expand').getAttribute('aria-description'), 'No paragraph style');
+    byId('style-normal').click();
+    await setImmediate();
+    assert.deepEqual(saves[0]?.body.styleEdit, { kind: 'applyStyle', id: 'Normal', sources: [0] });
+    byId('style-normal').click();
+    await setImmediate();
+    assert.equal(saves.length, 1);
+});
+
 test('a custom style can enter and leave the document outline without changing its text or appearance', async t => {
     const styles = structuredClone(documentStyles);
     styles[2].canEditOutlineLevel = true;
