@@ -23,6 +23,22 @@ Each page continues after the last file shown. Restart the search to see new
 files that sort earlier. Page links are specific to your account and search
 and expire after one hour.
 
+For Markdown and plain-text notes, [Find notes](find-notes.md) also searches
+the saved text, filters by tag and lists backlinks.
+
+## Recover a saved file
+
+Choose **Saved history** on a file to see up to 25 retained revisions per page.
+Use **Older revisions** for the next page. If the file changes while paging,
+return to the first page. Download an older revision to inspect it separately.
+Opening the history page leaves the live file unchanged.
+
+For OneNote, open the history of the section's `.one` file. **Check download**
+tests whether CellBridge can export that revision. If a save was still arriving
+or the export is unsupported, check the next older revision. Open a complete
+copy separately in OneNote. The `.onetoc2` file contains the index. OneNote's
+own **Page Versions** command depends on version links within a section.
+
 ## Follow saved activity
 
 On an enabled host, choose **Follow activity** on a file and then **Follow**.
@@ -109,6 +125,18 @@ A notebook folder name already in use is rejected. If creation stops after the
 index is committed, refresh the library to see what was stored. An index with
 no readable section has no launch button. The owner can remove an incomplete
 index using the file's **Delete** action.
+
+The index owner can add more sections in desktop OneNote when the host uses
+stored grants and the account can create documents. Grant access to each new
+section separately. In OneNote, choose **File** > **Info** > **View Sync Status**
+to check that the notebook is up to date. If an initial sync fails, keep the
+notebook open and preserve a local copy of any unsynced edits before retrying.
+If you paste the HTTPS notebook folder into the desktop **Open Notebook**
+dialog, choose **Open Notebook.onetoc2** when OneNote lists the folder contents.
+Use the [Microsoft Entra setup](authentication.md#microsoft-entra-sign-in)
+for native OAuth. Keep the public host and port stable between runs so OneNote
+can reopen the same location.
+See [native notebook support](onenote-online.md#tested-scope).
 
 ## Build and install the document CLI
 

@@ -1,7 +1,9 @@
 # Embed CellBridge in another host
 
-Document responses preserve the native media type only for `.docx`, `.xlsx` and
-`.pptx`. Other formats download as `application/octet-stream` attachments, even
+Document responses preserve the native media type for `.docx`, `.xlsx`, `.pptx`
+and their [macro-enabled counterparts](macro-enabled-office.md). Other formats,
+including [standalone and online OneNote exports](onenote-online.md), download
+as `application/octet-stream` attachments, even
 after rename or move. Responses include `nosniff` and a sandbox CSP. Direct
 downloads and history return HTTP 404 for unreadable documents; SOAP retains its
 protocol-specific permission errors.

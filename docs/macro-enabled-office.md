@@ -11,9 +11,13 @@ blank-document templates create DOCX, XLSX and PPTX.
 | DOCM | Supported | Existing package and VBA preserved | Download only |
 | PPTM | Supported | Existing package and VBA preserved | Download only |
 
-File-partition support here is verified with offline FSSHTTPB uploads. Live
-desktop Office save, reopen and coauthoring with macro-enabled files still
-need qualification.
+On Windows, Word, Excel and PowerPoint saved and reopened their respective
+macro-enabled formats over HTTPS against a PostgreSQL-backed test host.
+The host supplied test identities. Excel also reopened an XLSM workbook
+with a second writer's edit from the browser editor API. These files had
+no VBA project. Offline tests cover preservation of inert project bytes
+and rejection of changed VBA parts. Live coauthoring with an actual VBA
+project remains unverified.
 
 ## What survives a save
 

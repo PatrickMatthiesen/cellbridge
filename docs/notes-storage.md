@@ -9,17 +9,20 @@ files (`.onetoc2`). Extension checks are case-insensitive.
 OneNote admission checks the file-kind and revision-store GUIDs, header version,
 length and bounds of the header's chunk references. The section, notebook and
 embedded data remain opaque. Hosts can store and recover the original bytes of
-each file independently. Opening or editing a notebook through a native OneNote
-sync protocol is outside this support. See [MS-ONESTORE, section 2.3.1][header].
+each file independently. To synchronize with desktop OneNote, create or
+import the notebook through the [online file API](onenote-online.md).
+See [MS-ONESTORE, section 2.3.1][header].
 
 ## Saving and recovering notes
 
 Use `CreateAsync` or `ImportAsync` with the matching extension. To publish an
 edit, pass the complete replacement stream and the document's observed
 `LifecycleGeneration` and `LatestRevisionNumber` to
-`SaveWholeFileIfCurrentAsync`. Use the usual host write lease and pass its token.
-An authorized caller can save an empty current file without a token when no
-conflicting lease exists.
+`SaveWholeFileIfCurrentAsync`. For Markdown and plain text this conditional
+save can proceed without acquiring a new host lease. Active locks still apply.
+For a nonempty standalone OneNote file, acquire the usual host write lease and
+pass its token. An authorized caller can save an empty current file without
+a token when no conflicting lease exists.
 
 A stale version raises `WholeFileSaveConflictException`. After a successful
 save, an authorized retry with the same operation key, expected version, bytes

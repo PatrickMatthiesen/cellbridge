@@ -6,15 +6,22 @@ Optional .NET 11 libraries for typed customer-workspace lists. These libraries
 use a native list API and are independent of CellBridge's Office synchronization
 protocols.
 
-- `CellBridge.Lists` defines schemas, templates, validation, typed queries and
-  three-way merge previews.
+- `CellBridge.Lists` defines schemas, templates, validation, typed queries,
+  merge previews, calculated columns and collection forms.
 - `CellBridge.Lists.PostgreSql` stores JSONB records with workspace isolation,
   explicit list grants or an asynchronous host authority, conditional updates,
   references, numbering and audit.
 - `CellBridge.Lists.SqlServer` stores lists in SQL Server. It supports built-in
   grants or host authorization, typed queries, paging, views and audit.
-- `CellBridge.Lists.AspNetCore` provides opt-in HTTP endpoints, protected paging,
-  CSV/XLSX extracts and a restricted read-only OData feed.
+- `CellBridge.Lists.AspNetCore` provides HTTP endpoints, protected paging,
+  import previews, CSV/XLSX exports and a restricted read-only OData feed.
+
+Both storage providers support record history and restore, list archive and
+recovery, personal and shared views, defaults and uniqueness constraints.
+Hosts can opt into HTTP routes for authorized change feeds, batch edits,
+record discussions, summaries and rollups. Each operation checks current
+access. See the [Lists guide](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/lists.md)
+for provider setup, permissions and limits.
 
 The host supplies authentication and maps its validated principal to a stable
 `ListActor`. Database setup uses separate operator credentials; runtime uses a

@@ -11,8 +11,8 @@ public sealed class OneNotePageVersionTests
     private const string DraftText = "Unlinked draft", PriorText = "Prior version body", CurrentText = "Current page body";
     private const uint ContentChildren = 0x24001C1F, ElementChildren = 0x24001C20;
     private const uint VersionHistoryGraphSpaceContextNodes = 0x3400347B, HasVersionPages = 0x08003462;
-    // MS-ONE 2.2.86–87 gives both links the same single-context array shape.
-    // The property table lists the manifest key only. Use it on the proxy as a fixture assumption.
+    // MS-ONE 2.2.86–87 describes both links as single-context arrays.
+    // A native synchronized section used 0x3400347B on both the manifest and proxy.
     private const uint VersionContextNodes = VersionHistoryGraphSpaceContextNodes;
     private const uint UnicodeText = 0x1C001C22, CachedTitle = 0x1C001CF3, Modified = 0x18001D77, Author = 0x20001D79;
     private const uint ManagementIdentity = 0x1C001C30, TopologyCreated = 0x18001C65, Created = 0x14001D09;
