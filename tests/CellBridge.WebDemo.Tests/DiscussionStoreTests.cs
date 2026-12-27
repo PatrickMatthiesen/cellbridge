@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using CellBridge.Editors.AspNetCore;
 using CellBridge.WebDemo;
 using Microsoft.AspNetCore.DataProtection;
@@ -51,6 +52,38 @@ public sealed class DiscussionStoreTests
             entered.SetResult();
             await release.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
         }
+    }
+
+    [Fact]
+    public async Task StoreReadsProtectedSnapshotsThatPredateReviewDecisions()
+    {
+        using var root = new ReviewTestDirectory();
+        var protection = DataProtectionProvider.Create(root.KeyDirectory);
+        var store = new FileEditorDiscussionStore(new(root.Root, root.WebRoot), protection);
+        var key = new EditorDiscussionKey(Guid.NewGuid(), 1);
+        var legacy = new[]
+        {
+            new
+            {
+                key,
+                snapshot = new
+                {
+                    version = 1,
+                    threads = new[] { new { id = Guid.NewGuid(), anchor = new EditorDiscussionAnchor("version", 1, "Paragraph 1"),
+                        messages = new[] { new EditorDiscussionMessage("Owner", "thread before review", DateTimeOffset.UnixEpoch, []) } } },
+                    notices = Array.Empty<EditorDiscussionNotice>(),
+                },
+            },
+        };
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(legacy, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var protector = protection.CreateProtector("CellBridge.WebDemo.EditorDiscussions.v1");
+        await File.WriteAllBytesAsync(Path.Combine(root.Root, "discussions.bin"), protector.Protect(bytes));
+
+        var snapshot = Assert.IsType<EditorDiscussionSnapshot>(await store.ReadAsync(key, default));
+        Assert.Empty(snapshot.ReviewRequests);
+        var thread = Assert.Single(snapshot.Threads);
+        Assert.Null(thread.Suggestion);
+        Assert.Equal("thread before review", Assert.Single(thread.Messages).Text);
     }
 
     [Fact]

@@ -81,21 +81,29 @@ internal static partial class BrowserDocumentEndpoints
             var directory = context.RequestServices.GetService<IEditorDiscussionDirectory>();
             if (command.Action == "read")
             {
+                var canWrite = access.HasFlag(DocumentAccess.Write);
                 var candidates = canPost ? await DiscussionCandidatesAsync(documents, head, actor, directory, ct) : [];
+                var reviewers = canWrite ? await EligibleReviewersAsync(documents, head, actor, candidates, policy, ct) : [];
                 var latest = await RecheckDiscussionAsync(documents, actor, key, ct);
                 var currentAccess = await RequireAccessAsync(documents, actor, latest, DocumentAccess.Read, ct);
                 if (!SameDiscussionAuthority(head, latest) || access != currentAccess ||
                     canPost != await CanPostDiscussionAsync(latest, actor, currentAccess, policy, ct))
                     return DiscussionConflict();
+                var documentVersion = Version(latest.Package);
                 return Results.Json(new
                 {
                     snapshot.Version,
                     canPost,
-                    documentVersion = Version(latest.Package),
+                    canWrite,
+                    documentVersion,
+                    documentRevision = latest.Package.RevisionNumber.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     recipients = candidates.Select(candidate => new { id = CandidateId(candidate.Subject), name = candidate.DisplayName }),
+                    reviewRecipients = reviewers.Select(candidate => new { id = CandidateId(candidate.Subject), name = candidate.DisplayName }),
+                    reviewRequests = ReviewRequestsView(snapshot, documentVersion, actor, canPost),
                     threads = snapshot.Threads.Select(thread => new
                     {
                         thread.Id, thread.Anchor, thread.Messages, thread.Resolved,
+                        suggestion = SuggestionView(thread, documentVersion),
                         assignedTo = thread.Assignee?.Name,
                         assignee = thread.Assignee is { } person && candidates.Any(candidate => candidate.Subject == person.Subject)
                             ? CandidateId(person.Subject) : null,
@@ -105,6 +113,8 @@ internal static partial class BrowserDocumentEndpoints
 
             if (!canPost) return Error(403, "You do not have permission to post to this discussion.");
             if (command.Version != snapshot.Version) return DiscussionConflict();
+            if (command.Action is "requestReview" or "approve" or "requestChanges" or "acceptSuggestion" or "dismissSuggestion")
+                return await ChangeReviewAsync(command, context, actor, head, snapshot, access, documents, directory, policy, store, ct);
             return await ChangeDiscussionAsync(command, context, actor, head, format, snapshot, documents, directory, policy, store, ct);
 
             async ValueTask RecheckReadAsync(CancellationToken token)
@@ -117,6 +127,10 @@ internal static partial class BrowserDocumentEndpoints
         catch (DiscussionChangedException change)
         {
             return change.AnchorChanged ? DiscussionAnchorConflict() : DiscussionConflict();
+        }
+        catch (ReviewRevisionChangedException)
+        {
+            return ReviewRevisionConflict();
         }
         catch (DiscussionRecipientException)
         {
@@ -160,10 +174,11 @@ internal static partial class BrowserDocumentEndpoints
         CellBridgeDocumentService documents, IEditorDiscussionDirectory? directory, IEditorDiscussionReaderPolicy? policy,
         IEditorDiscussionStore store, CancellationToken ct)
     {
-        var creating = command.Action == "create";
+        var creating = command.Action is "create" or "propose";
         var posting = creating || command.Action == "reply";
         var assigning = command.Action == "assign";
-        if (!posting && !assigning && command.Action is not ("resolve" or "reopen")) return InvalidDiscussion();
+        if (command.Review is not null || !posting && !assigning && command.Action is not ("resolve" or "reopen"))
+            return InvalidDiscussion();
         if (creating ? command.Thread is not null : command.Anchor is not null || command.DocumentVersion is not null)
             return InvalidDiscussion();
         if (!posting && (command.Text is not null || command.Mentions is not null) ||
@@ -191,7 +206,7 @@ internal static partial class BrowserDocumentEndpoints
             var anchor = MakeDiscussionAnchor(command.Anchor, command.DocumentVersion, opened.Package.RevisionNumber,
                 format.Extension, opened.Content);
             if (anchor is null) return Error(422, "Select a supported location in this document.");
-            thread = new(Guid.NewGuid(), anchor, []);
+            thread = new(Guid.NewGuid(), anchor, []) { Suggestion = command.Action == "propose" ? new() : null };
         }
         else
         {
@@ -236,14 +251,10 @@ internal static partial class BrowserDocumentEndpoints
         if (creating) threads.Add(thread);
         else threads[index] = thread;
 
-        while (notices.Count > DiscussionNoticeLimit)
-        {
-            var oldestRead = notices.FindIndex(notice => notice.Read);
-            if (oldestRead < 0) return DiscussionFull();
-            notices.RemoveAt(oldestRead);
-        }
+        if (!TrimDiscussionNotices(notices)) return DiscussionFull();
         return DiscussionResult(await store.TryCommitAsync(key, snapshot.Version,
-            new(checked(snapshot.Version + 1), [.. threads], [.. notices]), RecheckPostAsync, ct), thread.Id);
+            snapshot with { Version = checked(snapshot.Version + 1), Threads = [.. threads], Notices = [.. notices] },
+            RecheckPostAsync, ct), thread.Id);
 
         async ValueTask RecheckPostAsync(CancellationToken token)
         {
@@ -272,6 +283,17 @@ internal static partial class BrowserDocumentEndpoints
             notices.RemoveAll(notice => notice.Subject == subject && notice.ThreadId == thread.Id && notice.Kind == kind);
             notices.Add(new(Guid.NewGuid(), thread.Id, subject, kind, now));
         }
+    }
+
+    private static bool TrimDiscussionNotices(List<EditorDiscussionNotice> notices)
+    {
+        while (notices.Count > DiscussionNoticeLimit)
+        {
+            var oldestRead = notices.FindIndex(notice => notice.Read);
+            if (oldestRead < 0) return false;
+            notices.RemoveAt(oldestRead);
+        }
+        return true;
     }
 
     private static async Task<IResult> ReadNoticeAsync(IEditorDiscussionStore store, EditorDiscussionKey key,
@@ -319,8 +341,9 @@ internal static partial class BrowserDocumentEndpoints
             foreach (var notice in item.Notices)
             {
                 if (notice.Subject != actor.Identity.Subject) continue;
+                var target = notice.Kind == "reviewRequest" ? "review" : "discussion";
                 visible.Add(new(notice.Id, notice.Kind, notice.Read, notice.Updated, Path.GetFileName(head.Path),
-                    $"{page}?discussion={notice.ThreadId:D}", api));
+                    $"{page}?{target}={notice.ThreadId:D}", api));
             }
         }
         await RecheckDiscussionAsync(documents, actor, source, ct);
@@ -393,7 +416,7 @@ internal static partial class BrowserDocumentEndpoints
     private static IResult InvalidDiscussion() => Error(400, "The discussion request is invalid.");
 
     private sealed record DiscussionCommand(string? Action, long? Version, string? DocumentVersion, DiscussionLocation? Anchor,
-        Guid? Thread, string? Text, string[]? Mentions, string? Assignee, Guid? Notice);
+        Guid? Thread, string? Text, string[]? Mentions, string? Assignee, Guid? Notice, Guid? Review);
     private sealed record DiscussionInboxItem(Guid Id, string Kind, bool Read, DateTimeOffset Updated,
         string Document, string Url, string Api);
     private sealed class DiscussionRecipientException : Exception;

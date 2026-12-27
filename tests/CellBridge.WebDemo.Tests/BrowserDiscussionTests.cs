@@ -202,6 +202,7 @@ public sealed partial class StandaloneEditorTests
         Assert.False((await reader.SendAsync(new { action = "read" })).GetProperty("canPost").GetBoolean());
         var create = new { action = "create", version = 0, writer.DocumentVersion, anchor = new { paragraph = 0 }, text = "Original" };
         await reader.SendAsync(create, HttpStatusCode.Forbidden);
+        await reader.SendAsync(create with { action = "propose" }, HttpStatusCode.Forbidden);
         await writer.SendAsync(create);
         var word = (await owner.GetFromJsonAsync<WordView>(path))!;
         var paragraph = Assert.Single(word.Paragraphs);
@@ -217,6 +218,10 @@ public sealed partial class StandaloneEditorTests
         Assert.NotEqual(writer.DocumentVersion, view.GetProperty("documentVersion").GetString());
         var thread = Assert.Single(view.GetProperty("threads").EnumerateArray());
         Assert.Equal(writer.DocumentVersion, thread.GetProperty("anchor").GetProperty("version").GetString());
+        var current = view.GetProperty("documentVersion").GetString();
+        var request = await writer.SendAsync(new { action = "requestReview", version = 1, documentVersion = current });
+        await reader.SendAsync(new { action = "approve", version = 2, documentVersion = current, review = request.GetProperty("review").GetGuid() },
+            HttpStatusCode.Forbidden);
     }
 
     [Fact]

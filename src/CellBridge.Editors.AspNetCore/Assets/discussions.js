@@ -7,6 +7,11 @@ const mentionLimit = 8;
 const idPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
+function suggestionState(suggestion) {
+    const outcome = { accepted: 'Accepted', dismissed: 'Dismissed', pending: 'Pending' }[suggestion.state];
+    return suggestion.obsolete ? `Obsolete · ${outcome}` : outcome;
+}
+
 function element(tag, text, properties) {
     const node = Object.assign(document.createElement(tag), properties);
     if (text) node.textContent = text;
@@ -26,18 +31,31 @@ function labelled(text, field) {
     return label;
 }
 
+function revisionLink(revision) {
+    const url = new URL(location.href);
+    url.searchParams.delete('discussion');
+    url.searchParams.delete('review');
+    url.searchParams.set('revision', revision);
+    return element('a', `Open revision ${revision}`, {
+        href: url.pathname + url.search, target: '_blank', rel: 'noopener',
+    });
+}
+
 export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
     const url = sameOriginDiscussionUrl(document.body.dataset.discussionUrl, location.href);
     if (!url || document.getElementById('editor-discussions')) return;
 
-    let activeTab = 'threads';
+    const query = new URL(location.href).searchParams;
+    let activeReview = idPattern.test(query.get('review') ?? '') ? query.get('review') : undefined;
+    let activeTab = activeReview ? 'review' : 'threads';
     let busy = false;
     let reloadPending = false;
     let selection;
     let pointerSelection;
     let inbox;
     let released = false;
-    const requested = new URL(location.href).searchParams.get('discussion');
+    let editorVersion;
+    const requested = query.get('discussion');
     const state = { view: null, drafts: new Map(), thread: idPattern.test(requested ?? '') ? requested : undefined };
 
     const toolbarButton = button('Discuss', () => open());
@@ -56,9 +74,10 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
     const tabs = element('nav');
     tabs.setAttribute('aria-label', 'Discussion views');
     const threadsButton = button('Threads', () => switchTab('threads'));
-    const inboxButton = button('Mentions and assignments', () => switchTab('inbox'), 'inbox');
+    const reviewButton = button('Review', () => switchTab('review'));
+    const inboxButton = button('Inbox', () => switchTab('inbox'), 'inbox');
     const refresh = button('Refresh', requestReload);
-    tabs.append(threadsButton, inboxButton, refresh);
+    tabs.append(threadsButton, reviewButton, inboxButton, refresh);
     const status = element('p', '', { className: 'editor-discussion-status' });
     status.setAttribute('role', 'status');
     const content = element('div', '', { className: 'editor-discussion-content' });
@@ -136,7 +155,7 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
     function setUnread(count) {
         toolbarButton.textContent = count ? `Discuss (${count})` : 'Discuss';
         toolbarButton.setAttribute('aria-label', count ? `Discussions, ${count} unread notifications` : 'Discussions');
-        inboxButton.textContent = count ? `Mentions and assignments (${count})` : 'Mentions and assignments';
+        inboxButton.textContent = count ? `Inbox (${count})` : 'Inbox';
     }
 
     async function loadInbox() {
@@ -153,10 +172,15 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
         const view = await request({ action: 'read' });
         if (!dialog.open) return;
         const previous = state.view;
+        const currentEditorVersion = snapshot()?.version;
         const changed = !previous || previous.version !== view.version || previous.canPost !== view.canPost ||
-            previous.documentVersion !== view.documentVersion || JSON.stringify(previous.recipients) !== JSON.stringify(view.recipients);
+            previous.canWrite !== view.canWrite || editorVersion !== currentEditorVersion ||
+            previous.documentVersion !== view.documentVersion ||
+            JSON.stringify(previous.recipients) !== JSON.stringify(view.recipients) ||
+            JSON.stringify(previous.reviewRecipients) !== JSON.stringify(view.reviewRecipients);
+        editorVersion = currentEditorVersion;
         applyDiscussionView(state, view);
-        if (activeTab === 'threads' && changed) render();
+        if (activeTab !== 'inbox' && changed) render();
     }
 
     async function change(command, draftKey) {
@@ -165,8 +189,16 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
                 const result = await request({ ...command, version: state.view.version });
                 if (draftKey) state.drafts.delete(draftKey);
                 if (result?.thread) state.thread = result.thread;
+                if (result?.review) activeReview = result.review;
                 await load();
-                status.textContent = 'Discussion updated.';
+                status.textContent = {
+                    acceptSuggestion: 'Suggestion accepted. Apply the change in the editor and save it separately.',
+                    dismissSuggestion: 'Suggestion dismissed.',
+                    requestReview: 'Review requested.',
+                    approve: 'Approval recorded for this revision.',
+                    requestChanges: 'Changes requested for this revision.',
+                    propose: 'Suggestion proposed.',
+                }[command.action] ?? 'Discussion updated.';
             } catch (error) {
                 if (error.status === 409 || error.status === 422) await load();
                 throw error;
@@ -180,9 +212,11 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
         const focusKey = focused?.dataset.discussionFocus;
         const caret = focused instanceof HTMLTextAreaElement ? [focused.selectionStart, focused.selectionEnd] : null;
         threadsButton.setAttribute('aria-pressed', String(activeTab === 'threads'));
+        reviewButton.setAttribute('aria-pressed', String(activeTab === 'review'));
         inboxButton.setAttribute('aria-pressed', String(activeTab === 'inbox'));
         content.replaceChildren();
         if (activeTab === 'inbox') renderInbox();
+        else if (activeTab === 'review') renderReview();
         else renderThreads();
         if (focusKey) {
             const replacement = [...content.querySelectorAll('[data-discussion-focus]')]
@@ -194,7 +228,7 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
 
     function renderInbox() {
         if (!inbox) return;
-        if (!inbox.notices.length) content.append(element('p', 'No mentions or assignments.'));
+        if (!inbox.notices.length) content.append(element('p', 'No notifications.'));
         const list = element('ul', '', { className: 'editor-discussion-items' });
         for (const notice of inbox.notices) {
             const href = sameOriginDiscussionUrl(notice.url, location.href);
@@ -202,7 +236,7 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
             if (!href || !endpoint) continue;
             const item = element('li');
             const link = element('a', notice.document, { href, target: '_blank', rel: 'noopener' });
-            const kind = notice.kind === 'assignment' ? 'Assignment' : 'Mention';
+            const kind = { assignment: 'Assignment', reviewRequest: 'Review request' }[notice.kind] ?? 'Mention';
             item.append(link, element('p', `${notice.read ? '' : 'Unread · '}${kind} · ${dateFormat.format(new Date(notice.updated))}`));
             if (!notice.read) {
                 const mark = button('Mark as read', () => void run(async () => {
@@ -225,13 +259,57 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
         if (inbox.more) content.append(element('p', 'Showing 100 notifications.'));
     }
 
+    function renderReview() {
+        const view = state.view;
+        if (!view) return;
+        const current = snapshot()?.version === view.documentVersion;
+        content.append(element('h3', `Review of saved revision ${view.documentRevision}`),
+            element('p', 'Approval is advisory. Browser and desktop saves remain available to writers.'));
+        if (!current) content.append(element('p', 'Reload the document to review the current saved revision.'));
+        const requests = view.reviewRequests;
+        if (!requests.length || requests[0].obsolete) content.append(element('p', 'No review requested for this revision.'));
+
+        if (view.canWrite && current) {
+            const select = element('select');
+            select.append(element('option', 'Any eligible reviewer', { value: '' }));
+            for (const recipient of view.reviewRecipients)
+                select.append(element('option', recipient.name, { value: recipient.id }));
+            const form = element('form', '', { className: 'editor-discussion-assignment' });
+            form.append(labelled('Request review from', select),
+                element('button', requests.length ? 'Request new review' : 'Request review', { type: 'submit' }));
+            form.addEventListener('submit', event => {
+                event.preventDefault();
+                void change({ action: 'requestReview', documentVersion: view.documentVersion, assignee: select.value || null });
+            });
+            content.append(form);
+        }
+
+        for (const [index, review] of requests.entries()) {
+            const item = element('details', '', { open: review.id === activeReview || index === 0 && !review.obsolete });
+            const outcome = { approved: 'Approved', changesRequested: 'Changes requested', pending: 'Pending' }[review.state];
+            const status = review.obsolete ? `Obsolete · ${outcome}` : review.superseded ? `Superseded · ${outcome}` : outcome;
+            item.append(element('summary', `Revision ${review.revision} · ${status}`),
+                element('p', `Requested by ${review.requestedBy} · ${dateFormat.format(new Date(review.created))}`),
+                element('p', review.reviewer ? `Reviewer: ${review.reviewer}` : 'Open to eligible reviewers'));
+            if (review.decidedBy) item.append(element('p',
+                `Decision by ${review.decidedBy} · ${dateFormat.format(new Date(review.decidedAt))}`));
+            if (review.obsolete) item.append(revisionLink(review.revision));
+            if (review.canDecide && current) {
+                const decide = action => void change({ action, review: review.id, documentVersion: review.version });
+                item.append(button('Approve', () => decide('approve')), button('Request changes', () => decide('requestChanges')));
+            }
+            content.append(item);
+        }
+    }
+
     function renderThreads() {
         const view = state.view;
         if (!view) return;
         const list = element('ul', '', { className: 'editor-discussion-items' });
         for (const thread of [...view.threads].reverse()) {
             const item = element('li');
-            const select = button(`${thread.anchor.label} · ${thread.resolved ? 'Resolved' : 'Open'} · ${thread.messages.length}`,
+            const label = thread.suggestion ? `Suggestion · ${suggestionState(thread.suggestion)}` : thread.resolved ? 'Resolved' : 'Open';
+            const select = button(`${thread.anchor.label} · ${label} · ${thread.messages.length}`,
                 () => { state.thread = thread.id; render(); }, thread.id);
             select.setAttribute('aria-pressed', String(thread.id === state.thread));
             const preview = element('p', thread.messages[0].text, { className: 'editor-discussion-preview' });
@@ -252,6 +330,19 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
     function renderThread(thread, view) {
         const details = element('section', '', { className: 'editor-discussion-thread' });
         details.append(element('h3', thread.anchor.label));
+        if (thread.suggestion) {
+            const suggestion = thread.suggestion;
+            details.append(element('p', `Suggestion · ${suggestionState(suggestion)}`));
+            if (suggestion.decidedBy) details.append(element('p',
+                `Decision by ${suggestion.decidedBy} · ${dateFormat.format(new Date(suggestion.decidedAt))}`));
+            if (suggestion.state === 'accepted') details.append(element('p', 'Apply accepted changes in the editor and save them separately.'));
+            if (view.canWrite && suggestion.state === 'pending' && !suggestion.obsolete && thread.anchor.version === snapshot()?.version) {
+                const decide = action => void change({ action, thread: thread.id, documentVersion: thread.anchor.version });
+                details.append(element('p', 'Accepting records a decision. Apply the proposed edit separately.'),
+                    button('Accept suggestion', () => decide('acceptSuggestion')),
+                    button('Dismiss suggestion', () => decide('dismissSuggestion')));
+            }
+        }
         const revisionText = `Revision ${thread.anchor.revision}`;
         if (thread.anchor.version === snapshot()?.version && thread.anchor.version === view.documentVersion) {
             details.append(element('p', revisionText), button('Go to location', () => {
@@ -266,12 +357,7 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
                 }
             }));
         } else {
-            const previous = new URL(location.href);
-            previous.searchParams.delete('discussion');
-            previous.searchParams.set('revision', thread.anchor.revision);
-            details.append(element('a', `Open ${revisionText.toLowerCase()}`, {
-                href: previous.pathname + previous.search, target: '_blank', rel: 'noopener',
-            }));
+            details.append(revisionLink(thread.anchor.revision));
         }
         if (thread.assignedTo) details.append(element('p', `Assigned to ${thread.assignedTo}`));
         for (const message of thread.messages) {
@@ -337,6 +423,8 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
             if (!thread) form.append(assignment(view, draft.assignee, value => { draft.assignee = value; }));
         }
         form.append(element('button', thread ? 'Post reply' : 'Start thread', { type: 'submit' }));
+        const propose = thread ? null : element('button', 'Propose change', { type: 'submit' });
+        if (propose) form.append(propose);
         form.addEventListener('submit', event => {
             event.preventDefault();
             if (!entry.value.trim()) {
@@ -349,7 +437,8 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
                 return;
             }
             void change({
-                action: thread ? 'reply' : 'create', text: entry.value, mentions: draft.mentions,
+                action: thread ? 'reply' : propose && event.submitter === propose ? 'propose' : 'create',
+                text: entry.value, mentions: draft.mentions,
                 ...(thread ? { thread: thread.id } : {
                     documentVersion: selection.version, anchor: selection.location, assignee: draft.assignee || null,
                 }),
@@ -358,13 +447,13 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
         content.append(form);
     }
 
-    if (state.thread) open();
+    if (state.thread || activeReview) open();
     else requestReload();
     const timer = setInterval(() => {
         if (document.hidden || busy) return;
         void run(async () => {
             await load();
-            if (dialog.open && activeTab === 'threads') await loadInbox();
+            if (dialog.open && activeTab !== 'inbox') await loadInbox();
         });
     }, 45_000);
     window.addEventListener('pagehide', event => {

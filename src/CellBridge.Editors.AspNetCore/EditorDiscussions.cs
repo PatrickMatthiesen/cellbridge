@@ -21,12 +21,18 @@ public sealed record EditorDiscussionMessage(string Author, string Text, DateTim
 public sealed record EditorDiscussionAssignee(string Subject, string Name);
 
 public sealed record EditorDiscussionThread(Guid Id, EditorDiscussionAnchor Anchor, EditorDiscussionMessage[] Messages,
-    bool Resolved = false, EditorDiscussionAssignee? Assignee = null);
+    bool Resolved = false, EditorDiscussionAssignee? Assignee = null)
+{
+    public EditorSuggestion? Suggestion { get; init; }
+}
 
 public sealed record EditorDiscussionNotice(Guid Id, Guid ThreadId, string Subject, string Kind,
     DateTimeOffset Updated, bool Read = false);
 
-public sealed record EditorDiscussionSnapshot(long Version, EditorDiscussionThread[] Threads, EditorDiscussionNotice[] Notices);
+public sealed record EditorDiscussionSnapshot(long Version, EditorDiscussionThread[] Threads, EditorDiscussionNotice[] Notices)
+{
+    public EditorReviewRequest[] ReviewRequests { get; init; } = [];
+}
 
 public sealed record EditorDiscussionInboxDocument(EditorDiscussionKey Key, EditorDiscussionNotice[] Notices);
 
@@ -34,9 +40,10 @@ public enum EditorDiscussionCommit { Saved, Conflict, Full }
 
 /// <summary>
 /// Stores review data independently of document bytes. Snapshots must be detached or immutable to readers.
-/// A commit must atomically compare the current version (zero for a missing key) and replace both threads
-/// and notifications. Call the authorization callback immediately before publication and abandon the
-/// commit if it throws. Keep the inbox query bounded and return only notifications for its requested subject.
+/// A commit must atomically compare the current version (zero for a missing key) and replace the entire
+/// snapshot, including threads, review requests and notifications. Call the authorization callback
+/// immediately before publication and abandon the commit if it throws. Keep the inbox query bounded
+/// and return only notifications for its requested subject.
 /// </summary>
 public interface IEditorDiscussionStore
 {
