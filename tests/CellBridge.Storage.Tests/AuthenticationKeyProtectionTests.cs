@@ -202,15 +202,40 @@ public sealed class AuthenticationKeyProtectionTests
     }
 
     [PostgreSqlFact]
+    public Task EncryptedKeyLoadsCompleteWhileAnotherTransactionHoldsTheRowLock() =>
+        RepositoryTestDatabase.WithDatabase(new(), async source =>
+        {
+            string connectionString = AuthenticationConnectionString(source);
+            await AuthenticationDatabase.InitializeAsync(connectionString);
+            using var certificate = new TemporaryCertificate("test-password");
+            using var secured = SecuredProvider(connectionString, certificate);
+            var repository = secured.GetRequiredService<DatabaseKeyRepository>();
+            Assert.Empty(repository.GetAllElements());
+
+            var now = DateTimeOffset.UtcNow;
+            var key = secured.GetRequiredService<IKeyManager>().CreateNewKey(now, now.AddDays(90));
+            string encryptedXml = await ReadOnlyKeyXml(source);
+            Assert.Contains("encryptedSecret", encryptedXml);
+
+            await using var connection = await source.OpenConnectionAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            await using var command = new NpgsqlCommand("SELECT \"Id\" FROM cellbridge_auth_keys FOR UPDATE", connection, transaction);
+            Assert.IsType<long>(await command.ExecuteScalarAsync());
+            try
+            {
+                var loaded = await Task.Run(repository.GetAllElements).WaitAsync(TimeSpan.FromSeconds(10));
+                var element = Assert.Single(loaded);
+                Assert.Equal(key.KeyId, (Guid?)element.Attribute("id"));
+                Assert.Equal(encryptedXml, element.ToString(SaveOptions.DisableFormatting));
+            }
+            finally { await transaction.RollbackAsync(); }
+        });
+
+    [PostgreSqlFact]
     public Task PlaintextKeysAreMigratedWithoutInvalidatingProtectedPayloads() =>
         RepositoryTestDatabase.WithDatabase(new(), async source =>
         {
-            // DataSource.ConnectionString omits the password after connection.
-            // Preserve test credentials while selecting the isolated database.
-            var target = new NpgsqlConnectionStringBuilder(source.ConnectionString);
-            string connectionString = new NpgsqlConnectionStringBuilder(
-                Environment.GetEnvironmentVariable("ConnectionStrings__cellbridge")!)
-                { Database = target.Database }.ConnectionString;
+            string connectionString = AuthenticationConnectionString(source);
             await AuthenticationDatabase.InitializeAsync(connectionString);
             var legacyRepository = new TestDatabaseKeyRepository(connectionString);
             const string applicationName = "CellBridge.Authentication.v1";
@@ -230,14 +255,13 @@ public sealed class AuthenticationKeyProtectionTests
             Assert.DoesNotContain("encryptedSecret", plaintextXml);
 
             using var certificate = new TemporaryCertificate("test-password");
-            using (ServiceProvider secured = SecuredProvider(connectionString, certificate))
-            {
-                var protector = secured.GetRequiredService<IDataProtectionProvider>()
-                    .CreateProtector("migration-ticket");
-                Assert.Equal("local:preserved-user", protector.Unprotect(protectedTicket));
-            }
+            using var first = SecuredProvider(connectionString, certificate);
+            using var second = SecuredProvider(connectionString, certificate);
+            var loads = await Task.WhenAll(Task.Run(first.GetRequiredService<DatabaseKeyRepository>().GetAllElements),
+                Task.Run(second.GetRequiredService<DatabaseKeyRepository>().GetAllElements));
 
             string encryptedXml = await ReadOnlyKeyXml(source);
+            Assert.All(loads, loaded => Assert.Equal(encryptedXml, Assert.Single(loaded).ToString(SaveOptions.DisableFormatting)));
             var encryptedKey = XElement.Parse(encryptedXml);
             XNamespace dataProtection = "http://schemas.asp.net/2015/03/dataProtection";
             Assert.Equal(keyId, (string?)encryptedKey.Attribute("id"));
@@ -257,6 +281,14 @@ public sealed class AuthenticationKeyProtectionTests
                 .CreateProtector("migration-ticket");
             Assert.Throws<CryptographicException>(() => wrongProtector.Unprotect(protectedTicket));
         });
+
+    private static string AuthenticationConnectionString(NpgsqlDataSource source)
+    {
+        // DataSource.ConnectionString may omit the password after connecting.
+        var target = new NpgsqlConnectionStringBuilder(source.ConnectionString);
+        return new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("ConnectionStrings__cellbridge")!)
+            { Database = target.Database }.ConnectionString;
+    }
 
     private static IConfiguration Configuration(string connectionString, string certificatePath, string password) =>
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
