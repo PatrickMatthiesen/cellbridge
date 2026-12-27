@@ -53,8 +53,8 @@ public static class IndexedDocumentPublicationBuilder
         OfficePackageValidation.ValidatedDocumentResult? validation = null;
         // Creation also supports opaque host content. Detect ZIPs with a prefix
         // by their end record so they receive the same checks as ordinary ZIPs.
-        if (Path.GetExtension(path).ToLowerInvariant() is ".docx" or ".xlsx" or ".pptx" &&
-            (bytes.AsSpan().StartsWith("PK"u8) || OfficePackageValidation.FindEnd(bytes) >= 0))
+        if (OfficeDocumentFormat.ForPath(path) is { } format &&
+            (format.MacroEnabled || bytes.AsSpan().StartsWith("PK"u8) || OfficePackageValidation.FindEnd(bytes) >= 0))
         {
             using var input = new MemoryStream(bytes, writable: false);
             validation = await OfficePackageValidation.ValidateWholeFileAsync(input, path, limits.MaxDocumentBytes, cancellationToken);

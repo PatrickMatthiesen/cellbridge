@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Xml;
 using System.Xml.Linq;
+using CellBridge.AspNetCore;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 
@@ -74,9 +75,15 @@ internal sealed class ExcelPackage : IDisposable
             : new RawOfficeZip(editorInput, limits.PackageLimits, budget);
         try
         {
-            _workbookPart = requireStandardWorkbook
-                ? ExcelWorkbookPart.Find(part => LoadPart(part).CreateReader())
-                : "xl/workbook.xml";
+            var format = DetectWorkbookFormat();
+            _workbookPart = format.Path;
+            MacroEnabled = format.Format?.MacroEnabled == true;
+            if (MacroEnabled)
+            {
+                var macros = MacroPackageValidation.Inspect(format.Format!, _workbookPart, _zip.PartPaths,
+                    part => LoadPart(part).CreateReader(), CancellationToken.None);
+                _macroReadOnly = macros.ReadOnly;
+            }
             _workbookRelationships = RelationshipsPath(_workbookPart);
             var workbook = Root(_workbookPart, S + "workbook");
             _relationships = Root(_workbookRelationships, P + "Relationships");
@@ -108,9 +115,28 @@ internal sealed class ExcelPackage : IDisposable
             _zip.Dispose();
             throw;
         }
+
+        (string Path, OfficeDocumentFormat? Format) DetectWorkbookFormat()
+        {
+            const string conventional = "xl/workbook.xml";
+            if (requireStandardWorkbook || !_zip.Contains(conventional))
+                return ExcelWorkbookPart.Find(part => LoadPart(part).CreateReader());
+            if (!_zip.Contains(ContentTypes))
+                return (conventional, null);
+            using var manifest = LoadPart(ContentTypes).CreateReader();
+            var selected = OfficeDocumentFormat.ForMainContentType(ExcelWorkbookPart.ReadContentType(manifest, conventional, default,
+                out bool hasMacroMain, out bool hasVba));
+            if (!hasMacroMain && hasVba)
+                throw new InvalidDataException("A macro-free workbook contains VBA part declarations.");
+            return hasMacroMain
+                ? ExcelWorkbookPart.Find(part => LoadPart(part).CreateReader())
+                : (conventional, selected);
+        }
     }
 
     internal bool Date1904 { get; }
+    internal bool MacroEnabled { get; }
+    private readonly bool _macroReadOnly;
     internal long PackageLength => _zip.PackageBytes;
     internal XElement WorkbookRoot => _sheetList.Parent!;
     internal long WorkbookPartLength => _zip.PartLength(_workbookPart);
@@ -208,7 +234,7 @@ internal sealed class ExcelPackage : IDisposable
     internal bool BlocksPlainEdits()
     {
         var workbook = _sheetList.Parent!;
-        return workbook.Element(S + "workbookProtection") is not null ||
+        return _macroReadOnly || workbook.Element(S + "workbookProtection") is not null ||
             workbook.Element(S + "fileSharing")?.Attributes().Any(attribute => attribute.Name.LocalName != "userName") == true ||
             _zip.ContainsPathPrefix("_xmlsignatures/") ||
             Root(RootRelationships, P + "Relationships").Elements(P + "Relationship").Any(relationship =>
@@ -341,7 +367,8 @@ internal sealed class ExcelPackage : IDisposable
         }
 
         var document = _typedDocument.Value;
-        return document.DocumentType == SpreadsheetDocumentType.Workbook && document.WorkbookPart is { } workbook &&
+        return document.DocumentType is (SpreadsheetDocumentType.Workbook or SpreadsheetDocumentType.MacroEnabledWorkbook) &&
+            document.WorkbookPart is { } workbook &&
             SamePartPath(workbook, _workbookPart) ? workbook : null;
     }
 
@@ -535,6 +562,7 @@ internal sealed class ExcelPackage : IDisposable
 
     internal uint AddSheet(string name)
     {
+        if (MacroEnabled) throw new NotSupportedException("Macro-enabled workbooks support cell edits only.");
         ValidateSheetName(name);
         if (IsTrue(_sheetList.Parent?.Element(S + "workbookProtection")?.Attribute("lockStructure")))
             throw new InvalidOperationException("The workbook structure is protected.");
@@ -900,8 +928,10 @@ internal sealed class ExcelPackage : IDisposable
 
     private void PrepareSave()
     {
+        if (MacroEnabled && BlocksPlainEdits())
+            throw new NotSupportedException("The macro-enabled workbook is read-only.");
         var workbook = Root(_workbookPart, S + "workbook");
-        if (workbook.Element(RevisionUid.Namespace + "revisionPtr") is { } revisionPointer)
+        if (!MacroEnabled && workbook.Element(RevisionUid.Namespace + "revisionPtr") is { } revisionPointer)
         {
             // MS-XLSX 2.4.72 reserves this runtime metadata for Excel.
             revisionPointer.Remove();

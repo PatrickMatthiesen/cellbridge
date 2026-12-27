@@ -163,13 +163,7 @@ internal static class OfficeDocumentDiscovery
             [Replication + "resourcetag"] = new(Replication + "resourcetag",
                 $"rt:{head.ResourceId:D}@{head.ContentVersion.ToString("D11", CultureInfo.InvariantCulture)}"),
         };
-        var contentType = head.Path.ToLowerInvariant() switch
-        {
-            var path when path.EndsWith(".docx", StringComparison.Ordinal) => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            var path when path.EndsWith(".xlsx", StringComparison.Ordinal) => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            var path when path.EndsWith(".pptx", StringComparison.Ordinal) => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            _ => null,
-        };
+        var contentType = OfficeDocumentFormat.ForPath(head.Path)?.MediaType;
         if (contentType is not null) properties[Dav + "getcontenttype"] = new(Dav + "getcontenttype", contentType);
         return properties;
     }

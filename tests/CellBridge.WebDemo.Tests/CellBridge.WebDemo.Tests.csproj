@@ -17,5 +17,6 @@
     <Using Include="Xunit" />
     <ProjectReference Include="../../src/CellBridge.Editors.AspNetCore/CellBridge.Editors.AspNetCore.csproj" />
     <ProjectReference Include="../../src/CellBridge.WebDemo/CellBridge.WebDemo.csproj" />
+    <ProjectReference Include="../CellBridge.TestFixtures/CellBridge.TestFixtures.csproj" />
   </ItemGroup>
 </Project>

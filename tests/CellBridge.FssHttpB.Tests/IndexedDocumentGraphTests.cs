@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Security.Cryptography;
 using System.IO.Compression;
+using CellBridge;
 using CellBridge.AspNetCore;
 using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
@@ -199,14 +200,7 @@ public sealed class IndexedDocumentGraphTests
     {
         var content = new TestContent();
         var owner = new SubjectIdentity("owner", "owner", "Owner");
-        using var buffer = new MemoryStream();
-        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
-            foreach (var name in new[] { "[Content_Types].xml", "word/document.xml" })
-            {
-                using var entry = new StreamWriter(zip.CreateEntry(name).Open());
-                entry.Write("<root />");
-            }
-        var bytes = buffer.ToArray();
+        var bytes = OfficeDocumentTemplates.CreateWordDocument();
         var created = await IndexedDocumentPublicationBuilder.CreateAsync(Scope.ResourceId, "/file.docx", bytes,
             DocumentSecurity.Create(owner), content, new());
         var file = created.Partitions.Single(partition => partition.After.Kind == 0);
@@ -437,12 +431,10 @@ public sealed class IndexedDocumentGraphTests
         static byte[] Package(string text)
         {
             using var buffer = new MemoryStream();
-            using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
-                foreach (var name in new[] { "[Content_Types].xml", "word/document.xml" })
-                {
-                    using var entry = new StreamWriter(zip.CreateEntry(name).Open());
-                    entry.Write("<root>" + text + "</root>");
-                }
+            buffer.Write(OfficeDocumentTemplates.CreateWordDocument());
+            using (var zip = new ZipArchive(buffer, ZipArchiveMode.Update, leaveOpen: true))
+            using (var entry = new StreamWriter(zip.CreateEntry("edition.txt").Open()))
+                entry.Write(text);
             return buffer.ToArray();
         }
     }

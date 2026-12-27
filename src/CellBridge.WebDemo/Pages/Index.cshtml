@@ -83,7 +83,7 @@
             @foreach (var document in Model.Documents)
             {
                 var extension = System.IO.Path.GetExtension(document.Name).TrimStart('.').ToUpperInvariant();
-                var editor = extension == "DOCX" ? "word" : extension == "XLSX" ? "workbooks" : extension == "PPTX" ? "slides" : null;
+                var editor = extension == "DOCX" ? "word" : extension is "XLSX" or "XLSM" ? "workbooks" : extension == "PPTX" ? "slides" : null;
                 <article class="file-card">
                     <div class="file-card-top"><span class="file-type type-@extension.ToLowerInvariant()">@(string.IsNullOrEmpty(extension) ? "FILE" : extension)</span><span class="version">v@(document.Version)</span></div>
                     <div class="file-card-body">

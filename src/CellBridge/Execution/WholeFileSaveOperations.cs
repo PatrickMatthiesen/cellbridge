@@ -88,6 +88,14 @@ public sealed partial class CellBridgeDocumentService
                 Demand(actor, preparation.Control.Head, DocumentAccess.Write);
                 throw new WholeFileSaveConflictException("The document changed while preparing the whole-file save.");
             }
+            if (OfficeDocumentFormat.ForPath(before.Head.Path)?.MacroEnabled == true)
+            {
+                if (preparation.CurrentZipIndex is null && before.Head.Package.ZipIndexSha256 is not null)
+                    throw new StorageCorruptionException("The current package is missing its ZIP validation index.");
+                preparation.CurrentZipIndex?.ValidateFor(before.Head.Package, provider.Limits.MaxDocumentBytes);
+                MacroPackageValidation.RequireUnchanged(preparation.CurrentZipIndex?.MacroPackage,
+                    validatedDoc.MacroPackage, packageChanged: true);
+            }
             var operation = new FsshttpbCellSubRequest(RequestTypes.PutChanges)
             { RequestId = 1, Data = new PutChangesSubRequestData { StorageIndex = index } };
             var admission = Admission(actor, before.Head);

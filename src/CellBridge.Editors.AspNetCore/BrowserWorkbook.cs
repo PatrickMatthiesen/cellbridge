@@ -355,7 +355,7 @@ internal static partial class BrowserWorkbook
 
             StartCalculation(cache, calculator, packageKey, edits, reuse,
                 previewMatches: changes.All(static change => change.Format is null));
-            if (valuesChanged)
+            if (valuesChanged && !workbook.MacroEnabled)
                 BrowserWorkbookCharts.RefreshCaches(workbook, calculator);
             var output = SaveCalculation(cache, workbook, calculator, out var key);
             // The owned output is read-only. Reuse its calculation key, but always parse and validate
@@ -603,7 +603,7 @@ internal static partial class BrowserWorkbook
         catch (Exception error) when (error is IOException or XmlException or ArgumentException or
             InvalidOperationException or FormatException or OverflowException or NotSupportedException)
         {
-            throw new InvalidDataException("Open a valid, unencrypted .xlsx workbook in the browser.", error);
+            throw new InvalidDataException("Open a valid, unencrypted .xlsx or .xlsm workbook in the browser.", error);
         }
     }
 

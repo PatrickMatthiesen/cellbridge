@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using CellBridge;
 using CellBridge.AspNetCore;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
@@ -129,14 +130,8 @@ public sealed class NormalizedPortableArchiveTests
 
     private static async Task<NormalizedDocumentSnapshot> Snapshot(MemoryContent content)
     {
-        using var bytes = new MemoryStream();
-        using (var zip = new ZipArchive(bytes, ZipArchiveMode.Create, leaveOpen: true))
-            foreach (var name in new[] { "[Content_Types].xml", "word/document.xml" })
-            {
-                using var entry = new StreamWriter(zip.CreateEntry(name).Open()); entry.Write("<root />");
-            }
         var owner = new SubjectIdentity("owner", "owner", "Owner");
-        var created = await IndexedDocumentPublicationBuilder.CreateAsync(Guid.NewGuid(), "/archive.docx", bytes.ToArray(),
+        var created = await IndexedDocumentPublicationBuilder.CreateAsync(Guid.NewGuid(), "/archive.docx", OfficeDocumentTemplates.CreateWordDocument(),
             DocumentSecurity.Create(owner), content, new());
         var response = new FsshttpbResponse { SubResponses = { new() { RequestId = 1, RequestType = RequestTypes.PutChanges,
             Data = new PutChangesSubResponseData { PutChangesResponse = new(), KnowledgeBytes = BinaryKnowledgeBuilder.FromRanges([], ExGuid.Null, 0) } } } };

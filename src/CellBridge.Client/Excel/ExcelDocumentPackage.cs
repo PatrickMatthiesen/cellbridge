@@ -79,6 +79,8 @@ internal static class ExcelDocumentPackage
                     cancellationToken.ThrowIfCancellationRequested();
                     return (result with { Cells = cells, CanEdit = canEdit && !target.IsProtected }, null);
                 case ExcelDocumentOperation.AddSheet:
+                    if (workbook.MacroEnabled)
+                        return (Unsupported("Macro-enabled workbooks support cell edits only.", version), null);
                     var sheetId = workbook.AddSheet(command.SheetName!);
                     cancellationToken.ThrowIfCancellationRequested();
                     return (result with { AddedSheetId = sheetId }, save(workbook));

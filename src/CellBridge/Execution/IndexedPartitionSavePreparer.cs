@@ -414,6 +414,8 @@ public static class IndexedPartitionSavePreparer
                     await using var chunkStream = new ChunkMapStream(chunkMap, content, limits.MaxObjectBytes, inMemoryElements);
                     zipIndex = await OfficePackageValidation.ValidateChunkedDocumentAsync(
                         chunkStream, head.Path, limits.MaxDocumentBytes, preparation.CurrentZipIndex, cancellationToken);
+                    MacroPackageValidation.RequireUnchanged(preparation.CurrentZipIndex?.MacroPackage, zipIndex.MacroPackage,
+                        head.Package.PackageDigest != packageDigest);
                 }
                 else
                 {

@@ -34,7 +34,6 @@ internal static partial class BrowserDocumentEndpoints
         {
             var calculations = app.ServiceProvider.GetRequiredService<BrowserFormula.CalculationCache>();
             const string workbookPath = "/api/workbooks/{id:guid}";
-            const string mediaType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
             var previewFormat = new DocumentFormat("workbook", ".xlsx", "Excel", 256 * 1024, "256 KiB",
                 "Send a workbook version and 1 to 1000 valid cell changes.");
             var format = previewFormat with
@@ -42,8 +41,8 @@ internal static partial class BrowserDocumentEndpoints
                 InvalidEditMessage = "Send a workbook version and either 1 to 1000 valid cell changes, one workbook edit, or one restore proof."
             };
             MapWorkbookOperations(routes, workbookPath + "/operations", format);
-            MapDownload(routes, workbookPath, format, mediaType);
-            MapVersions<BrowserSheet[]>(routes, workbookPath, format, mediaType,
+            MapDownload(routes, workbookPath, format);
+            MapVersions<BrowserSheet[]>(routes, workbookPath, format,
                 (input, scope) => BrowserWorkbook.Read(input, scope, calculations), WorkbookResponse);
             routes.MapPost(workbookPath + "/preview", (Guid id, HttpContext context, CellBridgeDocumentService documents,
                 IAntiforgery antiforgery) => RunAsync(context, id, previewFormat,
@@ -57,13 +56,12 @@ internal static partial class BrowserDocumentEndpoints
         if (word)
         {
             const string wordPath = "/api/word/{id:guid}";
-            const string mediaType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
             var format = new DocumentFormat("document", ".docx", "Word", 2 * 1024 * 1024, "2 MiB",
                 "Send a document version with paragraphs, one review action, one object edit, one page setup, or one restore proof.");
             MapPresence(routes, wordPath, format, mount);
-            MapDownload(routes, wordPath, format, mediaType);
+            MapDownload(routes, wordPath, format);
             MapImages(routes, wordPath, format, imageCache!, input => WordImages(BrowserWord.ReadView(input).Layout));
-            MapVersions<BrowserWordView>(routes, wordPath, format, mediaType, BrowserWord.ReadView, Respond);
+            MapVersions<BrowserWordView>(routes, wordPath, format, BrowserWord.ReadView, Respond);
             MapDocument<WordSaveRequest, BrowserWordView>(routes, wordPath, format, mount,
                 BrowserWord.ReadView, ValidWordSave, (stream, edit, actor, _) => ApplyWord(stream, edit, actor),
                 Respond);
@@ -79,13 +77,12 @@ internal static partial class BrowserDocumentEndpoints
         if (slides)
         {
             const string slidesPath = "/api/slides/{id:guid}";
-            const string mediaType = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
             var format = new DocumentFormat("presentation", ".pptx", "PowerPoint", 2 * 1024 * 1024, "2 MiB",
                 "Send a presentation version and either 1 to 1000 valid paragraph changes, one presentation edit, or one restore proof.");
             MapSlideOperations(routes, slidesPath + "/operations", format);
-            MapDownload(routes, slidesPath, format, mediaType);
+            MapDownload(routes, slidesPath, format);
             MapImages(routes, slidesPath, format, imageCache!, input => SlideImages(BrowserSlides.Read(input)));
-            MapVersions<BrowserDeck>(routes, slidesPath, format, mediaType, BrowserSlides.Read, Respond);
+            MapVersions<BrowserDeck>(routes, slidesPath, format, BrowserSlides.Read, Respond);
             MapPresence(routes, slidesPath, format, mount);
             MapDocument<SlidesSaveRequest, BrowserDeck>(routes, slidesPath, format, mount,
                 BrowserSlides.Read, ValidSlidesSave, (stream, edit, _, _) => (edit.Edit is { } authoring
@@ -98,14 +95,14 @@ internal static partial class BrowserDocumentEndpoints
         }
     }
 
-    private static void MapDownload(RouteGroupBuilder routes, string pattern, DocumentFormat format, string mediaType)
+    private static void MapDownload(RouteGroupBuilder routes, string pattern, DocumentFormat format)
     {
         routes.MapGet(pattern + "/download", (Guid id, HttpContext context, CellBridgeDocumentService documents) =>
-            RunAsync(context, id, format, actor => DownloadPackageAsync(context, id, null, actor, documents, format, mediaType)));
+            RunAsync(context, id, format, actor => DownloadPackageAsync(context, id, null, actor, documents, format)));
     }
 
     private static async Task<IResult> DownloadPackageAsync(HttpContext context, Guid id, string? revision,
-        CellBridgeActor actor, CellBridgeDocumentService documents, DocumentFormat format, string mediaType)
+        CellBridgeActor actor, CellBridgeDocumentService documents, DocumentFormat format)
     {
         ulong? number = null;
         if (revision is not null)
@@ -122,7 +119,8 @@ internal static partial class BrowserDocumentEndpoints
                 context.RequestAborted.ThrowIfCancellationRequested();
                 context.Response.Headers.XContentTypeOptions = "nosniff";
                 context.Response.Headers.ContentSecurityPolicy = "sandbox; default-src 'none'";
-                return Task.FromResult(Results.File(opened.Content, mediaType, Path.GetFileName(opened.Current.Path)));
+                return Task.FromResult(Results.File(opened.Content, OfficeDocumentFormat.ForPath(opened.Current.Path)!.MediaType,
+                    Path.GetFileName(opened.Current.Path)));
             }, number);
     }
 
@@ -605,9 +603,14 @@ internal static partial class BrowserDocumentEndpoints
     private static IResult? CheckPackageSize(long length, DocumentFormat format) =>
         length > MaxPackageBytes ? PackageTooLarge(format) : null;
 
-    private static IResult? CheckFormat(DocumentHead head, DocumentFormat format) =>
-        string.Equals(Path.GetExtension(head.Path), format.Extension, StringComparison.OrdinalIgnoreCase) ? null :
-            Error(StatusCodes.Status415UnsupportedMediaType, $"The browser editor supports {format.Extension} {format.Kind}s.");
+    private static IResult? CheckFormat(DocumentHead head, DocumentFormat format)
+    {
+        var extension = OfficeDocumentFormat.ForPath(head.Path)?.Extension;
+        if (extension == format.Extension || format.Extension == ".xlsx" && extension == ".xlsm")
+            return null;
+        var supported = format.Extension == ".xlsx" ? ".xlsx and .xlsm" : format.Extension;
+        return Error(StatusCodes.Status415UnsupportedMediaType, $"The browser editor supports {supported} {format.Kind}s.");
+    }
 
     private static ILogger Logger(HttpContext context) =>
         context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(BrowserDocumentEndpoints));

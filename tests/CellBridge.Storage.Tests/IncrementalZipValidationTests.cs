@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text;
 using CellBridge.AspNetCore;
 using CellBridge.Storage.Abstractions;
 
@@ -12,6 +13,12 @@ public sealed class IncrementalZipValidationTests
     private const int Limit = 1024 * 1024;
     private const int MediaLength = 256 * 1024;
     private const string Media = "word/media/picture.bin";
+    private static readonly byte[] ContentTypes = """
+        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+          <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+        </Types>
+        """u8.ToArray();
+    private const string MainXml = """<document xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>""";
     private readonly TestChunkStore _store = new();
 
     [Theory]
@@ -49,8 +56,8 @@ public sealed class IncrementalZipValidationTests
         using var output = new MemoryStream();
         using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
         {
-            zip.CreateEntry("[Content_Types].xml");
-            zip.CreateEntry("word/document.xml");
+            using (var manifest = zip.CreateEntry("[Content_Types].xml").Open()) manifest.Write(ContentTypes);
+            using (var main = zip.CreateEntry("word/document.xml").Open()) main.Write(Encoding.UTF8.GetBytes(MainXml));
             for (int i = 0; i < 256; i++) zip.CreateEntry($"word/parts/part-{i}.xml");
         }
         var index = await Validate(_store.Map(output.ToArray()));
@@ -345,17 +352,17 @@ public sealed class IncrementalZipValidationTests
         if (prefix) output.Write("prefix"u8);
         using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
         {
-            Write("[Content_Types].xml", 15);
-            Write("word/document.xml", xmlBytes);
-            Write(Media, mediaBytes, CompressionLevel.Optimal);
-            if (duplicate) Write("WORD/document.xml", 5);
+            Write("[Content_Types].xml", ContentTypes);
+            Write("word/document.xml", Encoding.UTF8.GetBytes(MainXml + new string(' ', xmlBytes)));
+            Write(Media, new byte[mediaBytes], CompressionLevel.Optimal);
+            if (duplicate) Write("WORD/document.xml", "duplicate"u8);
 
-            void Write(string name, int length, CompressionLevel level = CompressionLevel.NoCompression)
+            void Write(string name, ReadOnlySpan<byte> bytes, CompressionLevel level = CompressionLevel.NoCompression)
             {
                 var entry = zip.CreateEntry(name, level);
                 entry.LastWriteTime = new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero);
                 using var part = entry.Open();
-                part.Write(new byte[length]);
+                part.Write(bytes);
             }
         }
         return output.ToArray();

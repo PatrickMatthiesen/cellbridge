@@ -41,6 +41,8 @@ internal static partial class BrowserWorkbook
     internal static MemoryStream Author(Stream input, BrowserWorkbookEdit edit) =>
         WithWorkbook(input, workbook =>
         {
+            if (workbook.MacroEnabled)
+                throw InputError("Macro-enabled workbooks support cell edits only.");
             if (workbook.BlocksPlainEdits())
                 throw InputError("Open this protected, signed, or legacy shared workbook in Excel to edit it.");
             var visible = workbook.VisibleWorksheets(MaxSheets);

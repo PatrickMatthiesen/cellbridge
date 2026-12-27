@@ -10,18 +10,24 @@ internal static class ExcelWorkbookPart
     private const string PackageRelationshipsNamespace = "http://schemas.openxmlformats.org/package/2006/relationships";
     private const string ContentTypesNamespace = "http://schemas.openxmlformats.org/package/2006/content-types";
     private const string OfficeDocumentRelationship = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
-    private const string WorkbookContentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+    private const string StrictOfficeDocumentRelationship = "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument";
 
-    internal static string Find(Func<string, XmlReader> openPart, CancellationToken cancellationToken = default)
+    internal static (string Path, OfficeDocumentFormat Format) Find(Func<string, XmlReader> openPart,
+        CancellationToken cancellationToken = default)
     {
         try
         {
-            using var relationships = openPart(RootRelationships);
-            var path = ReadOfficeDocumentTarget(relationships, cancellationToken);
+            string path;
+            using (var relationships = openPart(RootRelationships))
+                path = ReadOfficeDocumentTarget(relationships, cancellationToken);
             using var manifest = openPart(ContentTypes);
-            if (ReadContentType(manifest, path, cancellationToken) != WorkbookContentType)
-                throw new InvalidDataException("The package is not a standard .xlsx workbook.");
-            return path;
+            var format = OfficeDocumentFormat.ForMainContentType(ReadContentType(manifest, path, cancellationToken,
+                out _, out bool hasVba));
+            if (format?.Extension is not (".xlsx" or ".xlsm"))
+                throw new InvalidDataException("The package is not an .xlsx or .xlsm workbook.");
+            if (!format.MacroEnabled && hasVba)
+                throw new InvalidDataException("A macro-free workbook contains VBA part declarations.");
+            return (path, format);
         }
         catch (XmlException error)
         {
@@ -29,7 +35,7 @@ internal static class ExcelWorkbookPart
         }
     }
 
-    private static string ReadOfficeDocumentTarget(XmlReader reader, CancellationToken cancellationToken)
+    internal static string ReadOfficeDocumentTarget(XmlReader reader, CancellationToken cancellationToken)
     {
         RequireRoot(reader, "Relationships", PackageRelationshipsNamespace);
         var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -45,7 +51,7 @@ internal static class ExcelWorkbookPart
                 mode is not (null or "Internal" or "External"))
                 throw new InvalidDataException("The workbook has a malformed package relationship.");
 
-            if (type != OfficeDocumentRelationship)
+            if (type is not (OfficeDocumentRelationship or StrictOfficeDocumentRelationship))
                 continue;
             if (path is not null)
                 throw new InvalidDataException("The workbook has multiple Office document relationships.");
@@ -54,15 +60,23 @@ internal static class ExcelWorkbookPart
         return path ?? throw new InvalidDataException("The workbook has no Office document relationship.");
     }
 
-    private static string? ReadContentType(XmlReader reader, string path, CancellationToken cancellationToken)
+    internal static string? ReadContentType(XmlReader reader, string path, CancellationToken cancellationToken,
+        out bool hasMacroMain, out bool hasVba)
     {
         RequireRoot(reader, "Types", ContentTypesNamespace);
         var extension = Path.GetExtension(path).TrimStart('.');
         var partName = "/" + path;
         string? overrideType = null;
         string? defaultType = null;
+        hasMacroMain = false;
+        hasVba = false;
         while (ReadMetadataElement(reader, ContentTypesNamespace, cancellationToken))
         {
+            if (reader.GetAttribute("ContentType") is { } contentType)
+            {
+                hasMacroMain |= OfficeDocumentFormat.ForMainContentType(contentType)?.MacroEnabled == true;
+                hasVba |= AspNetCore.MacroPackageValidation.IsVba(contentType);
+            }
             switch (reader.LocalName)
             {
                 case "Override":

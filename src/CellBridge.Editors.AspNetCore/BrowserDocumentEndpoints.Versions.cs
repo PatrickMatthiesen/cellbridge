@@ -13,7 +13,7 @@ internal static partial class BrowserDocumentEndpoints
     private const int VersionPageSize = 25;
     private const DocumentAccess RestoreAccess = DocumentAccess.Read | DocumentAccess.Write;
 
-    private static void MapVersions<TContent>(RouteGroupBuilder routes, string pattern, DocumentFormat format, string mediaType,
+    private static void MapVersions<TContent>(RouteGroupBuilder routes, string pattern, DocumentFormat format,
         Func<Stream, BrowserMergeScope?, TContent> read, Func<DocumentView, TContent, string?, HistoryResponse, IResult> respond)
     {
         var versions = routes.MapGroup(pattern + "/versions");
@@ -30,7 +30,7 @@ internal static partial class BrowserDocumentEndpoints
                     return respond(view, content, ReadImageDigestHeader(context.Request), default);
                 })));
         versions.MapGet("/{revision}/download", (Guid id, string revision, HttpContext context, CellBridgeDocumentService documents) =>
-            RunAsync(context, id, format, actor => DownloadPackageAsync(context, id, revision, actor, documents, format, mediaType)));
+            RunAsync(context, id, format, actor => DownloadPackageAsync(context, id, revision, actor, documents, format)));
         versions.MapPost("/{revision}/restore", (Guid id, string revision, HttpContext context, CellBridgeDocumentService documents,
             IAntiforgery antiforgery) => RunAsync(context, id, format, actor =>
                 RestoreVersionAsync(context, id, revision, actor, documents, antiforgery, format, read)));

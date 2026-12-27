@@ -14,6 +14,9 @@ public readonly record struct ValidatedChunkSlice(
 /// <summary>Header-validated PNG/JPEG metadata recorded once when an image entry is admitted.</summary>
 public sealed record ValidatedImageInfo(string Format, int Width, int Height, int Base64PlusCount);
 
+/// <summary>Format and edit restrictions derived from the macro-enabled package metadata.</summary>
+public sealed record ValidatedMacroPackage(string Extension, string VbaEnvelopeSha256, bool ReadOnly);
+
 /// <summary>Per-entry validation record bound to exact covering chunk slices.</summary>
 public sealed record ValidatedZipEntry(
     [property: JsonPropertyName("name")] string FullName,
@@ -42,6 +45,9 @@ public sealed record ValidatedZipIndex(
 {
     public const int CurrentFormatVersion = 1;
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ValidatedMacroPackage? MacroPackage { get; init; }
+
     public string ComputeDigest()
     {
         // Hash canonical UTF-8 directly. A large directory can have thousands
@@ -64,7 +70,9 @@ public sealed record ValidatedZipIndex(
     public void Validate(long maxDocumentBytes)
     {
         if (FormatVersion != CurrentFormatVersion || PackageLength < 22 || TotalExpandedBytes < 0 ||
-            !DocumentPackage.IsValidSha256(PackageDigest) || Entries.IsDefaultOrEmpty)
+            !DocumentPackage.IsValidSha256(PackageDigest) || Entries.IsDefaultOrEmpty ||
+            MacroPackage is { } macro && (OfficeDocumentFormat.ForExtension(macro.Extension)?.MacroEnabled != true ||
+                !DocumentPackage.IsValidSha256(macro.VbaEnvelopeSha256)))
             throw new StorageCorruptionException("Invalid persisted ZIP validation index.");
         StorageLimits.Check("document bytes", PackageLength, maxDocumentBytes);
         StorageLimits.Check("expanded package bytes", TotalExpandedBytes, maxDocumentBytes);

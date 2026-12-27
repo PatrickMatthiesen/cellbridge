@@ -47,6 +47,9 @@ public sealed partial class SecurityEndpointTests
     [InlineData(".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")]
     [InlineData(".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")]
     [InlineData(".pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation")]
+    [InlineData(".docm", "application/vnd.ms-word.document.macroEnabled.12")]
+    [InlineData(".xlsm", "application/vnd.ms-excel.sheet.macroEnabled.12")]
+    [InlineData(".pptm", "application/vnd.ms-powerpoint.presentation.macroEnabled.12")]
     public async Task OfficeDownloadsRetainTheirProtocolMimeTypes(string extension, string expectedType)
     {
         await using var fixture = await Fixture.Start();
@@ -54,6 +57,7 @@ public sealed partial class SecurityEndpointTests
         {
             ".xlsx" => MinimalXlsx.Create(),
             ".pptx" => MinimalPptx.Create(),
+            ".docm" or ".xlsm" or ".pptm" => InertMacroOfficePackage.Create(extension),
             _ => MinimalDocx.Create(),
         };
         var state = (await fixture.Service.CreateAsync("/shared/office" + extension, bytes, TestActor.Value))!;
@@ -62,6 +66,10 @@ public sealed partial class SecurityEndpointTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(expectedType, response.Content.Headers.ContentType!.MediaType);
         Assert.Null(response.Content.Headers.ContentDisposition);
+        using var download = await client.GetAsync(state.Path + "?download=true");
+        Assert.Equal(expectedType, download.Content.Headers.ContentType!.MediaType);
+        Assert.Equal("office" + extension, download.Content.Headers.ContentDisposition!.FileNameStar);
+        Assert.Equal(bytes, await download.Content.ReadAsByteArrayAsync());
     }
 
     [Fact]

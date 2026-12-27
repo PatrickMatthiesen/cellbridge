@@ -12,6 +12,8 @@ internal static partial class BrowserWorkbook
         BrowserFormula.CalculationCache? cache = null) =>
         WithWorkbook(input, (workbook, packageKey, reuse) =>
         {
+            if (workbook.MacroEnabled)
+                throw InputError("Macro-enabled workbooks support cell edits only.");
             if (workbook.BlocksPlainEdits())
                 throw InputError("Open this protected, signed, or legacy shared workbook in Excel to edit it.");
 

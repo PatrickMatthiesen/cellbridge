@@ -83,9 +83,10 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
     public async ValueTask VerifyPackagesAsync(CancellationToken ct = default, int? portableEntryLimit = null)
     {
         var path = snapshot.Current.Head.Path;
-        if (portableEntryLimit.HasValue && Path.GetExtension(path).ToLowerInvariant() is not (".docx" or ".xlsx" or ".pptx"))
-            throw new NotSupportedException("Portable file recovery supports DOCX, XLSX and PPTX packages.");
-        var verified = new HashSet<(string Digest, string? FlatDigest, string? IndexDigest)>();
+        var format = OfficeDocumentFormat.ForPath(path);
+        if (portableEntryLimit.HasValue && format is null)
+            throw new NotSupportedException("Portable file recovery requires a supported OOXML document format.");
+        var verified = new HashSet<(string Digest, string? FlatDigest, string? IndexDigest, bool CheckExtension)>();
         foreach (var package in snapshot.ApplicationRevisions.Select(r => r.Package).Append(snapshot.Current.Head.Package)
                      .Concat(snapshot.Deliveries.Select(d => d.Package)).Distinct())
         {
@@ -94,7 +95,9 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
             var map = ChunkMap(package, ct);
             if (map.PackageDigest != package.PackageDigest || map.TotalLength != package.Length)
                 throw new StorageCorruptionException("Recovered graph disagrees with its package.");
-            if (!verified.Add((package.PackageDigest, package.ContentSha256, package.ZipIndexSha256))) continue;
+            bool checkExtension = portableEntryLimit.HasValue || format?.MacroEnabled == true ||
+                package == snapshot.Current.Head.Package && packageIndexes.GetValueOrDefault(package.PackageDigest)?.MacroPackage is not null;
+            if (!verified.Add((package.PackageDigest, package.ContentSha256, package.ZipIndexSha256, checkExtension))) continue;
             if (package.ZipIndexSha256 is not null)
             {
                 if (!packageIndexes.TryGetValue(package.PackageDigest, out var index))
@@ -109,7 +112,7 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
             if (package.IsOpaqueHostContent && !portableEntryLimit.HasValue) continue;
             try
             {
-                var computed = portableEntryLimit.HasValue
+                var computed = checkExtension
                     ? await OfficePackageValidation.ValidateChunkedDocumentAsync(stream, path, limits.MaxDocumentBytes, parentIndex: null, ct)
                     : await OfficePackageValidation.ValidateRecoveryPackageAsync(stream, limits.MaxDocumentBytes, ct);
                 if (portableEntryLimit is { } limit) StorageLimits.Check("recovery entries", computed.Entries.Length, limit);

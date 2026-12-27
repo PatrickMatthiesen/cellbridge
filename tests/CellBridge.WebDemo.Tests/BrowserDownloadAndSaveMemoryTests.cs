@@ -2,10 +2,12 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Xml.Linq;
 using CellBridge.AspNetCore;
 using CellBridge.Authentication;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
+using CellBridge.TestFixtures;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace CellBridge.WebDemo.Tests;
@@ -96,6 +98,42 @@ public sealed class BrowserDownloadAndSaveMemoryTests
         using var denied = await other.GetAsync($"{path}/download?version={latestVersion}");
         Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
         Assert.True(denied.Headers.CacheControl?.NoStore);
+    }
+
+    [Fact]
+    public async Task BrowserCellSaveAndDownloadsPreserveMacroFormatAndOpaqueParts()
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        using var owner = await fixture.SignInAsync(Owner);
+        var original = InertMacroOfficePackage.Create();
+        var created = Assert.IsType<DocumentHead>(await fixture.Service.CreateAsync("/shared/Report.XLSM", original, OwnerActor));
+        var path = $"/api/workbooks/{created.ResourceId:D}";
+        var view = await owner.GetFromJsonAsync<JsonElement>(path);
+        var version = Field(view, "version");
+        using var structural = await Post(new { version, edit = new { kind = "freezePanes", sheet = "Sheet1", range = "B2" } });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, structural.StatusCode);
+
+        using var save = await Post(new { version, changes = new[] { new { sheet = "Sheet1", address = "A1", value = "17" } } });
+        var saved = await save.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(save.IsSuccessStatusCode, saved.GetRawText());
+        const string mediaType = "application/vnd.ms-excel.sheet.macroEnabled.12";
+        var latest = await AssertDownloadAsync(owner, $"{path}/download?version={Field(saved, "version")}", mediaType, "Report.XLSM");
+        Assert.Equal(original, await AssertDownloadAsync(owner, $"{path}/versions/1/download?version={version}", mediaType, "Report.XLSM"));
+        var before = InertMacroOfficePackage.ReadParts(original);
+        var after = InertMacroOfficePackage.ReadParts(latest);
+        Assert.Equal(before.Keys.Order(), after.Keys.Order());
+        foreach (var (name, entry) in before.Where(part => part.Key is not (InertMacroOfficePackage.Worksheet or "xl/workbook.xml")))
+            Assert.Equal(entry, after[name]);
+        using var sheetBytes = new MemoryStream(after[InertMacroOfficePackage.Worksheet]);
+        var sheet = XDocument.Load(sheetBytes);
+        Assert.Equal("17", Assert.Single(sheet.Descendants(), element => element.Name.LocalName == "v").Value);
+
+        async Task<HttpResponseMessage> Post(object body)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(body) };
+            request.Headers.Add(AuthenticationServices.AntiforgeryHeader, Field(view, "csrfToken"));
+            return await owner.SendAsync(request);
+        }
     }
 
     [Fact]
