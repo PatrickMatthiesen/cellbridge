@@ -268,6 +268,9 @@ public static class OneNoteOnlineFactory
     private static Guid GetFileIdentity(Guid? fileId) =>
         fileId == Guid.Empty ? throw new ArgumentException("The file identity must be nonempty.", nameof(fileId)) : fileId ?? Guid.NewGuid();
 
+    internal static uint SectionNameCrc(string fileName) =>
+        NameCrc(EncodeFileName(fileName, ".one", nameof(fileName)));
+
     private static uint NameCrc(ReadOnlySpan<byte> name)
     {
         // MS-ONESTORE 2.1.2 and 2.3.1. The published Example.one vector uses

@@ -141,13 +141,7 @@ public sealed partial class CellBridgeDocumentService
                     new(e.DataElementExtendedGuid.Value, e.DataElementExtendedGuid.Guid),
                     new(e.SerialNumber.Guid, e.SerialNumber.Value)) { Data = e.Data?.ToArray() }).ToList(),
             };
-            var incoming = IndexedPartitionSavePreparer.Identify(initial.LifecycleGeneration, 0,
-                new(RequestTypes.PutChanges) { Data = put }, upload);
-            identity = new(initial.LifecycleGeneration, SaveOperationFamily.WholeFile, 0, "onenote:" + incoming.Operation.OperationKey);
-            var fields = new BinaryWriterEx();
-            put.Serialize(fields);
-            fields.WriteBytes(Encoding.ASCII.GetBytes(incoming.Digest));
-            digest = Convert.ToHexStringLower(SHA256.HashData(fields.ToArray()));
+            (identity, digest) = OneNoteOperation(initial.LifecycleGeneration, put, upload);
         }
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException or OverflowException or EndOfStreamException)
         {
@@ -171,8 +165,10 @@ public sealed partial class CellBridgeDocumentService
         await using var opened = await OpenDocumentAsync(new DocumentIdentity.Resource(id), null, actor, ct);
         if (!MatchesPackageRevision(selected.Package, opened.Current)) return Conflict(opened.Current);
         var current = await OneNoteOnlinePackage.ReadAsync(opened.Content, selected.Package.HostFileExtension!, provider.Limits, ct);
-        var keys = upload.DataElements.Select(e => e.DataElementExtendedGuid).ToHashSet();
-        if (prior.Receipt is not null)
+        if (prior.Receipt is not null ||
+            selected.LatestRevisionNumber == 1 && selected.LifecycleGeneration == 1 &&
+            selected.Security.CreatedBy?.Subject == actor.Identity.Subject &&
+            selected.ResourceId == InitialSectionResourceId(selected.PathKey, digest))
             return Accepted(selected, current, true);
 
         OneNoteOnlineStore candidate;
@@ -222,22 +218,8 @@ public sealed partial class CellBridgeDocumentService
             throw AcceptedSaveException.Wrap([accepted], ex);
         }
 
-        CellExecution Accepted(DocumentHead head, OneNoteOnlineStore store, bool replay)
-        {
-            var graph = store.Graph;
-            var elements = graph.Elements;
-            var admitted = elements.Where(e => keys.Contains(e.DataElementExtendedGuid)).ToList();
-            var ack = new PutChangesSubResponseData
-            {
-                PutChangesResponse = new PutChangesResponse { AppliedStorageIndexID = ExGuid.Null },
-                SerialNumberReassignAllBytes = PutChangesSerialReassignments.Serialize(admitted),
-                KnowledgeBytes = BinaryKnowledgeBuilder.FromElements(elements, store.DataCell.ShortId, 0,
-                    mappingSerials: graph.MappingSerials[graph.StorageIndex]),
-            };
-            return Wrap(new() { RequestId = requestId, RequestType = RequestTypes.PutChanges, Data = ack }, head)
-                with { AcceptedSaves = [new(id, head.ContentVersion, head.Package, identity.OperationKey, replay)
-                    { LifecycleGeneration = head.LifecycleGeneration }] };
-        }
+        CellExecution Accepted(DocumentHead head, OneNoteOnlineStore store, bool replay) =>
+            AcceptOneNote(head, store, requestId, upload, identity.OperationKey, replay);
 
         CellExecution Unsupported() => Wrap(Failure(requestId, CellErrorCode.RequestNotSupported,
             "The requested OneNote update is unsupported."), initial);
@@ -245,5 +227,97 @@ public sealed partial class CellBridgeDocumentService
             "The OneNote update is invalid."), initial);
         CellExecution Conflict(DocumentHead head) => Wrap(Failure(requestId, CellErrorCode.CoherencyFailure,
             "The selected notebook file changed."), head);
+    }
+
+    private static (SaveOperationIdentity Identity, string Digest) OneNoteOperation(long lifecycle,
+        PutChangesSubRequestData put, DataElementPackage upload)
+    {
+        var incoming = IndexedPartitionSavePreparer.Identify(lifecycle, 0,
+            new(RequestTypes.PutChanges) { Data = put }, upload);
+        var identity = new SaveOperationIdentity(lifecycle, SaveOperationFamily.WholeFile, 0,
+            "onenote:" + incoming.Operation.OperationKey);
+        var fields = new BinaryWriterEx();
+        put.Serialize(fields);
+        fields.WriteBytes(Encoding.ASCII.GetBytes(incoming.Digest));
+        return (identity, Convert.ToHexStringLower(SHA256.HashData(fields.ToArray())));
+    }
+
+    private static CellExecution AcceptOneNote(DocumentHead head, OneNoteOnlineStore store, ulong requestId,
+        DataElementPackage upload, string operationKey, bool replay)
+    {
+        var graph = store.Graph;
+        var keys = upload.DataElements.Select(e => e.DataElementExtendedGuid).ToHashSet();
+        var elements = graph.Elements;
+        var admitted = elements.Where(e => keys.Contains(e.DataElementExtendedGuid)).ToList();
+        var ack = new PutChangesSubResponseData
+        {
+            PutChangesResponse = new PutChangesResponse { AppliedStorageIndexID = ExGuid.Null },
+            SerialNumberReassignAllBytes = PutChangesSerialReassignments.Serialize(admitted),
+            KnowledgeBytes = BinaryKnowledgeBuilder.FromElements(elements, store.DataCell.ShortId, 0,
+                mappingSerials: graph.MappingSerials[graph.StorageIndex]),
+        };
+        return Wrap(new() { RequestId = requestId, RequestType = RequestTypes.PutChanges, Data = ack }, head)
+            with { AcceptedSaves = [new(head.ResourceId, head.ContentVersion, head.Package, operationKey, replay)
+                { LifecycleGeneration = head.LifecycleGeneration }] };
+    }
+
+    // The initial publication has no preceding revision on which to record a save
+    // receipt. Bind its catalog identity to the path and the complete upload so a
+    // retry can recover the same acknowledgement at revision one, even after restart.
+    private static Guid InitialSectionResourceId(string pathKey, string digest) =>
+        new(SHA256.HashData(Encoding.UTF8.GetBytes($"CellBridge.OneNote.Section.v1\0{pathKey}\0{digest}")).AsSpan(0, 16));
+
+    internal async ValueTask<CellExecution?> PublishNewSectionAsync(string path, CellBridgeActor actor,
+        FsshttpbCellSubRequest operation, DataElementPackage package, CancellationToken ct)
+    {
+        if (!UsesStoredGrants || !actor.CanCreate || actor.AccessLimit is not null ||
+            operation.Data is not PutChangesSubRequestData put || put.AuthorLogins.Count != 0) return null;
+        var folder = path[..(path.LastIndexOf('/') + 1)];
+        var catalogKey = new DocumentIdentity.Path(StorageIds.PathKey(folder + "Open Notebook.onetoc2"));
+        var index = await provider.Documents.FindAsync(catalogKey, ct);
+        if (index is null || !OwnsIndex(index)) return null;
+
+        OneNoteOnlineStore section;
+        SaveOperationIdentity identity;
+        string digest;
+        try
+        {
+            var graph = OneNoteOnlineChanges.CreateSection(put, package.DataElements, provider.Limits.GraphTraversalLimits());
+            section = OneNoteOnlineStore.Read(graph, OneNoteOnlineReadProfile.OneDrive);
+            if (section.Header.NameCrc != OneNoteOnlineFactory.SectionNameCrc(path[folder.Length..])) return null;
+            (identity, digest) = OneNoteOperation(1, put, package);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or OverflowException or
+            EndOfStreamException or NotSupportedException)
+        {
+            return null;
+        }
+
+        OneNoteOnlineStore notebook;
+        try { notebook = await ReadOneNoteFileAsync(new DocumentIdentity.Resource(index.ResourceId), null, actor, ct); }
+        catch (Exception ex) when (ex is KeyNotFoundException or UnauthorizedAccessException) { return null; }
+        if (notebook.Kind != OneNoteOnlineKind.TableOfContents ||
+            notebook.Header.FileId != section.Header.AncestorFileId ||
+            notebook.Header.FileId == section.Header.FileId) return null;
+
+        // A section has separate grants. Never inherit reader or writer grants
+        // from the notebook. Recheck the index after reading both graphs.
+        var latest = await provider.Documents.FindAsync(catalogKey, ct);
+        if (latest is null || latest.ResourceId != index.ResourceId || latest.LifecycleGeneration != index.LifecycleGeneration ||
+            !MatchesPackageRevision(index.Package, latest) || !OwnsIndex(latest)) return null;
+        var id = InitialSectionResourceId(StorageIds.PathKey(path), digest);
+        var escaped = string.Join('/', path.Split('/').Select(Uri.EscapeDataString));
+        var head = await CreateAsync(id, escaped, OneNoteOnlinePackage.Encode(section.Graph), actor, ct);
+        if (head is null) return null;
+        try { return AcceptOneNote(head, section, operation.RequestId, package, identity.OperationKey, false); }
+        catch (Exception ex) when (AcceptedSaveException.CanWrap(ex))
+        {
+            throw AcceptedSaveException.Wrap([new(id, head.ContentVersion, head.Package, identity.OperationKey, false)
+                { LifecycleGeneration = head.LifecycleGeneration }], ex);
+        }
+
+        bool OwnsIndex(DocumentHead document) => document.Package.IsOneNoteOnline &&
+            document.Package.HostFileExtension == ".onetoc2" && document.Security.Owner == actor.Identity.Subject &&
+            Access(actor, document).HasFlag(DocumentAccess.Read | DocumentAccess.Write);
     }
 }

@@ -18,7 +18,7 @@ public sealed record CellStorageExecution(CellStorageResponse Response, Immutabl
 }
 
 /// <summary>Executes parsed MS-FSSHTTP requests without an HTTP endpoint or transport dependency.</summary>
-public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service,
+public sealed partial class CellBridgeRequestProcessor(CellBridgeDocumentService service,
     ILogger<CellBridgeRequestProcessor>? logger = null, CellBridgeOptions? options = null,
     IOfficeRealTimePropertiesProvider? realTimeProperties = null)
 {
@@ -89,6 +89,13 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                 currentResponse = fileResponse;
                 response.Responses.Add(fileResponse);
                 cancellationToken.ThrowIfCancellationRequested();
+                // The OneNote client explicitly publishes a new, empty section with a
+                // coalesced, create-only Put. Ordinary SOAP resolution never creates a file.
+                if (options?.EnableOneNoteDiscovery == true && expectedPackage is null && request.Requests.Count == 1 &&
+                    await TryPublishNewSectionAsync(fileRequest, fileResponse, actor, origin, publicBase,
+                        applicationPathBase, log, accepted, cancellationToken))
+                    continue;
+
                 var initial = await service.LookupAsync(fileRequest, cancellationToken, applicationPathBase);
                 var doc = initial;
                 if (doc is null)
