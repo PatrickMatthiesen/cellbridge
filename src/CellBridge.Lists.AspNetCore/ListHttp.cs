@@ -184,7 +184,9 @@ public static partial class CellBridgeListsExtensions
             "The record revision changed." or "That record ID was already used." or
             "Body limit exceeded." or "Record body limit exceeded." or "Filter limit exceeded." or
             "Filter count exceeds the configured limit." or "Field count exceeds the configured limit." or
-            "XLSX cell text exceeds 32767 UTF-16 units." => exception.Message,
+            "XLSX cell text exceeds 32767 UTF-16 units." or
+            "This field type only supports null comparisons." or "This field type does not support sorting." or
+            "This field type only supports equality comparisons." => exception.Message,
             _ => fallback
         };
         return Results.Json(new { error = exception.Failure.ToString(), detail }, statusCode: status);
@@ -312,10 +314,15 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
             buffer.Write(bytes, 0, read);
         }
         using var doc = JsonDocument.Parse(buffer.GetBuffer().AsMemory(0, (int)buffer.Length), new JsonDocumentOptions { MaxDepth = 32 });
-        RejectDuplicates(doc.RootElement);
-        var result = doc.RootElement.Deserialize<T>(Json) ?? throw Invalid();
-        ValidateEnvelope(result);
-        return result;
+        try
+        {
+            RejectDuplicates(doc.RootElement);
+            var result = doc.RootElement.Deserialize<T>(Json) ?? throw Invalid();
+            ValidateEnvelope(result);
+            return result;
+        }
+        catch (InvalidOperationException) { throw Invalid(); }
+        catch (ArgumentException) { throw Invalid(); }
     }
 
     private void ValidateEnvelope<T>(T value)

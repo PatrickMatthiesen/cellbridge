@@ -19,7 +19,7 @@ internal sealed partial class EfListEngine
         Substitute<Func<string?, DateTimeOffset?>>(value => SqlServerListDbContext.TimestampValue(value), JsonValue(field, row));
 
     private static bool UsesUnboundedScalarKey(ListField field) =>
-        field.Type == ListFieldType.Decimal || field.Type == ListFieldType.Text && field.MaxLength >= 4000;
+        ListValidation.IsDecimal(field.Type) || field.Type == ListFieldType.Text && field.MaxLength >= 4000;
 
     private static Expression ScalarKey(ListField field, Expression row)
     {
@@ -28,24 +28,35 @@ internal sealed partial class EfListEngine
             // OPENJSON retains long text. Decimals need the exact key because
             // their full integer and fractional ranges exceed SQL's maximum precision.
             var key = field.Id.ToString("D");
-            var type = (int)field.Type;
+            var type = ScalarKeyType(field.Type);
             return Substitute<Func<RecordRow, string?>>(value => SqlServerListDbContext.ScalarKey(value.ValuesJson, key, type), row);
         }
         var scalar = JsonValue(field, row);
-        if (field.Type is not (ListFieldType.Text or ListFieldType.Choice)) return scalar;
+        if (!ListValidation.IsOrdinalText(field.Type)) return scalar;
         // A terminator below every allowed UTF-16 code unit defeats SQL space padding.
         // Bounded text leaves room for it within JSON_VALUE's nvarchar(4000) result.
         var terminator = "\0";
         return Substitute<Func<string?, string?>>(value => value == null ? null : value + terminator, scalar);
     }
 
-    private static Expression FieldIsNull(ListField field, Expression row) =>
-        Expression.Equal(UsesUnboundedScalarKey(field) ? ScalarKey(field, row) : JsonValue(field, row),
-            Expression.Constant(null, typeof(string)));
+    private static int ScalarKeyType(ListFieldType type) =>
+        ListValidation.IsDecimal(type) ? (int)ListFieldType.Decimal : (int)type;
+
+    private static Expression FieldIsNull(ListField field, Expression row)
+    {
+        Expression value;
+        if (ListValidation.IsStructured(field.Type))
+        {
+            var path = $"$.\"{field.Id:D}\"";
+            value = Substitute<Func<RecordRow, string?>>(record => SqlServerListDbContext.JsonQuery(record.ValuesJson, path), row);
+        }
+        else value = UsesUnboundedScalarKey(field) ? ScalarKey(field, row) : JsonValue(field, row);
+        return Expression.Equal(value, Expression.Constant(null, typeof(string)));
+    }
 
     private static Expression SortKey(ListField field, Expression row) => field.Type switch
     {
-        ListFieldType.Integer => IntegerValue(field, row),
+        _ when ListValidation.IsInteger(field.Type) => IntegerValue(field, row),
         ListFieldType.Timestamp => TimestampValue(field, row),
         _ => BinaryCollation(ScalarKey(field, row))
     };
@@ -63,7 +74,7 @@ internal sealed partial class EfListEngine
     {
         var left = SortKey(field, row);
         var right = SortKey(field, anchor);
-        return field.Type is ListFieldType.Integer or ListFieldType.Timestamp
+        return ListValidation.IsInteger(field.Type) || field.Type == ListFieldType.Timestamp
             ? NumericComparison(left, right) : CompareStrings(left, right);
     }
 
@@ -88,7 +99,7 @@ internal sealed partial class EfListEngine
 
     private static Expression? FilterEquality(ListField field, RecordFilter filter, Expression row)
     {
-        if (field.Type == ListFieldType.Integer)
+        if (ListValidation.IsInteger(field.Type))
         {
             var number = (long)ListValidation.Scalar(field, filter.Value)!;
             return Substitute<Func<long?, bool>>(value => value == number, IntegerValue(field, row));
@@ -98,7 +109,7 @@ internal sealed partial class EfListEngine
 
     private static Expression FilterComparison(ListField field, RecordFilter filter, Expression row)
     {
-        if (field.Type == ListFieldType.Integer)
+        if (ListValidation.IsInteger(field.Type))
         {
             var number = (long)ListValidation.Scalar(field, filter.Value)!;
             return NumericComparison(IntegerValue(field, row), Substitute<Func<long?>>(() => number));
@@ -114,16 +125,16 @@ internal sealed partial class EfListEngine
 
     private static Expression FilterKey(ListField field, RecordFilter filter)
     {
-        if (field.Type != ListFieldType.Decimal)
+        if (!ListValidation.IsDecimal(field.Type))
         {
             var literal = field.Type == ListFieldType.Boolean ? filter.Value!.ToJsonString()
                 : (string)ListValidation.Scalar(field, filter.Value)!;
-            if (field.Type is ListFieldType.Text or ListFieldType.Choice) literal += "\0";
+            if (ListValidation.IsOrdinalText(field.Type)) literal += "\0";
             return Substitute<Func<string>>(() => literal);
         }
 
         var key = field.Id.ToString("D");
-        var type = (int)field.Type;
+        var type = ScalarKeyType(field.Type);
         var value = new JsonObject { [key] = filter.Value!.DeepClone() }.ToJsonString();
         return Substitute<Func<string?>>(() => SqlServerListDbContext.ScalarKey(value, key, type));
     }

@@ -120,7 +120,7 @@ public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
     }
 
     [PostgreSqlFact]
-    public async Task SqlSortAndPaginationMatchCoreForEveryTypeNullAndUnicode()
+    public async Task SqlSortAndPaginationMatchCoreForOriginalScalarTypes()
     {
         var (definition, records) = await TypedRecordsAsync();
         foreach (var field in definition.Fields)
@@ -448,7 +448,9 @@ public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
             await database.Engine.CreateRecordAsync(database.AdminActor, workspace, target.Id, new(id, 1, new()));
             targetIds.Add(id);
         }
-        var fields = Enum.GetValues<ListFieldType>().Select(type => new ListField(Guid.NewGuid(), type.ToString(), type,
+        ListFieldType[] scalarTypes = [ListFieldType.Text, ListFieldType.Boolean, ListFieldType.Integer, ListFieldType.Decimal,
+            ListFieldType.Date, ListFieldType.Timestamp, ListFieldType.Choice, ListFieldType.Reference];
+        var fields = scalarTypes.Select(type => new ListField(Guid.NewGuid(), type.ToString(), type,
             Choices: type == ListFieldType.Choice ? [new("a😀", "First"), new("a\uE000", "Last")] : null,
             ReferenceListId: type == ListFieldType.Reference ? target.Id : null)).ToArray();
         var definition = await database.Engine.CreateListAsync(database.AdminActor, workspace, new(Guid.NewGuid(), "Types", fields));

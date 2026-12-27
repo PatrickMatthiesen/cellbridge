@@ -65,7 +65,9 @@ Each field has a stable UUID. Record value keys must be its exact lowercase,
 hyphenated `D` representation, such as
 `30000000-0000-0000-0000-000000000000`. Unknown fields fail validation. HTTP parsing
 rejects duplicate JSON keys, unknown envelope properties and null required
-collections. Nested objects and arrays are not record values.
+collections. See [additional field types](list-field-types.md) for the shapes,
+constraints, query operations and spreadsheet formats for multiple choice, URLs,
+money, percentages, durations, locations, people and groups.
 
 | Type | Accepted value |
 | --- | --- |
@@ -109,9 +111,10 @@ copy-and-validate operation. Publishing a later template never updates existing
 lists automatically.
 
 Schema publication requires `ExpectedVersion`. Existing fields cannot be removed
-or change their type, required status, maximum length, choice IDs, reference
-target or protected provenance. Unprotected field names, choice labels and
-presentation metadata can change. Protected template fields cannot change.
+or change their type, required status, maximum length, choice IDs, selection
+limit, currency code, reference target or protected provenance. Unprotected
+field names, choice labels and presentation metadata can change. Protected
+template fields cannot change.
 Published additions must be optional, unprotected workspace fields. Schema
 versions advance by one, remain stored, and do not rewrite old records or add
 defaults. New creates and patches require the current schema version.

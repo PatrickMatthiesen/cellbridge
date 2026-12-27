@@ -154,7 +154,7 @@ internal static class ListSpreadsheetExchange
             JsonNode? value;
             try
             {
-                value = ConvertValue(cell, field.Type, date1904);
+                value = ConvertValue(cell, field, date1904);
                 ListValidation.ValidateValue(field, value);
             }
             catch (Exception exception) when (exception is ListException or FormatException or JsonException or ArgumentException)
@@ -195,9 +195,10 @@ internal static class ListSpreadsheetExchange
         return new(row.Number, id, errors.Count == 0 ? values : null, errors);
     }
 
-    private static JsonNode? ConvertValue(SpreadsheetCell cell, ListFieldType type, bool date1904)
+    private static JsonNode? ConvertValue(SpreadsheetCell cell, ListField field, bool date1904)
     {
         if (cell.Text is not { } text) return null;
+        var type = field.Type;
         if (type is not ListFieldType.Text && text.Length == 0) return null;
         if (type is ListFieldType.Text or ListFieldType.Choice or ListFieldType.Reference)
             return JsonValue.Create(text);
@@ -206,16 +207,31 @@ internal static class ListSpreadsheetExchange
         return type switch
         {
             ListFieldType.Boolean when bool.TryParse(scalar, out var value) => JsonValue.Create(value),
-            ListFieldType.Integer when long.TryParse(scalar, cell.Kind == SpreadsheetCellKind.Number
+            ListFieldType.Integer or ListFieldType.Duration when long.TryParse(scalar, cell.Kind == SpreadsheetCellKind.Number
                 ? NumberStyles.Integer | NumberStyles.AllowExponent | NumberStyles.AllowDecimalPoint
                 : NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) => JsonValue.Create(value),
-            ListFieldType.Decimal when scalar.Length <= 128 && JsonNode.Parse(scalar) is { } number &&
-                number.GetValueKind() == JsonValueKind.Number => number,
+            ListFieldType.Decimal => ParseCellJson(scalar, JsonValueKind.Number, 128),
+            ListFieldType.Money when cell.Kind == SpreadsheetCellKind.Text && field.CurrencyCode is { } currency &&
+                scalar.StartsWith(currency + " ", StringComparison.Ordinal) => ParseCellJson(scalar[4..], JsonValueKind.Number, 128),
+            ListFieldType.Percentage when cell.Kind == SpreadsheetCellKind.Text && scalar.EndsWith('%') =>
+                ParseCellJson(scalar[..^1], JsonValueKind.Number, 128),
+            ListFieldType.Url when cell.Kind == SpreadsheetCellKind.Text => JsonValue.Create(text),
+            ListFieldType.MultipleChoice when cell.Kind == SpreadsheetCellKind.Text => ParseCellJson(scalar, JsonValueKind.Array),
+            ListFieldType.Location when cell.Kind == SpreadsheetCellKind.Text => ParseCellJson(scalar, JsonValueKind.Object),
+            ListFieldType.Person or ListFieldType.Group when cell.Kind == SpreadsheetCellKind.Text =>
+                ParseCellJson(scalar, JsonValueKind.String),
             ListFieldType.Date or ListFieldType.Timestamp when cell.Kind == SpreadsheetCellKind.Number =>
                 JsonValue.Create(ExcelDate(scalar, type, date1904)),
             ListFieldType.Date or ListFieldType.Timestamp => JsonValue.Create(scalar),
             _ => throw new FormatException("Invalid spreadsheet value.")
         };
+    }
+
+    private static JsonNode ParseCellJson(string text, JsonValueKind kind, int maxLength = 32767)
+    {
+        if (text.Length <= maxLength && JsonNode.Parse(text, documentOptions: new() { MaxDepth = 4 }) is { } value &&
+            value.GetValueKind() == kind) return value;
+        throw new FormatException("Invalid spreadsheet value.");
     }
 
     private static string ExcelDate(string text, ListFieldType type, bool date1904)

@@ -11,7 +11,11 @@ public sealed record ListActor(string Subject)
 
 [Flags]
 public enum ListAccess { None = 0, Read = 1, Write = 2, Design = 4 }
-public enum ListFieldType { Text, Boolean, Integer, Decimal, Date, Timestamp, Choice, Reference }
+public enum ListFieldType
+{
+    Text, Boolean, Integer, Decimal, Date, Timestamp, Choice, Reference,
+    MultipleChoice, Url, Money, Percentage, Duration, Location, Person, Group
+}
 public enum FilterOperator { Equal, NotEqual, GreaterThan, GreaterOrEqual, LessThan, LessOrEqual, Contains, StartsWith }
 public enum ListFilterMode { All, Any }
 public enum ListFailure { Validation, NotFound, Forbidden, Conflict, Limit, Unavailable, NotSupported }
@@ -26,7 +30,9 @@ public sealed record FieldDisplay(bool Hidden = false, bool ReadOnly = false, st
     int Order = 0, IReadOnlyList<string>? Tags = null);
 public sealed record ListField(Guid Id, string Name, ListFieldType Type, bool Required = false,
     int MaxLength = 1024, IReadOnlyList<FieldChoice>? Choices = null, FieldDisplay? Display = null,
-    bool Protected = false, Guid? ReferenceListId = null, Guid? ReferenceDisplayFieldId = null);
+    bool Protected = false, Guid? ReferenceListId = null, Guid? ReferenceDisplayFieldId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? MaxSelections = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CurrencyCode = null);
 public sealed record ListTemplate(Guid Id, string Name, long Version, IReadOnlyList<ListField> Fields);
 public sealed record ListDefinition(Guid Id, Guid WorkspaceId, string Name, long SchemaVersion,
     IReadOnlyList<ListField> Fields, Guid? TemplateId = null, long? TemplateVersion = null,

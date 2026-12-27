@@ -117,6 +117,8 @@ public static class ListQueryEvaluator
 
     private static object? Normalize(ListField field, JsonNode? node)
     {
+        // Structured fields only support null comparisons.
+        if (ListValidation.IsStructured(field.Type)) return node is null ? null : true;
         var scalar = ListValidation.Scalar(field, node);
         return field.Type == ListFieldType.Timestamp && scalar is string timestamp
             ? DateTimeOffset.Parse(timestamp, CultureInfo.InvariantCulture) : scalar;

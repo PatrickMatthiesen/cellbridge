@@ -51,10 +51,10 @@ internal static class ListExtract
             : Results.Stream(stream => Csv(stream, columns, page.Records.ToAsyncEnumerable(), s.Ct), "text/csv; charset=utf-8", "records.csv");
     }
 
-    private readonly record struct Column(string Key, string Name, ListFieldType Type);
+    private readonly record struct Column(string Key, string Name, ListFieldType Type, string? CurrencyCode);
 
     private static Column[] Columns(IReadOnlyList<ListField> fields) =>
-        fields.Select(field => new Column(field.Id.ToString(), field.Name, field.Type)).ToArray();
+        fields.Select(field => new Column(field.Id.ToString(), field.Name, field.Type, field.CurrencyCode)).ToArray();
 
     internal static Task Write(Stream stream, IReadOnlyList<ListField> fields, IAsyncEnumerable<ListRecord> records,
         bool xlsx, CancellationToken ct) => xlsx
@@ -78,7 +78,7 @@ internal static class ListExtract
             {
                 var node = record.Values[column.Key];
                 if (node is not null || !distinguishEmptyText)
-                    await Quote(Text(node), column.Type is not ListFieldType.Integer and not ListFieldType.Decimal and not ListFieldType.Boolean);
+                    await Quote(CellText(column, node), !Numeric(column.Type) && column.Type != ListFieldType.Boolean);
                 else
                     await writer.WriteAsync(',');
             }
@@ -109,6 +109,26 @@ internal static class ListExtract
         return value.ToJsonString();
     }
 
+    private static bool Numeric(ListFieldType type) =>
+        type is ListFieldType.Integer or ListFieldType.Decimal or ListFieldType.Duration;
+
+    private static string CellText(Column column, JsonNode? value)
+    {
+        if (value is null) return "";
+        return column.Type switch
+        {
+            ListFieldType.Money => column.CurrencyCode + " " + DecimalText(value),
+            ListFieldType.Percentage => DecimalText(value) + "%",
+            // JSON string literals keep opaque IDs exact and protect CSV cells
+            // that would otherwise begin with a formula character.
+            ListFieldType.Person or ListFieldType.Group => value.ToJsonString(),
+            _ => Text(value)
+        };
+    }
+
+    private static string DecimalText(JsonNode value) =>
+        decimal.Parse(Text(value), NumberStyles.Float, CultureInfo.InvariantCulture).ToString("G29", CultureInfo.InvariantCulture);
+
     // Validate the entire projection before committing headers. A late oversized
     // cell must return a JSON 413 instead of a partial ZIP and a successful status.
     private static void ValidateWorksheet(Column[] columns, IReadOnlyList<ListRecord> records, CancellationToken ct)
@@ -120,8 +140,8 @@ internal static class ListExtract
             foreach (var column in columns)
             {
                 if (record.Values[column.Key] is not { } node) continue;
-                var text = Text(node);
-                var numeric = column.Type is ListFieldType.Integer or ListFieldType.Decimal;
+                var text = CellText(column, node);
+                var numeric = Numeric(column.Type);
                 if (numeric && !decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out _))
                     throw new ListException(ListFailure.Unavailable, "Invalid numeric export value.");
                 if (column.Type is ListFieldType.Date or ListFieldType.Timestamp)
@@ -169,7 +189,7 @@ internal static class ListExtract
             foreach (var column in columns)
             {
                 var node = record.Values[column.Key];
-                var text = Text(node);
+                var text = CellText(column, node);
                 if (node is null)
                 {
                     if (distinguishEmptyText)
@@ -179,7 +199,7 @@ internal static class ListExtract
                     }
                     else await Inline("");
                 }
-                else if (column.Type is ListFieldType.Integer or ListFieldType.Decimal) await Number(text);
+                else if (Numeric(column.Type)) await Number(text);
                 else if (column.Type == ListFieldType.Boolean) await Value(text == "true" ? "1" : "0", "t", "b");
                 else if (column.Type is ListFieldType.Date or ListFieldType.Timestamp)
                 {

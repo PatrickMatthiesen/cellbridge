@@ -40,6 +40,7 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
     internal static DateTimeOffset ClockTimestamp() => throw new NotSupportedException("SQL mapping only.");
 
     internal static string? JsonValue(string json, string path) => throw new NotSupportedException("SQL mapping only.");
+    internal static string? JsonQuery(string json, string path) => throw new NotSupportedException("SQL mapping only.");
     internal static int? CharIndex(string text, string? value) => throw new NotSupportedException("SQL mapping only.");
     internal static string? ScalarKey(string json, string field, int type) => throw new NotSupportedException("SQL mapping only.");
     internal static string UuidKey(Guid value) => throw new NotSupportedException("SQL mapping only.");
@@ -65,6 +66,8 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
             .HasName("scalar_key").HasSchema(Schema);
         modelBuilder.HasDbFunction(() => JsonValue(default!, default!))
             .HasName("JSON_VALUE").IsBuiltIn();
+        modelBuilder.HasDbFunction(() => JsonQuery(default!, default!))
+            .HasName("JSON_QUERY").IsBuiltIn();
         modelBuilder.HasDbFunction(() => CharIndex(default!, default))
             .HasName("CHARINDEX").IsBuiltIn();
         // List and view discovery also use canonical order. Record pages use the indexed key below.

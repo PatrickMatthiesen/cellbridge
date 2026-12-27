@@ -20,6 +20,7 @@
   </ItemGroup>
   <ItemGroup><ProjectReference Include="../CellBridge.TestInfrastructure/CellBridge.TestInfrastructure.csproj" /></ItemGroup>
   <ItemGroup>
+    <Compile Include="../ListsTypedQueryScenario.cs" Link="ListsTypedQueryScenario.cs" />
     <EmbeddedResource Include="../../testdata/lists/postgresql-schema3.sql">
       <LogicalName>CellBridge.Lists.PostgreSql.Tests.Fixtures.postgresql-schema3.sql</LogicalName>
     </EmbeddedResource>

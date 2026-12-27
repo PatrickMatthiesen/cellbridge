@@ -23,7 +23,12 @@ internal static class PostgreSqlListJson
             // Zero may have an insignificant scale beyond PostgreSQL numeric's
             // representation limit. Persist its value without that scale while
             // keeping the caller's request and retry snapshot unchanged.
-            if (IsNumericZero(property.Value))
+            if (property.Value is JsonArray or JsonObject)
+            {
+                normalized ??= (JsonObject)values.DeepClone();
+                normalized[property.Key] = ListValidation.CanonicalStructuredValue(property.Value);
+            }
+            else if (IsNumericZero(property.Value))
             {
                 normalized ??= (JsonObject)values.DeepClone();
                 normalized[property.Key] = 0;
@@ -41,9 +46,11 @@ internal static class PostgreSqlListJson
         List<KeyValuePair<string, JsonNode?>>? replacements = null;
         foreach (var property in values)
         {
-            if (property.Value is not JsonValue scalar) continue;
             JsonNode? replacement;
-            if (IsNumericZero(scalar))
+            if (property.Value is JsonArray or JsonObject)
+                replacement = ListValidation.CanonicalStructuredValue(property.Value);
+            else if (property.Value is not JsonValue scalar) continue;
+            else if (IsNumericZero(scalar))
                 replacement = JsonValue.Create(NumericZero);
             else if (!scalar.TryGetValue<JsonElement>(out _))
                 replacement = JsonValue.Create(JsonSerializer.SerializeToElement(scalar));
