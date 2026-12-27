@@ -144,7 +144,7 @@ public sealed class WholeFileSaveTests
             "malformed" => [1, 2, 3],
             _ => MinimalDocx.Create("unsupported extension"),
         };
-        var path = kind == "unsupported" ? "/unchanged.txt" : "/unchanged.docx";
+        var path = kind == "unsupported" ? "/unchanged.bin" : "/unchanged.docx";
         var state = (import
             ? await service.ImportAsync(path, bytes, TestActor.Value.Identity, TestActor.Value)
             : await service.CreateAsync(path, bytes, TestActor.Value))!;

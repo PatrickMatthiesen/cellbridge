@@ -80,6 +80,8 @@ public sealed class OneNoteSynchronizationTests
         var first = await Put(link);
         Assert.False(Assert.Single(first.AcceptedSaves).IsReplay);
         var ack = Assert.IsType<PutChangesSubResponseData>(Assert.Single(first.Response.SubResponses).Data);
+        Assert.NotNull(ack.KnowledgeBytes);
+        Assert.NotNull(ack.SerialNumberReassignAllBytes);
         Assert.NotEmpty(ack.KnowledgeBytes);
         Assert.NotEmpty(ack.SerialNumberReassignAllBytes);
         Assert.Equal(initial.LatestRevisionNumber + 1, first.State.LatestRevisionNumber);
