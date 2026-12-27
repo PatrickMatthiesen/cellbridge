@@ -10,6 +10,40 @@ namespace CellBridge.SqlServer.Tests;
 public sealed partial class SqlServerListEngineTests
 {
     [Fact]
+    public async Task HostDiscoveryAndConcurrentCreatesDoNotWaitForWorkspaceRegistrationLock()
+    {
+        var env = await SetupAsync();
+        var workspace = Guid.NewGuid();
+        var actor = new ListActor("host", "tenant");
+        var policy = new DiscoveryPolicy { Scope = ListQueryAuthorizationScope.CheckCandidates };
+        await SqlServerListSetup.RegisterHostWorkspaceAsync(env.AdminOptions, workspace, "Host", policy.PolicyDomain, actor.TenantId!);
+        var engine = new SqlServerListEngine(env.RuntimeOptions, new ListLimits { StatementTimeout = TimeSpan.FromSeconds(2) }, policy);
+        var list = await engine.CreateListAsync(actor, workspace, NewListRequest());
+        policy.Readable.Add(list.Id);
+        var first = new CreateRecordRequest(Guid.NewGuid(), 1, new());
+        var second = first with { Id = Guid.NewGuid() };
+
+        await using var registration = await SqlServerListWorkspaceTransaction.OpenAsync(env.AdminOptions, workspace);
+        await SqlServerListDatabase.LockAsync(registration.Context, SqlServerListDatabase.WorkspaceLock(workspace), true,
+            new ListLimits(), default);
+
+        Assert.Equal(list.Id, Assert.Single((await engine.GetListsPageAsync(actor, workspace)).Lists).Id);
+        // Give each concurrent operation its own policy observer.
+        var writes = await Task.WhenAll(new[] { first, first, second }.Select(request =>
+            new SqlServerListEngine(env.RuntimeOptions, null, new HostPolicy(policy.PolicyDomain))
+                .CreateRecordAsync(actor, workspace, list.Id, request))).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotEqual(writes[0].Replayed, writes[1].Replayed);
+        Assert.Equal(writes[0].Number, writes[1].Number);
+        Assert.False(writes[2].Replayed);
+        Assert.Equal(new long[] { 1, 2 }, writes.Where(result => !result.Replayed).Select(result => result.Number).Order());
+
+        var audit = await engine.GetAuditAsync(actor, workspace);
+        Assert.Equal(2, audit.Count(evt => evt.Action == "record.create"));
+        Assert.Equal(audit.Select(evt => evt.Id).Distinct().OrderDescending(), audit.Select(evt => evt.Id));
+        Assert.Equal(2, (await engine.QueryAsync(actor, workspace, list.Id, new())).Records.Count);
+    }
+
+    [Fact]
     public async Task HostAuthorityUsesImmutableDomainScopeAndCurrentOperationDecisions()
     {
         var env = await SetupAsync();

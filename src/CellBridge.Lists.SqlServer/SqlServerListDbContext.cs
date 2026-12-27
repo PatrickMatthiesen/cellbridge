@@ -40,7 +40,7 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
     internal static string? JsonValue(string json, string path) => throw new NotSupportedException("SQL mapping only.");
     internal static string? ScalarKey(string json, string field, int type) => throw new NotSupportedException("SQL mapping only.");
     internal static string UuidKey(Guid value) => throw new NotSupportedException("SQL mapping only.");
-    internal static int? KeyCompare(string? left, string? right) => throw new NotSupportedException("SQL mapping only.");
+    internal static DateTimeOffset? TimestampValue(string? value) => throw new NotSupportedException("SQL mapping only.");
 
     protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
     {
@@ -67,8 +67,11 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
             .HasTranslation(args => new CollateExpression(new SqlFunctionExpression("CONVERT",
                 [new SqlFragmentExpression("nvarchar(36)"), args[0]], true, [false, true], typeof(string),
                 new StringTypeMapping("nvarchar(36)", System.Data.DbType.String)), "Latin1_General_100_BIN2"));
-        modelBuilder.HasDbFunction(() => KeyCompare(default, default))
-            .HasName("key_compare").HasSchema(Schema);
+        modelBuilder.HasDbFunction(() => TimestampValue(default))
+            .HasTranslation(args => new SqlFunctionExpression("CONVERT",
+                [new SqlFragmentExpression("datetimeoffset(7)"), args[0], new SqlConstantExpression(127, typeof(int), new IntTypeMapping("int"))],
+                true, [false, true, false], typeof(DateTimeOffset),
+                new DateTimeOffsetTypeMapping("datetimeoffset(7)", System.Data.DbType.DateTimeOffset)));
 
         Configure(modelBuilder.Entity<SchemaVersionRow>(), "schema_version", [nameof(SchemaVersionRow.Singleton)]);
         Configure(modelBuilder.Entity<TemplateRow>(), "templates", [nameof(TemplateRow.TemplateId), nameof(TemplateRow.Version)]);

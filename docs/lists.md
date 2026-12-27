@@ -241,14 +241,17 @@ into parameterized SQL. Only one page and its look-ahead row cross the database
 connection. Queries preserve exact integer/decimal values, 100 ns timestamp
 precision and UTF-16 ordinal text comparison. PostgreSQL compares text for
 equality under the C collation and builds UTF-16 keys for ordered comparisons.
+Row-level security can leave JSON equality as a row filter.
 SQL Server indexes a computed 16-byte key in canonical UUID order within each
 workspace and list. Default record pages can seek from the cursor and read in
 either direction. The index adds storage and write cost, but the table does
 not store a second copy of the key. Runtime checks require SQL Server's
 [session settings for indexed computed columns](https://learn.microsoft.com/en-us/sql/relational-databases/indexes/indexes-on-computed-columns#set-option-requirements).
 SQL Server uses binary UTF-16 comparison with a terminator to distinguish
-trailing spaces and reads long text with `OPENJSON` to avoid the 4,000
-character limit of `JSON_VALUE`.
+trailing spaces. It compares timestamps as `datetimeoffset(7)` for ordering
+and range filters. It reads long text with `OPENJSON` to avoid the 4,000
+character limit of `JSON_VALUE` and uses an exact key across the full
+decimal domain.
 Choose additional indexes based on the actual fields and query workload.
 
 GET `/{listId}/export.csv` or `/{listId}/export.xlsx` below the list API root.
@@ -504,8 +507,10 @@ starting the updated host. It indexes receipt expiry and canonical record IDs
 and updates the text key function. Existing record values stay unchanged.
 
 SQL Server uses the indexed subject digest together with exact subject bytes.
-Permission changes lock the workspace exclusively. Record writers can prepare
-different records concurrently. Each writer locks the record identity through
+Built-in permission changes lock the workspace exclusively. Host-authorized
+operations check the immutable workspace anchor and validate policy decision
+freshness at admission and before commit. Record writers can prepare different
+records concurrently. Each writer locks the record identity through
 commit, including a new ID, and takes the workspace accounting lock before
 allocating a number or changing quotas. Page reads and schema changes exclude
 record mutations on that list while the transaction runs.

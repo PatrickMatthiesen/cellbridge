@@ -12,8 +12,11 @@ internal sealed partial class EfListEngine
         public async Task AuthorizationAsync(ListDbContext db, Guid workspaceId, bool exclusive, bool mutation,
             OperationAuthorization? authorization, CancellationToken ct)
         {
-            await SqlServerListDatabase.LockAsync(db, SqlServerListDatabase.WorkspaceLock(workspaceId),
-                exclusive, engine._limits, ct);
+            // Built-in membership and grants can change between statements.
+            // Host decisions use the immutable workspace anchor and are revalidated at commit.
+            if (exclusive || authorization is null)
+                await SqlServerListDatabase.LockAsync(db, SqlServerListDatabase.WorkspaceLock(workspaceId),
+                    exclusive, engine._limits, ct);
             await engine.RequireAnchorAsync(db, workspaceId, authorization, authorization is not null, ct);
         }
 
