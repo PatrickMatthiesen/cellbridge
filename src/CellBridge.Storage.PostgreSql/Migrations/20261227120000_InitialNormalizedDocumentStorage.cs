@@ -159,8 +159,22 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
             "ResourceId" uuid NOT NULL,
             "Lifecycle" bigint NOT NULL,
             "RevisionNumber" numeric(20,0) NOT NULL,
+            "PackageDigest" varchar(64) NOT NULL,
+            "PackageIdentityHash" varchar(64) NOT NULL,
             "Json" text NOT NULL,
-            CONSTRAINT "PK_repository_revisions" PRIMARY KEY ("ResourceId", "Lifecycle", "RevisionNumber")
+            CONSTRAINT "PK_repository_revisions" PRIMARY KEY ("ResourceId", "Lifecycle", "RevisionNumber"),
+            CONSTRAINT "CK_repository_revisions_projection" CHECK (
+                COALESCE(
+                    "RevisionNumber" > 0
+                    AND ("Json"::json ->> 'ResourceId') = "ResourceId"::text
+                    AND ("Json"::json ->> 'LifecycleGeneration') = "Lifecycle"::text
+                    AND ("Json"::json ->> 'RevisionNumber') = "RevisionNumber"::text
+                    AND "PackageDigest" COLLATE "C" ~ '^[0-9a-f]{64}$'
+                    AND ("Json"::json -> 'Package' ->> 'PackageDigest') = "PackageDigest"
+                    AND "PackageIdentityHash" = encode(sha256(convert_to(
+                        ("Json"::json ->> 'ContentVersion') || ':' || ("Json"::json -> 'Package')::text, 'UTF8')), 'hex'),
+                    false)
+            )
         );
 
         CREATE TABLE cellbridge_repository_receipts (

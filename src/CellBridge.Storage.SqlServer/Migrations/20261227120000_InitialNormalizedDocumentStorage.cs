@@ -157,8 +157,23 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
                 [ResourceId] uniqueidentifier NOT NULL,
                 [Lifecycle] bigint NOT NULL,
                 [RevisionNumber] decimal(20,0) NOT NULL,
+                [PackageDigest] char(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
+                [PackageIdentityHash] char(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [Json] varbinary(max) NOT NULL,
-                CONSTRAINT [PK_repository_revisions] PRIMARY KEY ([ResourceId], [Lifecycle], [RevisionNumber])
+                CONSTRAINT [PK_repository_revisions] PRIMARY KEY ([ResourceId], [Lifecycle], [RevisionNumber]),
+                CONSTRAINT [CK_repository_revisions_projection] CHECK (
+                    CASE WHEN [RevisionNumber] > 0
+                        AND JSON_VALUE(CONVERT(varchar(max), [Json]), '$.ResourceId') = LOWER(CONVERT(char(36), [ResourceId]))
+                        AND JSON_VALUE(CONVERT(varchar(max), [Json]), '$.LifecycleGeneration') = CONVERT(varchar(20), [Lifecycle])
+                        AND JSON_VALUE(CONVERT(varchar(max), [Json]), '$.RevisionNumber') = CONVERT(varchar(20), [RevisionNumber])
+                        AND LEN([PackageDigest]) = 64 AND [PackageDigest] NOT LIKE '%[^0-9a-f]%'
+                        AND DATALENGTH(JSON_VALUE(CONVERT(varchar(max), [Json]), '$.Package.PackageDigest')) = 128
+                        AND JSON_VALUE(CONVERT(varchar(max), [Json]), '$.Package.PackageDigest') COLLATE Latin1_General_100_BIN2 = [PackageDigest]
+                        AND [PackageIdentityHash] = LOWER(CONVERT(char(64), HASHBYTES('SHA2_256',
+                            CONVERT(varchar(max), JSON_VALUE(CONVERT(varchar(max), [Json]), '$.ContentVersion')) + ':' +
+                            CONVERT(varchar(max), JSON_QUERY(CONVERT(varchar(max), [Json]), '$.Package'))), 2))
+                        THEN 1 ELSE 0 END = 1
+                )
             );
 
             CREATE TABLE cellbridge_documents.repository_receipts (

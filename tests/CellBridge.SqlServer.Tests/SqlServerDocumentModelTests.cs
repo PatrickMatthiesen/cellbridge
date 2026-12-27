@@ -18,14 +18,14 @@ public sealed class SqlServerDocumentModelTests
         var properties = model.GetEntityTypes().Where(entity => entity.GetTableName()?.StartsWith("repository_", StringComparison.Ordinal) == true)
             .SelectMany(entity => entity.GetProperties()).ToArray();
         foreach (var name in new[] { "PathHash", "ElementKey", "OwnerKey", "RecordKey", "BindingKey", "OperationHash",
-            "ObjectKey", "Sha256", "MappingKey", "IndexKey", "PackageDigest" })
+            "ObjectKey", "Sha256", "MappingKey", "IndexKey", "PackageDigest", "PackageIdentityHash" })
         {
             var matches = properties.Where(property => property.Name == name).ToArray();
             Assert.NotEmpty(matches);
             Assert.All(matches, property =>
             {
                 Assert.Equal("Latin1_General_100_BIN2", property.GetCollation());
-                Assert.Equal(name is "PathHash" or "OperationHash" or "Sha256" or "PackageDigest" ? "char(64)" : "varchar(64)",
+                Assert.Equal(name is "PathHash" or "OperationHash" or "Sha256" or "PackageDigest" or "PackageIdentityHash" ? "char(64)" : "varchar(64)",
                     property.GetColumnType());
             });
         }

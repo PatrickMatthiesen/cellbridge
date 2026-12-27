@@ -57,7 +57,10 @@ public sealed class PostgreSqlSelectiveReadTests
             await Assert.ThrowsAsync<StorageCorruptionException>(() => store.FindAsync(new DocumentIdentity.Resource(head.ResourceId)).AsTask());
             await Assert.ThrowsAsync<StorageCorruptionException>(() => store.ListAsync(0, 10).AsTask());
             await using (var repair = source.CreateCommand("UPDATE cellbridge_repository_heads SET \"StateVersion\"=\"StateVersion\"-1")) await repair.ExecuteNonQueryAsync();
-            await using (var corrupt = source.CreateCommand("UPDATE cellbridge_repository_revisions SET \"Json\"='{}'")) await corrupt.ExecuteNonQueryAsync();
+            await using (var corrupt = source.CreateCommand("""
+                UPDATE cellbridge_repository_revisions
+                SET "Json" = replace("Json", '"CreatedUtc":', '"CreatedUtc":"invalid","OriginalCreatedUtc":')
+                """)) await corrupt.ExecuteNonQueryAsync();
             await Assert.ThrowsAsync<StorageCorruptionException>(() => store.ReadRevisionAsync(head.ResourceId, 1).AsTask());
             await Assert.ThrowsAsync<StorageCorruptionException>(() => store.ReadRevisionsAsync(head.ResourceId, 0, 1).AsTask());
             Assert.NotNull(await store.FindAsync(new DocumentIdentity.Resource(head.ResourceId)));

@@ -707,10 +707,25 @@ partial class CellBridgeDbContextModelSnapshot : ModelSnapshot
                     .IsRequired()
                     .HasColumnType("text");
 
+                b.Property<string>("PackageDigest")
+                    .IsRequired()
+                    .HasMaxLength(64)
+                    .IsUnicode(false)
+                    .HasColumnType("character varying(64)");
+
+                b.Property<string>("PackageIdentityHash")
+                    .IsRequired()
+                    .HasMaxLength(64)
+                    .IsUnicode(false)
+                    .HasColumnType("character varying(64)");
+
                 b.HasKey("ResourceId", "Lifecycle", "RevisionNumber")
                     .HasName("PK_repository_revisions");
 
-                b.ToTable("cellbridge_repository_revisions");
+                b.ToTable("cellbridge_repository_revisions", t =>
+                    {
+                        t.HasCheckConstraint("CK_repository_revisions_projection", "COALESCE(\n    \"RevisionNumber\" > 0\n    AND (\"Json\"::json ->> 'ResourceId') = \"ResourceId\"::text\n    AND (\"Json\"::json ->> 'LifecycleGeneration') = \"Lifecycle\"::text\n    AND (\"Json\"::json ->> 'RevisionNumber') = \"RevisionNumber\"::text\n    AND \"PackageDigest\" COLLATE \"C\" ~ '^[0-9a-f]{64}$'\n    AND (\"Json\"::json -> 'Package' ->> 'PackageDigest') = \"PackageDigest\"\n    AND \"PackageIdentityHash\" = encode(sha256(convert_to(\n        (\"Json\"::json ->> 'ContentVersion') || ':' || (\"Json\"::json -> 'Package')::text, 'UTF8')), 'hex'),\n    false)");
+                    });
             });
 
         modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryVisibilityRow", b =>

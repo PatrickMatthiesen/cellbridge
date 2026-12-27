@@ -48,18 +48,20 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
         var (connection, transaction) = PostgreSqlDatabase.GetTransaction(db);
         var tables = db.Model.GetRelationalModel().Tables.ToArray();
         await using var columns = new NpgsqlCommand("""
-            SELECT relation.relname, attribute.attname, format_type(attribute.atttypid, attribute.atttypmod)
+            SELECT relation.relname, attribute.attname, format_type(attribute.atttypid, attribute.atttypmod), attribute.attnotnull
             FROM unnest($1::text[]) AS expected(name)
             JOIN pg_class relation ON relation.oid = to_regclass(expected.name) AND relation.relkind = 'r'
             JOIN pg_attribute attribute ON attribute.attrelid = relation.oid
                 AND attribute.attnum > 0 AND NOT attribute.attisdropped
             """, connection, transaction);
         columns.Parameters.AddWithValue(tables.Select(table => table.Name).ToArray());
-        var actual = new HashSet<(string Table, string Column, string Type)>();
+        var actual = new Dictionary<(string Table, string Column, string Type), bool>();
         await using (var reader = await columns.ExecuteReaderAsync(ct))
             while (await reader.ReadAsync(ct))
-                actual.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2)));
-        if (tables.Any(table => table.Columns.Any(column => !actual.Contains((table.Name, column.Name, column.StoreType)))))
+                actual.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2)), reader.GetBoolean(3));
+        if (tables.Any(table => table.Columns.Any(column =>
+            !actual.TryGetValue((table.Name, column.Name, column.StoreType), out var required) ||
+            (table.Name == "cellbridge_repository_revisions" && !column.IsNullable && !required))))
             throw new StorageUnavailableException("The document database does not match the normalized storage schema.");
 
         await using var constraints = new NpgsqlCommand("""
@@ -69,7 +71,8 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
                     ('cellbridge_objects', 'cellbridge_objects_object_key_check'),
                     ('cellbridge_objects', 'cellbridge_objects_sha256_check'),
                     ('cellbridge_chunks', 'cellbridge_chunks_ordinal_check'),
-                    ('cellbridge_chunks', 'cellbridge_chunks_length_check')
+                    ('cellbridge_chunks', 'cellbridge_chunks_length_check'),
+                    ('cellbridge_repository_revisions', 'CK_repository_revisions_projection')
                 ) AS expected(table_name, constraint_name)
                 WHERE NOT EXISTS (
                     SELECT 1 FROM pg_constraint

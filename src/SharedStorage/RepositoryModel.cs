@@ -6,6 +6,33 @@ namespace CellBridge.Storage.Shared;
 internal static class RepositoryModel
 {
     internal const string BinaryKeyCollation = "Latin1_General_100_BIN2";
+    // The fingerprint uses the original Package object text from canonical JSON.
+    // PostgreSQL json preserves that text. SQL Server receives ASCII JSON from the serializer.
+    private const string PostgreSqlRevisionProjectionCheck = """
+        COALESCE(
+            "RevisionNumber" > 0
+            AND ("Json"::json ->> 'ResourceId') = "ResourceId"::text
+            AND ("Json"::json ->> 'LifecycleGeneration') = "Lifecycle"::text
+            AND ("Json"::json ->> 'RevisionNumber') = "RevisionNumber"::text
+            AND "PackageDigest" COLLATE "C" ~ '^[0-9a-f]{64}$'
+            AND ("Json"::json -> 'Package' ->> 'PackageDigest') = "PackageDigest"
+            AND "PackageIdentityHash" = encode(sha256(convert_to(
+                ("Json"::json ->> 'ContentVersion') || ':' || ("Json"::json -> 'Package')::text, 'UTF8')), 'hex'),
+            false)
+        """;
+    private const string SqlServerRevisionProjectionCheck = """
+        CASE WHEN [RevisionNumber] > 0
+            AND JSON_VALUE(CONVERT(varchar(max), [Json]), '$.ResourceId') = LOWER(CONVERT(char(36), [ResourceId]))
+            AND JSON_VALUE(CONVERT(varchar(max), [Json]), '$.LifecycleGeneration') = CONVERT(varchar(20), [Lifecycle])
+            AND JSON_VALUE(CONVERT(varchar(max), [Json]), '$.RevisionNumber') = CONVERT(varchar(20), [RevisionNumber])
+            AND LEN([PackageDigest]) = 64 AND [PackageDigest] NOT LIKE '%[^0-9a-f]%'
+            AND DATALENGTH(JSON_VALUE(CONVERT(varchar(max), [Json]), '$.Package.PackageDigest')) = 128
+            AND JSON_VALUE(CONVERT(varchar(max), [Json]), '$.Package.PackageDigest') COLLATE Latin1_General_100_BIN2 = [PackageDigest]
+            AND [PackageIdentityHash] = LOWER(CONVERT(char(64), HASHBYTES('SHA2_256',
+                CONVERT(varchar(max), JSON_VALUE(CONVERT(varchar(max), [Json]), '$.ContentVersion')) + ':' +
+                CONVERT(varchar(max), JSON_QUERY(CONVERT(varchar(max), [Json]), '$.Package'))), 2))
+            THEN 1 ELSE 0 END = 1
+        """;
 
     internal static readonly (Type Type, string Table)[] Tables =
     [
@@ -45,7 +72,7 @@ internal static class RepositoryModel
                     if (!postgres && property.Name is not ("Json" or "PathKey" or "Kind"))
                     {
                         column.UseCollation(BinaryKeyCollation);
-                        if (property.Name is "PathHash" or "OperationHash" or "Sha256" or "PackageDigest") column.IsFixedLength();
+                        if (property.Name is "PathHash" or "OperationHash" or "Sha256" or "PackageDigest" or "PackageIdentityHash") column.IsFixedLength();
                     }
                 }
                 if (property.PropertyType == typeof(decimal) || property.PropertyType == typeof(decimal?)) column.HasPrecision(20, 0);
@@ -76,6 +103,8 @@ internal static class RepositoryModel
         model.Entity<RepositoryBindingChangeRow>().HasKey(x => new { x.ResourceId, x.Lifecycle, x.Partition, x.Sequence, x.BindingKey });
         model.Entity<RepositoryCheckpointRow>().HasKey(x => new { x.ResourceId, x.Lifecycle, x.Partition, x.Sequence, x.BindingKey });
         model.Entity<RepositoryRevisionRow>().HasKey(x => new { x.ResourceId, x.Lifecycle, x.RevisionNumber });
+        model.Entity<RepositoryRevisionRow>().ToTable(table => table.HasCheckConstraint("CK_repository_revisions_projection",
+            postgres ? PostgreSqlRevisionProjectionCheck : SqlServerRevisionProjectionCheck));
         model.Entity<RepositoryReceiptRow>().HasKey(x => new { x.ResourceId, x.Lifecycle, x.Family, x.Partition, x.OperationHash });
         model.Entity<RepositoryPathRow>().HasKey(x => x.PathHash);
         model.Entity<RepositoryPathRow>().HasIndex(x => x.ResourceId).HasDatabaseName("IX_repository_paths_0");

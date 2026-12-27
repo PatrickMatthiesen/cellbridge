@@ -1,5 +1,6 @@
 using CellBridge.Diagnostics;
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Text;
 using CellBridge.Storage.Abstractions;
 using Microsoft.EntityFrameworkCore;
@@ -143,10 +144,10 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             if (row is null || row.IsDeleted) return false;
             var head = Head(row);
             if (!DocumentControlReducer.Access(head, admission).HasFlag(DocumentAccess.Write)) return false;
-            if (limits.RetainLatestRevisions is not null && head.Counters.Revisions >= limits.MaxHistoryRevisions)
+            if (limits.RetainLatestRevisions is { } retain && head.Counters.Revisions >= limits.MaxHistoryRevisions)
             {
-                var (removable, _, _) = await PlanRevisionPruningAsync(db, head, cancellationToken);
-                StorageLimits.Check("history revisions", head.Counters.Revisions + 1L - removable.Length, limits.MaxHistoryRevisions);
+                var removable = await CountRemovableRevisionsAsync(db, head, retain, cancellationToken);
+                StorageLimits.Check("history revisions", head.Counters.Revisions + 1L - removable, limits.MaxHistoryRevisions);
             }
             var references = await PrefetchAsync(db, db.Set<RepositoryReferenceRow>().AsNoTracking().Where(value => value.ResourceId == head.ResourceId),
                 unique.Select(handle => handle.Key).ToArray(), batch => value => batch.Contains(value.ObjectKey),
@@ -220,20 +221,35 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
     private static async Task<long> AddRevisionAsync(TContext db, DocumentHead head, DocumentRevisionRecord revision, CancellationToken ct)
     {
         if (revision.ResourceId != head.ResourceId || revision.LifecycleGeneration != head.LifecycleGeneration || revision.RevisionNumber == 0 ||
-            revision.Package.RevisionNumber != revision.RevisionNumber)
+            revision.ContentVersion == 0 || revision.Package is not { Root: not null } || revision.Package.RevisionNumber != revision.RevisionNumber)
             throw new StorageCorruptionException("Application revision identity disagrees with its document.");
         ValidatePackage(head, revision.Package);
-        var json = Encode(revision);
+        var row = RevisionRow(revision);
         var existing = await db.Set<RepositoryRevisionRow>().FindAsync([head.ResourceId, head.LifecycleGeneration, (decimal)revision.RevisionNumber], ct);
         if (existing is not null)
         {
-            if (existing.Json != json) throw new StorageCorruptionException("An immutable application revision changed.");
+            if (existing.PackageDigest != row.PackageDigest || existing.PackageIdentityHash != row.PackageIdentityHash || existing.Json != row.Json)
+                throw new StorageCorruptionException("An immutable application revision changed.");
             return 0;
         }
-        db.Set<RepositoryRevisionRow>().Add(new() { ResourceId = head.ResourceId, Lifecycle = head.LifecycleGeneration,
-            RevisionNumber = revision.RevisionNumber, Json = json });
-        return Encoding.UTF8.GetByteCount(json);
+        db.Set<RepositoryRevisionRow>().Add(row);
+        return Encoding.UTF8.GetByteCount(row.Json);
     }
+
+    private static RepositoryRevisionRow RevisionRow(DocumentRevisionRecord revision) => new()
+    {
+        ResourceId = revision.ResourceId,
+        Lifecycle = revision.LifecycleGeneration,
+        RevisionNumber = revision.RevisionNumber,
+        PackageDigest = revision.Package.PackageDigest,
+        PackageIdentityHash = PackageIdentityHash(revision.Package, revision.ContentVersion),
+        Json = Encode(revision),
+    };
+
+    // Both schema constraints bind this fingerprint to the canonical revision JSON.
+    private static string PackageIdentityHash(DocumentPackage package, uint contentVersion) =>
+        Hash(contentVersion.ToString(CultureInfo.InvariantCulture) + ":" + Encode(package));
+
     private async Task<long> AddPackageIndexAsync(TContext db, DocumentHead head, ValidatedZipIndex? zipIndex, CancellationToken ct)
     {
         if (zipIndex is null) return 0;

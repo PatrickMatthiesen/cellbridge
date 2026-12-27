@@ -1,10 +1,14 @@
 using System.Collections.Immutable;
+using System.Data.Common;
 using CellBridge.AspNetCore;
 using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.PostgreSql;
 using CellBridge.TestFixtures;
 using CellBridge.Tests;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Npgsql;
 
 namespace CellBridge.Storage.Tests;
 
@@ -301,6 +305,117 @@ public sealed class RevisionRetentionTests
             Assert.Equal(3, snapshot.Current.Head.Counters.SaveReceipts);
             AssertPackageIndexes(snapshot, second.Package, accepted.State.Package);
         }, filesystem);
+
+    [PostgreSqlFact]
+    public Task PruningProjectsKeysAndOnlyDecodesExpiredRevisionJson()
+    {
+        var limits = new StorageLimits { RetainLatestRevisions = 2 };
+        return RepositoryTestDatabase.WithDatabase(limits, async source =>
+        {
+            var commands = new RevisionPruningCommands();
+            var options = new DbContextOptionsBuilder<CellBridgeDbContext>().UseNpgsql(source).AddInterceptors(commands).Options;
+            var content = new PostgreSqlContentStore(source);
+            var provider = new StorageProvider(new PostgreSqlStateStore(options, limits, content), content, limits);
+            var service = new CellBridgeDocumentService(provider);
+            var initial = await CreateAsync(service);
+            var second = await RevisionHistoryTests.Save(service, initial, "revision two");
+            var id = second.ResourceId;
+            await using var inject = source.CreateCommand("""
+                UPDATE cellbridge_repository_revisions
+                SET "Json" = replace("Json", '"CreatedUtc":', '"CreatedUtc":"invalid","OriginalCreatedUtc":')
+                WHERE "RevisionNumber" = 2
+                """);
+            Assert.Equal(1, await inject.ExecuteNonQueryAsync());
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Documents.ReadRevisionAsync(id, 2).AsTask());
+
+            var third = await RevisionHistoryTests.Save(service, second, "revision three");
+
+            var keys = Assert.Single(commands.Selects, sql => sql.Contains("retention: revision keys", StringComparison.Ordinal));
+            Assert.Contains(".\"RevisionNumber\",", keys);
+            Assert.Contains(".\"PackageDigest\"", keys);
+            Assert.DoesNotContain("\"PackageIdentityHash\"", keys);
+            var full = Assert.Single(commands.Selects, sql => sql.Contains(".\"Json\"", StringComparison.Ordinal));
+            Assert.Contains("retention: expired revisions", full);
+            Assert.Matches(@"\.""RevisionNumber""\s*(?:=|IN)", full);
+            Assert.Null((await provider.Documents.ReadRevisionAsync(id, 1))!.Revision);
+
+            await using var repair = source.CreateCommand("""
+                UPDATE cellbridge_repository_revisions
+                SET "Json" = replace("Json", '"CreatedUtc":"invalid","OriginalCreatedUtc":', '"CreatedUtc":')
+                WHERE "RevisionNumber" = 2
+                """);
+            Assert.Equal(1, await repair.ExecuteNonQueryAsync());
+            var snapshot = await SnapshotAsync(provider, id);
+            AssertPackageIndexes(snapshot, second.Package, third.Package);
+            Assert.Equal(NormalizedDocumentRecovery.StoredBytes(snapshot), third.Counters.StoredBytes);
+        });
+    }
+
+    [Theory]
+    [InlineData("invalid-digest")]
+    [InlineData("mismatched-digest")]
+    [InlineData("head-identity")]
+    [InlineData("future-revision")]
+    public Task CorruptRevisionProjectionsFailClosed(string fault)
+    {
+        var limits = new StorageLimits { RetainLatestRevisions = 2 };
+        return RepositoryTestDatabase.WithDatabase(limits, async source =>
+        {
+            var content = new PostgreSqlContentStore(source);
+            var provider = new StorageProvider(new PostgreSqlStateStore(source, limits, content), content, limits);
+            var service = new CellBridgeDocumentService(provider);
+            var initial = await CreateAsync(service);
+            var head = await RevisionHistoryTests.Save(service, initial, "revision two");
+            var id = head.ResourceId;
+            const string token = "retention-digest";
+            Assert.True((await new SharedDocumentLocks(service).ApplyAsync(id, HostLockOperation.Acquire, token, TestActor.Value)).Success);
+            var plan = await PublicationTestPlans.WholeFileAsync(provider, id, MinimalDocx.Create("revision three"), token: token);
+            await using var damage = source.CreateCommand(fault switch
+            {
+                "head-identity" => """
+                    UPDATE cellbridge_repository_revisions SET "PackageIdentityHash" = repeat('0', 64) WHERE "RevisionNumber" = 2
+                    """,
+                "future-revision" => """
+                    UPDATE cellbridge_repository_revisions SET "RevisionNumber" = 4 WHERE "RevisionNumber" = 1
+                    """,
+                _ => """
+                    UPDATE cellbridge_repository_revisions SET "PackageDigest" = $1 WHERE "RevisionNumber" = 1
+                    """,
+            });
+            if (fault is "invalid-digest" or "mismatched-digest")
+                damage.Parameters.AddWithValue(fault == "invalid-digest" ? new string('A', 64) : head.Package.PackageDigest);
+            var rejected = await Assert.ThrowsAsync<PostgresException>(() => damage.ExecuteNonQueryAsync());
+            Assert.Equal(PostgresErrorCodes.CheckViolation, rejected.SqlState);
+            await using var drop = source.CreateCommand("""
+                ALTER TABLE cellbridge_repository_revisions DROP CONSTRAINT "CK_repository_revisions_projection"
+                """);
+            await drop.ExecuteNonQueryAsync();
+            Assert.Equal(1, await damage.ExecuteNonQueryAsync());
+
+            await Assert.ThrowsAsync<StorageUnavailableException>(() => provider.Documents.CheckHealthAsync().AsTask());
+            var affected = fault switch { "head-identity" => 2UL, "future-revision" => 4UL, _ => 1UL };
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Documents.ReadRevisionAsync(id, affected).AsTask());
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Documents.ReadRevisionsAsync(id, 0, 10).AsTask());
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Documents.ExportDocumentAsync(id).AsTask());
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Documents.PublishAsync(plan).AsTask());
+
+            Assert.Equal(2UL, (await provider.Documents.FindAsync(new DocumentIdentity.Resource(id)))!.LatestRevisionNumber);
+            Assert.NotNull(await provider.Documents.ReadPackageIndexAsync(id, initial.LifecycleGeneration, initial.Package.PackageDigest));
+        });
+    }
+
+    private sealed class RevisionPruningCommands : DbCommandInterceptor
+    {
+        public List<string> Selects { get; } = [];
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.StartsWith("-- CellBridge revision retention:", StringComparison.Ordinal))
+                Selects.Add(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
+    }
 
     [PostgreSqlFact]
     public Task StoredByteQuotaUsesThePrunedIndexCreditAndRollsBackOnFailure()

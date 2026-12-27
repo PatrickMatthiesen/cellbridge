@@ -145,12 +145,19 @@ still leave pending references charged against the document's stored-byte limit.
 The repository checks the final history count under the document guard at
 publication.
 
-When publication removes revisions, it also removes ZIP validation indexes
-whose package digest no longer appears in the new head, a retained revision
-or a pending delivery. It deducts the UTF-8 size of the deleted JSON records
-from `StoredBytes`. A download that selected an expired revision before the
-commit can rebuild its index from the selected graph and verify the recorded
-checksum. A missing index for a retained revision is a storage error.
+When publication removes revisions, PostgreSQL and SQL Server project revision
+numbers and package digests. They use a fingerprint of the package descriptor
+and content version to verify the revisions referenced by the head and pending
+deliveries. The database binds these columns
+to the revision JSON, and full reads and recovery verify them again. Pruning
+loads revision JSON only for rows it deletes.
+
+Publication also removes ZIP validation indexes whose package digest no longer
+appears in the new head, a retained revision or a pending delivery. It deducts
+the UTF-8 size of the deleted JSON records from `StoredBytes`. A download that
+selected an expired revision before the commit can rebuild its index from the
+selected graph and verify the recorded checksum. A missing index for a retained
+revision is a storage error.
 
 The policy retains protocol graph records, operation receipts and physical
 content references. Receipt, graph and stored-byte limits still apply. Restore fails for
@@ -179,8 +186,9 @@ history settings page if the catalog is configured. Retention runs when a docume
 next publishes a revision. Clearing the setting stops future expiration.
 Previously removed history requires a retained export or backup to recover.
 
-The current document schema uses normalized snapshots in format 2 and
-package reconstruction version 2. Earlier database histories require their
+The current document schema version 1 includes the revision digest and package
+identity columns. It uses normalized snapshots in format 2 and package
+reconstruction version 2. Earlier database layouts require their
 matching host binaries. Setup rejects them and leaves the data in place.
 See [updating a host](storage-providers.md#updating-a-host).
 

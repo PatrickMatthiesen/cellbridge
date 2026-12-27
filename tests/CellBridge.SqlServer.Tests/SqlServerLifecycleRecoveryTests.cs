@@ -5,6 +5,7 @@ using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.SqlServer;
 using CellBridge.TestFixtures;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 
@@ -92,7 +93,15 @@ public sealed class SqlServerLifecycleRecoveryTests(SqlServerFixture fixture)
         head = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(id)))!;
         var pendingBytes = MinimalDocx.Create("oldest pending delivery");
         head = await SqlServerDocuments.SaveAsync(provider, head, pendingBytes);
-        head = await SqlServerDocuments.SaveAsync(provider, head, "second pending delivery");
+        var commands = new RevisionPruningCommands();
+        head = await SqlServerDocuments.SaveAsync(database.Provider(commands), head, "second pending delivery");
+        var keys = Assert.Single(commands.Selects, sql => sql.Contains("retention: revision keys", StringComparison.Ordinal));
+        Assert.Contains(".[RevisionNumber],", keys);
+        Assert.Contains(".[PackageDigest]", keys);
+        Assert.DoesNotContain("[PackageIdentityHash]", keys);
+        var full = Assert.Single(commands.Selects, sql => sql.Contains(".[Json]", StringComparison.Ordinal));
+        Assert.Contains("retention: expired revisions", full);
+        Assert.Matches(@"\.\[RevisionNumber\]\s*(?:=|IN)", full);
         head = await SqlServerDocuments.SaveAsync(provider, head, "latest pending delivery");
 
         var reopened = database.Provider();
@@ -146,6 +155,73 @@ public sealed class SqlServerLifecycleRecoveryTests(SqlServerFixture fixture)
         Assert.Equal(new ulong[] { 2, 3, 7, 8, 9 }, drained.ApplicationRevisions.Select(revision => revision.RevisionNumber));
         AssertPackageIndexes(drained);
         Assert.Equal(NormalizedDocumentRecovery.StoredBytes(drained), head.Counters.StoredBytes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RevisionRetentionRejectsInvalidOrMismatchedProjectedDigests(bool invalid)
+    {
+        var database = await SqlServerDocuments.CreateAsync(fixture, new() { RetainLatestRevisions = 2 });
+        var provider = database.Provider();
+        var service = new CellBridgeDocumentService(provider);
+        var actor = SqlServerDocuments.Actor;
+        var initial = (await service.CreateAsync("/retention-digest.docx", MinimalDocx.Create(), actor))!;
+        var head = await SqlServerDocuments.SaveAsync(provider, initial, "revision two");
+        var proposal = await SqlServerDocuments.ProposalAsync(provider, head, MinimalDocx.Create("revision three"));
+        var id = head.ResourceId;
+        var digest = invalid ? new string('A', 64) : head.Package.PackageDigest;
+        await using var admin = new SqlServerDocumentDbContext(database.Options(admin: true));
+        FormattableString damage = $"""
+            UPDATE cellbridge_documents.repository_revisions SET PackageDigest = {digest} WHERE RevisionNumber = 1
+            """;
+        var rejected = await Assert.ThrowsAsync<SqlException>(() => admin.Database.ExecuteSqlAsync(damage));
+        Assert.Equal(547, rejected.Number);
+        await admin.Database.ExecuteSqlRawAsync("""
+            ALTER TABLE cellbridge_documents.repository_revisions NOCHECK CONSTRAINT CK_repository_revisions_projection
+            """);
+        Assert.Equal(1, await admin.Database.ExecuteSqlAsync(damage));
+
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => provider.Documents.CheckHealthAsync().AsTask());
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Documents.ReadRevisionAsync(id, 1).AsTask());
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Documents.ReadRevisionsAsync(id, 0, 10).AsTask());
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Documents.ExportDocumentAsync(id).AsTask());
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => service.ExecuteAsync(id, DocumentPartitionKind.FileContents, proposal,
+            new Dictionary<string, string>(), actor).AsTask());
+
+        Assert.Equal(2UL, (await provider.Documents.FindAsync(new DocumentIdentity.Resource(id)))!.LatestRevisionNumber);
+        Assert.NotNull(await provider.Documents.ReadPackageIndexAsync(id, initial.LifecycleGeneration, initial.Package.PackageDigest));
+    }
+
+    [Fact]
+    public async Task RevisionRetentionRejectsAChangedDeliveryContentVersionWithTheSameDigest()
+    {
+        var database = await SqlServerDocuments.CreateAsync(fixture, new() { RetainLatestRevisions = 3 });
+        var provider = database.Provider();
+        var service = new CellBridgeDocumentService(provider);
+        var actor = SqlServerDocuments.Actor;
+        var initial = (await service.CreateAsync("/retention-delivery.docx", MinimalDocx.Create(), actor))!;
+        var id = initial.ResourceId;
+        var bound = await provider.Documents.UpdateDeliveryAsync(new DocumentDeliveryCommand.Bind(id,
+            initial.LifecycleGeneration, initial.StateVersion, new(Guid.NewGuid(), "destination", "remote-0", 1)));
+        Assert.True(bound.Applied);
+        var second = await SqlServerDocuments.SaveAsync(provider, bound.Current!, "revision two");
+        var third = await SqlServerDocuments.SaveAsync(provider, second, "revision three");
+        var proposal = await SqlServerDocuments.ProposalAsync(provider, third, MinimalDocx.Create("revision four"));
+        await using var admin = new SqlServerDocumentDbContext(database.Options(admin: true));
+        Assert.Equal(1, await admin.Database.ExecuteSqlRawAsync("""
+            UPDATE cellbridge_documents.repository_deliveries
+            SET Json = CONVERT(varbinary(max),
+                CONVERT(varchar(max), JSON_MODIFY(CONVERT(varchar(max), Json), '$.ContentVersion', 1)))
+            WHERE Sequence = 1
+            """));
+
+        var error = await Assert.ThrowsAsync<StorageCorruptionException>(() => service.ExecuteAsync(id, DocumentPartitionKind.FileContents,
+            proposal, new Dictionary<string, string>(), actor).AsTask());
+        Assert.Contains("outbox", error.Message);
+        Assert.Equal(3UL, (await provider.Documents.FindAsync(new DocumentIdentity.Resource(id)))!.LatestRevisionNumber);
+        Assert.NotNull((await provider.Documents.ReadRevisionAsync(id, 1))!.Revision);
+        Assert.NotNull(await provider.Documents.ReadPackageIndexAsync(id, initial.LifecycleGeneration, initial.Package.PackageDigest));
     }
 
     [Fact]
@@ -229,6 +305,19 @@ public sealed class SqlServerLifecycleRecoveryTests(SqlServerFixture fixture)
     private static void AssertPackageIndexes(NormalizedDocumentSnapshot snapshot) =>
         Assert.Equal(snapshot.ApplicationRevisions.Select(revision => revision.Package.PackageDigest).Distinct().Order(StringComparer.Ordinal),
             snapshot.PackageIndexes.Select(index => index.PackageDigest).Order(StringComparer.Ordinal));
+
+    private sealed class RevisionPruningCommands : DbCommandInterceptor
+    {
+        public List<string> Selects { get; } = [];
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.StartsWith("-- CellBridge revision retention:", StringComparison.Ordinal))
+                Selects.Add(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
+    }
 
     private sealed class FailRetainedPublicationCommit(string expiredDigest) : DbTransactionInterceptor
     {

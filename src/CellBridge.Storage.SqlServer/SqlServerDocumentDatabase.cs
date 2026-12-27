@@ -61,7 +61,7 @@ internal sealed partial class SqlServerDocumentDatabase : IDocumentDatabase<SqlS
         var columns = await db.Database.SqlQueryRaw<SchemaColumn>("""
             SELECT document_table.name AS TableName, document_column.name AS ColumnName,
                 TYPE_NAME(document_column.system_type_id) AS TypeName, document_column.max_length AS ByteLength,
-                document_column.collation_name AS Collation
+                document_column.collation_name AS Collation, document_column.is_nullable AS IsNullable
             FROM sys.tables document_table
             JOIN sys.columns document_column ON document_column.object_id = document_table.object_id
             WHERE document_table.schema_id = SCHEMA_ID(N'cellbridge_documents')
@@ -71,6 +71,7 @@ internal sealed partial class SqlServerDocumentDatabase : IDocumentDatabase<SqlS
         foreach (var column in table.Columns)
         {
             if (!actual.TryGetValue((table.Name, column.Name), out var stored) ||
+                (table.Name == "repository_revisions" && !column.IsNullable && stored.IsNullable) ||
                 (column.StoreType is "varchar(64)" or "char(64)" &&
                     (stored.TypeName != column.StoreType[..^4] || stored.ByteLength != 64 || stored.Collation != RepositoryModel.BinaryKeyCollation)))
                 throw new StorageUnavailableException("The document database does not match the normalized storage schema.");
@@ -81,6 +82,10 @@ internal sealed partial class SqlServerDocumentDatabase : IDocumentDatabase<SqlS
                 SELECT 1 FROM sys.check_constraints
                 WHERE parent_object_id = OBJECT_ID(N'cellbridge_documents.schema_version', N'U')
                     AND name = N'schema_singleton' AND is_disabled = 0 AND is_not_trusted = 0
+            ) AND EXISTS (
+                SELECT 1 FROM sys.check_constraints
+                WHERE parent_object_id = OBJECT_ID(N'cellbridge_documents.repository_revisions', N'U')
+                    AND name = N'CK_repository_revisions_projection' AND is_disabled = 0 AND is_not_trusted = 0
             ) AND EXISTS (
                 SELECT 1 FROM sys.indexes idx
                 JOIN sys.index_columns key_column ON key_column.object_id = idx.object_id
@@ -102,6 +107,7 @@ internal sealed partial class SqlServerDocumentDatabase : IDocumentDatabase<SqlS
         public required string TypeName { get; set; }
         public short ByteLength { get; set; }
         public string? Collation { get; set; }
+        public bool IsNullable { get; set; }
     }
 
     public static async Task CheckDurabilityAsync(SqlServerDocumentDbContext db, CancellationToken ct)
