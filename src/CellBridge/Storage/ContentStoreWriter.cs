@@ -9,7 +9,7 @@ public static class ContentStoreWriter
         ArgumentNullException.ThrowIfNull(store);
         if (store is IPreparedContentWriter)
         {
-            await store.WritePreparedAsync(contents, cancellationToken);
+            await WritePreparedAsync(store, contents, cancellationToken);
             return contents.Select(item => item.Handle).ToArray();
         }
 

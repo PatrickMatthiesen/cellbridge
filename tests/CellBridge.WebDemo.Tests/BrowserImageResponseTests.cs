@@ -198,11 +198,11 @@ public sealed class BrowserImageResponseTests(ITestOutputHelper output)
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using var client = await McpClient.CreateAsync(transport, cancellationToken: timeout.Token);
 
-        var opened = await Measure("open_workbook", batches: 1, new() { ["resourceId"] = document.ResourceId });
+        var opened = await Measure("open_workbook", maxBatches: 1, maxSingles: 0, new() { ["resourceId"] = document.ResourceId });
         string handle = opened.GetProperty("workbookHandle").GetString()!;
-        var listed = await Measure("list_sheets", batches: 0, new() { ["workbookHandle"] = handle });
+        var listed = await Measure("list_sheets", maxBatches: 0, maxSingles: 0, new() { ["workbookHandle"] = handle });
         uint sheetId = Assert.Single(listed.GetProperty("sheets").EnumerateArray()).GetProperty("sheetId").GetUInt32();
-        var written = await Measure("set_cells", batches: 2, new()
+        var written = await Measure("set_cells", maxBatches: 2, maxSingles: 3, new()
         {
             ["workbookHandle"] = handle,
             ["sheetId"] = sheetId,
@@ -210,12 +210,12 @@ public sealed class BrowserImageResponseTests(ITestOutputHelper output)
             ["edits"] = new[] { new { address = "A1", value = new { type = "number", rawValue = "23" } } },
         });
         Assert.Equal("Success", written.GetProperty("status").GetString());
-        var read = await Measure("read_range", batches: 0,
+        var read = await Measure("read_range", maxBatches: 0, maxSingles: 0,
             new() { ["workbookHandle"] = handle, ["sheetId"] = sheetId, ["a1Range"] = "A1" });
         Assert.Equal("23", Assert.Single(read.GetProperty("cells").EnumerateArray())
             .GetProperty("value").GetProperty("rawValue").GetString());
 
-        async Task<JsonElement> Measure(string tool, int batches, Dictionary<string, object?> arguments)
+        async Task<JsonElement> Measure(string tool, int maxBatches, int maxSingles, Dictionary<string, object?> arguments)
         {
             store.Opened.Clear();
             int beforeBatches = store.BatchReads, beforeSingles = store.SingleReads;
@@ -224,7 +224,8 @@ public sealed class BrowserImageResponseTests(ITestOutputHelper output)
             long bytes = store.Opened.Sum(handle => handle.Length);
             output.WriteLine("{0} read {1:N0} storage bytes in {2} batches and {3} single reads",
                 tool, bytes, store.BatchReads - beforeBatches, store.SingleReads - beforeSingles);
-            Assert.Equal(batches, store.BatchReads - beforeBatches);
+            Assert.InRange(store.BatchReads - beforeBatches, 0, maxBatches);
+            Assert.InRange(store.SingleReads - beforeSingles, 0, maxSingles);
             Assert.DoesNotContain(store.Opened, mediaHandles.Contains);
             Assert.InRange(bytes, 0, 256 * 1024);
             return Assert.IsType<JsonElement>(result.StructuredContent);

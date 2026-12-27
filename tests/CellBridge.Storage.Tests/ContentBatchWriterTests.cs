@@ -63,18 +63,28 @@ public sealed class ContentBatchWriterTests
         await Assert.ThrowsAsync<StorageCorruptionException>(() => store.WritePreparedCreateAsync(items, default).AsTask());
     }
 
-    [Fact]
-    public async Task PreparedWritesSplitBatchesAndObserveCancellation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PreparedWritesSplitBatchesAndObserveCancellation(bool create)
     {
         var writer = new PreparedWriter();
         IContentStore store = writer;
         var inputs = Enumerable.Range(0, 130).Select(i => new PreparedContent(BitConverter.GetBytes(i % 65))).ToArray();
-        await store.WritePreparedAsync(inputs, default);
+        await WriteAsync(inputs, default);
         Assert.Equal([64, 64, 2], writer.Batches.Select(batch => batch.Length));
         Assert.Equal(inputs, writer.Batches.SelectMany(batch => batch));
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.WritePreparedAsync(inputs, new(true)).AsTask());
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.WritePreparedAsync([], new(true)).AsTask());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => WriteAsync(inputs, new(true)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => WriteAsync([], new(true)));
         Assert.Equal(3, writer.Batches.Count);
+
+        async Task WriteAsync(PreparedContent[] items, CancellationToken cancellationToken)
+        {
+            if (create)
+                Assert.Equal(items.Select(item => item.Handle), await store.WritePreparedCreateAsync(items, cancellationToken));
+            else
+                await store.WritePreparedAsync(items, cancellationToken);
+        }
     }
 
     [Fact]
