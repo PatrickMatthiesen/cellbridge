@@ -11,6 +11,7 @@ public static partial class OneNoteStandaloneWriter
     private const uint SectionNode = 0x00060007, SectionMetadata = 0x00020031, TocContainer = 0x00020001;
     private const uint PageManifest = 0x00060037, PageMetadata = 0x00020030, ConflictPageMetadata = 0x00020038;
     private const uint VersionMetadata = 0x00020044, HistoryContent = 0x0006003C, HistoryMetadata = 0x00020046;
+    private const uint VersionProxy = 0x0006003D;
     private const uint IsFileData = 0x00080000, IsReadOnly = 0x00100000;
 
     /// <summary>Writes an unencrypted .one section or .onetoc2 table of contents, according to <paramref name="store"/>.</summary>
@@ -37,8 +38,8 @@ public static partial class OneNoteStandaloneWriter
         Enqueue(root);
         while (pending.TryDequeue(out var cell))
         {
-            // This pass walks the rooted closure to select contexts, including any
-            // explicitly linked history. Old revisions and unreferenced objects do
+            // This pass walks the rooted closure to select contexts, including
+            // the history container. Old revisions and unreferenced objects do
             // not participate in the MS-ONESTORE 2.1.7 snapshot.
             var revision = ReadRevision(store.Graph, cell, cell.ShortId.Equals(root.ShortId), isToc, ref remainingProperties);
             foreach (var obj in revision.Objects)
@@ -107,6 +108,11 @@ public static partial class OneNoteStandaloneWriter
         while (pending.TryDequeue(out var id))
         {
             uint jcid = metadata[id];
+            // Desktop OneNote can reopen a section with an empty history container.
+            // A linked prior page is a different representation. Do not silently drop it
+            // or emit an unverified standalone version graph.
+            if (jcid == VersionProxy)
+                throw new NotSupportedException("Standalone OneNote export does not support linked prior page versions.");
             if ((jcid & 0xFFE00000) != 0 || (isToc && jcid != TocContainer))
                 throw new NotSupportedException("Standalone OneNote export does not support this object class.");
 
@@ -160,7 +166,8 @@ public static partial class OneNoteStandaloneWriter
                 : content == SectionNode && metadata == SectionMetadata && roots.Count == 2
             : content switch
             {
-                PageManifest => metadata is PageMetadata or ConflictPageMetadata && version is 0 or VersionMetadata,
+                PageManifest => context.Equals(DefaultContext) && metadata is PageMetadata or ConflictPageMetadata &&
+                    version is 0 or VersionMetadata,
                 HistoryContent => metadata == HistoryMetadata && version == 0 && context.Equals(HistoryContext),
                 _ => false,
             };

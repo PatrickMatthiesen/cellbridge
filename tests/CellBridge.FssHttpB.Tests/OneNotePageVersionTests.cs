@@ -6,7 +6,7 @@ using static CellBridge.Tests.OneNoteEditFixture;
 
 public sealed class OneNotePageVersionTests
 {
-    private const string SectionName = "SyntheticVersion.one", TocName = "Open Notebook.onetoc2";
+    private const string SectionName = "SyntheticVersion.one";
     private const string PageTitle = "Synthetic page versions";
     private const string DraftText = "Unlinked draft", PriorText = "Prior version body", CurrentText = "Current page body";
     private const uint ContentChildren = 0x24001C1F, ElementChildren = 0x24001C20;
@@ -48,34 +48,14 @@ public sealed class OneNotePageVersionTests
     }
 
     [Fact]
-    public void StandaloneRoundTripPreservesExplicitPageVersions()
+    public void StandaloneExportDeclinesLinkedPriorPagesWithoutChangingOnlineHistory()
     {
         var fixture = new Section();
         var online = OneNoteOnlineStore.Read(fixture.ReadGraph());
-        byte[] section = OneNoteStandaloneWriter.Write(online);
-        var imported = OneNoteOnlineStore.Read(OneNoteStandaloneReader.Read(section, SectionName), OneNoteOnlineReadProfile.OneDrive);
-
-        Assert.Equal(online.Header, imported.Header);
-        AssertPageVersions(imported, fixture);
-        Assert.DoesNotContain(ReadMappings(imported.Graph), mapping => DraftRevision.Equals(mapping.Revision));
-        Assert.Equal(-1, section.AsSpan().IndexOf(Encoding.Unicode.GetBytes(DraftText)));
-
-        var toc = OneNoteOnlineStore.Read(OneNoteOnlineFactory.CreateTableOfContents(TocName, [new(SectionName, FileId)], NotebookId));
-        byte[] tocBytes = OneNoteStandaloneWriter.Write(toc);
-        var importedToc = OneNoteOnlineStore.Read(OneNoteStandaloneReader.Read(tocBytes, TocName), OneNoteOnlineReadProfile.OneDrive);
-        Assert.Equal(imported.Header.AncestorFileId, importedToc.Header.FileId);
-        var entryId = Assert.Single(Data(importedToc, importedToc.DataCell, importedToc.ContentRoot, 0x00020001).ObjectReferences);
-        var entry = ReadProperties(importedToc, importedToc.DataCell, Data(importedToc, importedToc.DataCell, entryId, 0x00020001));
-        Assert.Equal(imported.Header.FileId, new Guid(entry[0x1C001D94].Span));
-        Assert.Equal(SectionName + '\0', Encoding.Unicode.GetString(entry[0x1C001D6B].Span));
-
-        // Opt in to writing the same fixtures validated above for desktop use.
-        if (Environment.GetEnvironmentVariable("CELLBRIDGE_SYNTHETIC_VERSION_EXPORT") is { Length: > 0 } output)
-        {
-            Directory.CreateDirectory(output);
-            File.WriteAllBytes(Path.Combine(output, SectionName), section);
-            File.WriteAllBytes(Path.Combine(output, TocName), tocBytes);
-        }
+        var error = Assert.Throws<NotSupportedException>(() => OneNoteStandaloneWriter.Write(online));
+        Assert.Contains("linked prior page versions", error.Message);
+        Assert.Throws<NotSupportedException>(() => OneNoteStandaloneWriter.Write(online, Guid.NewGuid()));
+        AssertPageVersions(online, fixture);
     }
 
     [Fact]
