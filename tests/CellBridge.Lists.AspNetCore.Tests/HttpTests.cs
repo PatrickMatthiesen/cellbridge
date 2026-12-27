@@ -77,14 +77,14 @@ public sealed partial class HttpTests
     }
 
     [Fact]
-    public async Task Unauthenticated_and_unconfigured_actor_fail_closed()
+    public async Task Unauthenticated_and_unresolved_actor_fail_closed()
     {
         await using var host = await Host.Create();
         host.Client.DefaultRequestHeaders.Remove("X-Test-Actor");
         Assert.Equal(HttpStatusCode.Unauthorized, (await host.Client.GetAsync(host.Path)).StatusCode);
-        await using var unconfigured = await Host.Create(configure: o => o.ActorResolver = null);
-        Assert.Equal(HttpStatusCode.Unauthorized, (await unconfigured.Client.GetAsync(unconfigured.Path)).StatusCode);
-        Assert.Equal(0, unconfigured.Engine.Calls);
+        await using var unresolved = await Host.Create(configure: o => o.ActorResolver = _ => null);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await unresolved.Client.GetAsync(unresolved.Path)).StatusCode);
+        Assert.Equal(0, unresolved.Engine.Calls);
     }
 
     [Fact]
@@ -458,6 +458,7 @@ public sealed partial class HttpTests
         public Guid Hidden { get; } = Guid.NewGuid();
         public ListDefinition Definition { get; set; }
         public ListRecord Record { get; }
+        public IReadOnlyList<ListRecord>? Candidates { get; set; }
         public int Calls { get; private set; }
         public int Queries { get; private set; }
         public ListQuery? LastQuery { get; private set; }
@@ -478,7 +479,15 @@ public sealed partial class HttpTests
             return Task.FromResult(Definition);
         }
         public async Task<RecordPage> QueryAsync(ListActor actor, Guid workspaceId, Guid listId, ListQuery query, CancellationToken ct = default)
-        { Calls++; Queries++; LastQuery = query; if (QueryWait is { } wait) await wait(ct); return new RecordPage([Record], query.AfterRecordId is null ? Record.Id : null, Definition.SchemaVersion); }
+        {
+            Calls++;
+            Queries++;
+            LastQuery = query;
+            if (QueryWait is { } wait) await wait(ct);
+            return Candidates is null
+                ? new RecordPage([Record], query.AfterRecordId is null ? Record.Id : null, Definition.SchemaVersion)
+                : ListQueryEvaluator.Query(Definition, Candidates, query, new ListLimits());
+        }
         public async Task<IReadOnlyList<ListDefinition>> GetListsAsync(ListActor actor, Guid workspaceId, CancellationToken ct = default)
         { Calls++; if (ListsWait is { } wait) await wait(actor, workspaceId, ct); return [Definition]; }
         public Task<ListDefinitionPage> GetListsPageAsync(ListActor actor, Guid workspaceId,

@@ -227,8 +227,11 @@ The native query endpoint accepts this envelope:
 POST it to `/api/workspaces/{workspaceId}/lists/{listId}/records/query`. Repeat the
 same query with the response's `nextCursor`. HTTP clients cannot supply
 `afterRecordId` directly. Protected cursors expire after one hour and bind actor,
-workspace, list, schema, query and adapter purpose. Persist/share ASP.NET Core Data
-Protection keys when restart or multiple-instance cursor continuity is required.
+workspace, list, schema, query and adapter purpose. Version 2 cursors store
+fixed-size fingerprints of the subject and tenant so long Unicode identities
+fit in the token. If a cursor expires or its format changes, restart the query
+without a cursor. Persist and share ASP.NET Core Data Protection keys to keep
+cursors valid across restarts or multiple instances.
 Pages are not snapshots across requests. Concurrent edits can move records between
 pages; a deleted anchor or one no longer matching the filter rejects pagination,
 so restart the query.
@@ -249,12 +252,17 @@ character limit of `JSON_VALUE`.
 Choose additional indexes based on the actual fields and query workload.
 
 GET `/{listId}/export.csv` or `/{listId}/export.xlsx` below the list API root.
-Only `limit` and `fields` query parameters are supported; `fields` is a
-comma-separated list of field UUIDs. The current extract endpoint returns one
-bounded default-ordered page, without filter/sort parameters or continuation.
-Response headers `X-CellBridge-Export-Limit`, `X-CellBridge-Export-Has-More` and
-`X-CellBridge-Schema-Version` disclose its bounds. Default projection omits hidden
-fields. CSV prefixes formula-triggering text; XLSX stores text as strings,
+Each request streams one page. Use `fields` for a comma-separated list of field
+UUIDs and `limit` for the page size. The optional `filter` and `sort` parameters
+use the same syntax as OData `$filter` and `$orderby`. Default projection omits
+hidden fields. Response headers `X-CellBridge-Export-Limit`,
+`X-CellBridge-Export-Has-More` and `X-CellBridge-Schema-Version` describe the page.
+To continue, repeat the same query including the projection and pass the
+`X-CellBridge-Export-Next-Cursor` response header as the `cursor` parameter.
+The last page omits this header. Export cursors work across CSV and XLSX.
+Native queries and OData each use their own cursors.
+
+CSV prefixes formula-triggering text; XLSX stores text as strings,
 booleans as boolean cells and dates/timestamps as date cells where representable.
 Numbers with more than 15 significant digits become text to preserve precision.
 
@@ -407,8 +415,8 @@ app.UseAuthorization();
 app.MapCellBridgeLists();
 ```
 
-`ResolveHostActor` is a host-supplied mapping of validated identities, not a library
-method. Omit `IntegrationAuthenticationScheme` when no integration scheme exists.
+Registration requires `ActorResolver`. The host supplies `ResolveHostActor` to map
+validated identities to actors. Omit `IntegrationAuthenticationScheme` when no integration scheme exists.
 The named bearer scheme must authenticate the same actor and the request must
 have no Cookie header to bypass antiforgery. Every other non-GET request,
 including query/preview POSTs, requires antiforgery. Configure its header name and
@@ -416,7 +424,9 @@ issue tokens in the host UI. Authentication scheme selection and bearer scope
 validation remain host responsibilities. Responses use `private, no-store`.
 HTTP results are 400 for validation, 401 for missing authentication, 404 for absent
 or unauthorized resources, 409 for conflicts, 413 for limits and 503 for
-unavailability; detailed store messages are not returned.
+unavailability. For a `ListException` mapped to 400, 409 or 413, the adapter
+returns `error` and a safe `detail`. For 503 it logs the HTTP method, route
+template, trace ID and exception type. It keeps store messages out of the response.
 
 ### SQL Server setup and runtime
 

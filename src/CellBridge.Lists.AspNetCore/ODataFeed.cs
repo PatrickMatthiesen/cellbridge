@@ -10,7 +10,7 @@ namespace CellBridge.Lists.AspNetCore;
 internal static class ODataFeed
 {
     private static readonly Regex Predicate = new(@"\G\s*(f_[0-9a-f]{32})\s+(eq|ne|gt|ge|lt|le)\s+('(?:[^']|'')*'|null|true|false|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?|-?\d+(?:\.\d+)?)\s*(and\s+|$)", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
-    private static string FieldName(ListField field) => "f_" + field.Id.ToString("N");
+    internal static string FieldName(ListField field) => "f_" + field.Id.ToString("N");
     private static void Enabled(HttpState s)
     {
         if (!s.Options.EnableOData) throw new ListException(ListFailure.NotFound, "Not found.");
@@ -76,15 +76,8 @@ internal static class ODataFeed
             fields = names.Where(x => x is not "Id" and not "Number" and not "Revision")
                 .Select(x => fieldMap.TryGetValue(x, out var f) ? f : throw HttpState.Invalid()).ToArray();
         }
-        var filters = ParseFilter(s.SingleQuery("$filter"), fieldMap, s.Options.Limits.MaxFilters);
-        Guid? sort = null; var descending = false;
-        if (s.SingleQuery("$orderby") is { } order)
-        {
-            var parts = order.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length is < 1 or > 2 || !fieldMap.TryGetValue(parts[0], out var field) || parts.Length == 2 && parts[1] is not "asc" and not "desc") throw HttpState.Invalid();
-            sort = field.Id; descending = parts.Length == 2 && parts[1] == "desc";
-        }
-        var query = new ListQuery(filters, sort, descending, Limit: Math.Max(1, top));
+        var query = ParseQuery(fieldMap, s.SingleQuery("$filter"), s.SingleQuery("$orderby"),
+            s.Options.Limits.MaxFilters, Math.Max(1, top));
         var purpose = "odata:" + selected;
         var applied = s.Query(query, s.SingleQuery("$skiptoken"), definition, purpose);
         var page = top == 0 ? new RecordPage([], null, definition.SchemaVersion)
@@ -132,6 +125,20 @@ internal static class ODataFeed
             return enabled;
         }
         catch (FormatException) { throw HttpState.Invalid(); }
+    }
+
+    internal static ListQuery ParseQuery(IReadOnlyDictionary<string, ListField> fieldMap, string? filter,
+        string? sortExpression, int maxFilters, int limit)
+    {
+        var filters = ParseFilter(filter, fieldMap, maxFilters);
+        Guid? sort = null; var descending = false;
+        if (sortExpression is { } order)
+        {
+            var parts = order.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length is < 1 or > 2 || !fieldMap.TryGetValue(parts[0], out var field) || parts.Length == 2 && parts[1] is not "asc" and not "desc") throw HttpState.Invalid();
+            sort = field.Id; descending = parts.Length == 2 && parts[1] == "desc";
+        }
+        return new ListQuery(filters, sort, descending, Limit: limit);
     }
 
     private static IReadOnlyList<RecordFilter>? ParseFilter(string? expression, IReadOnlyDictionary<string, ListField> fields, int limit)

@@ -53,6 +53,24 @@ public sealed partial class HttpTests
     }
 
     [Fact]
+    public async Task Xlsx_validates_all_rows_before_sending_a_file()
+    {
+        await using var host = await Host.Create();
+        var engine = host.Engine;
+        var key = engine.Text.ToString();
+        engine.Candidates =
+        [
+            engine.Record with { Id = new Guid("00000000-0000-0000-0000-000000000001") },
+            engine.Record with
+            {
+                Id = new Guid("00000000-0000-0000-0000-000000000002"),
+                Values = new JsonObject { [key] = new string('b', 32768) }
+            }
+        ];
+        await AssertXlsxCellLimit(await host.Client.GetAsync(host.Path + "/export.xlsx?fields=" + key));
+    }
+
+    [Fact]
     public async Task Hidden_oversized_text_only_blocks_xlsx_when_explicitly_projected()
     {
         await using var host = await Host.Create();
@@ -79,7 +97,10 @@ public sealed partial class HttpTests
     {
         Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
         Assert.Equal("application/json", response.Content.Headers.ContentType!.MediaType);
-        Assert.Equal("{\"error\":\"Limit\"}", await response.Content.ReadAsStringAsync());
+        var result = JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+        Assert.Equal("Limit", result["error"]!.GetValue<string>());
+        Assert.Contains("32767", result["detail"]!.GetValue<string>());
+        Assert.False(response.Headers.Contains("X-CellBridge-Export-Next-Cursor"));
         Assert.Null(response.Content.Headers.ContentDisposition);
     }
 }

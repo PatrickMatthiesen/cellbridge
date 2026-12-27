@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -11,6 +12,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace CellBridge.Lists.AspNetCore;
 
@@ -18,12 +20,18 @@ public static class CellBridgeListsExtensions
 {
     public static IServiceCollection AddCellBridgeLists(this IServiceCollection services, Action<CellBridgeListsOptions> configure)
     {
+        ArgumentNullException.ThrowIfNull(configure);
         var options = new CellBridgeListsOptions();
         configure(options);
+        ArgumentNullException.ThrowIfNull(options.Limits, nameof(options.Limits));
         options.Limits.Validate();
-        if (options.MaxRequestBodyBytes is < 1024 or > 16 * 1024 * 1024 || options.Limits.MaxPageSize is < 1 or > 10000
-            || options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout > TimeSpan.FromHours(1))
-            throw new ArgumentOutOfRangeException(nameof(configure));
+        if (options.MaxRequestBodyBytes is < 1024 or > 16 * 1024 * 1024)
+            throw new ArgumentOutOfRangeException(nameof(options.MaxRequestBodyBytes));
+        if (options.Limits.MaxPageSize > 10000)
+            throw new ArgumentOutOfRangeException(nameof(options.Limits.MaxPageSize));
+        if (options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout > TimeSpan.FromHours(1))
+            throw new ArgumentOutOfRangeException(nameof(options.RequestTimeout));
+        ArgumentNullException.ThrowIfNull(options.ActorResolver, nameof(options.ActorResolver));
         services.AddSingleton(options);
         services.AddDataProtection();
         services.AddAntiforgery();
@@ -128,17 +136,48 @@ public static class CellBridgeListsExtensions
                 catch (AntiforgeryValidationException) { return Results.Json(new { error = "antiforgery" }, statusCode: 400); }
                 catch (ListException e)
                 {
-                    var code = e.Failure switch { ListFailure.Validation => 400, ListFailure.NotFound => 404, ListFailure.Forbidden => 404,
-                        ListFailure.Conflict => 409, ListFailure.Limit => 413, ListFailure.NotSupported => 501, _ => 503 };
-                    var error = e.Failure is ListFailure.Forbidden or ListFailure.NotFound ? "NotFound" : e.Failure.ToString();
-                    return Results.Json(new { error }, statusCode: code);
+                    return e.Failure switch
+                    {
+                        ListFailure.Validation => ClientError(e, 400, "Check the request fields and values."),
+                        ListFailure.Conflict => ClientError(e, 409, "Refresh the list and check the current schema and record revision."),
+                        ListFailure.Limit => ClientError(e, 413, "The request exceeds a configured list limit."),
+                        ListFailure.NotFound or ListFailure.Forbidden => Results.Json(new { error = "NotFound" }, statusCode: 404),
+                        ListFailure.NotSupported => Results.Json(new { error = "NotSupported" }, statusCode: 501),
+                        _ => Unavailable(context, method, path, e)
+                    };
                 }
                 catch (JsonException) { return Results.Json(new { error = "Validation" }, statusCode: 400); }
                 catch (BadHttpRequestException) { return Results.StatusCode(400); }
                 catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested) { throw; }
-                catch (Exception) { return Results.Json(new { error = "Unavailable" }, statusCode: 503); }
+                catch (Exception e) { return Unavailable(context, method, path, e); }
             });
         });
+    }
+
+    private static IResult ClientError(ListException exception, int status, string fallback)
+    {
+        // Engines can include private values in their messages. Only return reviewed literals.
+        var detail = exception.Message switch
+        {
+            "Unknown sort field." or "Unknown filter field." or "Unknown filter operator." or
+            "A required field is missing or null." or "Unknown field ID." or "Duplicate field IDs." or
+            "Schema changed." or "The current schema version is required." or "The list schema changed." or
+            "The record revision changed." or "That record ID was already used." or
+            "Body limit exceeded." or "Record body limit exceeded." or "Filter limit exceeded." or
+            "Filter count exceeds the configured limit." or "Field count exceeds the configured limit." or
+            "XLSX cell text exceeds 32767 UTF-16 units." => exception.Message,
+            _ => fallback
+        };
+        return Results.Json(new { error = exception.Failure.ToString(), detail }, statusCode: status);
+    }
+
+    private static IResult Unavailable(HttpContext context, string method, string path, Exception exception)
+    {
+        // Log the route template, never the URL, actor, request data or store exception text.
+        context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(CellBridgeListsExtensions))
+            .LogError("Lists {Method} {Route} unavailable. Exception type {ExceptionType}, trace {TraceId}",
+                method, path, exception.GetType().FullName, context.TraceIdentifier);
+        return Results.Json(new { error = "Unavailable" }, statusCode: 503);
     }
 
     private static ListActor? ResolveIntegrationActor(HttpContext context, System.Security.Claims.ClaimsPrincipal principal, CellBridgeListsOptions options)
@@ -253,7 +292,7 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
             if (buffer.Length + read > Options.MaxRequestBodyBytes) throw new ListException(ListFailure.Limit, "Body limit exceeded.");
             buffer.Write(bytes, 0, read);
         }
-        using var doc = JsonDocument.Parse(buffer.ToArray(), new JsonDocumentOptions { MaxDepth = 32 });
+        using var doc = JsonDocument.Parse(buffer.GetBuffer().AsMemory(0, (int)buffer.Length), new JsonDocumentOptions { MaxDepth = 32 });
         RejectDuplicates(doc.RootElement);
         var result = doc.RootElement.Deserialize<T>(Json) ?? throw Invalid();
         ValidateEnvelope(result);
@@ -275,9 +314,6 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
                 break;
             case UpdateRecordRequest request:
                 ValidateChanges(request.Changes);
-                break;
-            case ListQueryRequest request:
-                ValidateQueryEnvelope(request.Query);
                 break;
             case SaveViewRequest request:
                 ValidateQueryEnvelope(request.Query);
@@ -351,6 +387,7 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
     public ListQuery Query(ListQuery query, string? cursor, ListDefinition definition, string purpose = "native")
     {
         if (query is null || query.AfterRecordId is not null || query.Limit < 1 || query.Limit > Options.Limits.MaxPageSize) throw Invalid();
+        ValidateQueryEnvelope(query);
         ListValidation.ValidateQuery(definition, query, Options.Limits);
         if (cursor is null) return query;
         if (cursor.Length > 8192) throw Invalid();
@@ -358,15 +395,19 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
         {
             var payload = JsonSerializer.Deserialize<CursorPayload>(Protector.Unprotect(cursor), Json) ?? throw Invalid();
             if (payload.Workspace != Workspace || payload.List != List || payload.Schema != definition.SchemaVersion
-                || payload.Actor != Actor.Subject || payload.Digest != Digest(query, purpose) || payload.Expires < DateTimeOffset.UtcNow) throw Invalid();
+                || payload.SubjectHash != Fingerprint(Actor.Subject) || payload.TenantHash != Fingerprint(Actor.TenantId)
+                || payload.Digest != Digest(query, purpose) || payload.Expires < DateTimeOffset.UtcNow) throw Invalid();
             return query with { AfterRecordId = payload.After };
         }
         catch (CryptographicException) { throw Invalid(); }
     }
     public string? Cursor(ListQuery query, ListDefinition definition, Guid? next, string purpose = "native") => next is null ? null
-        : Protector.Protect(JsonSerializer.Serialize(new CursorPayload(Workspace, List, definition.SchemaVersion, Actor.Subject,
+        : Protector.Protect(JsonSerializer.Serialize(new CursorPayload(Workspace, List, definition.SchemaVersion, Fingerprint(Actor.Subject), Fingerprint(Actor.TenantId),
             Digest(query, purpose), next.Value, DateTimeOffset.UtcNow.AddHours(1)), Json));
-    private IDataProtector Protector => Context.RequestServices.GetRequiredService<IDataProtectionProvider>().CreateProtector("CellBridge.Lists.Cursor.v1");
+    private IDataProtector Protector => Context.RequestServices.GetRequiredService<IDataProtectionProvider>().CreateProtector("CellBridge.Lists.Cursor.v2");
+    // Hash the exact UTF-16 code units without normalizing identity text. Null is distinct from empty.
+    private static string? Fingerprint(string? value) => value is null ? null
+        : Convert.ToHexString(SHA256.HashData(MemoryMarshal.AsBytes(value.AsSpan())));
     private static string Digest(ListQuery query, string purpose) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(purpose + "\n" + JsonSerializer.Serialize(query, Json))));
-    private sealed record CursorPayload(Guid Workspace, Guid List, long Schema, string Actor, string Digest, Guid After, DateTimeOffset Expires);
+    private sealed record CursorPayload(Guid Workspace, Guid List, long Schema, string? SubjectHash, string? TenantHash, string Digest, Guid After, DateTimeOffset Expires);
 }
