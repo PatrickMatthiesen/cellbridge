@@ -29,6 +29,8 @@ builder.Services.AddCellBridgeLists(options => options.ActorResolver = context =
         : null);
 
 var app = builder.Build();
+app.UseRouting();
+app.UseRequestTimeouts();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapCellBridge();

@@ -97,6 +97,7 @@ builder.Services.AddCellBridgeIdentityLogin<ApplicationUser>(options =>
 
 var app = builder.Build();
 app.UseRouting();
+app.UseRequestTimeouts();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapCellBridge();
@@ -373,6 +374,55 @@ Use a new stage-aware renderer or include the supplied `_cellbridgeState` field
 to retain the protected primary destination. `RenderBrowserPage` and
 `RenderOfficePage` take precedence. Forms report invalid or empty credentials inline.
 
+### Configure login timeouts and rate limits
+
+The packaged login helpers set a 30-second `RequestTimeout` on credential and
+Identity two-factor POSTs, including restart submissions. Set
+`CellBridgeLoginOptions.RequestTimeout` to a different positive duration in the
+login registration callback. The package registers timeout services through
+`AddRequestTimeouts`. Call `app.UseRequestTimeouts()` after routing and before
+endpoint execution to enforce the timeout. The middleware signals cancellation
+through `HttpContext.RequestAborted`. It returns HTTP 504 if it catches the
+cancellation exception before the response starts. Hosts can continue serving login
+without that middleware, in which case the configured timeout has no effect.
+Custom authenticators should honor the cancellation token they receive.
+[ASP.NET Core request timeouts](https://learn.microsoft.com/en-us/aspnet/core/performance/timeouts)
+
+`RateLimitPolicy` defaults to `null`. To apply a named policy to both POST routes,
+register it with `AddRateLimiter` and set `options.RateLimitPolicy` to its name in
+your login registration callback. For example, this policy allows ten
+submissions per minute per client IP.
+
+```csharp
+using System.Threading.RateLimiting;
+
+builder.Services.AddRateLimiter(limits =>
+{
+    limits.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    limits.AddPolicy("cellbridge-login", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 10,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0
+        }));
+});
+// In the existing AddCellBridgeLogin, AddCellBridgeCookieLogin or
+// AddCellBridgeIdentityLogin callback:
+// options.RateLimitPolicy = "cellbridge-login";
+```
+
+Call `app.UseRateLimiter()` after routing and before endpoint execution. Place it
+after authentication when the policy uses the authenticated principal. The
+package applies neither login timeout metadata nor the named policy to GET
+endpoints. Hosts that leave `RateLimitPolicy` unset need no rate limiter setup
+for packaged login. [ASP.NET Core rate limiting](https://learn.microsoft.com/en-us/aspnet/core/performance/rate-limit)
+
+The `CellBridge.AspNetCore.CellBridgeLogin` logger records the stage and reason
+for HTTP 400 rejections at information level. Its events contain only fixed
+categories such as `AntiforgeryValidationFailed` and `InvalidPrimaryState`.
+
 ### Use an existing complete host login
 
 Register `AddCellBridgeOfficeFormsAuthentication("Cookies")` instead of a packaged
@@ -405,9 +455,8 @@ lifecycle and expiry time, without the ticket itself.
 
 Cookie schemes using `CookieAuthenticationOptions.EventsType` are unsupported here;
 use an `Events` instance. `IsRequestAllowed` gates every packaged GET and POST before
-credential or token processing. Connect host rate limiting and other admission policy
-to all primary and second-factor submissions. The example uses a private-development
-request gate; real account policy belongs to the account system.
+credential or token processing. The example uses a private-development request gate.
+Account policy belongs to the account system.
 
 CellBridge and
 its storage/authentication dependencies have not been qualified under Native AOT.

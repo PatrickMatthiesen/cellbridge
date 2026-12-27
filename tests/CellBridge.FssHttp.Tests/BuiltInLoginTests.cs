@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace CellBridge.FssHttp.Tests;
@@ -181,6 +182,78 @@ public sealed class BuiltInLoginTests
     }
 
     [Fact]
+    public async Task CredentialPostHonorsRequestTimeoutWithMiddleware()
+    {
+        await using var app = await Start(requestTimeout: TimeSpan.FromSeconds(1));
+        var stats = app.Services.GetRequiredService<LoginStats>();
+        stats.WaitForCancellation = true;
+        using var client = app.GetTestClient();
+        client.BaseAddress = new("https://localhost");
+        client.Timeout = TimeSpan.FromSeconds(10);
+        using var page = await client.GetAsync("/mount/sign-in");
+        var html = await page.Content.ReadAsStringAsync();
+        client.DefaultRequestHeaders.Add("Cookie", page.Headers.GetValues("Set-Cookie").Single().Split(';')[0]);
+
+        using var response = await client.PostAsync("/mount/sign-in",
+            Form(html, "user", "correct-test-password-29", "/mount/"));
+
+        Assert.Equal(HttpStatusCode.GatewayTimeout, response.StatusCode);
+        Assert.Equal(1, stats.Calls);
+        Assert.False(response.Headers.Contains("Set-Cookie"));
+    }
+
+    [Fact]
+    public async Task CredentialRejectionsLogOnlyStageAndReason()
+    {
+        using var logs = new LoginRejectionLogs();
+        await using var app = await Start(forms: false, logs: logs);
+        using var client = app.GetTestClient();
+        client.BaseAddress = new("https://localhost");
+        using var page = await client.GetAsync("/mount/sign-in");
+        var html = await page.Content.ReadAsStringAsync();
+        client.DefaultRequestHeaders.Add("Cookie", page.Headers.GetValues("Set-Cookie").Single().Split(';')[0]);
+        var fields = new Dictionary<string, string>
+        {
+            ["login"] = "private-user",
+            ["password"] = "private-password",
+            ["next"] = "/mount/private-destination",
+            ["__RequestVerificationToken"] = "private-invalid-token"
+        };
+        async Task AssertBadRequest(HttpContent form)
+        {
+            using (form)
+            using (var response = await client.PostAsync("/mount/sign-in", form))
+            {
+                Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+                Assert.True(response.Headers.CacheControl!.NoStore);
+                Assert.Empty(await response.Content.ReadAsStringAsync());
+                Assert.False(response.Headers.Contains("Set-Cookie"));
+            }
+        }
+
+        await AssertBadRequest(new StringContent("private-body"));
+        await AssertBadRequest(new FormUrlEncodedContent([new("password", new string('x', 17000))]));
+        await AssertBadRequest(new FormUrlEncodedContent([new("password", new string('x', 5000))]));
+        await AssertBadRequest(new FormUrlEncodedContent(fields));
+        fields["__RequestVerificationToken"] = Field(html, "__RequestVerificationToken");
+        await AssertBadRequest(new FormUrlEncodedContent(fields));
+        fields["_cellbridgeState"] = "private-invalid-state!";
+        await AssertBadRequest(new FormUrlEncodedContent(fields));
+        fields["_cellbridgePresentation"] = "office";
+        await AssertBadRequest(new FormUrlEncodedContent(fields));
+
+        logs.AssertRejections(
+            ("Credentials", "UnsupportedFormContentType"),
+            ("Credentials", "FormTooLarge"),
+            ("Credentials", "InvalidForm"),
+            ("Credentials", "AntiforgeryValidationFailed"),
+            ("Credentials", "MissingPrimaryState"),
+            ("Credentials", "InvalidPrimaryState"),
+            ("Credentials", "OfficeFormsDisabled"));
+        Assert.Equal(0, app.Services.GetRequiredService<LoginStats>().Calls);
+    }
+
+    [Fact]
     public async Task MissingAuthenticatorFailsAtStartup()
     {
         var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
@@ -302,9 +375,11 @@ public sealed class BuiltInLoginTests
             .TicketDataFormat.Unprotect(cookie.Split(';')[0].Split('=', 2)[1])!;
 
     private static async Task<WebApplication> Start(bool custom = false, bool blocked = false, bool missingAuthenticator = false, string returnField = "next", string tokenField = "__RequestVerificationToken", string? defaultReturnPath = null,
-        bool? persistOfficeSession = null, TimeSpan? cookieLifetime = null, TimeSpan? signInLifetime = null, bool forms = true)
+        bool? persistOfficeSession = null, TimeSpan? cookieLifetime = null, TimeSpan? signInLifetime = null, bool forms = true,
+        TimeSpan? requestTimeout = null, LoginRejectionLogs? logs = null)
     {
         var builder = WebApplication.CreateBuilder(); builder.WebHost.UseTestServer();
+        if (logs is not null) builder.Logging.AddProvider(logs);
         var clock = new TestClock();
         builder.Services.AddSingleton(clock);
         builder.Services.AddSingleton<TimeProvider>(clock);
@@ -329,6 +404,7 @@ public sealed class BuiltInLoginTests
             options.ApplicationName = "Portal <Team>";
             if (persistOfficeSession.HasValue) options.PersistOfficeSession = persistOfficeSession.Value;
             if (defaultReturnPath is not null) options.DefaultReturnPath = new(defaultReturnPath);
+            if (requestTimeout.HasValue) options.RequestTimeout = requestTimeout.Value;
             options.IsRequestAllowed = _ => !blocked;
             if (custom) options.RenderPage = page =>
             {
@@ -340,12 +416,17 @@ public sealed class BuiltInLoginTests
             };
         });
         var app = builder.Build(); app.UsePathBase("/mount"); app.UseRouting(); app.UseAuthentication(); app.UseAuthorization();
+        if (requestTimeout.HasValue) app.UseRequestTimeouts();
         app.MapCellBridge();
         try { await app.StartAsync(); return app; }
         catch { await app.DisposeAsync(); throw; }
     }
 
-    private sealed class LoginStats { public int Calls; }
+    private sealed class LoginStats
+    {
+        public int Calls;
+        public bool WaitForCancellation;
+    }
     private sealed class TestClock : TimeProvider
     {
         public DateTimeOffset Now = DateTimeOffset.UtcNow;
@@ -353,12 +434,13 @@ public sealed class BuiltInLoginTests
     }
     private sealed class LoginAuthenticator(LoginStats stats) : ICellBridgeLoginAuthenticator
     {
-        public Task<ClaimsPrincipal?> AuthenticateAsync(HttpContext context, string username, string password, CancellationToken cancellationToken)
+        public async Task<ClaimsPrincipal?> AuthenticateAsync(HttpContext context, string username, string password, CancellationToken cancellationToken)
         {
             stats.Calls++;
-            if (password != "correct-test-password-29") return Task.FromResult<ClaimsPrincipal?>(null);
+            if (stats.WaitForCancellation) await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            if (password != "correct-test-password-29") return null;
             var claims = username == "unmapped" ? Array.Empty<Claim>() : [new Claim(CellBridgeActor.SubjectClaim, "test:user")];
-            return Task.FromResult<ClaimsPrincipal?>(new(new ClaimsIdentity(claims, username == "unauthenticated" ? null : "checked")));
+            return new(new ClaimsIdentity(claims, username == "unauthenticated" ? null : "checked"));
         }
     }
 }
