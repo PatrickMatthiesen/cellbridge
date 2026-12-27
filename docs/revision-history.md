@@ -3,15 +3,18 @@
 CellBridge stores immutable document publications alongside its current state.
 Each publication records the resource GUID, lifecycle generation, history revision
 number, file content version, authenticated author, authoritative timestamp,
-materialized file handle and file/application-metadata protocol partitions.
+package descriptor and file and application metadata partitions. The package
+descriptor binds a graph root, byte length, chunk-tree digest and, for Office
+packages, a checksum of the validated ZIP index.
 Editor sessions, permissions and leases remain current state. Historical access
 always uses current permissions, including trusted-host request limits and revocation.
 
 History revision numbers advance on committed file saves, application-metadata
 publications and restores. Metadata-only publications can share a file content
 version. Retries and editor/lease changes do not create history. Creation records
-the initial revision. An older format-2 document without history seeds only its
-known current state before its next publication; earlier edits cannot be recovered.
+the initial revision. Each revision selects its package using its immutable
+graph root. Two revisions can share a validation index within a lifecycle
+when they have the same package digest.
 
 ## Read and restore
 
@@ -48,7 +51,8 @@ Unavailable revisions return 404 and denied access returns 403. Downloads carry
 private/no-store caching, an immutable revision ETag and the recorded timestamp.
 Versioning is enabled only for documents whose revision repository has been initialized.
 The legacy `BuildGetVersions(StoredDocument, ...)` API still describes current-only
-storage with versioning disabled; the request processor uses `DocumentState`.
+storage with versioning disabled. The request processor supplies retained
+`DocumentRevisionRecord` values from the repository.
 
 Restore stages and verifies both historical content and graphs before an atomic
 publication. It creates fresh cell manifests, revision wrappers, storage index
@@ -141,8 +145,8 @@ still leave pending references charged against the document's stored-byte limit.
 The repository checks the final history count under the document guard at
 publication.
 
-The policy retains protocol graph records, operation receipts and physical content
-references. Receipt, graph and stored-byte limits still apply. Restore fails for
+The policy retains protocol graph records, ZIP validation indexes, operation
+receipts and physical content references. Receipt, graph and stored-byte limits still apply. Restore fails for
 an incomplete graph or an unsupported transition from legacy inline metadata to
 opaque application metadata.
 
@@ -168,11 +172,10 @@ history settings page if the catalog is configured. Retention runs when a docume
 next publishes a revision. Clearing the setting stops future expiration.
 Previously removed history requires a retained export or backup to recover.
 
-The JSON state codec remains format 2 with additive defaults. New binaries read
-old state and preserve history/lifecycle/publication fields through detached capture.
-Upgrade all hosts together because old binaries can discard unknown JSON fields
-when writing. Rolling downgrades are unsupported. Reservations cannot recover
-paths released before they were introduced.
+The current document schema uses normalized snapshots in format 2 and
+package reconstruction version 2. Earlier database histories require their
+matching host binaries. Setup rejects them and leaves the data in place.
+See [updating a host](storage-providers.md#updating-a-host).
 
 ## Evidence and remaining gates
 

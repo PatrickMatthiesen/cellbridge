@@ -348,10 +348,10 @@ Shared base-lock authority, recoverable external publication and
 conditional document lifecycle APIs are available for hosts to adopt. Their
 presence does not qualify every external backend or desktop client.
 
-Existing database installations require explicit migration with hosts stopped.
-Back up state and content before upgrading. Follow the current provider upgrade
-instructions and tested recovery limits in the hosting guide before changing an
-installation with stored documents. Do not run old writers against a migrated schema.
+This beta requires the normalized document schema version 1. Run setup with
+hosts stopped against a fresh database or the current migration history.
+Setup rejects earlier document schemas and preserves existing data in place.
+Keep prior binaries, database backups and all referenced content together.
 
 - [Hosting and provider contracts](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/storage-providers.md)
 - [Embedding in another host](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/package-integration.md)

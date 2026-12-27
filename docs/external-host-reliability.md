@@ -205,8 +205,9 @@ tombstone for recovery and reference closure. They no longer grant active access
 Tombstones consume quota. Detached readers may finish against their immutable
 content. No online graph/content reclamation is introduced.
 
-Ordinary creation never reuses a retired GUID or path. `TryRecreateAsync` is an
-explicit conditional provider operation. Prepare a clean `DocumentState` with a
+Ordinary creation never reuses a retired GUID or path. Pass a
+`DocumentLifecycleCommand.Recreate` to `ChangeLifecycleAsync` for conditional
+replacement. Prepare a clean `PreparedDocumentCreate` with a
 fresh resource GUID, the same canonical path, generation exactly one greater,
 empty coordination/sessions/receipts/retired-path reservations and no external publication binding. Supply
 the retired tombstone's expected generation and state version. The provider
@@ -238,11 +239,10 @@ service reads provider snapshots and has no process-wide document cache to evict
 
 ## Storage compatibility and validation
 
-Document records remain logical format 2. PostgreSQL schema 7 requires explicit
-setup to upgrade schemas 3 through 6. Stop all hosts and workers first. Upgrades
-preserve documents, history, content and ownership. Mixed writer versions are
-unsupported. See the [upgrade procedure](storage-providers.md#updating-a-host)
-for backups and rollback.
+Both database providers require the normalized document schema version 1.
+Earlier document migrations are incompatible. Keep each database and its
+content store paired with matching binaries. See the
+[host update procedure](storage-providers.md#updating-a-host).
 
 `ExternalPublicationTests`, `SharedHostLockTests` and `HostLifecycleTests` cover
 lost acknowledgements, competing publishers/protocols, delayed failure reports,

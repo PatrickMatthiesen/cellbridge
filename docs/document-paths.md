@@ -46,7 +46,7 @@ malformed percent escapes and traversal. A literal `%2F` name is supported
 through `%252F`; an encoded slash `%2F` does not create another directory.
 
 The provider checks permissions, locks and namespace conflicts atomically.
-Move returns the committed DocumentState and preserves its ResourceId,
+Move returns the committed `DocumentHead` and preserves its `ResourceId`,
 lifecycle generation, content, content version, revisions, permissions,
 custom authorization-policy binding and coordination state. RenameDocumentAsync
 and Office's protocol Rename still change only the basename within the current

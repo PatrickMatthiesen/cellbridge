@@ -205,7 +205,7 @@ versions, not refusing to traverse data required by the selected protocol graph.
 
 ## Package bytes and validation are separate decisions
 
-The existing save materializes a complete package, validates it, then stores it.
+The original baseline materialized a complete package, validated it, then stored it.
 The observed roughly 304 KiB/save is net logical object/state growth in one
 fixture. It is not physical I/O, nor a maximum or average Office edit size.
 
@@ -215,9 +215,10 @@ fixture. It is not physical I/O, nor a maximum or average Office edit size.
 | Canonical graph plus deduplicated package manifests | New unique package chunks and changed manifest metadata, in addition to graph records | Preserves direct downloads but duplicates some representation and needs chunk boundaries, exact-byte reconstruction, integrity and collection. |
 | Canonical graph plus a new whole package each save | Approximately `D` extra bytes before metadata and WAL | Keep as the control, not the target for small edits. |
 
-Prefer the first as the simpler prototype. Compare the second if cold-download
-latency makes it necessary. Existing protocol payload boundaries may already
-provide reuse; do not automatically add a second content-defined chunking engine.
+CellBridge uses the first representation with a bounded cache of verified
+elements on each stream. ZIP-aware boundaries in newly created files separate
+media, large records and the central directory. The server honors the file
+graph supplied by a native Office client, including its chunk layout.
 The [Venti snapshot work][venti] supports shared immutable blocks; [FastCDC][cdc]
 studies the boundary-shift problem and CPU costs of content-defined chunking.
 Neither establishes which package representation is fastest here.
@@ -228,14 +229,20 @@ Rebuilding a semantically equivalent ZIP with different order, timestamps or
 compression does not satisfy this contract. Preserve a version-bound descriptor
 that can reconstruct and verify those exact bytes when no full package is stored.
 
-Preserve current full-package admission validation in the first prototype. It is
-a CellBridge policy, not a general binary protocol requirement, but removing it
-is a separate correctness decision. That prototype can reduce database writes
-while still using `O(D)` materialization CPU and temporary-file I/O. Report scratch
-bytes separately; do not claim that every full-file write has disappeared.
-Incremental validation would need reusable validation evidence for unchanged
-pieces and complete structural checks for changed ZIP/package relationships.
-Measure it against full validation, with malformed packages, before adopting it.
+The selected file graph yields an ordered list of leaf payload lengths and
+SHA-256 digests. The package digest combines these into a domain-separated
+Merkle tree. Adjacent pairs form parent nodes and an unpaired final node
+moves up one level. The root binds the total byte length and number of
+nonempty leaves. A separate checksum binds the validated ZIP entry index
+to the package descriptor. See [the storage contract](storage-providers.md#package-reads-and-validation).
+
+A changed ZIP directory can move an otherwise identical local file record.
+An entry can reuse verified expansion and checksum evidence when the ordered
+leaf digests, within-leaf offsets and byte counts cover the same local record,
+including its header and any data descriptor. Directory name, sizes, flags,
+method and CRC must agree. Each record must fit before the next record or
+directory. All expanded sizes still count. Offline import validates the
+entries again using the actual bytes.
 
 ## Publication and lock scope
 
@@ -326,8 +333,8 @@ updates to one shared counter independent.
 The selected policy removes provider-wide `MaxStoredBytes` and `MaxDocuments`
 admission and their accounting. Do not add another quota framework, soft-cap
 implementation or automatically growing buckets. Per-request/per-document limits
-remain; resource exhaustion still causes an explicit storage failure. Historical
-migrations remain intact, with new migrations retiring the accounting tables.
+remain. Resource exhaustion still causes an explicit storage failure.
+Both normalized document schemas omit the old accounting tables.
 The alternatives above record why the removed policy required shared
 coordination. They are not runtime modes.
 
@@ -385,10 +392,10 @@ transitions to transaction tests and states the assumptions. It does not prove
 the C# implementation or online reclamation. Collection still requires explicit
 quiescence; no throughput result follows from the model.
 
-Beta permits replacing the whole-state callback and storage layout directly.
-Update all repository callers and real migrations while preserving developer
-data. Do not keep the expensive aggregate as a compatibility path on ordinary
-operations. Recovery can reconstruct an aggregate explicitly off the hot path.
+Each document provider starts with a normalized schema. Setup refuses a
+database with earlier migration history and preserves the existing data.
+Ordinary operations use scoped repository reads. Offline recovery verifies
+the full normalized snapshot, including graph payloads and ZIP indexes.
 
 [model]: https://learn.microsoft.com/en-us/openspecs/sharepoint_protocols/ms-fsshttpb/6c7e4447-6ccd-4764-8dbc-17a382fb631d
 [venti]: https://www.usenix.org/legacy/publications/library/proceedings/fast02/quinlan/quinlan_html/index.html

@@ -18,9 +18,9 @@ dotnet build CellBridge.slnx -c Release
 ```
 
 Initialize the destination with `CellBridge.Storage.Setup` and its own connection
-string. PostgreSQL recovery uses storage schema 11 plus recovery schema 1.
-SQL Server uses document schema 6. Explicit setup adds the recovery tables to
-an existing supported database and preserves existing state.
+string. PostgreSQL and SQL Server use the normalized document schema version 1.
+PostgreSQL also records recovery schema 1. Setup rejects older document
+migration histories without resetting the database.
 Export/import never initialize a database implicitly. Missing, future or multiple
 recovery schema versions fail before import writes content.
 
@@ -135,13 +135,14 @@ explicit errors, as described in the revision guide.
 
 ## Archive and publication rules
 
-Archive version 1 is a ZIP with `manifest.json` and ordinal `objects/00000000`
+Archive version 2 is a ZIP with `manifest.json` and ordinal `objects/00000000`
 entries. Provider keys are data in the manifest and never become filesystem paths.
 The manifest carries:
 
 - A new archive operation ID and versioned authorization/external context.
-- Explicit current heads and every retained provider state snapshot, including
-  tombstones, replacement links, retired names, histories and stored receipts.
+- Normalized document snapshots with heads, tombstones, replacement links,
+  retired names, application histories, storage indexes and receipts.
+- Immutable graph descriptors, BLOB metadata and ZIP entry validation indexes.
 - All referenced immutable content handles, including handles used only by an old
   provider snapshot, retained binary response, historical graph or external pin.
 - Previous recovery receipts, so repeated recovery remains recognizable after
@@ -163,8 +164,11 @@ Validation rejects unknown/duplicate JSON fields, unsupported archive/document
 formats, duplicate/unexpected ZIP entries, missing objects, inconsistent handle
 aliases and incorrect lengths/hashes. It validates every retained snapshot and
 history revision, mapping serials, receipt responses and lifecycle namespace.
-File reconstruction follows `PartitionGraphSnapshot` and must reproduce the
-recorded Office package. It never selects a BLOB by size. Opaque metadata graphs
+Recovery verifies physical content and compares the indexed metadata with
+the parsed graph elements. It resolves the selected file from explicit graph
+references, checks the tree digest and any flat hash, and revalidates the
+Office ZIP without reusing the supplied entry evidence. The regenerated index
+must match the checksum in the revision descriptor. Opaque metadata graphs
 use generic graph validation. The existing self-contained legacy file allowance
 for unused missing ancestors remains; recovery does not claim that every such
 graph supports historical rebase. DOCX, XLSX and PPTX packages are supported.
@@ -205,14 +209,12 @@ input and expanded bytes at 12 GiB, manifest bytes at 128 MiB, snapshots at 640,
 and ZIP entries at 1,000,001. Override them through `Recovery__...`; these are
 admission limits, not qualified production dataset sizes. Graph decoding remains
 memory bounded by the configured graph/object budgets, and local staging needs
-space for all objects plus one reconstructed package.
+space for all staged objects.
 
-Document format 2 retains its established additive defaults for legacy histories
-and lifecycle fields. Required constructor fields and mapping serial metadata must
-be present. Unknown newer fields fail instead of being silently discarded.
-Archive and recovery schema versions are independent of database/document versions.
-This release implements no archive converter or downgrade path. Upgrade all hosts
-together, with old writers stopped, as the existing state codec requires.
+Normalized document snapshot format 2 and package reconstruction version 2
+are required. Archive, recovery and database schema versions are independent.
+Unknown fields and unsupported versions fail validation. This beta provides
+no converter for earlier document schemas or archives.
 
 ## Evidence and supported environments
 

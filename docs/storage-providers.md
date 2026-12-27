@@ -1,10 +1,9 @@
 # Storage providers and reusable hosting
 
 CellBridge stores canonical protocol graphs and typed document metadata. A
-`DocumentPackage` describes a derived Office file by its immutable graph root,
-reconstruction version, length and SHA-256. A changed file save does not store a
-second complete downloadable package. Downloads reconstruct and verify the
-selected version.
+`DocumentPackage` identifies an immutable graph root, reconstruction version,
+byte length and chunk-tree digest. Each revision references its ZIP validation
+index. Changes can reuse the existing graph elements and verified entry metadata.
 
 The `CellBridge` package contains the protocol and storage contracts.
 `CellBridge.AspNetCore` supplies HTTP endpoints and hosting registration.
@@ -163,15 +162,10 @@ var provider = new StorageProvider(documents, content, limits);
 builder.Services.AddCellBridge(provider, multipleInstances: false);
 ```
 
-The same reader is required for upgrades of existing filesystem-backed data:
-
-```csharp
-await new PostgreSqlStorageMigrator(source, limits, content).MigrateAsync();
-```
-
-A missing filesystem reader fails initialization and rolls back its database
-changes. Changing configuration does not move existing objects. Use an explicit
-[provider portability workflow](provider-portability.md).
+Schema setup runs independently of the filesystem content reader. Changing
+the runtime configuration does not move objects. Use the
+[provider portability workflow](provider-portability.md) to move a recovery
+point between supported stores.
 
 For disposable development:
 
@@ -205,11 +199,11 @@ saves do not write back to the import directory. Removing the database volume
 removes its persisted data. See [account setup](authentication.md#first-setup).
 
 Outside Aspire, run `tools/CellBridge.Storage.Setup` with the setup connection
-string before starting the host. PostgreSQL initialization accepts supported
-schemas 3 through 11. SQL Server's current document schema is 6. Initializers
-preserve document data, old recovery snapshots, physical objects and consumer
-business tables. Unknown schemas or migration histories fail without resetting
-the database.
+string before starting the host. Both database providers use document schema
+version 1 with the `20261227120000_InitialNormalizedDocumentStorage` migration.
+Setup recognizes the migration history as well as the version number. It
+rejects superseded document schemas and does not drop existing tables. The
+Lists and authentication schemas have independent histories.
 
 ### Configuration
 
@@ -222,15 +216,15 @@ Environment variables use double underscores, such as
 | `ConnectionStrings:cellbridge` | PostgreSQL connection string, supplied by Aspire in local development. |
 | `ConnectionStrings:documents` | SQL Server document connection string. |
 | `Storage:ContentProvider` | `PostgreSql` or `FileSystem` for PostgreSQL repository storage. |
-| `Storage:ContentRoot` | Absolute filesystem content directory, required for filesystem objects and their migration. |
+| `Storage:ContentRoot` | Absolute filesystem content directory, required for filesystem objects and their collection. |
 | `Storage:MultipleInstances` | Require shared repository and content guarantees. |
 | `Storage:SharedContent` | Operator declaration that the filesystem root is actually shared and has verified flush/rename behavior. Default false. |
 | `Storage:RetainLatestRevisions` | Optional number of recent application revisions to retain at each new publication. See [retention and upgrades](revision-history.md#retention-and-upgrades). |
 | `Protocol:MaxRequestBytes` | Maximum SOAP/MTOM body, default 128 MiB. |
 | SOAP XML limit | Fixed 16 Mi characters, independent of the HTTP body limit. Inline base64 reaches this ceiling before a 128 MiB transport body. |
-| `Protocol:MaxConcurrentRequests` | Cellstorage POSTs and current/history document GETs share eight active requests per process, including reconstruction and delivery. Excess requests return HTTP 503. |
+| `Protocol:MaxConcurrentRequests` | Cellstorage POSTs and current/history document GETs share eight active requests per process, including chunk reads and delivery. Excess requests return HTTP 503. |
 | `Protocol:MaxConcurrentRequestsPerSubject` | Shared active-request limit per authenticated subject, default 2. Excess requests return HTTP 429. |
-| `Protocol:RequestTimeout` | Absolute deadline through request reading, download reconstruction and response delivery, default `00:02:00`. |
+| `Protocol:RequestTimeout` | Absolute deadline through request reading, chunk reads and response delivery, default `00:02:00`. |
 | `Protocol:PublicOrigin` | Optional fixed external HTTPS origin. Without a fixed Office/Protocol origin, configure specific remote `AllowedHosts`. |
 | `Protocol:MaxMtomParts` | Maximum MIME parts per request, default 128. |
 | `Protocol:MaxMtomHeaderBytes` | Maximum header bytes per MIME part, default 16 KiB. |
@@ -247,13 +241,13 @@ should use the same operating-system identity, or explicitly configured restrict
 ACLs that also cover newly created files. On Windows, files inherit the parent
 ACL. Restrict content, recovery output and service temporary directories.
 
-Request bodies larger than 256 KiB, save preparation, content writes, derived
-packages and external delivery can use temporary files. Aspire points `TMPDIR`,
-`TMP` and `TEMP` at `artifacts/tmp` by default; `Parameters__TemporaryDirectory`
-overrides it. Other hosts can set the operating system's temporary directory
-before starting the process. Use a private disk-backed directory. A `tmpfs`
-temporary directory consumes RAM. Closing operation scratch files removes them;
-interrupted processes can leave files that require explicit cleanup.
+Request bodies larger than 256 KiB, whole-file uploads and content writes can
+use temporary files. Aspire points `TMPDIR`, `TMP` and `TEMP` at `artifacts/tmp`
+by default. `Parameters__TemporaryDirectory` overrides it. Other hosts can set
+the operating system's temporary directory before starting the process. Use a
+private disk-backed directory. A `tmpfs` temporary directory consumes RAM.
+Normal operation removes scratch files on close. Interrupted processes can
+leave files that require explicit cleanup.
 
 Body staging does not eliminate parsing allocations. Eight requests at the
 128 MiB body limit can allocate 1 GiB for bodies alone, before graph and parsing
@@ -261,24 +255,78 @@ objects. Request concurrency is not a process memory limit, and direct service
 calls do not use HTTP admission limits. Set sizes and concurrency for the host's
 available memory.
 
-Document GET and HEAD requests share admission limits. For both current and
-historical packages, HEAD and a matching conditional GET can return metadata
-without reconstructing the file. Clients can send the ETag in `If-None-Match`
-to check for changes. A GET with one satisfiable byte range returns `206`.
-The server still reconstructs and verifies the whole package before sending
-the selected bytes. It ignores multipart ranges and sends the full file.
+## Package reads and validation
 
-Document GETs retain their admission permit until the reconstructed package
-stream closes. A slow transfer therefore occupies its slot until completion,
-disconnect or the request deadline. Choose document size and concurrency limits
-for temporary disk capacity as well as memory. At the default limits, eight
-128 MiB downloads can retain 1 GiB of reconstructed package files. Direct
-package/service calls need their own caller-managed concurrency and cancellation.
+The file graph determines chunk order. CellBridge resolves the selected
+storage index, cell, revision and file objects. It checks references, cycles,
+represented sizes and limits while building a `FileChunkMap` from metadata.
+A chunk can occupy part of a framed object group or a separate BLOB. The
+physical `ContentHandle.Sha256` covers the complete stored element. The
+leaf's `DataSha256` covers only its file bytes.
 
-Before accepting a file publication, CellBridge reconstructs a seekable package,
-checks `[Content_Types].xml` and the extension's main document entry, reads ZIP
-members and limits expanded bytes. These checks reject some broken or oversized
-packages. They do not validate Office XML or prove desktop Office compatibility.
+`DocumentPackage.PackageDigest` uses `ChunkTreeDigest` over the ordered
+nonempty leaf lengths and SHA-256 values. It also binds total length and
+leaf count. Rechunking identical bytes can change this digest. Use
+`ContentSha256` for the optional flat hash recorded at creation or whole-file
+upload. To obtain a flat hash for any revision, hash its open package stream
+as you read it. ETags and Office wire hashes retain their own semantics.
+
+`ChunkMapStream` checks the map against the package descriptor on open.
+Seeking reads no payloads. Reading fetches and verifies each intersecting
+physical element and checks the corresponding file slice before returning it.
+The default per-stream cache retains up to 4 MiB or one larger element.
+A small read can require a large object when a client groups many parts
+together. Corruption in an untouched element surfaces when the element is
+read or during offline validation. An error after HTTP output starts can
+interrupt the transfer.
+
+Current and historical downloads use the same authorization and admission
+rules. HEAD and matching conditional GET requests can return metadata without
+opening content. A single satisfiable range returns HTTP 206 and opens only
+the covering chunks. Multipart ranges fall back to a full response. The
+server rechecks access and lifecycle after the first read and before sending
+headers. A slow transfer occupies its slot through completion, disconnection
+or the request deadline. Direct service calls need caller-managed admission.
+
+Host creation accepts opaque content as well as Office files. For DOCX, XLSX
+and PPTX paths it recognizes ZIPs by their signature or end record and
+validates them before writing graph elements. An opaque host seed has no
+ZIP index. Protocol file saves and whole-file Office uploads always require
+a valid package for the selected extension.
+
+For Office saves, CellBridge reads the ZIP end record and central directory,
+checks the file type and bounds each local record by the next record or
+directory. Each validated entry records the local header and record lengths,
+compression settings, CRC, actual expanded size, SHA-256 and ordered slices
+of the complete local record. Each slice identifies a leaf by its file-byte
+digest, offset within that leaf and length. The package descriptor binds the
+index with `ZipIndexSha256`. A delta save fails before staging if the recorded
+parent index is missing or its checksum differs. Some desktop Office files
+include zero padding after a DEFLATE stream. Validation accepts that padding
+and checks the DEFLATE end marker, expanded length and CRC.
+
+A changed central-directory offset alone permits reuse. The entry name,
+flags, method, sizes, CRC and exact local-record slices must still match.
+New or modified entries undergo local-header, descriptor, decompression,
+size and CRC checks. Both reused and freshly verified expanded sizes count
+toward `MaxDocumentBytes`. These checks do not certify every Office XML part
+or establish desktop compatibility.
+
+The browser editors read XML from this stream. Word and PowerPoint can
+project image URLs and dimensions from the verified index. An authorized
+`/images/{digest}` request fetches the selected image on demand. A matching
+`If-None-Match` can return 304 from the authorized projection. Rewrites
+combine replacement records and a rebuilt directory with existing file
+ranges. Complete retained leaves keep their group identities. Cuts through
+a leaf require reading and reframing the surviving bytes. Whole-file imports
+isolate binary records and large ZIP entries to improve reuse. Excel SDK edits
+collect changed and deleted parts in a writable overlay. Standalone byte
+inputs and interleaved OPC pieces can require a contiguous package.
+
+Payload work depends on the changed or requested chunks and expanded
+entries. The graph metadata, ZIP directory and validation index still scale
+with the number of bindings, leaves and entries. Full downloads, full uploads
+and recovery can process the entire file.
 
 ## Commit and retry behavior
 
@@ -326,7 +374,9 @@ can record its receipt without adding an application revision.
 The whole-file save path validates the uploaded ZIP and its expanded size on
 a private staging file. It then resolves the file graph and verifies the path,
 length and SHA-256 digest against that input before publication. Protocol saves
-and restores validate the ZIP reconstructed from the graph.
+and restores validate the selected graph through its chunk map. A whole-file
+upload with the same length as a delta revision may compare both streams
+when the revision has no recorded flat hash.
 
 Supported operations commit independently. A later failing operation does not
 undo an earlier accepted save. Unsupported partial upload modes remain explicit
@@ -356,9 +406,8 @@ PostgreSQL verifies chunks while streaming. Dispose every returned stream.
 Application revisions, immutable protocol records, operation receipts and pending
 deliveries have separate purposes. Controls update small current records instead
 of appending complete provider snapshots. Historical packages select their
-immutable graph root and resolved bindings. Retained legacy aggregate rows exist
-for migration evidence and offline retention; ordinary exports use normalized
-records and never return those stale aggregates as current state.
+immutable graph root and resolved bindings. Exports include the normalized
+records, BLOB metadata and ZIP indexes for the selected document lifecycle.
 
 ### Collect orphan content
 
@@ -401,9 +450,8 @@ PostgreSQL. For SQL Server, set `Storage:Provider=SqlServer` and use
 `ConnectionStrings:documents`. Set `Storage:ContentRoot` for a PostgreSQL
 filesystem store. Collection needs only the configured maintenance connection
 and storage settings. Stop every host, reader, writer and delivery worker before
-adding `--apply --quiescent` to the command. Collection preserves normalized
-document-owned physical references and retained legacy snapshot roots, including
-tombstones and recreated ancestors.
+adding `--apply --quiescent` to the command. Collection preserves published
+physical references, including those owned by tombstones and recreated ancestors.
 It checks complete normalized metadata and reference inventories before deleting
 orphan candidates. Missing reference records fail collection before any deletion.
 Deletion and recreation reject a document with pending delivery entries.
@@ -450,24 +498,16 @@ process, retain matching content and never replace missing objects by reseeding.
 2. Stop all writers and delivery workers. Back up the database and referenced
    filesystem objects. Test restoration separately.
 3. Update shipping CellBridge packages together and build matching setup tooling.
-4. Run explicit initialization. PostgreSQL schema 8 and SQL Server schema 3 remove
-   the old global quota tables. PostgreSQL schema 9 and SQL Server schema 4 create
-   normalized records and backfill current controls and retained application
-   revisions from validated legacy data. The backfill stores pending snapshot
-   JSON in a private temporary file to process one document at a time in
-   lifecycle order. Allow space for those snapshots in the migration process's
-   temporary directory. The file is deleted on close. Filesystem upgrades require
-   the matching content reader/root. PostgreSQL schema 10 and SQL Server schema 5 add charged
-   staging reservations to document content ownership. PostgreSQL schema 11 and
-   SQL Server schema 6 index live catalog paths for paging. Documents with long
-   paths keep their full names and sort by the complete path key and resource ID.
-   These migrations preserve existing data and consumer tables.
+4. Run explicit initialization on a fresh document database or one with the
+   current normalized migration history. This beta reset has no upgrade or
+   backfill from the earlier document schemas. Keep earlier data and its
+   matching binaries together. Do not delete an existing development volume.
 5. Start one host and verify health, identities, permissions, downloads and a
    save/reopen cycle before enabling other writers or delivery workers.
 
 Initialization does not downgrade databases. Rollback requires stopped writers
 and restoration of the matching prior database, content, binaries and settings.
-Do not run old writers against the migrated schema.
+Keep old writers off the new schema.
 
 ## Implement a provider
 
@@ -526,16 +566,21 @@ offline recovery can still remap provider-specific keys, and retained historical
 handles remain readable; that does not qualify an arbitrary-key writer for new
 document saves.
 
-`IDocumentPackageReader` reproduces one exact immutable package version and verifies
-its recorded digest and length. Package descriptors are not physical content keys.
-The canonical graph retains opaque protocol identities and payloads; file
-reconstruction remains a separate validated adapter. Unsupported non-file uploads
-do not become supported merely because a package can be created or downloaded.
+Implement `ReadBlobMetadataAsync` and `ReadPackageIndexAsync` for scoped,
+immutable metadata reads. Return the selected parent index in file save
+preparation. Publish new BLOB metadata, validation indexes, references and
+their storage charges atomically with the revision. Revisions in the same
+document lifecycle can share an index by package digest.
+
+`IDocumentPackageReader` opens an exact immutable version. The
+`GraphDocumentPackageReader` constructor takes a map loader, content store,
+document and object limits, and an optional ZIP index loader. A package
+descriptor is independent of the physical keys used by the provider.
 
 ### Recovery contract
 
 `IIndexedRepositoryRecovery` includes whole-provider capture, receipt lookup and
-atomic import. `NormalizedDocumentSnapshot` has an explicit format version and
+atomic import. `NormalizedDocumentSnapshot` uses format 2 and
 contains provider-independent domain records. Do not export EF rows or silently
 omit history. Validate duplicate/cross-scope identities, intervals, bindings,
 immutable metadata, package roots, physical references and counters before import.
@@ -567,14 +612,14 @@ Metadata charges use UTF-8 domain JSON, owned path strings and unique physical
 reference lengths. The head's own `StoredBytes` field is serialized as zero when
 charging the head, so its decimal representation does not change its own charge.
 Current mapping values and their immutable intervals each occupy a charged record.
-Row/index overhead, WAL, scratch files and process allocation overhead are outside
-these logical limits. Legacy aggregate decoding retains separate graph-membership
-bounds; it does not define normal repository reads.
+Validation indexes count toward stored metadata once per distinct package digest
+in a document lifecycle. Database row and index overhead, WAL, scratch files
+and process allocations fall outside these logical limits.
 
 Creation maps quota failures to HTTP 507; file saves use Win32 `ERROR_DISK_FULL`
 112. Oversized HTTP bodies return 413, and a proxy can reject a request earlier.
 Defaults are admission bounds rather than qualified Office file-size claims.
 Opt-in [revision retention](revision-history.md#retention-and-upgrades) removes
-application revision rows only. Protocol graphs, receipts and physical content
-references remain stored and count toward their existing limits. See
+application revision rows only. Protocol graphs, validation indexes, receipts
+and physical content references remain stored and count toward their limits. See
 [protocol retention](protocol-version-decision.md#synchronization-knowledge).

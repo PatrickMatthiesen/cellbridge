@@ -126,7 +126,8 @@ materialization.
 
 Data-element framing, diagnostic object parsing and PutChanges response framing
 allow 33 nested stream objects. Lengths are checked before offsets are computed.
-The binary writer copies spans into its owned buffer; returned arrays are independent.
+The contiguous binary writer returns independent arrays. The segmented writer
+borrows element payloads until the response has finished writing.
 Graphs allow 256 objects on an active path and one million visits per materialization,
 including repeated references. The visit budget also bounds zero-byte expansion.
 
@@ -137,11 +138,13 @@ the SOAP body, as in the MS-FSSHTTP schema and captured OneDrive responses.
 The response preserves the request's SOAP 1.1 or SOAP 1.2 envelope namespace and
 uses the matching XML media type, including the MTOM root-part metadata.
 
-MTOM prepares SOAP/XOP references directly from binary model fields. One prepared
-message supplies exact content length and multipart framing for both capture
-and HTTP streaming. Binary arrays are borrowed until writing finishes. Raw XML
-responses retain XML precedence and are not decoded as binary. Non-MTOM responses
-continue to inline base64.
+`FssHttpSubResponse.SetBinaryResponse` prepares binary framing and borrows
+the data-element buffers. `MtomResponseMessage` writes those segments between
+the multipart headers and boundaries. Capture and HTTP use the same prepared
+message and content length. Keep borrowed buffers unchanged until both writes
+finish. Explicit access to `SubResponseDataBase64` materializes the contiguous
+binary payload. SOAP without MTOM still emits inline base64. Raw response XML
+continues to take precedence.
 
 ## Authorities
 
