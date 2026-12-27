@@ -47,7 +47,8 @@ removal as a substitute for checking their contents.
 
 ## Routine Linux checks
 
-Install .NET 11, Docker and an Aspire CLI compatible with the pinned Aspire packages.
+Install .NET 11, Node.js 24 with npm, Docker and an Aspire CLI compatible with
+the pinned Aspire packages.
 Build and run the main solution from the repository root:
 
 ```sh
@@ -274,9 +275,10 @@ The opt-in runner opens the real WebDemo library in headless Chromium and tests
 Word, Excel and Slides. It starts an isolated Aspire session with disposable
 PostgreSQL and generates a local test account. It is outside `CellBridge.slnx`.
 
-Install .NET 11, Docker, the Aspire CLI compatible with the pinned packages, and
-PowerShell to run the Playwright installer. Start Docker and make sure a local
-ASP.NET Core HTTPS development certificate exists (`dotnet dev-certs https`).
+Install .NET 11, Node.js 24 with npm, Docker, the Aspire CLI compatible with the
+pinned packages, and PowerShell to run the Playwright installer. Start Docker
+and make sure a local ASP.NET Core HTTPS development certificate exists
+(`dotnet dev-certs https`).
 Build WebDemo to pick up changes to the embedded editor assets. Building the
 runner alone does not rebuild WebDemo. Run these commands in the repository root.
 
@@ -302,13 +304,22 @@ a grouped table and sections. The runner writes desktop and 390-pixel
 screenshots and downloads under `artifacts/browser-editors/authoring/`. It
 checks the downloads with Open XML validation and assertions for the edits.
 
-Run `npm ci` and `npm run build` in `tools/word-editor` before building the .NET
-projects after JavaScript or CSS changes. The entry points under
+The .NET build installs the locked npm dependencies in `tools/word-editor`
+and generates the editor assets before embedding them. The entry points under
 `src/CellBridge.Editors.AspNetCore/Assets/entries` assemble shared controls and
 each editor. See the [editor UI architecture](editor-ui-architecture.md)
 for the command registry, tab map and theme tokens.
-The build writes minified files under `Assets/bundles` and rebuilds
-`word-engine.js` and its license notice. CI checks the committed outputs.
+MSBuild generates scripts, styles, the Word engine and its license notice in
+the editor project's `obj/<configuration>/net11.0/editor-assets` directory.
+CI checks the Release output against a fresh esbuild compilation. To embed
+inline source maps locally, build WebDemo with `-p:CellBridgeEditorSourceMaps=true`.
+
+For JavaScript work alone, run `npm ci` in `tools/word-editor` first.
+`npm run build` and `npm run watch` write separate copies under `Assets/bundles`,
+`Assets/word-engine.js` and `Assets/word-engine.LICENSE.txt`. Use `npm run check`
+to verify those copies, `npm run build:dev` for inline source maps or
+`npm run watch -- --sourcemap` for maps while watching. Rebuild the .NET
+host to pick up source edits. Git ignores both sets of outputs.
 
 Run `npm test` in the same directory for JavaScript checks,
 including ribbon interactions, browser presence, save and recovery. The runner

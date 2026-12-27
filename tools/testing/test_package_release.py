@@ -45,6 +45,8 @@ def artifacts(path):
                            'EntryPoint="CellBridge.Cli.dll" Runner="dotnet"/></Commands></DotNetCliTool>')
             else:
                 z.writestr(f"lib/net11.0/{package_id}.dll", b"fixture")
+                if package_id == "CellBridge.Editors.AspNetCore":
+                    z.writestr("word-engine.LICENSE.txt", "fixture license")
         if not tool:
             with zipfile.ZipFile(path / f"{package_id}.{VERSION}.snupkg", "w") as z:
                 z.writestr(package_id + ".nuspec", metadata)
@@ -70,6 +72,23 @@ def test_exact_release_artifacts_pass(tmp_path):
     assert cli["file"] == tool_package(tmp_path).name
     assert "symbols" not in cli and "symbolsSha256" not in cli
     assert cli["repositoryCommit"] == COMMIT
+
+
+@pytest.mark.parametrize("notice", [None, b"  \n"])
+def test_missing_or_empty_editor_license_fails(tmp_path, notice):
+    artifacts(tmp_path)
+    target = tmp_path / f"CellBridge.Editors.AspNetCore.{VERSION}.nupkg"
+
+    def replace_notice(files):
+        name = "word-engine.LICENSE.txt"
+        if notice is None:
+            del files[name]
+        else:
+            files[name] = notice
+
+    change_archive(target, replace_notice)
+    with pytest.raises(RuntimeError, match="Word engine license notice"):
+        build_manifest(tmp_path, VERSION, COMMIT, False)
 
 
 def test_missing_tool_fails(tmp_path):

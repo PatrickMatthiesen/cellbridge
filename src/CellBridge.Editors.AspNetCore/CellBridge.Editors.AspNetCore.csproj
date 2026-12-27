@@ -4,6 +4,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageDescription>Browser editors for CellBridge Word documents, Excel workbooks and PowerPoint presentations in ASP.NET Core hosts.</PackageDescription>
+    <_EditorAssetTools>../../tools/word-editor</_EditorAssetTools>
+    <_EditorNpmLock>$(_EditorAssetTools)/node_modules/.package-lock.json</_EditorNpmLock>
+    <_EditorNpmFingerprint>$(_EditorAssetTools)/node_modules/.cellbridge-inputs</_EditorNpmFingerprint>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
@@ -20,8 +23,87 @@
     <InternalsVisibleTo Include="CellBridge.WebDemo.Tests" />
   </ItemGroup>
   <ItemGroup>
-    <EmbeddedResource Include="Assets/*.html;Assets/*.png;Assets/*.txt;Assets/*.d.ts;Assets/word-engine.js;Assets/bundles/*"
+    <_EditorNpmInput Include="$(_EditorAssetTools)/package.json;$(_EditorAssetTools)/package-lock.json" />
+    <EmbeddedResource Include="Assets/*.html;Assets/*.png;Assets/*.txt;Assets/*.d.ts"
+                      Exclude="Assets/word-engine.LICENSE.txt"
                       LogicalName="CellBridge.Editors.Assets.%(Filename)%(Extension)" />
-    <None Update="Assets/word-engine.LICENSE.txt" Pack="true" PackagePath="word-engine.LICENSE.txt" />
   </ItemGroup>
+
+  <Target Name="RestoreEditorNpmPackages">
+    <GetFileHash Files="@(_EditorNpmInput)">
+      <Output TaskParameter="Items" ItemName="_EditorNpmInputHash" />
+    </GetFileHash>
+    <ReadLinesFromFile File="$(_EditorNpmFingerprint)" Condition="Exists('$(_EditorNpmFingerprint)')">
+      <Output TaskParameter="Lines" ItemName="_EditorInstalledNpmHash" />
+    </ReadLinesFromFile>
+    <PropertyGroup>
+      <_EditorNpmRestoreNeeded Condition="'@(_EditorNpmInputHash->'%(FileHash)')' != '@(_EditorInstalledNpmHash)' or
+                                          !Exists('$(_EditorNpmLock)') or
+                                          !Exists('$(_EditorAssetTools)/node_modules/esbuild/package.json') or
+                                          !Exists('$(_EditorAssetTools)/node_modules/jsdom/package.json')">true</_EditorNpmRestoreNeeded>
+    </PropertyGroup>
+    <Exec Condition="'$(_EditorNpmRestoreNeeded)' == 'true'"
+          WorkingDirectory="$(_EditorAssetTools)" Command="npm ci --include=dev" />
+    <WriteLinesToFile Condition="'$(_EditorNpmRestoreNeeded)' == 'true'"
+                      File="$(_EditorNpmFingerprint)" Lines="@(_EditorNpmInputHash->'%(FileHash)')" Overwrite="true" />
+    <OnError ExecuteTargets="ExplainEditorAssetBuildFailure" />
+  </Target>
+
+  <!-- Hash the input list so deleted files and changes with older timestamps also invalidate it. -->
+  <Target Name="PrepareEditorAssetInputs">
+    <PropertyGroup>
+      <_EditorAssetOutput>$(IntermediateOutputPath)editor-assets</_EditorAssetOutput>
+      <_EditorAssetInputs>$(IntermediateOutputPath)editor-assets.inputs</_EditorAssetInputs>
+      <_EditorAssetBuildArgs Condition="'$(CellBridgeEditorSourceMaps)' == 'true'">--sourcemap</_EditorAssetBuildArgs>
+    </PropertyGroup>
+    <ItemGroup>
+      <_EditorAssetSource Include="Assets/**/*;$(_EditorAssetTools)/build.mjs"
+                          Exclude="Assets/bundles/**/*;Assets/word-engine.js;Assets/word-engine.LICENSE.txt" />
+      <_EditorGeneratedAsset Include="$(_EditorAssetOutput)/word-engine.js;
+          $(_EditorAssetOutput)/word-engine.LICENSE.txt;
+          $(_EditorAssetOutput)/bundles/editor.css;
+          $(_EditorAssetOutput)/bundles/editor.js;
+          $(_EditorAssetOutput)/bundles/slides.css;
+          $(_EditorAssetOutput)/bundles/slides.js;
+          $(_EditorAssetOutput)/bundles/word.css;
+          $(_EditorAssetOutput)/bundles/word.js;
+          $(_EditorAssetOutput)/bundles/workbook-client.js;
+          $(_EditorAssetOutput)/bundles/workbook.css;
+          $(_EditorAssetOutput)/bundles/workbook.js" />
+    </ItemGroup>
+    <GetFileHash Files="@(_EditorAssetSource)">
+      <Output TaskParameter="Items" ItemName="_EditorAssetSourceHash" />
+    </GetFileHash>
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <WriteLinesToFile File="$(_EditorAssetInputs)"
+                      Lines="options=$(_EditorAssetBuildArgs);@(_EditorNpmInputHash->'%(Identity) %(FileHash)');@(_EditorAssetSourceHash->'%(Identity) %(FileHash)')"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+
+  <Target Name="GenerateEditorAssets" DependsOnTargets="RestoreEditorNpmPackages;PrepareEditorAssetInputs"
+          Inputs="$(_EditorAssetInputs);$(_EditorNpmLock)" Outputs="@(_EditorGeneratedAsset)">
+    <Delete Files="@(_EditorGeneratedAsset)" />
+    <Exec Command="node &quot;$(_EditorAssetTools)/build.mjs&quot; --outdir &quot;$(_EditorAssetOutput)&quot; $(_EditorAssetBuildArgs)" />
+    <OnError ExecuteTargets="ExplainEditorAssetBuildFailure" />
+  </Target>
+
+  <Target Name="ExplainEditorAssetBuildFailure">
+    <Message Importance="high" Text="Building the CellBridge browser editor assets requires Node.js 24 and npm on PATH." />
+  </Target>
+
+  <Target Name="IncludeEditorAssets" BeforeTargets="AssignTargetPaths" DependsOnTargets="GenerateEditorAssets"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(NoBuild)' != 'true'">
+    <ItemGroup>
+      <EmbeddedResource Include="@(_EditorGeneratedAsset)"
+                        LogicalName="CellBridge.Editors.Assets.%(Filename)%(Extension)" />
+      <FileWrites Include="$(_EditorAssetInputs);@(_EditorGeneratedAsset)" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="IncludeEditorAssetLicense" BeforeTargets="_GetPackageFiles">
+    <ItemGroup>
+      <None Include="$(IntermediateOutputPath)editor-assets/word-engine.LICENSE.txt"
+            Pack="true" PackagePath="word-engine.LICENSE.txt" />
+    </ItemGroup>
+  </Target>
 </Project>

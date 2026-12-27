@@ -56,10 +56,10 @@ See [authentication and permissions](authentication.md).
 
 ## Libraries and executables
 
-The thirteen shipping packages are `CellBridge`, `CellBridge.FssHttpB`,
+The fourteen shipping libraries are `CellBridge`, `CellBridge.FssHttpB`,
 `CellBridge.Client`, `CellBridge.AspNetCore`, `CellBridge.Mcp.AspNetCore`, `CellBridge.Storage.InMemory`,
 `CellBridge.Storage.PostgreSql`, `CellBridge.Storage.SqlServer`,
-`CellBridge.Storage.FileSystem`, `CellBridge.Lists`,
+`CellBridge.Storage.FileSystem`, `CellBridge.Editors.AspNetCore`, `CellBridge.Lists`,
 `CellBridge.Lists.PostgreSql`, `CellBridge.Lists.SqlServer` and
 `CellBridge.Lists.AspNetCore`.
 
@@ -72,6 +72,7 @@ The thirteen shipping packages are `CellBridge`, `CellBridge.FssHttpB`,
 | `CellBridge.Storage.FileSystem` | Immutable binary content with file and directory flushes |
 | `CellBridge.Storage.InMemory` | Volatile provider for development and tests |
 | `CellBridge.AspNetCore` | HTTP endpoints, native Entra authentication, login integration and dependency registration |
+| `CellBridge.Editors.AspNetCore` | Browser editors, embedded assets, editing APIs and browser presence for Word, Excel and PowerPoint |
 | `CellBridge.Client` | Stateful document sessions, protocol transports and targeted Excel, Word and PowerPoint edits |
 | `CellBridge.Mcp.AspNetCore` | Bearer-protected MCP sessions and tools for Excel, Word and PowerPoint |
 | `CellBridge.Lists` | Typed workspace lists, schema validation, merge comparisons and bounded queries |

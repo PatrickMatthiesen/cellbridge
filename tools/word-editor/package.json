@@ -4,6 +4,10 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
+    "build:dev": "node build.mjs --sourcemap",
+    "watch": "node build.mjs --watch",
+    "check": "node build.mjs --check",
+    "pretest": "node build.mjs",
     "test": "node --optimize-for-size --max-old-space-size=768 --import ./test-assets.mjs --test --test-concurrency=2"
   },
   "dependencies": {

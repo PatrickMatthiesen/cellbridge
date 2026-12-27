@@ -3,8 +3,9 @@
 The three editor pages in `src/CellBridge.Editors.AspNetCore/Assets` own
 their document controls. The shared entry points in `entries/editor.js` and
 `entries/editor.css` load before the editor controllers run. Edit the sources
-and run `node tools/word-editor/build.mjs` to rebuild `bundles/`. Word keeps its
-separate ProseMirror module. Workbook and Slides share chart rendering.
+and rebuild the .NET project to regenerate and embed the ignored bundles.
+For JavaScript tests and watch mode, see the [editor build instructions](automated-testing.md#chromium-editor-authoring-tests).
+Word keeps its separate ProseMirror module. Workbook and Slides share chart rendering.
 
 ## Commands and layout
 

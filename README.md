@@ -66,7 +66,8 @@ The development application `src/CellBridge.WebDemo` hosts the protocol endpoint
 and a Razor Pages library at `/library`. It creates blank documents and uses
 the sample Identity accounts.
 
-Install the .NET 11 SDK pinned in `global.json`, Docker and Python 3.12 or newer.
+Install the .NET 11 SDK pinned in `global.json`, Node.js 24 with npm, Docker
+and Python 3.12 or newer.
 Use an Aspire CLI compatible with the preview packages pinned in
 `src/CellBridge.AppHost/CellBridge.AppHost.csproj`.
 Desktop editing requires Office on Windows.
@@ -586,10 +587,10 @@ The editors accept files up to 16 MiB. Word and Slides accept PNG and JPEG
 uploads up to 1.4 MiB each. Word accepts up to 2 MiB per save.
 Excel accepts up to 1,000 cell changes within 256 KiB. Slides accepts up to
 1,000 paragraph changes within 2 MiB. Complex files have further limits.
-The editor package embeds the minified editor scripts, styles and Word engine.
-After changing their sources, run `npm ci` and `npm run build` in
-`tools/word-editor`. Commit the rebuilt assets with the source changes.
-Run `npm test` there to check editing and saving.
+The editor package embeds the minified scripts, styles, Word engine and license
+notice. Applications using the NuGet package need no Node.js installation.
+When editing the sources, run `npm test` in `tools/word-editor` after the
+first build to check editing and saving.
 The [Chromium authoring tests](docs/automated-testing.md#chromium-editor-authoring-tests)
 start a disposable WebDemo site, edit all three formats and validate
 the downloads. You can also use the site for
@@ -662,6 +663,10 @@ resource IDs and save receipts. To publish saves to an external file store or
 share locks with WOPI, follow [external host reliability](docs/external-host-reliability.md).
 
 ## Build and test
+
+Building the editors or WebDemo from source requires Node.js 24 with npm.
+The .NET build installs the locked editor dependencies on first use and
+generates the browser assets. Git ignores the generated files.
 
 ```sh
 dotnet build CellBridge.slnx

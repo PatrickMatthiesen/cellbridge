@@ -79,6 +79,7 @@ public sealed class EditorPackageConsumerTests
                 Assert.Equal(JsonValueKind.Array, view.RootElement.GetProperty("comments").ValueKind);
                 var scriptUrl = new Uri(client.BaseAddress!, scriptPath);
                 await CheckAssetAsync(client, new Uri(scriptUrl, "word-engine.js").PathAndQuery, "text/javascript");
+                await CheckAssetAsync(client, new Uri(scriptUrl, "word-engine.LICENSE.txt").PathAndQuery, "text/plain");
                 break;
             case "workbooks":
                 await CheckPageAssetAsync("workbook-client.js", "src", "text/javascript");
