@@ -18,7 +18,7 @@ internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 *
     private const int StreamedBatchBytes = 32 * 1024 * 1024;
     internal const int BatchElements = 64;
     internal const int MemoryBytes = 256 * 1024;
-    private const int CopyBytes = 256 * 1024;
+    private const int CopyBytes = 512 * 1024;
 
     internal const int OpenFileLimit = 32;
 

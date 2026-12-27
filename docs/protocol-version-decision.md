@@ -152,8 +152,9 @@ materialize up to 1 MiB per batch and stream larger elements individually.
 
 The server keeps up to 256 KiB of staged data in memory and writes larger
 batches to a private temporary file. If it cannot create or extend the file,
-it keeps the remaining bytes in 64 KiB memory pages. The request's memory
-limit for staged data is `MaxGraphBytes`. Negotiated hashing can require a
+it keeps the remaining bytes in pooled pages of up to 1 MiB and clears
+them before returning them to the pool. The request's memory limit for
+staged data is `MaxGraphBytes`. Negotiated hashing can require a
 complete object group in memory. The request releases the file and pages
 when it ends.
 

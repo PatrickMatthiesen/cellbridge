@@ -168,7 +168,9 @@ public sealed class MtomQueryResponseTests
         int opened = 0;
         using var scratch = new CaptureDirectory();
         Directory.CreateDirectory(scratch.Path);
-        await using var spool = new QueryResponseSpool(openFile: () =>
+        // The three-byte prefix, payload and two-byte suffix fill the exact
+        // fallback quota. The last page has room for only part of a batch.
+        await using var spool = new QueryResponseSpool(bytes.LongLength + 5, openFile: () =>
         {
             opened++;
             return failure switch
@@ -186,6 +188,12 @@ public sealed class MtomQueryResponseTests
         await spool.StageAsync(content, [(body, handle)], int.MaxValue, default);
         suffix.Data = [4, 5];
         spool.StageInline(suffix, default);
+        if (failure != "full")
+        {
+            var extra = Payload(4);
+            extra.Data = [6];
+            Assert.Throws<StorageQuotaExceededException>(() => spool.StageInline(extra, default));
+        }
         await spool.FlushAsync(default);
         Assert.Equal(1, opened);
         Assert.Equal(failure == "full", spool.IsOnDisk);

@@ -8,7 +8,9 @@ namespace CellBridge.AspNetCore;
 // the failed write and all subsequent bytes to cleared, bounded memory pages.
 internal sealed class QueryPayloadBuffer(long maximumMemoryBytes, Func<FileStream>? openFile = null) : Stream
 {
-    private const int PageSize = 64 * 1024;
+    // A page holds a full in-memory batch. Renting one array per 64 KiB
+    // database chunk quickly exhausts the shared pool on small hosts.
+    private const int PageSize = QueryResponseSpool.BatchBytes;
     private readonly MemoryStream _prefix = new();
     private FileStream? _file;
     private long _fileLength;
@@ -92,7 +94,11 @@ internal sealed class QueryPayloadBuffer(long maximumMemoryBytes, Func<FileStrea
         while (!bytes.IsEmpty)
         {
             int position = (int)(_pageBytes % PageSize);
-            if (position == 0) _pages.Add(ArrayPool<byte>.Shared.Rent(PageSize));
+            if (position == 0)
+            {
+                long remaining = maximumMemoryBytes - _prefix.Length - _pageBytes;
+                _pages.Add(ArrayPool<byte>.Shared.Rent((int)Math.Min(remaining, PageSize)));
+            }
             int count = Math.Min(bytes.Length, PageSize - position);
             bytes[..count].CopyTo(_pages[^1].AsSpan(position));
             _pageBytes += count;
