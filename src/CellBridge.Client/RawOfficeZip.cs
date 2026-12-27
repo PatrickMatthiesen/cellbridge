@@ -130,7 +130,7 @@ internal sealed class RawOfficeZip : IDisposable
     }
 
     private RawOfficeZip(byte[] buffer, int packageLength, long maxExpandedBytes, PackageMemoryBudget budget,
-        long maxPartBytes, int maxEntries, bool validateExpanded)
+        long maxPartBytes, int maxEntries, bool validateExpanded, IReadOnlyList<long>? writtenPartLengths = null)
     {
         _bytes = buffer;
         _packageLength = packageLength;
@@ -152,7 +152,7 @@ internal sealed class RawOfficeZip : IDisposable
         _archive = new ZipArchive(new MemoryStream(buffer, 0, packageLength, writable: false));
         try
         {
-            if (_archive.Entries.Count != count)
+            if (_archive.Entries.Count != count || (writtenPartLengths is not null && writtenPartLengths.Count != count))
                 throw new InvalidDataException("The ZIP directory entry count is invalid.");
             _entries = new Entry[count];
             _parts = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
@@ -177,6 +177,8 @@ internal sealed class RawOfficeZip : IDisposable
                 centralOffset += centralLength;
                 if (part.Length > maxPartBytes || part.Length > maxExpandedBytes - expanded)
                     throw new InvalidDataException("The package exceeds the expanded size limit.");
+                if (writtenPartLengths is not null && writtenPartLengths[i] != part.Length)
+                    throw new InvalidDataException("The ZIP entry expanded size does not match its header.");
                 if (validateExpanded)
                     ValidateExpandedSize(part, expandedBuffer, maxExpandedBytes - expanded);
                 expanded += part.Length;
@@ -305,28 +307,31 @@ internal sealed class RawOfficeZip : IDisposable
         }
 
         using var replacements = new MemoryStream();
+        var writtenPartLengths = new List<long>();
         using (var zip = new ZipArchive(replacements, ZipArchiveMode.Create, leaveOpen: true))
         {
             foreach (var (name, xml) in changes)
             {
-                var replacement = zip.CreateEntry(FindPartPath(name) ?? name, CompressionLevel.Optimal);
-                replacement.LastWriteTime = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
+                var replacement = CreateReplacementEntry(zip, FindPartPath(name) ?? name);
                 using var target = replacement.Open();
-                xml.Save(target, SaveOptions.DisableFormatting);
+                var counted = new CountingWriteStream(target);
+                xml.Save(counted, SaveOptions.DisableFormatting);
+                writtenPartLengths.Add(counted.BytesWritten);
             }
             foreach (var part in binaryAdditions)
             {
                 if (Contains(part.Path) || part.Data.Length > limits.MaxPartBytes)
                     throw new InvalidDataException("The added part already exists or exceeds the package part size limit.");
-                WriteBinaryPart(zip, part.Path, part.Data.Span);
+                writtenPartLengths.Add(WriteBinaryPart(zip, part.Path, part.Data.Span));
             }
             if (replacedPart is { } replacementPart)
-                WriteBinaryPart(zip, replacementPart.Path, replacementPart.Data.Span);
+                writtenPartLengths.Add(WriteBinaryPart(zip, replacementPart.Path, replacementPart.Data.Span));
         }
-        // The archive writer is closed and the buffer stays private until the replacement records are copied.
-        // Validate the written ZIP directly, excluding the unused stream capacity.
+        // The private archive writes its directory in entry creation order. Check its structure and
+        // compare each expanded size to the bytes supplied to the writer.
         using var changedZip = new RawOfficeZip(replacements.GetBuffer(), (int)replacements.Length,
-            limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries, validateExpanded: true);
+            limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries, validateExpanded: false,
+            writtenPartLengths: writtenPartLengths);
         var changedNames = changedZip._entries.ToDictionary(entry => entry.Name, StringComparer.OrdinalIgnoreCase);
         var added = changedZip._entries.Where(entry => !_parts.ContainsKey(entry.Name)).ToArray();
         long expanded = ExpandedBytes - replacedLength + changedZip.ExpandedBytes;
@@ -437,12 +442,54 @@ internal sealed class RawOfficeZip : IDisposable
             ((entry.ExternalAttributes >> 16) & UnixTypeMask) == UnixDirectory;
     }
 
-    private static void WriteBinaryPart(ZipArchive zip, string path, ReadOnlySpan<byte> data)
+    private static ZipArchiveEntry CreateReplacementEntry(ZipArchive zip, string path)
     {
-        var entry = zip.CreateEntry(path, CompressionLevel.Optimal);
+        var extension = Path.GetExtension(path.AsSpan());
+        var compression = extension.Equals(".png", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+            ? CompressionLevel.NoCompression : CompressionLevel.Optimal;
+        var entry = zip.CreateEntry(path, compression);
         entry.LastWriteTime = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        using var target = entry.Open();
+        return entry;
+    }
+
+    private static int WriteBinaryPart(ZipArchive zip, string path, ReadOnlySpan<byte> data)
+    {
+        using var target = CreateReplacementEntry(zip, path).Open();
         target.Write(data);
+        return data.Length;
+    }
+
+    private sealed class CountingWriteStream(Stream target) : Stream
+    {
+        internal long BytesWritten { get; private set; }
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => target.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            target.Write(buffer, offset, count);
+            BytesWritten += count;
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            target.Write(buffer);
+            BytesWritten += buffer.Length;
+        }
     }
 
     private void WriteLocal(Span<byte> output, ref int position, Entry entry)

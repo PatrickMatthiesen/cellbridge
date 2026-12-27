@@ -439,6 +439,61 @@ public sealed class RawOfficeZipTests
     }
 
     [Fact]
+    public void RewriteChecksEncodedXmlAndBinaryBytesAgainstExactExpandedLimits()
+    {
+        using var raw = new RawOfficeZip(CreateRewriteArchive("edit.xml", "keep.xml"), Limits.MaxExpandedBytes, Budget());
+        var xml = new XDocument(new XElement("edit", new string('é', 9000)));
+        var changes = new Dictionary<string, XDocument> { ["edit.xml"] = xml };
+        var removed = new HashSet<string>();
+        (string Path, ReadOnlyMemory<byte> Data)[] added = [("data.bin", new byte[3]), ("empty.bin", ReadOnlyMemory<byte>.Empty)];
+        using var encoded = new MemoryStream();
+        xml.Save(encoded, SaveOptions.DisableFormatting);
+        var expanded = encoded.Length + raw.PartLength("keep.xml") + 3;
+        var limits = Limits with { MaxPartBytes = encoded.Length, MaxExpandedBytes = expanded };
+
+        var output = raw.Rewrite(changes, removed, limits, Budget(), additionalParts: added);
+        using var reopened = new RawOfficeZip(output, limits.MaxExpandedBytes, Budget(), limits.MaxPartBytes);
+        Assert.Equal(expanded, reopened.ExpandedBytes);
+        Assert.Equal(0, reopened.PartLength("empty.bin"));
+        using var stream = reopened.OpenPart("edit.xml");
+        var actual = new byte[encoded.Length];
+        stream.ReadExactly(actual);
+        Assert.Equal(encoded.ToArray(), actual);
+        Assert.Throws<InvalidDataException>(() => raw.Rewrite(changes, removed,
+            limits with { MaxPartBytes = encoded.Length - 1 }, Budget(), additionalParts: added));
+        Assert.Throws<InvalidDataException>(() => raw.Rewrite(changes, removed,
+            limits with { MaxExpandedBytes = expanded - 1 }, Budget(), additionalParts: added));
+    }
+
+    [Theory]
+    [InlineData(".png")]
+    [InlineData(".JpG")]
+    [InlineData(".JPEG")]
+    public void RewriteStoresImageAdditionsAndReplacementsWithoutCompression(string extension)
+    {
+        var replacement = "media/replacement" + extension;
+        var addition = "media/addition" + extension;
+        using var raw = new RawOfficeZip(CreateRewriteArchive(replacement), Limits.MaxExpandedBytes, Budget());
+        var data = new byte[1024];
+
+        var output = raw.Rewrite(new Dictionary<string, XDocument>(), new HashSet<string>(), Limits, Budget(),
+            addedPart: (addition, data), replacedPart: (replacement, data), additionalParts: [("data.bin", data)]);
+        using var zip = new ZipArchive(new MemoryStream(output));
+        Assert.Equal(new[] { "data.bin", addition, replacement }, zip.Entries.Select(entry => entry.FullName).Order(StringComparer.Ordinal));
+        foreach (var record in ReadCentralDirectory(output))
+        {
+            var method = record.Name == "data.bin" ? 8 : 0;
+            Assert.Equal(method, ReadUInt16(output, record.Offset + 10));
+            Assert.Equal(method, ReadUInt16(output, record.LocalOffset + 8));
+            using var stream = zip.GetEntry(record.Name)!.Open();
+            var actual = new byte[data.Length];
+            stream.ReadExactly(actual);
+            Assert.Equal(data, actual);
+            Assert.Equal(-1, stream.ReadByte());
+        }
+    }
+
+    [Fact]
     public void RewriteChecksExactPackageLimitBeforeAllocatingTheOutput()
     {
         using var buffer = new MemoryStream();

@@ -10,6 +10,7 @@ internal sealed class ClassicSignalRChannel : ICellBridgeRealTimeChannel
 {
     private const string Hub = "RealtimeChannelHub";
     private const int MaximumFrameBytes = 1024 * 1024;
+    private const int MaximumRetainedFrameBytes = 64 * 1024;
     private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(2);
 
     private readonly ClientWebSocket _socket;
@@ -180,9 +181,9 @@ internal sealed class ClassicSignalRChannel : ICellBridgeRealTimeChannel
                 frame.Write(buffer, 0, part.Count);
                 if (!part.EndOfMessage)
                     continue;
-                using var json = JsonDocument.Parse(frame.GetBuffer().AsMemory(0, (int)frame.Length));
-                frame.SetLength(0);
-                Dispatch(json.RootElement);
+                using (var json = JsonDocument.Parse(frame.GetBuffer().AsMemory(0, (int)frame.Length)))
+                    Dispatch(json.RootElement);
+                ResetFrameBuffer(frame);
             }
         }
         catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
@@ -202,6 +203,13 @@ internal sealed class ClassicSignalRChannel : ICellBridgeRealTimeChannel
                 pending.TrySetException(closed);
             _notifications.Writer.TryComplete(failure is null ? null : closed);
         }
+    }
+
+    internal static void ResetFrameBuffer(MemoryStream frame)
+    {
+        frame.SetLength(0);
+        if (frame.Capacity > MaximumRetainedFrameBytes)
+            frame.Capacity = 0;
     }
 
     private void Dispatch(JsonElement frame)
