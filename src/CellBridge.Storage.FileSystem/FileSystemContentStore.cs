@@ -10,10 +10,10 @@ namespace CellBridge.Storage.FileSystem;
 /// never deleted. Shared must only be enabled for a backend whose flush and rename
 /// guarantees have been verified by the operator; it does not enable file sharing.
 /// </summary>
-public sealed class FileSystemContentStore : IContentStore
+public sealed class FileSystemContentStore : IContentStore, IContentVerificationSource
 {
     private const int BlockSize = 64 * 1024;
-    private static readonly ArrayPool<byte> WriteBuffers = ArrayPool<byte>.Create(BlockSize, maxArraysPerBucket: 4);
+    private static readonly ArrayPool<byte> Buffers = ArrayPool<byte>.Create(BlockSize, maxArraysPerBucket: 4);
     private readonly string _root;
     private readonly long _maxObjectBytes;
     public bool Durable => true;
@@ -89,7 +89,8 @@ public sealed class FileSystemContentStore : IContentStore
             if (!published)
             {
                 // Only our own file was hashed as it was written.
-                await using var verified = await OpenReadAsync(handle, cancellationToken);
+                await using var existing = OpenObject(handle, cancellationToken);
+                await VerifyStreamAsync(existing, handle, cancellationToken);
             }
             return handle;
         }
@@ -99,7 +100,7 @@ public sealed class FileSystemContentStore : IContentStore
     private async ValueTask<ContentHandle> StageAsync(Stream source, Stream output, CancellationToken cancellationToken)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = WriteBuffers.Rent(BlockSize);
+        var buffer = Buffers.Rent(BlockSize);
         try
         {
             long length = 0;
@@ -114,24 +115,65 @@ public sealed class FileSystemContentStore : IContentStore
             var digest = Convert.ToHexStringLower(hash.GetHashAndReset());
             return new ContentHandle(digest, length, digest);
         }
-        finally { WriteBuffers.Return(buffer, clearArray: true); }
+        finally { Buffers.Return(buffer, clearArray: true); }
     }
 
     public async ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default)
     {
-        FileStream stream;
-        try { stream = new FileStream(ObjectPath(handle.Key), FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous); }
-        catch (FileNotFoundException ex) { throw new StorageCorruptionException("Referenced content is missing.", ex); }
+        if (handle.Length <= BlockSize)
+            return new MemoryStream(await this.ReadVerifiedAsync(handle, cancellationToken: cancellationToken), writable: false);
+
+        var stream = OpenObject(handle, cancellationToken);
         try
         {
-            if (stream.Length != handle.Length ||
-                Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, cancellationToken)) != handle.Sha256)
-                throw new StorageCorruptionException("Referenced content does not match its integrity metadata.");
+            await VerifyStreamAsync(stream, handle, cancellationToken);
             stream.Position = 0;
             return stream;
         }
         catch { await stream.DisposeAsync(); throw; }
     }
+
+    ValueTask<Stream> IContentVerificationSource.OpenReadForVerificationAsync(ContentHandle handle, CancellationToken cancellationToken) =>
+        ValueTask.FromResult<Stream>(OpenObject(handle, cancellationToken));
+
+    private FileStream OpenObject(ContentHandle handle, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        FileStream stream;
+        try { stream = new FileStream(ObjectPath(handle.Key), FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous); }
+        catch (FileNotFoundException ex) { throw new StorageCorruptionException("Referenced content is missing.", ex); }
+        try
+        {
+            if (stream.Length != handle.Length)
+                throw new StorageCorruptionException("Referenced content does not match its integrity metadata.");
+            return stream;
+        }
+        catch { stream.Dispose(); throw; }
+    }
+
+    private static async ValueTask VerifyStreamAsync(FileStream stream, ContentHandle handle, CancellationToken cancellationToken)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = Buffers.Rent((int)Math.Clamp(handle.Length, 1, BlockSize));
+        try
+        {
+            long remaining = handle.Length;
+            while (remaining != 0)
+            {
+                int read = await stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(remaining, BlockSize)), cancellationToken);
+                if (read == 0)
+                    throw new StorageCorruptionException("Referenced content is shorter than its declared length.");
+                hash.AppendData(buffer.AsSpan(0, read));
+                remaining -= read;
+            }
+            if (await stream.ReadAsync(buffer.AsMemory(0, 1), cancellationToken) != 0 ||
+                Convert.ToHexStringLower(hash.GetHashAndReset()) != handle.Sha256)
+                throw new StorageCorruptionException("Referenced content does not match its integrity metadata.");
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        finally { Buffers.Return(buffer, clearArray: true); }
+    }
+
     private string ObjectPath(string key)
     {
         if (key.Length != 64 || key.Any(c => !char.IsAsciiHexDigit(c)) || key != key.ToLowerInvariant())
