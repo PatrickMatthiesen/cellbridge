@@ -173,6 +173,7 @@ class BodySink:
             except OSError:
                 pass
             self.file = None
+        self.addon._write_manifest("running")
 
     def finish(self) -> dict[str, Any]:
         if not self.closed:
@@ -230,8 +231,13 @@ class CaptureAddon:
         self.next_sequence = 1
         self.next_ws_event = 1
         self.ws_message_count = 0
+        self.ws_count = 0
+        self.ws_observed_messages = 0
+        self.ws_dropped_messages = 0
         self.session_id = str(uuid.uuid4())
         self.exchanges: dict[str, dict[str, Any]] = {}
+        self.pending_flows: set[str] = set()
+        self.incomplete_flows: set[str] = set()
         self.flow_ids: dict[str, str] = {}
         self.sinks: dict[tuple[str, str], BodySink] = {}
         self.recording_healthy = True
@@ -239,6 +245,7 @@ class CaptureAddon:
         self.recording_error_details: list[dict[str, Any]] = []
         self.transport_error_details: list[dict[str, Any]] = []
         self.terminal_status: str | None = None
+        self.manifest_dirty = False
         self.started_at = _now()
         private_directory(self.root)
         private_directory(self.root / "flows")
@@ -278,19 +285,13 @@ class CaptureAddon:
         except Exception:
             return "unknown"
 
+    def _capture_complete(self) -> bool:
+        return self.recording_healthy and not self.pending_flows and not self.incomplete_flows
+
     def _write_manifest(self, status: str) -> None:
-        if self.terminal_status is not None:
-            # Mitmproxy may dispatch final flow/WebSocket hooks after DoneHook.
-            # Keep shutdown terminal, and only downgrade a provisional complete
-            # result when a late hook reveals an error or incomplete flow.
-            if self.terminal_status == "complete" and (
-                not self.recording_healthy
-                or any(x.get("completeness") != "complete" or
-                       (x.get("websocket_expected") and x.get("websocket", {}).get("completeness") != "complete")
-                       for x in self.exchanges.values())
-            ):
-                self.terminal_status = "incomplete"
-            status = self.terminal_status
+        # Mitmproxy may dispatch final flow/WebSocket hooks after DoneHook.
+        if self.terminal_status == "complete" and not self._capture_complete():
+            self.terminal_status = "incomplete"
         manifest = {
             "schema_version": 2,
             "session_id": self.session_id,
@@ -298,7 +299,7 @@ class CaptureAddon:
             "engine": "mitmproxy",
             "engine_version": self._engine_version(),
             "python_version": platform.python_version(),
-            "status": status,
+            "status": self.terminal_status or status,
             "started_at": self.started_at,
             "updated_at": _now(),
             "allowed_hosts": self.hosts,
@@ -307,11 +308,11 @@ class CaptureAddon:
             "http2": self.http2,
             "reverse_upstream": self.reverse_upstream,
             "flow_count": len(self.exchanges),
-            "pending_count": sum(1 for x in self.exchanges.values() if x.get("completeness") == "pending" or x.get("websocket", {}).get("completeness") == "pending"),
-            "websocket_count": sum(1 for x in self.exchanges.values() if "websocket" in x),
+            "pending_count": len(self.pending_flows),
+            "websocket_count": self.ws_count,
             "websocket_message_count": self.ws_message_count,
-            "websocket_observed_messages": sum(x.get("websocket", {}).get("observed_messages", 0) for x in self.exchanges.values()),
-            "websocket_dropped_messages": sum(x.get("websocket", {}).get("dropped_messages", 0) for x in self.exchanges.values()),
+            "websocket_observed_messages": self.ws_observed_messages,
+            "websocket_dropped_messages": self.ws_dropped_messages,
             "recording_healthy": self.recording_healthy,
             "errors": self.recording_errors,
             "recording_errors": self.recording_errors,
@@ -326,13 +327,33 @@ class CaptureAddon:
             _atomic_json(self.root / "manifest.json", manifest)
         except OSError as ex:
             self._io_error(ex, "manifest_write", self.root / "manifest.json")
+            if self.terminal_status == "complete":
+                self.terminal_status = "incomplete"
+            self.manifest_dirty = True
+        else:
+            self.manifest_dirty = False
 
-    def _save_flow(self, flow_id: str) -> None:
+    def _save_flow(self, flow_id: str, *, flush_manifest: bool = False) -> None:
+        item = self.exchanges[flow_id]
+        http_status = item["completeness"]
+        ws_status = item.get("websocket", {}).get("completeness")
+        if http_status == "pending" or ws_status == "pending":
+            self.pending_flows.add(flow_id)
+        else:
+            self.pending_flows.discard(flow_id)
+        if http_status != "complete" or (item.get("websocket_expected") and ws_status != "complete"):
+            self.incomplete_flows.add(flow_id)
+        else:
+            self.incomplete_flows.discard(flow_id)
         try:
-            _atomic_json(self.root / "flows" / f"{flow_id}.json", self.exchanges[flow_id])
+            _atomic_json(self.root / "flows" / f"{flow_id}.json", item)
         except OSError as ex:
             self._io_error(ex, "flow_write", self.root / "flows" / f"{flow_id}.json")
+            flush_manifest = True
+        if flush_manifest or self.terminal_status is not None:
             self._write_manifest("running")
+        else:
+            self.manifest_dirty = True
 
     @staticmethod
     def _host(flow: Any) -> str:
@@ -463,6 +484,7 @@ class CaptureAddon:
         flow_id = str(getattr(flow, "id", ""))
         if not flow_id:
             self._recording_error("flow_id_missing")
+            self._write_manifest("running")
             flow.request.stream = True
             return
         self.flow_ids[flow_id] = fid
@@ -488,12 +510,13 @@ class CaptureAddon:
         destination_ip = self._destination_ip(flow)
         if destination_ip:
             self.exchanges[fid]["request"]["destination_ip"] = destination_ip
+        self.pending_flows.add(fid)
+        self.incomplete_flows.add(fid)
         self.next_sequence += 1
         sink = BodySink(self, fid, "request")
         self.sinks[(fid, "request")] = sink
         req.stream = sink.feed
         self._save_flow(fid)
-        self._write_manifest("running")
 
     def http_connect(self, flow: Any) -> None:
         """Reject disallowed CONNECT targets before mitmproxy opens upstream."""
@@ -614,14 +637,20 @@ class CaptureAddon:
         fid = self.flow_ids.get(str(flow.id))
         if not fid:
             return  # HTTP flow limit already marks this run unhealthy.
-        self.exchanges[fid]["websocket_expected"] = True
-        self.exchanges[fid]["websocket"] = {
+        item = self.exchanges[fid]
+        item["websocket_expected"] = True
+        previous = item.get("websocket")
+        if previous is None:
+            self.ws_count += 1
+        else:
+            self.ws_observed_messages -= previous["observed_messages"]
+            self.ws_dropped_messages -= previous["dropped_messages"]
+        item["websocket"] = {
             "start": self._ws_event(), "completeness": "pending",
             "observed_messages": 0, "recorded_messages": 0, "dropped_messages": 0,
             "original_bytes": 0, "captured_bytes": 0,
         }
         self._save_flow(fid)
-        self._write_manifest("running")
 
     def websocket_message(self, flow: Any) -> None:
         # In 12.2.3 the relay retains the current message in a local variable
@@ -637,13 +666,17 @@ class CaptureAddon:
             self._transport_failure("websocket_start_missing")
             return
         ws["observed_messages"] += 1
+        self.ws_observed_messages += 1
         ws["original_bytes"] += len(message.content)
         event = self._ws_event()
-        if message.dropped or message.injected:
+        flush_manifest = message.dropped or message.injected
+        if flush_manifest:
             self._recording_error("websocket_message_modified")
         if self.ws_message_count >= self.max_ws_messages:
             ws["dropped_messages"] += 1
+            self.ws_dropped_messages += 1
             self._recording_error("max_websocket_messages_reached")
+            flush_manifest = True
         else:
             number = ws["observed_messages"]
             sink = BodySink(self, fid, f"websocket.{number:08d}", self.max_ws_message)
@@ -661,13 +694,14 @@ class CaptureAddon:
             ws["captured_bytes"] += payload["captured_bytes"]
             if not payload["complete"]:
                 self._recording_error("websocket_payload_incomplete")
+                flush_manifest = True
             path = self.root / "websockets" / fid / f"{number:08d}.json"
             try:
                 _atomic_json(path, item)
             except OSError as ex:
                 self._io_error(ex, "websocket_message_write", path)
-        self._save_flow(fid)
-        self._write_manifest("running")
+                flush_manifest = True
+        self._save_flow(fid, flush_manifest=flush_manifest)
 
     def websocket_end(self, flow: Any) -> None:
         fid = self.flow_ids.get(str(flow.id))
@@ -691,8 +725,7 @@ class CaptureAddon:
         if data.close_code not in (1000, 1001) or flow.error:
             self._recording_error("websocket_abnormal_end")
         flow.websocket.messages.clear()
-        self._save_flow(fid)
-        self._write_manifest("running")
+        self._save_flow(fid, flush_manifest=ws["completeness"] != "complete")
 
     def error(self, flow: Any) -> None:
         fid = self.flow_ids.get(str(getattr(flow, "id", "")))
@@ -722,8 +755,7 @@ class CaptureAddon:
         bodies_complete = all(item.get(f"{k}_body", {}).get("complete", False) for k in ("request", "response"))
         item["completeness"] = "complete" if bodies_complete and item.get("response") and not item.get("error") else "incomplete"
         item["finished_at"] = _now()
-        self._save_flow(fid)
-        self._write_manifest("running")
+        self._save_flow(fid, flush_manifest=item["completeness"] != "complete")
         try:
             req_bytes = item.get("request_body", {}).get("original_bytes", 0)
             resp_bytes = item.get("response_body", {}).get("original_bytes", 0)
@@ -739,13 +771,9 @@ class CaptureAddon:
             if not sink.closed:
                 self.exchanges[fid][f"{kind}_body"] = sink.finish()
                 self._save_flow(fid)
-        pending = any(x.get("completeness") == "pending" or x.get("websocket", {}).get("completeness") == "pending" for x in self.exchanges.values())
-        incomplete = any(x.get("completeness") != "complete" or
-                         (x.get("websocket_expected") and x.get("websocket", {}).get("completeness") != "complete")
-                         for x in self.exchanges.values())
-        status = "complete" if not pending and not incomplete and self.recording_healthy else "incomplete"
-        self.terminal_status = status
-        self._write_manifest(status)
+        if self.terminal_status is None:
+            self.terminal_status = "complete" if self._capture_complete() else "incomplete"
+        self._write_manifest(self.terminal_status)
 
     async def running(self) -> None:
         """Watch for an Aspire stop request without blocking mitmproxy hooks."""
@@ -757,6 +785,8 @@ class CaptureAddon:
         from mitmproxy import ctx
         stop_file = self.root / "stop.request"
         while not stop_file.exists():
+            if self.manifest_dirty:
+                self._write_manifest("running")
             await asyncio.sleep(0.25)
         ctx.master.shutdown()
 
