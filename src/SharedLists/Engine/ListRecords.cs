@@ -182,7 +182,7 @@ internal sealed partial class EfListEngine
         try
         {
             return await PersistDeleteAsync(db, current.WorkspaceId, current.ListId, current, context.RecordRow!,
-                subject, context.RecordBytes, ct);
+                subject, context.RecordBytes, context.Definition, ct);
         }
         catch (Exception ex) when (IsReferenceViolation(ex))
         { throw Conflict("The record is referenced by another record."); }
@@ -599,7 +599,7 @@ internal sealed partial class EfListEngine
 
     private async Task<DateTimeOffset> PersistDeleteAsync(ListDbContext db,
         Guid workspaceId, Guid listId, ListRecord current, RecordRow record, string actor,
-        long previousBytes, CancellationToken ct)
+        long previousBytes, ListDefinition definition, CancellationToken ct)
     {
         var auditBytes = AuditStorageBytes(actor, "record.delete", 0);
         var state = await _locks.LockedQuota(db, workspaceId)
@@ -633,6 +633,7 @@ internal sealed partial class EfListEngine
             Utc = state.Now, Actor = actor, Action = "record.delete",
             ListId = listId, RecordId = current.Id, Revision = revision, FieldIds = [] });
         await SaveRequiredAsync(db, ct);
+        await ReconcileUniqueValuesAsync(db, definition, current.Id, current.Values, null, ct);
         return state.Now;
     }
 

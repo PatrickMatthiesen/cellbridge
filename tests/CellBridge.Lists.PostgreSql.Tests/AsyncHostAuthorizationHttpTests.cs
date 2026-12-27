@@ -58,6 +58,41 @@ public sealed class AsyncHostAuthorizationHttpTests(ListDatabaseFixture database
         }
     }
 
+    [PostgreSqlFact]
+    public async Task SpreadsheetAndRowBatchReportUniqueConflictsPerRow()
+    {
+        var workspace = await database.NewWorkspaceAsync("spreadsheet unique values");
+        var actor = database.AdminActor;
+        var field = new ListField(Guid.NewGuid(), "Code", ListFieldType.Text, MaxLength: 64, Unique: true);
+        var list = await database.Engine.CreateListAsync(actor, workspace, new(Guid.NewGuid(), "Import", [field]));
+        await using var host = await HttpHost.CreateAsync(database.Engine, actor.Subject, tenant: null);
+        var path = $"/api/workspaces/{workspace}/lists/{list.Id}";
+        var import = new
+        {
+            format = "csv", data = "code\nSKU\nSKU\nALT", schemaVersion = 1, operationId = Guid.NewGuid(),
+            columns = new[] { new { column = 1, fieldId = field.Id } }
+        };
+        using var applied = await host.Client.PostAsJsonAsync(path + "/import/apply", import);
+        var rows = await ReadRowsAsync(applied);
+        Assert.Equal(["created", "conflict", "created"], rows.Select(row => row!["status"]!.GetValue<string>()));
+        var id = rows[2]!["id"]!.GetValue<Guid>();
+        var batch = new
+        {
+            schemaVersion = 1,
+            rows = new[] { new { id, expectedRevision = 1, changes = new[] { new { fieldId = field.Id, value = "SKU" } } } }
+        };
+        using var updated = await host.Client.PostAsJsonAsync(path + "/records/batch", batch);
+        Assert.Equal("conflict", Assert.Single(await ReadRowsAsync(updated))!["status"]!.GetValue<string>());
+        var record = await database.Engine.GetRecordAsync(actor, workspace, list.Id, id);
+        Assert.Equal("ALT", record.Values[field.Id.ToString("D")]!.GetValue<string>());
+
+        static async Task<JsonArray> ReadRowsAsync(HttpResponseMessage response)
+        {
+            response.EnsureSuccessStatusCode();
+            return (await response.Content.ReadFromJsonAsync<JsonObject>())!["rows"]!.AsArray();
+        }
+    }
+
     [PostgreSqlTheory]
     [InlineData(false)]
     [InlineData(true)]

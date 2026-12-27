@@ -33,6 +33,11 @@ public sealed class PostgreSqlTypedFieldQueryTests(ListDatabaseFixture database)
             await database.NewWorkspaceAsync("field defaults"));
 
     [PostgreSqlFact]
+    public async Task UniqueTextValuesFollowLiveRecordsAndBatchTransactions() =>
+        await ListsFieldConstraintsScenario.VerifyUniqueValuesAsync(database.Engine, database.AdminActor,
+            await database.NewWorkspaceAsync("unique field values"));
+
+    [PostgreSqlFact]
     public async Task Typed_fields_persist_and_query_with_keyset_paging() =>
         await new ListsTypedQueryScenario().VerifyAsync(database.Engine, database.AdminActor,
             await database.NewWorkspaceAsync("typed field queries"));

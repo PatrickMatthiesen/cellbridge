@@ -25,6 +25,13 @@ public sealed partial class SqlServerListEngineTests(SqlServerFixture fixture)
     }
 
     [Fact]
+    public async Task UniqueTextValuesFollowLiveRecordsAndBatchTransactions()
+    {
+        var env = await SetupAsync();
+        await CellBridge.Lists.Tests.ListsFieldConstraintsScenario.VerifyUniqueValuesAsync(env.Engine, Admin, env.Workspace);
+    }
+
+    [Fact]
     public async Task RestrictedRuntimeCreatesReadsAndRetriesWithoutDdlOrExtraCharges()
     {
         var env = await SetupAsync();

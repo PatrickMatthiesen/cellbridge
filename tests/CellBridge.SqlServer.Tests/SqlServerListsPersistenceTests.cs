@@ -60,7 +60,7 @@ public sealed class SqlServerListsPersistenceTests(SqlServerFixture fixture)
     }
 
     [Fact]
-    public async Task ReceiptExpiryHistoryAndArchiveMigrationsPreserveExistingRecords()
+    public async Task ReceiptExpiryHistoryArchiveAndUniqueValueMigrationsPreserveExistingRecords()
     {
         database = await fixture.CreateDatabaseAsync();
         var options = Options();
@@ -93,6 +93,9 @@ public sealed class SqlServerListsPersistenceTests(SqlServerFixture fixture)
         Assert.Equal((record, 3L, 7L, json), (row.RecordId, row.Revision, row.Number, row.ValuesJson));
         Assert.Empty(await scope.Context.RecordRevisions.ToListAsync());
         Assert.Empty(await scope.Context.DeletedRecords.ToListAsync());
+        Assert.Equal(0, await scope.Context.Database.SqlQueryRaw<int>("""
+            SELECT COUNT(*) AS Value FROM cellbridge_lists.record_unique_values
+            """).SingleAsync());
         Assert.Equal(2, await scope.Context.Database.SqlQueryRaw<int>("""
             SELECT COUNT(*) AS Value FROM sys.security_policies
             WHERE schema_id=SCHEMA_ID('cellbridge_lists') AND is_enabled=1 AND is_schema_bound=1

@@ -49,6 +49,7 @@ internal sealed partial class EfListEngine
         var entities = receipt is null ? new object[] { record } : [record, receipt];
         await ReloadPublicationAsync(db, ct, entities);
         ValidateMetadata();
+        var publishedValues = expected.Values;
         var changed = !StringComparer.Ordinal.Equals(record.ValuesJson, ListJson.RecordValues(expected.Values));
         if (changed || db.Entry(audit).State == EntityState.Detached)
         {
@@ -96,8 +97,10 @@ internal sealed partial class EfListEngine
             await ReloadPublicationAsync(db, ct, entities);
             ValidateMetadata();
             if (!StringComparer.Ordinal.Equals(record.ValuesJson, publishedJson)) throw InvalidPublication();
+            publishedValues = values;
         }
         RequireWorkspaceQuota(workspace);
+        await ReconcileUniqueValuesAsync(db, definition, record.RecordId, previousValues, publishedValues, ct);
 
         void ValidateMetadata()
         {

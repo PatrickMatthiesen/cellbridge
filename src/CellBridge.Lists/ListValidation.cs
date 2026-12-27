@@ -59,6 +59,8 @@ public static partial class ListValidation
             }
             else Require(field.Choices is null or { Count: 0 }, "Only choice fields may declare choices.");
             ValidateTypedConstraints(field);
+            Require(!field.Unique || field.Type == ListFieldType.Text && field.MaxLength <= 256,
+                "Only text fields with a maximum length of 256 or fewer can require unique values.");
             ValidateDefault(field);
             if (field.Type == ListFieldType.Reference)
                 Require(field.ReferenceListId is not null && field.ReferenceListId != Guid.Empty && field.ReferenceDisplayFieldId != Guid.Empty, "A reference field needs a nonempty target list ID.");
@@ -92,6 +94,7 @@ public static partial class ListValidation
             Require(current!.Protected == old.Protected, "Field provenance cannot change.");
             Require(current.Type == old.Type && current.Required == old.Required && current.MaxLength == old.MaxLength &&
                 current.MaxSelections == old.MaxSelections && current.CurrencyCode == old.CurrencyCode &&
+                current.Unique == old.Unique &&
                 current.ReferenceListId == old.ReferenceListId && current.ReferenceDisplayFieldId == old.ReferenceDisplayFieldId &&
                 ChoiceIds(old).SequenceEqual(ChoiceIds(current), StringComparer.Ordinal), "Published field constraints cannot change.");
             if (old.Protected) Require(SameField(old, current), "Protected template fields cannot change.");
@@ -243,7 +246,7 @@ public static partial class ListValidation
             else
             {
                 Require(!IsStructured(field.Type), "This field type only supports null comparisons.");
-                ValidateValue(field with { Required = false }, filter.Value);
+                ValidateValue(field with { Required = false, Unique = false }, filter.Value);
                 if (filter.Operator is FilterOperator.Contains or FilterOperator.StartsWith)
                 {
                     Require(field.Type == ListFieldType.Text, "Text search requires a text field.");
@@ -465,7 +468,8 @@ public static partial class ListValidation
         if (json.ValueKind == JsonValueKind.String) text = ReadText(json);
         var valid = field.Type switch
         {
-            ListFieldType.Text => text is not null && text.Length <= field.MaxLength && IsWellFormedText(text),
+            ListFieldType.Text => text is not null && text.Length <= field.MaxLength && IsWellFormedText(text) &&
+                (!field.Unique || !string.IsNullOrWhiteSpace(text) && !text.Any(c => char.IsControl(c) || c is '\u2028' or '\u2029')),
             ListFieldType.Boolean => json.ValueKind is JsonValueKind.True or JsonValueKind.False,
             ListFieldType.Integer => json.ValueKind == JsonValueKind.Number && json.TryGetInt64(out _),
             ListFieldType.Decimal => json.ValueKind == JsonValueKind.Number && ValidDecimal(json.GetRawText()),
