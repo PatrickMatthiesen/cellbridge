@@ -71,6 +71,7 @@ public static partial class CellBridgeListsExtensions
         Map(group, "GET", "/{listId:guid}/changes", ReadListChangesAsync);
         MapListArchive(group);
         MapResourceLinks(group);
+        MapListSummaries(group);
         Map(group, "POST", "/{listId:guid}/records/query", async s =>
         {
             var body = await s.Read<ListQueryRequest>();

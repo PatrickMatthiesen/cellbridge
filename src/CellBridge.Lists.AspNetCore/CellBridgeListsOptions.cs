@@ -16,6 +16,8 @@ public sealed class CellBridgeListsOptions
     public bool EnableOData { get; set; } = true;
     /// <summary>Expose the authenticated per-list change feed. Defaults to off.</summary>
     public bool EnableChangeFeed { get; set; }
+    /// <summary>Expose the authenticated complete-query summary endpoint. Defaults to off.</summary>
+    public bool EnableSummaries { get; set; }
 }
 
 public sealed record ListQueryRequest(ListQuery Query, string? Cursor = null);

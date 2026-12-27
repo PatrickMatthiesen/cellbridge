@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Runtime.CompilerServices;
 using CellBridge.Lists;
 using Microsoft.AspNetCore.Http;
 
@@ -7,8 +6,6 @@ namespace CellBridge.Lists.AspNetCore;
 
 internal static class ListFullExport
 {
-    private const int MaxRows = 10_000;
-    private const int MaxPageSize = 500;
     private const int MaxFileBytes = 32 * 1024 * 1024;
     private const string Changed = "The list changed while the export was being generated.";
 
@@ -17,10 +14,8 @@ internal static class ListFullExport
         s.CheckQuery();
         var request = await s.Read<ExportRequest>();
         if (request.SchemaVersion <= 0) throw HttpState.Invalid();
-        if (s.Engine is not IListExportVersionProvider versions)
-            throw new ListException(ListFailure.NotSupported, "The engine does not track full-view export consistency.");
-
-        var baseline = await Version();
+        var read = await CompleteListRead.BeginAsync(s.Engine, s.Actor, s.Workspace, s.List, Changed,
+            "The engine does not track full-view export consistency.", s.Ct);
         var definition = await s.Definition();
         ListSpreadsheetExchange.CheckVersion(request.SchemaVersion, definition.SchemaVersion);
         var query = s.Query(request.Query, null, definition);
@@ -40,14 +35,15 @@ internal static class ListFullExport
         };
         if (!OperatingSystem.IsWindows()) fileOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         var file = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()), fileOptions);
-        var count = 0;
         try
         {
-            await ListExtract.Write(new ExportStream(file, s.Ct), fields, ReadRecords(s.Ct), xlsx, s.Ct);
+            var records = read.ReadRecords(definition, query, s.Options.Limits.MaxPageSize,
+                "The full view exceeds the export row limit.", s.Ct);
+            await ListExtract.Write(new ExportStream(file, s.Ct), fields, records, xlsx, s.Ct);
             await file.FlushAsync(s.Ct);
-            if (await Version() != baseline) throw Conflict();
+            await read.CheckVersionAsync(s.Ct);
 
-            s.Context.Response.Headers["X-CellBridge-Export-Count"] = count.ToString(CultureInfo.InvariantCulture);
+            s.Context.Response.Headers["X-CellBridge-Export-Count"] = read.RecordCount.ToString(CultureInfo.InvariantCulture);
             s.Context.Response.Headers["X-CellBridge-Schema-Version"] = definition.SchemaVersion.ToString(CultureInfo.InvariantCulture);
             file.Position = 0;
             s.Context.Response.RegisterForDisposeAsync(file);
@@ -60,45 +56,7 @@ internal static class ListFullExport
             await file.DisposeAsync();
             throw;
         }
-
-        Task<string> Version() => versions.GetExportVersionAsync(s.Actor, s.Workspace, s.List, s.Ct);
-
-        async IAsyncEnumerable<ListRecord> ReadRecords([EnumeratorCancellation] CancellationToken ct)
-        {
-            var ids = new HashSet<Guid>();
-            var currentQuery = query with { Limit = Math.Min(MaxPageSize, s.Options.Limits.MaxPageSize) };
-            while (true)
-            {
-                RecordPage page;
-                try
-                {
-                    page = await s.Engine.QueryAsync(s.Actor, s.Workspace, s.List, currentQuery, ct);
-                }
-                catch (ListException exception) when (exception.Failure == ListFailure.Validation)
-                {
-                    if (currentQuery.AfterRecordId is not null || await Version() != baseline) throw Conflict();
-                    throw;
-                }
-
-                s.CheckSchema(definition, page);
-                foreach (var record in page.Records)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    if (!ids.Add(record.Id)) throw Conflict();
-                    if (++count > MaxRows) throw new ListException(ListFailure.Limit, "The full view exceeds the export row limit.");
-                    yield return record;
-                }
-
-                if (page.NextRecordId is not { } cursor) yield break;
-                if (page.Records.Count == 0 || page.Records[^1].Id != cursor)
-                    throw Conflict();
-                if (count == MaxRows) throw new ListException(ListFailure.Limit, "The full view exceeds the export row limit.");
-                currentQuery = currentQuery with { AfterRecordId = cursor };
-            }
-        }
     }
-
-    private static ListException Conflict() => new(ListFailure.Conflict, Changed);
 
     private sealed record ExportRequest(ListQuery Query, IReadOnlyList<Guid> VisibleFields, long SchemaVersion);
 
