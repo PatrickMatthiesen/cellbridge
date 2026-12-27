@@ -87,7 +87,7 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
         var hostExtension = HostFileValidation.ExtensionForPath(path);
         if (portableEntryLimit.HasValue && format is null && hostExtension is null)
             throw new NotSupportedException("Portable file recovery requires a supported document format.");
-        var verified = new HashSet<(string Digest, string? FlatDigest, string? IndexDigest, string? HostExtension, bool CheckExtension)>();
+        var verified = new HashSet<(string Digest, string? FlatDigest, string? IndexDigest, string? HostExtension, bool CheckExtension, bool Online)>();
         foreach (var package in snapshot.ApplicationRevisions.Select(r => r.Package).Append(snapshot.Current.Head.Package)
                      .Concat(snapshot.Deliveries.Select(d => d.Package)).Distinct())
         {
@@ -103,7 +103,7 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
             var verifyHostExtension = package.HostFileExtension ?? (portableEntryLimit.HasValue ? hostExtension : null);
             bool checkExtension = portableEntryLimit.HasValue || format?.MacroEnabled == true ||
                 package == snapshot.Current.Head.Package && packageIndexes.GetValueOrDefault(package.PackageDigest)?.MacroPackage is not null;
-            if (!verified.Add((package.PackageDigest, package.ContentSha256, package.ZipIndexSha256, verifyHostExtension, checkExtension))) continue;
+            if (!verified.Add((package.PackageDigest, package.ContentSha256, package.ZipIndexSha256, verifyHostExtension, checkExtension, package.IsOneNoteOnline))) continue;
             if (package.ZipIndexSha256 is not null)
             {
                 if (!packageIndexes.TryGetValue(package.PackageDigest, out var index))
@@ -118,7 +118,10 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
             {
                 if (verifyHostExtension is not null)
                 {
-                    await HostFileValidation.ValidateAsync(stream, verifyHostExtension, limits.MaxDocumentBytes, ct);
+                    if (package.IsOneNoteOnline)
+                        await OneNoteOnlinePackage.ReadAsync(stream, verifyHostExtension, limits, ct);
+                    else
+                        await HostFileValidation.ValidateAsync(stream, verifyHostExtension, limits.MaxDocumentBytes, ct);
                     continue;
                 }
                 // Internal recovery retains legacy opaque host content, after checking every byte.

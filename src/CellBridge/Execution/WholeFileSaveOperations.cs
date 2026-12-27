@@ -70,6 +70,8 @@ public sealed partial class CellBridgeDocumentService
         OfficePackageValidation.ValidatedDocumentResult? validatedDoc = null;
         if (hostExtension is null)
             validatedDoc = await OfficePackageValidation.ValidateWholeFileAsync(staged, before.Head.Path, provider.Limits.MaxDocumentBytes, cancellationToken);
+        else if (before.Head.Package.IsOneNoteOnline)
+            await OneNoteOnlinePackage.ReadAsync(staged, hostExtension, provider.Limits, cancellationToken);
         else
             await HostFileValidation.ValidateAsync(staged, hostExtension, provider.Limits.MaxDocumentBytes, cancellationToken);
         using var stagingContent = new DocumentStagingContent(provider.Documents, provider.Content, Admission(actor, before.Head), provider.Limits);

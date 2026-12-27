@@ -57,6 +57,7 @@ internal static class DocumentDelivery
         bool ShouldOpen(DocumentHead head, DocumentPackage package, DateTime modifiedUtc)
         {
             if (generation.HasValue && generation != package.LifecycleGeneration) return false;
+            if (package.IsOneNoteOnline && !HttpMethods.IsHead(context.Request.Method)) return false;
             StorageLimits.Check("document bytes", package.Length, service.Provider.Limits.MaxDocumentBytes);
             var tag = revision.HasValue
                 ? FormattableString.Invariant($"\"{head.ResourceId:D}:{package.LifecycleGeneration}:{revision}\"")

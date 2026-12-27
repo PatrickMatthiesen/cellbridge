@@ -16,13 +16,13 @@ public static class IndexedDocumentPublicationBuilder
         if (resourceId == Guid.Empty) throw new ArgumentException("A nonempty resource identity is required.", nameof(resourceId));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(lifecycleGeneration);
         var document = new StoredDocument(path);
-        var (owned, validation) = await PrepareInputAsync(bytes, document.Url, limits, cancellationToken);
+        var input = await PrepareInputAsync(bytes, document.Url, limits, cancellationToken);
         // Initialize the version and metadata. The file bytes live in the graph below.
         document.SetContent([]);
         var filePartition = document.FilePartition;
         var built = FileContentPartitionBuilder.BuildChunkedQueryChangesResponse(
-            1, owned, filePartition.FssHttpBIdentity, filePartition.KnowledgeSequence,
-            validatedBoundaries: validation?.ChunkBoundaries);
+            1, input.Bytes, filePartition.FssHttpBIdentity, filePartition.KnowledgeSequence,
+            validatedBoundaries: input.Validation?.ChunkBoundaries);
         var queryData = (QueryChangesSubResponseData)built.SubResponses[0].Data!;
         var knowledge = filePartition.KnowledgeSequence;
         var elements = built.DataElementPackage!.DataElements;
@@ -30,7 +30,7 @@ public static class IndexedDocumentPublicationBuilder
             element.SerialNumber = new SerialNumber(filePartition.ProtocolIdentity.SerialGuid, checked(++knowledge));
         var graph = PartitionGraphSnapshot.FromOwnedElements(elements.ToDictionary(element => element.DataElementExtendedGuid),
             queryData.StorageIndexExtendedGuid);
-        return await CreateFromOwnedGraphAsync(resourceId, lifecycleGeneration, document, owned, validation, graph,
+        return await CreateFromOwnedGraphAsync(resourceId, lifecycleGeneration, document, input, graph,
             elements, knowledge, security, content, limits, cancellationToken);
     }
 
@@ -38,12 +38,15 @@ public static class IndexedDocumentPublicationBuilder
         StoredDocument document, byte[] bytes, PartitionGraphSnapshot graph, ulong knowledge,
         DocumentSecurity security, IContentStore content, StorageLimits limits, CancellationToken cancellationToken = default)
     {
-        var (owned, validation) = await PrepareInputAsync(bytes, document.Url, limits, cancellationToken);
-        return await CreateFromOwnedGraphAsync(resourceId, lifecycleGeneration, document, owned, validation, graph,
+        var input = await PrepareInputAsync(bytes, document.Url, limits, cancellationToken);
+        return await CreateFromOwnedGraphAsync(resourceId, lifecycleGeneration, document, input, graph,
             graph.Elements, knowledge, security, content, limits, cancellationToken);
     }
 
-    private static async ValueTask<(byte[] Bytes, OfficePackageValidation.ValidatedDocumentResult? Validation)> PrepareInputAsync(
+    private readonly record struct PreparedInput(byte[] Bytes, OfficePackageValidation.ValidatedDocumentResult? Validation,
+        string? HostExtension, bool IsOneNoteOnline);
+
+    private static async ValueTask<PreparedInput> PrepareInputAsync(
         byte[] bytes, string path, StorageLimits limits, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(bytes);
@@ -51,11 +54,15 @@ public static class IndexedDocumentPublicationBuilder
         cancellationToken.ThrowIfCancellationRequested();
         bytes = bytes.ToArray();
         var hostExtension = HostFileValidation.ExtensionForPath(path);
+        bool online = hostExtension is ".one" or ".onetoc2" && OneNoteOnlinePackage.Matches(bytes);
         OfficePackageValidation.ValidatedDocumentResult? validation = null;
         if (hostExtension is not null)
         {
             using var input = new MemoryStream(bytes, writable: false);
-            await HostFileValidation.ValidateAsync(input, hostExtension, limits.MaxDocumentBytes, cancellationToken);
+            if (online)
+                await OneNoteOnlinePackage.ReadAsync(input, hostExtension, limits, cancellationToken);
+            else
+                await HostFileValidation.ValidateAsync(input, hostExtension, limits.MaxDocumentBytes, cancellationToken);
         }
         else if (HostFileValidation.HasOneNoteSignature(bytes))
             throw new InvalidDataException("A standalone OneNote file requires the matching extension.");
@@ -67,14 +74,15 @@ public static class IndexedDocumentPublicationBuilder
             using var input = new MemoryStream(bytes, writable: false);
             validation = await OfficePackageValidation.ValidateWholeFileAsync(input, path, limits.MaxDocumentBytes, cancellationToken);
         }
-        return (bytes, validation);
+        return new(bytes, validation, hostExtension, online);
     }
 
     private static async ValueTask<PreparedDocumentCreate> CreateFromOwnedGraphAsync(Guid resourceId, long lifecycleGeneration,
-        StoredDocument document, byte[] bytes, OfficePackageValidation.ValidatedDocumentResult? validation, PartitionGraphSnapshot graph,
+        StoredDocument document, PreparedInput input, PartitionGraphSnapshot graph,
         IReadOnlyCollection<DataElement> elements, ulong knowledge, DocumentSecurity security, IContentStore content,
         StorageLimits limits, CancellationToken cancellationToken)
     {
+        var (bytes, validation, hostExtension, online) = input;
         var indexSerial = elements.Single(element => element.DataElementType == DataElementType.StorageIndexDataElementData).SerialNumber;
         StorageLimits.Check("graph elements", elements.Count, limits.MaxGraphElements);
         StorageLimits.Check("graph bytes", elements.Sum(element => (long)element.Data!.Length), limits.MaxGraphBytes);
@@ -131,7 +139,6 @@ public static class IndexedDocumentPublicationBuilder
             if (!source.SequenceEqual(payloadsByHandle[slice.ElementHandle].AsSpan(slice.OffsetInElement, slice.Length)))
                 throw new StorageCorruptionException("The initial graph disagrees with the submitted file bytes.");
         }
-        var hostExtension = HostFileValidation.ExtensionForPath(document.Url);
         var zipIndex = validation?.ToIndex(chunkMap);
         var flatSha256 = chunkMap.Slices.Length == 1 ? chunkMap.Slices[0].DataSha256 :
             Convert.ToHexStringLower(SHA256.HashData(bytes));
@@ -142,6 +149,7 @@ public static class IndexedDocumentPublicationBuilder
             ZipIndexSha256 = zipIndex?.ComputeDigest(),
             IsOpaqueHostContent = zipIndex is null && hostExtension is null,
             HostFileExtension = hostExtension,
+            IsOneNoteOnline = online,
         };
         var partitions = ImmutableArray.CreateBuilder<PreparedPartitionPublication>();
         var storedElements = descriptors.ToImmutable();

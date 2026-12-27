@@ -444,7 +444,12 @@ public static class IndexedPartitionSavePreparer
                             historicalPackage.Length != length || historicalPackage.ContentSha256 is null ||
                             historicalPackage.HostFileExtension is { } extension && extension != hostExtension)
                             throw new StorageCorruptionException("The restored graph does not reproduce the selected standalone host file.");
-                        await HostFileValidation.ValidateAsync(chunkStream, hostExtension, limits.MaxDocumentBytes, cancellationToken);
+                        if (historicalPackage.IsOneNoteOnline != head.Package.IsOneNoteOnline)
+                            throw new StorageCorruptionException("The stored OneNote representation changed.");
+                        if (historicalPackage.IsOneNoteOnline)
+                            await OneNoteOnlinePackage.ReadAsync(chunkStream, hostExtension, limits, cancellationToken);
+                        else
+                            await HostFileValidation.ValidateAsync(chunkStream, hostExtension, limits.MaxDocumentBytes, cancellationToken);
                         flatSha256 = historicalPackage.ContentSha256;
                     }
                 }
@@ -474,6 +479,7 @@ public static class IndexedPartitionSavePreparer
                     ContentSha256 = flatSha256,
                     ZipIndexSha256 = zipIndex?.ComputeDigest(),
                     HostFileExtension = hostExtension,
+                    IsOneNoteOnline = head.Package.IsOneNoteOnline,
                 };
             }
             var required = new HashSet<ExtendedId>();

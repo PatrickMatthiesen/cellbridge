@@ -202,6 +202,7 @@ public static class DocumentPublicationRules
             return Error(head, lockError, "Current lock validation failed.");
         if (publication.Partitions.Any(p => p.After.Kind == 0) &&
             (publication.Package?.HostFileExtension != HostFileValidation.ExtensionForPath(head.Path) ||
+             publication.Package?.IsOneNoteOnline != head.Package.IsOneNoteOnline ||
              publication.Package?.HostFileExtension is not null && publication.Receipt.Operation.Family == SaveOperationFamily.Protocol))
             return Error(head, "InvalidRequest", "Standalone host file changes require a whole-file save or restore with a matching extension.");
         if (fence.PreparedCoordination is { } preparedCoordination)
