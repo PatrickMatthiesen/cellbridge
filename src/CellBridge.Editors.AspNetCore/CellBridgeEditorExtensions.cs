@@ -48,6 +48,7 @@ public static class CellBridgeEditorExtensions
         configure?.Invoke(options);
         var libraryPath = ValidateLibraryPath(options.LibraryPath);
         if (!options.EnableWord && !options.EnableWorkbook && !options.EnableSlides) return app;
+        var discussions = app.ServiceProvider.GetService<IEditorDiscussionStore>() is not null;
 
         var assets = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -57,7 +58,7 @@ public static class CellBridgeEditorExtensions
         };
         if (options.EnableWord)
         {
-            MapPage(app, "word", "Word.html", libraryPath);
+            MapPage(app, "word", "Word.html", libraryPath, discussions);
             assets["word.css"] = Css;
             assets["word.js"] = JavaScript;
             assets["word-engine.js"] = JavaScript;
@@ -65,7 +66,7 @@ public static class CellBridgeEditorExtensions
         }
         if (options.EnableWorkbook)
         {
-            MapPage(app, "workbooks", "Workbook.html", libraryPath);
+            MapPage(app, "workbooks", "Workbook.html", libraryPath, discussions);
             assets["workbook.css"] = Css;
             assets["workbook.js"] = JavaScript;
             assets["workbook-client.js"] = JavaScript;
@@ -73,12 +74,13 @@ public static class CellBridgeEditorExtensions
         }
         if (options.EnableSlides)
         {
-            MapPage(app, "slides", "Slides.html", libraryPath);
+            MapPage(app, "slides", "Slides.html", libraryPath, discussions);
             assets["slides.css"] = Css;
             assets["slides.js"] = JavaScript;
         }
 
         app.MapBrowserDocuments(options.EnableWord, options.EnableWorkbook, options.EnableSlides);
+        if (discussions) app.MapBrowserDiscussions(options);
         app.MapGet(AssetPath + "/{version}/{file}", (HttpContext context, string version, string file) =>
         {
             if (version != AssetVersion || !assets.TryGetValue(file, out var contentType) ||
@@ -91,7 +93,7 @@ public static class CellBridgeEditorExtensions
         return app;
     }
 
-    private static void MapPage(IEndpointRouteBuilder app, string section, string file, PathString libraryPath)
+    private static void MapPage(IEndpointRouteBuilder app, string section, string file, PathString libraryPath, bool discussions)
     {
         using var stream = OpenResource(file) ?? throw new InvalidOperationException($"Missing editor template {file}.");
         using var reader = new StreamReader(stream);
@@ -106,6 +108,7 @@ public static class CellBridgeEditorExtensions
             var routeBase = request.PathBase.Add(new PathString(pagePath[..groupEnd]));
             var assetUrl = routeBase.Add(new PathString($"{AssetPath}/{AssetVersion}")).ToUriComponent();
             var apiUrl = routeBase.Add(new PathString($"/api/{section}/{id:D}")).ToUriComponent();
+            var discussionUrl = discussions ? apiUrl + "/discussions" : "";
             // A historical page must never fall back to the writable endpoint.
             if (request.Query.TryGetValue("revision", out var revisions))
             {
@@ -113,6 +116,7 @@ public static class CellBridgeEditorExtensions
                     !ulong.TryParse(revisions[0], NumberStyles.None, CultureInfo.InvariantCulture, out var revision) || revision == 0)
                     return Results.BadRequest("Invalid document version.");
                 apiUrl += "/versions/" + revision.ToString(CultureInfo.InvariantCulture);
+                discussionUrl = "";
             }
             var libraryUrl = request.PathBase.Add(libraryPath).ToUriComponent();
             if (assetUrl.StartsWith("//", StringComparison.Ordinal) || libraryUrl.StartsWith("//", StringComparison.Ordinal))
@@ -126,7 +130,7 @@ public static class CellBridgeEditorExtensions
             var subject = CellBridgeActor.FromPrincipal(context.User)?.Identity.Subject;
             var editorUser = subject is null ? "" :
                 Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{routeBase}\0{subject}")));
-            return template.Render(id, editorUser, assetUrl, apiUrl, libraryUrl);
+            return template.Render(id, editorUser, assetUrl, apiUrl, libraryUrl, discussionUrl);
         }).RequireAuthorization();
     }
 
@@ -153,16 +157,17 @@ public static class CellBridgeEditorExtensions
                         "assets" => 2,
                         "apiUrl" => 3,
                         "libraryUrl" => 4,
+                        "discussionUrl" => 5,
                         var name => throw new InvalidOperationException($"Unknown editor template field {name}."),
                     };
             }
         }
 
-        public IResult Render(Guid id, string editorUser, string assets, string apiUrl, string libraryUrl)
+        public IResult Render(Guid id, string editorUser, string assets, string apiUrl, string libraryUrl, string discussionUrl)
         {
             static byte[] Attribute(string value) => Encoding.UTF8.GetBytes(HtmlEncoder.Default.Encode(value));
             return new PageResult(this, [Attribute(id.ToString("D")), Attribute(editorUser),
-                Attribute(assets), Attribute(apiUrl), Attribute(libraryUrl)]);
+                Attribute(assets), Attribute(apiUrl), Attribute(libraryUrl), Attribute(discussionUrl)]);
         }
 
         private sealed class PageResult(PageTemplate template, byte[][] values) : IResult

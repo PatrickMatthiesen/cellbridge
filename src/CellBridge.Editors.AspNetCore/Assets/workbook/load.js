@@ -1,9 +1,10 @@
+import { mountDiscussions } from '../discussions.js';
 import { canRenameHeader, worksheetDialogOpen } from './actions.js';
 import { address } from './addresses.js';
 import { resetPendingCalculation } from './calculation.js';
 import { renderCharts } from './charts.js';
 import { updateControls } from './controls.js';
-import { setNotice } from './draft.js';
+import { dirty, setNotice } from './draft.js';
 import { workbookDraft } from './persistent-draft.js';
 import {
     alignments, colorTools, element, filterDialog, findBar, fontInputs, grid, nameBox, numberFormat,
@@ -175,6 +176,19 @@ export async function load() {
         const data = await readWorkbook();
         const firstLoad = !model.workbook;
         showWorkbook(data);
+        mountDiscussions({
+            snapshot: () => model.workbook,
+            readSelection() {
+                if (dirty() || session.draftDirty || inputState.edit || model.loadFailed) return null;
+                const range = workbookPresence.read();
+                if (!range) return null;
+                return {
+                    location: { endRow: range.row, endColumn: range.column, ...range },
+                    label: workbookPresence.describe(range),
+                };
+            },
+            jumpTo: workbookPresence.jump,
+        });
         if (document.body.dataset.previewRevision) document.dispatchEvent(new Event('editor-version-ready'));
         if (firstLoad && data.presenceScope) {
             session.collaborate({

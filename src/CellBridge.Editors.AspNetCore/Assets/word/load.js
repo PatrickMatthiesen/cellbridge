@@ -1,8 +1,9 @@
+import { mountDiscussions } from '../discussions.js';
 import { drafts, editing, inlineDraft, writeBlocked } from './access.js';
 import { cellEdit, controls, linkDialog, paragraphDialog } from './controls.js';
 import { blockText } from './document/blocks.js';
 import { updateFindControls } from './document/search.js';
-import { model } from './document/sources.js';
+import { keyForSource, model, reviewBlock } from './document/sources.js';
 import { mountEditor } from './editor.js';
 import { updateObjectRecovery } from './objects/controls.js';
 import { bindNotes } from './objects/notes.js';
@@ -13,6 +14,7 @@ import { showPanel } from './review/panel.js';
 import { suggestedBlocks, suggestionLabel } from './review/suggestions.js';
 import { request } from './save/api.js';
 import { wordDraft } from './save/draft.js';
+import { dirty } from './save/changes.js';
 import { updateHistoryButtons } from './save/history.js';
 import { setStatus, showNotice } from './save/notice.js';
 import { installPeerRevision, rebuildSavedBaseline, useRevision } from './save/revision.js';
@@ -42,6 +44,23 @@ export async function load() {
         updateToolbar();
         updateFindControls();
         updateSaveStatus();
+        mountDiscussions({
+            snapshot: () => model.revision,
+            readSelection() {
+                if (dirty() || inlineDraft() || drafts.object || sync.saving || editing.reviewing) return null;
+                const range = wordPresence.read();
+                if (range?.head == null) return null;
+                const point = model.baseline.resolve(range.head);
+                const paragraph = model.sourceByKey.get(point.parent.attrs.key);
+                return Number.isInteger(paragraph) ? { location: { paragraph }, label: wordPresence.describe(range) } : null;
+            },
+            jumpTo(anchor) {
+                const target = reviewBlock(keyForSource(anchor.paragraph), model.baseline);
+                return target?.block.isTextblock
+                    ? wordPresence.jump({ anchor: target.pos + 1, head: target.pos + 1 })
+                    : 'This paragraph is unavailable.';
+            },
+        });
         if (document.body.dataset.previewRevision) document.dispatchEvent(new Event('editor-version-ready'));
         if (data.presenceScope) {
             session.collaborate({

@@ -126,6 +126,10 @@ choose **Restore this version** and confirm to make that copy current as a
 new revision. This keeps the intervening versions and checks for newer
 saves before restoring.
 
+Choose **Discuss** to review a saved paragraph, worksheet range, slide or
+object in WebDemo. See the [browser discussion guide](docs/editor-discussions.md)
+for mentions, assignments and reviewer access.
+
 Press Alt+Q, Alt+/ or Ctrl+Shift+P to open **Search tools**. Search for
 a command or jump to a heading, worksheet, named range or slide. Use the
 arrow keys and Enter to choose an item. Unavailable commands explain which
