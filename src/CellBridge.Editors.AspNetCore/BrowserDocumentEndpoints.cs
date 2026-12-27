@@ -354,7 +354,7 @@ internal static partial class BrowserDocumentEndpoints
         }
     }
 
-    private static async Task ValidateAntiforgeryAsync(HttpContext context, IAntiforgery antiforgery)
+    internal static async Task ValidateAntiforgeryAsync(HttpContext context, IAntiforgery antiforgery)
     {
         var headers = context.Request.Headers;
         var headerName = context.RequestServices.GetRequiredService<IOptions<AntiforgeryOptions>>().Value.HeaderName;

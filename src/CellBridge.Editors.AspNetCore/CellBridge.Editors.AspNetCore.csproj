@@ -3,7 +3,7 @@
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <PackageDescription>Browser editors for CellBridge Word documents, Excel workbooks and PowerPoint presentations in ASP.NET Core hosts.</PackageDescription>
+    <PackageDescription>Browser editors for CellBridge Word documents, Excel workbooks, PowerPoint presentations and UTF-8 notes in ASP.NET Core hosts.</PackageDescription>
     <_EditorAssetTools>../../tools/word-editor</_EditorAssetTools>
     <_EditorNpmLock>$(_EditorAssetTools)/node_modules/.package-lock.json</_EditorNpmLock>
     <_EditorNpmFingerprint>$(_EditorAssetTools)/node_modules/.cellbridge-inputs</_EditorNpmFingerprint>
@@ -63,6 +63,9 @@
           $(_EditorAssetOutput)/word-engine.LICENSE.txt;
           $(_EditorAssetOutput)/bundles/editor.css;
           $(_EditorAssetOutput)/bundles/editor.js;
+          $(_EditorAssetOutput)/bundles/notes.css;
+          $(_EditorAssetOutput)/bundles/notes.js;
+          $(_EditorAssetOutput)/bundles/notes.LICENSE.txt;
           $(_EditorAssetOutput)/bundles/slides.css;
           $(_EditorAssetOutput)/bundles/slides.js;
           $(_EditorAssetOutput)/bundles/word.css;
@@ -105,6 +108,8 @@
     <ItemGroup>
       <None Include="$(IntermediateOutputPath)editor-assets/word-engine.LICENSE.txt"
             Pack="true" PackagePath="word-engine.LICENSE.txt" />
+      <None Include="$(IntermediateOutputPath)editor-assets/bundles/notes.LICENSE.txt"
+            Pack="true" PackagePath="notes.LICENSE.txt" />
     </ItemGroup>
   </Target>
 </Project>

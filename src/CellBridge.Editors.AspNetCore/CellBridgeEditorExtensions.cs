@@ -21,7 +21,7 @@ public sealed class CellBridgeEditorOptions
     public string LibraryPath { get; set; } = "/";
 }
 
-public static class CellBridgeEditorExtensions
+public static partial class CellBridgeEditorExtensions
 {
     private const string ResourcePrefix = "CellBridge.Editors.Assets.";
     private const string AssetPath = "/_cellbridge/editors";
