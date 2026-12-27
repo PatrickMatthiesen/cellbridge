@@ -13,8 +13,7 @@ internal sealed class BenchmarkDatabase(NpgsqlDataSource source) : IAsyncDisposa
         try
         {
             await using (var reset = source.CreateCommand("""
-                TRUNCATE cellbridge_documents, cellbridge_states, cellbridge_read_heads,
-                    cellbridge_revision_summaries, cellbridge_chunks, cellbridge_objects,
+                TRUNCATE cellbridge_repository_package_indexes, cellbridge_chunks, cellbridge_objects,
                     cellbridge_recovery_receipts, cellbridge_repository_heads,
                     cellbridge_repository_coordination, cellbridge_repository_editors,
                     cellbridge_repository_partitions, cellbridge_repository_elements,

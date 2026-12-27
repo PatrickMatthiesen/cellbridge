@@ -42,7 +42,7 @@ public sealed class MetadataPublicationTests
         Success(saved);
         Assert.Empty(saved.AcceptedSaves);
         Assert.Equal(before.ContentVersion, saved.State.ContentVersion);
-        Assert.Equal(before.Package.Sha256, saved.State.Package.Sha256);
+        Assert.Equal(before.Package.PackageDigest, saved.State.Package.PackageDigest);
         Assert.Equal(JsonSerializer.Serialize((await PartitionAsync(before, provider, 2))), JsonSerializer.Serialize((await PartitionAsync(saved.State, provider, 2))));
         var reopenedProvider = recreate?.Invoke() ?? provider;
         var reopened = new CellBridgeDocumentService(reopenedProvider);
@@ -135,7 +135,7 @@ public sealed class MetadataPublicationTests
         Assert.True(saved.LockError is not null || Assert.Single(saved.Response.SubResponses).Status);
         Assert.Equal((await PartitionAsync(before, provider, 1)), (await PartitionAsync(saved.State, provider, 1)));
         Assert.Equal(0, saved.State.Counters.SaveReceipts);
-        Assert.Equal(before.Package.Sha256, saved.State.Package.Sha256);
+        Assert.Equal(before.Package.PackageDigest, saved.State.Package.PackageDigest);
     }
 
     [Fact]
@@ -468,7 +468,7 @@ public sealed class MetadataPublicationTests
             var retry = await Save(restarted, published, request); Success(retry);
             Assert.Equal(published.StateVersion, retry.State.StateVersion);
             Assert.Equal(expectedBytes, retry.Response.ToByteArray());
-            Assert.Equal(before.Package.Sha256, retry.State.Package.Sha256); Assert.Equal(before.ContentVersion, retry.State.ContentVersion);
+            Assert.Equal(before.Package.PackageDigest, retry.State.Package.PackageDigest); Assert.Equal(before.ContentVersion, retry.State.ContentVersion);
         }
         finally { File.Delete(requestPath); }
     }

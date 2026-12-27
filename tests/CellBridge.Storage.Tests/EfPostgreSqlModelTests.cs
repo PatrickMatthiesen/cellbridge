@@ -81,12 +81,12 @@ public sealed class EfPostgreSqlModelTests
             Assert.Equal(expectedIndexes, databaseIndexes);
         }
 
-        var document = entities.Single(entity => entity.GetTableName() == "cellbridge_documents");
-        Assert.Equal(false, document.FindProperty("IsDeleted")!.GetDefaultValue());
+        var document = entities.Single(entity => entity.GetTableName() == "cellbridge_repository_references");
+        Assert.Equal(false, document.FindProperty("IsPending")!.GetDefaultValue());
         await using var defaultCommand = source.CreateCommand("""
             SELECT column_default FROM information_schema.columns
-            WHERE table_schema = current_schema() AND table_name = 'cellbridge_documents'
-                AND column_name = 'is_deleted'
+            WHERE table_schema = current_schema() AND table_name = 'cellbridge_repository_references'
+                AND column_name = 'IsPending'
             """);
         Assert.Equal("false", await defaultCommand.ExecuteScalarAsync());
     });
@@ -104,7 +104,7 @@ public sealed class EfPostgreSqlModelTests
 
         await using var command = source.CreateCommand("""
             SELECT to_regclass('cellbridge_schema') IS NULL
-                AND to_regclass('cellbridge_usage') IS NULL
+                AND to_regclass('cellbridge_repository_package_indexes') IS NULL
                 AND to_regclass('"__CellBridgeDocumentMigrationsHistory"') IS NULL
             """);
         Assert.Equal(true, await command.ExecuteScalarAsync());
@@ -133,7 +133,7 @@ public sealed class EfPostgreSqlModelTests
             await using (var empty = source.CreateCommand("""
                 SELECT (SELECT count(*) FROM cellbridge_objects),
                     (SELECT count(*) FROM cellbridge_chunks),
-                    (SELECT COALESCE(SUM(length),0)::bigint FROM cellbridge_objects) + (SELECT COALESCE(SUM(octet_length(state_json)),0)::bigint FROM cellbridge_states) + (SELECT COALESCE(SUM(octet_length(receipt_json)),0)::bigint FROM cellbridge_recovery_receipts)
+                    (SELECT COALESCE(SUM(length),0)::bigint FROM cellbridge_objects) + (SELECT COALESCE(SUM(octet_length(receipt_json)),0)::bigint FROM cellbridge_recovery_receipts)
                 """))
             await using (var reader = await empty.ExecuteReaderAsync())
             {
@@ -154,7 +154,7 @@ public sealed class EfPostgreSqlModelTests
             Assert.Equal(bytes, await content.ReadVerifiedAsync(handle));
             var emptyHandle = await content.WriteAsync(Stream.Null);
             Assert.Empty(await content.ReadVerifiedAsync(emptyHandle));
-            await using var usage = source.CreateCommand("SELECT (SELECT COALESCE(SUM(length),0)::bigint FROM cellbridge_objects) + (SELECT COALESCE(SUM(octet_length(state_json)),0)::bigint FROM cellbridge_states) + (SELECT COALESCE(SUM(octet_length(receipt_json)),0)::bigint FROM cellbridge_recovery_receipts)");
+            await using var usage = source.CreateCommand("SELECT (SELECT COALESCE(SUM(length),0)::bigint FROM cellbridge_objects) + (SELECT COALESCE(SUM(octet_length(receipt_json)),0)::bigint FROM cellbridge_recovery_receipts)");
             Assert.Equal(bytes.LongLength, (long)(await usage.ExecuteScalarAsync())!);
         });
 
@@ -285,18 +285,16 @@ public sealed class EfPostgreSqlModelTests
         });
 
     [PostgreSqlFact]
-    public async Task LegacyInitializationRejectsWrongOrMultipleRecoveryVersionsAndRollsBack()
+    public async Task InitializationRejectsWrongOrMultipleRecoveryVersionsAndRollsBack()
     {
         foreach (var versions in new[] { new[] { 2 }, new[] { 1, 2 } })
         {
             await WithEmptyDatabase(async source =>
             {
-                await LoadLegacySchemaAsync(source);
+                await new PostgreSqlStorageMigrator(source).MigrateAsync();
                 await using (var seed = source.CreateCommand($"""
-                    UPDATE cellbridge_schema SET version=5;
-                    CREATE TABLE cellbridge_recovery_schema(version integer PRIMARY KEY);
+                    DELETE FROM cellbridge_recovery_schema;
                     INSERT INTO cellbridge_recovery_schema VALUES {string.Join(',', versions.Select(version => $"({version})"))};
-                    CREATE TABLE cellbridge_recovery_receipts(operation_id uuid PRIMARY KEY,receipt_json text NOT NULL);
                     """))
                     await seed.ExecuteNonQueryAsync();
 
@@ -306,24 +304,15 @@ public sealed class EfPostgreSqlModelTests
                 await using var check = source.CreateCommand("""
                     SELECT (SELECT array_agg(version ORDER BY version) FROM cellbridge_recovery_schema),
                         (SELECT array_agg(version) FROM cellbridge_schema),
-                        to_regclass('"__CellBridgeDocumentMigrationsHistory"') IS NULL
+                        to_regclass('"__CellBridgeDocumentMigrationsHistory"') IS NOT NULL
                     """);
                 await using var reader = await check.ExecuteReaderAsync();
                 Assert.True(await reader.ReadAsync());
                 Assert.Equal(versions, reader.GetFieldValue<int[]>(0));
-                Assert.Equal(new[] { 5 }, reader.GetFieldValue<int[]>(1));
+                Assert.Equal(new[] { 1 }, reader.GetFieldValue<int[]>(1));
                 Assert.True(reader.GetBoolean(2));
             });
         }
-    }
-
-    private static async Task LoadLegacySchemaAsync(NpgsqlDataSource source)
-    {
-        await using var stream = typeof(EfPostgreSqlModelTests).Assembly.GetManifestResourceStream(
-            "CellBridge.Storage.Tests.Fixtures.PostgreSqlSchema6.sql")!;
-        using var reader = new StreamReader(stream);
-        await using var schema = source.CreateCommand(await reader.ReadToEndAsync());
-        await schema.ExecuteNonQueryAsync();
     }
 
     private static async Task WithEmptyDatabase(Func<NpgsqlDataSource, Task> test)
@@ -355,7 +344,7 @@ public sealed class EfPostgreSqlModelTests
         await using var command = source.CreateCommand("""
             SELECT (SELECT count(*) FROM cellbridge_objects),
                 (SELECT count(*) FROM cellbridge_chunks),
-                (SELECT COALESCE(SUM(length),0)::bigint FROM cellbridge_objects) + (SELECT COALESCE(SUM(octet_length(state_json)),0)::bigint FROM cellbridge_states) + (SELECT COALESCE(SUM(octet_length(receipt_json)),0)::bigint FROM cellbridge_recovery_receipts), (SELECT count(*) FROM cellbridge_documents)
+                (SELECT COALESCE(SUM(length),0)::bigint FROM cellbridge_objects) + (SELECT COALESCE(SUM(octet_length(receipt_json)),0)::bigint FROM cellbridge_recovery_receipts), (SELECT count(*) FROM cellbridge_repository_heads)
             """);
         await using var reader = await command.ExecuteReaderAsync();
         Assert.True(await reader.ReadAsync());

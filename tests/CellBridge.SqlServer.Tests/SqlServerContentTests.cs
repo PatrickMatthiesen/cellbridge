@@ -169,7 +169,7 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
         await using var db = new SqlServerDocumentDbContext(options);
         await Assert.ThrowsAsync<SqlException>(() => db.Database.ExecuteSqlRawAsync(
             "CREATE TABLE cellbridge_documents.forbidden(id int)"));
-        await Assert.ThrowsAsync<SqlException>(() => new SqlServerStorageMigrator(options).MigrateAsync());
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => new SqlServerStorageMigrator(options).MigrateAsync());
         Assert.Equal(bytes, await store.ReadVerifiedAsync(handle));
     }
 

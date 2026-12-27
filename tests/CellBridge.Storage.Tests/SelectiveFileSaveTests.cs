@@ -99,9 +99,11 @@ public sealed class SelectiveFileSaveTests
         var head = await service.GetDocumentMetadataAsync(initial.ResourceId, TestActor.Value);
         var bytes = MinimalDocx.Create("replacement");
         var digest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
-        var file = new IndexedPartitionSavePreparer.ValidatedWholeFile(head.Path, bytes.Length, digest);
+        var file = new IndexedPartitionSavePreparer.ValidatedWholeFile(head.Path, bytes.Length, digest,
+            await OfficePackageValidation.ValidateWholeFileAsync(new MemoryStream(bytes), head.Path,
+                provider.Limits.MaxDocumentBytes, CancellationToken.None));
         foreach (var mismatch in new[] { file with { Path = "/verified.xlsx" },
-            file with { Length = file.Length + 1 }, file with { Sha256 = head.Package.Sha256 } })
+            file with { Length = file.Length + 1 }, file with { Sha256 = head.Package.ContentSha256! } })
         {
             var request = SyntheticWorkload.Save(graph, bytes, "full", 1, new Random(42));
             var preparation = await ReadPreparation(provider, head, request);

@@ -78,7 +78,7 @@ public sealed class RevisionHistoryTests
             var reopenedGraph = GenericPartitionGraphSnapshot.Create(reopened.Response.DataElementPackage!.DataElements,
                 Assert.IsType<QueryChangesSubResponseData>(reopened.Response.SubResponses[0].Data).StorageIndexExtendedGuid);
             Assert.Equal(fixture.Bytes,Assert.Single(reopenedGraph.GetObjectPartitions(fixture.Cell,fixture.Child)).Content);
-            Assert.Equal(restored.Revision.Package.Sha256,(await destination.Documents.FindAsync(new DocumentIdentity.Resource(initial.ResourceId)))!.Package.Sha256);
+            Assert.Equal(restored.Revision.Package.PackageDigest,(await destination.Documents.FindAsync(new DocumentIdentity.Resource(initial.ResourceId)))!.Package.PackageDigest);
         }
         finally { File.Delete(archivePath); }
     }
@@ -112,7 +112,7 @@ public sealed class RevisionHistoryTests
         Assert.NotEqual(before.Partition.StorageIndex, after.Partition.StorageIndex);
         var historical = (await provider.Documents.ExportDocumentAsync(initial.ResourceId))!;
         Assert.All(before.Elements, element => Assert.Contains(historical.Elements, value => value.Scope.TargetPartition == 1 && value.Element == element));
-        Assert.Equal(withEmpty.State.Package.Sha256, after.Current.Package.Sha256);
+        Assert.Equal(withEmpty.State.Package.PackageDigest, after.Current.Package.PackageDigest);
         var archivePath = Path.Combine(Path.GetTempPath(),"cellbridge-empty-metadata-" + Guid.NewGuid().ToString("N") + ".zip");
         try
         {
@@ -154,7 +154,7 @@ public sealed class RevisionHistoryTests
             saved.LatestRevisionNumber, "restore-first", TestActor.Value);
         Assert.False(restored.IsReplay);
         Assert.Equal(saved.ContentVersion + 1, restored.Revision.ContentVersion);
-        Assert.Equal(first.Package.Sha256, restored.Revision.Package.Sha256);
+        Assert.Equal(first.Package.PackageDigest, restored.Revision.Package.PackageDigest);
         var after = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(original.ResourceId)))!;
         Assert.Equal(3, after.Counters.Revisions);
         Assert.Equal(await StorageTestDocuments.PackageAsync(provider, first.Package), (await StorageTestDocuments.GraphAsync(service, after)).Materialize());

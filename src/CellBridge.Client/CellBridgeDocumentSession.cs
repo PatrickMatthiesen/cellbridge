@@ -281,8 +281,9 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 var bytes = takeOwnership &&
                     MemoryMarshal.TryGetArray(package, out var segment) && segment.Array is { } owned &&
                     owned.Length == package.Length ? owned : package.ToArray();
-                var binary = current.File.CreateSave(current.FileCell, bytes,
+                var (binary, packageDigest) = current.File.CreateSave(current.FileCell, bytes,
                     _options.MaxGraphBytes - current.AuxiliaryGraphBytes);
+                _lastSubmittedPackageDigest = packageDigest;
                 var upload = CreateCellRequest(Guid.Empty, binary);
                 if (!_joinedAsWriter)
                     await JoinWriterAsync(cancellationToken);
@@ -629,7 +630,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 throw new InvalidDataException("The selected graph does not match the current package root.");
             next = new(file, null, null, cell, null)
             {
-                PackageDigest = graph.GetContentDigest(_options.MaxPackageBytes),
+                PackageDigest = graph.GetPackageDigest(_options.MaxPackageBytes),
             };
         }
         else
@@ -1173,6 +1174,9 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
 
     private void ThrowIfClosing() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _closing) != 0, this);
 
+    private string? _lastSubmittedPackageDigest;
+    internal string? LastSubmittedPackageDigest => Volatile.Read(ref _lastSubmittedPackageDigest);
+
     private SessionState State => Volatile.Read(ref _state) ?? throw new ObjectDisposedException(nameof(CellBridgeDocumentSession));
 
     private CellBridgeDocumentSnapshot Snapshot(SessionState state, bool detached) =>
@@ -1185,11 +1189,12 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     {
         internal string Revision => File.Index.DataElementExtendedGuid.ToString();
         internal long AuxiliaryGraphBytes => (Metadata?.Size ?? 0) + (Editors?.Size ?? 0);
-        internal (long Length, string Sha256)? PackageDigest { get; init; }
+        internal (long Length, string Digest)? PackageDigest { get; init; }
 
-        internal bool MatchesPackage(DocumentPackage expected) => Package is { } package
-            ? package.LongLength == expected.Length && Convert.ToHexStringLower(SHA256.HashData(package)) == expected.Sha256
-            : PackageDigest == (expected.Length, expected.Sha256);
+        internal bool MatchesPackage(DocumentPackage expected) => PackageDigest is { } digest
+            ? digest == (expected.Length, expected.PackageDigest)
+            : Package is { } package && package.LongLength == expected.Length &&
+              File.ReadFile().GetPackageDigest(Math.Max(expected.Length, 1)) == (expected.Length, expected.PackageDigest);
     }
 
     private sealed record PendingSave(string Revision, byte[] Package, FsshttpbCellRequest Binary, CellStorageRequest Request)

@@ -44,6 +44,7 @@ public sealed class AtomicFileSaveDatabaseTests
             var writes = audit.Writes[publication];
             Assert.Contains(writes, sql => sql.Contains("cellbridge_repository_heads", StringComparison.Ordinal));
             Assert.Contains(writes, sql => sql.Contains("cellbridge_repository_revisions", StringComparison.Ordinal));
+            Assert.Contains(writes, sql => sql.Contains("cellbridge_repository_package_indexes", StringComparison.Ordinal));
             Assert.Contains(writes, sql => sql.Contains("cellbridge_repository_receipts", StringComparison.Ordinal));
             Assert.Contains(writes, sql => sql.Contains("cellbridge_repository_bindings", StringComparison.Ordinal));
             Assert.DoesNotContain(writes, sql => sql.Contains("cellbridge_states", StringComparison.Ordinal));
@@ -54,6 +55,7 @@ public sealed class AtomicFileSaveDatabaseTests
             await using (var command = source.CreateCommand("""
                 SELECT 'head',xmin::text FROM cellbridge_repository_heads WHERE "ResourceId"=$1
                 UNION ALL SELECT 'revision',xmin::text FROM cellbridge_repository_revisions WHERE "ResourceId"=$1 AND "RevisionNumber"=2
+                UNION ALL SELECT 'zip-index',xmin::text FROM cellbridge_repository_package_indexes WHERE "ResourceId"=$1 AND "PackageDigest"=$3
                 UNION ALL SELECT 'receipt',xmin::text FROM cellbridge_repository_receipts WHERE "ResourceId"=$1
                 UNION ALL SELECT 'delta-' || "Partition"::text,xmin::text FROM cellbridge_repository_deltas WHERE "ResourceId"=$1 AND "Sequence"=2
                 UNION ALL SELECT 'root-' || "Partition"::text,xmin::text FROM cellbridge_repository_mapping_roots WHERE "ResourceId"=$1 AND "Sequence"=2
@@ -63,16 +65,17 @@ public sealed class AtomicFileSaveDatabaseTests
             {
                 command.Parameters.AddWithValue(saved.State.ResourceId);
                 command.Parameters.AddWithValue(originalKeys.ToArray());
+                command.Parameters.AddWithValue(saved.State.Package.PackageDigest);
                 var rows = new List<(string Kind, string Transaction)>();
                 await using var persisted = await command.ExecuteReaderAsync();
                 while (await persisted.ReadAsync()) rows.Add((persisted.GetString(0), persisted.GetString(1)));
-                Assert.Equal(new[] { "delta-0", "delta-1", "head", "receipt", "revision", "root-0" }, rows.Where(row => !row.Kind.StartsWith("physical-", StringComparison.Ordinal)).Select(row => row.Kind).Order(StringComparer.Ordinal));
+                Assert.Equal(new[] { "delta-0", "delta-1", "head", "receipt", "revision", "root-0", "zip-index" }, rows.Where(row => !row.Kind.StartsWith("physical-", StringComparison.Ordinal)).Select(row => row.Kind).Order(StringComparer.Ordinal));
                 Assert.Contains(rows, row => row.Kind == "physical-object");
                 Assert.Contains(rows, row => row.Kind == "physical-chunk");
                 Assert.Single(rows.Select(row => row.Transaction).Distinct());
             }
             Assert.Equal(state.ContentVersion + 1, saved.State.ContentVersion);
-            Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(expected)), saved.State.Package.Sha256);
+            Assert.NotEqual(state.Package.PackageDigest, saved.State.Package.PackageDigest);
             Assert.Equal(1, saved.State.Counters.SaveReceipts);
             var restored = await StorageTestDocuments.GraphAsync(service, saved.State);
             Assert.Equal(expected, await StorageTestDocuments.PackageAsync(provider, saved.State.Package));

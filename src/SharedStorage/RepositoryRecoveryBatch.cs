@@ -52,6 +52,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             RepositoryBindingChangeRow value => Text(value.Json, value.BindingKey),
             RepositoryCheckpointRow value => Text(value.Json, value.BindingKey),
             RepositoryRevisionRow value => Text(value.Json),
+            RepositoryPackageIndexRow value => Text(value.Json, value.PackageDigest),
             RepositoryReceiptRow value => Text(value.Json, value.OperationHash),
             RepositoryPathRow value => Text(value.PathKey, value.PathHash),
             RepositoryDeliveryRow value => Text(value.Json),

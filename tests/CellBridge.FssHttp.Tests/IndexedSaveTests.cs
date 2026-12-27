@@ -27,7 +27,11 @@ public sealed class IndexedSaveTests
             Assert.False(Assert.Single(saved.AcceptedSaves).IsReplay);
             head = saved.State;
             Assert.Equal(save.Content.LongLength, head.Package.Length);
-            Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(save.Content)), head.Package.Sha256);
+            Assert.Null(head.Package.ContentSha256);
+            await using var opened = await provider.Packages.OpenReadAsync(head.Package);
+            var map = Assert.IsType<ChunkMapStream>(opened).ChunkMap;
+            Assert.Equal(ChunkTreeDigest.Compute(map.Slices.Select(slice => (slice.Length,
+                Convert.ToHexStringLower(SHA256.HashData(save.Content.AsSpan((int)slice.StartOffset, slice.Length)))))), head.Package.PackageDigest);
             var receipt = saved.Response.ToByteArray();
             var replayRequest = FsshttpbCellRequest.Deserialize(new BinaryReaderEx(request.ToByteArray()));
             foreach (var element in request.DataElementPackage!.DataElements)

@@ -18,6 +18,7 @@ internal static class RepositoryModel
         (typeof(RepositoryReferenceRow), "references"), (typeof(RepositoryDeltaRow), "deltas"),
         (typeof(RepositoryMappingRow), "mappings"), (typeof(RepositoryMappingIntervalRow), "mapping_intervals"),
         (typeof(RepositoryMappingRootRow), "mapping_roots"), (typeof(RepositoryMappingClaimRow), "mapping_claims"),
+        (typeof(RepositoryPackageIndexRow), "package_indexes"),
     ];
 
     internal static void Configure(ModelBuilder model, bool postgres)
@@ -77,6 +78,7 @@ internal static class RepositoryModel
         model.Entity<RepositoryReferenceRow>().HasKey(x => new { x.ResourceId, x.ObjectKey });
         model.Entity<RepositoryReferenceRow>().Property(x => x.IsPending).HasDefaultValue(false);
         model.Entity<RepositoryReferenceRow>().Property(x => x.AdmissionBytes).HasDefaultValue(0L);
+        model.Entity<RepositoryPackageIndexRow>().HasKey(x => new { x.ResourceId, x.Lifecycle, x.PackageDigest });
         foreach (var (type, table) in Tables)
         {
             var key = model.Model.FindEntityType(type)!.FindPrimaryKey()!;

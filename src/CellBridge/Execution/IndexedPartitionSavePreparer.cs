@@ -106,7 +106,8 @@ public static class IndexedPartitionSavePreparer
 
     // Only the whole-file builder owns the complete validated input and the private
     // graph it creates from that input. Never trust a public write context as proof.
-    internal readonly record struct ValidatedWholeFile(string Path, long Length, string Sha256);
+    internal readonly record struct ValidatedWholeFile(string Path, long Length, string Sha256,
+        OfficePackageValidation.ValidatedDocumentResult ValidatedResult);
 
     internal static ValueTask<IndexedPreparedSave> PrepareWholeFileAsync(SavePreparationRead preparation,
         FsshttpbCellSubRequest operation, DataElementPackage package, DocumentActorAdmission admission,
@@ -303,10 +304,11 @@ public static class IndexedPartitionSavePreparer
                             !rootRevision.Roots.Any(root => root.Root == IndexedDocumentGraph.Capture(storageRoot.Root)))
                             throw new InvalidDataException("A storage root does not resolve to a declared cell revision root.");
                     }
-                await ValidateNewReferencesAsync(scope, index, records, updates, addedIds, loader, overlay, parsed, before.Kind == 1, cancellationToken);
+                await ValidateNewReferencesAsync(scope, index, records, updates, addedIds, incoming, loader, overlay, parsed, before.Kind == 1, cancellationToken);
             }
             var effectiveBindings = bindings.ToImmutable();
             DocumentPackage? packageDescriptor = null;
+            ValidatedZipIndex? zipIndex = null;
             if (before.Kind == 0)
             {
                 using var materializationTiming = CellBridgeMetrics.Measure(CellBridgePhase.PackageMaterialization);
@@ -319,21 +321,113 @@ public static class IndexedPartitionSavePreparer
                 if (!resolvedCells.TryGetValue(fileCell, out var resolved)) throw new InvalidDataException("Unmapped file cell.");
                 var root = resolved.Roots.Single(root => root.Root == IndexedDocumentGraph.Capture(storageRoot.Root));
                 var packageRoot = new DocumentPackageRoot(scope, index, fileCell, resolved.Revision, root.Object);
-                await loader.PrefetchFileGroupsAsync(effectiveBindings, fileCell, cancellationToken);
-                var file = await IndexedDocumentGraph.LoadFileAsync(packageRoot, effectiveBindings,
-                    (_, id, ct) => loader.ReadAsync(id, ct), parsed!, cancellationToken);
-                await using var scratch = validatedFile is null ? OpenScratch() : null;
-                long length;
-                string digest;
-                try { (length, digest) = await IndexedDocumentGraph.WritePackageAsync(file, scratch, limits.MaxDocumentBytes, cancellationToken); }
+
+                var fileBindings = effectiveBindings.Where(b => b.Key.Cell == fileCell && b.Key.ObjectPartitionId == 1).ToArray();
+                var fileGroupIds = fileBindings.Select(b => b.GroupElement).Distinct().ToArray();
+                var fileGroups = new Dictionary<ExtendedId, ImmutableArray<IndexedObjectDefinition>>(fileGroupIds.Length);
+                var fileBlobIds = new HashSet<ExtendedId>();
+                foreach (var groupId in fileGroupIds)
+                {
+                    var groupObjects = await overlay.ReadGroupAsync(scope, groupId, cancellationToken);
+                    if (groupObjects.IsDefault) throw new MissingReferencedElementException();
+                    fileGroups[groupId] = groupObjects;
+                }
+                foreach (var binding in fileBindings)
+                {
+                    var group = fileGroups[binding.GroupElement];
+                    if (binding.ObjectOrdinal < 0 || binding.ObjectOrdinal >= group.Length)
+                        throw new StorageCorruptionException("Resolved object ordinal is outside its group.");
+                    if (group[binding.ObjectOrdinal].BlobElement is { } blobId)
+                        fileBlobIds.Add(blobId);
+                }
+
+                var fileBlobs = new Dictionary<ExtendedId, IndexedBlobMetadata>(fileBlobIds.Count);
+                foreach (var record in records)
+                    if (record.BlobMetadata is { } meta && fileBlobIds.Contains(meta.ElementId))
+                        fileBlobs[meta.ElementId] = meta;
+                if (graphRead is not null && !graphRead.CurrentBlobs.IsDefaultOrEmpty)
+                    foreach (var meta in graphRead.CurrentBlobs)
+                        if (fileBlobIds.Contains(meta.ElementId))
+                            fileBlobs.TryAdd(meta.ElementId, meta);
+                var missingBlobs = fileBlobIds.Where(id => !fileBlobs.ContainsKey(id)).ToArray();
+                if (missingBlobs.Length > 0)
+                {
+                    var fetchedBlobs = await source.ReadBlobMetadataAsync(scope, missingBlobs, cancellationToken);
+                    foreach (var meta in fetchedBlobs)
+                        if (meta is not null && meta.Scope == scope)
+                            fileBlobs[meta.ElementId] = meta;
+                    if (missingBlobs.Any(id => !fileBlobs.ContainsKey(id)))
+                        throw new MissingReferencedElementException();
+                }
+
+                // Resolve element handles without reading untouched payloads from IContentStore.
+                var elementHandles = new Dictionary<ExtendedId, ContentHandle>(fileGroupIds.Length + fileBlobIds.Count);
+                var inMemoryElements = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.Ordinal);
+                var storedIdsNeeded = new List<ExtendedId>();
+                foreach (var elementId in fileGroupIds.Concat(fileBlobIds))
+                {
+                    if (incoming.TryGetValue(elementId, out var inc))
+                    {
+                        var sha = Convert.ToHexStringLower(SHA256.HashData(inc.Data!));
+                        var handle = new ContentHandle(sha, inc.Data!.LongLength, sha);
+                        elementHandles[elementId] = handle;
+                        inMemoryElements[handle.Key] = inc.Data!;
+                    }
+                    else
+                    {
+                        storedIdsNeeded.Add(elementId);
+                    }
+                }
+                if (storedIdsNeeded.Count > 0)
+                {
+                    var storedDescriptors = await loader.GetDescriptorsAsync(storedIdsNeeded, cancellationToken);
+                    foreach (var elementId in storedIdsNeeded)
+                        elementHandles[elementId] = storedDescriptors[elementId].Payload;
+                }
+
+                FileChunkMap chunkMap;
+                try
+                {
+                    chunkMap = IndexedDocumentGraph.BuildFileChunkMap(packageRoot, fileBindings, fileGroups,
+                        elementHandles, fileBlobs, limits.MaxDocumentBytes, cancellationToken);
+                }
                 catch (GraphMaterializationLimitException)
                 { throw new StorageQuotaExceededException("document bytes", checked(limits.MaxDocumentBytes + 1), limits.MaxDocumentBytes); }
-                if (scratch is not null)
-                    await OfficePackageValidation.ValidateDocumentAsync(scratch, head.Path, limits.MaxDocumentBytes, cancellationToken);
-                else if (validatedFile != new ValidatedWholeFile(head.Path, length, digest))
-                    throw new StorageCorruptionException("The resolved graph disagrees with the validated whole-file upload.");
+
+                long length = chunkMap.TotalLength;
+                string packageDigest = chunkMap.PackageDigest;
+                if (validatedFile is null)
+                {
+                    if (head.Package.ZipIndexSha256 is not null && preparation.CurrentZipIndex is null)
+                        throw new StorageCorruptionException("The current package is missing its ZIP validation index.");
+                    preparation.CurrentZipIndex?.ValidateFor(head.Package, limits.MaxDocumentBytes);
+                    await using var chunkStream = new ChunkMapStream(chunkMap, content, limits.MaxObjectBytes, inMemoryElements);
+                    zipIndex = await OfficePackageValidation.ValidateChunkedDocumentAsync(
+                        chunkStream, head.Path, limits.MaxDocumentBytes, preparation.CurrentZipIndex, cancellationToken);
+                }
+                else
+                {
+                    if (head.Path != validatedFile.Value.Path || length != validatedFile.Value.Length)
+                        throw new StorageCorruptionException("The resolved graph disagrees with the validated whole-file upload.");
+                    // Whole-file upload chunks are already in memory; verify flat SHA-256 directly over slices.
+                    using var flatHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    foreach (var slice in chunkMap.Slices)
+                    {
+                        if (!inMemoryElements.TryGetValue(slice.ElementHandle.Key, out var elBytes))
+                            elBytes = await content.ReadVerifiedAsync(slice.ElementHandle, limits.MaxObjectBytes, cancellationToken);
+                        flatHash.AppendData(elBytes.Span.Slice(slice.OffsetInElement, slice.Length));
+                    }
+                    if (Convert.ToHexStringLower(flatHash.GetHashAndReset()) != validatedFile.Value.Sha256)
+                        throw new StorageCorruptionException("The resolved graph disagrees with the validated whole-file upload.");
+                    zipIndex = validatedFile.Value.ValidatedResult.ToIndex(chunkMap);
+                }
                 packageDescriptor = new(head.ResourceId, head.LifecycleGeneration,
-                    checked(head.LatestRevisionNumber + 1), 1, packageRoot, length, digest);
+                    checked(head.LatestRevisionNumber + 1), DocumentPackage.CurrentReconstructionVersion,
+                    packageRoot, length, packageDigest)
+                {
+                    ContentSha256 = validatedFile?.Sha256,
+                    ZipIndexSha256 = zipIndex.ComputeDigest(),
+                };
             }
             var required = new HashSet<ExtendedId>();
             if (writeContext?.Operation.Family == SaveOperationFamily.Restore && storageManifest is not null)
@@ -437,6 +531,7 @@ public static class IndexedPartitionSavePreparer
             {
                 Cells = records.Where(record => record.CellManifest is not null).Select(record => record.CellManifest!).ToImmutableArray(),
                 StorageManifests = records.Where(record => record.StorageManifest is not null).Select(record => record.StorageManifest!).ToImmutableArray(),
+                Blobs = records.Where(record => record.BlobMetadata is not null).Select(record => record.BlobMetadata!).ToImmutableArray(),
                 MappingChanges = updates.Select(mapping => new IndexedMappingChange(Key(mapping), new(IndexedDocumentGraph.Capture(mapping.Target), new(mapping.Serial.Guid, mapping.Serial.Value)))).ToImmutableArray(),
                 Checkpoint = IndexedDocumentGraph.RequiresCheckpoint(preparation.ReplayPosition, delta, IndexedCheckpointPolicy.Default)
                     ? IndexedDocumentGraph.Checkpoint(scope, sequence, effectiveBindings) : null,
@@ -478,6 +573,7 @@ public static class IndexedPartitionSavePreparer
                 NewDocumentReferences = stagedElements.Select(element => element.Payload).Concat(responseHandle is null ? [] : new[] { responseHandle }).DistinctBy(handle => handle.Key).ToImmutableArray(),
                 CounterChange = new() { GraphElements = newlyStored.Length, GraphBytes = newlyStored.Sum(element => element.Payload.Length) },
                 DeliveryOperationId = before.Kind == 0 ? Guid.NewGuid() : null,
+                ZipIndex = zipIndex,
             });
         }
         catch (MissingReferencedElementException error)
@@ -680,6 +776,7 @@ public static class IndexedPartitionSavePreparer
 
     private static async ValueTask ValidateNewReferencesAsync(IndexedGraphScope scope, ExtendedId index,
         IndexedElementMetadata[] records, IReadOnlyList<StorageIndexMapping> mappings, ExtendedId[] addedIds,
+        IReadOnlyDictionary<ExtendedId, DataElement> incoming,
         Loader loader, IIndexedGraphSource source, IndexedDocumentGraph.ParsedFileElements? parsed,
         bool complete, CancellationToken cancellationToken)
     {
@@ -692,6 +789,7 @@ public static class IndexedPartitionSavePreparer
                 revision.RevisionId != IndexedDocumentGraph.Capture(mapping.Revision!))
                 throw new InvalidDataException("A revision mapping does not match its immutable target.");
         }
+        var existingBlobsToVerify = new List<ExtendedId>();
         foreach (var record in records.Where(record => record.Revision is not null))
         {
             var revision = record.Revision!;
@@ -707,10 +805,19 @@ public static class IndexedPartitionSavePreparer
                     if (obj.BlobElement is { } blob)
                     {
                         rooted.Add(blob);
-                        var element = await loader.ReadAsync(blob, cancellationToken);
-                        _ = parsed?.ReadBlob(blob, element) ?? IndexedGraphRecords.ReadBlobView(element);
+                        if (incoming.TryGetValue(blob, out var incBlob))
+                            _ = parsed?.ReadBlob(blob, incBlob) ?? IndexedGraphRecords.ReadBlobView(incBlob);
+                        else
+                            existingBlobsToVerify.Add(blob);
                     }
             }
+        }
+        if (existingBlobsToVerify.Count > 0)
+        {
+            var descriptors = await loader.GetDescriptorsAsync(existingBlobsToVerify, cancellationToken);
+            foreach (var blob in existingBlobsToVerify)
+                if (descriptors[blob].Type != (uint)DataElementType.ObjectDataBLOBDataElementData)
+                    throw new InvalidDataException("A BLOB reference does not identify an object data BLOB element.");
         }
         if (complete && addedIds.Any(id => !rooted.Contains(id)))
             throw new InvalidDataException("A complete metadata upload contains an unrooted new element.");
@@ -750,12 +857,6 @@ public static class IndexedPartitionSavePreparer
     { SubResponses = { new() { RequestId = requestId, RequestType = RequestTypes.PutChanges, Status = true,
         Error = new(ErrorType.Cell, (ulong)code, message) } } });
 
-    private static FileStream OpenScratch()
-    {
-        return ConfidentialFileSystem.CreateFile(Path.Combine(Path.GetTempPath(), "cellbridge-indexed-save-" + Guid.NewGuid().ToString("N")),
-            options: FileOptions.Asynchronous | FileOptions.DeleteOnClose, bufferSize: 4096);
-    }
-
     private sealed class MissingReferencedElementException() : Exception("Missing referenced immutable graph element.");
 
     private sealed class Loader(IndexedGraphScope scope, IIndexedSaveSource source, IContentStore content,
@@ -767,53 +868,29 @@ public static class IndexedPartitionSavePreparer
         public ValueTask<DataElement> ReadAsync(ExtendedId id, CancellationToken ct) => incoming.TryGetValue(id, out var element)
             ? ValueTask.FromResult(element) : ReadStoredAsync(id, ct);
 
-        public async ValueTask PrefetchFileGroupsAsync(IEnumerable<IndexedObjectBinding> bindings,
-            IndexedCellId fileCell, CancellationToken ct)
+        public async ValueTask<IReadOnlyDictionary<ExtendedId, GraphElementState>> GetDescriptorsAsync(
+            IEnumerable<ExtendedId> ids, CancellationToken ct)
         {
-            var ids = bindings.Where(binding => binding.Key.Cell == fileCell && binding.Key.ObjectPartitionId == 1)
-                .Select(binding => binding.GroupElement).Distinct()
-                .Where(id => !incoming.ContainsKey(id) && !loaded.ContainsKey(id)).ToArray();
-            if (ids.Length == 0) return;
-
-            var missingDescriptors = ids.Where(id => !descriptors.ContainsKey(id)).ToArray();
-            if (missingDescriptors.Length > 0)
+            var distinct = ids.Distinct().ToArray();
+            var missing = distinct.Where(id => !descriptors.ContainsKey(id)).ToArray();
+            if (missing.Length > 0)
             {
-                var requested = missingDescriptors.ToHashSet();
-                var returned = await source.ReadElementsAsync(scope, missingDescriptors, ct);
+                var requested = missing.ToHashSet();
+                var returned = await source.ReadElementsAsync(scope, missing, ct);
                 var byId = new Dictionary<ExtendedId, GraphElementState>(returned.Length);
                 foreach (var descriptor in returned)
                 {
                     if (!requested.Contains(descriptor.Id) || !byId.TryAdd(descriptor.Id, descriptor))
                         throw new InvalidDataException("Immutable element lookup returned an unexpected identity.");
                 }
-                foreach (var id in missingDescriptors)
+                foreach (var id in missing)
                 {
                     if (!byId.TryGetValue(id, out var descriptor))
                         throw new MissingReferencedElementException();
                     descriptors.Add(id, descriptor);
                 }
             }
-
-            var pending = ids.Select(id => (Id: id, Descriptor: descriptors[id])).ToArray();
-            long payloadBytes = 0;
-            foreach (var (_, descriptor) in pending)
-            {
-                if (descriptor.Type != (uint)DataElementType.ObjectGroupDataElementData)
-                    throw new StorageCorruptionException("Immutable element lookup returned the wrong identity or type.");
-                payloadBytes = checked(payloadBytes + descriptor.Payload.Length);
-            }
-            StorageLimits.Check("graph bytes", payloadBytes, limits.MaxGraphBytes);
-
-            var payloads = await content.ReadManyVerifiedAsync(pending.Select(item => item.Descriptor.Payload),
-                limits.MaxObjectBytes, ct);
-            foreach (var (id, descriptor) in pending)
-            {
-                ct.ThrowIfCancellationRequested();
-                if (!payloads.TryGetValue(descriptor.Payload.Key, out var bytes))
-                    throw new StorageCorruptionException("Content batch did not return exactly the requested objects.");
-                loaded.Add(id, new((DataElementType)descriptor.Type, IndexedDocumentGraph.Restore(id),
-                    new(descriptor.Serial.Guid, descriptor.Serial.Value)) { Data = bytes });
-            }
+            return distinct.ToDictionary(id => id, id => descriptors[id]);
         }
 
         public async ValueTask<DataElement> ReadStoredAsync(ExtendedId id, CancellationToken ct)

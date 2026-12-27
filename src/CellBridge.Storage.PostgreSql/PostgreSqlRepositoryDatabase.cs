@@ -51,7 +51,7 @@ internal sealed class PostgreSqlRepositoryDatabase(DbContextOptions<CellBridgeDb
     {
         await new PostgreSqlDocumentDatabase(options).CheckConfigurationAsync(db, ct);
         var (connection, transaction) = PostgreSqlDatabase.GetTransaction(db);
-        await PostgreSqlStateMigration.ValidateRecoverySchemaAsync(connection, transaction, ct);
+        await PostgreSqlDocumentDatabase.ValidateRecoverySchemaAsync(connection, transaction, ct);
     }
     public Task<RepositoryHeadRow[]> ReadCatalogAsync(CellBridgeDbContext db, DocumentCatalogKey? after, int offset, int limit, CancellationToken ct)
     {

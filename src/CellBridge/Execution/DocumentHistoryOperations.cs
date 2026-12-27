@@ -89,6 +89,7 @@ public sealed partial class CellBridgeDocumentService
             using var stagingContent = new DocumentStagingContent(provider.Documents, provider.Content, Admission(actor, current.Head), provider.Limits);
             var plans = ImmutableArray.CreateBuilder<PreparedPartitionPublication>();
             DocumentPackage? package = null;
+            ValidatedZipIndex? zipIndex = null;
             foreach (var historical in selected.Partitions)
             {
                 var before = current.Partitions.Single(partition => partition.Kind == historical.Kind);
@@ -204,11 +205,16 @@ public sealed partial class CellBridgeDocumentService
                 }
                 var publication = prepared.Publication;
                 plans.AddRange(publication.Partitions);
-                if (before.Kind == 0) package = publication.Package;
+                if (before.Kind == 0)
+                {
+                    package = publication.Package;
+                    zipIndex = publication.ZipIndex;
+                }
             }
             if (plans.Count != selected.Partitions.Length || package is null) continue;
-            if (package.Length != selected.Package.Length || package.Sha256 != selected.Package.Sha256)
+            if (package.Length != selected.Package.Length || package.PackageDigest != selected.Package.PackageDigest)
                 throw new StorageCorruptionException("Restored graph does not reproduce the selected historical file.");
+            package = package with { ContentSha256 = selected.Package.ContentSha256 };
             var number = checked(current.Head.LatestRevisionNumber + 1);
             var revisionRecord = new DocumentRevisionRecord(resourceId, head.LifecycleGeneration, number,
                 checked(current.Head.ContentVersion + 1), current.UtcNow, actor.Identity, package,
@@ -220,7 +226,7 @@ public sealed partial class CellBridgeDocumentService
                     current.Head.StateVersion, current.Head.ContentVersion, []) { ExpectedRevisionNumber = expectedRevision, PreparedCoordination = originalAuthority }, receipt, plans.ToImmutable())
             {
                 Package = package, Revision = revisionRecord, LockAttributes = attributes.ToImmutableDictionary(StringComparer.Ordinal),
-                RequestedModifiedUtc = current.UtcNow, DeliveryOperationId = Guid.NewGuid(),
+                RequestedModifiedUtc = current.UtcNow, DeliveryOperationId = Guid.NewGuid(), ZipIndex = zipIndex,
             };
             try
             {

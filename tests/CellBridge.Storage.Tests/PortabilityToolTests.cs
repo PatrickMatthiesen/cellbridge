@@ -45,7 +45,7 @@ public sealed class PortabilityToolTests
             var service = new CellBridgeDocumentService(provider);
             var first = (await service.CreateAsync("/history.docx", MinimalDocx.Create("old"), TestActor.Value))!;
             var latest = await RevisionHistoryTests.Save(service, first, "new");
-            Assert.NotEqual(first.Package.Sha256, latest.Package.Sha256);
+            Assert.NotEqual(first.Package.PackageDigest, latest.Package.PackageDigest);
 
             var root = files.Path("content");
             await File.WriteAllTextAsync(files.Path("context.json"), JsonSerializer.Serialize(PortabilityTests.Context));

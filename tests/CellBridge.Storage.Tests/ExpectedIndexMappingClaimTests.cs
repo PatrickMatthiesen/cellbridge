@@ -126,6 +126,10 @@ public sealed class ExpectedIndexMappingClaimTests
             RequestedClaims.AddRange(serials);
             return source.ReadMappingClaimsAsync(scope, serials, cancellationToken);
         }
+        public ValueTask<ImmutableArray<IndexedBlobMetadata>> ReadBlobMetadataAsync(IndexedGraphScope scope,
+            IReadOnlyCollection<ExtendedId> ids, CancellationToken cancellationToken = default) =>
+            source.ReadBlobMetadataAsync(scope, ids, cancellationToken);
+
         public ValueTask<ImmutableArray<GraphElementState>> ReadElementsAsync(IndexedGraphScope scope,
             IReadOnlyCollection<ExtendedId> ids, CancellationToken cancellationToken = default) => source.ReadElementsAsync(scope, ids, cancellationToken);
         public ValueTask<ImmutableArray<ExtendedId>> ReadVisibleElementIdsAsync(IndexedGraphScope scope, long sequence,

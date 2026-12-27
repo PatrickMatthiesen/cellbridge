@@ -110,8 +110,6 @@ public sealed class LifecycleCollectionTests
             heads.Parameters.AddWithValue(retired.ResourceId); await using var rows = await heads.ExecuteReaderAsync();
             Assert.True(await rows.ReadAsync()); Assert.Equal(1L, rows.GetInt64(0)); Assert.True(rows.GetBoolean(1));
         }
-        await using (var legacy = source.CreateCommand("SELECT COUNT(*) FROM cellbridge_states WHERE resource_id=$1"))
-        { legacy.Parameters.AddWithValue(retired.ResourceId); Assert.Equal(0L, await legacy.ExecuteScalarAsync()); }
         var orphan = await provider.Content.WriteAsync(new MemoryStream(new[] { orphanByte })); Assert.DoesNotContain(orphan, expected.Keys);
         var maintenance = new StorageMaintenance(source);
         var dry = await maintenance.CollectOrphansAsync(fileSystemRoot: root);

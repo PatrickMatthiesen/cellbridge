@@ -43,10 +43,22 @@ public sealed partial class CellBridgeDocumentService
 
         StorageLimits.Check("whole-file save receipts", before.Head.Counters.WholeFileSaveReceipts + 1L, provider.Limits.MaxWholeFileSaveReceipts);
         staged.Position = 0;
-        await OfficePackageValidation.ValidateDocumentAsync(staged, before.Head.Path, provider.Limits.MaxDocumentBytes, cancellationToken);
+        var validatedDoc = await OfficePackageValidation.ValidateWholeFileAsync(staged, before.Head.Path, provider.Limits.MaxDocumentBytes, cancellationToken);
         using var stagingContent = new DocumentStagingContent(provider.Documents, provider.Content, Admission(actor, before.Head), provider.Limits);
+        bool unchanged = false;
+        if (before.Head.Package.Length == length)
+        {
+            if (before.Head.Package.ContentSha256 is { } existingFlat)
+                unchanged = existingFlat == sha256;
+            else
+            {
+                await using var currentStream = await provider.OpenSelectedPackageAsync(before.Head, before.Head.Package, cancellationToken);
+                staged.Position = 0;
+                unchanged = await StreamsEqualAsync(currentStream, staged, cancellationToken);
+            }
+        }
         PreparedDocumentPublication publication;
-        if (before.Head.Package.Length == length && before.Head.Package.Sha256 == sha256)
+        if (unchanged)
         {
             publication = new(resourceId, Admission(actor, before.Head),
                 new(before.Head.LifecycleGeneration, before.Head.AuthorityGeneration, before.Coordination.Generation,
@@ -64,7 +76,7 @@ public sealed partial class CellBridgeDocumentService
             ExGuid Fresh() => new(1, Guid.NewGuid());
             var graphIdentity = new StorageManifestBuilder.StableIdentity(Fresh(), Fresh(), Fresh(), Fresh(),
                 Fresh(), Fresh(), Fresh(), cell, Guid.NewGuid());
-            var imported = FileContentPartitionBuilder.BuildQueryChangesResponse(1, bytes, graphIdentity, file.Knowledge);
+            var imported = FileContentPartitionBuilder.BuildChunkedQueryChangesResponse(1, bytes, graphIdentity, file.Knowledge);
             var index = ((QueryChangesSubResponseData)imported.SubResponses[0].Data!).StorageIndexExtendedGuid;
             var package = imported.DataElementPackage!;
             var scope = new IndexedGraphScope(resourceId, before.Head.LifecycleGeneration, 0);
@@ -88,7 +100,7 @@ public sealed partial class CellBridgeDocumentService
                     admission, provider.Documents,
                     stagingContent, provider.Limits,
                     cancellationToken, new DocumentWriteContext(identity, digest, hostLockToken),
-                    new(before.Head.Path, length, sha256));
+                    new(before.Head.Path, length, sha256, validatedDoc));
             }
             catch (StagingAdmissionChangedException)
             {
@@ -101,7 +113,7 @@ public sealed partial class CellBridgeDocumentService
                 throw new DocumentOperationLockException(error);
             }
             publication = prepared.Publication ?? throw new WholeFileSaveConflictException("The whole-file graph could not be prepared.");
-            if (publication.Package is not { } descriptor || descriptor.Length != length || descriptor.Sha256 != sha256)
+            if (publication.Package is not { } descriptor || descriptor.Length != length || descriptor.ContentSha256 != sha256)
                 throw new StorageCorruptionException("The prepared graph does not reproduce the supplied package.");
         }
 
@@ -149,6 +161,33 @@ public sealed partial class CellBridgeDocumentService
             if (current.Current.LifecycleGeneration != before.Head.LifecycleGeneration || current.Receipt != receipt)
                 throw new WholeFileSaveConflictException("The accepted whole-file save changed during response preparation.");
             return new(accepted, true);
+        }
+    }
+
+    private static async ValueTask<bool> StreamsEqualAsync(Stream first, Stream second, CancellationToken ct)
+    {
+        var a = new byte[64 * 1024];
+        var b = new byte[64 * 1024];
+        while (true)
+        {
+            int ra = await ReadFullAsync(first, a, ct);
+            int rb = await ReadFullAsync(second, b, ct);
+            if (ra != rb || !a.AsSpan(0, ra).SequenceEqual(b.AsSpan(0, rb)))
+                return false;
+            if (ra == 0)
+                return true;
+        }
+
+        static async ValueTask<int> ReadFullAsync(Stream stream, byte[] buffer, CancellationToken ct)
+        {
+            int total = 0;
+            while (total < buffer.Length)
+            {
+                int n = await stream.ReadAsync(buffer.AsMemory(total), ct);
+                if (n == 0) break;
+                total += n;
+            }
+            return total;
         }
     }
 }

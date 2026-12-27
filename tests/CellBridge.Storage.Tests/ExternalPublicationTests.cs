@@ -42,19 +42,19 @@ public sealed class ExternalPublicationTests
         var head = (await provider.Documents.ReadNextDeliveryAsync(state.ResourceId))!.Revision;
         Assert.Equal(PublicationAttempt.TransientFailure, await publisher.PublishNextAsync(state.ResourceId));
         Assert.Equal(head, (await peer.Documents.ReadNextDeliveryAsync(state.ResourceId))!.Revision);
-        Assert.Equal(first.State.Package.Sha256, (await destination.ReadAsync()).Hash);
+        Assert.Equal(await DigestAsync(provider, first.State.Package), (await destination.ReadAsync()).Hash);
         // Recreate publisher and destination objects over the shared stores.
         var replay = new ExternalRevisionPublisher(peer, restartedDestination);
         var attempts = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ => replay.PublishNextAsync(state.ResourceId).AsTask()));
         Assert.Contains(PublicationAttempt.Delivered, attempts);
         while ((await provider.Documents.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!.Counters.PendingDeliveries != 0)
             Assert.Equal(PublicationAttempt.Delivered, await replay.PublishNextAsync(state.ResourceId));
-        Assert.Equal(second.State.Package.Sha256, (await destination.ReadAsync()).Hash);
+        Assert.Equal(await DigestAsync(provider, second.State.Package), (await destination.ReadAsync()).Hash);
         // A delayed earlier delivery must return its receipt without changing the newer bytes.
         await using var oldBytes = await provider.Packages.OpenReadAsync(head.Package);
         var old = await destination.CompareExchangeAsync(new(state.Delivery!.BindingId, state.Delivery.Destination, "r0", head), oldBytes);
         Assert.Equal(ExternalDeliveryStatus.Applied, old.Status);
-        Assert.Equal(second.State.Package.Sha256, (await destination.ReadAsync()).Hash);
+        Assert.Equal(await DigestAsync(provider, second.State.Package), (await destination.ReadAsync()).Hash);
         // New local commit followed by a non-CellBridge write must conflict and pin the undelivered local revision.
         var current = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!;
         await RepositoryTestPublications.SaveAsync(new(provider), current, MinimalDocx.Create("third local revision"));
@@ -154,6 +154,7 @@ public sealed class ExternalPublicationTests
             var destination = new TestDestination(Guid.NewGuid(), source);
             await destination.InitializeAsync();
             var (state, first, _) = await PrepareTwo(provider, destination);
+            var expected = await DigestAsync(provider, first.State.Package);
             var locks = new SharedDocumentLocks(new(provider));
             Assert.True((await locks.ApplyAsync(state.ResourceId, HostLockOperation.Acquire, "maintenance-lease", TestActor.Value)).Success);
             for (var i = 0; i < 5; i++)
@@ -162,11 +163,17 @@ public sealed class ExternalPublicationTests
             Assert.Contains(current.Deliveries, delivery => delivery.Package == first.State.Package);
             await new StorageMaintenance(source).CollectOrphansAsync(apply: true, quiescent: true);
             var bytes = await StorageTestDocuments.PackageAsync(provider, first.State.Package);
-            Assert.Equal(first.State.Package.Sha256, Convert.ToHexStringLower(SHA256.HashData(bytes)));
+            Assert.Equal(expected, Convert.ToHexStringLower(SHA256.HashData(bytes)));
             var restored = (await provider.Documents.ExportDocumentAsync(state.ResourceId))!;
             Assert.Equal(JsonSerializer.Serialize(current.Deliveries), JsonSerializer.Serialize(restored.Deliveries));
             Assert.Equal(current.Current.Head.LifecycleGeneration, restored.Current.Head.LifecycleGeneration);
         });
+
+    private static async Task<string> DigestAsync(StorageProvider provider, DocumentPackage package)
+    {
+        await using var stream = await provider.Packages.OpenReadAsync(package);
+        return Convert.ToHexStringLower(await SHA256.HashDataAsync(stream));
+    }
 
     private static StorageProvider Memory() => StorageTestDocuments.Memory();
     private static TestDestination MemoryDestination() => new(Guid.NewGuid());
@@ -250,7 +257,7 @@ public sealed class ExternalPublicationTests
             using var content = new MemoryStream();
             await bytes.CopyToAsync(content, cancellationToken);
             Assert.Equal(request.Revision.Package.Length, content.Length);
-            Assert.Equal(request.Revision.Package.Sha256, Convert.ToHexStringLower(SHA256.HashData(content.ToArray())));
+            var digest = Convert.ToHexStringLower(SHA256.HashData(content.ToArray()));
             var fingerprint = JsonSerializer.Serialize(request);
             return await Mutate(state =>
             {
@@ -261,7 +268,7 @@ public sealed class ExternalPublicationTests
                 }
                 if (request.ExpectedRevision != "r" + state.Counter) return (state, new ExternalDeliveryResult(ExternalDeliveryStatus.Conflict));
                 var revision = "r" + (state.Counter + 1);
-                return (state with { Counter = state.Counter + 1, Hash = request.Revision.Package.Sha256,
+                return (state with { Counter = state.Counter + 1, Hash = digest,
                     Receipts = state.Receipts.Add(request.Revision.OperationId, new(fingerprint, revision)) },
                     new ExternalDeliveryResult(ExternalDeliveryStatus.Applied, revision));
             });

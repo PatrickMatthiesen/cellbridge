@@ -76,9 +76,9 @@ public sealed class NormalizedPortableArchiveTests
                     json["State"]!["Snapshots"]![0]!["Objects"]![0]!["DefinitionDigest"] = new string('0', 64);
                 else if (corruption == "package")
                 {
-                    json["State"]!["Snapshots"]![0]!["Current"]!["Head"]!["Package"]!["Sha256"] = new string('0', 64);
-                    json["State"]!["Snapshots"]![0]!["ApplicationRevisions"]![0]!["Package"]!["Sha256"] = new string('0', 64);
-                    json["State"]!["Snapshots"]![0]!["Deliveries"]![0]!["Package"]!["Sha256"] = new string('0', 64);
+                    json["State"]!["Snapshots"]![0]!["Current"]!["Head"]!["Package"]!["PackageDigest"] = new string('0', 64);
+                    json["State"]!["Snapshots"]![0]!["ApplicationRevisions"]![0]!["Package"]!["PackageDigest"] = new string('0', 64);
+                    json["State"]!["Snapshots"]![0]!["Deliveries"]![0]!["Package"]!["PackageDigest"] = new string('0', 64);
                 }
                 else
                 {
@@ -162,7 +162,11 @@ public sealed class NormalizedPortableArchiveTests
             parts.Select(partition => partition.EffectiveChanges).ToImmutableArray(), parts.Select(partition => partition.Checkpoint!).ToImmutableArray(),
             [created.InitialRevision], [new(new(1, SaveOperationFamily.Protocol, 0, "retained-save"), "digest", owner.Subject, head.ContentVersion, 1, null, responseHandle)],
             [new(Guid.NewGuid(), head.ResourceId, 1, 1, head.ContentVersion, head.Package)], [head.PathKey],
-            physical.Select(handle => new NormalizedContentReference(handle, 1)).ToImmutableArray());
+            physical.Select(handle => new NormalizedContentReference(handle, 1)).ToImmutableArray())
+        {
+            Blobs = parts.SelectMany(part => part.Blobs).ToImmutableArray(),
+            PackageIndexes = [created.ZipIndex!],
+        };
         return snapshot with { Current = snapshot.Current with { Head = head with
             { Counters = head.Counters with { StoredBytes = NormalizedDocumentRecovery.StoredBytes(snapshot) } } } };
     }

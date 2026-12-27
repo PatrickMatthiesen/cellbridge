@@ -75,7 +75,7 @@ public sealed class SqlServerDocumentTests(SqlServerFixture fixture)
         Assert.False(restored.IsReplay);
         Assert.True((await new CellBridgeDocumentService(database.Provider()).RestoreRevisionAsync(state.ResourceId,
             1, 2, "restore-original", SqlServerDocuments.Actor)).IsReplay);
-        Assert.Equal(initial.Package.Sha256, restored.Revision.Package.Sha256);
+        Assert.Equal(initial.Package.PackageDigest, restored.Revision.Package.PackageDigest);
         var current = (await fresh.Documents.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!;
         Assert.Equal(initialBytes, await SqlServerDocuments.PackageAsync(fresh, current.Package));
         await database.AssertInventoryAsync();

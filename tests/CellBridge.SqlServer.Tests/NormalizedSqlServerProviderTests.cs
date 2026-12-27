@@ -12,6 +12,13 @@ namespace CellBridge.SqlServer.Tests;
 public sealed class NormalizedSqlServerProviderTests(SqlServerFixture fixture)
 {
     [Fact]
+    public async Task DeltaSaveAndRangeReadReusePersistedMediaAcrossStoreInstances()
+    {
+        var database = await SqlServerDocuments.CreateAsync(fixture);
+        await NormalizedProviderScenarios.DeltaPackageAsync(() => database.Provider());
+    }
+
+    [Fact]
     public async Task CatalogContinuationUsesTheLastVisiblePathAndResourceId()
     {
         var database = await SqlServerDocuments.CreateAsync(fixture);
@@ -80,42 +87,5 @@ public sealed class NormalizedSqlServerProviderTests(SqlServerFixture fixture)
         var targetContent = new SqlServerContentStore(targetOptions);
         await NormalizedProviderScenarios.CopyReferencesAsync(snapshot, content, targetContent);
         await NormalizedProviderScenarios.RecoverAsync(snapshot, new(new SqlServerStateStore(targetOptions, validationContent: targetContent), targetContent));
-    }
-    [Fact]
-    public Task Schema3UpgradePreservesLegacySnapshotsHistoryReceiptsLeasesAndLedgerAndRollsBackRejectedMigration() => UpgradeLegacyAsync(false);
-    [Fact]
-    public Task Schema3UpgradePreservesRenameBackClaimsAndRecoveryAccounting() => UpgradeLegacyAsync(true);
-    [Fact]
-    public Task Schema3UpgradeReplaysCurrentMetadataReceiptAndRejectsSupersededReceipt() => UpgradeLegacyAsync(false, true);
-    private async Task UpgradeLegacyAsync(bool renameBack, bool metadataReceipts = false)
-    {
-        var options = new DbContextOptionsBuilder<SqlServerDocumentDbContext>().UseSqlServer(await fixture.CreateDatabaseAsync(),
-            sql => sql.MigrationsHistoryTable(SqlServerDocumentDbContext.MigrationsHistoryTable, SqlServerDocumentDbContext.Schema)).Options;
-        await using (var context = new SqlServerDocumentDbContext(options))
-            await context.GetService<IMigrator>().MigrateAsync("20261028130000_RemoveSharedQuotas");
-        var oldContent = new NormalizedLegacyDatabase.Content();
-        var legacy = await NormalizedLegacyFixture.CreateAsync(oldContent, renameBack, metadataReceipts);
-        string original;
-        await using (var context = new SqlServerDocumentDbContext(options))
-        {
-            await NormalizedLegacyDatabase.SeedAsync(context, true, legacy, oldContent);
-            original = await NormalizedLegacyDatabase.LegacyRowsAsync(context, true);
-        }
-        await Assert.ThrowsAsync<StorageQuotaExceededException>(() => new SqlServerStorageMigrator(options, new() { MaxDocumentBytes = 1 }).MigrateAsync());
-        await using (var context = new SqlServerDocumentDbContext(options))
-            Assert.Equal(1, await context.Database.SqlQueryRaw<int>("SELECT CASE WHEN Version=3 AND OBJECT_ID('cellbridge_documents.repository_heads') IS NULL THEN 1 ELSE 0 END AS Value FROM cellbridge_documents.schema_version").SingleAsync());
-        var reads = new NormalizedLegacyDatabase.BackfillReads(sqlServer: true);
-        var migrationOptions = new DbContextOptionsBuilder<SqlServerDocumentDbContext>(options).AddInterceptors(reads).Options;
-        var migrator = new SqlServerStorageMigrator(migrationOptions);
-        await migrator.MigrateAsync();
-        reads.AssertSingleQuery();
-        var content = new SqlServerContentStore(options);
-        IDocumentRepository repository = new SqlServerStateStore(options, validationContent: content);
-        await NormalizedLegacyFixture.VerifyAsync(new(repository, content), oldContent, legacy);
-        Assert.Equal(NormalizedLegacyDatabase.OldReceipt, await repository.FindRecoveryReceiptAsync(NormalizedLegacyDatabase.OldReceipt.OperationId));
-        await using (var context = new SqlServerDocumentDbContext(options))
-            Assert.Equal(original, await NormalizedLegacyDatabase.LegacyRowsAsync(context, true));
-        await migrator.MigrateAsync();
-        reads.AssertSingleQuery();
     }
 }

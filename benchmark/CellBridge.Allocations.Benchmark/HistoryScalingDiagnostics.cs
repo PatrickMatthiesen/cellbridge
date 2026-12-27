@@ -209,7 +209,7 @@ internal static class HistoryScalingDiagnostics
     private static async ValueTask VerifyContentAsync(DocumentHead state, byte[] expected, StorageProvider provider)
     {
         var revision = await provider.Documents.ReadRevisionAsync(state.ResourceId, state.LatestRevisionNumber);
-        if (state.Package.Length != expected.Length || state.Package.Sha256 != Hash(expected) || revision?.Revision?.Package != state.Package)
+        if (state.Package.Length != expected.Length || revision?.Revision?.Package != state.Package)
             throw new InvalidDataException("Committed package/revision mismatch.");
         await using var stream = await provider.Packages.OpenReadAsync(state.Package);
         using var bytes = new MemoryStream();

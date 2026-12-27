@@ -70,21 +70,6 @@ public sealed class InMemorySelectiveReadTests
     }
 
     [Fact]
-    public async Task ExplicitLegacyMigrationInitializesOnlyTheKnownRevisionWithoutMutatingInput()
-    {
-        var content = new InMemoryContentStore();
-        var original = await LegacyStorageFixture.CreateAsync(content, "/shared/selective-legacy.docx", MinimalDocx.Create());
-        var legacy = original with { Revisions = [] };
-        var migration = await LegacyDocumentProjection.PrepareAsync(legacy, content, new());
-        var revision = Assert.Single(migration.Revisions).Revision;
-        Assert.Equal(Math.Max(1UL, original.ContentVersion), revision.RevisionNumber);
-        Assert.Equal(original.Content.Sha256, revision.Package.Sha256);
-        Assert.Equal(original.ModifiedUtc, revision.CreatedUtc);
-        Assert.Equal(original.Security.ModifiedBy ?? original.Security.CreatedBy, revision.Author);
-        Assert.Empty(legacy.Revisions);
-    }
-
-    [Fact]
     public async Task RevisionReadArgumentsAreValidatedWithoutLimitOverflow()
     {
         var provider = StorageTestDocuments.Memory();

@@ -9,14 +9,14 @@ namespace CellBridge.Storage.Tests;
 public sealed class PostgreSqlCatalogIndexTests(ITestOutputHelper output)
 {
     [PostgreSqlFact]
-    public Task Schema10UpgradePreservesNativeCatalogOrder() =>
+    public Task ReinitializationPreservesNativeCatalogOrder() =>
         EfPostgreSqlMigrationTests.WithEmptyDatabase(async source =>
         {
             var options = new DbContextOptionsBuilder<CellBridgeDbContext>().UseNpgsql(source,
                 pg => pg.MigrationsHistoryTable("__CellBridgeDocumentMigrationsHistory")).Options;
             await using var db = new CellBridgeDbContext(options);
             var store = new PostgreSqlStateStore(options);
-            await CatalogIndexScenario.UpgradeAsync(db, false, () => store.InitializeAsync(), store);
+            await CatalogIndexScenario.ReinitializeAsync(db, false, () => store.InitializeAsync(), store);
         });
 
     [PostgreSqlFact]

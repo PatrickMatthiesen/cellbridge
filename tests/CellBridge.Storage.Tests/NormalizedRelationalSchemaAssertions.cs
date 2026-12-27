@@ -8,7 +8,7 @@ public static class NormalizedRelationalSchemaAssertions
     public static async Task VerifyAsync(DbContext context, bool sqlServer)
     {
         var tables = context.Model.GetRelationalModel().Tables.Where(table => table.Name.Contains("repository_", StringComparison.Ordinal)).ToArray();
-        if (tables.Length != 20) throw new InvalidOperationException("The normalized model must have twenty tables.");
+        if (tables.Length != 21) throw new InvalidOperationException("The normalized model must have twenty-one tables.");
         await context.Database.OpenConnectionAsync();
         var connection = context.Database.GetDbConnection();
         foreach (var table in tables)

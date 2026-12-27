@@ -24,5 +24,5 @@ public sealed partial class SqlServerStateStore
     public bool Durable => repository.Durable;
     public bool Shared => repository.Shared;
     public Task InitializeAsync(CancellationToken cancellationToken = default) =>
-        new SqlServerStorageMigrator(options, limits, validationContent).MigrateAsync(cancellationToken);
+        new SqlServerStorageMigrator(options, limits).MigrateAsync(cancellationToken);
 }

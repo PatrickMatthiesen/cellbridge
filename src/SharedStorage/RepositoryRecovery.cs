@@ -117,6 +117,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             .ToArrayAsync(ct)).ToLookup(row => row.ResourceId, row => row.PathKey);
         var referencesById = await GroupAsync(Rows<RepositoryReferenceRow>(), row => row.ResourceId);
         var mappingsById = await GroupAsync(Rows<RepositoryMappingRow>(), row => row.ResourceId);
+        var packageIndexesById = await JsonAsync(Rows<RepositoryPackageIndexRow>().OrderBy(row => row.PackageDigest));
         return controls.Select(Project).ToArray();
 
         NormalizedDocumentSnapshot Project(DocumentControlRead control)
@@ -129,7 +130,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             var headers = headersById[id];
             var changes = changesById[id];
             var actualMappings = mappingsById[id];
-            if (graph.Any(row => row.Kind is not ("revision" or "object" or "cell" or "manifest")))
+            if (graph.Any(row => row.Kind is not ("revision" or "object" or "cell" or "manifest" or "blob")))
                 throw new StorageCorruptionException("Unknown normalized immutable graph record kind.");
             foreach (var row in graph)
             {
@@ -140,6 +141,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                     "object" => Decode<IndexedObjectDefinition>(row.Json) is { } obj && obj.Scope == scope && ElementKey(obj.GroupElement) == row.OwnerKey && obj.Ordinal.ToString("D10") == row.RecordKey,
                     "cell" => Decode<IndexedCellManifest>(row.Json) is { } cell && cell.Scope == scope && ElementKey(cell.ElementId) == row.OwnerKey && row.RecordKey == "",
                     "manifest" => Decode<IndexedStorageManifest>(row.Json) is { } manifest && manifest.Scope == scope && ElementKey(manifest.ElementId) == row.OwnerKey && row.RecordKey == "",
+                    "blob" => Decode<IndexedBlobMetadata>(row.Json) is { } blob && blob.Scope == scope && ElementKey(blob.ElementId) == row.OwnerKey && row.RecordKey == "",
                     _ => false,
                 };
                 if (!valid) throw new StorageCorruptionException("An indexed graph row disagrees with its recovery identity.");
@@ -184,7 +186,11 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                 claimsById[id].Select(Decode<IndexedStorageMapping>).ToImmutableArray(), bindingsById[id].Select(Decode<IndexedObjectBinding>).ToImmutableArray(), deltaRecords.ToImmutable(), checkpointRecords.ToImmutable(),
                 revisionsById[id].Select(Decode<DocumentRevisionRecord>).ToImmutableArray(), receiptsById[id].Select(Decode<DocumentOperationReceipt>).ToImmutableArray(),
                 deliveriesById[id].Select(Decode<DocumentDelivery>).ToImmutableArray(), pathsById[id].ToImmutableArray(), referencesById[id].Select(row => new NormalizedContentReference(new(row.ObjectKey, row.Length, row.Sha256), row.ReferenceCount)
-                    { IsPending = row.IsPending, AdmissionBytes = row.AdmissionBytes }).ToImmutableArray());
+                    { IsPending = row.IsPending, AdmissionBytes = row.AdmissionBytes }).ToImmutableArray())
+            {
+                Blobs = graph.Where(row => row.Kind == "blob").Select(row => Decode<IndexedBlobMetadata>(row.Json)).ToImmutableArray(),
+                PackageIndexes = packageIndexesById[id].Select(Decode<ValidatedZipIndex>).ToImmutableArray(),
+            };
             NormalizedDocumentRecovery.Validate(snapshot, limits.AllowExistingHistory(head.Counters.Revisions), checkpointPolicy);
             var expectedMappings = intervals.Where(interval => interval.EndSequence is null).ToDictionary(interval => (interval.Lifecycle, interval.Partition, interval.MappingKey));
             if (actualMappings.Count() != expectedMappings.Count || actualMappings.Any(row => !expectedMappings.TryGetValue((row.Lifecycle, row.Partition, row.MappingKey), out var interval) ||
@@ -268,7 +274,6 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
     {
         var id = snapshot.Current.Head.ResourceId;
         var lifecycle = snapshot.Current.Head.LifecycleGeneration;
-        var elements = snapshot.Elements.ToDictionary(value => (value.Scope, value.Element.Id), value => value.Element);
         foreach (var partition in snapshot.Partitions)
         {
             var scope = new IndexedGraphScope(id, lifecycle, partition.Head.Kind);
@@ -277,26 +282,16 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             var projection = new PreparedPartitionPublication(before, after, snapshot.Elements.Where(value => value.Scope == scope).Select(value => value.Element).ToImmutableArray(),
                 [], [], snapshot.GraphRevisions.Where(value => value.Scope == scope).ToImmutableArray(), snapshot.Objects.Where(value => value.Scope == scope).ToImmutableArray(),
                 new(scope, 0, 1, [], 2))
-            { Cells = snapshot.Cells.Where(value => value.Scope == scope).ToImmutableArray(), StorageManifests = snapshot.StorageManifests.Where(value => value.Scope == scope).ToImmutableArray() };
+            {
+                Cells = snapshot.Cells.Where(value => value.Scope == scope).ToImmutableArray(),
+                StorageManifests = snapshot.StorageManifests.Where(value => value.Scope == scope).ToImmutableArray(),
+                Blobs = snapshot.Blobs.Where(value => value.Scope == scope).ToImmutableArray(),
+            };
             await DocumentPublicationRules.ValidatePartitionPayloadsAsync(projection, content, limits, ct);
         }
-        var reader = new GraphDocumentPackageReader((package, token) =>
-        {
-            var root = snapshot.MappingRoots.Single(value => value.Scope == package.Root.Scope && value.Id == package.Root.StorageIndex);
-            var checkpoint = snapshot.Checkpoints.Where(value => value.Scope == root.Scope && value.Sequence <= root.Sequence).OrderByDescending(value => value.Sequence).First();
-            var tail = snapshot.BindingDeltas.Where(value => value.Scope == root.Scope && value.Sequence > checkpoint.Sequence && value.Sequence <= root.Sequence).OrderBy(value => value.Sequence);
-            IReadOnlyList<IndexedObjectBinding> bindings = IndexedDocumentGraph.Replay(checkpoint, tail, root.Sequence, checkpointPolicy);
-            return ValueTask.FromResult(bindings);
-        }, async (scope, elementId, token) =>
-        {
-            if (!elements.TryGetValue((scope, elementId), out var element)) throw new StorageCorruptionException("A recovered package references absent immutable metadata.");
-            return new CellBridge.FssHttpB.DataElement((CellBridge.FssHttpB.DataElementType)element.Type, IndexedDocumentGraph.Restore(element.Id),
-                new(element.Serial.Guid, element.Serial.Value)) { Data = await content.ReadVerifiedAsync(element.Payload, limits.MaxObjectBytes, token) };
-        }, limits.MaxDocumentBytes);
-        foreach (var package in snapshot.ApplicationRevisions.Select(value => value.Package).Append(snapshot.Current.Head.Package)
-            .Concat(snapshot.Deliveries.Select(value => value.Package)).Distinct())
-        { await using var verified = await reader.OpenReadAsync(package, ct); }
+        await new NormalizedSnapshotGraphSource(snapshot, content, limits, checkpointPolicy).VerifyPackagesAsync(ct);
     }
+
     // Recovery has validated every immutable identity and owns an empty namespace.
     // Direct construction avoids ordinary publication's read-before-insert queries;
     // database constraints still reject conflicting or orphaned preexisting rows.
@@ -318,6 +313,9 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         foreach (var value in snapshot.Objects) yield return Graph(value.Scope, "object", ElementKey(value.GroupElement), value.Ordinal.ToString("D10"), Encode(value));
         foreach (var value in snapshot.Cells) yield return Graph(value.Scope, "cell", ElementKey(value.ElementId), "", Encode(value));
         foreach (var value in snapshot.StorageManifests) yield return Graph(value.Scope, "manifest", ElementKey(value.ElementId), "", Encode(value));
+        foreach (var value in snapshot.Blobs) yield return Graph(value.Scope, "blob", ElementKey(value.ElementId), "", Encode(value));
+        foreach (var value in snapshot.PackageIndexes) yield return new RepositoryPackageIndexRow
+        { ResourceId = id, Lifecycle = head.LifecycleGeneration, PackageDigest = value.PackageDigest, Json = Encode(value) };
         foreach (var value in snapshot.MappingIntervals)
         {
             var mapping = value.Mapping; var json = Encode(mapping);

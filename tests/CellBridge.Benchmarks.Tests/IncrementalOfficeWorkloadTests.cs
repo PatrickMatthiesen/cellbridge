@@ -55,7 +55,7 @@ public sealed class IncrementalOfficeWorkloadTests
             Assert.True(save.Binary.Length < workload.ChangedDocumentPartBytes + 8192);
             Assert.True(save.Binary.Length < save.Content.Length / 2,
                 $"The {save.Binary.Length}-byte save should be much smaller than the {save.Content.Length}-byte package.");
-            Assert.NotEqual(state.Package.Sha256, Digest(save.Content));
+            Assert.NotEqual(Digest(current.Materialize()), Digest(save.Content));
             foreach (var id in stableGroups)
                 Assert.DoesNotContain(save.Request.DataElementPackage!.DataElements,
                     element => StorageIds.Capture(element.DataElementExtendedGuid) == id);
@@ -70,7 +70,7 @@ public sealed class IncrementalOfficeWorkloadTests
             state = result.State;
             Assert.True(state.ContentVersion > previous.ContentVersion);
             Assert.True(state.StateVersion > previous.StateVersion);
-            Assert.Equal(Digest(save.Content), state.Package.Sha256);
+            Assert.NotEqual(previous.Package.PackageDigest, state.Package.PackageDigest);
             var persisted = await BenchmarkTestDocuments.PackageAsync(provider, state.Package);
             Assert.Equal(save.Content, persisted);
             AssertPackage(persisted, packageKiB, revision, workload.ChangedDocumentPartBytes);

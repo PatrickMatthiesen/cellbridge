@@ -18,20 +18,52 @@ public static class IndexedDocumentPublicationBuilder
         StorageLimits.Check("document bytes", bytes.LongLength, limits.MaxDocumentBytes);
         var document = new StoredDocument(path);
         document.SetContent(bytes);
-        var graph = document.FilePartition.FileGraph;
+        var filePartition = document.FilePartition;
+        var built = FileContentPartitionBuilder.BuildChunkedQueryChangesResponse(
+            1, bytes, filePartition.FssHttpBIdentity, filePartition.KnowledgeSequence);
+        var queryData = (QueryChangesSubResponseData)built.SubResponses[0].Data!;
+        var knowledge = filePartition.KnowledgeSequence;
+        foreach (var element in built.DataElementPackage!.DataElements)
+            element.SerialNumber = new SerialNumber(filePartition.ProtocolIdentity.SerialGuid, checked(++knowledge));
+        var graph = PartitionGraphSnapshot.Create(built.DataElementPackage.DataElements, queryData.StorageIndexExtendedGuid);
+        return await CreateFromGraphAsync(resourceId, lifecycleGeneration, document, bytes, graph, knowledge,
+            security, content, limits, cancellationToken);
+    }
+
+    internal static async ValueTask<PreparedDocumentCreate> CreateFromGraphAsync(Guid resourceId, long lifecycleGeneration,
+        StoredDocument document, byte[] bytes, PartitionGraphSnapshot graph, ulong knowledge,
+        DocumentSecurity security, IContentStore content, StorageLimits limits, CancellationToken cancellationToken = default)
+    {
+        var path = document.Url;
+        OfficePackageValidation.ValidatedDocumentResult? validation = null;
+        // Creation also supports opaque host content. Detect ZIPs with a prefix
+        // by their end record so they receive the same checks as ordinary ZIPs.
+        if (Path.GetExtension(path).ToLowerInvariant() is ".docx" or ".xlsx" or ".pptx" &&
+            (bytes.AsSpan().StartsWith("PK"u8) || OfficePackageValidation.FindEnd(bytes) >= 0))
+        {
+            using var input = new MemoryStream(bytes, writable: false);
+            validation = await OfficePackageValidation.ValidateWholeFileAsync(input, path, limits.MaxDocumentBytes, cancellationToken);
+        }
         var elements = graph.Elements;
         var indexSerial = elements.Single(element => element.DataElementType == DataElementType.StorageIndexDataElementData).SerialNumber;
         StorageLimits.Check("graph elements", elements.Count, limits.MaxGraphElements);
         StorageLimits.Check("graph bytes", elements.Sum(element => (long)element.Data!.Length), limits.MaxGraphBytes);
         var scope = new IndexedGraphScope(resourceId, lifecycleGeneration, 0);
         var records = elements.Select(element => IndexedDocumentGraph.ReadMetadata(scope, element)).ToArray();
-        var descriptors = ImmutableArray.CreateBuilder<GraphElementState>();
-        foreach (var element in elements.Where(element => element.DataElementType != DataElementType.StorageIndexDataElementData))
-        {
+        var nonIndexElements = elements.Where(element => element.DataElementType != DataElementType.StorageIndexDataElementData).ToArray();
+        foreach (var element in nonIndexElements)
             StorageLimits.Check("graph object bytes", element.Data!.LongLength, limits.MaxObjectBytes);
-            using var input = new MemoryStream(element.Data, writable: false);
-            var handle = await content.WriteAsync(input, cancellationToken);
-            descriptors.Add(new(IndexedDocumentGraph.Capture(element.DataElementExtendedGuid), (uint)element.DataElementType,
+        var writtenHandles = await content.WriteManyAsync(
+            nonIndexElements.Select(element => (ReadOnlyMemory<byte>)element.Data!).ToArray(), cancellationToken);
+        var descriptors = ImmutableArray.CreateBuilder<GraphElementState>(nonIndexElements.Length);
+        var handlesById = new Dictionary<ExtendedId, ContentHandle>(nonIndexElements.Length);
+        for (int i = 0; i < nonIndexElements.Length; i++)
+        {
+            var element = nonIndexElements[i];
+            var id = IndexedDocumentGraph.Capture(element.DataElementExtendedGuid);
+            var handle = writtenHandles[i];
+            handlesById[id] = handle;
+            descriptors.Add(new(id, (uint)element.DataElementType,
                 new(element.SerialNumber.Guid, element.SerialNumber.Value), handle) { MappingSerials = [] });
         }
         var index = IndexedDocumentGraph.Capture(graph.StorageIndex);
@@ -40,15 +72,39 @@ public static class IndexedDocumentPublicationBuilder
         var resolved = await IndexedDocumentGraph.ResolveFileCellAsync(scope, index, cell, revision,
             new IndexedGraphOverlaySource(scope, records), limits.GraphTraversalLimits(), cancellationToken);
         var root = new DocumentPackageRoot(scope, index, cell, revision, IndexedDocumentGraph.Capture(graph.RootObject!));
+        var groupsById = records.Where(r => r.ObjectGroupElement is not null)
+            .ToDictionary(r => r.ObjectGroupElement!, r => r.Objects);
+        var blobsById = records.Where(r => r.BlobMetadata is not null)
+            .ToDictionary(r => r.BlobMetadata!.ElementId, r => r.BlobMetadata!);
+        var chunkMap = IndexedDocumentGraph.BuildFileChunkMap(root, resolved.Bindings, groupsById, handlesById, blobsById,
+            limits.MaxDocumentBytes, cancellationToken);
+        if (chunkMap.TotalLength != bytes.LongLength)
+            throw new StorageCorruptionException("The initial graph disagrees with the submitted file length.");
+        // The recorded graph and the file used for ZIP validation must describe
+        // exactly the same bytes, including when a caller supplies a captured graph.
+        foreach (var slice in chunkMap.Slices)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var source = bytes.AsSpan(checked((int)slice.StartOffset), slice.Length);
+            if (Convert.ToHexStringLower(SHA256.HashData(source)) != slice.DataSha256)
+                throw new StorageCorruptionException("The initial graph disagrees with the submitted file bytes.");
+        }
+        var zipIndex = validation?.ToIndex(chunkMap);
+        var flatSha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
         var package = new DocumentPackage(resourceId, lifecycleGeneration, 1, DocumentPackage.CurrentReconstructionVersion, root,
-            bytes.LongLength, Convert.ToHexStringLower(SHA256.HashData(bytes)));
+            bytes.LongLength, chunkMap.PackageDigest)
+        {
+            ContentSha256 = flatSha256,
+            ZipIndexSha256 = zipIndex?.ComputeDigest(),
+        };
         var partitions = ImmutableArray.CreateBuilder<PreparedPartitionPublication>();
         var storedElements = descriptors.ToImmutable();
         foreach (var partition in new[] { document.FilePartition, document.MetadataPartition, document.EditorsTablePartition })
         {
             var partScope = scope with { TargetPartition = (int)partition.Kind };
             var file = partition.Kind == DocumentPartitionKind.FileContents;
-            var head = new PartitionHead((int)partition.Kind, partition.ProtocolIdentity.Capture(), partition.KnowledgeSequence,
+            var head = new PartitionHead((int)partition.Kind, partition.ProtocolIdentity.Capture(),
+                file ? knowledge : partition.KnowledgeSequence,
                 file ? index : null, 1, file ? [] : partition.Content.ToImmutableArray())
             { StorageIndexSerial = file ? new(indexSerial.Guid, indexSerial.Value) : null,
                 ElementCount = file ? storedElements.Length : 0, ElementBytes = file ? storedElements.Sum(element => element.Payload.Length) : 0 };
@@ -62,6 +118,7 @@ public static class IndexedDocumentPublicationBuilder
                 Checkpoint = IndexedDocumentGraph.Checkpoint(partScope, 1, bindings),
                 Cells = file ? records.Where(record => record.CellManifest is not null).Select(record => record.CellManifest!).ToImmutableArray() : [],
                 StorageManifests = file ? records.Where(record => record.StorageManifest is not null).Select(record => record.StorageManifest!).ToImmutableArray() : [],
+                Blobs = file ? records.Where(record => record.BlobMetadata is not null).Select(record => record.BlobMetadata!).ToImmutableArray() : [],
                 MappingChanges = file ? records.SelectMany(record => record.Mappings).Select(mapping => new IndexedMappingChange(mapping.Key, new(mapping.Target, mapping.Serial))).ToImmutableArray() : [],
             });
         }
@@ -75,6 +132,6 @@ public static class IndexedDocumentPublicationBuilder
                 GraphElements = storedElements.Length, GraphBytes = storedElements.Sum(element => element.Payload.Length), Revisions = 1,
                 StoredBytes = storedElements.Select(element => element.Payload).DistinctBy(handle => handle.Key).Sum(handle => handle.Length),
             });
-        return new(headRecord, CoordinationState.Empty, [], prepared, application);
+        return new(headRecord, CoordinationState.Empty, [], prepared, application) { ZipIndex = zipIndex };
     }
 }

@@ -18,7 +18,6 @@ internal interface IDocumentDatabase<TContext> where TContext : DbContext
     Task ConfigureAsync(TContext db, CancellationToken ct);
     Task CheckConfigurationAsync(TContext db, CancellationToken ct);
     bool IsDatabaseException(Exception exception);
-    void ValidateNamespaceFields(DocumentRow row, DocumentNamespaceState state);
     Task<bool> InsertObjectAsync(TContext db, ContentHandle handle, CancellationToken ct);
     Task<bool> TryInsertChunksAsync(TContext db, IReadOnlyList<ChunkRow> chunks, CancellationToken ct) =>
         Task.FromResult(false);

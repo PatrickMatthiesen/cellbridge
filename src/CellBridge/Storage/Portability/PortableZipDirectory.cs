@@ -7,8 +7,8 @@ namespace CellBridge.Storage;
 public sealed partial class PortableArchive
 {
     // Bound entry allocation before ZipArchive eagerly creates its central-directory objects.
-    // Version 1 accepts only stored/deflated, single-disk, unencrypted ZIP/ZIP64 entries.
-    private void CheckZipDirectory(Stream input, bool portable = true)
+    // The archive accepts only stored/deflated, single-disk, unencrypted ZIP/ZIP64 entries.
+    private void CheckZipDirectory(Stream input)
     {
         var tail = new byte[(int)Math.Min(input.Length, 65557)];
         input.Position = input.Length - tail.Length; input.ReadExactly(tail);
@@ -45,13 +45,13 @@ public sealed partial class PortableArchive
                 U16(fixedPart, 10) is not (0 or 8) || U16(fixedPart, 34) != 0)
                 throw new NotSupportedException("Recovery rejects encrypted, multipart or unsupported ZIP compression.");
             int nameLength = U16(fixedPart, 28), extraLength = U16(fixedPart, 30), commentLength = U16(fixedPart, 32);
-            if (nameLength < 1 || portable && nameLength > 64 || input.Position + nameLength + extraLength + commentLength > directoryEnd)
+            if (nameLength < 1 || nameLength > 64 || input.Position + nameLength + extraLength + commentLength > directoryEnd)
                 throw new StorageCorruptionException("Invalid recovery ZIP entry metadata.");
             var nameBytes = new byte[nameLength]; input.ReadExactly(nameBytes);
-            if (portable && nameBytes.Any(b => b > 127)) throw new StorageCorruptionException("Recovery entry names must be ASCII ordinals.");
+            if (nameBytes.Any(b => b > 127)) throw new StorageCorruptionException("Recovery entry names must be ASCII ordinals.");
             string name = Convert.ToHexString(nameBytes);
-            string ordinal = portable ? Encoding.ASCII.GetString(nameBytes) : "";
-            if (!names.Add(name) || portable && ordinal != "manifest.json" && !(ordinal.StartsWith("objects/", StringComparison.Ordinal) &&
+            string ordinal = Encoding.ASCII.GetString(nameBytes);
+            if (!names.Add(name) || ordinal != "manifest.json" && !(ordinal.StartsWith("objects/", StringComparison.Ordinal) &&
                 ordinal.Length == 16 && ordinal.AsSpan(8).ContainsAnyExceptInRange('0', '9') == false))
                 throw new StorageCorruptionException("Duplicate or unexpected recovery ZIP entry name.");
             input.Position += extraLength + commentLength;

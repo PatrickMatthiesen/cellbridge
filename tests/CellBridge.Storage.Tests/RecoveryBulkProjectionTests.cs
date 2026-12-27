@@ -56,8 +56,8 @@ public sealed class RecoveryBulkProjectionTests
             Assert.Equal(receipt, await store.FindRecoveryReceiptAsync(receipt.OperationId));
             var restored = await store.CaptureRecoveryAsync();
             Assert.Equal(PortabilityTests.CanonicalSnapshots(snapshot.Snapshots), PortabilityTests.CanonicalSnapshots(restored.Snapshots));
-            await using (var rows = source.CreateCommand("SELECT (SELECT count(*) FROM cellbridge_states) + (SELECT count(*) FROM cellbridge_read_heads) + (SELECT count(*) FROM cellbridge_revision_summaries)"))
-                Assert.Equal(0L, await rows.ExecuteScalarAsync());
+            await using (var rows = source.CreateCommand("SELECT count(*) FROM cellbridge_repository_package_indexes"))
+                Assert.Equal((long)snapshot.Snapshots.Sum(s => s.PackageIndexes.Length), await rows.ExecuteScalarAsync());
             var provider = new StorageProvider(store, content);
             foreach (var current in snapshot.Snapshots)
             {

@@ -15,6 +15,11 @@ namespace CellBridge.Storage.Tests;
 public sealed class NormalizedPostgreSqlProviderTests
 {
     [PostgreSqlFact]
+    public Task DeltaSaveAndRangeReadReusePersistedMediaAcrossStoreInstances() =>
+        BudgetAndQueryTests.WithDatabase(new(), source => NormalizedProviderScenarios.DeltaPackageAsync(() =>
+            new(new PostgreSqlStateStore(source), new PostgreSqlContentStore(source))));
+
+    [PostgreSqlFact]
     public Task CatalogContinuationUsesTheLastVisiblePathAndResourceId() =>
         BudgetAndQueryTests.WithDatabase(new(), source => NormalizedProviderScenarios.CatalogContinuationAsync(
             new(new PostgreSqlStateStore(source), new PostgreSqlContentStore(source))));
@@ -61,45 +66,6 @@ public sealed class NormalizedPostgreSqlProviderTests
         await NormalizedProviderScenarios.CopyReferencesAsync(snapshot, content, targetContent);
         await NormalizedProviderScenarios.RecoverAsync(snapshot, new(targetState, targetContent));
     }
-    [PostgreSqlFact]
-    public Task Schema8UpgradePreservesLegacySnapshotsHistoryReceiptsLeasesAndLedgerAndRollsBackRejectedMigration() => UpgradeLegacyAsync(false);
-    [PostgreSqlFact]
-    public Task Schema8UpgradePreservesRenameBackClaimsAndRecoveryAccounting() => UpgradeLegacyAsync(true);
-    [PostgreSqlFact]
-    public Task Schema8UpgradeReplaysCurrentMetadataReceiptAndRejectsSupersededReceipt() => UpgradeLegacyAsync(false, true);
-    private async Task UpgradeLegacyAsync(bool renameBack, bool metadataReceipts = false)
-    {
-        var admin = Environment.GetEnvironmentVariable("ConnectionStrings__cellbridge")!;
-        await using var source = NpgsqlDataSource.Create(await CreateDatabaseAsync(admin));
-        var options = new DbContextOptionsBuilder<CellBridgeDbContext>().UseNpgsql(source,
-            pg => pg.MigrationsHistoryTable("__CellBridgeDocumentMigrationsHistory")).Options;
-        await using (var context = new CellBridgeDbContext(options))
-            await context.GetService<IMigrator>().MigrateAsync("20261028000200_RemoveSharedQuotas");
-        var oldContent = new NormalizedLegacyDatabase.Content();
-        var legacy = await NormalizedLegacyFixture.CreateAsync(oldContent, renameBack, metadataReceipts);
-        string original;
-        await using (var context = new CellBridgeDbContext(options))
-        {
-            await NormalizedLegacyDatabase.SeedAsync(context, false, legacy, oldContent);
-            original = await NormalizedLegacyDatabase.LegacyRowsAsync(context, false);
-        }
-        await Assert.ThrowsAsync<StorageQuotaExceededException>(() => new PostgreSqlStorageMigrator(options, new() { MaxDocumentBytes = 1 }).MigrateAsync());
-        await using (var command = source.CreateCommand("SELECT version=8 AND to_regclass('cellbridge_repository_heads') IS NULL FROM cellbridge_schema"))
-            Assert.Equal(true, await command.ExecuteScalarAsync());
-        var reads = new NormalizedLegacyDatabase.BackfillReads(sqlServer: false);
-        var migrationOptions = new DbContextOptionsBuilder<CellBridgeDbContext>(options).AddInterceptors(reads).Options;
-        var migrator = new PostgreSqlStorageMigrator(migrationOptions);
-        await migrator.MigrateAsync();
-        reads.AssertSingleQuery();
-        var content = new PostgreSqlContentStore(options);
-        IDocumentRepository repository = new PostgreSqlStateStore(options, validationContent: content);
-        await NormalizedLegacyFixture.VerifyAsync(new(repository, content), oldContent, legacy);
-        Assert.Equal(NormalizedLegacyDatabase.OldReceipt, await repository.FindRecoveryReceiptAsync(NormalizedLegacyDatabase.OldReceipt.OperationId));
-        await using (var context = new CellBridgeDbContext(options))
-            Assert.Equal(original, await NormalizedLegacyDatabase.LegacyRowsAsync(context, false));
-        await migrator.MigrateAsync();
-        reads.AssertSingleQuery();
-    }
     private static async Task<string> CreateDatabaseAsync(string connectionString)
     {
         var name = "cb_normalized_" + Guid.NewGuid().ToString("N");
@@ -107,34 +73,6 @@ public sealed class NormalizedPostgreSqlProviderTests
         await using var command = source.CreateCommand("CREATE DATABASE " + name);
         await command.ExecuteNonQueryAsync();
         return new NpgsqlConnectionStringBuilder(connectionString) { Database = name }.ConnectionString;
-    }
-    [PostgreSqlFact]
-    public async Task FilesystemUpgradeRequiresItsExplicitReaderAndRollsBackBeforeRetry()
-    {
-        var root = Path.Combine(Path.GetTempPath(), "cellbridge-normalized-files-" + Guid.NewGuid().ToString("N"));
-        try
-        {
-            var admin = Environment.GetEnvironmentVariable("ConnectionStrings__cellbridge")!;
-            await using var source = NpgsqlDataSource.Create(await CreateDatabaseAsync(admin));
-            var options = new DbContextOptionsBuilder<CellBridgeDbContext>().UseNpgsql(source,
-                pg => pg.MigrationsHistoryTable("__CellBridgeDocumentMigrationsHistory")).Options;
-            await using (var context = new CellBridgeDbContext(options))
-                await context.GetService<IMigrator>().MigrateAsync("20261028000200_RemoveSharedQuotas");
-            var files = new FileSystemContentStore(root);
-            var legacy = await NormalizedLegacyFixture.CreateAsync(files);
-            await using (var context = new CellBridgeDbContext(options))
-                await NormalizedLegacyDatabase.SeedAsync(context, false, legacy, files, storeChunks: false);
-            var error = await Assert.ThrowsAsync<StorageUnavailableException>(() => new PostgreSqlStorageMigrator(options).MigrateAsync());
-            Assert.Contains("filesystem content reader", error.Message);
-            await using (var command = source.CreateCommand("SELECT version=8 AND to_regclass('cellbridge_repository_heads') IS NULL FROM cellbridge_schema"))
-                Assert.Equal(true, await command.ExecuteScalarAsync());
-            await new PostgreSqlStorageMigrator(options, migrationContent: files).MigrateAsync();
-            var content = new PostgreSqlFileSystemContentStore(options, root);
-            IDocumentRepository repository = new PostgreSqlStateStore(options, validationContent: content);
-            await NormalizedLegacyFixture.VerifyAsync(new(repository, content), files, legacy);
-            await NormalizedProviderScenarios.CreateSaveMetadataRestoreAsync(new(repository, content));
-        }
-        finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
     }
     [PostgreSqlFact]
     public async Task TerminatingAProcessBeforeDuringAndAfterRealPublicationPreservesAtomicFileAndMetadataResults()

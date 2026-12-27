@@ -10,8 +10,7 @@ using Microsoft.EntityFrameworkCore;
 
 const string usage = """
     Usage: CellBridge.Storage.Setup [--initialize-lists | --collect-orphans [--apply --quiescent]]
-    With no options, initialize document storage. PostgreSQL upgrades schemas 3 through 10 to 11.
-    SQL Server applies the document migrations through schema version 6.
+    With no options, initialize document storage (schema version 1) for PostgreSQL or SQL Server.
     Set Storage__Provider to PostgreSql (default, ConnectionStrings__cellbridge) or SqlServer
     (ConnectionStrings__documents, Storage__RuntimeRole and Storage__RuntimePassword).
     --initialize-lists uses Lists__Provider, ConnectionStrings__lists or ConnectionStrings__lists-admin,
@@ -70,11 +69,6 @@ async Task RunAsync()
         await connection.OpenAsync();
         var identifier = await SetupDatabase.CreateSqlUserAsync(connection, role!, password!);
         var grants = $$"""
-            GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.documents TO {{identifier}};
-            GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.snapshots TO {{identifier}};
-            GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.metadata TO {{identifier}};
-            GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.revisions TO {{identifier}};
-            GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.reservations TO {{identifier}};
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.recovery_receipts TO {{identifier}};
             GRANT SELECT,INSERT ON cellbridge_documents.objects TO {{identifier}};
             GRANT SELECT,INSERT ON cellbridge_documents.chunks TO {{identifier}};
@@ -86,7 +80,7 @@ async Task RunAsync()
             await using var grant = new SqlCommand($"GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.[repository_{table}] TO {identifier}", connection);
             await grant.ExecuteNonQueryAsync();
         }
-        foreach (var table in new[] { "elements", "graph", "binding_changes", "checkpoints", "revisions", "receipts", "deltas", "mapping_roots", "mapping_claims" })
+        foreach (var table in new[] { "elements", "graph", "binding_changes", "checkpoints", "revisions", "receipts", "deltas", "mapping_roots", "mapping_claims", "package_indexes" })
         {
             await using var grant = new SqlCommand($"GRANT SELECT,INSERT ON cellbridge_documents.[repository_{table}] TO {identifier}", connection);
             await grant.ExecuteNonQueryAsync();
@@ -104,7 +98,7 @@ async Task RunAsync()
         var runtimeConnection = new SqlConnectionStringBuilder(connectionString) { UserID = role!, Password = password!, IntegratedSecurity = false };
         var runtimeOptions = new DbContextOptionsBuilder<SqlServerDocumentDbContext>().UseSqlServer(runtimeConnection.ConnectionString).Options;
         await new StorageProvider(new SqlServerStateStore(runtimeOptions, limits), new SqlServerContentStore(runtimeOptions, limits.MaxObjectBytes), limits).CheckHealthAsync();
-        Console.WriteLine("CellBridge SQL Server document schema version 6 and restricted runtime login are ready.");
+        Console.WriteLine("CellBridge SQL Server document schema version 1 and restricted runtime login are ready.");
         return;
     }
 
@@ -119,10 +113,8 @@ async Task RunAsync()
     }
     else
     {
-        IContentStore? migrationContent = builder.Configuration["Storage:ContentRoot"] is { Length: > 0 } root
-            ? new PostgreSqlFileSystemContentStore(source, root, limits.MaxObjectBytes) : null;
-        await new PostgreSqlStorageMigrator(source, limits, migrationContent).MigrateAsync();
+        await new PostgreSqlStorageMigrator(source, limits).MigrateAsync();
         await AuthenticationDatabase.InitializeAsync(connectionString);
-        Console.WriteLine("CellBridge storage schema version 11 and authentication schema version 1 are ready.");
+        Console.WriteLine("CellBridge storage schema version 1 and authentication schema version 1 are ready.");
     }
 }

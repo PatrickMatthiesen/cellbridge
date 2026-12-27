@@ -1,10 +1,234 @@
-using System.Security.Cryptography;
+using System.Collections.Immutable;
 using CellBridge.FssHttpB;
 
 namespace CellBridge.Storage.Abstractions;
 
 public static partial class IndexedDocumentGraph
 {
+    /// <summary>
+    /// Builds an ordered <see cref="FileChunkMap"/> purely from indexed graph metadata
+    /// without reading any object-group or BLOB payloads from the content store.
+    /// Enforces the exact same cycle, depth, visit, node-size, and byte-limit checks
+    /// as full graph materialization.
+    /// </summary>
+    internal static FileChunkMap BuildFileChunkMap(
+        DocumentPackageRoot root,
+        IEnumerable<IndexedObjectBinding> bindings,
+        IReadOnlyDictionary<ExtendedId, ImmutableArray<IndexedObjectDefinition>> groups,
+        IReadOnlyDictionary<ExtendedId, ContentHandle> elementHandles,
+        IReadOnlyDictionary<ExtendedId, IndexedBlobMetadata> blobs,
+        long maxBytes,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytes);
+        var objects = new Dictionary<ExtendedId, IndexedObjectDefinition>();
+        foreach (var binding in FileBindings(root, bindings))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!groups.TryGetValue(binding.GroupElement, out var group) || group.IsDefault)
+                throw new StorageCorruptionException("Resolved object group metadata is missing.");
+            if (binding.ObjectOrdinal < 0 || binding.ObjectOrdinal >= group.Length)
+                throw new StorageCorruptionException("Resolved object ordinal is outside its group.");
+            var def = group[binding.ObjectOrdinal];
+            if (def.ObjectId != binding.Key.ObjectId || def.ObjectPartitionId != binding.Key.ObjectPartitionId)
+                throw new StorageCorruptionException("Resolved object binding disagrees with its immutable group.");
+            if (!objects.TryAdd(def.ObjectId, def))
+                throw new InvalidDataException("Duplicate resolved file object.");
+        }
+
+        var slices = ImmutableArray.CreateBuilder<FileChunkSlice>();
+        var active = new HashSet<ExtendedId>();
+        long length = 0;
+        int visits = 0;
+        Visit(root.RootObject, null, null);
+        return new FileChunkMap(length, slices.ToImmutable());
+
+        void Visit(ExtendedId objectId, ExtendedId? parentLeafObject, ExtendedId? parentLeafGroup)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (++visits > 1_000_000)
+                throw new InvalidDataException("Object graph traversal limit exceeded.");
+            if (!objects.TryGetValue(objectId, out var def))
+                throw new InvalidDataException($"Object reference {Restore(objectId)} is unresolved.");
+            if (!active.Add(objectId))
+                throw new InvalidDataException($"Object graph contains a cycle at {Restore(objectId)}.");
+            if (active.Count > 256)
+                throw new InvalidDataException("Object graph nesting limit exceeded.");
+
+            ulong? representedSize;
+            bool malformed;
+            int dataOffset = 0;
+            int dataLength = 0;
+            string? dataSha256 = null;
+            ContentHandle? elementHandle = null;
+
+            if (def.BlobElement is { } blobId)
+            {
+                if (!blobs.TryGetValue(blobId, out var blobMeta))
+                    throw new StorageCorruptionException("Missing indexed metadata for referenced file BLOB.");
+                if (!elementHandles.TryGetValue(blobId, out elementHandle))
+                    throw new StorageCorruptionException("Missing element descriptor for referenced file BLOB.");
+                representedSize = blobMeta.NodeRepresentedDataSize;
+                malformed = blobMeta.NodeMalformed;
+                dataOffset = blobMeta.DataOffset;
+                dataLength = blobMeta.DataLength;
+                dataSha256 = blobMeta.DataSha256;
+            }
+            else
+            {
+                if (!elementHandles.TryGetValue(def.GroupElement, out elementHandle))
+                    throw new StorageCorruptionException("Missing element descriptor for referenced object group.");
+                representedSize = def.NodeRepresentedDataSize;
+                malformed = def.NodeMalformed;
+                if (def.ObjectReferences.IsEmpty)
+                {
+                    if (def.InlineContentOffset is null || def.InlineContentLength is null || def.InlineContentSha256 is null)
+                        throw new StorageCorruptionException("Missing indexed inline content metadata for file leaf object.");
+                    dataOffset = def.InlineContentOffset.Value;
+                    dataLength = def.InlineContentLength.Value;
+                    dataSha256 = def.InlineContentSha256;
+                }
+            }
+
+            if (malformed)
+                throw new InvalidDataException("Malformed FSSHTTPD file node object.");
+            if (representedSize is { } declared && declared > (ulong)maxBytes)
+                throw new GraphMaterializationLimitException(maxBytes);
+
+            long before = length;
+            if (def.ObjectReferences.IsEmpty)
+            {
+                if (dataLength > maxBytes - length)
+                    throw new GraphMaterializationLimitException(maxBytes);
+                if (dataLength != 0)
+                {
+                    slices.Add(new FileChunkSlice(length, dataLength, elementHandle!, dataOffset, dataSha256!,
+                        def.ObjectId, def.GroupElement, parentLeafObject, parentLeafGroup));
+                }
+                length += dataLength;
+            }
+            else
+            {
+                bool isLeafWrapper = def.ObjectReferences.Length == 1 && representedSize.HasValue;
+                ExtendedId? childLeafObj = isLeafWrapper ? def.ObjectId : null;
+                ExtendedId? childLeafGrp = isLeafWrapper ? def.GroupElement : null;
+                foreach (var reference in def.ObjectReferences)
+                    Visit(reference, childLeafObj, childLeafGrp);
+            }
+
+            ulong materialized = (ulong)(length - before);
+            if (representedSize is { } expected && expected != materialized)
+                throw new InvalidDataException(
+                    $"Object {Restore(objectId)} represents {expected} bytes but its references materialize {materialized} bytes.");
+            active.Remove(objectId);
+        }
+    }
+
+    /// <summary>
+    /// Resolves a package's <see cref="FileChunkMap"/> from repository metadata alone (zero content-store reads).
+    /// </summary>
+    internal static async ValueTask<FileChunkMap> LoadPackageChunkMapAsync(
+        DocumentPackageRoot root,
+        IEnumerable<IndexedObjectBinding> bindings,
+        IIndexedSaveSource source,
+        StorageLimits limits,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var fileBindings = FileBindings(root, bindings).ToArray();
+        var groupIds = fileBindings.Select(b => b.GroupElement).Distinct().ToArray();
+        StorageLimits.Check("graph elements", groupIds.Length, limits.MaxGraphElements);
+
+        var groups = new Dictionary<ExtendedId, ImmutableArray<IndexedObjectDefinition>>(groupIds.Length);
+        if (source is IIndexedGroupBatchSource batchSource && groupIds.Length > 0)
+        {
+            foreach (var batch in groupIds.Chunk(256))
+            {
+                var read = await batchSource.ReadGroupsAsync(root.Scope, batch, ct);
+                foreach (var id in batch)
+                {
+                    if (!read.TryGetValue(id, out var defs) || defs.IsDefault)
+                        throw new StorageCorruptionException("Package lookup is missing object group metadata.");
+                    groups[id] = defs;
+                }
+            }
+        }
+        else
+        {
+            foreach (var id in groupIds)
+            {
+                var defs = await source.ReadGroupAsync(root.Scope, id, ct);
+                if (defs.IsDefault)
+                    throw new StorageCorruptionException("Package lookup is missing object group metadata.");
+                groups[id] = defs;
+            }
+        }
+
+        var blobIdSet = new HashSet<ExtendedId>();
+        foreach (var binding in fileBindings)
+        {
+            var group = groups[binding.GroupElement];
+            if (binding.ObjectOrdinal < 0 || binding.ObjectOrdinal >= group.Length)
+                throw new StorageCorruptionException("Resolved object ordinal is outside its group.");
+            if (group[binding.ObjectOrdinal].BlobElement is { } blobId)
+            {
+                if (groups.ContainsKey(blobId))
+                    throw new StorageCorruptionException("A package element cannot be both an object group and a BLOB.");
+                blobIdSet.Add(blobId);
+            }
+        }
+
+        var blobIds = blobIdSet.ToArray();
+        StorageLimits.Check("graph elements", groupIds.Length + (long)blobIds.Length, limits.MaxGraphElements);
+        var blobs = new Dictionary<ExtendedId, IndexedBlobMetadata>(blobIds.Length);
+        foreach (var batch in blobIds.Chunk(256))
+        {
+            var returned = await source.ReadBlobMetadataAsync(root.Scope, batch, ct);
+            if (returned.IsDefault || returned.Length != batch.Length)
+                throw new StorageCorruptionException("Package lookup is missing BLOB metadata.");
+            foreach (var meta in returned)
+            {
+                if (meta is null || meta.Scope != root.Scope || !blobs.TryAdd(meta.ElementId, meta))
+                    throw new StorageCorruptionException("Package lookup returned duplicate or invalid BLOB metadata.");
+            }
+        }
+
+        var handles = new Dictionary<ExtendedId, ContentHandle>(groupIds.Length + blobIds.Length);
+        var seenKeys = new Dictionary<string, ContentHandle>(StringComparer.Ordinal);
+        long totalGraphBytes = 0;
+        await LoadElementHandlesAsync(groupIds, DataElementType.ObjectGroupDataElementData);
+        await LoadElementHandlesAsync(blobIds, DataElementType.ObjectDataBLOBDataElementData);
+
+        return BuildFileChunkMap(root, fileBindings, groups, handles, blobs, limits.MaxDocumentBytes, ct);
+
+        async ValueTask LoadElementHandlesAsync(ExtendedId[] ids, DataElementType expectedType)
+        {
+            foreach (var batch in ids.Chunk(256))
+            {
+                ct.ThrowIfCancellationRequested();
+                var requested = batch.ToHashSet();
+                var descriptors = await source.ReadElementsAsync(root.Scope, batch, ct);
+                if (descriptors.IsDefault || descriptors.Length != batch.Length)
+                    throw new StorageCorruptionException("The package lookup did not return every requested element.");
+                foreach (var descriptor in descriptors)
+                {
+                    if (descriptor is null || descriptor.Type != (uint)expectedType || !requested.Remove(descriptor.Id))
+                        throw new StorageCorruptionException("The package lookup returned an unexpected element identity or type.");
+                    var handle = descriptor.Payload;
+                    if (handle?.Key is null || handle.Length < 0 || handle.Length > Array.MaxLength)
+                        throw new StorageCorruptionException("Invalid package element handle.");
+                    StorageLimits.Check("content read bytes", handle.Length, limits.MaxObjectBytes);
+                    if (seenKeys.TryGetValue(handle.Key, out var previous) && previous != handle)
+                        throw new StorageCorruptionException("Conflicting content handles share the same key.");
+                    seenKeys[handle.Key] = handle;
+                    totalGraphBytes = checked(totalGraphBytes + handle.Length);
+                    StorageLimits.Check("graph bytes", totalGraphBytes, limits.MaxGraphBytes);
+                    handles[descriptor.Id] = handle;
+                }
+            }
+        }
+    }
+
     /// <summary>
     /// Loads only object groups selected by the resolved file bindings and their BLOBs.
     /// The loader must verify each immutable physical payload against its recorded handle.
@@ -81,143 +305,6 @@ public static partial class IndexedDocumentGraph
         if (Capture(declared.ObjectGuid) != binding.Key.ObjectId || declared.PartitionId != binding.Key.ObjectPartitionId)
             throw new StorageCorruptionException("Resolved object binding disagrees with its immutable group.");
         return obj;
-    }
-
-    // Parse each group once and retain only the selected objects, including their BLOB references.
-    internal static async ValueTask<ResolvedFileGraph> LoadPackageFileAsync(DocumentPackageRoot root,
-        IEnumerable<IndexedObjectBinding> bindings, IIndexedSaveSource source, IContentStore content,
-        StorageLimits limits, CancellationToken ct)
-    {
-        ct.ThrowIfCancellationRequested();
-        var groups = FileBindings(root, bindings).ToLookup(binding => binding.GroupElement);
-        var reader = new PackageElementReader(root.Scope, source, content, limits);
-        var objects = new List<ObjectGroupObjectView>();
-        var blobs = new Dictionary<ExtendedId, List<int>>();
-        await reader.ReadAsync(groups.Select(group => group.Key), DataElementType.ObjectGroupDataElementData, (id, element) =>
-        {
-            var group = ObjectGroupDataElement.ParseOpaqueViews(element);
-            foreach (var binding in groups[id])
-            {
-                ct.ThrowIfCancellationRequested();
-                var obj = BoundObject(group, binding);
-                if (obj.Declaration.BlobReference is { } reference)
-                {
-                    var blob = Capture(reference);
-                    if (groups.Contains(blob))
-                        throw new StorageCorruptionException("A package element cannot be both an object group and a BLOB.");
-                    if (!blobs.TryGetValue(blob, out var positions)) blobs.Add(blob, positions = []);
-                    positions.Add(objects.Count);
-                }
-                objects.Add(obj);
-            }
-        }, ct);
-
-        await reader.ReadAsync(blobs.Keys, DataElementType.ObjectDataBLOBDataElementData, (id, element) =>
-        {
-            var bytes = IndexedGraphRecords.ReadBlobView(element);
-            foreach (var position in blobs[id])
-                objects[position] = objects[position] with { Content = bytes };
-        }, ct);
-        return ResolvedFileGraph.FromVerifiedObjects(objects, Restore(root.RootObject), ct);
-    }
-
-    private sealed class PackageElementReader(IndexedGraphScope scope, IIndexedSaveSource source, IContentStore content,
-        StorageLimits limits)
-    {
-        private readonly Dictionary<string, ContentHandle> handles = new(StringComparer.Ordinal);
-        private long bytes;
-        private int count;
-
-        internal async ValueTask ReadAsync(IEnumerable<ExtendedId> ids, DataElementType type,
-            Action<ExtendedId, DataElement> consume, CancellationToken ct)
-        {
-            foreach (var batch in ids.Chunk(64))
-            {
-                ct.ThrowIfCancellationRequested();
-                count += batch.Length;
-                StorageLimits.Check("graph elements", count, limits.MaxGraphElements);
-                var requested = batch.ToHashSet();
-                var descriptors = await source.ReadElementsAsync(scope, batch, ct);
-                ct.ThrowIfCancellationRequested();
-                if (descriptors.IsDefault || descriptors.Length != batch.Length)
-                    throw new StorageCorruptionException("The package lookup did not return every requested element.");
-                foreach (var descriptor in descriptors)
-                {
-                    if (descriptor is null || descriptor.Type != (uint)type || !requested.Remove(descriptor.Id))
-                        throw new StorageCorruptionException("The package lookup returned an unexpected element identity or type.");
-                    var handle = descriptor.Payload;
-                    if (handle?.Key is null || handle.Length < 0 || handle.Length > Array.MaxLength)
-                        throw new StorageCorruptionException("Invalid package element handle.");
-                    StorageLimits.Check("content read bytes", handle.Length, limits.MaxObjectBytes);
-                    if (handles.TryGetValue(handle.Key, out var previous) && previous != handle)
-                        throw new StorageCorruptionException("Conflicting content handles share the same key.");
-                    handles[handle.Key] = handle;
-                    bytes += handle.Length;
-                    StorageLimits.Check("graph bytes", bytes, limits.MaxGraphBytes);
-                }
-
-                // Keep each physical read within 1 MiB, except for indivisible larger objects.
-                for (int offset = 0; offset < descriptors.Length;)
-                {
-                    int end = offset;
-                    long remaining = 1024 * 1024;
-                    while (end < descriptors.Length && (end == offset || descriptors[end].Payload.Length <= remaining))
-                        remaining -= descriptors[end++].Payload.Length;
-                    var items = descriptors.AsSpan(offset, end - offset).ToArray();
-                    var payloads = await content.ReadManyVerifiedAsync(items.Select(item => item.Payload), limits.MaxObjectBytes, ct);
-                    foreach (var item in items)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        consume(item.Id, new DataElement(type, Restore(item.Id), new(item.Serial.Guid, item.Serial.Value))
-                            { Data = payloads[item.Payload.Key] });
-                    }
-                    offset = end;
-                }
-            }
-        }
-    }
-
-    // Hash the resolved chunks once. A whole-file upload already has a validated
-    // scratch file and only needs the reconstructed graph's length and digest.
-    internal static async ValueTask<(long Length, string Sha256)> WritePackageAsync(ResolvedFileGraph file, Stream? scratch,
-        long maxDocumentBytes, CancellationToken cancellationToken)
-    {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        using var destination = new HashingWriteStream(scratch ?? Stream.Null, hash);
-        var length = await file.MaterializeToAsync(destination, maxDocumentBytes, cancellationToken);
-        if (scratch is not null)
-        {
-            await scratch.FlushAsync(cancellationToken);
-            if (scratch.Length != length)
-                throw new StorageCorruptionException("Reconstructed package length disagrees with the scratch file.");
-            scratch.Position = 0;
-        }
-        cancellationToken.ThrowIfCancellationRequested();
-        return (length, Convert.ToHexStringLower(hash.GetHashAndReset()));
-    }
-
-    private sealed class HashingWriteStream(Stream destination, IncrementalHash hash) : Stream
-    {
-        public override bool CanRead => false;
-        public override bool CanSeek => false;
-        public override bool CanWrite => true;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override void Flush() => destination.Flush();
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count)
-        {
-            hash.AppendData(buffer, offset, count);
-            destination.Write(buffer, offset, count);
-        }
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            hash.AppendData(buffer.Span);
-            return destination.WriteAsync(buffer, cancellationToken);
-        }
     }
 
     private static void CheckIdentity(DataElement element, ExtendedId id, DataElementType type)

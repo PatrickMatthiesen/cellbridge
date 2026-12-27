@@ -18,9 +18,9 @@ public static class ImmutableIndexedReadScenario
         var transactions = new Transactions();
         var repository = observed([commands, transactions]);
         var expected = new SortedDictionary<Guid, NormalizedDocumentSnapshot>(resourceOrder);
-        // Configuration, ordered IDs and receipts are fixed. Each batch adds 19 commands
-        // for one document or 21 for several with separate coordination, editors and clock.
-        foreach (var (count, commandCount) in new[] { (1, 22), (32, 24), (33, 43) })
+        // Configuration, ordered IDs and receipts are fixed. Each batch adds 20 commands
+        // for one document or 22 for several with separate coordination, editors and clock.
+        foreach (var (count, commandCount) in new[] { (1, 23), (32, 25), (33, 45) })
         {
             while (expected.Count < count)
             {

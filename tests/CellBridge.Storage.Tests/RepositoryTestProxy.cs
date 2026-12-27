@@ -33,6 +33,10 @@ internal abstract class RepositoryTestProxy(IDocumentRepository inner) : IDocume
     public virtual ValueTask<ImmutableArray<IndexedObjectDefinition>> ReadGroupAsync(IndexedGraphScope scope, ExtendedId group, CancellationToken ct = default) => Inner.ReadGroupAsync(scope, group, ct);
     public virtual ValueTask<ImmutableArray<ExtendedId>> ReadVisibleElementIdsAsync(IndexedGraphScope scope,long publicationSequence,
         IReadOnlyCollection<ExtendedId> elementIds,CancellationToken cancellationToken=default) => Inner.ReadVisibleElementIdsAsync(scope,publicationSequence,elementIds,cancellationToken);
+    public virtual ValueTask<ValidatedZipIndex?> ReadPackageIndexAsync(Guid id, long lifecycleGeneration, string packageDigest,
+        CancellationToken ct = default) => Inner.ReadPackageIndexAsync(id, lifecycleGeneration, packageDigest, ct);
+    public virtual ValueTask<ImmutableArray<IndexedBlobMetadata>> ReadBlobMetadataAsync(IndexedGraphScope scope,
+        IReadOnlyCollection<ExtendedId> ids, CancellationToken ct = default) => Inner.ReadBlobMetadataAsync(scope, ids, ct);
     public virtual ValueTask<ImmutableArray<GraphElementState>> ReadElementsAsync(IndexedGraphScope scope, IReadOnlyCollection<ExtendedId> ids, CancellationToken ct = default) => Inner.ReadElementsAsync(scope, ids, ct);
     public virtual ValueTask<ImmutableArray<IndexedStorageMapping>> ReadMappingClaimsAsync(IndexedGraphScope scope, IReadOnlyCollection<SerialId> serials, CancellationToken ct = default) => Inner.ReadMappingClaimsAsync(scope, serials, ct);
     public virtual ValueTask<ImmutableArray<IndexedStorageMapping>> ReadMappingsAsync(IndexedGraphScope scope, long sequence, CancellationToken ct = default) => Inner.ReadMappingsAsync(scope, sequence, ct);

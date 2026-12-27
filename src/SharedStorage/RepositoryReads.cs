@@ -172,9 +172,7 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
         }, cancellationToken);
     public ValueTask<DocumentRevisionPage?> ReadRevisionsAsync(Guid id, int offset, int limit, ulong? beforeRevision = null, CancellationToken cancellationToken = default)
     {
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, 256);
+        DocumentRevisionPage.ValidatePage(offset, limit);
         return ReadAsync(async db =>
         {
             var head = await HeadAsync(db, id, cancellationToken);
@@ -323,6 +321,20 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
     public ValueTask<PartitionRead?> ReadPartitionAsync(Guid id, PartitionReadRequest request, CancellationToken cancellationToken = default) =>
         ReadAsync(async db => await HeadAsync(db, id, cancellationToken) is { } head && (!head.IsDeleted || request.RevisionNumber is not null)
             ? await PartitionAsync(db, head, request, cancellationToken) : null, cancellationToken);
+    public ValueTask<ValidatedZipIndex?> ReadPackageIndexAsync(Guid id, long lifecycleGeneration, string packageDigest, CancellationToken cancellationToken = default) =>
+        ReadWithoutTransactionAsync(db => PackageIndexAsync(db, id, lifecycleGeneration, packageDigest, cancellationToken), cancellationToken);
+    private async Task<ValidatedZipIndex?> PackageIndexAsync(TContext db, Guid id, long lifecycleGeneration, string packageDigest, CancellationToken ct)
+    {
+        var json = await db.Set<RepositoryPackageIndexRow>().AsNoTracking()
+            .Where(row => row.ResourceId == id && row.Lifecycle == lifecycleGeneration && row.PackageDigest == packageDigest)
+            .Select(row => row.Json).SingleOrDefaultAsync(ct);
+        if (json is null) return null;
+        var index = Decode<ValidatedZipIndex>(json);
+        index.Validate(limits.MaxDocumentBytes);
+        if (index.PackageDigest != packageDigest)
+            throw new StorageCorruptionException("Persisted package ZIP validation index disagrees with its key.");
+        return index;
+    }
     public ValueTask<SavePreparationRead?> PrepareSaveAsync(Guid id, SavePreparationRequest request, CancellationToken cancellationToken = default) =>
         ReadAsync(async db =>
         {
@@ -343,11 +355,15 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
             var graph = request.Graph is not null && receipt is null
                 ? await ReadSaveGraphAsync(db, Scope(head, selected.Kind), partition.Bindings, partition.Mappings, request.Graph, cancellationToken)
                 : null;
+            var currentZipIndex = request.PartitionKind == 0 && receipt is null
+                ? await PackageIndexAsync(db, head.ResourceId, head.LifecycleGeneration, head.Package.PackageDigest, cancellationToken)
+                : null;
             return new SavePreparationRead(control, partition, receipt)
                 {
                     ReplayPosition = new(position.CheckpointSequence, position.ReplayChanges, position.ReplayBytes),
                     Graph = graph,
                     PreparedMappingKeys = requestedMappings,
+                    CurrentZipIndex = currentZipIndex,
                 };
         }, cancellationToken);
     private async Task<ImmutableArray<IndexedObjectBinding>> BindingsAsync(TContext db, IndexedGraphScope scope, long sequence, CancellationToken ct,

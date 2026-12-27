@@ -3,7 +3,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Data.SqlClient;
-using System.Text;
 
 namespace CellBridge.Storage.SqlServer;
 
@@ -44,13 +43,11 @@ internal sealed partial class SqlServerDocumentDatabase : IDocumentDatabase<SqlS
             IF @result < 0 THROW 51000, 'CellBridge storage coordination timed out.', 1;
             """, ct);
 
-
-
     public static async Task CheckConfigurationAsync(SqlServerDocumentDbContext db, CancellationToken ct)
     {
         var versions = await db.SchemaVersions.AsNoTracking().Select(row => row.Version).ToListAsync(ct);
-        if (versions.Count != 1 || versions[0] != 6)
-            throw new StorageUnavailableException("Document schema version 6 is required. Run explicit storage initialization.");
+        if (versions.Count != 1 || versions[0] != 1)
+            throw new StorageUnavailableException("Document schema version 1 is required. Run explicit storage initialization.");
         await CheckDurabilityAsync(db, ct);
     }
 
@@ -82,12 +79,6 @@ internal sealed partial class SqlServerDocumentDatabase : IDocumentDatabase<SqlS
     public Task ConfigureAsync(SqlServerDocumentDbContext db, CancellationToken ct) => ConfigureTransactionAsync(db, ct);
     Task IDocumentDatabase<SqlServerDocumentDbContext>.CheckConfigurationAsync(SqlServerDocumentDbContext db, CancellationToken ct) => CheckConfigurationAsync(db, ct);
     bool IDocumentDatabase<SqlServerDocumentDbContext>.IsDatabaseException(Exception ex) => IsDatabaseException(ex);
-    private static byte[] PathHash(string key) => System.Security.Cryptography.SHA256.HashData(Encoding.BigEndianUnicode.GetBytes(key));
-    public void ValidateNamespaceFields(DocumentRow row, DocumentNamespaceState state)
-    {
-        if (row.RetiredPathCount != state.RetiredPathKeys.Length || !row.PathHash.AsSpan().SequenceEqual(PathHash(state.PathKey)))
-            throw new StorageCorruptionException("The current namespace index disagrees with its snapshot.");
-    }
     public Task ContentAsync(SqlServerDocumentDbContext db, string key, CancellationToken ct) => LockAsync(db, "CellBridge.Content." + key, ct);
     public async Task<bool> InsertObjectAsync(SqlServerDocumentDbContext db, ContentHandle handle, CancellationToken ct)
     {

@@ -62,6 +62,33 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             return result.ToImmutable();
         }, cancellationToken);
     }
+    public ValueTask<ImmutableArray<IndexedBlobMetadata>> ReadBlobMetadataAsync(IndexedGraphScope scope, IReadOnlyCollection<ExtendedId> ids,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (ids.Count == 0) return ValueTask.FromResult(ImmutableArray<IndexedBlobMetadata>.Empty);
+        return ReadWithoutTransactionAsync(async db =>
+        {
+            var result = ImmutableArray.CreateBuilder<IndexedBlobMetadata>();
+            foreach (var batch in ids.Distinct().Chunk(256))
+            {
+                var keys = batch.Select(ElementKey).ToArray();
+                var rows = await db.Set<RepositoryGraphRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId &&
+                    row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition &&
+                    row.Kind == "blob" && keys.Contains(row.OwnerKey) && row.RecordKey == "")
+                    .Select(row => new { row.OwnerKey, row.Json }).ToArrayAsync(cancellationToken);
+                foreach (var row in rows)
+                {
+                    var blob = Decode<IndexedBlobMetadata>(row.Json);
+                    if (blob.Scope != scope || ElementKey(blob.ElementId) != row.OwnerKey)
+                        throw new StorageCorruptionException("Indexed BLOB metadata disagrees with its key.");
+                    result.Add(blob);
+                }
+            }
+            return result.ToImmutable();
+        }, cancellationToken);
+    }
     public ValueTask<ImmutableArray<IndexedStorageMapping>> ReadMappingClaimsAsync(IndexedGraphScope scope, IReadOnlyCollection<SerialId> serials,
         CancellationToken cancellationToken = default)
     {

@@ -1,7 +1,9 @@
 using System.Collections.Immutable;
+using System.IO.Compression;
 using System.Text.Json;
 using System.Security.Cryptography;
 using CellBridge.AspNetCore;
+using CellBridge.Client;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
@@ -16,6 +18,87 @@ public static class NormalizedProviderScenarios
     private static readonly CellBridgeActor Owner = new(new("normalized:owner", "owner", "Owner"), CanCreate: true);
     private static readonly ImmutableDictionary<string, string> NoLocks = ImmutableDictionary<string, string>.Empty;
     private static void Require(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }
+    public static async Task DeltaPackageAsync(Func<StorageProvider> open)
+    {
+        const string image = "word/media/large.bin";
+        var data = new byte[2 * 1024 * 1024];
+        new Random(281).NextBytes(data);
+        var original = MakeDocx("Before");
+        var edited = MakeDocx(new string(new Random(25).GetItems("abcde0123456789".ToCharArray(), 10240)));
+        var provider = open();
+        var content = new ReadProbe(provider.Content);
+        var service = new CellBridgeDocumentService(new(provider.Documents, content, provider.Limits));
+        var created = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/Delta.docx", original, Owner));
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(original)), created.Package.ContentSha256);
+        await using var before = Assert.IsType<ChunkMapStream>(await service.Provider.Packages.OpenReadAsync(created.Package));
+        var prior = Assert.Single(before.ZipIndex!.Entries, e => e.FullName == image);
+        var media = before.ChunkMap.Slices.Where(s => s.StartOffset >= prior.LocalHeaderOffset &&
+            s.StartOffset < prior.LocalHeaderOffset + prior.LocalRecordLength).Select(s => s.ElementHandle).ToArray();
+        Assert.True(media.Length >= 2);
+
+        var transport = new InProcessCellBridgeTransport(new CellBridgeRequestProcessor(service), "https://host.test", Owner);
+        await using (var session = await CellBridgeDocumentSession.OpenAsync(transport, new Uri("https://host.test/shared/Delta.docx"),
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter, EnableRealTime = false }))
+        {
+            content.Opened.Clear();
+            var result = await session.TryCommitAsync(session.Revision, edited);
+            Assert.True(result.Succeeded, result.Status.ToString());
+            Assert.DoesNotContain(content.Opened, media.Contains);
+        }
+
+        // Recreate both stores. All entry boundaries must come from the persisted graph and index.
+        var reopened = open();
+        var probe = new ReadProbe(reopened.Content);
+        var reader = new StorageProvider(reopened.Documents, probe, reopened.Limits);
+        var current = (await reader.Documents.FindAsync(new DocumentIdentity.Resource(created.ResourceId)))!;
+        Assert.Null(current.Package.ContentSha256);
+        Assert.NotEqual(created.Package.PackageDigest, current.Package.PackageDigest);
+        await using var after = Assert.IsType<ChunkMapStream>(await reader.Packages.OpenReadAsync(current.Package));
+        var retained = Assert.Single(after.ZipIndex!.Entries, e => e.FullName == image);
+        Assert.NotEqual(prior.LocalHeaderOffset, retained.LocalHeaderOffset);
+        Assert.Equal(prior.LocalRecordSlices.AsEnumerable(), retained.LocalRecordSlices);
+        Assert.Empty(probe.Opened);
+        int start = (int)retained.LocalHeaderOffset + 65536;
+        after.Position = start;
+        byte[] part = new byte[4096];
+        await after.ReadExactlyAsync(part);
+        Assert.Equal(edited[start..(start + part.Length)], part);
+        Assert.Equal(media[0], Assert.Single(probe.Opened));
+        Assert.Equal(original, await ReadAsync(reader, created.Package));
+        Assert.Equal(edited, await ReadAsync(reader, current.Package));
+        var snapshot = await CheckSnapshotAsync(reader.Documents, created.ResourceId);
+        Assert.Equal(2, snapshot.PackageIndexes.Length);
+        Assert.Null(await reader.Documents.ReadPackageIndexAsync(created.ResourceId, current.LifecycleGeneration + 1,
+            current.Package.PackageDigest));
+
+        byte[] MakeDocx(string text)
+        {
+            using var buffer = new MemoryStream();
+            buffer.Write(MinimalDocx.Create(text));
+            using (var zip = new ZipArchive(buffer, ZipArchiveMode.Update, leaveOpen: true))
+            {
+                var entry = zip.CreateEntry(image, CompressionLevel.NoCompression);
+                entry.LastWriteTime = new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero);
+                using var output = entry.Open();
+                output.Write(data);
+            }
+            return buffer.ToArray();
+        }
+    }
+
+    private sealed class ReadProbe(IContentStore inner) : IContentStore
+    {
+        public System.Collections.Concurrent.ConcurrentQueue<ContentHandle> Opened { get; } = new();
+        public bool Durable => inner.Durable;
+        public bool Shared => inner.Shared;
+        public ValueTask<ContentHandle> WriteAsync(Stream stream, CancellationToken ct = default) => inner.WriteAsync(stream, ct);
+        public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken ct = default)
+        {
+            Opened.Enqueue(handle);
+            return inner.OpenReadAsync(handle, ct);
+        }
+    }
+
     public static async Task CatalogContinuationAsync(StorageProvider provider)
     {
         var service = new CellBridgeDocumentService(provider);

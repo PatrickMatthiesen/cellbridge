@@ -97,16 +97,18 @@ public static class PublicationContentReadScenario
         var plan = await IndexedDocumentPublicationBuilder.CreateAsync(Guid.NewGuid(), "/content-" + Guid.NewGuid().ToString("N") + ".docx",
             MinimalDocx.Create("publication bytes"), DocumentSecurity.Create(owner), content, new());
         var extra = ImmutableArray.CreateBuilder<GraphElementState>();
+        var metadata = ImmutableArray.CreateBuilder<IndexedBlobMetadata>();
         foreach (var length in blobSizes)
         {
             var bytes = new byte[length]; RandomNumberGenerator.Fill(bytes.AsSpan(0, Math.Min(16, bytes.Length)));
             var blob = StorageManifestBuilder.BuildObjectDataBlobDataElement(new(1, Guid.NewGuid()), new(Guid.NewGuid(), 1), bytes);
             var handle = await content.WriteAsync(new MemoryStream(blob.Data!, writable: false));
+            metadata.Add(IndexedDocumentGraph.ReadMetadata(plan.Head.Package.Root.Scope, blob).BlobMetadata!);
             extra.Add(new(IndexedDocumentGraph.Capture(blob.DataElementExtendedGuid), (uint)blob.DataElementType,
                 new(blob.SerialNumber.Guid, blob.SerialNumber.Value), handle) { MappingSerials = [] });
         }
         var original = plan.Partitions.Single(p => p.After.Kind == 0);
-        var file = original with { AddedElements = original.AddedElements.AddRange(extra), After = original.After with
+        var file = original with { Blobs = original.Blobs.AddRange(metadata), AddedElements = original.AddedElements.AddRange(extra), After = original.After with
             { ElementCount = original.After.ElementCount + extra.Count, ElementBytes = original.After.ElementBytes + extra.Sum(e => e.Payload.Length) } };
         return plan with
         {

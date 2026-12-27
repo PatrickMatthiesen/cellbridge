@@ -44,9 +44,11 @@ public sealed record NormalizedDocumentSnapshot(DocumentControlRead Current,
     ImmutableArray<string> PathClaims,
     ImmutableArray<NormalizedContentReference> ContentReferences)
 {
-    public const int CurrentFormat = 1;
+    public const int CurrentFormat = 2;
     [JsonRequired]
     public int FormatVersion { get; init; } = CurrentFormat;
+    public ImmutableArray<IndexedBlobMetadata> Blobs { get; init; } = [];
+    public ImmutableArray<ValidatedZipIndex> PackageIndexes { get; init; } = [];
 }
 
 /// <summary>Explicit offline recovery. Ordinary requests do not call these operations.</summary>
@@ -76,6 +78,10 @@ public static class NormalizedDocumentRecovery
         foreach (var obj in snapshot.Objects) total = checked(total + Bytes(obj));
         foreach (var cell in snapshot.Cells) total = checked(total + Bytes(cell));
         foreach (var manifest in snapshot.StorageManifests) total = checked(total + Bytes(manifest));
+        if (!snapshot.Blobs.IsDefault)
+            foreach (var blob in snapshot.Blobs) total = checked(total + Bytes(blob));
+        if (!snapshot.PackageIndexes.IsDefault)
+            foreach (var index in snapshot.PackageIndexes) total = checked(total + Bytes(index));
         foreach (var binding in snapshot.CurrentBindings) total = checked(total + Bytes(binding));
         foreach (var delta in snapshot.BindingDeltas)
             foreach (var change in delta.Changes) total = checked(total + Bytes(change));
@@ -108,7 +114,8 @@ public static class NormalizedDocumentRecovery
             snapshot.GraphRevisions.IsDefault || snapshot.Objects.IsDefault || snapshot.Cells.IsDefault || snapshot.StorageManifests.IsDefault ||
             snapshot.MappingIntervals.IsDefault || snapshot.MappingRoots.IsDefault || snapshot.MappingClaims.IsDefault || snapshot.CurrentBindings.IsDefault ||
             snapshot.BindingDeltas.IsDefault || snapshot.Checkpoints.IsDefault || snapshot.ApplicationRevisions.IsDefaultOrEmpty || snapshot.Receipts.IsDefault ||
-            snapshot.Deliveries.IsDefault || snapshot.PathClaims.IsDefault || snapshot.ContentReferences.IsDefault)
+            snapshot.Deliveries.IsDefault || snapshot.PathClaims.IsDefault || snapshot.ContentReferences.IsDefault ||
+            snapshot.Blobs.IsDefault || snapshot.PackageIndexes.IsDefault)
             throw new StorageCorruptionException("Unsupported or incomplete normalized document snapshot.");
         Unique(snapshot.Partitions, partition => partition.Head.Kind);
         Unique(snapshot.Current.Editors, editor => editor.ClientId);
@@ -164,11 +171,21 @@ public static class NormalizedDocumentRecovery
         Unique(snapshot.Objects, obj => (obj.Scope, obj.GroupElement, obj.Ordinal));
         Unique(snapshot.Cells, cell => (cell.Scope, cell.ElementId));
         Unique(snapshot.StorageManifests, manifest => (manifest.Scope, manifest.ElementId));
+        Unique(snapshot.Blobs, blob => (blob.Scope, blob.ElementId));
         foreach (var scope in snapshot.GraphRevisions.Select(value => value.Scope).Concat(snapshot.Objects.Select(value => value.Scope))
-            .Concat(snapshot.Cells.Select(value => value.Scope)).Concat(snapshot.StorageManifests.Select(value => value.Scope))) Scope(scope);
+            .Concat(snapshot.Cells.Select(value => value.Scope)).Concat(snapshot.StorageManifests.Select(value => value.Scope))
+            .Concat(snapshot.Blobs.Select(value => value.Scope))) Scope(scope);
         foreach (var record in snapshot.GraphRevisions.Select(value => (value.Scope, value.ElementId)).Concat(snapshot.Cells.Select(value => (value.Scope, value.ElementId)))
-            .Concat(snapshot.StorageManifests.Select(value => (value.Scope, value.ElementId))).Concat(snapshot.Objects.Select(value => (value.Scope, value.GroupElement))))
+            .Concat(snapshot.StorageManifests.Select(value => (value.Scope, value.ElementId))).Concat(snapshot.Objects.Select(value => (value.Scope, value.GroupElement)))
+            .Concat(snapshot.Blobs.Select(value => (value.Scope, value.ElementId))))
             if (!elements.ContainsKey((record.Scope.TargetPartition, record.Item2))) throw new StorageCorruptionException("Indexed graph metadata has no immutable payload.");
+        Unique(snapshot.PackageIndexes, index => index.PackageDigest);
+        var packageIndexes = new Dictionary<string, (long Length, string Checksum)>(StringComparer.Ordinal);
+        foreach (var index in snapshot.PackageIndexes)
+        {
+            index.Validate(limits.MaxDocumentBytes);
+            packageIndexes.Add(index.PackageDigest, (index.PackageLength, index.ComputeDigest()));
+        }
         Unique(snapshot.MappingRoots, root => (root.Scope, root.Id));
         var mappingRoots = snapshot.MappingRoots.ToDictionary(root => (root.Scope, root.Id));
         var mappingHistory = snapshot.MappingIntervals.GroupBy(value => (value.Mapping.Scope, value.Mapping.Key))
@@ -258,9 +275,14 @@ public static class NormalizedDocumentRecovery
             Scope(package.Root.Scope);
             if (package.ResourceId != head.ResourceId || package.LifecycleGeneration != head.LifecycleGeneration || package.Root.Scope.TargetPartition != 0 ||
                 package.RevisionNumber == 0 || package.ReconstructionVersion != DocumentPackage.CurrentReconstructionVersion || package.Length < 0 ||
-                package.Sha256.Length != 64 || package.Sha256.Any(value => value is not (>= '0' and <= '9' or >= 'a' and <= 'f')) ||
+                !DocumentPackage.IsValidSha256(package.PackageDigest) ||
+                (package.ContentSha256 is not null && !DocumentPackage.IsValidSha256(package.ContentSha256)) ||
                 !mappingRoots.TryGetValue((package.Root.Scope, package.Root.StorageIndex), out var logicalRoot))
                 throw new StorageCorruptionException("A package has no corresponding immutable mapping root.");
+            if (packageIndexes.TryGetValue(package.PackageDigest, out var index)
+                ? index.Length != package.Length || index.Checksum != package.ZipIndexSha256
+                : package.ZipIndexSha256 is not null)
+                throw new StorageCorruptionException("Recovered ZIP validation index disagrees with its revision.");
             var scope = package.Root.Scope;
             var cellMapping = SelectedMapping(scope, new(IndexedMappingKind.Cell, Cell: package.Root.Cell), logicalRoot.Sequence);
             var revisionMapping = SelectedMapping(scope, new(IndexedMappingKind.Revision, Revision: package.Root.Revision), logicalRoot.Sequence);

@@ -87,7 +87,17 @@ public sealed record DocumentRevisionRecord(Guid ResourceId, long LifecycleGener
     DocumentPackage Package, ImmutableArray<PartitionHead> Partitions);
 public sealed record DocumentRevisionSelection(DocumentHead Current, DocumentRevisionRecord? Revision);
 public sealed record DocumentRevisionPage(DocumentHead Current,
-    ImmutableArray<DocumentRevisionRecord> Revisions, int? NextOffset);
+    ImmutableArray<DocumentRevisionRecord> Revisions, int? NextOffset)
+{
+    public const int MaxPageSize = 256;
+
+    public static void ValidatePage(int offset, int limit)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, MaxPageSize);
+    }
+}
 
 public sealed record PartitionReadRequest(int PartitionKind)
 {
@@ -121,7 +131,10 @@ public sealed record SaveGraphReadRequest(ImmutableArray<ExtendedId> SubmittedEl
     ImmutableArray<SerialId> MappingSerials);
 public sealed record SaveGraphRead(ImmutableArray<GraphElementState> SubmittedElements,
     ImmutableArray<IndexedStorageMapping> MappingClaims, ImmutableArray<GraphElementState> CurrentElements,
-    ImmutableArray<IndexedObjectDefinition> CurrentObjects);
+    ImmutableArray<IndexedObjectDefinition> CurrentObjects)
+{
+    public ImmutableArray<IndexedBlobMetadata> CurrentBlobs { get; init; } = [];
+}
 
 public sealed record SavePreparationRead(DocumentControlRead Control, PartitionRead Partition,
     DocumentOperationReceipt? Receipt)
@@ -130,6 +143,8 @@ public sealed record SavePreparationRead(DocumentControlRead Control, PartitionR
     public SaveGraphRead? Graph { get; init; }
     /// <summary>Keys checked at the selected partition root; keys absent from Mappings are known absent.</summary>
     public ImmutableArray<IndexedMappingKey> PreparedMappingKeys { get; init; } = [];
+    /// <summary>Required for file delta preparation when the current package binds a ZIP validation index.</summary>
+    public ValidatedZipIndex? CurrentZipIndex { get; init; }
 }
 
 /// <summary>The expected value is null when a mapping must not exist.</summary>
@@ -159,6 +174,7 @@ public sealed record PreparedDocumentPublication(Guid ResourceId, DocumentActorA
     public DocumentCounterChange CounterChange { get; init; } = new();
     public Guid? DeliveryOperationId { get; init; }
     public string? HostLockToken { get; init; }
+    public ValidatedZipIndex? ZipIndex { get; init; }
     internal bool SignalBrowserSave { get; init; }
 }
 public sealed record DocumentCounterChange
@@ -180,6 +196,7 @@ public sealed record PreparedPartitionPublication(PartitionHead Before, Partitio
     public ImmutableArray<IndexedMappingChange> MappingChanges { get; init; } = [];
     public ImmutableArray<IndexedCellManifest> Cells { get; init; } = [];
     public ImmutableArray<IndexedStorageManifest> StorageManifests { get; init; } = [];
+    public ImmutableArray<IndexedBlobMetadata> Blobs { get; init; } = [];
 }
 
 public enum PublicationStatus { Accepted, Replay, Reprepare, ProtocolError }
@@ -192,7 +209,10 @@ public sealed record PublicationResult(PublicationStatus Status, DocumentHead Cu
 
 public sealed record PreparedDocumentCreate(DocumentHead Head, CoordinationState Coordination,
     ImmutableArray<EditorState> Editors, ImmutableArray<PreparedPartitionPublication> Partitions,
-    DocumentRevisionRecord InitialRevision);
+    DocumentRevisionRecord InitialRevision)
+{
+    public ValidatedZipIndex? ZipIndex { get; init; }
+}
 public sealed record CreateResult(bool Created, DocumentHead? Current);
 
 /// <summary>Providers dispatch concrete commands through bounded core logic under the document guard.</summary>
@@ -275,6 +295,7 @@ public interface IDocumentRepository : IIndexedSaveSource, IIndexedRepositoryRec
     ValueTask<DocumentRevisionSelection?> ReadRevisionAsync(Guid id, ulong number, CancellationToken cancellationToken = default);
     ValueTask<SaveReceiptRead?> ReadReceiptAsync(Guid id, SaveOperationIdentity operation, CancellationToken cancellationToken = default);
     ValueTask<PartitionRead?> ReadPartitionAsync(Guid id, PartitionReadRequest request, CancellationToken cancellationToken = default);
+    ValueTask<ValidatedZipIndex?> ReadPackageIndexAsync(Guid id, long lifecycleGeneration, string packageDigest, CancellationToken cancellationToken = default);
     ValueTask<SavePreparationRead?> PrepareSaveAsync(Guid id, SavePreparationRequest request, CancellationToken cancellationToken = default);
     /// <summary>Reserves document capacity for at most 64 handles before physical staging. False means current write authority changed.
     /// Reservations charge unique handles and their ownership metadata, survive failed writes, and do not advance document versions.</summary>

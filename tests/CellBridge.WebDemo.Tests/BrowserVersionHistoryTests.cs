@@ -154,9 +154,10 @@ public sealed class BrowserVersionHistoryTests
     {
         await using var fixture = await BrowserEditorFixture.StartAsync();
         using var owner = await fixture.SignInAsync(Owner);
-        var created = Assert.IsType<DocumentHead>(await fixture.Service.CreateAsync("/shared/History.docx",
+        var created = Assert.IsType<DocumentHead>(await fixture.Service.CreateAsync("/shared/History.xlsx",
             OfficeDocumentTemplates.CreateExcelWorkbook(), OwnerActor));
         var id = created.ResourceId;
+        await fixture.Service.RenameDocumentAsync(id, "History.docx", OwnerActor);
         var original = await owner.GetFromJsonAsync<JsonElement>($"/api/word/{id:D}/versions");
         var locks = new SharedDocumentLocks(fixture.Service);
         const string token = "replace-history-package";

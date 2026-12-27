@@ -155,8 +155,8 @@ public sealed class PostgreSqlChunkArrayWriteTests
     {
         await using var command = source.CreateCommand("""
             SELECT ROW((SELECT count(*) FROM cellbridge_objects),
-                (SELECT count(*) FROM cellbridge_chunks), (SELECT count(*) FROM cellbridge_states),
-                (SELECT count(*) FROM cellbridge_read_heads), (SELECT count(*) FROM cellbridge_revision_summaries),
+                (SELECT count(*) FROM cellbridge_chunks), (SELECT count(*) FROM cellbridge_repository_package_indexes),
+                (SELECT count(*) FROM cellbridge_repository_heads), (SELECT count(*) FROM cellbridge_repository_revisions),
                 (SELECT COALESCE(sum(length),0) FROM cellbridge_objects))::text
             """);
         return (string)(await command.ExecuteScalarAsync())!;

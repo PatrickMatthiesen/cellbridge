@@ -25,8 +25,8 @@ public sealed class DocumentStateJsonTests
         {
             var provider = new StorageProvider(new PostgreSqlStateStore(source), new PostgreSqlContentStore(source));
             await CheckWholeFileHistoryAsync(provider);
-            await using var command = source.CreateCommand("SELECT count(*) FROM cellbridge_states");
-            Assert.Equal(0L, await command.ExecuteScalarAsync());
+            await using var command = source.CreateCommand("SELECT count(*) FROM cellbridge_repository_package_indexes");
+            Assert.Equal(101L, await command.ExecuteScalarAsync());
         });
 
     private static async Task CheckWholeFileHistoryAsync(StorageProvider provider)

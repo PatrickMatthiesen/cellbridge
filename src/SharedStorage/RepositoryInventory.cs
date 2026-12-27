@@ -31,6 +31,7 @@ internal static class RepositoryInventory
         await ValidateOwnersAsync<RepositoryMappingIntervalRow>(db, ct);
         await ValidateOwnersAsync<RepositoryMappingClaimRow>(db, ct);
         await ValidateOwnersAsync<RepositoryMappingRootRow>(db, ct);
+        await ValidateOwnersAsync<RepositoryPackageIndexRow>(db, ct);
     }
     private static async Task<long> JsonBytesAsync<T>(DbContext db, CancellationToken ct) where T : class =>
         await db.Set<T>().SumAsync(row => (long?)DocumentSql.ByteLength(EF.Property<string>(row, "Json")), ct) ?? 0;
@@ -53,6 +54,7 @@ internal static class RepositoryInventory
         bytes = checked(bytes + await JsonBytesAsync<RepositoryMappingIntervalRow>(db, ct));
         bytes = checked(bytes + await JsonBytesAsync<RepositoryMappingClaimRow>(db, ct));
         bytes = checked(bytes + await JsonBytesAsync<RepositoryMappingRootRow>(db, ct));
+        bytes = checked(bytes + await JsonBytesAsync<RepositoryPackageIndexRow>(db, ct));
         bytes = checked(bytes + (await db.Set<RepositoryReferenceRow>().SumAsync(row => (long?)row.AdmissionBytes, ct) ?? 0));
         return bytes;
     }

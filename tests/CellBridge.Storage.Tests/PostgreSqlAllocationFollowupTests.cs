@@ -42,7 +42,7 @@ public sealed class PostgreSqlAllocationFollowupTests
                 Assert.True((await locks.ApplyAsync(head.ResourceId, operation, "host", TestActor.Value)).Success);
             Assert.Equal(head.Path, (await store.FindAsync(new DocumentIdentity.Resource(head.ResourceId)))!.Path);
             Assert.Single((await store.ReadRevisionsAsync(head.ResourceId, 0, 10))!.Revisions);
-            await using var rows = source.CreateCommand("SELECT (SELECT count(*) FROM cellbridge_states)=0 AND (SELECT count(*) FROM cellbridge_repository_heads)=1");
+            await using var rows = source.CreateCommand("SELECT (SELECT count(*) FROM cellbridge_repository_package_indexes)=1 AND (SELECT count(*) FROM cellbridge_repository_heads)=1");
             Assert.Equal(true, await rows.ExecuteScalarAsync());
         });
 

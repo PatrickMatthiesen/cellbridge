@@ -465,16 +465,13 @@ public sealed class FilePartitionSaveTests
 
         public async Task<ClientDocument> CreateRecordedAsync(string path, PartitionGraphSnapshot graph, ulong knowledge)
         {
-            var legacy = new DocumentStore().Put(pathPrefix + path, graph.Materialize());
-            legacy.Security = DocumentSecurity.Create(TestActor.Value.Identity);
-            legacy.CommitFileRevision(graph, graph.Materialize(), knowledge);
-            var state = RevisionHistory.Initialize((await legacy.CaptureAsync(Provider.Content)) with { Revisions = [] });
-            var bundle = await LegacyDocumentProjection.PrepareAsync(state, Provider.Content, Provider.Limits);
-            var revision = Assert.Single(bundle.Revisions);
-            var prepared = bundle.Current with { Partitions = revision.Partitions.Add(bundle.Current.Partitions.Single(partition => partition.After.Kind == 2)), InitialRevision = revision.Revision,
-                Head = bundle.Current.Head with { Package = revision.Revision.Package } };
+            var bytes = graph.Materialize();
+            var document = new StoredDocument(pathPrefix + path);
+            document.CommitFileRevision(graph, bytes, knowledge);
+            var prepared = await IndexedDocumentPublicationBuilder.CreateFromGraphAsync(Guid.NewGuid(), 1, document, bytes,
+                graph, knowledge, DocumentSecurity.Create(TestActor.Value.Identity), Provider.Content, Provider.Limits);
             Assert.True((await Provider.Documents.CreateAsync(prepared)).Created);
-            return await ReadAsync(state.ResourceId);
+            return await ReadAsync(prepared.Head.ResourceId);
         }
 
         public async Task<ClientDocument> ReadAsync(Guid id)

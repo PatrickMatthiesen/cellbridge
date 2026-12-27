@@ -11,7 +11,7 @@ namespace CellBridge.Storage.Tests;
 public sealed class FileGroupPrefetchTests
 {
     [Fact]
-    public async Task IncrementalSaveBatchesOnlyStoredGroupsSelectedByTheFileBindings()
+    public async Task IncrementalSaveDoesNotFetchUnchangedFileGroups()
     {
         var fixture = await CreateSecondSaveAsync();
         var (provider, service, content, workload, head, request, expectedKeys) = fixture;
@@ -21,24 +21,29 @@ public sealed class FileGroupPrefetchTests
             new Dictionary<string, string>(), TestActor.Value);
 
         Assert.False(Assert.Single(saved.Response.SubResponses).Status);
-        Assert.Contains(content.Batches, batch => expectedKeys.SetEquals(batch));
-        Assert.NotEmpty(content.SingleReadKeys);
-        Assert.All(content.SingleReadKeys, key => Assert.DoesNotContain(key, expectedKeys));
+        Assert.Empty(content.BatchKeys.Concat(content.SingleReadKeys).Intersect(expectedKeys));
+        Assert.Null(saved.State.Package.ContentSha256);
+        Assert.NotNull(saved.State.Package.ZipIndexSha256);
         Assert.Equal(workload.CreateContent(2), await StorageTestDocuments.PackageAsync(provider, saved.State.Package));
     }
 
     [Fact]
-    public async Task IncrementalSaveBatchStillVerifiesSelectedGroupPayloads()
+    public async Task ReadingAReusedLeafStillVerifiesTheStoredPayload()
     {
-        var (_, service, content, _, head, request, expectedKeys) = await CreateSecondSaveAsync();
+        var (provider, service, content, _, head, request, expectedKeys) = await CreateSecondSaveAsync();
         content.Reset();
         var corruptKey = expectedKeys.First();
         content.CorruptKey = corruptKey;
 
-        await Assert.ThrowsAsync<StorageCorruptionException>(() => service.ExecuteAsync(head.ResourceId,
-            DocumentPartitionKind.FileContents, request, new Dictionary<string, string>(), TestActor.Value).AsTask());
-
-        Assert.Contains(content.Batches, batch => batch.Contains(corruptKey, StringComparer.Ordinal));
+        var saved = await service.ExecuteAsync(head.ResourceId, DocumentPartitionKind.FileContents, request,
+            new Dictionary<string, string>(), TestActor.Value);
+        Assert.False(Assert.Single(saved.Response.SubResponses).Status);
+        Assert.DoesNotContain(corruptKey, content.BatchKeys.Concat(content.SingleReadKeys));
+        await using var package = await provider.Packages.OpenReadAsync(saved.State.Package);
+        var reused = Assert.IsType<ChunkMapStream>(package).ChunkMap.Slices.First(s => s.ElementHandle.Key == corruptKey);
+        package.Position = reused.StartOffset;
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => package.ReadAsync(new byte[1]).AsTask());
+        Assert.Contains(corruptKey, content.BatchKeys.Concat(content.SingleReadKeys));
     }
 
     [Fact]
@@ -194,6 +199,10 @@ public sealed class FileGroupPrefetchTests
             return inner.ReadGroupAsync(scope, group, cancellationToken);
         }
 
+        public ValueTask<ImmutableArray<IndexedBlobMetadata>> ReadBlobMetadataAsync(IndexedGraphScope scope,
+            IReadOnlyCollection<ExtendedId> ids, CancellationToken cancellationToken = default) =>
+            inner.ReadBlobMetadataAsync(scope, ids, cancellationToken);
+
         public ValueTask<ImmutableArray<GraphElementState>> ReadElementsAsync(IndexedGraphScope scope,
             IReadOnlyCollection<ExtendedId> ids, CancellationToken cancellationToken = default)
         {
@@ -242,6 +251,7 @@ public sealed class FileGroupPrefetchTests
         public async ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default)
         {
             SingleReadKeys.Add(handle.Key);
+            if (handle.Key == CorruptKey) return new MemoryStream([]);
             return await inner.OpenReadAsync(handle, cancellationToken);
         }
 

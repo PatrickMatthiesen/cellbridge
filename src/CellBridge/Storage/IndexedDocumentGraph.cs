@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Text.Json.Serialization;
 
 namespace CellBridge.Storage.Abstractions;
 
@@ -27,6 +28,31 @@ public sealed record IndexedObjectDefinition(IndexedGraphScope Scope, ExtendedId
 {
     /// <summary>Digest of declaration, ordered references and raw content; excludes the owning group identity.</summary>
     public required string DefinitionDigest { get; init; }
+    /// <summary>FSSHTTPD intermediate or leaf node RepresentedDataSize when parsed from partition-1 inline content.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ulong? NodeRepresentedDataSize { get; init; }
+    /// <summary>True when partition-1 inline content begins with an FSSHTTPD node header that fails parsing.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool NodeMalformed { get; init; }
+    /// <summary>Byte offset of raw inline object content within the owning ObjectGroup element payload.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? InlineContentOffset { get; init; }
+    /// <summary>Byte length of raw inline object content within the owning ObjectGroup element payload.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? InlineContentLength { get; init; }
+    /// <summary>Lowercase hex SHA-256 of raw inline object content.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? InlineContentSha256 { get; init; }
+}
+
+/// <summary>Indexed content slice and digest for an ObjectDataBLOBDataElementData element.</summary>
+public sealed record IndexedBlobMetadata(IndexedGraphScope Scope, ExtendedId ElementId,
+    int DataOffset, int DataLength, string DataSha256)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ulong? NodeRepresentedDataSize { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool NodeMalformed { get; init; }
 }
 public sealed record IndexedBindingKey(IndexedGraphScope Scope, IndexedCellId Cell,
     ExtendedId ObjectId, ulong ObjectPartitionId);
@@ -74,6 +100,9 @@ public interface IIndexedSaveSource : IIndexedGraphSource
 {
     ValueTask<ImmutableArray<GraphElementState>> ReadElementsAsync(IndexedGraphScope scope,
         IReadOnlyCollection<ExtendedId> ids, CancellationToken cancellationToken = default);
+    /// <summary>Indexed BLOB payload slices and digests for ObjectDataBLOBDataElementData elements.</summary>
+    ValueTask<ImmutableArray<IndexedBlobMetadata>> ReadBlobMetadataAsync(IndexedGraphScope scope,
+        IReadOnlyCollection<ExtendedId> ids, CancellationToken cancellationToken = default);
     /// <summary>Visibility of requested immutable identities at the exact prepared partition publication.</summary>
     ValueTask<ImmutableArray<ExtendedId>> ReadVisibleElementIdsAsync(IndexedGraphScope scope, long publicationSequence,
         IReadOnlyCollection<ExtendedId> elementIds, CancellationToken cancellationToken = default);
@@ -95,4 +124,5 @@ public sealed record IndexedElementMetadata
     public IndexedCellManifest? CellManifest { get; init; }
     public IndexedRevisionManifest? Revision { get; init; }
     public ImmutableArray<IndexedObjectDefinition> Objects { get; init; } = [];
+    public IndexedBlobMetadata? BlobMetadata { get; init; }
 }

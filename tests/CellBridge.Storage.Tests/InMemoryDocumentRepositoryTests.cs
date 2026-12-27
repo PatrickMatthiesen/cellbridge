@@ -393,9 +393,9 @@ public sealed partial class InMemoryDocumentRepositoryTests
             StorageManifests = metadata.Where(m => m.StorageManifest is not null).Select(m => m.StorageManifest!).ToImmutableArray(),
             MappingChanges = metadata.SelectMany(m => m.Mappings).Select(m => new IndexedMappingChange(m.Key, new(m.Target, m.Serial))).ToImmutableArray(),
         };
-        var package = new DocumentPackage(scope.ResourceId, lifecycle, 1, 1,
+        var package = new DocumentPackage(scope.ResourceId, lifecycle, 1, DocumentPackage.CurrentReconstructionVersion,
             new(scope, id, IndexedDocumentGraph.Capture(fixture.Cell), Capture(fixture.Revision), Capture(fixture.RootObject)),
-            fixture.Bytes.Length, Convert.ToHexStringLower(SHA256.HashData(fixture.Bytes)));
+            fixture.Bytes.Length, ChunkTreeDigest.ComputeSingleChunk(fixture.Bytes));
         var now = DateTime.UtcNow;
         var head = new DocumentHead(scope.ResourceId, path, StorageIds.PathKey(path), now, now, 1, 0, lifecycle, false,
             package, DocumentSecurity.Create(Actor), 1, new());

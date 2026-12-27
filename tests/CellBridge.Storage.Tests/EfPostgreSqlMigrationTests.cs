@@ -26,18 +26,7 @@ public sealed class EfPostgreSqlMigrationTests
                 postgres => postgres.MigrationsHistoryTable("__CellBridgeDocumentMigrationsHistory"))
             .Options);
         Assert.False(context.Database.HasPendingModelChanges());
-        Assert.Equal("20261022000100_BaselineSchema6",
-            context.GetService<IMigrationsAssembly>().FindMigrationId("BaselineSchema6"));
-        Assert.Equal("20261028000100_UsageAllowances",
-            context.GetService<IMigrationsAssembly>().FindMigrationId("UsageAllowances"));
-        Assert.Equal("20261028000300_NormalizedDocumentRepository",
-            context.GetService<IMigrationsAssembly>().FindMigrationId("NormalizedDocumentRepository"));
-        Assert.Equal("20261028000200_RemoveSharedQuotas",
-            context.GetService<IMigrationsAssembly>().FindMigrationId("RemoveSharedQuotas"));
-        Assert.Equal("20261029000100_DocumentContentStaging",
-            context.GetService<IMigrationsAssembly>().FindMigrationId("DocumentContentStaging"));
-        Assert.Equal("20261227000100_DocumentCatalogIndex",
-            context.GetService<IMigrationsAssembly>().FindMigrationId("DocumentCatalogIndex"));
+        Assert.Equal("20261227120000_InitialNormalizedDocumentStorage", Assert.Single(context.Database.GetMigrations()));
     }
 
     [Fact]
@@ -63,7 +52,7 @@ public sealed class EfPostgreSqlMigrationTests
             await future.ExecuteNonQueryAsync();
         await Assert.ThrowsAsync<StorageUnavailableException>(() => migrator.MigrateAsync());
         await using var count = source.CreateCommand("SELECT count(*) FROM \"__CellBridgeDocumentMigrationsHistory\"");
-        Assert.Equal(7L, await count.ExecuteScalarAsync());
+        Assert.Equal(2L, await count.ExecuteScalarAsync());
     });
 
     [PostgreSqlFact]
@@ -72,13 +61,13 @@ public sealed class EfPostgreSqlMigrationTests
         var store = new PostgreSqlStateStore(source);
         _ = new StorageProvider(store, new PostgreSqlContentStore(source));
         await Assert.ThrowsAsync<StorageUnavailableException>(() => ((IDocumentRepository)store).CheckHealthAsync().AsTask());
-        await using (var absent = source.CreateCommand("SELECT to_regclass('cellbridge_documents') IS NULL"))
+        await using (var absent = source.CreateCommand("SELECT to_regclass('cellbridge_repository_heads') IS NULL"))
             Assert.Equal(true, await absent.ExecuteScalarAsync());
 
         await store.InitializeAsync();
         await ((IDocumentRepository)store).CheckHealthAsync();
         await using (var history = source.CreateCommand("SELECT count(*) FROM \"__CellBridgeDocumentMigrationsHistory\""))
-            Assert.Equal(6L, await history.ExecuteScalarAsync());
+            Assert.Equal(1L, await history.ExecuteScalarAsync());
         var service = new CellBridgeDocumentService(new(store, new PostgreSqlContentStore(source)));
         var created = (await service.CreateAsync("/empty-ef.docx", MinimalDocx.Create("EF"), TestActor.Value))!;
         await store.InitializeAsync();
@@ -289,177 +278,6 @@ public sealed class EfPostgreSqlMigrationTests
                 Assert.Same(leasedContext, Assert.Single(interceptor.Contexts.Distinct()));
             }
         });
-
-    [PostgreSqlFact]
-    public Task SqlSchema6UpgradePreservesSnapshotsGraphsRepliesHistoryAndContent() => WithEmptyDatabase(async source =>
-    {
-        // The schema fixture is byte-for-byte from SQL baseline 9827c292. Seed it
-        // with independent in-memory protocol execution and SQL, without using EF.
-        await using (var stream = typeof(EfPostgreSqlMigrationTests).Assembly.GetManifestResourceStream(
-            "CellBridge.Storage.Tests.Fixtures.PostgreSqlSchema6.sql")!)
-        using (var reader = new StreamReader(stream))
-        await using (var schema = source.CreateCommand(await reader.ReadToEndAsync()))
-            await schema.ExecuteNonQueryAsync();
-        await using (var recovery = source.CreateCommand("""
-            CREATE TABLE cellbridge_recovery_schema(version integer PRIMARY KEY);
-            INSERT INTO cellbridge_recovery_schema VALUES(1);
-            CREATE TABLE cellbridge_recovery_receipts(operation_id uuid PRIMARY KEY,receipt_json text NOT NULL);
-            CREATE TABLE consumer_business_data(id integer PRIMARY KEY, value text NOT NULL);
-            INSERT INTO consumer_business_data VALUES(1,'keep consumer tables');
-            """))
-            await recovery.ExecuteNonQueryAsync();
-
-        var memoryContent = new InMemoryContentStore();
-        var original = await LegacyStorageFixture.CreateAsync(memoryContent, "/sql-upgrade.docx", MinimalDocx.Create("original"));
-        var savedBytes = MinimalDocx.Create("SQL accepted save");
-        var accepted = await LegacyStorageFixture.SaveAsync(original, memoryContent, savedBytes);
-        var request = accepted.Request;
-        var saved = accepted.State;
-        var retired = await LegacyStorageFixture.CreateAsync(memoryContent, "/retired-sql.docx", MinimalDocx.Create("retired"));
-        retired = retired with { IsDeleted = true, DeletedFromStateVersion = retired.StateVersion, StateVersion = retired.StateVersion + 1 };
-        DocumentState[] snapshots = [original, saved, retired];
-        var recoveryReceipt = new RecoveryReceipt(Guid.NewGuid(), new string('a', 64), 2, snapshots.Length);
-
-        foreach (var handle in ContentStoreReader.UniqueHandles(snapshots.SelectMany(StorageReferences.Handles)))
-        {
-            await using (var metadata = source.CreateCommand("INSERT INTO cellbridge_objects VALUES($1,$2,$3)"))
-            {
-                metadata.Parameters.AddWithValue(handle.Key);
-                metadata.Parameters.AddWithValue(handle.Length);
-                metadata.Parameters.AddWithValue(handle.Sha256);
-                await metadata.ExecuteNonQueryAsync();
-            }
-            var bytes = await memoryContent.ReadVerifiedAsync(handle);
-            for (var offset = 0; offset < bytes.Length; offset += 65536)
-            {
-                await using var chunk = source.CreateCommand("INSERT INTO cellbridge_chunks VALUES($1,$2,$3)");
-                chunk.Parameters.AddWithValue(handle.Key);
-                chunk.Parameters.AddWithValue(offset / 65536);
-                chunk.Parameters.AddWithValue(bytes.AsSpan(offset, Math.Min(65536, bytes.Length - offset)).ToArray());
-                await chunk.ExecuteNonQueryAsync();
-            }
-        }
-        foreach (var snapshot in snapshots)
-        {
-            await using var insert = source.CreateCommand("INSERT INTO cellbridge_states VALUES($1,$2,$3)");
-            insert.Parameters.AddWithValue(snapshot.ResourceId);
-            insert.Parameters.AddWithValue(snapshot.StateVersion);
-            insert.Parameters.AddWithValue(DocumentStateJson.Serialize(snapshot));
-            await insert.ExecuteNonQueryAsync();
-        }
-        foreach (var head in new[] { saved, retired })
-        {
-            await using (var insert = source.CreateCommand("INSERT INTO cellbridge_documents VALUES($1,$2,$3,$4)"))
-            {
-                insert.Parameters.AddWithValue(head.ResourceId);
-                insert.Parameters.AddWithValue(head.PathKey);
-                insert.Parameters.AddWithValue(head.StateVersion);
-                insert.Parameters.AddWithValue(head.IsDeleted);
-                await insert.ExecuteNonQueryAsync();
-            }
-            var read = DocumentReadModels.Metadata(head);
-            await using (var insert = source.CreateCommand("INSERT INTO cellbridge_read_heads VALUES($1,$2,$3,$4,$5)"))
-            {
-                insert.Parameters.AddWithValue(head.ResourceId);
-                insert.Parameters.AddWithValue(head.StateVersion);
-                insert.Parameters.AddWithValue(head.LifecycleGeneration);
-                insert.Parameters.AddWithValue(read.RevisionCount);
-                insert.Parameters.AddWithValue(JsonSerializer.Serialize(read));
-                await insert.ExecuteNonQueryAsync();
-            }
-            foreach (var summary in DocumentReadModels.Revisions(head))
-            {
-                await using var insert = source.CreateCommand("INSERT INTO cellbridge_revision_summaries VALUES($1,$2,$3,$4)");
-                insert.Parameters.AddWithValue(head.ResourceId);
-                insert.Parameters.AddWithValue(head.LifecycleGeneration);
-                insert.Parameters.AddWithValue((decimal)summary.RevisionNumber);
-                insert.Parameters.AddWithValue(JsonSerializer.Serialize(summary));
-                await insert.ExecuteNonQueryAsync();
-            }
-        }
-        await using (var insert = source.CreateCommand("INSERT INTO cellbridge_recovery_receipts VALUES($1,$2)"))
-        {
-            insert.Parameters.AddWithValue(recoveryReceipt.OperationId);
-            insert.Parameters.AddWithValue(JsonSerializer.Serialize(recoveryReceipt));
-            await insert.ExecuteNonQueryAsync();
-        }
-        await using (var ledger = source.CreateCommand("""
-            UPDATE cellbridge_usage SET document_count=2,
-              stored_bytes=(SELECT COALESCE(SUM(length),0) FROM cellbridge_objects)
-                +(SELECT COALESCE(SUM(octet_length(state_json)),0) FROM cellbridge_states)
-                +(SELECT COALESCE(SUM(octet_length(receipt_json)),0) FROM cellbridge_recovery_receipts)
-            """))
-            await ledger.ExecuteNonQueryAsync();
-        var before = await Rows(source);
-
-        var store = new PostgreSqlStateStore(source);
-        await store.InitializeAsync();
-        await store.InitializeAsync();
-        Assert.Equal(before, await Rows(source));
-        await using (var schema = source.CreateCommand("SELECT version FROM cellbridge_schema"))
-            Assert.Equal(11, await schema.ExecuteScalarAsync());
-        await using (var history = source.CreateCommand("SELECT count(*) FROM \"__CellBridgeDocumentMigrationsHistory\""))
-            Assert.Equal(6L, await history.ExecuteScalarAsync());
-        await using (var removed = source.CreateCommand("SELECT to_regclass('cellbridge_usage') IS NULL AND to_regclass('cellbridge_usage_buckets') IS NULL"))
-            Assert.Equal(true, await removed.ExecuteScalarAsync());
-        var repository = (IDocumentRepository)store;
-        Assert.Equal(recoveryReceipt, await repository.FindRecoveryReceiptAsync(recoveryReceipt.OperationId));
-        var migratedHead = (await repository.FindAsync(new DocumentIdentity.Resource(saved.ResourceId)))!;
-        Assert.Equal(saved.StateVersion, migratedHead.StateVersion);
-        Assert.Equal(saved.Content.Sha256, migratedHead.Package.Sha256);
-        Assert.Null(await repository.FindAsync(new DocumentIdentity.Resource(retired.ResourceId)));
-        var retiredHead = (await repository.FindAsync(new DocumentIdentity.Resource(retired.ResourceId, IncludeDeleted: true)))!;
-        Assert.True(retiredHead.IsDeleted);
-        Assert.Equal(retired.StateVersion, retiredHead.StateVersion);
-        var snapshotAfter = await repository.CaptureRecoveryAsync();
-        Assert.Equal(2, snapshotAfter.Snapshots.Length);
-        var migrated = Assert.Single(snapshotAfter.Snapshots, item => item.Current.Head.ResourceId == saved.ResourceId);
-        Assert.Equal(saved.Revisions.Length, migrated.ApplicationRevisions.Length);
-        Assert.Equal(saved.Receipts.Select(receipt => receipt.Response), migrated.Receipts.Select(receipt => receipt.Response));
-        foreach (var document in snapshotAfter.Snapshots)
-            Assert.Equal(NormalizedDocumentRecovery.StoredBytes(document), document.Current.Head.Counters.StoredBytes);
-
-        var content = new PostgreSqlContentStore(source);
-        foreach (var handle in ContentStoreReader.UniqueHandles(snapshots.SelectMany(StorageReferences.Handles)))
-            Assert.Equal(await memoryContent.ReadVerifiedAsync(handle), await content.ReadVerifiedAsync(handle));
-        var provider = new StorageProvider(store, content);
-        var service = new CellBridgeDocumentService(provider);
-        var replay = await service.ExecuteAsync(original.ResourceId, DocumentPartitionKind.FileContents,
-            request, new Dictionary<string, string>(), TestActor.Value);
-        Assert.True(Assert.Single(replay.AcceptedSaves).IsReplay);
-        Assert.Equal(accepted.Response.ToByteArray(), replay.Response.ToByteArray());
-        Assert.Equal(saved.StateVersion, replay.State.StateVersion);
-        Assert.Equal(2, (await provider.Documents.ReadRevisionsAsync(saved.ResourceId, 0, 10))!.Revisions.Length);
-        var graph = await DocumentPartition.RestoreFileGraphAsync(saved, content, provider.Limits);
-        Assert.Equal(savedBytes, graph.Materialize());
-        foreach (var revision in migrated.ApplicationRevisions)
-            Assert.Equal(await memoryContent.ReadVerifiedAsync(saved.Revisions.Single(old => old.RevisionNumber == revision.RevisionNumber).Content),
-                await StorageTestDocuments.PackageAsync(provider, revision.Package));
-        var next = await service.ExecuteAsync(saved.ResourceId, DocumentPartitionKind.FileContents,
-            await StorageTestDocuments.SaveRequestAsync(service, migratedHead, MinimalDocx.Create("EF save after SQL upgrade")),
-            new Dictionary<string, string>(), TestActor.Value);
-        Assert.False(Assert.Single(next.Response.SubResponses).Status);
-        Assert.Equal(saved.ContentVersion + 1, next.State.ContentVersion);
-        Assert.Equal(3, next.State.Counters.Revisions);
-        await using var consumer = source.CreateCommand("SELECT value FROM consumer_business_data WHERE id=1");
-        Assert.Equal("keep consumer tables", await consumer.ExecuteScalarAsync());
-    });
-
-    private static async Task<string> Rows(NpgsqlDataSource source)
-    {
-        // A deterministic digest covers every pre-existing library data row.
-        await using var command = source.CreateCommand($$"""
-            SELECT jsonb_build_object(
-              'documents',(SELECT jsonb_agg(to_jsonb(t) ORDER BY resource_id) FROM cellbridge_documents t),
-              'states',(SELECT jsonb_agg(to_jsonb(t) ORDER BY resource_id,state_version) FROM cellbridge_states t),
-              'objects',(SELECT jsonb_agg(to_jsonb(t) ORDER BY object_key) FROM cellbridge_objects t),
-              'chunks',(SELECT jsonb_agg(to_jsonb(t) ORDER BY object_key,ordinal) FROM cellbridge_chunks t),
-              'heads',(SELECT jsonb_agg(to_jsonb(t) ORDER BY resource_id) FROM cellbridge_read_heads t),
-              'summaries',(SELECT jsonb_agg(to_jsonb(t) ORDER BY resource_id,lifecycle_generation,revision_number) FROM cellbridge_revision_summaries t),
-              'receipts',(SELECT jsonb_agg(to_jsonb(t) ORDER BY operation_id) FROM cellbridge_recovery_receipts t))::text
-            """);
-        return (string)(await command.ExecuteScalarAsync())!;
-    }
 
     internal static Task WithInitializedDatabaseAsync(StorageLimits limits, Func<NpgsqlDataSource, Task> test) =>
         WithEmptyDatabase(async source =>

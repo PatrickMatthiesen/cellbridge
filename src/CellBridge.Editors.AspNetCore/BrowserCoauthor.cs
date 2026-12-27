@@ -96,11 +96,13 @@ internal static class BrowserCoauthor
                     // Cancellation or a failed response check can follow publication. Use the exact receipt below.
                 }
                 if (result?.Status == CellBridgeCommitStatus.Conflict) throw Failure(HttpStatusCode.Conflict);
+                var expectedDigest = session.LastSubmittedPackageDigest;
                 if (transport.Accepted is not { } accepted || accepted.ResourceId != expected.ResourceId ||
                     accepted.LifecycleGeneration != expected.LifecycleGeneration ||
                     accepted.Package.ResourceId != expected.ResourceId || accepted.Package.LifecycleGeneration != expected.LifecycleGeneration ||
                     accepted.Package.RevisionNumber != expected.RevisionNumber + 1 ||
-                    accepted.Package.Length != updated.Length || accepted.Package.Sha256 != digest)
+                    accepted.Package.Length != updated.Length ||
+                    expectedDigest is null || accepted.Package.PackageDigest != expectedDigest)
                     throw Failure(HttpStatusCode.ServiceUnavailable, outcomeUnknown: true);
                 if (!accepted.IsReplay)
                     await session.NotifySavedAsync(deadline.Token);

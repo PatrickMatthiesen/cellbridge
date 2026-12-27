@@ -82,7 +82,7 @@ internal sealed class DocumentSessionGraph
         }
     }
 
-    internal FsshttpbCellRequest CreateSave(CellId cell, byte[] package, long maxBytes)
+    internal (FsshttpbCellRequest Request, string PackageDigest) CreateSave(CellId cell, byte[] package, long maxBytes)
     {
         var updateId = Guid.NewGuid();
         var indexId = new ExGuid(1, updateId);
@@ -103,6 +103,7 @@ internal sealed class DocumentSessionGraph
         var elements = new DataElementPackage();
         var groups = new HashSet<ExGuid>();
         var leaves = new List<ExGuid>();
+        var merkleLeaves = new List<(int Length, string Sha256)>();
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Span<byte> digest = stackalloc byte[32];
         foreach (var chunk in ChunkPackage(package))
@@ -116,6 +117,8 @@ internal sealed class DocumentSessionGraph
             var group = new ExGuid(1, chunkId);
             var leaf = new ExGuid(2, chunkId);
             leaves.Add(leaf);
+            if (chunk.Length > 0)
+                merkleLeaves.Add((chunk.Length, Convert.ToHexStringLower(SHA256.HashData(chunk.Span))));
             if (groups.Add(group) && !_elements.ContainsKey(group))
             {
                 var bytes = new ExGuid(3, chunkId);
@@ -125,6 +128,7 @@ internal sealed class DocumentSessionGraph
                     new(bytes, chunk, [])));
             }
         }
+        var packageDigest = ChunkTreeDigest.Compute(merkleLeaves);
         elements.DataElements.Add(BuildGroup(rootGroup,
             new FileObject(rootObject, FsshttpdNodeSerializer.SerializeSimpleRoot((ulong)package.Length), leaves)));
         elements.DataElements.Add(StorageManifestBuilder.BuildCellManifestDataElement(cellManifest, SerialNumber.Null, revision));
@@ -143,7 +147,7 @@ internal sealed class DocumentSessionGraph
         });
         elements.DataElements.Add(Index);
 
-        return new()
+        return (new()
         {
             DataElementPackage = elements,
             SubRequests =
@@ -160,26 +164,13 @@ internal sealed class DocumentSessionGraph
                     },
                 },
             },
-        };
+        }, packageDigest);
     }
 
     private static IEnumerable<ReadOnlyMemory<byte>> ChunkPackage(ReadOnlyMemory<byte> package)
     {
-        // Keep the chunks of each large local ZIP record stable when an earlier
-        // record changes size. Pack the small records together.
-        const int chunkSize = FsshttpdChunker.DefaultChunkSize;
-        int start = 0;
-        foreach (int end in RawOfficeZip.LargeRecordBoundaries(package.Span, chunkSize).Append(package.Length))
-        {
-            while (start < end)
-            {
-                int length = Math.Min(chunkSize, end - start);
-                yield return package.Slice(start, length);
-                start += length;
-            }
-        }
-        if (package.IsEmpty)
-            yield return package;
+        foreach (var (offset, length) in ZipChunking.PlanChunks(package.Span))
+            yield return package.Slice(offset, length);
     }
 
     internal DocumentSessionGraph ApplySave(FsshttpbCellRequest request, FsshttpbResponse response,

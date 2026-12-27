@@ -453,15 +453,6 @@ public sealed class ObjectGroupGraph
         return true;
     }
 
-    internal (long Length, string Sha256) GetContentDigest(ExGuid rootObjectGuid, long maxBytes)
-    {
-        var plan = PlanMaterialization(rootObjectGuid, Math.Min(maxBytes, Array.MaxLength));
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach (var chunk in plan.Chunks)
-            hash.AppendData(chunk.Span);
-        return (plan.Length, Convert.ToHexStringLower(hash.GetHashAndReset()));
-    }
-
     internal (long Length, string PackageDigest) GetPackageDigest(ExGuid rootObjectGuid, long maxBytes)
     {
         var plan = PlanMaterialization(rootObjectGuid, Math.Min(maxBytes, Array.MaxLength));
