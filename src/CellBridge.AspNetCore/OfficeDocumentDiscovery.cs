@@ -60,12 +60,12 @@ internal static class OfficeDocumentDiscovery
     }
 
     internal static async Task<IResult> PropFindAsync(HttpContext context, CellBridgeDocumentService service,
-        string path, CellBridgeActor actor, bool folder = false)
+        string path, CellBridgeActor actor, bool allowNotebook, bool fileDiscovery)
     {
         context.Response.Headers.CacheControl = "private, no-store";
 
         var depth = context.Request.Headers["Depth"].ToString();
-        bool includeSections = folder && depth == "1";
+        bool includeSections = allowNotebook && depth == "1";
         if (path.EndsWith('/') || depth != "0" && !includeSections)
             return Results.BadRequest();
 
@@ -84,8 +84,16 @@ internal static class OfficeDocumentDiscovery
         }
 
         // Resolve and authorize only after all request parsing awaits finish.
+        bool folder = allowNotebook && context.Request.Path.Value!.EndsWith('/');
         var head = await ResolveAsync(service, path, actor, folder, context.RequestAborted);
+        if (head is null && allowNotebook && !folder)
+        {
+            folder = true;
+            head = await ResolveAsync(service, path, actor, folder, context.RequestAborted);
+        }
         if (head is null) return Results.NotFound();
+        if (!folder && !fileDiscovery) return Results.StatusCode(StatusCodes.Status405MethodNotAllowed);
+        if (!folder && includeSections) return Results.BadRequest();
 
         var origin = CellBridgePublicOrigin.Resolve(context);
         if (origin is null) return Results.BadRequest();

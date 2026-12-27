@@ -66,9 +66,11 @@ public sealed class OfficeDocumentDiscoveryTests
     }
 
     [Theory]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public async Task NotebookDiscoveryReturnsOnlyAuthorizedImmediateSections(bool mounted, bool rtc)
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    public async Task NotebookDiscoveryReturnsOnlyAuthorizedImmediateSections(bool mounted, bool rtc, bool trailingSlash)
     {
         await using var fixture = await Fixture.Start(enabled: rtc, mounted: mounted, notebooks: true);
         const string prefix = "/shared/Team notes/";
@@ -82,11 +84,12 @@ public sealed class OfficeDocumentDiscoveryTests
         await service.CreateAsync(prefix + "Extra.txt", "else"u8.ToArray(), TestActor.Value);
         await service.CreateAsync("/shared/Team notes 2/Sibling.one", OneNoteFixture.Create(".one"), TestActor.Value);
         using var client = fixture.Client("writer");
-        var path = (mounted ? "/mounted" : "") + prefix.ToLowerInvariant();
+        var target = trailingSlash ? prefix : prefix.TrimEnd('/');
+        var path = (mounted ? "/mounted" : "") + target.ToLowerInvariant();
         using var head = await client.SendAsync(new(HttpMethod.Head, path));
         Assert.Equal(HttpStatusCode.OK, head.StatusCode);
         Assert.True(head.Headers.CacheControl?.NoStore);
-        using var response = await fixture.PropFind(client, prefix.ToLowerInvariant(), AllProperties, "1");
+        using var response = await fixture.PropFind(client, target.ToLowerInvariant(), AllProperties, "1");
         Assert.Equal(HttpStatusCode.MultiStatus, response.StatusCode);
         var xml = XDocument.Parse(await response.Content.ReadAsStringAsync());
         var address = "https://office.example" + (mounted ? "/mounted" : "") + "/shared/Team%20notes/";
@@ -94,9 +97,9 @@ public sealed class OfficeDocumentDiscoveryTests
             xml.Descendants(Dav + "href").Select(element => element.Value));
         Assert.Single(xml.Descendants(Dav + "collection"));
         Assert.Equal("Team notes", xml.Descendants(Dav + "displayname").First().Value);
-        using var shallow = await fixture.PropFind(client, prefix, AllProperties);
+        using var shallow = await fixture.PropFind(client, target, AllProperties);
         Assert.Single(XDocument.Parse(await shallow.Content.ReadAsStringAsync()).Descendants(Dav + "href"));
-        using var deep = await fixture.PropFind(client, prefix, AllProperties, "infinity");
+        using var deep = await fixture.PropFind(client, target, AllProperties, "infinity");
         Assert.Equal(HttpStatusCode.BadRequest, deep.StatusCode);
         using var file = await fixture.PropFind(client, prefix + "Minutes%20%231.one", AllProperties);
         Assert.Equal(HttpStatusCode.MultiStatus, file.StatusCode);
@@ -105,8 +108,27 @@ public sealed class OfficeDocumentDiscoveryTests
         using var denied = fixture.Client("other");
         using var deniedHead = await denied.SendAsync(new(HttpMethod.Head, path));
         Assert.Equal(HttpStatusCode.NotFound, deniedHead.StatusCode);
-        using var deniedMetadata = await fixture.PropFind(denied, prefix, AllProperties, "1");
+        using var deniedMetadata = await fixture.PropFind(denied, target, AllProperties, "1");
         Assert.Equal(HttpStatusCode.NotFound, deniedMetadata.StatusCode);
+    }
+
+    [Fact]
+    public async Task ExactFileTakesPrecedenceOverAnImplicitNotebookAndRejectsEnumeration()
+    {
+        await using var fixture = await Fixture.Start(notebooks: true);
+        var path = fixture.Head.Path;
+        await fixture.Service.CreateAsync(path + "/Open Notebook.onetoc2", OneNoteFixture.Create(".onetoc2"), TestActor.Value);
+        using var client = fixture.Client("writer");
+        using var head = await client.SendAsync(new(HttpMethod.Head, path));
+        Assert.Equal(HttpStatusCode.OK, head.StatusCode);
+        Assert.Equal(3, head.Content.Headers.ContentLength);
+        using var file = await fixture.PropFind(client, path, AllProperties);
+        Assert.Equal(HttpStatusCode.MultiStatus, file.StatusCode);
+        Assert.Empty(XDocument.Parse(await file.Content.ReadAsStringAsync()).Descendants(Dav + "collection"));
+        using var deep = await fixture.PropFind(client, path, AllProperties, "1");
+        Assert.Equal(HttpStatusCode.BadRequest, deep.StatusCode);
+        using var folder = await fixture.PropFind(client, path + "/", AllProperties);
+        Assert.Single(XDocument.Parse(await folder.Content.ReadAsStringAsync()).Descendants(Dav + "collection"));
     }
 
     [Theory]

@@ -226,17 +226,28 @@ private static async Task<IResult> HandleSharedRequest(HttpContext context, Cell
     var actor = CellBridgeActor.FromPrincipal(context.User);
     if (actor is null) return Results.Unauthorized();
     var options = context.RequestServices.GetRequiredService<CellBridgeOptions>();
-    bool folder = options.EnableOneNoteDiscovery && context.Request.Path.Value!.EndsWith('/') &&
-        path.StartsWith("/shared/", StringComparison.OrdinalIgnoreCase);
-    if (folder && HttpMethods.IsHead(context.Request.Method))
-        return await HandleAdmittedRequest(context, actor,
-            () => OfficeDocumentDiscovery.NotebookHeadAsync(context, service, path, actor));
+    bool allowNotebook = options.EnableOneNoteDiscovery && path.StartsWith("/shared/", StringComparison.OrdinalIgnoreCase);
+    bool folder = allowNotebook && context.Request.Path.Value!.EndsWith('/');
+    if (allowNotebook && HttpMethods.IsHead(context.Request.Method))
+        return await HandleAdmittedRequest(context, actor, async () =>
+        {
+            // The desktop Open Notebook dialog can strip the final slash. Prefer an
+            // exact file match, then try the independently authorized notebook index.
+            if (!folder)
+            {
+                var file = await DocumentDelivery.SendAsync(context, service, actor,
+                    new DocumentIdentity.Path(StorageIds.PathKey(path)));
+                if (file is not IStatusCodeHttpResult { StatusCode: StatusCodes.Status404NotFound }) return file;
+            }
+            return await OfficeDocumentDiscovery.NotebookHeadAsync(context, service, path, actor);
+        });
     if (context.Request.Method.Equals("PROPFIND", StringComparison.OrdinalIgnoreCase))
     {
-        if (!options.EnableOfficeRealTime && !folder && !OfficeDocumentDiscovery.IsOneNoteFile(path))
+        bool fileDiscovery = options.EnableOfficeRealTime || OfficeDocumentDiscovery.IsOneNoteFile(path);
+        if (!fileDiscovery && !allowNotebook)
             return Results.StatusCode(StatusCodes.Status405MethodNotAllowed);
         return await HandleAdmittedRequest(context, actor,
-            () => OfficeDocumentDiscovery.PropFindAsync(context, service, path, actor, folder));
+            () => OfficeDocumentDiscovery.PropFindAsync(context, service, path, actor, allowNotebook, fileDiscovery));
     }
     if (folder) return Results.NotFound();
     return await HandleAdmittedRequest(context, actor, () => DocumentDelivery.SendAsync(context, service, actor,
