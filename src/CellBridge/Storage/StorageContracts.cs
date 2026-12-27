@@ -154,13 +154,10 @@ public sealed class StorageProvider(IDocumentRepository documents, IContentStore
     }
 
     private IDocumentPackageReader PackageReader(Func<DocumentPackage, CancellationToken, ValueTask<IReadOnlyList<IndexedObjectBinding>>> readBindings) =>
-        new GraphDocumentPackageReader(readBindings, async (scope, id, ct) =>
+        new GraphDocumentPackageReader(async (package, ct) =>
         {
-            var elements = await Documents.ReadElementsAsync(scope, [id], ct);
-            var element = elements.SingleOrDefault() ?? throw new StorageCorruptionException("The package element does not exist.");
-            return new CellBridge.FssHttpB.DataElement((CellBridge.FssHttpB.DataElementType)element.Type,
-                new CellBridge.FssHttpB.ExGuid(element.Id.Value, element.Id.Guid), new(element.Serial.Guid, element.Serial.Value))
-            { Data = await Content.ReadVerifiedAsync(element.Payload, Limits.MaxObjectBytes, ct) };
+            var bindings = await readBindings(package, ct);
+            return await IndexedDocumentGraph.LoadPackageFileAsync(package.Root, bindings, Documents, Content, Limits, ct);
         }, Limits.MaxDocumentBytes);
 
     public void Require(bool durable, bool multipleInstances)

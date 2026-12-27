@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using CellBridge.AspNetCore;
+using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
@@ -35,8 +36,43 @@ public sealed class SelectiveDocumentServiceTests
         Assert.Equal(1, page.NextOffset);
         Assert.Equal(state.Package, revision.Package);
         Assert.Equal(0, selective.FullReadCount);
-        Assert.True(selective.MetadataReadCount >= 1);
+        Assert.Equal(1, selective.MetadataReadCount);
         Assert.True(selective.HistoryReadCount >= 2);
+    }
+
+    [Fact]
+    public async Task SingleSoapAccessCheckUsesTheResolvedHeadAndReselectsOnTheNextRequest()
+    {
+        var memory = StorageTestDocuments.Memory();
+        var seed = new CellBridgeDocumentService(memory);
+        var head = (await seed.CreateAsync("/shared/permissions.docx", MinimalDocx.Create(), TestActor.Value))!;
+        var repository = new SelectiveOnlyStateStore(memory.Documents);
+        var service = new CellBridgeDocumentService(new(repository, memory.Content));
+        var processor = new CellBridgeRequestProcessor(service);
+        var file = HostIntegrationTests.File(head.ResourceId, SubRequestType.Cell);
+        var query = new FsshttpbCellRequest { SubRequests = { new(RequestTypes.QueryAccess)
+            { RequestId = 1, Data = new QueryAccessSubRequestData() } } };
+        HostIntegrationTests.SetBinary(file.SubRequests[0], query.ToByteArray());
+
+        var denied = await QueryAsync();
+        Assert.Equal(CellBridgeAuthorization.AccessDeniedHResult, denied.ReadAccessError!.ErrorCode);
+        Assert.Equal(1, repository.MetadataReadCount);
+        Assert.True((await memory.Documents.ExecuteControlAsync(new DocumentControlCommand.SetPermissions(head.ResourceId,
+            StorageTestDocuments.Admission(head), head.Security with
+            { Grants = head.Security.Grants.Add(Reader.Identity.Subject, DocumentAccess.Read) }, head.AuthorityGeneration))).Changed);
+
+        var allowed = await QueryAsync();
+        Assert.Null(allowed.ReadAccessError);
+        Assert.Equal(CellBridgeAuthorization.AccessDeniedHResult, allowed.WriteAccessError!.ErrorCode);
+        Assert.Equal(2, repository.MetadataReadCount);
+
+        async Task<QueryAccessSubResponseData> QueryAsync()
+        {
+            var result = await processor.ExecuteAsync(new() { Requests = { file } }, "https://host.test", Reader);
+            var soap = Assert.Single(Assert.Single(result.Response.Responses).SubResponses);
+            var binary = FsshttpbResponse.Deserialize(new(soap.SubResponseDataBase64!));
+            return Assert.IsType<QueryAccessSubResponseData>(Assert.Single(binary.SubResponses).Data);
+        }
     }
 
     [Theory]

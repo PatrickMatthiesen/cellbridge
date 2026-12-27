@@ -6,6 +6,7 @@ using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
 using CellBridge.TestFixtures;
+using Microsoft.Extensions.Logging;
 
 namespace CellBridge.Storage.Tests;
 
@@ -17,6 +18,44 @@ public sealed class AsyncDocumentAuthorizationTests
 
     private static StorageProvider Memory(IContentStore? content = null) =>
         StorageTestDocuments.Memory(content);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProviderFailuresLogOnlyOperationalDetailsAndDoNotPoisonTheNextRead(bool cache)
+    {
+        var logger = new AuthorizationLogger();
+        var policy = new Policy();
+        IDocumentAuthorizationProvider authority = cache
+            ? new CachedDocumentAuthorizationProvider(policy, new(), logger: logger) : policy;
+        var service = new CellBridgeDocumentService(Memory(), documentAuthorizationProvider: authority, logger: logger);
+        var head = await Import(service);
+        policy.OnAuthorize = () => throw new IOException("private-host-details");
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            service.GetDocumentMetadataAsync(head.ResourceId, Reader).AsTask());
+
+        var warning = Assert.Single(logger.Warnings);
+        Assert.Contains(head.ResourceId.ToString(), warning);
+        Assert.Contains(nameof(DocumentAction.Read), warning);
+        Assert.Contains(nameof(IOException), warning);
+        Assert.DoesNotContain("private-host-details", warning);
+        Assert.DoesNotContain(Reader.Identity.Subject, warning);
+        Assert.DoesNotContain(head.Path, warning);
+        policy.OnAuthorize = null;
+        Assert.Equal(head.ResourceId, (await service.GetDocumentMetadataAsync(head.ResourceId, Reader)).ResourceId);
+    }
+
+    private sealed class AuthorizationLogger : ILogger<CellBridgeDocumentService>, ILogger<CachedDocumentAuthorizationProvider>
+    {
+        internal List<string> Warnings { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning) Warnings.Add(formatter(state, exception) + exception);
+        }
+    }
 
     [Fact]
     public async Task BoundDocumentUsesFreshAsyncDecisionsAndIgnoresTheStoredOwnerGrant()

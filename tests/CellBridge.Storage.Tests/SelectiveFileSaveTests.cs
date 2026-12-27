@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using CellBridge.AspNetCore;
+using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
@@ -11,6 +12,42 @@ namespace CellBridge.Storage.Tests;
 
 public sealed class SelectiveFileSaveTests
 {
+    [Fact]
+    public async Task TruncatedMappingReturnsInvalidObjectWithoutPublishingThroughEitherEntryPoint()
+    {
+        var provider = StorageTestDocuments.Memory();
+        var service = new CellBridgeDocumentService(provider);
+        var head = (await service.CreateAsync("/truncated.docx", MinimalDocx.Create(), TestActor.Value))!;
+        var graph = await StorageTestDocuments.GraphAsync(service, head);
+        var request = SyntheticWorkload.Save(graph, MinimalDocx.Create("change"), "full", 1, new Random(42));
+        var put = Assert.IsType<PutChangesSubRequestData>(Assert.Single(request.SubRequests).Data);
+        var index = request.DataElementPackage!.DataElements.Single(e => e.DataElementExtendedGuid.Equals(put.StorageIndex));
+        // The declared body ends after the target GUID. There is no mapping serial.
+        var target = new BinaryWriterEx();
+        new ExGuid(1, Guid.NewGuid()).Serialize(target);
+        var body = target.ToArray();
+        var mapping = new BinaryWriterEx();
+        new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.StorageIndexManifestMapping, body.Length)
+            .Serialize(mapping);
+        mapping.WriteBytes(body);
+        index.Data = mapping.ToArray();
+
+        var direct = await service.ExecuteAsync(head.ResourceId, DocumentPartitionKind.FileContents, request,
+            new Dictionary<string, string>(), TestActor.Value);
+        Assert.Empty(direct.AcceptedSaves);
+        Assert.Equal((ulong)CellErrorCode.InvalidObject, Assert.Single(direct.Response.SubResponses).Error!.ErrorCode);
+
+        var file = HostIntegrationTests.File(head.ResourceId, SubRequestType.Cell);
+        HostIntegrationTests.SetBinary(file.SubRequests[0], request.ToByteArray());
+        var soap = await new CellBridgeRequestProcessor(service).ExecuteAsync(
+            new() { Requests = { file } }, "https://host.test", TestActor.Value);
+        Assert.Empty(soap.AcceptedSaves);
+        var cell = Assert.Single(Assert.Single(soap.Response.Responses).SubResponses);
+        var binary = FsshttpbResponse.Deserialize(new(cell.SubResponseDataBase64!));
+        Assert.Equal((ulong)CellErrorCode.InvalidObject, Assert.Single(binary.SubResponses).Error!.ErrorCode);
+        Assert.Equal(head, await provider.Documents.FindAsync(new DocumentIdentity.Resource(head.ResourceId)));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -51,6 +88,54 @@ public sealed class SelectiveFileSaveTests
     }
 
     [Fact]
+    public async Task WholeFileValidationCannotBeReusedForDifferentGraphBytesOrPaths()
+    {
+        var provider = StorageTestDocuments.Memory();
+        var service = new CellBridgeDocumentService(provider);
+        var initial = (await service.CreateAsync("/verified.docx", MinimalDocx.Create(), TestActor.Value))!;
+        var graph = await StorageTestDocuments.GraphAsync(service, initial);
+        Assert.True((await new SharedDocumentLocks(service).ApplyAsync(initial.ResourceId,
+            HostLockOperation.Acquire, "write", TestActor.Value)).Success);
+        var head = await service.GetDocumentMetadataAsync(initial.ResourceId, TestActor.Value);
+        var bytes = MinimalDocx.Create("replacement");
+        var digest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+        var file = new IndexedPartitionSavePreparer.ValidatedWholeFile(head.Path, bytes.Length, digest);
+        foreach (var mismatch in new[] { file with { Path = "/verified.xlsx" },
+            file with { Length = file.Length + 1 }, file with { Sha256 = head.Package.Sha256 } })
+        {
+            var request = SyntheticWorkload.Save(graph, bytes, "full", 1, new Random(42));
+            var preparation = await ReadPreparation(provider, head, request);
+            await Assert.ThrowsAsync<StorageCorruptionException>(() =>
+                IndexedPartitionSavePreparer.PrepareWholeFileAsync(preparation, request.SubRequests[0],
+                    request.DataElementPackage!, StorageTestDocuments.Admission(head), provider.Documents,
+                    provider.Content, provider.Limits, CancellationToken.None,
+                    new(new(head.LifecycleGeneration, SaveOperationFamily.WholeFile, 0, "test"), digest, "write"),
+                    mismatch).AsTask());
+        }
+        Assert.Equal(head, await provider.Documents.FindAsync(new DocumentIdentity.Resource(head.ResourceId)));
+    }
+
+    [Fact]
+    public async Task ChangedWholeFileStillRejectsMalformedAndOverexpandedPackagesBeforePublication()
+    {
+        var provider = StorageTestDocuments.Memory(limits: new() { MaxDocumentBytes = 8192 });
+        var service = new CellBridgeDocumentService(provider);
+        var head = (await service.CreateAsync("/expanded.docx", MinimalDocx.Create(), TestActor.Value))!;
+        Assert.True((await new SharedDocumentLocks(service).ApplyAsync(head.ResourceId,
+            HostLockOperation.Acquire, "write", TestActor.Value)).Success);
+        var before = await service.GetDocumentMetadataAsync(head.ResourceId, TestActor.Value);
+        using var malformed = new MemoryStream([1, 2, 3]);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            service.SaveWholeFileAsync(head.ResourceId, malformed, "bad", TestActor.Value, "write").AsTask());
+        using var expanded = new MemoryStream(MinimalDocx.Create(new string('a', 16_384)));
+        Assert.True(expanded.Length < provider.Limits.MaxDocumentBytes);
+        var failure = await Assert.ThrowsAsync<StorageQuotaExceededException>(() =>
+            service.SaveWholeFileAsync(head.ResourceId, expanded, "large", TestActor.Value, "write").AsTask());
+        Assert.Equal("expanded package bytes", failure.Budget);
+        Assert.Equal(before, await provider.Documents.FindAsync(new DocumentIdentity.Resource(head.ResourceId)));
+    }
+
+    [Fact]
     public async Task DeltaPersistenceUsesValidatedOwnedBytesAfterTheCallerMutatesRequestBuffers()
     {
         var provider = StorageTestDocuments.Memory();
@@ -71,6 +156,30 @@ public sealed class SelectiveFileSaveTests
         Assert.Equal(save.Content, await StorageTestDocuments.PackageAsync(provider, result.Current.Package));
         foreach (var element in publication.Partitions.Single(p => p.After.Kind == 0).AddedElements)
             Assert.Equal(originals[element.Id], await provider.Content.ReadVerifiedAsync(element.Payload));
+    }
+
+    [Fact]
+    public async Task DecodedSaveOwnsItsPayloadWithoutCopyingItAgainForRetries()
+    {
+        var service = new CellBridgeDocumentService(StorageTestDocuments.Memory());
+        var head = (await service.CreateAsync("/decoded.docx", MinimalDocx.Create(), TestActor.Value))!;
+        var graph = await StorageTestDocuments.GraphAsync(service, head);
+        var request = SyntheticWorkload.Save(graph, new byte[1024 * 1024], "full", 1, new Random(42));
+        var expected = IndexedPartitionSavePreparer.Identify(head.LifecycleGeneration, 0,
+            Assert.Single(request.SubRequests), request.DataElementPackage!);
+        var wire = request.ToByteArray();
+        var decoded = FsshttpbCellRequest.Deserialize(new BinaryReaderEx(wire));
+        Array.Clear(wire);
+        var operation = Assert.Single(decoded.SubRequests);
+        var put = Assert.IsType<PutChangesSubRequestData>(operation.Data);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var owned = new IndexedPartitionSavePreparer.OwnedRequest(new(head.ResourceId, head.LifecycleGeneration, 0),
+            operation.RequestId, put, decoded.DataElementPackage!, ownsPackage: true);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(expected, owned.Identity);
+        Assert.InRange(allocated, 0, 256 * 1024);
     }
 
     [Fact]

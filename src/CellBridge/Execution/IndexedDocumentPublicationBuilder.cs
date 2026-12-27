@@ -19,8 +19,9 @@ public static class IndexedDocumentPublicationBuilder
         var document = new StoredDocument(path);
         document.SetContent(bytes);
         var graph = document.FilePartition.FileGraph;
-        var elements = graph.Elements.ToArray();
-        StorageLimits.Check("graph elements", elements.Length, limits.MaxGraphElements);
+        var elements = graph.Elements;
+        var indexSerial = elements.Single(element => element.DataElementType == DataElementType.StorageIndexDataElementData).SerialNumber;
+        StorageLimits.Check("graph elements", elements.Count, limits.MaxGraphElements);
         StorageLimits.Check("graph bytes", elements.Sum(element => (long)element.Data!.Length), limits.MaxGraphBytes);
         var scope = new IndexedGraphScope(resourceId, lifecycleGeneration, 0);
         var records = elements.Select(element => IndexedDocumentGraph.ReadMetadata(scope, element)).ToArray();
@@ -31,11 +32,7 @@ public static class IndexedDocumentPublicationBuilder
             using var input = new MemoryStream(element.Data, writable: false);
             var handle = await content.WriteAsync(input, cancellationToken);
             descriptors.Add(new(IndexedDocumentGraph.Capture(element.DataElementExtendedGuid), (uint)element.DataElementType,
-                new(element.SerialNumber.Guid, element.SerialNumber.Value), handle)
-            {
-                MappingSerials = element.DataElementType == DataElementType.StorageIndexDataElementData
-                    ? StorageIndexMappingSerials.Read(element.Data).Select(serial => new SerialId(serial.Guid, serial.Value)).ToImmutableArray() : [],
-            });
+                new(element.SerialNumber.Guid, element.SerialNumber.Value), handle) { MappingSerials = [] });
         }
         var index = IndexedDocumentGraph.Capture(graph.StorageIndex);
         var cell = IndexedDocumentGraph.Capture(graph.FileCell);
@@ -53,7 +50,7 @@ public static class IndexedDocumentPublicationBuilder
             var file = partition.Kind == DocumentPartitionKind.FileContents;
             var head = new PartitionHead((int)partition.Kind, partition.ProtocolIdentity.Capture(), partition.KnowledgeSequence,
                 file ? index : null, 1, file ? [] : partition.Content.ToImmutableArray())
-            { StorageIndexSerial = file ? new(graph.Elements.Single(element => element.DataElementType == DataElementType.StorageIndexDataElementData).SerialNumber.Guid, graph.Elements.Single(element => element.DataElementType == DataElementType.StorageIndexDataElementData).SerialNumber.Value) : null,
+            { StorageIndexSerial = file ? new(indexSerial.Guid, indexSerial.Value) : null,
                 ElementCount = file ? storedElements.Length : 0, ElementBytes = file ? storedElements.Sum(element => element.Payload.Length) : 0 };
             var bindings = file ? resolved.Bindings : [];
             partitions.Add(new(head with { StorageIndex = null, Knowledge = 0, PublicationSequence = 0, ElementCount = 0, ElementBytes = 0, InlineContent = [] },

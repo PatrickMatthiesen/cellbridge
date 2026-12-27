@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Compression;
 using System.Xml;
 using CellBridge.Storage.Abstractions;
@@ -27,21 +28,26 @@ internal static class OfficePackageValidation
             throw new InvalidDataException("The proposed package does not match the document's file type.");
 
         long expanded = 0;
-        var buffer = new byte[65536];
-        foreach (var entry in archive.Entries)
+        const int blockSize = 64 * 1024;
+        var buffer = ArrayPool<byte>.Shared.Rent(blockSize);
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (entry.Length > maxExpandedBytes - expanded)
-                throw new StorageQuotaExceededException("expanded package bytes", checked(expanded + entry.Length), maxExpandedBytes);
-            await using var stream = entry.Open();
-            int read;
-            while ((read = await stream.ReadAsync(buffer, cancellationToken)) != 0)
+            foreach (var entry in archive.Entries)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                expanded = checked(expanded + read);
-                StorageLimits.Check("expanded package bytes", expanded, maxExpandedBytes);
+                if (entry.Length > maxExpandedBytes - expanded)
+                    throw new StorageQuotaExceededException("expanded package bytes", checked(expanded + entry.Length), maxExpandedBytes);
+                await using var stream = entry.Open();
+                int read;
+                while ((read = await stream.ReadAsync(buffer.AsMemory(0, blockSize), cancellationToken)) != 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    expanded = checked(expanded + read);
+                    StorageLimits.Check("expanded package bytes", expanded, maxExpandedBytes);
+                }
             }
         }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
 
         if (findWorkbook)
             ValidateRelocatedWorkbook(archive, maxExpandedBytes, cancellationToken);

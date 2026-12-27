@@ -1,5 +1,6 @@
 using System.Globalization;
 using CellBridge.Authorization.Internal;
+using Microsoft.Extensions.Logging;
 
 namespace CellBridge.AspNetCore;
 
@@ -35,11 +36,13 @@ public sealed class CachedDocumentAuthorizationProvider : IDocumentAuthorization
     private readonly string _policyDomain;
     private readonly int _maximumKeyLength;
     private readonly BoundedAuthorizationCache<DocumentAuthorizationDecision> _cache;
+    private readonly ILogger<CachedDocumentAuthorizationProvider>? _logger;
 
     public CachedDocumentAuthorizationProvider(
         IDocumentAuthorizationProvider provider,
         DocumentAuthorizationCacheOptions options,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        ILogger<CachedDocumentAuthorizationProvider>? logger = null)
     {
         _provider = provider ?? throw new ArgumentNullException(nameof(provider));
         ArgumentNullException.ThrowIfNull(options);
@@ -47,6 +50,7 @@ public sealed class CachedDocumentAuthorizationProvider : IDocumentAuthorization
             throw new ArgumentException("The authorization policy domain is required.", nameof(provider));
 
         _policyDomain = provider.PolicyDomain;
+        _logger = logger;
         _maximumKeyLength = options.MaximumKeyLength;
         _cache = new(
             new(options.Capacity, options.MaximumKeyLength, options.DecisionTtl, options.MaximumInvalidationRetries),
@@ -83,7 +87,16 @@ public sealed class CachedDocumentAuthorizationProvider : IDocumentAuthorization
         async ValueTask<AuthorizationCacheDecision<DocumentAuthorizationDecision>> EvaluateAsync(
             CancellationToken token)
         {
-            var decision = await _provider.AuthorizeAsync(request, token).ConfigureAwait(false);
+            DocumentAuthorizationDecision? decision;
+            try { decision = await _provider.AuthorizeAsync(request, token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception error)
+            {
+                // The cache turns failures into uncached denials before the service sees them.
+                _logger?.LogWarning("Document authorization failed during {Action} for resource {ResourceId} ({ErrorType}). Access denied.",
+                    request.Action, request.ResourceId, error.GetType().Name);
+                throw;
+            }
             if (decision is null) return new(new(false), false);
             return new(decision, decision.Allowed, decision.EvaluatedAtUtc, decision.FreshUntilUtc);
         }

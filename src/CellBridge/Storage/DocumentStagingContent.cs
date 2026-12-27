@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 using CellBridge.Storage.Abstractions;
 
@@ -80,19 +81,8 @@ internal sealed class DocumentStagingContent(IDocumentRepository documents, ICon
         }
         var path = Path.Combine(Path.GetTempPath(), "cellbridge-document-stage-" + Guid.NewGuid().ToString("N"));
         await using var spool = ConfidentialFileSystem.CreateFile(path, FileAccess.ReadWrite,
-            FileOptions.Asynchronous | FileOptions.DeleteOnClose);
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[65536];
-        long length = 0;
-        int read;
-        while ((read = await source.ReadAsync(buffer, cancellationToken)) != 0)
-        {
-            length = checked(length + read);
-            StorageLimits.Check("object bytes", length, limits.MaxObjectBytes);
-            hash.AppendData(buffer.AsSpan(0, read));
-            await spool.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-        }
-        var digest = Convert.ToHexStringLower(hash.GetHashAndReset());
+            FileOptions.Asynchronous | FileOptions.DeleteOnClose, bufferSize: 4096);
+        var (length, digest) = await CopyAndHashAsync(source, spool, "object bytes", limits.MaxObjectBytes, cancellationToken);
         var handle = new ContentHandle(digest, length, digest);
         if (pending is not null)
         {
@@ -106,6 +96,28 @@ internal sealed class DocumentStagingContent(IDocumentRepository documents, ICon
         var written = await content.WriteAsync(spool, cancellationToken);
         if (written != handle) throw new StorageCorruptionException("Staged content differs from its document reservation.");
         return written;
+    }
+
+    internal static async ValueTask<(long Length, string Sha256)> CopyAndHashAsync(Stream source, Stream destination,
+        string budget, long limit, CancellationToken cancellationToken)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        const int blockSize = 64 * 1024;
+        var buffer = ArrayPool<byte>.Shared.Rent(blockSize);
+        try
+        {
+            long length = 0;
+            int read;
+            while ((read = await source.ReadAsync(buffer.AsMemory(0, blockSize), cancellationToken)) != 0)
+            {
+                length = checked(length + read);
+                StorageLimits.Check(budget, length, limit);
+                hash.AppendData(buffer.AsSpan(0, read));
+                await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+            }
+            return (length, Convert.ToHexStringLower(hash.GetHashAndReset()));
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
 
     private async ValueTask ReserveAsync(IReadOnlyCollection<ContentHandle> handles, CancellationToken ct)

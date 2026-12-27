@@ -93,7 +93,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
 
                 // Every subrequest, including lock release, targets the resolved file.
                 var fileActor = await service.AuthorizeActorAsync(actor, initial!, DocumentAccess.Read, cancellationToken, fresh: true);
-                var currentIdentity = await service.RevalidateReadStateAsync(initial!, cancellationToken);
+                var currentIdentity = await service.RevalidateAfterAuthorizationAsync(initial!, cancellationToken);
                 var canRead = currentIdentity is not null && service.Access(fileActor, currentIdentity).HasFlag(DocumentAccess.Read);
                 if (currentIdentity is not null) doc = currentIdentity;
                 fileResponse.Url = canRead ? DocumentRequestResolver.CanonicalUrl(doc, publicBase) : fileRequest.Url;
@@ -103,6 +103,11 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                 // MS-FSSHTTP 2.2.3.5 reserves Response.ErrorCode for its listed
                 // request-level conditions and unhandled subrequest exceptions.
 
+                // Only an isolated Cell or control operation can supply both the
+                // initial selection and the final identity. A batch can rename the
+                // file or cross a separate publication or authorization boundary.
+                var singleOperation = service.UsesStoredGrants && request.Requests.Count == 1 && fileRequest.SubRequests.Count == 1;
+                DocumentHead? executedHead = null;
                 foreach (var subRequest in fileRequest.SubRequests)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -137,7 +142,8 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                         else if (subRequest.Type == SubRequestType.Cell)
                         {
                             var cell = await HandleCellSubRequest(service, doc.ResourceId, subRequest, subResponse, log,
-                                operationActor, accepted, expectedPackage, cancellationToken);
+                                operationActor, accepted, expectedPackage, cancellationToken, singleOperation ? doc : null);
+                            executedHead = cell?.State;
                             hasAcceptedSave |= cell?.HasAcceptedSave ?? false;
                             if (cell?.IsCancelled == true)
                             {
@@ -153,6 +159,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                             // A status request in this batch must not acknowledge a newer browser save.
                             var result = await service.ExecuteControlAsync(doc.ResourceId, subRequest, operationActor,
                                 cancellationToken, (doc.LifecycleGeneration, doc.LatestRevisionNumber));
+                            executedHead = result.Current.Head;
                             if (result.Response is { } controlResponse) subResponse = controlResponse;
                             else if (result.ErrorCode is { } error)
                             {
@@ -187,8 +194,9 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                     cancellationToken.ThrowIfCancellationRequested();
                 }
 
-                if (await service.Provider.Documents.FindAsync(new DocumentIdentity.Resource(doc.ResourceId), cancellationToken) is { } latest &&
-                    service.Access(fileActor, latest).HasFlag(DocumentAccess.Read))
+                var latest = singleOperation && executedHead is not null ? executedHead
+                    : await service.Provider.Documents.FindAsync(new DocumentIdentity.Resource(doc.ResourceId), cancellationToken);
+                if (latest is not null && (!canRead || latest.Path != doc.Path) && service.Access(fileActor, latest).HasFlag(DocumentAccess.Read))
                     fileResponse.Url = DocumentRequestResolver.CanonicalUrl(latest, publicBase);
             }
 
@@ -291,7 +299,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
         FssHttpSubRequest subRequest,
         FssHttpSubResponse subResponse,
         ILogger log, CellBridgeActor actor, ImmutableArray<AcceptedSave>.Builder accepted,
-        DocumentPackage? expectedPackage, CancellationToken cancellationToken)
+        DocumentPackage? expectedPackage, CancellationToken cancellationToken, DocumentHead? resolved)
     {
 
         if (!TryResolvePartition(subRequest, out var partitionKind))
@@ -359,8 +367,10 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
             subResponse.SubResponseDataBase64 = invalid.ToByteArray(FsshttpbSerializationProfile.SharePoint13_11);
             return null;
         }
+        // DataElement.Deserialize detached each payload from the caller's SOAP/MTOM
+        // bytes. The decoded graph stays private to this operation, including retries.
         var execution = await service.ExecuteAsync(resourceId, partitionKind, fsshttpbRequest,
-            subRequest.SubRequestDataAttributes, actor, expectedPackage, cancellationToken);
+            subRequest.SubRequestDataAttributes, actor, expectedPackage, cancellationToken, resolved, ownsPackage: true);
         accepted.AddRange(execution.AcceptedSaves);
         if (execution.IsCancelled)
         {
