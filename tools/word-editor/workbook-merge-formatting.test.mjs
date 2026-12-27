@@ -161,12 +161,24 @@ test('the grid formats numeric cells and dates while the formula bar shows raw v
     assert.equal(editor.value.value, '0');
 });
 
-function gridTextMeasurement(window) {
+function gridTextMeasurement(window, assigned) {
     window.CanvasRenderingContext2D = class {};
     window.HTMLCanvasElement.prototype.getContext = () => ({
+        set font(value) { assigned?.push(value); },
         measureText: text => ({ width: text.length * 7 }),
     });
 }
+
+test('adjacent cells reuse their canvas font and update it when the style changes', async t => {
+    const assigned = [];
+    const cells = ['A1', 'B1', 'C1', 'D1', 'E1'].map(address =>
+        cell(address, '123456789', { rawType: 'number', format: { bold: address === 'C1' } }));
+    await openWorkbookWithResponder(t, view(1, [sheet('Sheet1', cells)]), undefined,
+        { configureWindow: window => gridTextMeasurement(window, assigned) });
+    assert.ok(assigned.some(font => font.includes('bold')));
+    assert.ok(assigned.some(font => font.includes('normal normal')));
+    assert.deepEqual(assigned, assigned.filter((font, index) => font !== assigned[index - 1]));
+});
 
 test('AutoFit measures a draft in a previously empty cell without committing it', async t => {
     const editor = await openWorkbookWithResponder(t, view(1, [sheet('Sheet1', [])]), undefined,

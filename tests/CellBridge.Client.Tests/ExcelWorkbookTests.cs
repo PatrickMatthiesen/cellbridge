@@ -120,6 +120,35 @@ public sealed class ExcelWorkbookTests
         Assert.Equal(before.CentralDirectoryExceptOffset, after.CentralDirectoryExceptOffset);
     }
 
+    [Theory]
+    [InlineData("[Red]0.00 \"days\"", false)]
+    [InlineData(@"0.0\d_m*y", false)]
+    [InlineData("[HH]:00", true)]
+    [InlineData("yyyy-mm-dd", true)]
+    public void ReusesCustomDateClassificationAcrossStylesWithinOneWorkbook(string format, bool date)
+    {
+        static ExcelStyles Styles(string code) => new(new XElement(S + "styleSheet",
+            new XElement(S + "numFmts", new XElement(S + "numFmt",
+                new XAttribute("numFmtId", 164), new XAttribute("formatCode", code))),
+            new XElement(S + "cellXfs", new XElement(S + "xf", new XAttribute("numFmtId", 164)),
+                new XElement(S + "xf", new XAttribute("numFmtId", 164)),
+                new XElement(S + "xf", new XAttribute("numFmtId", 14)))), () => "");
+
+        var styles = Styles(format);
+        Assert.Equal(date, styles.IsDate(0));
+        Assert.Equal(date, styles.IsDate(1));
+        Assert.True(styles.IsDate(2));
+        Assert.Equal(!date, Styles(date ? "0.00" : "dd").IsDate(0));
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        int dateCount = 0;
+        for (uint i = 0; i < 2048; i++)
+            if (styles.IsDate(i % 2)) dateCount++;
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(date ? 2048 : 0, dateCount);
+        Assert.True(allocated < 16384, $"Repeated style lookups allocated {allocated} bytes.");
+    }
+
     [Fact]
     public void ReadsDate1904AndInheritsRowAndColumnStyles()
     {
