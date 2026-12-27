@@ -17,12 +17,19 @@ aspire describe --apphost src/CellBridge.AppHost/CellBridge.AppHost.csproj --non
 [Provision an account](authentication.md#first-setup), open
 the HTTPS endpoint shown for `webdemo`, followed by `/library`, and sign in.
 The library shows files you can read, with their size, saved version, modification time and active sessions.
-Search filters by filename. Reload to refresh the listing.
+Search filters by filename across the library. Each page shows up to 24
+files. Use **Next page** to continue or **First page** to restart the search.
+Each page continues after the last file shown. Restart the search to see new
+files that sort earlier. Page links are specific to your account and search
+and expire after one hour.
 
 ## Create and edit a document
 
 Choose **New document**, select Word, Excel or PowerPoint and enter a filename.
-CellBridge adds the file immediately. Duplicate names are rejected.
+CellBridge shows the new file on its own, even if other filenames contain the same text.
+Choose **Clear** to see all files again. Duplicate names are rejected.
+The `POST /api/documents` response includes the created file's resource ID,
+so API clients can open the editor directly.
 
 Use the Office open button to open the server URL in the matching desktop app.
 Edit and save normally. The download button retrieves the latest stored file.

@@ -8,11 +8,23 @@ public static class WebDemoEndpoints
 {
     public static IServiceCollection AddWebDemo(this IServiceCollection services)
     {
+        services.AddResponseCompression(options =>
+        {
+            options.EnableForHttps = true;
+            options.MimeTypes = ["text/css", "text/javascript", "application/javascript"];
+        });
         services.AddRazorPages(options => options.Conventions.AuthorizeFolder("/"));
         services.AddCellBridgeEditors();
         services.AddScoped<DocumentWorkspace>();
         return services;
     }
+
+    // Restrict HTTPS compression to static assets. Forms and API responses can mix
+    // antiforgery tokens or other secrets with user-supplied values.
+    public static IApplicationBuilder UseWebDemoAssetCompression(this IApplicationBuilder app) =>
+        app.UseWhen(context => context.Request.Path == "/css/site.css" ||
+            context.Request.Path.StartsWithSegments("/_cellbridge/editors"),
+            branch => branch.UseResponseCompression());
 
     public static IEndpointRouteBuilder MapWebDemo(this IEndpointRouteBuilder app)
     {

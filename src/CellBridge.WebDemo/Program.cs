@@ -135,6 +135,7 @@ if (!app.Environment.IsDevelopment())
     app.UseExceptionHandler("/library/error");
     app.UseHsts();
 }
+app.UseWebDemoAssetCompression();
 app.UseStaticFiles();
 app.UseRouting();
 app.UseAuthentication();
