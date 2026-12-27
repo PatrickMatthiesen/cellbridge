@@ -99,7 +99,18 @@ internal static class ChangeFeedDiagnostics
             return (i => SaveAsync(id, i), async () =>
             {
                 var page = await ReadDocumentAsync(id, cursor);
-                Check(!page.ResetRequired && !page.HasMore && page.Checkpoint is not null);
+                // A concurrent save can move the head after selection. HasMore then
+                // stays true even on a short page. Keep one read per timer tick and
+                // pick up that save on the next poll or the final post-write drain.
+                Check(!page.ResetRequired);
+                Check(page.Checkpoint is not null);
+                var position = cursor.RevisionNumber;
+                foreach (var change in page.Changes)
+                {
+                    position++;
+                    Check(change.Kind == DocumentChangeKind.Saved && change.Revision == position);
+                }
+                Check(page.Checkpoint!.RevisionNumber == position);
                 cursor = page.Checkpoint!;
                 return page.Changes.Count;
             });

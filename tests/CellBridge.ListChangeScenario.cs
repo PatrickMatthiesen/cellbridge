@@ -59,6 +59,12 @@ internal static class ListChangeScenario
         await Failure(ListFailure.NotFound, () => Read(third.Checkpoint));
         await engine.CreateRecordAsync(owner, workspace, list.Id, request with { Id = Guid.NewGuid(), SchemaVersion = 2 });
         await engine.SetListGrantAsync(owner, workspace, list.Id, reader.Subject, ListAccess.Read);
+        // The authorization change is beyond the size of the first page. No page from
+        // this interval may be returned before the caller re-establishes the baseline.
+        var oldPage = await Read(initial.Checkpoint);
+        Assert.True(oldPage.ResetRequired);
+        Assert.Null(oldPage.Checkpoint);
+        Assert.Empty(oldPage.Changes);
         var reset = await Read(third.Checkpoint);
         Assert.True(reset.ResetRequired);
         Assert.Null(reset.Checkpoint);
@@ -69,6 +75,13 @@ internal static class ListChangeScenario
         var audit = await engine.GetAuditAsync(owner, workspace);
         await Read(fresh.Checkpoint);
         Assert.Equal(audit.Select(e => e.Id), (await engine.GetAuditAsync(owner, workspace)).Select(e => e.Id));
+
+        await engine.SetMembershipAsync(owner, workspace, reader.Subject, true, true, false);
+        var afterMembership = await Read(fresh.Checkpoint);
+        Assert.True(afterMembership.ResetRequired);
+        Assert.Null(afterMembership.Checkpoint);
+        Assert.Empty(afterMembership.Changes);
+        fresh = await Read(null);
 
         var archive = Assert.IsAssignableFrom<IListArchive>(engine);
         var archived = await archive.ArchiveListAsync(owner, workspace, list.Id, new(2, list.LifecycleVersion));

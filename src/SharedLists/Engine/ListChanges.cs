@@ -38,6 +38,8 @@ internal sealed partial class EfListEngine : IListChangeFeed
 
             var audit = db.AuditEvents.AsNoTracking().Where(row => row.WorkspaceId == workspaceId);
             var position = checkpoint?.Position ?? 0;
+            var continuing = checkpoint is not null;
+            var pending = audit.Where(e => e.Id > position);
             // Both providers lock this workspace's quota row before allocating an audit
             // identity. Another writer in the same workspace cannot commit past it.
             // Use the existing (workspace_id, id) key even when the list is quiet.
@@ -46,23 +48,21 @@ internal sealed partial class EfListEngine : IListChangeFeed
                 .Select(row => new
                 {
                     Head = audit.OrderByDescending(e => e.Id).Select(e => e.Id).FirstOrDefault(),
-                    Retained = position == 0 || audit.Any(e => e.Id == position)
+                    Retained = position == 0 || audit.Any(e => e.Id == position),
+                    // A revocation followed by a regrant invalidates the entire interval,
+                    // even if the change is beyond the requested page. Read this with
+                    // the high-water mark to avoid a separate permission-history query.
+                    Reset = continuing && pending.Any(e =>
+                        e.ListId == listId && (e.Action == "list.archive" || e.Action == "list.restore") ||
+                        e.TargetSubject == actor.Subject && (e.ListId == listId && e.Action == "grant.set" ||
+                            e.ListId == null && (e.Action == "membership.set" || e.Action == "membership.remove")))
                 }).SingleOrDefaultAsync(ct) ?? throw NotFound();
             var next = new ListChangeCheckpoint(workspaceId, listId, scope, window.Head);
             if (checkpoint is null) return new([], next, false, false);
-            if (!window.Retained || position > window.Head) return new([], null, false, true);
+            if (!window.Retained || position > window.Head || window.Reset) return new([], null, false, true);
             if (position == window.Head) return new([], next, false, false);
 
-            var pending = audit.Where(e => e.Id > position && e.Id <= window.Head);
-            // A revocation followed by a regrant must not reveal changes during the gap.
-            // Check the whole interval before returning even the first page.
-            if (await pending.AnyAsync(e =>
-                e.ListId == listId && (e.Action == "list.archive" || e.Action == "list.restore") ||
-                e.TargetSubject == actor.Subject && (e.ListId == listId && e.Action == "grant.set" ||
-                    e.ListId == null && (e.Action == "membership.set" || e.Action == "membership.remove")), ct))
-                return new([], null, false, true);
-
-            var rows = await pending.Where(e => e.ListId == listId &&
+            var rows = await pending.Where(e => e.Id <= window.Head && e.ListId == listId &&
                     (e.Action == "record.create" || e.Action == "record.update" || e.Action == "record.delete" ||
                      e.Action == "record.restore" || e.Action == "schema.publish" ||
                      e.Action == DiscussionStart || e.Action == DiscussionReply ||

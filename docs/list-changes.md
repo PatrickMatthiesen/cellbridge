@@ -4,6 +4,8 @@ Set `options.EnableChangeFeed = true` in `AddCellBridgeLists` to enable the
 HTTP route. In WebDemo set `Lists:EnableChangeFeed` when you configure Lists
 storage. The PostgreSQL and SQL Server engines implement `IListChangeFeed`.
 The optional adapter is independent of the [document feed](document-changes.md).
+Server-side .NET hosts can use [page refresh](list-refresh.md) to reload
+one query window and preview conflicts without replacing unsaved edits.
 
 ## Read and refresh
 

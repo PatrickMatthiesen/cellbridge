@@ -29,6 +29,8 @@ OData feed.
 Both providers also offer [grouped summaries](list-summaries.md),
 [parent and child rollups](list-rollups.md) and a
 [permission-aware change feed](list-changes.md). Each has its own HTTP opt-in.
+The [page refresh helper](list-refresh.md) separates incoming records from
+pending local edits and skips the record query on idle polls.
 Hosts can define [authenticated collection forms](list-forms.md) tied to a
 schema version. The SDK can also [calculate columns](list-calculations.md)
 on one authorized page without storing the results.
