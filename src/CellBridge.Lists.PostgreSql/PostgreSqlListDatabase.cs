@@ -46,6 +46,8 @@ internal sealed partial class EfListEngine
                   ('record_revisions', ARRAY['SELECT','INSERT','DELETE']),
                   ('deleted_records', ARRAY['SELECT','INSERT','DELETE']),
                   ('record_unique_values', ARRAY['SELECT','INSERT','DELETE']),
+                  ('record_discussions', ARRAY['SELECT','INSERT','UPDATE']),
+                  ('record_discussion_messages', ARRAY['SELECT','INSERT']),
                   ('create_receipts', ARRAY['SELECT','INSERT','DELETE']),
                   ('record_references', ARRAY['SELECT','INSERT','UPDATE','DELETE']),
                   ('saved_views', ARRAY['SELECT','INSERT','UPDATE','DELETE']),
@@ -92,8 +94,9 @@ internal sealed partial class EfListEngine
                   (SELECT count(*) FROM pg_class tbl
                     JOIN pg_policy p ON p.polrelid=tbl.oid AND p.polname='workspace_isolation'
                     WHERE tbl.oid IN (to_regclass('cellbridge_lists.record_revisions'),
-                      to_regclass('cellbridge_lists.deleted_records'), to_regclass('cellbridge_lists.record_unique_values'))
-                    AND tbl.relrowsecurity AND tbl.relforcerowsecurity AND p.polcmd='*')=3,
+                      to_regclass('cellbridge_lists.deleted_records'), to_regclass('cellbridge_lists.record_unique_values'),
+                      to_regclass('cellbridge_lists.record_discussions'), to_regclass('cellbridge_lists.record_discussion_messages'))
+                    AND tbl.relrowsecurity AND tbl.relforcerowsecurity AND p.polcmd='*')=5,
                   EXISTS (SELECT 1 FROM pg_index i
                     WHERE i.indrelid=to_regclass('cellbridge_lists.record_unique_values')
                       AND i.indexrelid=to_regclass('cellbridge_lists.record_unique_values_by_field')
@@ -105,7 +108,7 @@ internal sealed partial class EfListEngine
                 WHERE v.singleton AND r.rolname=current_user AND n.nspname='cellbridge_lists' AND c.relname='records'
                 """, connection);
             await using var reader = await command.ExecuteReaderAsync(ct);
-            if (!await reader.ReadAsync(ct) || reader.GetInt32(0) != 8)
+            if (!await reader.ReadAsync(ct) || reader.GetInt32(0) != 9)
                 throw new ListException(ListFailure.Unavailable, "The list schema version is missing or unsupported.");
             if (reader.GetBoolean(1) || reader.GetBoolean(2) || reader.GetBoolean(3) || reader.GetBoolean(4) ||
                 !reader.GetBoolean(5) || reader.GetBoolean(6) || !reader.GetBoolean(7) || !reader.GetBoolean(8))

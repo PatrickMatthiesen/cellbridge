@@ -16,7 +16,7 @@ namespace CellBridge.Lists.PostgreSql.Migrations
         // If you encounter a merge conflict in the line below, it means you need to
         // discard one of the migration branches and recreate its migrations on top of
         // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-        public override string LastMigrationId => "20261227000000_RecordHistory";
+        public override string LastMigrationId => "20261227120000_RecordDiscussions";
 
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
@@ -365,6 +365,104 @@ namespace CellBridge.Lists.PostgreSql.Migrations
                         .HasName("memberships_pkey");
 
                     b.ToTable("memberships", "cellbridge_lists");
+                });
+
+            modelBuilder.Entity("CellBridge.Lists.PostgreSql.RecordDiscussionMessageRow", b =>
+                {
+                    b.Property<Guid>("WorkspaceId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("workspace_id");
+
+                    b.Property<Guid>("ListId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("list_id");
+
+                    b.Property<Guid>("RecordId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("record_id");
+
+                    b.Property<Guid>("ThreadId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("thread_id");
+
+                    b.Property<Guid>("MessageId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("message_id");
+
+                    b.Property<string>("AuthorDisplayName")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("author_display_name");
+
+                    b.Property<DateTimeOffset>("CreatedUtc")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_utc");
+
+                    b.Property<int>("Ordinal")
+                        .HasColumnType("integer")
+                        .HasColumnName("ordinal");
+
+                    b.Property<string>("Text")
+                        .IsRequired()
+                        .HasMaxLength(2048)
+                        .HasColumnType("character varying(2048)")
+                        .HasColumnName("text");
+
+                    b.HasKey("WorkspaceId", "ListId", "RecordId", "ThreadId", "MessageId")
+                        .HasName("record_discussion_messages_pkey");
+
+                    b.HasIndex("WorkspaceId", "ListId", "RecordId", "ThreadId", "Ordinal")
+                        .IsUnique()
+                        .HasDatabaseName("record_discussion_messages_by_ordinal");
+
+                    b.ToTable("record_discussion_messages", "cellbridge_lists", t =>
+                        {
+                            t.HasCheckConstraint("record_discussion_messages_valid", "ordinal BETWEEN 1 AND 16");
+                        });
+                });
+
+            modelBuilder.Entity("CellBridge.Lists.PostgreSql.RecordDiscussionRow", b =>
+                {
+                    b.Property<Guid>("WorkspaceId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("workspace_id");
+
+                    b.Property<Guid>("ListId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("list_id");
+
+                    b.Property<Guid>("RecordId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("record_id");
+
+                    b.Property<Guid>("ThreadId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("thread_id");
+
+                    b.Property<long>("AnchorRevision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("anchor_revision");
+
+                    b.Property<int>("MessageCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("message_count");
+
+                    b.Property<bool>("Resolved")
+                        .HasColumnType("boolean")
+                        .HasColumnName("resolved");
+
+                    b.Property<long>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint")
+                        .HasColumnName("version");
+
+                    b.HasKey("WorkspaceId", "ListId", "RecordId", "ThreadId")
+                        .HasName("record_discussions_pkey");
+
+                    b.ToTable("record_discussions", "cellbridge_lists", t =>
+                        {
+                            t.HasCheckConstraint("record_discussions_valid", "anchor_revision > 0 AND version >= message_count AND message_count BETWEEN 1 AND 16");
+                        });
                 });
 
             modelBuilder.Entity("CellBridge.Lists.PostgreSql.RecordReferenceRow", b =>
@@ -770,6 +868,26 @@ namespace CellBridge.Lists.PostgreSql.Migrations
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired()
                         .HasConstraintName("memberships_workspace_id_fkey");
+                });
+
+            modelBuilder.Entity("CellBridge.Lists.PostgreSql.RecordDiscussionMessageRow", b =>
+                {
+                    b.HasOne("CellBridge.Lists.PostgreSql.RecordDiscussionRow", null)
+                        .WithMany()
+                        .HasForeignKey("WorkspaceId", "ListId", "RecordId", "ThreadId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("record_discussion_messages_thread_fk");
+                });
+
+            modelBuilder.Entity("CellBridge.Lists.PostgreSql.RecordDiscussionRow", b =>
+                {
+                    b.HasOne("CellBridge.Lists.PostgreSql.RecordTombstoneRow", null)
+                        .WithMany()
+                        .HasForeignKey("WorkspaceId", "ListId", "RecordId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("record_discussions_identity_fk");
                 });
 
             modelBuilder.Entity("CellBridge.Lists.PostgreSql.RecordReferenceRow", b =>

@@ -10,6 +10,7 @@ internal static class PostgreSqlListMigrationSql
     internal const string RecordHistoryMigrationId = "20261227000000_RecordHistory";
     internal const string ListArchiveMigrationId = "20261227100000_ListArchive";
     internal const string RecordUniqueValuesMigrationId = "20261227110000_RecordUniqueValues";
+    internal const string RecordDiscussionsMigrationId = "20261227120000_RecordDiscussions";
     internal const string ProductVersion = "10.0.4";
 
     // The SQL-created schemas need their original data transforms. Fresh databases

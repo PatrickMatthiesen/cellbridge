@@ -7,6 +7,9 @@ public sealed record ListActor(string Subject)
 {
     public ListActor(string subject, string? tenantId) : this(subject) => TenantId = tenantId;
     public string? TenantId { get; init; }
+    /// <summary>Optional presentation name supplied by the host for discussion messages.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DisplayName { get; init; }
 }
 
 [Flags]

@@ -64,7 +64,7 @@ public static class PostgreSqlListSetup
                 await using var version = new NpgsqlCommand(
                     "SELECT version FROM cellbridge_lists.schema_version", connection, transaction);
                 schemaVersion = await version.ExecuteScalarAsync(cancellationToken) as int?;
-                if (schemaVersion is not (>= 1 and <= 8))
+                if (schemaVersion is not (>= 1 and <= 9))
                     throw new InvalidOperationException("The list schema version is missing or unsupported.");
             }
         }
@@ -114,8 +114,8 @@ public static class PostgreSqlListSetup
         // EF is enlisted in this transaction so schema changes, data transforms and history commit together.
         await db.Database.MigrateAsync(cancellationToken);
         if (await db.SchemaVersions.AsNoTracking().Where(row => row.Singleton)
-                .Select(row => row.Version).SingleAsync(cancellationToken) != 8)
-            throw new InvalidOperationException("The list schema migration did not reach version 8.");
+                .Select(row => row.Version).SingleAsync(cancellationToken) != 9)
+            throw new InvalidOperationException("The list schema migration did not reach version 9.");
 
         await using (var ownership = new NpgsqlCommand("""
             SELECT EXISTS (
@@ -144,6 +144,8 @@ public static class PostgreSqlListSetup
             GRANT SELECT, INSERT, DELETE ON cellbridge_lists.create_receipts TO {quotedRole};
             GRANT SELECT, INSERT, DELETE ON cellbridge_lists.record_revisions, cellbridge_lists.deleted_records TO {quotedRole};
             GRANT SELECT, INSERT, DELETE ON cellbridge_lists.record_unique_values TO {quotedRole};
+            GRANT SELECT, INSERT, UPDATE ON cellbridge_lists.record_discussions TO {quotedRole};
+            GRANT SELECT, INSERT ON cellbridge_lists.record_discussion_messages TO {quotedRole};
             GRANT SELECT, INSERT, UPDATE ON cellbridge_lists.lists, cellbridge_lists.records TO {quotedRole};
             GRANT SELECT, INSERT, UPDATE ON cellbridge_lists.list_counters TO {quotedRole};
             GRANT INSERT ON cellbridge_lists.record_tombstones TO {quotedRole};
@@ -246,6 +248,7 @@ public static class PostgreSqlListSetup
         if (version >= 6) expected.Add(PostgreSqlListMigrationSql.RecordHistoryMigrationId);
         if (version >= 7) expected.Add(PostgreSqlListMigrationSql.ListArchiveMigrationId);
         if (version >= 8) expected.Add(PostgreSqlListMigrationSql.RecordUniqueValuesMigrationId);
+        if (version >= 9) expected.Add(PostgreSqlListMigrationSql.RecordDiscussionsMigrationId);
         await using var command = new NpgsqlCommand($"""
             SELECT array_agg("MigrationId" ORDER BY "MigrationId" COLLATE "C")
             FROM {SchemaName}."{MigrationsHistoryTable}"

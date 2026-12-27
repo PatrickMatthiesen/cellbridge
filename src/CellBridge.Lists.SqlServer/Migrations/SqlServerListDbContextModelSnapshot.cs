@@ -16,7 +16,7 @@ namespace CellBridge.Lists.SqlServer.Migrations
         // If you encounter a merge conflict in the line below, it means you need to
         // discard one of the migration branches and recreate its migrations on top of
         // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-        public override string LastMigrationId => "20261227000000_RecordHistory";
+        public override string LastMigrationId => "20261227120000_RecordDiscussions";
 
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
@@ -393,6 +393,106 @@ namespace CellBridge.Lists.SqlServer.Migrations
                     b.ToTable("memberships", "cellbridge_lists", t =>
                         {
                             t.HasCheckConstraint("memberships_subject_length", "DATALENGTH(subject) BETWEEN 2 AND 2048");
+                        });
+                });
+
+            modelBuilder.Entity("CellBridge.Lists.SqlServer.RecordDiscussionMessageRow", b =>
+                {
+                    b.Property<Guid>("WorkspaceId")
+                        .HasColumnType("uniqueidentifier")
+                        .HasColumnName("workspace_id");
+
+                    b.Property<Guid>("ListId")
+                        .HasColumnType("uniqueidentifier")
+                        .HasColumnName("list_id");
+
+                    b.Property<Guid>("RecordId")
+                        .HasColumnType("uniqueidentifier")
+                        .HasColumnName("record_id");
+
+                    b.Property<Guid>("ThreadId")
+                        .HasColumnType("uniqueidentifier")
+                        .HasColumnName("thread_id");
+
+                    b.Property<Guid>("MessageId")
+                        .HasColumnType("uniqueidentifier")
+                        .HasColumnName("message_id");
+
+                    b.Property<string>("AuthorDisplayName")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)")
+                        .HasColumnName("author_display_name")
+                        .UseCollation("Latin1_General_100_BIN2");
+
+                    b.Property<DateTimeOffset>("CreatedUtc")
+                        .HasColumnType("datetimeoffset")
+                        .HasColumnName("created_utc");
+
+                    b.Property<int>("Ordinal")
+                        .HasColumnType("int")
+                        .HasColumnName("ordinal");
+
+                    b.Property<string>("Text")
+                        .IsRequired()
+                        .HasMaxLength(2048)
+                        .HasColumnType("nvarchar(2048)")
+                        .HasColumnName("text")
+                        .UseCollation("Latin1_General_100_BIN2");
+
+                    b.HasKey("WorkspaceId", "ListId", "RecordId", "ThreadId", "MessageId")
+                        .HasName("record_discussion_messages_pkey");
+
+                    b.HasIndex("WorkspaceId", "ListId", "RecordId", "ThreadId", "Ordinal")
+                        .IsUnique()
+                        .HasDatabaseName("record_discussion_messages_by_ordinal");
+
+                    b.ToTable("record_discussion_messages", "cellbridge_lists", t =>
+                        {
+                            t.HasCheckConstraint("record_discussion_messages_valid", "ordinal BETWEEN 1 AND 16");
+                        });
+                });
+
+            modelBuilder.Entity("CellBridge.Lists.SqlServer.RecordDiscussionRow", b =>
+                {
+                    b.Property<Guid>("WorkspaceId")
+                        .HasColumnType("uniqueidentifier")
+                        .HasColumnName("workspace_id");
+
+                    b.Property<Guid>("ListId")
+                        .HasColumnType("uniqueidentifier")
+                        .HasColumnName("list_id");
+
+                    b.Property<Guid>("RecordId")
+                        .HasColumnType("uniqueidentifier")
+                        .HasColumnName("record_id");
+
+                    b.Property<Guid>("ThreadId")
+                        .HasColumnType("uniqueidentifier")
+                        .HasColumnName("thread_id");
+
+                    b.Property<long>("AnchorRevision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("anchor_revision");
+
+                    b.Property<int>("MessageCount")
+                        .HasColumnType("int")
+                        .HasColumnName("message_count");
+
+                    b.Property<bool>("Resolved")
+                        .HasColumnType("bit")
+                        .HasColumnName("resolved");
+
+                    b.Property<long>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint")
+                        .HasColumnName("version");
+
+                    b.HasKey("WorkspaceId", "ListId", "RecordId", "ThreadId")
+                        .HasName("record_discussions_pkey");
+
+                    b.ToTable("record_discussions", "cellbridge_lists", t =>
+                        {
+                            t.HasCheckConstraint("record_discussions_valid", "anchor_revision > 0 AND version >= message_count AND message_count BETWEEN 1 AND 16");
                         });
                 });
 
@@ -836,6 +936,26 @@ namespace CellBridge.Lists.SqlServer.Migrations
                         .OnDelete(DeleteBehavior.NoAction)
                         .IsRequired()
                         .HasConstraintName("memberships_workspace_id_fkey");
+                });
+
+            modelBuilder.Entity("CellBridge.Lists.SqlServer.RecordDiscussionMessageRow", b =>
+                {
+                    b.HasOne("CellBridge.Lists.SqlServer.RecordDiscussionRow", null)
+                        .WithMany()
+                        .HasForeignKey("WorkspaceId", "ListId", "RecordId", "ThreadId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("record_discussion_messages_thread_fk");
+                });
+
+            modelBuilder.Entity("CellBridge.Lists.SqlServer.RecordDiscussionRow", b =>
+                {
+                    b.HasOne("CellBridge.Lists.SqlServer.RecordTombstoneRow", null)
+                        .WithMany()
+                        .HasForeignKey("WorkspaceId", "ListId", "RecordId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("record_discussions_identity_fk");
                 });
 
             modelBuilder.Entity("CellBridge.Lists.SqlServer.RecordReferenceRow", b =>

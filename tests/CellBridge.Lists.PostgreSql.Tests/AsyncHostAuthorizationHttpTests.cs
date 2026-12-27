@@ -21,6 +21,119 @@ namespace CellBridge.Lists.PostgreSql.Tests;
 public sealed class AsyncHostAuthorizationHttpTests(ListDatabaseFixture database)
 {
     [PostgreSqlFact]
+    public async Task BuiltInDiscussionRoutesRequireOptInMembershipAndBothWriteGrants()
+    {
+        var workspace = await database.NewWorkspaceAsync("Discussion HTTP grants");
+        var engine = database.Engine;
+        var admin = database.AdminActor;
+        const string subject = "discussion:http:reader";
+        await engine.SetMembershipAsync(admin, workspace, subject, true, false, false);
+        var list = await engine.CreateListAsync(admin, workspace, new(Guid.NewGuid(), "Discussion HTTP", []));
+        var record = await engine.CreateRecordAsync(admin, workspace, list.Id, new(Guid.NewGuid(), 1, []));
+        var path = $"/api/workspaces/{workspace}/lists/{list.Id}/records/{record.Id}/discussions";
+        var start = new StartRecordDiscussionRequest(Guid.NewGuid(), 1, "Discussion text");
+        await using var disabled = await HttpHost.CreateAsync(engine, admin.Subject, tenant: null);
+        using var disabledGet = await disabled.Client.GetAsync(path);
+        using var disabledPost = await disabled.Client.PostAsJsonAsync(path, start);
+        Assert.Equal(HttpStatusCode.NotFound, disabledGet.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, disabledPost.StatusCode);
+
+        await using var host = await HttpHost.CreateAsync(engine, subject, tenant: null, enableDiscussions: true);
+        await engine.SetListGrantAsync(admin, workspace, list.Id, subject, ListAccess.Read);
+        using var allowedRead = await host.Client.GetAsync(path);
+        using var deniedWrite = await host.Client.PostAsJsonAsync(path, start);
+        Assert.Equal(HttpStatusCode.OK, allowedRead.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, deniedWrite.StatusCode);
+        await engine.SetListGrantAsync(admin, workspace, list.Id, subject, ListAccess.Write);
+        using var deniedRead = await host.Client.GetAsync(path);
+        using var writeWithoutRead = await host.Client.PostAsJsonAsync(path, start);
+        Assert.Equal(HttpStatusCode.NotFound, deniedRead.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, writeWithoutRead.StatusCode);
+
+        await engine.SetListGrantAsync(admin, workspace, list.Id, subject, ListAccess.Read | ListAccess.Write);
+        host.Client.DefaultRequestHeaders.Add("Cookie", "session=human");
+        using var csrf = await host.Client.PostAsJsonAsync(path, start);
+        Assert.Equal(HttpStatusCode.BadRequest, csrf.StatusCode);
+        Assert.Contains("antiforgery", await csrf.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        host.Client.DefaultRequestHeaders.Remove("Cookie");
+        using var spoofedAuthor = await host.Client.PostAsJsonAsync(path,
+            new { start.ThreadId, start.ExpectedRecordRevision, start.Text, authorDisplayName = "Spoofed" });
+        Assert.Equal(HttpStatusCode.BadRequest, spoofedAuthor.StatusCode);
+        using var allowedWrite = await host.Client.PostAsJsonAsync(path, start);
+        Assert.Equal(HttpStatusCode.Created, allowedWrite.StatusCode);
+
+        await engine.SetListGrantAsync(admin, workspace, list.Id, subject, ListAccess.Read);
+        var threadPath = $"{path}/{start.ThreadId}";
+        using var deniedReply = await host.Client.PostAsJsonAsync(threadPath + "/replies", new ReplyToRecordDiscussionRequest(Guid.NewGuid(), 1, "Reply"));
+        using var deniedResolve = await host.Client.PatchAsJsonAsync(threadPath, new SetRecordDiscussionResolutionRequest(1, true));
+        Assert.Equal(HttpStatusCode.NotFound, deniedReply.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, deniedResolve.StatusCode);
+        using var read = await host.Client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.OK, read.StatusCode);
+        Assert.True(read.Headers.CacheControl!.NoStore);
+        var body = await read.Content.ReadAsStringAsync();
+        Assert.Contains("Test display name", body, StringComparison.Ordinal);
+        Assert.DoesNotContain(subject, body, StringComparison.Ordinal);
+
+        host.Client.DefaultRequestHeaders.Authorization = null;
+        using var anonymous = await host.Client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+    }
+
+    [PostgreSqlFact]
+    public async Task HostPolicyGuardsDiscussionsAndFeedOnEveryRequest()
+    {
+        var domain = "discussion:http:" + Guid.NewGuid().ToString("N");
+        var workspace = Guid.NewGuid();
+        const string tenant = "tenant:discussions";
+        const string subject = "discussion:policy:actor";
+        await PostgreSqlListSetup.RegisterHostWorkspaceAsync(database.AdminSource!, workspace, "Host discussions", domain, tenant);
+        var provider = new HttpProvider(domain);
+        var engine = new PostgreSqlListEngine(database.RuntimeSource!, new ListLimits(), provider);
+        var actor = new ListActor(subject, tenant);
+        var list = await engine.CreateListAsync(actor, workspace, new(Guid.NewGuid(), "Host record", []));
+        var record = await engine.CreateRecordAsync(actor, workspace, list.Id, new(Guid.NewGuid(), 1, []));
+        await using var host = await HttpHost.CreateAsync(engine, subject, tenant, enableDiscussions: true);
+        var listPath = $"/api/workspaces/{workspace}/lists/{list.Id}";
+        var path = $"{listPath}/records/{record.Id}/discussions";
+        var cursor = JsonNode.Parse(await host.Client.GetStringAsync(listPath + "/changes"))!["cursor"]!.GetValue<string>();
+        var feed = listPath + "/changes?cursor=" + Uri.EscapeDataString(cursor);
+        var start = new StartRecordDiscussionRequest(Guid.NewGuid(), 1, "Private text");
+        provider.DenyReads = true;
+        using var readDenied = await host.Client.GetAsync(path);
+        using var startWithoutRead = await host.Client.PostAsJsonAsync(path, start);
+        using var feedWithoutRead = await host.Client.GetAsync(feed);
+        Assert.Equal(HttpStatusCode.NotFound, readDenied.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, startWithoutRead.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, feedWithoutRead.StatusCode);
+
+        provider.DenyReads = false;
+        provider.DenyWrites = true;
+        using var startWithoutWrite = await host.Client.PostAsJsonAsync(path, start);
+        Assert.Equal(HttpStatusCode.NotFound, startWithoutWrite.StatusCode);
+        provider.DenyWrites = false;
+        using var started = await host.Client.PostAsJsonAsync(path, start);
+        Assert.Equal(HttpStatusCode.Created, started.StatusCode);
+        var thread = $"{path}/{start.ThreadId}";
+        using var reply = await host.Client.PostAsJsonAsync(thread + "/replies", new ReplyToRecordDiscussionRequest(Guid.NewGuid(), 1, "Private reply"));
+        Assert.Equal(HttpStatusCode.Created, reply.StatusCode);
+        using var stale = await host.Client.PatchAsJsonAsync(thread, new SetRecordDiscussionResolutionRequest(1, true));
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.Contains("The discussion version changed.", await stale.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        using var resolved = await host.Client.PatchAsJsonAsync(thread, new SetRecordDiscussionResolutionRequest(2, true));
+        Assert.Equal(HttpStatusCode.OK, resolved.StatusCode);
+
+        var body = await host.Client.GetStringAsync(feed);
+        var changes = JsonNode.Parse(body)!["changes"]!.AsArray();
+        Assert.Equal(3, changes.Count);
+        Assert.All(changes, change => Assert.Equal(("record.discussion", record.Id.ToString("D"), "1"),
+            (change!["kind"]!.GetValue<string>(), change["recordId"]!.GetValue<string>(), change["revision"]!.GetValue<string>())));
+        Assert.DoesNotContain("Private", body, StringComparison.Ordinal);
+        Assert.DoesNotContain(start.ThreadId.ToString("D"), body, StringComparison.Ordinal);
+        Assert.DoesNotContain(subject, body, StringComparison.Ordinal);
+    }
+
+    [PostgreSqlFact]
     public async Task SpreadsheetPreviewAndApplyUseTheSameDefaultsAcrossReceiptRetries()
     {
         var workspace = await database.NewWorkspaceAsync("spreadsheet defaults");
@@ -186,7 +299,7 @@ public sealed class AsyncHostAuthorizationHttpTests(ListDatabaseFixture database
     {
         public HttpClient Client { get; } = client;
 
-        public static async Task<HttpHost> CreateAsync(IListEngine engine, string subject, string? tenant)
+        public static async Task<HttpHost> CreateAsync(IListEngine engine, string subject, string? tenant, bool enableDiscussions = false)
         {
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
@@ -197,9 +310,11 @@ public sealed class AsyncHostAuthorizationHttpTests(ListDatabaseFixture database
             builder.Services.AddCellBridgeLists(options =>
             {
                 options.ActorResolver = context => context.User.FindFirst("sub") is { } claim
-                    ? new ListActor(claim.Value, tenant)
+                    ? new ListActor(claim.Value, tenant) { DisplayName = "Test display name" }
                     : null;
                 options.IntegrationAuthenticationScheme = "integration";
+                options.EnableRecordDiscussions = enableDiscussions;
+                options.EnableChangeFeed = enableDiscussions;
             });
             var app = builder.Build();
             app.UseAuthentication();

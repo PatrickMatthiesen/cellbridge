@@ -91,6 +91,7 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
         Configure(modelBuilder.Entity<ListGrantRow>(), "list_grants", [nameof(ListGrantRow.WorkspaceId), nameof(ListGrantRow.ListId), nameof(ListGrantRow.Subject)]);
         Configure(modelBuilder.Entity<RecordRow>(), "records", [nameof(RecordRow.WorkspaceId), nameof(RecordRow.ListId), nameof(RecordRow.RecordId)]);
         ConfigureRecordHistory(modelBuilder);
+        RecordDiscussionModel.Configure(modelBuilder);
         Configure(modelBuilder.Entity<RecordTombstoneRow>(), "record_tombstones", [nameof(RecordTombstoneRow.WorkspaceId), nameof(RecordTombstoneRow.ListId), nameof(RecordTombstoneRow.RecordId)]);
         Configure(modelBuilder.Entity<CreateReceiptRow>(), "create_receipts", [nameof(CreateReceiptRow.WorkspaceId), nameof(CreateReceiptRow.ListId), nameof(CreateReceiptRow.RecordId)]);
         Configure(modelBuilder.Entity<RecordReferenceRow>(), "record_references", [nameof(RecordReferenceRow.WorkspaceId), nameof(RecordReferenceRow.SourceListId), nameof(RecordReferenceRow.SourceRecordId), nameof(RecordReferenceRow.FieldId)]);

@@ -60,7 +60,7 @@ public sealed class SqlServerListsPersistenceTests(SqlServerFixture fixture)
     }
 
     [Fact]
-    public async Task ReceiptExpiryHistoryArchiveAndUniqueValueMigrationsPreserveExistingRecords()
+    public async Task ListsMigrationsIncludingDiscussionUpgradePreserveExistingRecords()
     {
         database = await fixture.CreateDatabaseAsync();
         var options = Options();
@@ -81,7 +81,10 @@ public sealed class SqlServerListsPersistenceTests(SqlServerFixture fixture)
             await original.CommitAsync();
         }
         await using (var prior = new SqlServerListDbContext(options))
-            await prior.GetService<IMigrator>().MigrateAsync("20261227000000_RecordHistory");
+        {
+            await prior.GetService<IMigrator>().MigrateAsync("20261227110000_RecordUniqueValues");
+            Assert.DoesNotContain("20261227120000_RecordDiscussions", await prior.Database.GetAppliedMigrationsAsync());
+        }
         await new SqlServerListMigrator(options).MigrateAsync();
         await using var scope = await SqlServerListWorkspaceTransaction.OpenAsync(options, first);
         Assert.Equal("Retained", (await scope.Context.Workspaces.SingleAsync()).Name);
@@ -93,6 +96,9 @@ public sealed class SqlServerListsPersistenceTests(SqlServerFixture fixture)
         Assert.Equal((record, 3L, 7L, json), (row.RecordId, row.Revision, row.Number, row.ValuesJson));
         Assert.Empty(await scope.Context.RecordRevisions.ToListAsync());
         Assert.Empty(await scope.Context.DeletedRecords.ToListAsync());
+        Assert.Empty(await scope.Context.Set<RecordDiscussionRow>().ToListAsync());
+        Assert.Empty(await scope.Context.Set<RecordDiscussionMessageRow>().ToListAsync());
+        Assert.Contains("20261227120000_RecordDiscussions", await scope.Context.Database.GetAppliedMigrationsAsync());
         Assert.Equal(0, await scope.Context.Database.SqlQueryRaw<int>("""
             SELECT COUNT(*) AS Value FROM cellbridge_lists.record_unique_values
             """).SingleAsync());

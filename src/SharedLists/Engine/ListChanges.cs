@@ -64,12 +64,16 @@ internal sealed partial class EfListEngine : IListChangeFeed
 
             var rows = await pending.Where(e => e.ListId == listId &&
                     (e.Action == "record.create" || e.Action == "record.update" || e.Action == "record.delete" ||
-                     e.Action == "record.restore" || e.Action == "schema.publish"))
+                     e.Action == "record.restore" || e.Action == "schema.publish" ||
+                     e.Action == DiscussionStart || e.Action == DiscussionReply ||
+                     e.Action == DiscussionResolve || e.Action == DiscussionReopen))
                 .OrderBy(e => e.Id).Take(size + 1)
                 .Select(e => new { e.Id, e.Action, e.RecordId, e.Revision, e.Utc }).ToListAsync(ct);
             bool more = rows.Count > size;
             if (more) next = next with { Position = rows[size - 1].Id };
-            return new(rows.Take(size).Select(e => new ListChange(e.Action, e.RecordId, e.Revision, e.Utc)).ToArray(),
+            return new(rows.Take(size).Select(e => new ListChange(
+                e.Action is DiscussionStart or DiscussionReply or DiscussionResolve or DiscussionReopen
+                    ? "record.discussion" : e.Action, e.RecordId, e.Revision, e.Utc)).ToArray(),
                 next, more, false);
         }, [(listId, ListAuthorizationAction.Read)], ct);
     }

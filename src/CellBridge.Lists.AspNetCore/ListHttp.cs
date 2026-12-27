@@ -68,6 +68,7 @@ public static partial class CellBridgeListsExtensions
             return Results.NoContent();
         });
         MapRecordHistory(group);
+        MapRecordDiscussions(group);
         Map(group, "POST", "/{listId:guid}/records/batch-mutations", ApplyRecordBatchAsync);
         Map(group, "GET", "/{listId:guid}/changes", ReadListChangesAsync);
         MapListArchive(group);
@@ -149,7 +150,8 @@ public static partial class CellBridgeListsExtensions
                         {
                             var auth = await context.AuthenticateAsync(scheme);
                             integration = auth.Succeeded && auth.Principal?.Identity?.IsAuthenticated == true
-                                && ResolveIntegrationActor(context, auth.Principal, options) == actor;
+                                && ResolveIntegrationActor(context, auth.Principal, options) is { } integrationActor
+                                && integrationActor.Subject == actor.Subject && integrationActor.TenantId == actor.TenantId;
                         }
                         if (!integration) await context.RequestServices.GetRequiredService<IAntiforgery>().ValidateRequestAsync(context);
                     }
@@ -186,6 +188,10 @@ public static partial class CellBridgeListsExtensions
             "Schema changed." or "The current schema version is required." or "The list schema changed." or
             "The list changed while the export was being generated." or
             "The record revision changed." or "That record ID was already used." or
+            "The discussion version changed." or "The discussion thread ID was already used." or
+            "The discussion message ID was already used." or "Reopen the discussion before replying." or
+            "The discussion already has the requested state." or "The record has reached its discussion thread limit." or
+            "The discussion thread has reached its message limit." or "The discussion message exceeds its byte limit." or
             "Body limit exceeded." or "Record body limit exceeded." or "Filter limit exceeded." or
             "Filter count exceeds the configured limit." or "Field count exceeds the configured limit." or
             "XLSX cell text exceeds 32767 UTF-16 units." or

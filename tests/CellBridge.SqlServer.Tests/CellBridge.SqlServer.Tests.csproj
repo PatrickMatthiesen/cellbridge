@@ -17,6 +17,7 @@
     <Compile Include="../CellBridge.GraphFixture.cs" Link="GraphFixture.cs" />
     <Compile Include="../ListsTypedQueryScenario.cs" Link="ListsTypedQueryScenario.cs" />
     <Compile Include="../ListsFieldConstraintsScenario.cs" Link="ListsFieldConstraintsScenario.cs" />
+    <Compile Include="../ListDiscussionScenario.cs" Link="ListDiscussionScenario.cs" />
     <Compile Include="../ListViewPresentationScenario.cs" Link="ListViewPresentationScenario.cs" />
     <Compile Include="../ListSummaryScenario.cs" Link="ListSummaryScenario.cs" />
     <Compile Include="../ListRecordBatchScenario.cs" Link="ListRecordBatchScenario.cs" />
