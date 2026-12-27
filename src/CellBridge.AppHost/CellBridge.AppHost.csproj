@@ -13,5 +13,7 @@
     <PackageReference Include="Aspire.Hosting.PostgreSQL" Version="17.1.0-preview.1.26618.1" />
     <PackageReference Include="Aspire.Hosting.Python" Version="17.1.0-preview.1.26618.1" />
     <PackageReference Include="Aspire.Hosting.Dotnet" Version="17.1.0-preview.1.26618.1" />
+    <!-- Aspire.Hosting pulls in 18.1.0. Keep the patched version until Aspire raises its minimum. -->
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
 </Project>
