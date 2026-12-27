@@ -413,7 +413,7 @@ public sealed partial class LibraryIntegrationTests
         }
         public static async Task<Fixture> Start(bool notebooks = false, string mount = "",
             Func<IDocumentRepository, IDocumentRepository>? decorate = null,
-            Action<WebApplicationBuilder>? configure = null, StorageProvider? storage = null)
+            Action<WebApplicationBuilder>? configure = null, StorageProvider? storage = null, bool mapProtocol = false)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions
             { ApplicationName = typeof(WebDemoEndpoints).Assembly.GetName().Name, EnvironmentName = "Development" });
@@ -449,7 +449,7 @@ public sealed partial class LibraryIntegrationTests
             app.UseAuthorization();
             app.UseAntiforgery();
             app.MapWebDemo();
-            if (notebooks) app.MapCellBridge();
+            if (notebooks || mapProtocol) app.MapCellBridge();
             app.MapGet("/test-sign-in/{subject}", async (HttpContext context, string subject, bool create) =>
             {
                 var claims = new List<Claim> { new(CellBridgeActor.SubjectClaim, subject), new(ClaimTypes.Name, subject) };

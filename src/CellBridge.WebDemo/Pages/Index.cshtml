@@ -162,6 +162,7 @@
                         }
                         @if (document.ResourceId != Guid.Empty)
                         {
+                            <a class="button button-quiet" asp-page="/History" asp-route-resourceId="@document.ResourceId">Saved history</a>
                             <a class="button button-quiet" href="@Url.Content($"~/_layouts/15/sharedialog.aspx?resourceId={document.ResourceId}")">Copy link / access</a>
                             @if (followsEnabled && DocumentFollows.Supports(document.Path))
                             {

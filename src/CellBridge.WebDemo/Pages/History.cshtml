@@ -1,0 +1,76 @@
+@page "/library/history/{resourceId:guid}"
+@model CellBridge.WebDemo.Pages.HistoryModel
+@{
+    ViewData["Title"] = "Saved history";
+}
+
+<main class="shell">
+    <p><a class="text-link" asp-page="/Index">Back to the library</a></p>
+    <h1>Saved history</h1>
+    @if (Model.ErrorMessage is { } error)
+    {
+        <p role="alert">@error</p>
+        <a class="button button-quiet" asp-page="/History" asp-route-resourceId="@Model.ResourceId">First page</a>
+    }
+    else
+    {
+        <h2 class="history-filename">@Model.FileName</h2>
+        @if (Model.IsOneNoteSection)
+        {
+            <p>Each downloadable revision is a snapshot of the whole OneNote section. OneNote's Page Versions shows revisions of individual pages inside a section.</p>
+            <p>If a revision is incomplete or cannot be exported, use <strong>Check download</strong> on the next older revision. Download a complete .one file and open it as a separate copy in OneNote. Keep the shared section in place.</p>
+        }
+        else if (Model.IsOneNoteIndex)
+        {
+            <p>This file is the OneNote notebook's table of contents. To recover section content, open the history of the section's .one file in the library.</p>
+        }
+        @if (Model.Revisions.Count == 0)
+        {
+            <p>No saved revisions are available on this page.</p>
+        }
+        else
+        {
+            <ul class="history-list" aria-label="Saved revisions">
+                @foreach (var revision in Model.Revisions)
+                {
+                    <li class="history-row" data-check-export="@(revision.CheckExport ? "true" : null)">
+                        <div>
+                            <strong>Revision @revision.Number</strong>
+                            <time datetime="@revision.SavedUtc.ToString("O", System.Globalization.CultureInfo.InvariantCulture)">@revision.SavedUtc.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", System.Globalization.CultureInfo.InvariantCulture)</time>
+                        </div>
+                        @if (revision.CheckExport)
+                        {
+                            <button type="button" class="button button-quiet" aria-label="Check revision @revision.Number" hidden>Check download</button>
+                        }
+                        <a class="button button-quiet" href="@Url.Content(revision.DownloadPath)" download="@Model.FileName"
+                           aria-label="Download revision @revision.Number">Download</a>
+                        @if (revision.CheckExport)
+                        {
+                            <p class="history-status" role="status"></p>
+                        }
+                    </li>
+                }
+            </ul>
+        }
+        @if (Model.IsLaterPage || Model.NextCursor is not null)
+        {
+            <nav class="toolbar" aria-label="History pages">
+                @if (Model.IsLaterPage)
+                {
+                    <a class="button button-quiet" asp-page="/History" asp-route-resourceId="@Model.ResourceId">First page</a>
+                }
+                @if (Model.NextCursor is not null)
+                {
+                    <a class="button button-quiet" rel="next" asp-page="/History" asp-route-resourceId="@Model.ResourceId" asp-route-cursor="@Model.NextCursor">Older revisions</a>
+                }
+            </nav>
+        }
+    }
+</main>
+
+@section Scripts {
+    @if (Model.Revisions.Any(revision => revision.CheckExport))
+    {
+        <script src="~/js/library-history.js" asp-append-version="true" defer></script>
+    }
+}

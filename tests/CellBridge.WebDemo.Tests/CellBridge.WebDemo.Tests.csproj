@@ -13,6 +13,8 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../CellBridge.GraphFixture.cs" Link="GraphFixture.cs" />
+    <Compile Include="../CellBridge.OneNoteEditFixture.cs" Link="OneNoteEditFixture.cs" />
     <Compile Include="../CellBridge.Storage.Tests/RepositoryTestProxy.cs" Link="RepositoryTestProxy.cs" />
     <Using Include="Xunit" />
     <ProjectReference Include="../../src/CellBridge.Editors.AspNetCore/CellBridge.Editors.AspNetCore.csproj" />

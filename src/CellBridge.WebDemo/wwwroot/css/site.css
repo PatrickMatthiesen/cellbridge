@@ -73,4 +73,12 @@ kbd { border: 1px solid var(--line); padding: 3px 6px; color: var(--muted); font
 .note-copy summary { cursor: pointer; }
 .note-copy[open] { flex-basis: 100%; }
 .note-copy input { margin: 6px 0; }
+.history-filename { overflow-wrap: anywhere; }
+.history-list { list-style: none; padding: 0; }
+.history-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: 12px 0; border-top: 1px solid var(--line); }
+.history-row > div { flex: 1 1 220px; }
+.history-row time { display: block; color: var(--muted); font-size: .85rem; }
+.history-row button[aria-disabled="true"] { opacity: .65; cursor: wait; }
+.history-status { flex: 1 0 100%; margin: 0; font-size: .85rem; }
+.history-status:empty { position: absolute; }
 @media (max-width: 580px) { .shell { padding: 26px 18px 48px; }.masthead { padding-bottom: 38px; }.masthead-row { align-items: start; margin-top: 34px; }.catalog-mark { display: none; } h1 { font-size: clamp(3.4rem, 16vw, 5.5rem); }.toolbar { align-items: start; flex-direction: column; }.search { width: 100%; }.file-grid { grid-template-columns: 1fr; }.file-card { min-height: 270px; } }
