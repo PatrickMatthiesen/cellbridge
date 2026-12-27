@@ -4,6 +4,7 @@ using System.Net.WebSockets;
 using System.Text.Json;
 using CellBridge.AspNetCore;
 using CellBridge.Authentication;
+using CellBridge.Client;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
 using DocumentFormat.OpenXml.Packaging;
@@ -22,6 +23,43 @@ public sealed class BrowserPresenceTests
     private const string OwnerName = "Document Owner";
     private const string PeerName = "Editing Peer";
     private const DocumentAccess ReadWrite = DocumentAccess.Read | DocumentAccess.Write;
+
+    [Theory]
+    [InlineData("docx", "word")]
+    [InlineData("xlsx", "workbooks")]
+    [InlineData("pptx", "slides")]
+    public async Task ProgrammaticEditLeaseDoesNotAppearInBrowserPresence(string type, string route)
+    {
+        TestServer? testServer = null;
+        await using var fixture = await BrowserEditorFixture.StartAsync(services => services.AddSingleton<TimeProvider>(provider =>
+        {
+            testServer = Assert.IsType<TestServer>(provider.GetRequiredService<IServer>());
+            return TimeProvider.System;
+        }), enableOfficeRealTime: false);
+        using var owner = fixture.CreateClient();
+        var cookie = await SignInForLiveAsync(owner, OwnerSubject, OwnerName);
+        var (id, download) = await BrowserEditorFixture.CreateDocumentAsync(owner, $"Programmatic.{type}", type);
+        await SetAccessAsync(fixture.Service, id, ReadWrite);
+        var documentUri = new Uri(owner.BaseAddress!, download.Split('?')[0]);
+        await using var writer = await CellBridgeDocumentSession.OpenAsync(fixture.CreateTransport(new(PeerIdentity)), documentUri,
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter, EnableRealTime = false, AutomaticallyRenewParticipation = false });
+
+        var control = Assert.IsType<DocumentControlRead>(await fixture.Service.Provider.Documents.ReadControlAsync(id));
+        var editor = Assert.Single(control.Editors);
+        Assert.Equal(writer.ClientId, editor.ClientId);
+        Assert.Equal(PeerIdentity, editor.Owner);
+        Assert.True(editor.AsEditor);
+        Assert.True(editor.ExpiresUtc > control.UtcNow);
+
+        var path = $"/api/{route}/{id:D}";
+        var view = await ReadViewAsync(owner, path);
+        var tabId = Guid.NewGuid();
+        await AssertPresenceAsync(owner, path, view, tabId, view.Version, canWrite: true);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var socket = await ConnectLiveAsync(Assert.IsType<TestServer>(testServer), path, cookie, timeout.Token);
+        await SendLiveAsync(socket, new { view.PresenceScope, tabId }, timeout.Token);
+        await ReadLiveSnapshotAsync(socket, view.Version, timeout.Token);
+    }
 
     [Theory]
     [InlineData("docx", "word")]
