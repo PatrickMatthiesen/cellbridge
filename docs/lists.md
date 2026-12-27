@@ -24,6 +24,7 @@ ASP.NET Core adapter maps native JSON endpoints, exports and a limited read-only
 OData feed.
 `IListRecordHistory` adds [record history and recovery](lists-history.md).
 `IListArchive` adds [list archive and recovery](list-archive.md).
+`IListRecordBatchMutations` adds [atomic record patches and deletes](list-batch.md).
 `SqlServerListEngine` supports paged queries, record changes, references, saved
 views and audit.
 
@@ -54,9 +55,9 @@ A grant administrator can assign grants to themselves. That power does not
 implicitly grant record access. All list readers can read every field and record
 in that list. Put confidential fields in a separately restricted list.
 
-The built-in provider takes a shared workspace authorization lock before reading
-permissions and holds it through the transaction. Built-in authority changes
-take the conflicting exclusive lock. Operations ordered after a committed
+Ordinary list operations take a shared workspace authorization lock before reading
+permissions and hold it through the transaction. Built-in authority changes and
+atomic record batches take the exclusive lock. Operations ordered after a committed
 revocation are denied; an operation ordered before it may finish. Revocation
 cannot retract already delivered data. Workspace RLS backs up these application
 checks and does not replace list grants or host policy decisions.
@@ -274,8 +275,10 @@ To continue, repeat the same query including the projection and pass the
 The last page omits this header. Export cursors work across CSV and XLSX.
 Native queries and OData each use their own cursors.
 
-For full-view downloads, CSV/TSV and XLSX imports, and conditional batch writes,
+For full-view downloads, CSV/TSV and XLSX imports, and individual batch writes,
 see the [spreadsheet exchange guide](list-spreadsheet-exchange.md).
+See [atomic record batches](list-batch.md) for conditional patches and deletes
+that commit together.
 
 CSV prefixes formula-triggering text; XLSX stores text as strings,
 booleans as boolean cells and dates/timestamps as date cells where representable.

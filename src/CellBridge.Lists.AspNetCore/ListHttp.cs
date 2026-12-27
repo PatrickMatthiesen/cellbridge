@@ -68,6 +68,7 @@ public static partial class CellBridgeListsExtensions
             return Results.NoContent();
         });
         MapRecordHistory(group);
+        Map(group, "POST", "/{listId:guid}/records/batch-mutations", ApplyRecordBatchAsync);
         Map(group, "GET", "/{listId:guid}/changes", ReadListChangesAsync);
         MapListArchive(group);
         MapResourceLinks(group);
@@ -288,7 +289,7 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
     {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         PropertyNameCaseInsensitive = false,
-        Converters = { new JsonStringEnumConverter() },
+        Converters = { new JsonStringEnumConverter<ListRecordBatchOperationKind>(allowIntegerValues: false), new JsonStringEnumConverter() },
         RespectNullableAnnotations = true,
         RespectRequiredConstructorParameters = true,
     };

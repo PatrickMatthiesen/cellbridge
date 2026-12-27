@@ -134,6 +134,45 @@ public static partial class ListValidation
         return result;
     }
 
+    public static void ValidateRecordBatch(ListRecordBatchRequest request, ListLimits limits)
+    {
+        Require(request.SchemaVersion > 0 && request.Operations is { Count: > 0 },
+            "A positive schema version and at least one operation are required.");
+        Budget(request.Operations.Count <= ListRecordBatchRequest.MaxOperations, "Too many record batch operations.");
+        var records = new HashSet<Guid>();
+        foreach (var operation in request.Operations)
+        {
+            Require(operation is not null && operation.RecordId != Guid.Empty && operation.ExpectedRevision > 0,
+                "A record ID and positive expected revision are required for every operation.");
+            Require(records.Add(operation.RecordId), "Each record ID may appear only once in a batch.");
+            if (operation.Operation == ListRecordBatchOperationKind.Delete)
+            {
+                Require(operation.Changes is null, "A delete cannot contain changes.");
+                continue;
+            }
+            Require(operation.Operation == ListRecordBatchOperationKind.Patch && operation.Changes is { Count: > 0 },
+                "A patch must contain at least one change.");
+            Budget(operation.Changes.Count <= limits.MaxFields, "Too many field changes.");
+
+            using var buffer = new CountingBuffer();
+            using var writer = new Utf8JsonWriter(buffer);
+            var fields = new HashSet<Guid>();
+            writer.WriteStartArray();
+            foreach (var change in operation.Changes)
+            {
+                Require(change is not null && change.FieldId != Guid.Empty && fields.Add(change.FieldId),
+                    "Each change must name a distinct field.");
+                Require(!change.Remove || change.Value is null, "Removal cannot also contain a value.");
+                if (change.Value is not null) WriteValue(writer, change.Value);
+                Budget(writer.BytesCommitted + writer.BytesPending <= limits.MaxRecordBytes,
+                    "Patch values exceed the configured byte limit.");
+            }
+            writer.WriteEndArray();
+            Budget(writer.BytesCommitted + writer.BytesPending <= limits.MaxRecordBytes,
+                "Patch values exceed the configured byte limit.");
+        }
+    }
+
     public static void ValidateQuery(ListDefinition definition, ListQuery query, ListLimits limits)
     {
         ArgumentNullException.ThrowIfNull(query);

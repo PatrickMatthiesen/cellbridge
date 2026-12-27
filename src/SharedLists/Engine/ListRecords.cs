@@ -119,31 +119,11 @@ internal sealed partial class EfListEngine
         {
             var context = await ReadMutationContextAsync(db, connection, transaction, workspaceId, listId,
                 recordId, actor.Subject, ListAccess.Read | ListAccess.Write, deleteLock: false, ct, authorization);
-            var definition = context.Definition;
-            if (request.SchemaVersion != definition.SchemaVersion) throw Conflict("The current schema version is required.");
-            var current = context.Record ?? throw NotFound();
-            if (current.Revision != request.ExpectedRevision) throw Conflict("The record revision changed.");
-
-            var values = ListValidation.ApplyChanges(definition, current.Values, request.Changes, _limits);
-            var changedReferenceIds = request.Changes
-                .Where(change => definition.Fields.Any(field => field.Id == change.FieldId && field.Type == ListFieldType.Reference))
-                .Select(change => change.FieldId).ToHashSet();
-            var assignedReferenceIds = request.Changes.Where(x => !x.Remove).Select(x => x.FieldId).ToHashSet();
-            assignedReferenceIds.IntersectWith(changedReferenceIds);
-            var references = ReferenceAssignments(definition, values, assignedReferenceIds);
-            if (references.Count != 0)
-                await ValidateReferenceAssignmentsAsync(db, connection, transaction, workspaceId, actor.Subject, references, ct, authorization);
-            var normalizedValues = ListJson.NormalizeOwnedRecordValues(values);
-            try
-            {
-                return await PersistUpdateAsync(db, connection, transaction, workspaceId, listId, current,
-                    context.RecordRow!,
-                    definition.SchemaVersion, normalizedValues.ToJsonString(), normalizedValues, actor.Subject,
-                    request.Changes.Select(x => x.FieldId).ToArray(), "record.update",
-                    changedReferenceIds, references, context.RecordBytes, definition, authorization, ct);
-            }
-            catch (Exception ex) when (IsReferenceViolation(ex))
-            { throw Validation("The reference target does not exist."); }
+            if (request.SchemaVersion != context.Definition.SchemaVersion)
+                throw Conflict("The current schema version is required.");
+            var current = RequireRecordRevision(context, request.ExpectedRevision);
+            return await ApplyRecordPatchAsync(db, connection, transaction, current, context,
+                request.Changes, actor.Subject, authorization, ct);
         }, ct, mutation: true);
     }
 
@@ -157,18 +137,55 @@ internal sealed partial class EfListEngine
         {
             var context = await ReadMutationContextAsync(db, connection, transaction, workspaceId, listId,
                 recordId, actor.Subject, ListAccess.Write, deleteLock: true, ct, authorization);
-            var current = context.Record ?? throw NotFound();
-            if (current.Revision != expectedRevision) throw Conflict("The record revision changed.");
-            try
-            {
-                await PersistDeleteAsync(db, workspaceId, listId, current,
-                    context.RecordRow!,
-                    actor.Subject, context.RecordBytes, ct);
-            }
-            catch (Exception ex) when (IsReferenceViolation(ex))
-            { throw Conflict("The record is referenced by another record."); }
-            return true;
+            var current = RequireRecordRevision(context, expectedRevision);
+            return await ApplyRecordDeleteAsync(db, current, context, actor.Subject, ct);
         }, ct, mutation: true);
+    }
+
+    private static ListRecord RequireRecordRevision(RecordMutationContext context, long expectedRevision)
+    {
+        var current = context.Record ?? throw NotFound();
+        if (current.Revision != expectedRevision) throw Conflict("The record revision changed.");
+        return current;
+    }
+
+    private async Task<ListRecord> ApplyRecordPatchAsync(ListDbContext db, DbConnection connection,
+        DbTransaction transaction, ListRecord current, RecordMutationContext context,
+        IReadOnlyList<FieldChange> changes, string subject, OperationAuthorization? authorization, CancellationToken ct)
+    {
+        var definition = context.Definition;
+        var values = ListValidation.ApplyChanges(definition, current.Values, changes, _limits);
+        var changedReferenceIds = changes
+            .Where(change => definition.Fields.Any(field => field.Id == change.FieldId && field.Type == ListFieldType.Reference))
+            .Select(change => change.FieldId).ToHashSet();
+        var assignedReferenceIds = changes.Where(x => !x.Remove).Select(x => x.FieldId).ToHashSet();
+        assignedReferenceIds.IntersectWith(changedReferenceIds);
+        var references = ReferenceAssignments(definition, values, assignedReferenceIds);
+        if (references.Count != 0)
+            await ValidateReferenceAssignmentsAsync(db, connection, transaction, current.WorkspaceId,
+                subject, references, ct, authorization);
+        var normalizedValues = ListJson.NormalizeOwnedRecordValues(values);
+        try
+        {
+            return await PersistUpdateAsync(db, connection, transaction, current.WorkspaceId, current.ListId,
+                current, context.RecordRow!, definition.SchemaVersion, normalizedValues.ToJsonString(),
+                normalizedValues, subject, changes.Select(x => x.FieldId).ToArray(), "record.update",
+                changedReferenceIds, references, context.RecordBytes, definition, authorization, ct);
+        }
+        catch (Exception ex) when (IsReferenceViolation(ex))
+        { throw Validation("The reference target does not exist."); }
+    }
+
+    private async Task<DateTimeOffset> ApplyRecordDeleteAsync(ListDbContext db, ListRecord current,
+        RecordMutationContext context, string subject, CancellationToken ct)
+    {
+        try
+        {
+            return await PersistDeleteAsync(db, current.WorkspaceId, current.ListId, current, context.RecordRow!,
+                subject, context.RecordBytes, ct);
+        }
+        catch (Exception ex) when (IsReferenceViolation(ex))
+        { throw Conflict("The record is referenced by another record."); }
     }
 
     public Task<MergePreview> PreviewMergeAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId,
@@ -580,7 +597,7 @@ internal sealed partial class EfListEngine
             : ToListRecord(record);
     }
 
-    private async Task PersistDeleteAsync(ListDbContext db,
+    private async Task<DateTimeOffset> PersistDeleteAsync(ListDbContext db,
         Guid workspaceId, Guid listId, ListRecord current, RecordRow record, string actor,
         long previousBytes, CancellationToken ct)
     {
@@ -616,6 +633,7 @@ internal sealed partial class EfListEngine
             Utc = state.Now, Actor = actor, Action = "record.delete",
             ListId = listId, RecordId = current.Id, Revision = revision, FieldIds = [] });
         await SaveRequiredAsync(db, ct);
+        return state.Now;
     }
 
     private void RequireAuditCapacity(WorkspaceRow workspace)
