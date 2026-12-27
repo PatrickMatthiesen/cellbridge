@@ -37,6 +37,7 @@ public sealed partial class LibraryIntegrationTests
         Assert.Contains($"<h2 class=\"history-filename\">{filename}</h2>", WebUtility.HtmlDecode(html));
         Assert.Contains($"src=\"{mount}/js/library-history.js", html);
         Assert.Contains(kind == OneNoteOnlineKind.Section ? "Page Versions" : "table of contents", html);
+        Assert.Equal(kind == OneNoteOnlineKind.Section, html.Contains("previous page versions can sync", StringComparison.Ordinal));
         Assert.DoesNotContain("writer", html);
         Assert.Contains($"download=\"{filename}\"", WebUtility.HtmlDecode(html));
         using var script = await owner.GetAsync($"{mount}/js/library-history.js");

@@ -38,6 +38,11 @@ tests whether CellBridge can export that revision. If a save was still arriving
 or the export is unsupported, check the next older revision. Open a complete
 copy separately in OneNote. The `.onetoc2` file contains the index. OneNote's
 own **Page Versions** command depends on version links within a section.
+When a section contains linked prior pages, the online section can still
+sync while the standalone download returns 422. For a copy of the current
+section, use [**File** > **Export** in OneNote for Windows](https://support.microsoft.com/en-us/onenote/send-onenote-notes-in-email).
+See the
+[section history limits](onenote-online.md#section-history-and-page-versions).
 
 ## Follow saved activity
 

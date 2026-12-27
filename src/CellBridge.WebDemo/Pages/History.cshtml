@@ -17,8 +17,9 @@
         <h2 class="history-filename">@Model.FileName</h2>
         @if (Model.IsOneNoteSection)
         {
-            <p>Each downloadable revision is a snapshot of the whole OneNote section. OneNote's Page Versions shows revisions of individual pages inside a section.</p>
-            <p>If a revision is incomplete or cannot be exported, use <strong>Check download</strong> on the next older revision. Download a complete .one file and open it as a separate copy in OneNote. Keep the shared section in place.</p>
+            <p>Each download contains a whole OneNote section. To review a single page in OneNote, select <strong>History</strong> and then <strong>Page Versions</strong>.</p>
+            <p>Sections with previous page versions can sync even when CellBridge cannot export a .one file. To save the current section, use <strong>File</strong> and then <strong>Export</strong> in OneNote for Windows.</p>
+            <p>For an earlier copy, use <strong>Check download</strong> on a saved revision. If it is incomplete or unavailable, try an older revision. Open the download as a separate copy and keep the shared section in place.</p>
         }
         else if (Model.IsOneNoteIndex)
         {
