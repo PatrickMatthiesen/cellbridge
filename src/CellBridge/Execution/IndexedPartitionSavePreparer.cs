@@ -110,7 +110,7 @@ public static class IndexedPartitionSavePreparer
     // Only the whole-file builder owns the complete validated input and the private
     // graph it creates from that input. Never trust a public write context as proof.
     internal readonly record struct ValidatedWholeFile(string Path, long Length, string Sha256,
-        OfficePackageValidation.ValidatedDocumentResult ValidatedResult);
+        OfficePackageValidation.ValidatedDocumentResult? ValidatedZip);
 
     internal static ValueTask<IndexedPreparedSave> PrepareWholeFileAsync(SavePreparationRead preparation,
         FsshttpbCellSubRequest operation, DataElementPackage package, DocumentActorAdmission admission,
@@ -119,11 +119,21 @@ public static class IndexedPartitionSavePreparer
         PrepareCoreAsync(preparation, operation, package, admission, ImmutableDictionary<string, string>.Empty,
             source, content, limits, cancellationToken, writeContext, null, null, validatedFile);
 
+    // Restore selects and verifies the historical package before preparing its graph.
+    internal static ValueTask<IndexedPreparedSave> PrepareRestoreAsync(SavePreparationRead preparation,
+        FsshttpbCellSubRequest operation, DataElementPackage package, DocumentActorAdmission admission,
+        IReadOnlyDictionary<string, string> attributes, IIndexedSaveSource source, IContentStore content,
+        StorageLimits limits, CancellationToken cancellationToken, DocumentWriteContext writeContext,
+        DocumentPackage historicalPackage) =>
+        PrepareCoreAsync(preparation, operation, package, admission, attributes, source, content, limits,
+            cancellationToken, writeContext, null, null, historicalPackage: historicalPackage);
+
     private static async ValueTask<IndexedPreparedSave> PrepareCoreAsync(SavePreparationRead preparation,
         FsshttpbCellSubRequest operation, DataElementPackage? package, DocumentActorAdmission admission,
         IReadOnlyDictionary<string, string> attributes, IIndexedSaveSource source, IContentStore content,
         StorageLimits limits, CancellationToken cancellationToken, DocumentWriteContext? writeContext,
-        Func<DataElementPackage?, bool>? canAppend, ProtocolSnapshot? snapshot, ValidatedWholeFile? validatedFile = null)
+        Func<DataElementPackage?, bool>? canAppend, ProtocolSnapshot? snapshot, ValidatedWholeFile? validatedFile = null,
+        DocumentPackage? historicalPackage = null)
     {
         using var timing = CellBridgeMetrics.Measure(CellBridgePhase.GraphPreparation);
         var control = preparation.Control;
@@ -133,6 +143,11 @@ public static class IndexedPartitionSavePreparer
             (put.Flags & ~0x79) != 0 || (put.AdditionalFlagsBits & 0x38) != 0 ||
             before.Kind != 0 && CellSubRequestDataValidation.TryGetBoolean(attributes, "Coalesce", out bool coalesce) && coalesce)
             return Reject(operation.RequestId, CellErrorCode.RequestNotSupported, "Only complete file and application metadata uploads are supported.");
+        var hostExtension = before.Kind == 0 ? HostFileValidation.ExtensionForPath(head.Path) : null;
+        if (before.Kind == 0 && head.Package.HostFileExtension is { } storedExtension && storedExtension != hostExtension)
+            throw new StorageCorruptionException("The standalone host file does not match the document path.");
+        if (hostExtension is not null && validatedFile is null && historicalPackage is null)
+            return Reject(operation.RequestId, CellErrorCode.RequestNotSupported, "Standalone host files require a whole-file save.");
         var writeError = writeContext?.Operation.Family == SaveOperationFamily.WholeFile
             ? DocumentControlReducer.ValidateWholeFile(control, admission, writeContext.HostLockToken)
             : DocumentControlReducer.ValidateWrite(control, admission, attributes);
@@ -406,16 +421,31 @@ public static class IndexedPartitionSavePreparer
 
                 long length = chunkMap.TotalLength;
                 string packageDigest = chunkMap.PackageDigest;
+                string? flatSha256 = validatedFile?.Sha256;
                 if (validatedFile is null)
                 {
                     if (head.Package.ZipIndexSha256 is not null && preparation.CurrentZipIndex is null)
                         throw new StorageCorruptionException("The current package is missing its ZIP validation index.");
                     preparation.CurrentZipIndex?.ValidateFor(head.Package, limits.MaxDocumentBytes);
                     await using var chunkStream = new ChunkMapStream(chunkMap, content, limits.MaxObjectBytes, inMemoryElements);
-                    zipIndex = await OfficePackageValidation.ValidateChunkedDocumentAsync(
-                        chunkStream, head.Path, limits.MaxDocumentBytes, preparation.CurrentZipIndex, cancellationToken);
-                    MacroPackageValidation.RequireUnchanged(preparation.CurrentZipIndex?.MacroPackage, zipIndex.MacroPackage,
-                        head.Package.PackageDigest != packageDigest);
+                    if (hostExtension is null)
+                    {
+                        zipIndex = await OfficePackageValidation.ValidateChunkedDocumentAsync(
+                            chunkStream, head.Path, limits.MaxDocumentBytes, preparation.CurrentZipIndex, cancellationToken);
+                        MacroPackageValidation.RequireUnchanged(preparation.CurrentZipIndex?.MacroPackage, zipIndex.MacroPackage,
+                            head.Package.PackageDigest != packageDigest);
+                    }
+                    else
+                    {
+                        if (preparation.CurrentZipIndex is not null)
+                            throw new StorageCorruptionException("A standalone host file cannot have a ZIP validation index.");
+                        if (historicalPackage is null || historicalPackage.PackageDigest != packageDigest ||
+                            historicalPackage.Length != length || historicalPackage.ContentSha256 is null ||
+                            historicalPackage.HostFileExtension is { } extension && extension != hostExtension)
+                            throw new StorageCorruptionException("The restored graph does not reproduce the selected standalone host file.");
+                        await HostFileValidation.ValidateAsync(chunkStream, hostExtension, limits.MaxDocumentBytes, cancellationToken);
+                        flatSha256 = historicalPackage.ContentSha256;
+                    }
                 }
                 else
                 {
@@ -432,14 +462,17 @@ public static class IndexedPartitionSavePreparer
                     }
                     if (Convert.ToHexStringLower(flatHash.GetHashAndReset()) != validatedFile.Value.Sha256)
                         throw new StorageCorruptionException("The resolved graph disagrees with the validated whole-file upload.");
-                    zipIndex = validatedFile.Value.ValidatedResult.ToIndex(chunkMap);
+                    zipIndex = validatedFile.Value.ValidatedZip?.ToIndex(chunkMap);
+                    if ((zipIndex is null) != (hostExtension is not null))
+                        throw new StorageCorruptionException("The whole-file validation does not match the document format.");
                 }
                 packageDescriptor = new(head.ResourceId, head.LifecycleGeneration,
                     checked(head.LatestRevisionNumber + 1), DocumentPackage.CurrentReconstructionVersion,
                     packageRoot, length, packageDigest)
                 {
-                    ContentSha256 = validatedFile?.Sha256,
-                    ZipIndexSha256 = zipIndex.ComputeDigest(),
+                    ContentSha256 = flatSha256,
+                    ZipIndexSha256 = zipIndex?.ComputeDigest(),
+                    HostFileExtension = hostExtension,
                 };
             }
             var required = new HashSet<ExtendedId>();

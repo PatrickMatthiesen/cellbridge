@@ -50,10 +50,18 @@ public static class IndexedDocumentPublicationBuilder
         StorageLimits.Check("document bytes", bytes.LongLength, limits.MaxDocumentBytes);
         cancellationToken.ThrowIfCancellationRequested();
         bytes = bytes.ToArray();
+        var hostExtension = HostFileValidation.ExtensionForPath(path);
         OfficePackageValidation.ValidatedDocumentResult? validation = null;
+        if (hostExtension is not null)
+        {
+            using var input = new MemoryStream(bytes, writable: false);
+            await HostFileValidation.ValidateAsync(input, hostExtension, limits.MaxDocumentBytes, cancellationToken);
+        }
+        else if (HostFileValidation.HasOneNoteSignature(bytes))
+            throw new InvalidDataException("A standalone OneNote file requires the matching extension.");
         // Creation also supports opaque host content. Detect ZIPs with a prefix
         // by their end record so they receive the same checks as ordinary ZIPs.
-        if (OfficeDocumentFormat.ForPath(path) is { } format &&
+        else if (OfficeDocumentFormat.ForPath(path) is { } format &&
             (format.MacroEnabled || bytes.AsSpan().StartsWith("PK"u8) || OfficePackageValidation.FindEnd(bytes) >= 0))
         {
             using var input = new MemoryStream(bytes, writable: false);
@@ -123,6 +131,7 @@ public static class IndexedDocumentPublicationBuilder
             if (!source.SequenceEqual(payloadsByHandle[slice.ElementHandle].AsSpan(slice.OffsetInElement, slice.Length)))
                 throw new StorageCorruptionException("The initial graph disagrees with the submitted file bytes.");
         }
+        var hostExtension = HostFileValidation.ExtensionForPath(document.Url);
         var zipIndex = validation?.ToIndex(chunkMap);
         var flatSha256 = chunkMap.Slices.Length == 1 ? chunkMap.Slices[0].DataSha256 :
             Convert.ToHexStringLower(SHA256.HashData(bytes));
@@ -131,7 +140,8 @@ public static class IndexedDocumentPublicationBuilder
         {
             ContentSha256 = flatSha256,
             ZipIndexSha256 = zipIndex?.ComputeDigest(),
-            IsOpaqueHostContent = zipIndex is null,
+            IsOpaqueHostContent = zipIndex is null && hostExtension is null,
+            HostFileExtension = hostExtension,
         };
         var partitions = ImmutableArray.CreateBuilder<PreparedPartitionPublication>();
         var storedElements = descriptors.ToImmutable();

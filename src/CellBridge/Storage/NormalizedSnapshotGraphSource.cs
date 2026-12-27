@@ -79,14 +79,15 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
             limits.MaxDocumentBytes, ct);
     }
 
-    /// <summary>Re-derive package and ZIP metadata from verified graph elements during offline import.</summary>
+    /// <summary>Verify reconstructed bytes and re-derive ZIP metadata during offline recovery.</summary>
     public async ValueTask VerifyPackagesAsync(CancellationToken ct = default, int? portableEntryLimit = null)
     {
         var path = snapshot.Current.Head.Path;
         var format = OfficeDocumentFormat.ForPath(path);
-        if (portableEntryLimit.HasValue && format is null)
-            throw new NotSupportedException("Portable file recovery requires a supported OOXML document format.");
-        var verified = new HashSet<(string Digest, string? FlatDigest, string? IndexDigest, bool CheckExtension)>();
+        var hostExtension = HostFileValidation.ExtensionForPath(path);
+        if (portableEntryLimit.HasValue && format is null && hostExtension is null)
+            throw new NotSupportedException("Portable file recovery requires a supported document format.");
+        var verified = new HashSet<(string Digest, string? FlatDigest, string? IndexDigest, string? HostExtension, bool CheckExtension)>();
         foreach (var package in snapshot.ApplicationRevisions.Select(r => r.Package).Append(snapshot.Current.Head.Package)
                      .Concat(snapshot.Deliveries.Select(d => d.Package)).Distinct())
         {
@@ -95,9 +96,14 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
             var map = ChunkMap(package, ct);
             if (map.PackageDigest != package.PackageDigest || map.TotalLength != package.Length)
                 throw new StorageCorruptionException("Recovered graph disagrees with its package.");
+            if (package.HostFileExtension is { } recorded && recorded != hostExtension ||
+                hostExtension is not null && package.ZipIndexSha256 is not null)
+                throw new StorageCorruptionException("Recovered file validation metadata disagrees with the document path.");
+            // Legacy initial opaque content is validated against the note format for portable recovery.
+            var verifyHostExtension = package.HostFileExtension ?? (portableEntryLimit.HasValue ? hostExtension : null);
             bool checkExtension = portableEntryLimit.HasValue || format?.MacroEnabled == true ||
                 package == snapshot.Current.Head.Package && packageIndexes.GetValueOrDefault(package.PackageDigest)?.MacroPackage is not null;
-            if (!verified.Add((package.PackageDigest, package.ContentSha256, package.ZipIndexSha256, checkExtension))) continue;
+            if (!verified.Add((package.PackageDigest, package.ContentSha256, package.ZipIndexSha256, verifyHostExtension, checkExtension))) continue;
             if (package.ZipIndexSha256 is not null)
             {
                 if (!packageIndexes.TryGetValue(package.PackageDigest, out var index))
@@ -108,10 +114,15 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
             if (package.ContentSha256 is { } flat &&
                 Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, ct)) != flat)
                 throw new StorageCorruptionException("Recovered package SHA-256 disagrees with its bytes.");
-            // Only internal recovery accepts opaque host content, after checking every byte.
-            if (package.IsOpaqueHostContent && !portableEntryLimit.HasValue) continue;
             try
             {
+                if (verifyHostExtension is not null)
+                {
+                    await HostFileValidation.ValidateAsync(stream, verifyHostExtension, limits.MaxDocumentBytes, ct);
+                    continue;
+                }
+                // Internal recovery retains legacy opaque host content, after checking every byte.
+                if (package.IsOpaqueHostContent && !portableEntryLimit.HasValue) continue;
                 var computed = checkExtension
                     ? await OfficePackageValidation.ValidateChunkedDocumentAsync(stream, path, limits.MaxDocumentBytes, parentIndex: null, ct)
                     : await OfficePackageValidation.ValidateRecoveryPackageAsync(stream, limits.MaxDocumentBytes, ct);
@@ -121,7 +132,7 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
             }
             catch (InvalidDataException error)
             {
-                throw new StorageCorruptionException("Recovered Office package failed ZIP validation.", error);
+                throw new StorageCorruptionException("Recovered file failed format validation.", error);
             }
         }
     }

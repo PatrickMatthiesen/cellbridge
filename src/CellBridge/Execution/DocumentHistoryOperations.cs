@@ -187,9 +187,10 @@ public sealed partial class CellBridgeDocumentService
                 IndexedPreparedSave prepared;
                 try
                 {
-                    prepared = await IndexedPartitionSavePreparer.PrepareAsync(preparation, request, incoming, admission,
+                    prepared = await IndexedPartitionSavePreparer.PrepareRestoreAsync(preparation, request, incoming, admission,
                         attributes, provider.Documents, stagingContent,
-                        provider.Limits, cancellationToken, new DocumentWriteContext(operation, digest) { ExpectedRevisionNumber = expectedRevision });
+                        provider.Limits, cancellationToken, new DocumentWriteContext(operation, digest) { ExpectedRevisionNumber = expectedRevision },
+                        selected.Package);
                 }
                 catch (StagingAdmissionChangedException) { plans.Clear(); break; }
                 if (prepared.ErrorCode is not null || prepared.Publication is null)

@@ -188,7 +188,10 @@ public sealed partial class CellBridgeDocumentService
         var path = pathFor(current);
         var currentFormat = OfficeDocumentFormat.ForPath(current.Path);
         var nextFormat = OfficeDocumentFormat.ForPath(path);
-        if (currentFormat != nextFormat && (currentFormat?.MacroEnabled == true || nextFormat?.MacroEnabled == true))
+        var currentHostExtension = HostFileValidation.ExtensionForPath(current.Path);
+        if (currentHostExtension != HostFileValidation.ExtensionForPath(path) ||
+            current.Package.HostFileExtension is { } storedExtension && storedExtension != currentHostExtension ||
+            currentFormat != nextFormat && (currentFormat?.MacroEnabled == true || nextFormat?.MacroEnabled == true))
             throw new DocumentOperationLockException("InvalidRequest");
         var result = await provider.Documents.ChangePathAsync(new(resourceId, Admission(actor, current), path,
             StorageIds.PathKey(path), (lockAttributes ?? ImmutableDictionary<string, string>.Empty).ToImmutableDictionary(StringComparer.Ordinal)), cancellationToken);
