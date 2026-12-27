@@ -49,6 +49,31 @@ endpoint. Word may require approval of its forms-sign-in host; see
 [Office sign-in](authentication.md#desktop-validation).
 [Client coverage](interoperability.md#client-coverage) lists tested scenarios.
 
+## Create and open a OneNote notebook
+
+OneNote notebook creation and launch are experimental and disabled by default.
+For the development AppHost, set `Parameters__EnableOneNoteDiscovery=true`
+in the environment before starting Aspire. For a directly configured WebDemo
+host, set `Protocol:EnableOneNoteDiscovery` to `true`. The launch link uses the
+configured `Authentication:PublicOrigin` and the application's path base. The
+Aspire AppHost uses its allocated HTTPS endpoint unless you set
+`Parameters__PublicOrigin` to an HTTPS origin reachable by desktop OneNote.
+
+Sign in with an account that can create documents. Choose **New OneNote
+notebook**, enter a new notebook folder name and a first section name without
+`.one`, then choose **Create notebook**. The library shows the new notebook.
+Choose **Open in OneNote** and sign in to the host from desktop OneNote if
+prompted. For a browser note, choose **New document** and select Markdown or
+plain text.
+
+The demo creates `Open Notebook.onetoc2` and the named `.one` section under
+`/shared/<notebook name>/`. Each file starts with the creator as owner and has
+separate access permissions. Grant access to both files to share the notebook.
+A notebook folder name already in use is rejected. If creation stops after the
+index is committed, refresh the library to see what was stored. An index with
+no readable section has no launch button. The owner can remove an incomplete
+index using the file's **Delete** action.
+
 ## Build and install the document CLI
 
 Pack the `CellBridge.Cli` .NET tool and install its `cellbridge` command in a

@@ -11,6 +11,7 @@ namespace CellBridge.WebDemo.Pages;
 
 public sealed class IndexModel(
     DocumentWorkspace workspace,
+    OneNoteNotebookLibrary notebooks,
     AuthenticationOrigin origin,
     IDataProtectionProvider protection,
     ILogger<IndexModel> logger) : PageModel
@@ -23,6 +24,10 @@ public sealed class IndexModel(
     public bool IsUnavailable { get; private set; }
     public string? ErrorMessage { get; private set; }
     public string? CreateError { get; private set; }
+    public bool CanCreateNotebook => notebooks.Enabled && CellBridgeActor.FromPrincipal(User)?.CanCreate == true;
+    public string? NotebookError { get; private set; }
+    [BindProperty] public string? NotebookName { get; set; }
+    [BindProperty] public string? SectionName { get; set; }
     [BindProperty] public string NewName { get; set; } = "";
     [BindProperty] public string NewType { get; set; } = "docx";
     [TempData] public string? CreatedMessage { get; set; }
@@ -30,8 +35,7 @@ public sealed class IndexModel(
     public async Task<IActionResult> OnPostCreateAsync(CancellationToken cancellationToken)
     {
         if (!User.HasClaim("cellbridge:create", "true")) return Forbid();
-        if (string.IsNullOrWhiteSpace(NewName) || NewName.Length > 120 ||
-            NewType is not ("docx" or "xlsx" or "pptx"))
+        if (string.IsNullOrWhiteSpace(NewName) || NewName.Length > 120)
         {
             CreateError = "Enter a name of up to 120 characters and choose a document type.";
         }
@@ -45,7 +49,9 @@ public sealed class IndexModel(
                 if (result.Document is { } created)
                 {
                     // A new name may sort beyond the first page of a large library.
-                    CreatedMessage = "Document created. Open it in Office or edit it in your browser.";
+                    CreatedMessage = Path.GetExtension(created.Name).ToLowerInvariant() is ".md" or ".txt"
+                        ? "Note created. Open it in your browser."
+                        : "Document created. Open it in Office or edit it in your browser.";
                     return RedirectToPage(new { document = created.ResourceId });
                 }
                 CreateError = result.Error ?? "The document could not be created.";
@@ -57,6 +63,37 @@ public sealed class IndexModel(
             }
         }
         await OnGetAsync(cancellationToken);
+        return Page();
+    }
+
+    public async Task<IActionResult> OnPostCreateNotebookAsync(CancellationToken cancellationToken)
+    {
+        if (!notebooks.Enabled) return NotFound();
+        var actor = CellBridgeActor.FromPrincipal(User);
+        if (actor is null) return Unauthorized();
+        if (!actor.CanCreate) return Forbid();
+
+        int status;
+        try
+        {
+            var result = await notebooks.CreateAsync(NotebookName, SectionName, actor, cancellationToken);
+            if (result.NotebookId is { } id)
+            {
+                CreatedMessage = "Notebook created. Open it in desktop OneNote.";
+                return RedirectToPage(new { document = id });
+            }
+            status = result.StatusCode;
+            NotebookError = result.Error;
+        }
+        catch (StorageUnavailableException exception)
+        {
+            logger.LogWarning(exception, "Unable to confirm OneNote notebook creation.");
+            status = StatusCodes.Status503ServiceUnavailable;
+            NotebookError = "The store is unavailable. Refresh the library before retrying to check what was created.";
+        }
+
+        await OnGetAsync(cancellationToken);
+        Response.StatusCode = status;
         return Page();
     }
 
@@ -91,7 +128,7 @@ public sealed class IndexModel(
         }
         try
         {
-            var publicBaseUri = new Uri(origin.Value + "/");
+            var publicBaseUri = new Uri(origin.Value + Request.PathBase.ToUriComponent().TrimEnd('/') + "/");
             if (Request.Query.ContainsKey(nameof(document)))
             {
                 var file = document is { } id ? await workspace.FindAsync(id, actor, cancellationToken) : null;
@@ -103,11 +140,14 @@ public sealed class IndexModel(
                     return;
                 }
                 Search = file.Name;
-                Documents = [ToCard(file, publicBaseUri)];
+                Documents = [await ToCardAsync(file, publicBaseUri, actor, cancellationToken)];
                 return;
             }
             var page = await workspace.ReadWindowAsync(actor, after, PageSize, Search, cancellationToken);
-            Documents = page.Documents.Select(document => ToCard(document, publicBaseUri)).ToArray();
+            var cards = new List<DocumentCard>(page.Documents.Length);
+            foreach (var listing in page.Documents)
+                cards.Add(await ToCardAsync(listing, publicBaseUri, actor, cancellationToken));
+            Documents = cards;
             // Fixed-width ID followed by the raw path avoids escaping Unicode into a long query string.
             if (page.NextKey is { } next)
                 NextCursor = protector.Protect($"{next.ResourceId:N}{next.PathKey}", TimeSpan.FromHours(1));
@@ -120,11 +160,16 @@ public sealed class IndexModel(
         }
     }
 
-    private static DocumentCard ToCard(DocumentListing document, Uri publicBaseUri)
+    private async Task<DocumentCard> ToCardAsync(DocumentListing document, Uri publicBaseUri,
+        CellBridgeActor actor, CancellationToken cancellationToken)
     {
         var hasSafeUri = DocumentLinks.TryBuildDocumentUri(publicBaseUri, document.Path, out var documentUri);
         var application = DocumentLinks.GetApplication(document.Name, document.Path);
         var officeLaunchUrl = hasSafeUri ? DocumentLinks.BuildOfficeLaunchUrl(application, documentUri) : null;
+        var folder = notebooks.Enabled ? OneNoteNotebookLibrary.NotebookFolder(document.Path) : null;
+        if (folder is not null && DocumentLinks.TryBuildDocumentUri(publicBaseUri, folder, out var notebookUri) &&
+            await notebooks.CanOpenAsync(document, folder, actor, cancellationToken))
+            officeLaunchUrl = DocumentLinks.BuildOneNoteLaunchUrl(notebookUri);
 
         return new DocumentCard(
             string.IsNullOrWhiteSpace(document.Name) ? document.Path : document.Name,
@@ -135,11 +180,12 @@ public sealed class IndexModel(
             document.Version,
             Math.Max(0, document.ActiveEditors),
             application,
-            hasSafeUri ? DocumentLinks.BuildDownloadUri(documentUri) : null,
+            hasSafeUri && folder is null ? DocumentLinks.BuildDownloadUri(documentUri) : null,
             officeLaunchUrl)
         {
             ResourceId = document.ResourceId,
             CanDelete = document.CanDelete,
+            NotebookName = folder is null ? null : Path.GetFileName(folder.TrimEnd('/')),
         };
     }
 

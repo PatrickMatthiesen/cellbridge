@@ -16,6 +16,7 @@ public static class WebDemoEndpoints
         services.AddRazorPages(options => options.Conventions.AuthorizeFolder("/"));
         services.AddCellBridgeEditors();
         services.AddScoped<DocumentWorkspace>();
+        services.AddScoped<OneNoteNotebookLibrary>();
         return services;
     }
 
