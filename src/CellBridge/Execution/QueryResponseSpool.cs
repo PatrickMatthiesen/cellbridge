@@ -25,12 +25,29 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
 
     // Keep verified files and immutable memory separate from temporary payloads.
     private sealed record Extent(long Offset, int Length, ReadOnlyMemory<byte> Borrowed = default, Stream? File = null,
-        ReadOnlyMemory<byte> Prefix = default)
+        byte[]? Inline = null, byte[]? Prefix = null)
     {
-        internal int WireLength => checked(Length + Prefix.Length);
+        internal int WireLength => checked(Length + (Prefix?.Length ?? 0));
+    }
+
+    private sealed class InlineBufferComparer : IEqualityComparer<byte[]>
+    {
+        internal static readonly InlineBufferComparer Instance = new();
+
+        public bool Equals(byte[]? left, byte[]? right) =>
+            ReferenceEquals(left, right) || left.AsSpan().SequenceEqual(right);
+
+        public int GetHashCode(byte[] bytes)
+        {
+            var hash = new HashCode();
+            hash.AddBytes(bytes);
+            return hash.ToHashCode();
+        }
     }
 
     private readonly ConditionalWeakTable<DataElement, Extent> _elements = new();
+    private readonly HashSet<byte[]> _inline = new(InlineBufferComparer.Instance);
+    private long _inlineBytes;
     private readonly Dictionary<string, (ContentHandle Handle, Extent Extent)> _verified = new(StringComparer.Ordinal);
     private readonly List<string> _verifiedKeys = [];
     private readonly Dictionary<Guid, DocumentHead> _observedQueries = new();
@@ -40,6 +57,56 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
 
     internal IReadOnlyDictionary<Guid, DocumentHead> ObservedQueries => _observedQueries;
     internal bool IsOnDisk => _stream.IsOnDisk;
+
+    // The Cell can keep reshaping its package until it completes. Check only
+    // its proposed output and the buffers already retained by completed Cells.
+    internal bool CanRetainInline(IEnumerable<DataElement> elements, CancellationToken ct)
+    {
+        long remaining = maximumBytes - _inlineBytes;
+        var proposed = new HashSet<byte[]>(InlineBufferComparer.Instance);
+        foreach (var element in elements)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (_elements.TryGetValue(element, out var extent))
+            {
+                if (!Fits(extent.Inline) || !Fits(extent.Prefix)) return false;
+            }
+            else if (!Fits(element.Data)) return false;
+        }
+        return true;
+
+        bool Fits(byte[]? bytes)
+        {
+            if (bytes is not { Length: > 0 } || _inline.Contains(bytes) || !proposed.Add(bytes)) return true;
+            remaining -= bytes.Length;
+            return remaining >= 0;
+        }
+    }
+
+    internal void RetainInline(DataElementPackage package)
+    {
+        foreach (var element in package.DataElements)
+        {
+            if (_elements.TryGetValue(element, out var extent))
+            {
+                var inline = Share(extent.Inline);
+                var prefix = Share(extent.Prefix);
+                if (inline != extent.Inline || prefix != extent.Prefix)
+                    _elements.AddOrUpdate(element, extent with { Inline = inline, Prefix = prefix });
+            }
+            else
+                element.Data = Share(element.Data);
+        }
+
+        byte[]? Share(byte[]? bytes)
+        {
+            if (bytes is not { Length: > 0 }) return bytes;
+            if (_inline.TryGetValue(bytes, out var existing)) return existing;
+            _inline.Add(bytes);
+            _inlineBytes += bytes.Length;
+            return bytes;
+        }
+    }
 
     internal readonly record struct Checkpoint(long Length, int VerifiedCount, int FileCount);
 
@@ -234,7 +301,7 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
 
     internal DataElement ReadForHash(DataElement element)
     {
-        if (_elements.TryGetValue(element, out var extent) && extent.Prefix.IsEmpty &&
+        if (_elements.TryGetValue(element, out var extent) && extent.Prefix is null &&
             MemoryMarshal.TryGetArray(extent.Borrowed, out var bytes) &&
             bytes.Array is { } array && bytes.Count == array.Length && bytes.Count == extent.Length)
             return new(element.DataElementType, element.DataElementExtendedGuid, element.SerialNumber) { Data = array };
@@ -244,7 +311,7 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
     internal void PrependPayload(DataElement element, DataElement projected, byte[] prefix)
     {
         if (!_elements.TryGetValue(element, out var extent))
-            extent = new(-1, element.Data!.Length, element.Data);
+            extent = new(-1, element.Data!.Length, Inline: element.Data);
         _elements.Add(projected, extent with { Prefix = prefix });
     }
 
@@ -329,9 +396,13 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
 
     private QueryPayloadBuffer.Block NextBlock(Extent extent, int position, int remaining)
     {
-        if (position < extent.Prefix.Length)
-            return new(extent.Prefix.Slice(position, Math.Min(remaining, extent.Prefix.Length - position)));
-        position -= extent.Prefix.Length;
+        if (extent.Prefix is { } prefix)
+        {
+            if (position < prefix.Length)
+                return new(prefix.AsMemory(position, Math.Min(remaining, prefix.Length - position)));
+            position -= prefix.Length;
+        }
+        if (extent.Inline is { } inline) return new(inline.AsMemory(position, remaining));
         if (extent.Offset < 0) return new(extent.Borrowed.Slice(position, remaining));
         if (extent.File is not null) return new(extent.File, position, remaining);
         return _stream.NextBlock(extent.Offset + position, remaining);
@@ -389,6 +460,7 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
         }
         foreach (var file in _files) file.Dispose();
         _files.Clear();
+        _inline.Clear();
         return _stream.DisposeAsync();
     }
 }

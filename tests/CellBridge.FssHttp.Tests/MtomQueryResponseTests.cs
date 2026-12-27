@@ -9,6 +9,7 @@ using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
+using CellBridge.TestFixtures;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
@@ -248,6 +249,161 @@ public sealed class MtomQueryResponseTests
         ValueTask<CellExecution> Execute(DocumentHead head, QueryResponseSpool? scratchSpool, params FsshttpbCellSubRequest[] operations) =>
             service.ExecuteAsync(head.ResourceId, DocumentPartitionKind.FileContents, new() { SubRequests = operations.ToList() },
                 new Dictionary<string, string>(), TestActor.Value, null, default, head, ownsPackage: false, scratchSpool);
+    }
+
+    [Fact]
+    public async Task IdenticalGeneratedIndexesShareOneBufferAcrossCells()
+    {
+        const long limit = 8192;
+        var service = new CellBridgeDocumentService(TestStorage.Memory(new() { MaxGraphBytes = limit }));
+        var head = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/repeated.bin", [1], TestActor.Value));
+        await using var spool = new QueryResponseSpool(limit);
+
+        var first = await ExecuteCellAsync(service, head, new() { SubRequests = { Query(1) } }, spool);
+        var firstIndex = GetIndex(first);
+        var expectedWire = await ReadCellWireAsync(first, spool);
+        for (int i = 1; i < 64; i++)
+        {
+            var repeated = await ExecuteCellAsync(service, head, new() { SubRequests = { Query(1) } }, spool);
+            Assert.Same(firstIndex.Data, GetIndex(repeated).Data);
+            Assert.Equal(expectedWire, await ReadCellWireAsync(repeated, spool));
+        }
+        Assert.False(spool.IsOnDisk);
+    }
+
+    [Fact]
+    public async Task DistinctGeneratedIndexesReachTheRequestLimitAndPreserveSaveReplay()
+    {
+        const long limit = 8192;
+        var service = new CellBridgeDocumentService(TestStorage.Memory(new() { MaxGraphBytes = limit }));
+        var head = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/save.docx", MinimalDocx.Create(), TestActor.Value));
+        var query = new FsshttpbCellRequest { SubRequests = { Query(1) } };
+        var direct = await ExecuteCellAsync(service, head, query, null);
+        var graph = PartitionGraphSnapshot.Create(direct.Response.DataElementPackage!.DataElements, GetIndex(direct).DataElementExtendedGuid);
+        var save = SyntheticWorkload.Save(graph, MinimalDocx.Create("Saved"), "full", 1, new Random(12));
+        await using var spool = new QueryResponseSpool(limit);
+        var first = await ExecuteCellAsync(service, head, query, spool);
+        var firstWire = await ReadCellWireAsync(first, spool);
+        long inlineBytes = GetIndex(first).Data!.LongLength;
+
+        var saved = await ExecuteCellAsync(service, head, save, spool);
+        Assert.False(Assert.Single(saved.Response.SubResponses).Status);
+        Assert.False(Assert.Single(saved.AcceptedSaves).IsReplay);
+        var ackIndex = GetIndex(saved);
+        inlineBytes += ackIndex.Data!.LongLength;
+        var ackWire = await ReadCellWireAsync(saved, spool);
+
+        var latest = await ExecuteCellAsync(service, saved.State, query, spool);
+        var latestIndex = GetIndex(latest);
+        Assert.Equal(ackIndex.DataElementExtendedGuid, latestIndex.DataElementExtendedGuid);
+        Assert.False(ackIndex.Data.AsSpan().SequenceEqual(latestIndex.Data));
+        inlineBytes += latestIndex.Data!.LongLength;
+
+        int rejected = 0;
+        for (int i = 0; i < 64; i++)
+        {
+            var distinct = Assert.IsType<DocumentHead>(await service.CreateAsync($"/shared/distinct-{i}.bin", [1], TestActor.Value));
+            var directDistinct = await ExecuteCellAsync(service, distinct, query, null);
+            long indexBytes = GetIndex(directDistinct).Data!.LongLength;
+            var result = await ExecuteCellAsync(service, distinct, query, spool);
+            if (indexBytes <= limit - inlineBytes)
+            {
+                Assert.Equal(GetIndex(directDistinct).Data, GetIndex(result).Data);
+                inlineBytes += indexBytes;
+            }
+            else
+            {
+                var error = Assert.Single(result.Response.SubResponses);
+                Assert.True(error.Status);
+                Assert.Equal((ulong)CellErrorCode.RequestNotSupported, error.Error!.ErrorCode);
+                Assert.Null(result.Response.DataElementPackage);
+                rejected++;
+            }
+        }
+        Assert.True(rejected > 0);
+        Assert.False(spool.IsOnDisk);
+
+        var current = await ExecuteCellAsync(service, saved.State, query, null);
+        var currentGraph = PartitionGraphSnapshot.Create(current.Response.DataElementPackage!.DataElements,
+            GetIndex(current).DataElementExtendedGuid);
+        var nextSave = SyntheticWorkload.Save(currentGraph, MinimalDocx.Create("Try again"), "full", 2, new Random(13));
+        var rejectedSave = await ExecuteCellAsync(service, saved.State, nextSave, spool);
+        var saveError = Assert.Single(rejectedSave.Response.SubResponses);
+        Assert.True(saveError.Status);
+        Assert.Equal((ulong)CellErrorCode.RequestNotSupported, saveError.Error!.ErrorCode);
+        Assert.Empty(rejectedSave.AcceptedSaves);
+
+        var replay = await ExecuteCellAsync(service, saved.State, save, spool);
+        Assert.True(Assert.Single(replay.AcceptedSaves).IsReplay);
+        Assert.Equal(ackWire, await ReadCellWireAsync(replay, spool));
+        Assert.Equal(firstWire, await ReadCellWireAsync(first, spool));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NegotiatedHashBuffersCountAgainstTheSharedInlineBudget(bool hashesInsteadOfData)
+    {
+        var service = new CellBridgeDocumentService(TestStorage.Memory(), hashing: new(new byte[32]));
+        var firstHead = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/first.bin", [1], TestActor.Value));
+        var secondHead = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/second.bin", [2], TestActor.Value));
+        var plain = new FsshttpbCellRequest { SubRequests = { Query(1) } };
+        var hashing = new FsshttpbCellRequest
+        {
+            HashOptions = new(IncludeHashes: true, HashesInsteadOfData: hashesInsteadOfData),
+            SubRequests = { Query(1) },
+        };
+        var expectedFirst = await ExecuteCellAsync(service, firstHead, hashing, null);
+        var expectedSecond = await ExecuteCellAsync(service, secondHead, hashing, null);
+        var plainFirst = await ExecuteCellAsync(service, firstHead, plain, null);
+        var plainSecond = await ExecuteCellAsync(service, secondHead, plain, null);
+        await using var spool = new QueryResponseSpool(InlineBytes(expectedFirst, plainFirst) + InlineBytes(expectedSecond, plainSecond) - 1);
+        var first = await ExecuteCellAsync(service, firstHead, hashing, spool);
+        var firstWire = expectedFirst.Response.ToByteArray(FsshttpbSerializationProfile.SharePoint13_11);
+        Assert.Equal(firstWire, await ReadCellWireAsync(first, spool));
+
+        var beforeRejection = spool.Mark();
+        var rejected = await ExecuteCellAsync(service, secondHead, hashing, spool);
+        var error = Assert.Single(rejected.Response.SubResponses);
+        Assert.True(error.Status);
+        Assert.Equal((ulong)CellErrorCode.RequestNotSupported, error.Error!.ErrorCode);
+        Assert.Null(rejected.Response.DataElementPackage);
+        Assert.Equal(beforeRejection, spool.Mark());
+
+        var second = await ExecuteCellAsync(service, secondHead, plain, spool);
+        Assert.Equal(plainSecond.Response.ToByteArray(FsshttpbSerializationProfile.SharePoint13_11), await ReadCellWireAsync(second, spool));
+        var repeated = await ExecuteCellAsync(service, firstHead, hashing, spool);
+        Assert.Equal(firstWire, await ReadCellWireAsync(repeated, spool));
+        if (hashesInsteadOfData) Assert.Same(GetGroup(first).Data, GetGroup(repeated).Data);
+
+        long InlineBytes(CellExecution projected, CellExecution raw) =>
+            GetIndex(projected).Data!.LongLength + GetGroup(projected).Data!.LongLength -
+            (hashesInsteadOfData ? 0 : GetGroup(raw).Data!.LongLength);
+
+        static DataElement GetGroup(CellExecution result) => Assert.Single(result.Response.DataElementPackage!.DataElements,
+            element => element.DataElementType == DataElementType.ObjectGroupDataElementData);
+    }
+
+    private static ValueTask<CellExecution> ExecuteCellAsync(CellBridgeDocumentService service, DocumentHead head,
+        FsshttpbCellRequest request, QueryResponseSpool? spool) =>
+        service.ExecuteAsync(head.ResourceId, DocumentPartitionKind.FileContents, request, new Dictionary<string, string>(),
+            TestActor.Value, null, default, head, ownsPackage: false, spool);
+
+    private static DataElement GetIndex(CellExecution result)
+    {
+        Assert.False(Assert.Single(result.Response.SubResponses).Status);
+        return Assert.Single(result.Response.DataElementPackage!.DataElements,
+            element => element.DataElementType == DataElementType.StorageIndexDataElementData);
+    }
+
+    private static async Task<byte[]> ReadCellWireAsync(CellExecution result, QueryResponseSpool spool)
+    {
+        var part = spool.PrepareAttachment(result.Response, default);
+        if (part is null) return result.Response.ToByteArray(FsshttpbSerializationProfile.SharePoint13_11);
+        using var wire = new MemoryStream();
+        await part.WriteToAsync(wire, default);
+        Assert.Equal(part.Length, wire.Length);
+        return wire.ToArray();
     }
 
     [Theory]

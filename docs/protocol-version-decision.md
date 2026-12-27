@@ -158,8 +158,11 @@ bytes in the request, across the temporary file and memory. A rejected
 query releases provisional bytes and verified handles. Queries that
 exceed the budget return `RequestNotSupported`.
 
-The response writer uses generated storage indexes and published save
-acknowledgments directly in memory. Negotiated hashing can require a
+The request also allows up to `MaxGraphBytes` of distinct in-memory payloads
+for generated indexes, save acknowledgments, and negotiated hash projections.
+Completed Cells share byte-identical buffers. The server checks each proposed
+Cell package against the buffers retained by earlier Cells and checks all
+save payloads before publication. Negotiated hashing can require a
 complete object group in memory during parsing. `IncludeHashes` writes
 the hash prefix followed by the original verified bytes.
 `HashesInsteadOfData` writes the replacement directly from memory. The

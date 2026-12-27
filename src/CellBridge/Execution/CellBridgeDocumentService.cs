@@ -253,6 +253,8 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                 }
             }
             cancellationToken.ThrowIfCancellationRequested();
+            if (response.DataElementPackage is { } package)
+                querySpool?.RetainInline(package);
             // MS-FSSHTTP GetFileProps describes the updated version after the Cell
             // operations. Capture its metadata here; the SOAP adapter never rereads it.
             retainPayloads = true;

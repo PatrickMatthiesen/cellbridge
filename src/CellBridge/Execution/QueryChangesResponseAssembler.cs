@@ -141,6 +141,11 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
                 used += size;
             }
         }
+        if (package is not null && spool?.CanRetainInline(projected.Values, ct) == false)
+        {
+            error = "The request exceeds the server inline data-element budget.";
+            return false;
+        }
         return true;
     }
 
