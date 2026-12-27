@@ -71,6 +71,7 @@ public sealed class DocumentConsumerTests(ITestOutputHelper output)
             GRANT SELECT,INSERT ON cellbridge_documents.objects TO [runtime];
             GRANT SELECT,INSERT ON cellbridge_documents.chunks TO [runtime];
             GRANT SELECT ON cellbridge_documents.schema_version TO [runtime];
+            GRANT VIEW DEFINITION ON OBJECT::cellbridge_documents.repository_references TO [runtime];
             """ + normalizedGrants;
         var runtime = await database.RuntimeAsync(grants);
         Assert.False(await CanDeletePackageIndexesAsync(runtime));
