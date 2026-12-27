@@ -27,6 +27,22 @@ public sealed partial class InMemoryDocumentRepositoryTests
     }
 
     [Fact]
+    public async Task InitialOpaquePackageRequiresItsAdmissionRecordAndFlatHash()
+    {
+        var content = new InMemoryContentStore();
+        var repository = new InMemoryDocumentRepository(content);
+        var seed = await SeedAsync(content, "/upload.bin");
+        var package = seed.Head.Package;
+        foreach (var invalid in new[] { package with { IsOpaqueHostContent = false }, package with { ContentSha256 = null } })
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => repository.CreateAsync(seed with
+            {
+                Head = seed.Head with { Package = invalid },
+                InitialRevision = seed.InitialRevision with { Package = invalid },
+            }).AsTask());
+        Assert.True((await repository.CreateAsync(seed)).Created);
+    }
+
+    [Fact]
     public async Task StalePublicationRequiresPreparationAndCannotOverwriteAnAcceptedBinding()
     {
         var (repository, _, seed) = await RepositoryAsync();
@@ -395,7 +411,11 @@ public sealed partial class InMemoryDocumentRepositoryTests
         };
         var package = new DocumentPackage(scope.ResourceId, lifecycle, 1, DocumentPackage.CurrentReconstructionVersion,
             new(scope, id, IndexedDocumentGraph.Capture(fixture.Cell), Capture(fixture.Revision), Capture(fixture.RootObject)),
-            fixture.Bytes.Length, ChunkTreeDigest.ComputeSingleChunk(fixture.Bytes));
+            fixture.Bytes.Length, ChunkTreeDigest.ComputeSingleChunk(fixture.Bytes))
+        {
+            IsOpaqueHostContent = true,
+            ContentSha256 = Convert.ToHexStringLower(SHA256.HashData(fixture.Bytes)),
+        };
         var now = DateTime.UtcNow;
         var head = new DocumentHead(scope.ResourceId, path, StorageIds.PathKey(path), now, now, 1, 0, lifecycle, false,
             package, DocumentSecurity.Create(Actor), 1, new());

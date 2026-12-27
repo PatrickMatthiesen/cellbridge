@@ -305,10 +305,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             Encode(create.Partitions.Select(partition => partition.After).Where(partition => partition.Kind != 2).OrderBy(partition => partition.Kind)))
             throw new InvalidDataException("The initial application revision must select the prepared file and metadata partition heads.");
         ValidatePackage(head, head.Package);
-        if (head.Package.ZipIndexSha256 is not null && create.ZipIndex is null)
-            throw new InvalidDataException("Missing initial ZIP validation index.");
-        create.ZipIndex?.ValidateFor(head.Package, limits.MaxDocumentBytes);
-        StorageLimits.Check("document bytes", head.Package.Length, limits.MaxDocumentBytes);
+        DocumentPublicationRules.ValidateInitialPackage(create, limits.MaxDocumentBytes);
         var row = new RepositoryHeadRow { ResourceId = head.ResourceId, PathKey = head.PathKey, PathHash = Hash(head.PathKey), Json = "" };
         db.Set<RepositoryHeadRow>().Add(row);
         long metadataBytes = Encoding.UTF8.GetByteCount(head.PathKey) + await WriteControlAsync(db, new(head, head.CreatedUtc, create.Coordination, create.Editors, create.Partitions.Select(p => p.After).ToImmutableArray()), ct);

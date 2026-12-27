@@ -96,6 +96,7 @@ public static class IndexedDocumentPublicationBuilder
         {
             ContentSha256 = flatSha256,
             ZipIndexSha256 = zipIndex?.ComputeDigest(),
+            IsOpaqueHostContent = zipIndex is null,
         };
         var partitions = ImmutableArray.CreateBuilder<PreparedPartitionPublication>();
         var storedElements = descriptors.ToImmutable();

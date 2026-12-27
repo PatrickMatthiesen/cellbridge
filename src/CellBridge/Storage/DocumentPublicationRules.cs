@@ -88,6 +88,17 @@ public static class DocumentPublicationRules
         }
     }
 
+    public static void ValidateInitialPackage(PreparedDocumentCreate create, long maxDocumentBytes)
+    {
+        var package = create.Head.Package;
+        var file = create.InitialRevision.Partitions.SingleOrDefault(p => p.Kind == 0)
+            ?? throw new InvalidDataException("Missing initial file partition.");
+        package.ValidateStoredDescriptor(maxDocumentBytes, file.PublicationSequence);
+        if (package.ZipIndexSha256 is not null && create.ZipIndex is null)
+            throw new InvalidDataException("Missing initial ZIP validation index.");
+        create.ZipIndex?.ValidateFor(package, maxDocumentBytes);
+    }
+
     public static void ValidateShape(PreparedDocumentPublication value, long maxDocumentBytes)
     {
         if (value.ResourceId == Guid.Empty || value.Admission.ResourceId != value.ResourceId ||
@@ -130,9 +141,9 @@ public static class DocumentPublicationRules
             package.LifecycleGeneration != value.Fence.LifecycleGeneration || package.Root.Scope.ResourceId != value.ResourceId ||
             package.Root.Scope.LifecycleGeneration != value.Fence.LifecycleGeneration || package.Root.Scope.TargetPartition != 0 ||
             package.RevisionNumber != value.Receipt.RevisionNumber || package.Length < 0 ||
-            !DocumentPackage.IsValidSha256(package.PackageDigest) ||
-            (package.ZipIndexSha256 is not null && !DocumentPackage.IsValidSha256(package.ZipIndexSha256)) ||
-            (package.ContentSha256 is not null && !DocumentPackage.IsValidSha256(package.ContentSha256)) ||
+            !package.HasValidDigests() || (package.IsOpaqueHostContent
+                ? value.Partitions.Any(p => p.After.Kind == 0 && p.After.StorageIndex != p.Before.StorageIndex)
+                : package.ZipIndexSha256 is null) ||
             package.ReconstructionVersion != DocumentPackage.CurrentReconstructionVersion))
             throw new InvalidDataException("Invalid package identity.");
         if (value.ZipIndex is { } index)

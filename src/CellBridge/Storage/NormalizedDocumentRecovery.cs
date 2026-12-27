@@ -271,14 +271,10 @@ public static class NormalizedDocumentRecovery
         }
         void Package(DocumentPackage package)
         {
-            StorageLimits.Check("document bytes", package.Length, limits.MaxDocumentBytes);
             Scope(package.Root.Scope);
-            if (package.ResourceId != head.ResourceId || package.LifecycleGeneration != head.LifecycleGeneration || package.Root.Scope.TargetPartition != 0 ||
-                package.RevisionNumber == 0 || package.ReconstructionVersion != DocumentPackage.CurrentReconstructionVersion || package.Length < 0 ||
-                !DocumentPackage.IsValidSha256(package.PackageDigest) ||
-                (package.ContentSha256 is not null && !DocumentPackage.IsValidSha256(package.ContentSha256)) ||
-                !mappingRoots.TryGetValue((package.Root.Scope, package.Root.StorageIndex), out var logicalRoot))
+            if (!mappingRoots.TryGetValue((package.Root.Scope, package.Root.StorageIndex), out var logicalRoot))
                 throw new StorageCorruptionException("A package has no corresponding immutable mapping root.");
+            package.ValidateStoredDescriptor(limits.MaxDocumentBytes, logicalRoot.Sequence);
             // A later Office upload may index the same bytes as an earlier opaque import.
             // Only a revision that recorded a checksum claims that index.
             if (package.ZipIndexSha256 is { } checksum &&

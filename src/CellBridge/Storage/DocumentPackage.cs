@@ -26,16 +26,31 @@ public sealed record DocumentPackage(Guid ResourceId, long LifecycleGeneration,
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ZipIndexSha256 { get; init; }
 
+    /// <summary>The host accepted these original bytes as opaque content, independent of later renames.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsOpaqueHostContent { get; init; }
+
+    internal bool HasValidDigests() =>
+        IsValidSha256(PackageDigest) && (ContentSha256 is null || IsValidSha256(ContentSha256)) &&
+        (ZipIndexSha256 is null || IsValidSha256(ZipIndexSha256)) &&
+        (!IsOpaqueHostContent || (ContentSha256 is not null && ZipIndexSha256 is null));
+
     internal void ValidateDescriptor(long maxDocumentBytes)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDocumentBytes);
         if (ReconstructionVersion != CurrentReconstructionVersion ||
             ResourceId != Root.Scope.ResourceId || LifecycleGeneration != Root.Scope.LifecycleGeneration ||
-            Root.Scope.TargetPartition != 0 || RevisionNumber == 0 || Length < 0 ||
-            !IsValidSha256(PackageDigest) || (ZipIndexSha256 is not null && !IsValidSha256(ZipIndexSha256)) ||
-            (ContentSha256 is not null && !IsValidSha256(ContentSha256)))
+            Root.Scope.TargetPartition != 0 || RevisionNumber == 0 || Length < 0 || !HasValidDigests())
             throw new StorageCorruptionException("Invalid or unsupported package reconstruction descriptor.");
         StorageLimits.Check("document bytes", Length, maxDocumentBytes);
+    }
+
+    internal void ValidateStoredDescriptor(long maxDocumentBytes, long fileSequence)
+    {
+        ValidateDescriptor(maxDocumentBytes);
+        // Metadata-only revisions can still point at the first file publication.
+        if (IsOpaqueHostContent ? fileSequence != 1 : ZipIndexSha256 is null)
+            throw new StorageCorruptionException("Only the initial opaque host file may omit its ZIP validation index.");
     }
 
     public static bool IsValidSha256(string? value) =>

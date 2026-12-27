@@ -82,17 +82,15 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
     /// <summary>Re-derive package and ZIP metadata from verified graph elements during offline import.</summary>
     public async ValueTask VerifyPackagesAsync(CancellationToken ct = default, int? portableEntryLimit = null)
     {
-        static bool IsOffice(string name) => Path.GetExtension(name).ToLowerInvariant() is ".docx" or ".xlsx" or ".pptx";
         var path = snapshot.Current.Head.Path;
-        var office = IsOffice(path);
-        if (portableEntryLimit.HasValue && !office)
+        if (portableEntryLimit.HasValue && Path.GetExtension(path).ToLowerInvariant() is not (".docx" or ".xlsx" or ".pptx"))
             throw new NotSupportedException("Portable file recovery supports DOCX, XLSX and PPTX packages.");
-        var hadOpaqueName = snapshot.PathClaims.Any(name => !IsOffice(name));
         var verified = new HashSet<(string Digest, string? FlatDigest, string? IndexDigest)>();
         foreach (var package in snapshot.ApplicationRevisions.Select(r => r.Package).Append(snapshot.Current.Head.Package)
                      .Concat(snapshot.Deliveries.Select(d => d.Package)).Distinct())
         {
             ct.ThrowIfCancellationRequested();
+            package.ValidateStoredDescriptor(limits.MaxDocumentBytes, Root(fileScope, package.Root.StorageIndex).Sequence);
             var map = ChunkMap(package, ct);
             if (map.PackageDigest != package.PackageDigest || map.TotalLength != package.Length)
                 throw new StorageCorruptionException("Recovered graph disagrees with its package.");
@@ -107,32 +105,15 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
             if (package.ContentSha256 is { } flat &&
                 Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, ct)) != flat)
                 throw new StorageCorruptionException("Recovered package SHA-256 disagrees with its bytes.");
-            if (package.ZipIndexSha256 is null && !portableEntryLimit.HasValue)
-            {
-                if (!office || stream.Length < 2) continue;
-                stream.Position = 0;
-                var prefix = new byte[2];
-                await stream.ReadExactlyAsync(prefix, ct);
-                if (!prefix.AsSpan().SequenceEqual("PK"u8))
-                {
-                    var tail = new byte[Math.Min(stream.Length, ushort.MaxValue + 22)];
-                    stream.Position = stream.Length - tail.Length;
-                    await stream.ReadExactlyAsync(tail, ct);
-                    if (OfficePackageValidation.FindEnd(tail) < 0) continue;
-                }
-            }
+            // Only internal recovery accepts opaque host content, after checking every byte.
+            if (package.IsOpaqueHostContent && !portableEntryLimit.HasValue) continue;
             try
             {
                 var computed = portableEntryLimit.HasValue
                     ? await OfficePackageValidation.ValidateChunkedDocumentAsync(stream, path, limits.MaxDocumentBytes, parentIndex: null, ct)
                     : await OfficePackageValidation.ValidateRecoveryPackageAsync(stream, limits.MaxDocumentBytes, ct);
                 if (portableEntryLimit is { } limit) StorageLimits.Check("recovery entries", computed.Entries.Length, limit);
-                // A rename can give an opaque host upload an Office extension. Such
-                // revisions have a verified flat hash but no reusable ZIP evidence.
-                // Still validate the full ZIP above. Portable packages require the index.
-                if (package.ZipIndexSha256 is { } checksum
-                    ? computed.ComputeDigest() != checksum
-                    : portableEntryLimit.HasValue || package.ContentSha256 is null || !hadOpaqueName)
+                if (computed.ComputeDigest() != package.ZipIndexSha256)
                     throw new StorageCorruptionException("Recovered ZIP validation index disagrees with its bytes.");
             }
             catch (InvalidDataException error)

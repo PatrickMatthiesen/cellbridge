@@ -292,10 +292,13 @@ or the request deadline. Direct service calls need caller-managed admission.
 
 Host creation accepts opaque content as well as Office files. For DOCX, XLSX
 and PPTX paths it recognizes ZIPs by their signature or end record and
-validates them before writing graph elements. An opaque host seed has no
-ZIP index. Protocol file saves and whole-file Office uploads always require
-a valid package for the selected extension. After a rename, internal recovery
-checks each Office revision using the main part in its own ZIP directory.
+validates them before writing graph elements. The first file publication
+records whether the host accepted opaque bytes. Internal recovery verifies
+those bytes against the original flat SHA-256, even after a rename. They
+cannot supply a ZIP index. Protocol file saves and whole-file Office uploads
+always require a valid package for the selected extension. After a rename,
+internal recovery checks each Office revision using the main part in its own
+ZIP directory.
 Portable archives require an index for each revision and check every package
 against the selected path.
 

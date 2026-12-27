@@ -101,6 +101,7 @@ public sealed partial class InMemoryDocumentRepository
             create.InitialRevision.Package != head.Package || create.InitialRevision.RevisionNumber != head.LatestRevisionNumber ||
             create.InitialRevision.ContentVersion != head.ContentVersion || head.LatestRevisionNumber == 0 || head.PrunedThroughRevision != 0)
             throw new InvalidDataException("Invalid initial document identity or history.");
+        DocumentPublicationRules.ValidateInitialPackage(create, _limits.MaxDocumentBytes);
         var references = ContentStoreReader.UniqueHandles(create.Partitions.SelectMany(p => p.AddedElements).Select(e => e.Payload));
         foreach (var partition in create.Partitions)
             await DocumentPublicationRules.ValidatePartitionPayloadsAsync(partition, _content, _limits, cancellationToken);
@@ -123,13 +124,8 @@ public sealed partial class InMemoryDocumentRepository
             !EqualMetadata(create.InitialRevision.Partitions.ToArray(), entry.Partitions.Values.Where(p => p.Head.Kind != 2).OrderBy(p => p.Head.Kind).Select(p => p.Head).ToArray()))
             throw new InvalidDataException("The initial revision does not identify the current partition heads.");
         entry.Revisions.Add(create.InitialRevision.RevisionNumber, create.InitialRevision);
-        if (head.Package.ZipIndexSha256 is not null && create.ZipIndex is null)
-            throw new InvalidDataException("Missing initial ZIP validation index.");
         if (create.ZipIndex is { } zipIndex)
-        {
-            zipIndex.ValidateFor(head.Package, _limits.MaxDocumentBytes);
             entry.PackageIndexes.Add(zipIndex.PackageDigest, zipIndex);
-        }
         var counters = new DocumentCounters
         {
             GraphBytes = entry.Partitions.Values.Sum(p => p.Elements.Values.Sum(e => e.Payload.Length)),
