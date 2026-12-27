@@ -58,12 +58,43 @@ public sealed class NativeSharingDialogEndpointTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains("https://office.example/shared/copy%20%26%20review.docx", html);
+        Assert.Contains("navigator.clipboard.writeText(field.value)", html);
+        Assert.Contains("field.select()", html);
         Assert.Contains("Link copied.", html);
+        Assert.DoesNotContain("execCommand", html);
         Assert.Contains("Test writer", html);
         Assert.Contains("Test reader", html);
         Assert.Contains("Can view", html);
         Assert.Contains("does not grant access", html);
         Assert.Contains("tests:reader", current!.Security.Grants.Keys);
+    }
+
+    [Fact]
+    public async Task UnknownRecipientLeavesOwnerAndOtherGrantsVisibleWithoutExposingSubject()
+    {
+        await using var fixture = await Fixture.Start(registerResolver: true);
+        var document = await fixture.CreateDocumentAsync("/shared/partial.docx", "tests:writer");
+        await TestStorage.SetPermissionsAsync(fixture.Provider, document.ResourceId, document.Security with
+        {
+            Grants = document.Security.Grants.Add("tests:missing", DocumentAccess.Read)
+                .Add("tests:reader", DocumentAccess.Read),
+        });
+
+        var html = await fixture.Client.GetStringAsync(Route + "?resourceId=" + document.ResourceId);
+        Assert.Contains("Test writer: Owner", html);
+        Assert.Contains("Test reader: Can view", html);
+        Assert.Contains("list is incomplete", html);
+        Assert.DoesNotContain("tests:missing", html);
+    }
+
+    [Theory]
+    [InlineData("?resourceId=bad")]
+    [InlineData("?offset=-1")]
+    public async Task InvalidSelectionHasAWorkingReturnLink(string query)
+    {
+        await using var fixture = await Fixture.Start();
+        var html = await fixture.Client.GetStringAsync(Route + query);
+        Assert.Contains($"href=\"{Route}\">Choose another document", html);
     }
 
     [Fact]
@@ -96,6 +127,7 @@ public sealed class NativeSharingDialogEndpointTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains("unavailable or you no longer have access", html);
+        Assert.Contains($"href=\"{Route}\"", html);
         Assert.DoesNotContain("private%20document.docx", html);
         Assert.DoesNotContain("access_token", html);
     }

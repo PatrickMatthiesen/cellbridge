@@ -13,6 +13,16 @@ namespace CellBridge.FssHttp.Tests;
 public sealed class AsyncAuthorizationEndpointTests
 {
     [Fact]
+    public void ExplicitRtcWithOrdinaryExternalAuthorizationFailsBeforeRegistration()
+    {
+        var services = new ServiceCollection();
+        var error = Assert.Throws<ArgumentException>(() => services.AddCellBridgeWithExternalAuthorization<MutableAuthority>(
+            TestStorage.Memory(), requireDurability: false, configure: options => options.EnableOfficeRealTime = true));
+        Assert.Equal(nameof(CellBridgeOptions.EnableOfficeRealTime), error.ParamName);
+        Assert.Empty(services);
+    }
+
+    [Fact]
     public async Task DocumentReadEndpointsHideTheirResultsAfterAsyncAuthorityRevocation()
     {
         var authority = new MutableAuthority();
@@ -20,11 +30,12 @@ public sealed class AsyncAuthorizationEndpointTests
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         TestActor.Register(builder.Services);
-        builder.Services.AddSingleton<IDocumentAuthorizationProvider>(authority);
-        builder.Services.AddCellBridge(provider, requireDurability: false,
-            configure: options => options.EnableOfficeRealTime = false);
+        builder.Services.AddSingleton(authority);
+        builder.Services.AddCellBridgeWithExternalAuthorization<MutableAuthority>(provider, requireDurability: false);
         var app = builder.Build();
         app.UseAuthentication(); app.UseAuthorization(); app.MapCellBridge();
+        Assert.False(app.Services.GetRequiredService<CellBridgeOptions>().EnableOfficeRealTime);
+        Assert.Null(app.Services.GetService<IOfficeRealTimeSessionStore>());
         var service = app.Services.GetRequiredService<CellBridgeDocumentService>();
         var id = Guid.NewGuid();
         var state = (await service.ImportExternalAsync(id, "/shared/async.docx", [7, 8, 9],
@@ -36,7 +47,11 @@ public sealed class AsyncAuthorizationEndpointTests
             var paths = new[] { "/shared/async.docx", $"/_cellbridge/history/{id:D}/{state.LifecycleGeneration}/1" };
             foreach (var path in paths)
             {
-                using var get = await client.GetAsync(path);
+                var before = authority.Evaluations;
+                using var request = new HttpRequestMessage(HttpMethod.Get, path);
+                request.Headers.IfNoneMatch.Add(new("\"other\""));
+                using var get = await client.SendAsync(request);
+                Assert.Equal(before + 1, authority.Evaluations);
                 Assert.Equal(HttpStatusCode.OK, get.StatusCode);
                 Assert.Equal(new byte[] { 7, 8, 9 }, await get.Content.ReadAsByteArrayAsync());
                 using var head = await client.SendAsync(new(HttpMethod.Head, path));
@@ -53,7 +68,10 @@ public sealed class AsyncAuthorizationEndpointTests
             foreach (var path in paths)
             foreach (var method in new[] { HttpMethod.Get, HttpMethod.Head })
             {
-                using var result = await client.SendAsync(new(method, path));
+                using var request = new HttpRequestMessage(method, path);
+                request.Headers.IfNoneMatch.Add(System.Net.Http.Headers.EntityTagHeaderValue.Any);
+                request.Headers.Range = new(0, 1);
+                using var result = await client.SendAsync(request);
                 Assert.Equal(HttpStatusCode.NotFound, result.StatusCode);
                 Assert.Null(result.Headers.ETag);
                 Assert.Null(result.Content.Headers.LastModified);
@@ -81,9 +99,11 @@ public sealed class AsyncAuthorizationEndpointTests
     {
         public string PolicyDomain => "tests:async-endpoints";
         public bool Allow { get; set; } = true;
+        public int Evaluations { get; private set; }
         public ValueTask<DocumentAuthorizationDecision> AuthorizeAsync(DocumentAuthorizationRequest request,
             CancellationToken cancellationToken = default)
         {
+            Evaluations++;
             var now = DateTimeOffset.UtcNow;
             return ValueTask.FromResult(new DocumentAuthorizationDecision(Allow, now, now.AddMinutes(1)));
         }

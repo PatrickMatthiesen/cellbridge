@@ -74,14 +74,14 @@ public static class NativeSharingDialogEndpoint
             if (context.Request.Query.TryGetValue("resourceId", out var ids))
             {
                 if (ids.Count != 1 || !Guid.TryParse(ids[0], out var resourceId) || resourceId == Guid.Empty)
-                    return Html(nonce, "<h1>Choose a document</h1><p>The selected document is unavailable. Return to the document list and choose another file.</p>");
+                    return Html(nonce, "<h1>Choose a document</h1><p>The selected document is unavailable.</p>" + ListLink(context));
                 return await RenderDocumentAsync(context, service, actor, resourceId, nonce);
             }
 
             var offset = 0;
             if (context.Request.Query.TryGetValue("offset", out var offsets) &&
                 (offsets.Count != 1 || !int.TryParse(offsets[0], NumberStyles.None, CultureInfo.InvariantCulture, out offset) || offset < 0))
-                return Html(nonce, "<h1>Choose a document</h1><p>The document list position is invalid. Return to the document list and try again.</p>");
+                return Html(nonce, "<h1>Choose a document</h1><p>The document list position is invalid.</p>" + ListLink(context));
 
             var page = await AuthorizedDocumentCatalog.ReadAsync(service, actor, offset, DefaultPageSize, deadline.Token);
             var html = new StringBuilder();
@@ -124,21 +124,20 @@ public static class NativeSharingDialogEndpoint
     {
         DocumentHead document;
         try { document = await service.GetDocumentMetadataAsync(resourceId, actor, context.RequestAborted); }
-        catch (UnauthorizedAccessException) { return UnavailableDocument(nonce); }
-        catch (KeyNotFoundException) { return UnavailableDocument(nonce); }
+        catch (UnauthorizedAccessException) { return UnavailableDocument(context, nonce); }
+        catch (KeyNotFoundException) { return UnavailableDocument(context, nonce); }
 
         var linkProvider = context.RequestServices.GetService<ICellBridgeNativeDocumentLinkProvider>();
         var documentUrl = linkProvider is null ? CanonicalUrl(context, document) : linkProvider.GetDocumentUrl(context, document);
         if (!IsSafeUrl(documentUrl))
-            return Html(nonce, "<h1>Copy link</h1><p>A link for this document is not configured. Ask the library owner for help.</p><p><a href=\"" +
-                HtmlEncoder.Default.Encode(ListUrl(context, 0)) + "\">Choose another document</a></p>");
+            return Html(nonce, "<h1>Copy link</h1><p>A link for this document is not configured. Ask the library owner for help.</p>" + ListLink(context));
 
         var html = new StringBuilder();
         html.Append("<h1>Copy link</h1><p>This link opens the document for people who already have access. It does not grant access.</p>")
             .Append("<p><label for=\"document-link\">Document link</label><br><textarea class=\"document-link\" id=\"document-link\" readonly rows=\"3\">")
             .Append(HtmlEncoder.Default.Encode(documentUrl!.AbsoluteUri)).Append("</textarea></p>")
             .Append("<button id=\"copy-link\" type=\"button\">Copy link</button> <span id=\"copy-result\" role=\"status\" aria-live=\"polite\"></span>")
-            .Append("<p><a href=\"").Append(HtmlEncoder.Default.Encode(ListUrl(context, 0))).Append("\">Choose another document</a></p>");
+            .Append(ListLink(context));
 
         if (string.Equals(document.Security.Owner, actor.Identity.Subject, StringComparison.Ordinal))
         {
@@ -162,7 +161,29 @@ public static class NativeSharingDialogEndpoint
             html.Append("<h2>People with access</h2><p>The file owner can view the full access list.</p>");
         }
 
-        html.Append("<script nonce=\"").Append(HtmlEncoder.Default.Encode(nonce)).Append("\">(function(){var button=document.getElementById('copy-link');var field=document.getElementById('document-link');var result=document.getElementById('copy-result');button.onclick=function(){field.focus();field.select();var copied=false;try{copied=document.execCommand('copy');}catch(e){}result.textContent=copied?'Link copied.':'Select and copy the link above.';};})();</script>");
+        html.Append($$"""
+            <script nonce="{{HtmlEncoder.Default.Encode(nonce)}}">
+            (function () {
+                var field = document.getElementById('document-link');
+                var result = document.getElementById('copy-result');
+                function selectForCopy() {
+                    field.focus();
+                    field.select();
+                    result.textContent = 'Copy the selected link using your keyboard or the context menu.';
+                }
+                document.getElementById('copy-link').onclick = function () {
+                    if (!navigator.clipboard || !navigator.clipboard.writeText) return selectForCopy();
+                    try {
+                        navigator.clipboard.writeText(field.value).then(function () {
+                            result.textContent = 'Link copied.';
+                        }, selectForCopy);
+                    } catch (error) {
+                        selectForCopy();
+                    }
+                };
+            })();
+            </script>
+            """);
         return Html(nonce, html.ToString());
     }
 
@@ -171,14 +192,15 @@ public static class NativeSharingDialogEndpoint
     {
         var resolver = context.RequestServices.GetService<ICellBridgeSharingRecipientResolver>();
         var resolved = new List<(string Name, string Role)> { (DisplayName(owner), "Owner") };
+        var incomplete = false;
         foreach (var grant in sharing.Grants.OrderBy(value => value.Key, StringComparer.Ordinal))
         {
             if (grant.Key == sharing.OwnerSubject) continue;
             var recipient = resolver is null ? null : await resolver.ResolveAsync(grant.Key, cancellationToken);
             if (recipient is null || !StringComparer.Ordinal.Equals(recipient.Subject, grant.Key))
             {
-                html.Append("<h2>People with access</h2><p>Some existing grants could not be resolved to a user, so the list is incomplete.</p>");
-                return;
+                incomplete = true;
+                continue;
             }
             var role = grant.Value switch
             {
@@ -194,6 +216,8 @@ public static class NativeSharingDialogEndpoint
             html.Append("<li>").Append(HtmlEncoder.Default.Encode(person.Name)).Append(": ")
                 .Append(HtmlEncoder.Default.Encode(person.Role)).Append("</li>");
         html.Append("</ul>");
+        if (incomplete)
+            html.Append("<p>Some existing grants could not be resolved to a user, so the list is incomplete.</p>");
     }
 
     private static Uri? CanonicalUrl(HttpContext context, DocumentHead document)
@@ -216,7 +240,11 @@ public static class NativeSharingDialogEndpoint
         ? context.Request.PathBase + Route
         : QueryHelpers.AddQueryString(context.Request.PathBase + Route, "offset", offset.ToString(CultureInfo.InvariantCulture));
 
-    private static IResult UnavailableDocument(string nonce) => Html(nonce, "<h1>Document unavailable</h1><p>This document is unavailable or you no longer have access. Choose a document you can access.</p>");
+    private static string ListLink(HttpContext context) =>
+        $"<p><a href=\"{HtmlEncoder.Default.Encode(ListUrl(context, 0))}\">Choose another document</a></p>";
+
+    private static IResult UnavailableDocument(HttpContext context, string nonce) =>
+        Html(nonce, "<h1>Document unavailable</h1><p>This document is unavailable or you no longer have access.</p>" + ListLink(context));
 
     private static IResult Html(string nonce, string body) => Results.Content(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Document sharing</title><style nonce=\"" +

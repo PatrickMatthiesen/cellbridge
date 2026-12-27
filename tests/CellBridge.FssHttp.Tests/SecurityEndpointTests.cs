@@ -20,7 +20,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace CellBridge.FssHttp.Tests;
 
 [Collection("Download admission")]
-public sealed class SecurityEndpointTests
+public sealed partial class SecurityEndpointTests
 {
     [Theory]
     [InlineData(".html")]
@@ -189,6 +189,8 @@ public sealed class SecurityEndpointTests
     [Theory]
     [InlineData("POST", "/_vti_bin/cellstorage.svc")]
     [InlineData("PROPFIND", "/shared/probe.xlsx")]
+    [InlineData("HEAD", "/shared/probe.xlsx")]
+    [InlineData("HEAD", "/_cellbridge/history/11111111-1111-1111-1111-111111111111/1/1")]
     public async Task QueuedNativeRequestsUseTheDeadlineInsteadOfImmediateRejection(string method, string path)
     {
         await using var fixture = await Fixture.Start(options =>
@@ -272,7 +274,7 @@ public sealed class SecurityEndpointTests
             using var sameSoap = await Post(writer);
             Assert.Equal(HttpStatusCode.TooManyRequests, sameSoap.StatusCode);
             using var head = await writer.SendAsync(new(HttpMethod.Head, DownloadPath(state, history)));
-            Assert.Equal(HttpStatusCode.OK, head.StatusCode);
+            Assert.Equal(HttpStatusCode.TooManyRequests, head.StatusCode);
             Assert.Equal(opened, fixture.Content.Reads);
             using var body = fixture.BlockBody("second-subject");
             var soap = Post(reader, "second-subject");

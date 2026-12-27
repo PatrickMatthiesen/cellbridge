@@ -252,6 +252,13 @@ objects. Request concurrency is not a process memory limit, and direct service
 calls do not use HTTP admission limits. Set sizes and concurrency for the host's
 available memory.
 
+Document GET and HEAD requests share admission limits. For both current and
+historical packages, HEAD and a matching conditional GET can return metadata
+without reconstructing the file. Clients can send the ETag in `If-None-Match`
+to check for changes. A GET with one satisfiable byte range returns `206`.
+The server still reconstructs and verifies the whole package before sending
+the selected bytes. It ignores multipart ranges and sends the full file.
+
 Document GETs retain their admission permit until the reconstructed package
 stream closes. A slow transfer therefore occupies its slot until completion,
 disconnect or the request deadline. Choose document size and concurrency limits
