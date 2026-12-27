@@ -109,37 +109,37 @@ internal sealed partial class ExcelWorksheet
         var lastRow = bounds?.End.Row ?? CellAddress.LastRow;
         var firstColumn = bounds?.Start.Column ?? 1;
         var lastColumn = bounds?.End.Column ?? CellAddress.LastColumn;
-        for (var index = LowerBound(_rows.Keys, firstRow); index < _rows.Count; index++)
+        for (var index = LowerBound(_rows, firstRow); index < _rows.Count; index++)
         {
-            var row = _rows.Keys[index];
+            var row = _rows.GetKeyAtIndex(index);
             if (row > lastRow)
                 yield break;
-            var columns = _rows.Values[index].Cells.Keys;
-            for (var offset = LowerBound(columns, firstColumn); offset < columns.Count; offset++)
+            var cells = _rows.GetValueAtIndex(index).Cells;
+            for (var offset = LowerBound(cells, firstColumn); offset < cells.Count; offset++)
             {
-                var column = columns[offset];
+                var column = cells.GetKeyAtIndex(offset);
                 if (column > lastColumn)
                     break;
                 yield return new CellAddress(row, column);
             }
         }
+    }
 
-        static int LowerBound(IList<int> positions, int target)
+    private static int LowerBound<T>(SortedList<int, T> positions, int target)
+    {
+        if (target == 1)
+            return 0;
+        var low = 0;
+        var high = positions.Count;
+        while (low < high)
         {
-            if (target == 1)
-                return 0;
-            var low = 0;
-            var high = positions.Count;
-            while (low < high)
-            {
-                var middle = low + (high - low) / 2;
-                if (positions[middle] < target)
-                    low = middle + 1;
-                else
-                    high = middle;
-            }
-            return low;
+            var middle = low + (high - low) / 2;
+            if (positions.GetKeyAtIndex(middle) < target)
+                low = middle + 1;
+            else
+                high = middle;
         }
+        return low;
     }
 
     internal readonly struct GridCell(ExcelWorksheet worksheet, CellAddress address, XElement element, uint? rowStyle)
@@ -175,19 +175,20 @@ internal sealed partial class ExcelWorksheet
 
     internal IEnumerable<GridCell> GridCells(CellRange bounds)
     {
-        foreach (var (index, row) in _rows)
+        for (var index = LowerBound(_rows, bounds.Start.Row); index < _rows.Count; index++)
         {
-            if (index > bounds.End.Row)
+            var rowNumber = _rows.GetKeyAtIndex(index);
+            if (rowNumber > bounds.End.Row)
                 yield break;
-            if (index < bounds.Start.Row)
-                continue;
+            var row = _rows.GetValueAtIndex(index);
             var style = CustomRowStyle(row);
-            foreach (var (column, cell) in row.Cells)
+            var cells = row.Cells;
+            for (var offset = LowerBound(cells, bounds.Start.Column); offset < cells.Count; offset++)
             {
+                var column = cells.GetKeyAtIndex(offset);
                 if (column > bounds.End.Column)
                     break;
-                if (column >= bounds.Start.Column)
-                    yield return new GridCell(this, new CellAddress(index, column), cell, style);
+                yield return new GridCell(this, new CellAddress(rowNumber, column), cells.GetValueAtIndex(offset), style);
             }
         }
     }
