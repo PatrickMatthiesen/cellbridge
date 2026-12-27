@@ -117,15 +117,16 @@ internal static partial class BrowserSlides
         try
         {
             using var zip = new RawOfficeZip(inputPackage, Limits, budget);
-            using var stream = new MemoryStream(inputPackage.Bytes, 0, inputPackage.Length, writable: false);
-            using var package = PresentationDocument.Open(stream, false, new OpenSettings
+            var manifest = OfficePackageView.ReadManifest(zip, budget, Limits.MaxXmlDepth);
+            using var view = OfficePackageView.Open(zip, budget, manifest);
+            using var package = PresentationDocument.Open(view, new OpenSettings
             {
                 MaxCharactersInPart = Limits.MaxPartBytes,
                 MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013)
             });
             if (package.DocumentType != PresentationDocumentType.Presentation || package.PresentationPart is not { } main)
                 throw new InvalidDataException("Open a .pptx presentation to use the browser editor.");
-            return action(new Deck(main, zip, budget));
+            return action(new Deck(main, zip, budget, manifest));
         }
         catch (Exception error) when (error is not InvalidDataException && error is
             (XmlException or IOException or ArgumentException or InvalidOperationException or FormatException or

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Xml;
 using System.Xml.Linq;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
@@ -11,7 +12,7 @@ internal sealed class WordPackage : IDisposable
     internal static readonly XNamespace Mc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
     private static readonly XNamespace Relationships = "http://schemas.openxmlformats.org/package/2006/relationships";
     private static readonly XNamespace ContentTypes = "http://schemas.openxmlformats.org/package/2006/content-types";
-    private const string ContentTypesPart = "[Content_Types].xml";
+    private const string ContentTypesPart = OfficePackageView.ContentTypesPath;
     private const string Transitional = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     private const string Strict = "http://purl.oclc.org/ooxml/wordprocessingml/main";
     private static readonly OfficePackageLimits ZipLimits = new();
@@ -45,7 +46,7 @@ internal sealed class WordPackage : IDisposable
         _zip = snapshot.Open(ZipLimits, _budget);
         try
         {
-            (_documentPart, _stylesPart, _commentsPart) = parts ?? FindParts(bytes);
+            (_documentPart, _stylesPart, _commentsPart) = parts ?? FindParts(_zip, _budget);
             _document = _zip.ReadXml(_documentPart, _budget);
             W = _document.Root?.Name.Namespace ?? XNamespace.None;
             if ((W.NamespaceName is not Transitional and not Strict) || _document.Root?.Name != W + "document")
@@ -54,11 +55,6 @@ internal sealed class WordPackage : IDisposable
             _paragraphIds = _document.Descendants(W + "p").Select(StableId).OfType<string>()
                 .ToHashSet(StringComparer.Ordinal);
         }
-        catch (OpenXmlPackageException exception)
-        {
-            _zip.Dispose();
-            throw new InvalidDataException("The Word package is invalid.", exception);
-        }
         catch
         {
             _zip.Dispose();
@@ -66,17 +62,25 @@ internal sealed class WordPackage : IDisposable
         }
     }
 
-    private static PartNames FindParts(byte[] bytes)
+    private static PartNames FindParts(RawOfficeZip zip, PackageMemoryBudget budget)
     {
-        using var stream = new MemoryStream(bytes, writable: false);
-        using var package = WordprocessingDocument.Open(stream, false, new OpenSettings
+        try
         {
-            MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013),
-        });
-        if (package.DocumentType != WordprocessingDocumentType.Document || package.MainDocumentPart is not { } main)
-            throw new InvalidDataException("Expected a .docx document with a main Word part.");
-        return new(PartName(main), main.StyleDefinitionsPart is { } styles ? PartName(styles) : null,
-            main.WordprocessingCommentsPart is { } comments ? PartName(comments) : null);
+            using var view = OfficePackageView.Open(zip, budget);
+            using var package = WordprocessingDocument.Open(view, new OpenSettings
+            {
+                MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013),
+            });
+            if (package.DocumentType != WordprocessingDocumentType.Document || package.MainDocumentPart is not { } main)
+                throw new InvalidDataException("Expected a .docx document with a main Word part.");
+            return new(PartName(main), main.StyleDefinitionsPart is { } styles ? PartName(styles) : null,
+                main.WordprocessingCommentsPart is { } comments ? PartName(comments) : null);
+        }
+        catch (Exception exception) when (exception is not InvalidDataException &&
+            exception is OpenXmlPackageException or XmlException or IOException or ArgumentException or FormatException or InvalidOperationException)
+        {
+            throw new InvalidDataException("The Word package is invalid.", exception);
+        }
     }
 
     // Only the main document and style trees survive disposal. Charge 256 bytes per

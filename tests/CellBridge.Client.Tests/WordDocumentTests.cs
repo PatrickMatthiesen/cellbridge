@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.IO.Packaging;
 using System.Text;
 using System.Xml.Linq;
 using CellBridge.Client.Word;
@@ -119,6 +120,116 @@ public sealed class WordDocumentTests
     {
         Assert.Throws<InvalidDataException>(() => WordDocument.Open(OfficeDocumentTemplates.CreateExcelWorkbook()));
         Assert.Throws<InvalidDataException>(() => WordDocument.Open("invalid zip"u8.ToArray()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FindsEscapedMainStylesAndCommentsPartsInBothOfficeNamespaces(bool strict)
+    {
+        const string types = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
+        var word = strict ? "http://purl.oclc.org/ooxml/wordprocessingml/main" : W.NamespaceName;
+        var relations = strict ? "http://purl.oclc.org/ooxml/officeDocument/relationships/"
+            : "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+        using var source = new MemoryStream();
+        using (var opc = Package.Open(source, FileMode.Create, FileAccess.ReadWrite))
+        {
+            var main = Part("/custom/body%20text.xml", "document.main", $"""
+                <w:document xmlns:w="{word}"><w:body>
+                  <w:p><w:pPr><w:pStyle w:val="Heading"/></w:pPr><w:r><w:t>Heading text</w:t></w:r></w:p>
+                </w:body></w:document>
+                """);
+            var styles = Part("/format/heading%20styles.sty", "styles", $"""
+                <w:styles xmlns:w="{word}"><w:style w:type="paragraph" w:styleId="Heading">
+                  <w:pPr><w:outlineLvl w:val="1"/></w:pPr>
+                </w:style></w:styles>
+                """);
+            var comments = Part("/review/comment%20text.xml", "comments", $"""
+                <w:comments xmlns:w="{word}"><w:comment w:id="0" w:author="Reviewer">
+                  <w:p><w:r><w:t>Existing</w:t></w:r></w:p>
+                </w:comment></w:comments>
+                """);
+            opc.CreateRelationship(main.Uri, TargetMode.Internal, relations + "officeDocument", "rIdDocument");
+            main.CreateRelationship(PackUriHelper.GetRelativeUri(main.Uri, styles.Uri), TargetMode.Internal, relations + "styles");
+            main.CreateRelationship(PackUriHelper.GetRelativeUri(main.Uri, comments.Uri), TargetMode.Internal, relations + "comments");
+
+            PackagePart Part(string path, string contentType, string xml)
+            {
+                var part = opc.CreatePart(new Uri(path, UriKind.Relative), types + contentType + "+xml");
+                using var output = part.GetStream(FileMode.Create);
+                output.Write(Encoding.UTF8.GetBytes(xml));
+                return part;
+            }
+        }
+
+        var document = WordDocument.Open(source.ToArray());
+        var heading = Assert.Single(document.ListHeadings());
+        Assert.Equal("Heading text", heading.Text);
+        Assert.Equal(2, heading.HeadingLevel);
+        document.ApplyEdits([new WordAddComment(heading.Reference, "New", "Reviewer")]);
+
+        var saved = document.ToArray();
+        Assert.Equal(heading, Assert.Single(WordDocument.Open(saved).ListHeadings()));
+        Assert.Equal(new[] { "Existing", "New" },
+            Part(saved, "review/comment%20text.xml").Descendants(XName.Get("t", word)).Select(text => text.Value));
+    }
+
+    [Theory]
+    [InlineData("invalid content type")]
+    [InlineData("duplicate override")]
+    [InlineData("invalid part name")]
+    [InlineData("duplicate relationship id")]
+    public void ColdOpenRejectsInvalidOpcMetadata(string defect)
+    {
+        using var source = new MemoryStream();
+        source.Write(OfficeDocumentTemplates.CreateWordDocument());
+        using (var zip = new ZipArchive(source, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            var path = defect == "duplicate relationship id" ? Relationships : "[Content_Types].xml";
+            var xml = Read(zip, path);
+            var root = xml.Root!;
+            var first = root.Elements().First();
+            var over = root.Elements(root.Name.Namespace + "Override").FirstOrDefault();
+            switch (defect)
+            {
+                case "invalid content type":
+                    root.Add(new XElement(first.Name, new XAttribute("Extension", "unused"),
+                        new XAttribute("ContentType", "invalid type")));
+                    break;
+                case "duplicate override":
+                    var duplicate = new XElement(over!);
+                    duplicate.SetAttributeValue("PartName", "/" + Main.ToUpperInvariant());
+                    root.Add(duplicate);
+                    break;
+                case "invalid part name":
+                    over!.SetAttributeValue("PartName", "/" + Main + "#fragment");
+                    break;
+                case "duplicate relationship id":
+                    root.Add(new XElement(first));
+                    break;
+            }
+            Write(zip, path, xml.ToString());
+        }
+
+        Assert.Throws<InvalidDataException>(() => WordDocument.Open(source.ToArray()));
+    }
+
+    [Fact]
+    public void ReadsAWordStylesRelationshipFromAnInterleavedOpcPart()
+    {
+        using var source = new MemoryStream();
+        source.Write(Create("""
+            <w:p><w:pPr><w:pStyle w:val="Heading"/></w:pPr><w:r><w:t>Heading text</w:t></w:r></w:p>
+            """, """<w:style w:type="paragraph" w:styleId="Heading"><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>"""));
+        using (var zip = new ZipArchive(source, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            var relationships = Read(zip, Relationships).ToString();
+            zip.GetEntry(Relationships)!.Delete();
+            Write(zip, Relationships + "/[0].piece", relationships[..40]);
+            Write(zip, Relationships + "/[1].last.piece", relationships[40..]);
+        }
+
+        Assert.Equal("Heading text", Assert.Single(WordDocument.Open(source.ToArray()).ListHeadings()).Text);
     }
 
     [Fact]

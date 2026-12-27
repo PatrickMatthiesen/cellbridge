@@ -227,6 +227,7 @@ internal sealed class RawOfficeZip : IDisposable
     internal long PartLength(string part) => GetPart(part).Length;
     internal string? FindPartPath(string part) => _parts.GetValueOrDefault(part)?.FullName;
     internal Stream OpenPart(string part) => GetPart(part).Open();
+    internal Stream OpenPackageStream() => new MemoryStream(_bytes, 0, _packageLength, writable: false);
 
     internal string? ReadRootAttribute(string part, XName name)
     {
@@ -242,7 +243,8 @@ internal sealed class RawOfficeZip : IDisposable
         return reader.GetAttribute(name.LocalName, name.NamespaceName);
     }
 
-    internal XDocument ReadXml(string part, PackageMemoryBudget budget, int maxDepth = 128)
+    internal XDocument ReadXml(string part, PackageMemoryBudget budget, int maxDepth = 128,
+        Action<XmlReader>? validateNode = null)
     {
         var entry = GetPart(part);
         var settings = new XmlReaderSettings
@@ -253,12 +255,15 @@ internal sealed class RawOfficeZip : IDisposable
         budget.Charge(entry.Length * 4);
         using var stream = entry.Open();
         using var reader = XmlReader.Create(stream, settings);
-        using var checkedReader = new CheckedXmlReader(reader, node =>
+        Action<XmlReader> checkNode = node =>
         {
             if (node.Depth > maxDepth)
                 throw new InvalidDataException("The package XML exceeds the nesting limit.");
             budget.Charge(96L + node.AttributeCount * 96L);
-        });
+        };
+        if (validateNode is not null)
+            checkNode += validateNode;
+        using var checkedReader = new CheckedXmlReader(reader, checkNode);
         // LINQ to XML keeps the original markup, including compatibility and revision attributes.
         return XDocument.Load(checkedReader, LoadOptions.PreserveWhitespace);
     }
