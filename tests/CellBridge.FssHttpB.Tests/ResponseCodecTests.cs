@@ -5,6 +5,49 @@ namespace CellBridge.FssHttpB.Tests;
 
 public sealed class ResponseCodecTests
 {
+    [Fact]
+    public void QueryAccessPreservesChainedStatusesIncludingSuccessfulHResults()
+    {
+        var access = new QueryAccessSubResponseData
+        {
+            ReadAccessError = new(ErrorType.HResult, 0) { ChainedError = new(ErrorType.HResult, 0) },
+            WriteAccessError = new(ErrorType.HResult, 0x80070005, "Denied")
+            {
+                ChainedError = new(ErrorType.Win32, 5, "Access denied"),
+            },
+        };
+        var writer = new BinaryWriterEx();
+        access.Serialize(writer);
+        var wire = writer.ToArray();
+        var reader = new BinaryReaderEx(wire);
+        var parsed = QueryAccessSubResponseData.Deserialize(reader);
+        Assert.Equal(0, reader.Remaining);
+        Assert.Null(parsed.ReadAccessError);
+        Assert.Equal(0x80070005UL, parsed.WriteAccessError!.ErrorCode);
+        Assert.Equal("Denied", parsed.WriteAccessError.ErrorMessage);
+        Assert.Equal(ErrorType.Win32, parsed.WriteAccessError.ChainedError!.Type);
+        Assert.Equal("Access denied", parsed.WriteAccessError.ChainedError.ErrorMessage);
+        var roundTrip = new BinaryWriterEx();
+        parsed.Serialize(roundTrip);
+        Assert.Equal(wire, roundTrip.ToArray());
+    }
+
+    [Fact]
+    public void ResponseErrorRejectsExcessiveDepthCyclesAndIncompleteChains()
+    {
+        var error = new ResponseError(ErrorType.HResult, 0);
+        var writer = new BinaryWriterEx();
+        error.Serialize(writer);
+        var wire = writer.ToArray();
+        var open = wire[..^2];
+        var deep = Enumerable.Repeat(open, 32).SelectMany(b => b).Concat(wire)
+            .Concat(Enumerable.Repeat(wire[^2..], 32).SelectMany(b => b)).ToArray();
+        Assert.Throws<InvalidDataException>(() => ResponseError.Deserialize(new BinaryReaderEx(deep)));
+        Assert.Throws<EndOfStreamException>(() => ResponseError.Deserialize(new BinaryReaderEx([..open, ..wire])));
+        error.ChainedError = error;
+        Assert.Throws<InvalidDataException>(() => error.Serialize(new BinaryWriterEx()));
+    }
+
     [Theory]
     [InlineData(FsshttpbSerializationProfile.Current)]
     [InlineData(FsshttpbSerializationProfile.SharePoint13_11)]

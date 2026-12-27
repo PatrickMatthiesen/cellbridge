@@ -464,23 +464,35 @@ public sealed class QueryAccessSubResponseData : ISubResponseData
     /// <summary>The complete optional access response extension observed in SharePoint traffic.</summary>
     public byte[]? AdditionalAccessResponseBytes { get; private set; }
 
+    // A successful HRESULT can itself carry a chained status. Preserve both on re-encoding.
+    private ResponseError? _readStatus;
+    private ResponseError? _writeStatus;
+
     /// <summary>Read access error (null = access granted).</summary>
-    public ResponseError? ReadAccessError { get; set; }
+    public ResponseError? ReadAccessError
+    {
+        get => _readStatus is { Type: ErrorType.HResult, ErrorCode: 0 } ? null : _readStatus;
+        set => _readStatus = value;
+    }
 
     /// <summary>Write access error (null = access granted).</summary>
-    public ResponseError? WriteAccessError { get; set; }
+    public ResponseError? WriteAccessError
+    {
+        get => _writeStatus is { Type: ErrorType.HResult, ErrorCode: 0 } ? null : _writeStatus;
+        set => _writeStatus = value;
+    }
 
     /// <summary>Serializes the payload to the writer.</summary>
     public void Serialize(BinaryWriterEx writer)
     {
         new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.ReadAccessResponse, 0)
             .Serialize(writer);
-        (ReadAccessError ?? new ResponseError(ErrorType.HResult, 0)).Serialize(writer);
+        (_readStatus ?? new ResponseError(ErrorType.HResult, 0)).Serialize(writer);
         new StreamObjectHeaderEnd16Bit(StreamObjectTypeHeaderEnd.ReadAccessResponse).Serialize(writer);
 
         new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.WriteAccessResponse, 0)
             .Serialize(writer);
-        (WriteAccessError ?? new ResponseError(ErrorType.HResult, 0)).Serialize(writer);
+        (_writeStatus ?? new ResponseError(ErrorType.HResult, 0)).Serialize(writer);
         new StreamObjectHeaderEnd16Bit(StreamObjectTypeHeaderEnd.WriteAccessResponse).Serialize(writer);
         if (AdditionalAccessResponseBytes is { } extension)
             writer.WriteBytes(extension);
@@ -500,8 +512,7 @@ public sealed class QueryAccessSubResponseData : ISubResponseData
         if (readHeader.Length != 0)
             throw new InvalidDataException($"ReadAccessResponse must have a zero fixed payload length, got {readHeader.Length}.");
 
-        var readError = ResponseError.Deserialize(reader);
-        data.ReadAccessError = readError.Type == ErrorType.HResult && readError.ErrorCode == 0 ? null : readError;
+        data._readStatus = ResponseError.Deserialize(reader);
         var readEnd = StreamObjectHeaderEnd.Parse(reader);
         if (readEnd.Type != StreamObjectTypeHeaderEnd.ReadAccessResponse)
             throw new InvalidDataException($"Expected ReadAccessResponse end, got {readEnd.Type}.");
@@ -515,8 +526,7 @@ public sealed class QueryAccessSubResponseData : ISubResponseData
         if (writeHeader.Length != 0)
             throw new InvalidDataException($"WriteAccessResponse must have a zero fixed payload length, got {writeHeader.Length}.");
 
-        var writeError = ResponseError.Deserialize(reader);
-        data.WriteAccessError = writeError.Type == ErrorType.HResult && writeError.ErrorCode == 0 ? null : writeError;
+        data._writeStatus = ResponseError.Deserialize(reader);
         var writeEnd = StreamObjectHeaderEnd.Parse(reader);
         if (writeEnd.Type != StreamObjectTypeHeaderEnd.WriteAccessResponse)
             throw new InvalidDataException($"Expected WriteAccessResponse end, got {writeEnd.Type}.");
