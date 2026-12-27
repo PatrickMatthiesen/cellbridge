@@ -274,35 +274,51 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
             sequence = root.Sequence;
             partition = historical;
         }
-        var visible = from element in db.Set<RepositoryElementRow>().AsNoTracking()
-            join membership in db.Set<RepositoryVisibilityRow>().AsNoTracking()
-            on new { element.ResourceId, element.Lifecycle, element.Partition, element.ElementKey }
-            equals new { membership.ResourceId, membership.Lifecycle, membership.Partition, membership.ElementKey }
-            where element.ResourceId == head.ResourceId && element.Lifecycle == head.LifecycleGeneration && element.Partition == partition.Kind &&
-                membership.StartSequence <= sequence && (membership.EndSequence == null || membership.EndSequence > sequence)
-            select element;
-        var selected = new Dictionary<string, GraphElementState>(StringComparer.Ordinal);
+        IAsyncEnumerable<string>? projection = null;
         if (request.IncludeCatalog)
-            foreach (var json in await visible.OrderBy(row => row.ElementKey).Select(row => row.Json).ToArrayAsync(ct))
-            { var element = Decode<GraphElementState>(json); selected[ElementKey(element.Id)] = element; }
-        else
         {
-            if (!request.ElementIds.IsDefaultOrEmpty)
-            {
-                var keys = request.ElementIds.Select(ElementKey).ToArray();
-                foreach (var json in await visible.Where(row => keys.Contains(row.ElementKey)).Select(row => row.Json).ToArrayAsync(ct))
-                { var element = Decode<GraphElementState>(json); selected[ElementKey(element.Id)] = element; }
-            }
-            foreach (var range in request.SerialRanges)
-                foreach (var json in await visible.Where(row => row.SerialGuid == range.Namespace && row.SerialValue >= (decimal)range.First &&
-                    row.SerialValue <= (decimal)range.Last).Select(row => row.Json).ToArrayAsync(ct))
-                { var element = Decode<GraphElementState>(json); selected[ElementKey(element.Id)] = element; }
+            var elements = RepositoryPartitionElements.InScope(db, scope);
+            projection = RepositoryPartitionElements.VisibleAt(db, elements, sequence)
+                .OrderBy(row => row.ElementKey).Select(row => row.Json).AsAsyncEnumerable();
         }
+        else if (!request.SerialRanges.IsDefaultOrEmpty || !request.ElementIds.IsDefaultOrEmpty)
+            projection = SelectElements(db, scope, sequence, request);
+        var selected = new Dictionary<string, GraphElementState>(StringComparer.Ordinal);
+        if (projection is not null)
+            await foreach (var json in projection.WithCancellation(ct))
+            {
+                var element = Decode<GraphElementState>(json);
+                selected[ElementKey(element.Id)] = element;
+            }
         var bindings = request.IncludeBindings ? await BindingsAsync(db, scope, sequence, ct, knownCurrentSequence) : [];
         var mappings = request.IncludeMappings && partition.StorageIndex is not null
             ? await MappingsAsync(db, scope, sequence, ct, knownCurrentSequence)
             : [];
         return new(head, partition, selected.Values.ToImmutableArray(), bindings) { Mappings = mappings };
+    }
+    private IAsyncEnumerable<string> SelectElements(TContext db, IndexedGraphScope scope, long sequence, PartitionReadRequest request)
+    {
+        var ids = request.ElementIds.IsDefaultOrEmpty ? [] : request.ElementIds;
+        var ranges = request.SerialRanges.IsDefaultOrEmpty ? [] : request.SerialRanges;
+        if (ids.Length == 1 && ranges.IsEmpty)
+        {
+            var key = ElementKey(ids[0]);
+            var elements = RepositoryPartitionElements.InScope(db, scope).Where(row => row.ElementKey == key);
+            return RepositoryPartitionElements.VisibleAt(db, elements, sequence).Select(row => row.Json).AsAsyncEnumerable();
+        }
+        if (ids.IsEmpty && ranges.Length == 1)
+        {
+            var range = ranges[0];
+            var elements = RepositoryPartitionElements.InScope(db, scope).Where(row => row.SerialGuid == range.Namespace &&
+                row.SerialValue >= (decimal)range.First && row.SerialValue <= (decimal)range.Last);
+            return RepositoryPartitionElements.VisibleAt(db, elements, sequence).OrderBy(row => row.SerialValue)
+                .ThenBy(row => row.ElementKey).Select(row => row.Json).AsAsyncEnumerable();
+        }
+        var selectors = ids.Select((id, ordinal) => new RepositoryPartitionElementSelector
+            { ElementKey = ElementKey(id), Ordinal = ordinal - ids.Length }).Concat(
+            ranges.Select((range, ordinal) => new RepositoryPartitionElementSelector
+                { Namespace = range.Namespace, First = range.First, Last = range.Last, Ordinal = ordinal })).ToArray();
+        return database.ReadSelectedPartitionElementsAsync(db, scope, sequence, selectors);
     }
     public ValueTask<PartitionRead?> ReadPartitionAsync(Guid id, PartitionReadRequest request, CancellationToken cancellationToken = default) =>
         ReadAsync(async db => await HeadAsync(db, id, cancellationToken) is { } head && (!head.IsDeleted || request.RevisionNumber is not null)
