@@ -155,6 +155,7 @@ internal static partial class BrowserDocumentEndpoints
         Func<DocumentView, TContent, string?, HistoryResponse, IResult> respond)
         where TRequest : class, ISaveRequest
     {
+        if (mount.HasValue) MapDraftKeys(routes, pattern, format);
         routes.MapGet(pattern, (Guid id, HttpContext context, CellBridgeDocumentService documents,
             IAntiforgery antiforgery) => RunAsync(context, id, format,
                 actor => ReadAsync(context, id, actor, documents, antiforgery, format, read,
@@ -589,8 +590,10 @@ internal static partial class BrowserDocumentEndpoints
                 new(BrowserPresenceRegistry.Mount(context.Request, mapping, trailingSegments: 3), package.ResourceId,
                     package.LifecycleGeneration), actor.Identity.Subject)
             : null;
+        var pathUri = context.Request.PathBase.Add(context.Request.Path).ToUriComponent().TrimEnd('/');
+        var draftScope = mount.HasValue && canWrite ? DraftScope(context.Request, actor, package, pathUri) : null;
         return new(Path.GetFileName(path), Version(package), canWrite, antiforgery.GetAndStoreTokens(context).RequestToken!,
-            mergeScope, presenceScope, package, context.Request.PathBase.Add(context.Request.Path).ToUriComponent().TrimEnd('/'));
+            mergeScope, presenceScope, package, pathUri, draftScope);
     }
 
     private static string Version(DocumentPackage package) =>
@@ -628,7 +631,7 @@ internal static partial class BrowserDocumentEndpoints
     private sealed record DocumentFormat(string Kind, string Extension, string DesktopApp, int MaxRequestBytes,
         string RequestLimit, string InvalidEditMessage);
     private sealed record DocumentView(string Name, string Version, bool CanWrite, string CsrfToken, string? MergeScope,
-        string? PresenceScope, DocumentPackage Package, string ApiPath);
+        string? PresenceScope, DocumentPackage Package, string ApiPath, string? DraftScope);
 
     private interface ISaveRequest
     {

@@ -4,6 +4,7 @@ import { resetPendingCalculation } from './calculation.js';
 import { renderCharts } from './charts.js';
 import { updateControls } from './controls.js';
 import { setNotice } from './draft.js';
+import { workbookDraft } from './persistent-draft.js';
 import {
     alignments, colorTools, element, filterDialog, findBar, fontInputs, grid, nameBox, numberFormat,
     placeholder, retry, sheetNameForm, structureOpen, tabs, toolbar
@@ -178,6 +179,7 @@ export async function load() {
         if (firstLoad && data.presenceScope) {
             session.collaborate({
                 presence: workbookPresence,
+                draft: workbookDraft,
                 snapshot: () => model.workbook,
                 busy: busyForPeerRefresh,
                 load: readWorkbook,

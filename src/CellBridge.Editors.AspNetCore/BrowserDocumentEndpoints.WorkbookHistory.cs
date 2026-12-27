@@ -165,7 +165,8 @@ internal static partial class BrowserDocumentEndpoints
     private static IResult WorkbookResponse(DocumentView view, BrowserSheet[] sheets, string? _, HistoryResponse history) =>
         Results.Json(new WorkbookDocumentResponse(view.Name, view.Version,
             view.MergeScope, view.PresenceScope, view.CanWrite, view.CanWrite,
-            sheets.Select(BrowserWorkbookSheetResponse.Create), view.CsrfToken, history.Token, history.Reset), JsonSerializerOptions.Web);
+            sheets.Select(BrowserWorkbookSheetResponse.Create), view.CsrfToken, history.Token, history.Reset,
+            view.DraftScope), JsonSerializerOptions.Web);
 
     private sealed record WorkbookSaveRequest(string? Version, BrowserChange[]? Changes, BrowserWorkbookEdit? Edit,
         JsonElement History, JsonElement Restore, bool IsolateInvalidFormulas = false,
@@ -253,5 +254,6 @@ internal static partial class BrowserDocumentEndpoints
     private sealed record WorkbookDocumentResponse(string Name, string Version, string? MergeScope, string? PresenceScope,
         bool CanWrite, bool CanEdit, IEnumerable<BrowserWorkbookSheetResponse> Sheets, string CsrfToken,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? History,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool HistoryReset);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool HistoryReset,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DraftScope);
 }

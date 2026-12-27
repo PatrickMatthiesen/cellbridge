@@ -256,19 +256,21 @@
 
 .presenting .editor-sync-banner { display: none; }
 
-:is(button[aria-controls="editor-recovery"], .editor-recovery-buttons button) {
+.editor-draft-button { align-self: flex-start; }
+
+:is(button[aria-controls="editor-recovery"], .editor-recovery-buttons button, .editor-draft-button) {
     padding-inline: 10px;
     border-color: var(--cb-border-strong);
     background: var(--cb-bg-elevated);
     font-weight: 600;
 }
 
-:is(button[aria-controls="editor-recovery"], .editor-recovery-buttons button):hover:enabled {
+:is(button[aria-controls="editor-recovery"], .editor-recovery-buttons button, .editor-draft-button):hover:enabled {
     border-color: var(--cb-accent);
     background: var(--cb-bg-hover);
 }
 
-:is(button[aria-controls="editor-recovery"], .editor-recovery-buttons button):focus-visible {
+:is(button[aria-controls="editor-recovery"], .editor-recovery-buttons button, .editor-draft-button):focus-visible {
     outline: 2px solid var(--cb-focus-ring);
     outline-offset: 2px;
 }

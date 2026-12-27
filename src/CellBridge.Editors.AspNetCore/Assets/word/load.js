@@ -12,6 +12,7 @@ import { updateReviewControls } from './review/controls.js';
 import { showPanel } from './review/panel.js';
 import { suggestedBlocks, suggestionLabel } from './review/suggestions.js';
 import { request } from './save/api.js';
+import { wordDraft } from './save/draft.js';
 import { updateHistoryButtons } from './save/history.js';
 import { setStatus, showNotice } from './save/notice.js';
 import { installPeerRevision, rebuildSavedBaseline, useRevision } from './save/revision.js';
@@ -45,6 +46,7 @@ export async function load() {
         if (data.presenceScope) {
             session.collaborate({
                 presence: wordPresence,
+                draft: wordDraft,
                 snapshot: () => sync.writeAccessUnconfirmed ? { ...model.revision, canWrite: false } : model.revision,
                 busy: () => Boolean(drafts.review || drafts.comment || drafts.object || sync.saving || editing.reviewing || sync.reconciling || writeBlocked() ||
                     view.composing || view.dragging || (editing.canEdit && view.state.storedMarks) ||

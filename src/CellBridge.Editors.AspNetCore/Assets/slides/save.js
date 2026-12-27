@@ -28,8 +28,19 @@ export function createSaveController({
             if (model.presenceScope) session.collaborate({
                 snapshot: () => ({
                     version: model.version, presenceScope: model.presenceScope, csrfToken: model.csrfToken,
-                    canWrite: model.canWrite, canEdit: model.canEdit,
+                    canWrite: model.canWrite, canEdit: model.canEdit, draftScope: model.draftScope,
                 }),
+                draft: {
+                    capture() {
+                        if (!textDirty()) return null;
+                        const changes = textChanges.pendingChanges().filter(change => !change.initial);
+                        return changes.length ? changes : null;
+                    },
+                    describe: changes => changes.map(({ slide, shape, paragraph, text }) =>
+                        `Slide ${slide + 1}, shape ${shape}, paragraph ${paragraph + 1}\n${text || '(empty)'}`).join('\n\n'),
+                    replay: (changes, attempt) => postRevision(attempt,
+                        JSON.stringify({ version: model.version, changes, history: model.historyToken })),
+                },
                 busy,
                 presence: createSlidePresence(selectSlide),
                 load: signal => request({ signal }),

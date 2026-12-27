@@ -325,6 +325,7 @@ interface WorkbookView {
     mergeScope?: string | null;
     /** Identifies the workbook generation for editor presence. */
     presenceScope?: string | null;
+    draftScope?: string;
 }
 
 interface WorkbookChange {

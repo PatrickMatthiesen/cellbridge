@@ -102,6 +102,9 @@ changes on the page and **Back** stays in the editor. A compatible coauthor
 can stay connected. If another application holds an incompatible lock, wait
 for it to release the lock and retry.
 
+Use **Draft recovery** to opt into encrypted browser checkpoints for supported
+unsaved edits. See [browser editor draft recovery](docs/editor-draft-recovery.md).
+
 Use **Home** for formatting and **Insert** to add content. Select a table,
 chart, picture or shape to show its tools. Undo, Redo, search and Save
 stay at the top when you change tabs. The zoom slider and **Fit** sit

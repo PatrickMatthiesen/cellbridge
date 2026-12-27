@@ -9,6 +9,7 @@ export const model = {
     revisionImages: undefined,
     mergeScope: undefined,
     presenceScope: undefined,
+    draftScope: undefined,
     canWrite: undefined,
     canEdit: false,
     index: 0,

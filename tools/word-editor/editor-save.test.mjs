@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
 import { test } from 'node:test';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
+import { draftIndex } from './editor-draft-index.fixture.mjs';
 import { assertNoNode, assertSameNode, closeAfterTest, readAsset } from './test-assets.mjs';
 
 const id = '19e24826-d120-4747-9e4b-c67676760c17';
@@ -36,7 +38,7 @@ const slides = {
     },
 };
 
-async function openEditor(t, name, data, post, { fakeTimers = false } = {}) {
+async function openEditor(t, name, data, post, { fakeTimers = false, draft } = {}) {
     const markup = (await readAsset(name + '.html'))
         .replaceAll('{{documentId}}', id)
         .replaceAll('{{apiUrl}}', '/api/editor')
@@ -68,6 +70,12 @@ async function openEditor(t, name, data, post, { fakeTimers = false } = {}) {
         },
     };
     window.TextEncoder = TextEncoder;
+    if (draft) {
+        Object.defineProperty(window, 'crypto', { value: webcrypto });
+        window.TextDecoder = TextDecoder;
+        window.indexedDB = draft.index;
+        window.WebSocket = undefined;
+    }
     window.ResizeObserver = class { observe() {} disconnect() {} };
     if (name === 'Word') {
         window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: false });
@@ -75,12 +83,14 @@ async function openEditor(t, name, data, post, { fakeTimers = false } = {}) {
         window.Range.prototype.getClientRects = () => [];
     }
     window.fetch = async (url, options) => {
-        if (new URL(url, window.location.href).pathname === '/api/editor/presence') {
+        const path = new URL(url, window.location.href).pathname;
+        if (path === '/api/editor/draft-key') return draft.keyRequest(JSON.parse(options.body), current.version);
+        if (path === '/api/editor/presence') {
             return Response.json({ version: current.version, canWrite: current.canWrite, collaborators: [] });
         }
         if (options.method !== 'POST') return Response.json(current);
         requests.push(options);
-        return post(requests.length);
+        return post(requests.length, JSON.parse(options.body));
     };
     const scripts = name === 'Workbook'
         ? ['workbook-client.js', 'editor-session.js', 'workbook.js']
@@ -137,6 +147,174 @@ async function openEditor(t, name, data, post, { fakeTimers = false } = {}) {
         },
     };
 }
+
+const draftProjection = [
+    ['Word', word, (data, value) => ({ ...data, paragraphs: [{ ...data.paragraphs[0], runs: [{ text: value, sourceRun: 0 }] }] }),
+        request => request.paragraphs[0].runs.map(run => run.text).join('')],
+    ['Workbook', workbook, (data, value) => ({ ...data, sheets: [{ ...data.sheets[0], cells: [{ ...data.sheets[0].cells[0], value }] }] }),
+        request => request.changes[0].value],
+    ['Slides', slides, (data, text) => {
+        const deck = structuredClone(data.deck);
+        deck.slides[0].shapes[0].paragraphs[0].text = text;
+        return { ...data, deck };
+    }, request => request.changes[0].text],
+];
+
+function draftFixture() {
+    const { index, records } = draftIndex();
+    const envelopes = new Map();
+    let authorized = true;
+    const expiresAt = Date.now() + 60 * 60 * 1000;
+    return {
+        index, records,
+        view: view => ({ ...view, presenceScope: 'file', draftScope: 'a'.repeat(43) }),
+        authorize: value => { authorized = value; },
+        keyRequest({ scope, envelope }, version) {
+            if (!authorized) return Response.json({}, { status: 403 });
+            if (envelope) {
+                const issued = envelopes.get(envelope);
+                return issued?.scope === scope ? Response.json({ key: issued.key, version, expiresAt })
+                    : Response.json({}, { status: 410 });
+            }
+            const key = Buffer.from(webcrypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+            const token = webcrypto.randomUUID();
+            envelopes.set(token, { key, scope });
+            return Response.json({ key, version, expiresAt, envelope: token });
+        },
+    };
+}
+
+async function eventually(predicate, description) {
+    for (let attempt = 0; attempt < 200; attempt++) {
+        if (predicate()) return;
+        await delay(10);
+    }
+    assert.fail(description);
+}
+
+function showDrafts(editor) {
+    editor.document.querySelector('.editor-draft-button').click();
+    const dialog = editor.document.getElementById('editor-stored-drafts');
+    return selector => dialog.querySelector(selector);
+}
+
+for (const [name, data, update, valueSent] of draftProjection) {
+    test(`${name} explicitly recovers an encrypted draft through the normal save route`, async t => {
+        const draft = draftFixture();
+        const original = draft.view(data);
+        const edited = '<private text>';
+        const editor = await openEditor(t, name, original, () => assert.fail('Unexpected save'), { draft });
+        editor.connection(false);
+        await editor.edit('Changes before opting in');
+        await delay(175);
+        assert.equal(draft.records.size, 0);
+        editor.connection(true);
+        const local = showDrafts(editor);
+        local('[data-opt-in]').click();
+        await eventually(() => draft.records.size === 1, 'Expected first encrypted checkpoint');
+        local('form').closest('dialog').close();
+        editor.connection(false);
+        await editor.edit(edited);
+        const [{ stamp }] = draft.records.values();
+        await eventually(() => [...draft.records.values()][0].stamp !== stamp, 'Expected encrypted checkpoint update');
+        const [record] = draft.records.values();
+        assert.ok(record.ciphertext.byteLength > 16);
+        assert.ok(!Buffer.from(record.ciphertext).includes(edited));
+        assert.ok(!JSON.stringify(record).includes(original.csrfToken));
+        assert.equal(editor.window.localStorage.length, 0);
+        editor.window.close();
+
+        const reopened = await openEditor(t, name, original, (_, request) => {
+            assert.equal(request.version, original.version);
+            assert.equal(valueSent(request), edited);
+            return Response.json({ ...update(original, edited), version: 'v2' });
+        }, { draft });
+        const review = showDrafts(reopened);
+        await eventually(() => review('select').options.length === 1, 'Expected the reopened file to list the saved draft');
+        assert.equal(review('[data-opt-in]').checked, false);
+        review('[data-review]').click();
+        await eventually(() => review('textarea').value.includes(edited), 'Expected review to display the edited text');
+        assert.equal(reopened.requests.length, 0);
+        assert.equal(review('[data-restore]').disabled, false, review('[data-review-status]').textContent);
+        review('[data-restore]').click();
+        await eventually(() => draft.records.size === 0, 'Expected confirmation to remove the draft');
+        assert.equal(reopened.requests.length, 1);
+        assert.match(review('[data-review-status]').textContent, /Draft recovered and saved/);
+    });
+}
+
+test('Draft recovery isolates tabs and accounts, keeps an earlier checkpoint on quota failure and allows stale export or discard', async t => {
+    const draft = draftFixture();
+    const original = draft.view(workbook);
+    async function write(label) {
+        const editor = await openEditor(t, 'Workbook', original, () => assert.fail('Unexpected save'), { draft });
+        const dialog = showDrafts(editor);
+        dialog('[data-opt-in]').click();
+        await eventually(() => dialog('[data-storage-status]').textContent.includes(' is on '), 'Expected storage to be on');
+        dialog('form').closest('dialog').close();
+        editor.connection(false);
+        await editor.edit(label);
+        await eventually(() => dialog('[data-storage-status]').textContent.includes('saved in this browser'), 'Expected checkpoint');
+        return editor;
+    }
+    const first = await write('First tab');
+    const second = await write('Second tab');
+    assert.equal(draft.records.size, 2);
+    const stamps = [...draft.records.values()].map(({ stamp }) => stamp);
+    draft.index.failWrite = true;
+    await second.edit('Unstored change');
+    await eventually(() => second.document.querySelector('.editor-draft-button').textContent.includes('needs attention'), 'Expected storage error');
+    assert.deepEqual([...draft.records.values()].map(({ stamp }) => stamp), stamps);
+    first.window.close();
+    second.window.close();
+
+    const other = await openEditor(t, 'Workbook', { ...original, draftScope: 'b'.repeat(43) }, () => assert.fail('Unexpected save'), { draft });
+    const foreign = showDrafts(other);
+    assert.equal(foreign('select').options.length, 0);
+    const reopened = await openEditor(t, 'Workbook', { ...original, version: 'v2' }, () => assert.fail('Unexpected save'), { draft });
+    const review = showDrafts(reopened);
+    await eventually(() => review('select').options.length === 2, 'Expected both drafts');
+    const exported = [];
+    reopened.window.URL.createObjectURL = blob => { exported.push(blob); return 'blob:local-draft'; };
+    reopened.window.URL.revokeObjectURL = () => {};
+    reopened.window.HTMLAnchorElement.prototype.click = () => {};
+    draft.authorize(false);
+    review('[data-review]').click();
+    await eventually(() => review('[data-review-status]').textContent.includes('same account'), 'Expected a revocation result');
+    assert.equal(review('textarea').value, '');
+    draft.authorize(true);
+    review('[data-review]').click();
+    await eventually(() => review('textarea').value.includes('Second tab'), 'Expected latest stored text');
+    assert.equal(review('[data-restore]').disabled, true);
+    assert.equal(review('[data-export]').hidden, false);
+    review('[data-export]').click();
+    await eventually(() => exported.length === 1, 'Expected explicit export');
+    review('[data-discard]').click();
+    await eventually(() => draft.records.size === 1, 'Expected only the selected draft to be discarded');
+    assert.equal(reopened.requests.length, 0);
+});
+
+test('A confirmed ordinary save removes its checkpoint and opting out discards the next checkpoint', async t => {
+    const draft = draftFixture();
+    const original = draft.view(workbook);
+    const edited = 'Confirmed';
+    const [, , update] = draftProjection[1];
+    const editor = await openEditor(t, 'Workbook', original, () => Response.json({ ...update(original, edited), version: 'v2' }), { draft });
+    const dialog = showDrafts(editor);
+    dialog('[data-opt-in]').click();
+    await eventually(() => dialog('[data-storage-status]').textContent.includes(' is on '), 'Expected storage to be on');
+    dialog('form').closest('dialog').close();
+    await editor.edit(edited);
+    await eventually(() => draft.records.size === 1, 'Expected checkpoint before saving');
+    editor.save.click();
+    await eventually(() => draft.records.size === 0, 'Expected normal save to remove the stored checkpoint');
+    assert.equal(editor.requests.length, 1);
+    await editor.edit('Later change');
+    await eventually(() => draft.records.size === 1, 'Expected a separate checkpoint after saving again');
+    showDrafts(editor);
+    dialog('[data-opt-in]').click();
+    await eventually(() => draft.records.size === 0, 'Expected opting out to remove the current checkpoint');
+});
 
 test('Session protects unsent drafts independently of the save lifecycle', async t => {
     const { window } = new JSDOM('<header class="masthead"><a class="library-link" href="/library">Back</a></header>', {

@@ -165,6 +165,7 @@ export function mountEditor(doc) {
                 if (drafts.comment) updateReviewPanel();
                 updateSaveStatus();
                 if (!sync.failure) session.changed();
+                else session.checkpointDraft?.();
             }
             updateToolbar();
             if (searchKey.getState(state).query || transaction.getMeta(searchKey)) updateFindControls();
