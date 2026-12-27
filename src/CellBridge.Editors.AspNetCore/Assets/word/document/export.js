@@ -1,3 +1,5 @@
+import { isDocumentImage } from '../../editor-images.js';
+import { showNotice } from '../save/notice.js';
 import { DOMSerializer } from '../../word-engine.js';
 import { drafts, editing } from '../access.js';
 import { byId, controls } from '../controls.js';
@@ -7,9 +9,10 @@ import { blockDOM, noteBody, noteMarker } from './preview.js';
 import { schema } from './schema.js';
 
 const download = byId('word-export-html');
+let exporting = false;
 
 export function updateExport() {
-    download.disabled = !view || Boolean(drafts.object || drafts.review || drafts.comment ||
+    download.disabled = exporting || !view || Boolean(drafts.object || drafts.review || drafts.comment ||
         editing.reviewing || sync.reconciling);
 }
 
@@ -77,7 +80,8 @@ img, svg { max-width: 100%; height: auto; }`;
         element.replaceWith(link);
     }
     for (const element of html.body.querySelectorAll('*')) {
-        if (element.matches('img') && !/^data:image\/(png|jpeg|gif|webp);base64,/i.test(element.src)) {
+        if (element.matches('img') && !isDocumentImage(element.getAttribute('src')) &&
+            !/^data:image\/(png|jpeg|gif|webp);base64,/i.test(element.src)) {
             element.replaceWith(element.alt);
             continue;
         }
@@ -87,19 +91,93 @@ img, svg { max-width: 100%; height: auto; }`;
                 attr === 'role' && element.getAttribute('role') === 'button') element.removeAttribute(attr);
         }
     }
-    return '<!doctype html>\n' + html.documentElement.outerHTML;
+    return html;
+}
+
+const pictureConcurrency = 4;
+const pictureDeadlineMs = 30_000;
+
+async function pictureDataUrl(source, signal) {
+    const response = await fetch(source, { credentials: 'same-origin', mode: 'same-origin', redirect: 'error', signal });
+    signal.throwIfAborted();
+    const type = response.headers.get('Content-Type');
+    if (!response.ok || !['image/png', 'image/jpeg'].includes(type)) throw new Error();
+    const blob = await response.blob();
+    signal.throwIfAborted();
+    const reader = new FileReader();
+    const abort = () => reader.abort();
+    signal.addEventListener('abort', abort);
+    try {
+        return await new Promise((resolve, reject) => {
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = reader.onabort = reject;
+            reader.readAsDataURL(blob);
+        });
+    } finally {
+        signal.removeEventListener('abort', abort);
+    }
+}
+
+async function embedPictures(pictures) {
+    const sources = new Map();
+    for (const picture of pictures) {
+        const source = picture.getAttribute('src');
+        if (!isDocumentImage(source)) continue;
+        if (!sources.has(source)) sources.set(source, []);
+        sources.get(source).push(picture);
+    }
+    if (!sources.size) return;
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    const abort = () => controller.abort();
+    const timeout = setTimeout(abort, pictureDeadlineMs);
+    window.addEventListener('pagehide', abort);
+    const pending = sources.entries();
+    async function worker() {
+        for (const [source, targets] of pending) {
+            signal.throwIfAborted();
+            const url = await pictureDataUrl(source, signal);
+            signal.throwIfAborted();
+            for (const picture of targets) picture.src = url;
+        }
+    }
+
+    try {
+        const cancelled = new Promise((_, reject) =>
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+        const workers = Array.from({ length: Math.min(pictureConcurrency, sources.size) }, worker);
+        await Promise.race([Promise.all(workers), cancelled]);
+        signal.throwIfAborted();
+    } finally {
+        clearTimeout(timeout);
+        window.removeEventListener('pagehide', abort);
+        abort();
+    }
 }
 
 export function bindExport() {
-    download.addEventListener('click', () => {
+    download.addEventListener('click', async () => {
         updateExport();
         if (download.disabled || view.composing) return;
         const name = controls.name.textContent.replace(/\.docx$/i, '') || 'Document';
-        const url = URL.createObjectURL(new Blob([documentHTML(name)], { type: 'text/html;charset=utf-8' }));
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = name + '.html';
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        exporting = true;
+        updateExport();
+        try {
+            const html = documentHTML(name);
+            if (html.images.length) await embedPictures(html.images);
+            const url = URL.createObjectURL(new Blob(['<!doctype html>\n', html.documentElement.outerHTML],
+                { type: 'text/html;charset=utf-8' }));
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = name + '.html';
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch {
+            showNotice('Could not export this document with its pictures. Check your connection and try again.');
+        } finally {
+            exporting = false;
+            updateExport();
+        }
     });
 }

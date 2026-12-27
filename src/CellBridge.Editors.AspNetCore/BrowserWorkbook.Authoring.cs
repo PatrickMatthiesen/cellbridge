@@ -161,7 +161,7 @@ internal static partial class BrowserWorkbook
                 BrowserWorkbookVisuals.Apply(workbook, sheetId, book, sheet, edit);
                 break;
             default:
-                throw new InvalidDataException("Choose a supported workbook edit.");
+                throw InputError("Choose a supported workbook edit.");
         }
         return [];
     }

@@ -1,9 +1,8 @@
+import { pictureUploadError, pictureUploadLimit } from '../../editor-images.js';
 import { drafts } from '../access.js';
 import { authoring, objects } from '../controls.js';
 import { model } from '../document/sources.js';
 import { updateObjectControls } from './controls.js';
-
-const pictureUploadLimit = Math.floor(1.4 * 1024 * 1024);
 
 export function showPicturePicker(kind) {
     const replacing = kind === 'picture';
@@ -26,7 +25,7 @@ export function clearPicturePreview() {
 }
 
 export function readPictureFile(file, signal = new AbortController().signal) {
-    if (file.size > pictureUploadLimit) throw new Error('Choose a picture under 1.4 MiB.');
+    if (file.size === 0 || file.size > pictureUploadLimit) throw new Error(pictureUploadError);
     return readPictureData(file, signal).then(async data => {
         signal.throwIfAborted();
         const type = data.startsWith('iVBORw0KGg') ? 'png' : data.startsWith('/9j/') ? 'jpeg' : null;

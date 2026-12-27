@@ -253,6 +253,36 @@ test('Undo and Redo cross saved typing, a table edit and a comment protecting th
     }
 });
 
+test('Word stops at the last safe restore proof after trimming saved typing histories', async t => {
+    const fixture = await openWord(t, { data: objectDocument, history: true, objectResponse: updateTableText });
+    const { editor, byId, saves } = fixture;
+    await saveTableText(fixture, 'Before typing');
+    let body = 'First';
+    for (let index = 1; index <= 9; index++) {
+        await typeText(fixture, textNode(fixture, editor, body), body.length, '!');
+        body += '!';
+        await saveTableText(fixture, 'Cell ' + index);
+    }
+    for (let index = 9; index >= 1; index--) {
+        byId('undo').click();
+        await setImmediate();
+        assert.equal(editor.firstElementChild.textContent, body);
+        if (index === 1) break;
+        byId('undo').click();
+        body = body.slice(0, -1);
+        assert.equal(editor.firstElementChild.textContent, body);
+    }
+    assert.equal(editor.querySelector('[data-object-edit="text"]').textContent, 'Before typing');
+    assert.equal(body, 'First!');
+    assert.equal(byId('undo').disabled, true);
+    assert.equal(saves.filter(({ body }) => body.restore).length, 9);
+    byId('redo').click();
+    await setImmediate();
+    assert.equal(editor.querySelector('[data-object-edit="text"]').textContent, 'Cell 1');
+    byId('redo').click();
+    assert.equal(editor.firstElementChild.textContent, 'First!!');
+});
+
 test('Word restore keeps distinct outline targets and falls back to the editor for an ambiguous heading', async t => {
     const heading = (source, text) => ({ ...paragraph(source, [run(text, 0)]), style: 'heading1' });
     const paragraphs = [heading(0, 'First'), heading(1, 'Second'), heading(2, 'Last'), paragraph(3, [run('Body', 0)])];

@@ -7,7 +7,6 @@ internal static partial class BrowserSlides
 {
     private sealed partial class Deck
     {
-        private const int MaxObjectImageBytes = 2 * 1024 * 1024;
         private const string ObjectTargetError = "Choose a visible shape, picture, or table that supports this edit.";
         private (string Path, ReadOnlyMemory<byte> Data)? _addedObjectMedia;
 
@@ -214,8 +213,7 @@ internal static partial class BrowserSlides
 
         private XElement CreateObjectPicture(Slide slide, uint id, BrowserSlideEdit edit)
         {
-            var (bytes, extension, contentType, pixelWidth, pixelHeight) = BrowserImage.DecodeBase64(
-                edit.Data, MaxObjectImageBytes, _budget, "Use a base64-encoded PNG or JPEG up to 2 MiB and 16,777,216 pixels.");
+            var (bytes, extension, contentType, pixelWidth, pixelHeight) = BrowserImage.DecodeBase64(edit.Data, _budget);
             CheckPictureBudget(bytes.Length);
             var scale = Math.Min(240d / pixelWidth, 160d / pixelHeight);
             var ratio = (double)pixelWidth / pixelHeight;

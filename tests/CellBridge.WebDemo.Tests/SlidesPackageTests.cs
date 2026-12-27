@@ -19,7 +19,7 @@ public sealed class SlidesPackageTests
         var picture = Assert.Single(slide.Shapes, shape => shape.Id == 8);
         Assert.Empty(picture.Paragraphs);
         Assert.Equal(0, picture.Drawing?.Image);
-        Assert.Equal($"data:image/png;base64,{SlidesTestDeck.PixelBase64}", Assert.Single(deck.Images!));
+        Assert.Equal(Convert.FromBase64String(SlidesTestDeck.PixelBase64), Assert.Single(deck.Pictures!).Bytes);
         Assert.Collection(shape.Paragraphs,
             paragraph =>
             {

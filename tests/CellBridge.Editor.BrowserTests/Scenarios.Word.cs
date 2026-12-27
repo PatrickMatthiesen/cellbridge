@@ -109,7 +109,7 @@ internal static partial class Scenarios
         await Expect(dialog).ToBeHiddenAsync();
 
         var picture = editor.Locator("img");
-        await Expect(picture).ToHaveAttributeAsync("src", "data:image/png;base64," + WordPicturePng);
+        await CheckPictureAsync(WordPicturePng);
 
         var pictureMenu = page.GetByRole(AriaRole.Menu, new() { Name = "Picture", Exact = true });
         await picture.ClickAsync(new() { Button = MouseButton.Right });
@@ -186,7 +186,7 @@ internal static partial class Scenarios
         await Expect(cells).ToHaveCountAsync(9);
         await Expect(table.Locator("[data-word-cell][data-row='1'][data-column='1']")).ToHaveTextAsync(WordCellText);
         await Expect(picture).ToBeVisibleAsync();
-        await Expect(picture).ToHaveAttributeAsync("src", "data:image/png;base64," + WordReplacementPng);
+        await CheckPictureAsync(WordReplacementPng);
 
         if (!await page.Locator("#review-panel").IsVisibleAsync())
             await page.Locator("#review-toggle").ClickAsync();
@@ -196,6 +196,30 @@ internal static partial class Scenarios
         await Expect(review.Locator("[data-kind='insert'] > p")).ToHaveTextAsync(WordReplacement);
         await Expect(review.Locator("[data-kind='delete'] > p"))
             .ToHaveTextAsync(new[] { WordFirstDeletion, WordSecondDeletion });
+
+        // The editor displays an authenticated URL. An exported page must work offline.
+        await page.Locator("#editor-file-button").ClickAsync();
+        var export = await page.RunAndWaitForDownloadAsync(() => page.Locator("#word-export-html").ClickAsync());
+        await using var content = await export.CreateReadStreamAsync();
+        using var reader = new StreamReader(content);
+        var sources = await page.EvaluateAsync<string[]>("""
+            html => Array.from(new DOMParser().parseFromString(html, 'text/html').images, img => img.getAttribute('src'))
+            """, await reader.ReadToEndAsync());
+        if (sources is not [var source] || source != "data:image/png;base64," + WordReplacementPng)
+            throw new InvalidDataException("The HTML export did not embed the saved replacement picture.");
+
+        async Task CheckPictureAsync(string expected)
+        {
+            var bytes = await picture.EvaluateAsync<string>("""
+                async img => {
+                    await img.decode();
+                    const response = await fetch(img.src, { mode: 'same-origin' });
+                    if (!response.ok || !img.src.includes('/images/')) throw new Error('Missing document picture');
+                    return btoa(String.fromCharCode(...new Uint8Array(await response.arrayBuffer())));
+                }
+                """);
+            if (bytes != expected) throw new InvalidOperationException("The saved picture bytes changed.");
+        }
 
         async Task CheckToolbarFocusPreservesSelectionAsync()
         {

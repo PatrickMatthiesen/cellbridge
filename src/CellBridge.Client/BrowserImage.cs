@@ -1,55 +1,58 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace CellBridge.Client;
 
-internal static class BrowserImage
+internal sealed class BrowserImage(byte[] bytes, string contentType) : IEquatable<BrowserImage>
 {
+    internal byte[] Bytes => bytes;
+    internal string ContentType => contentType;
+    internal string Digest { get; } = ComputeDigest(bytes, contentType);
+
+    private static string ComputeDigest(byte[] bytes, string contentType)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(Encoding.ASCII.GetBytes(contentType));
+        hash.AppendData([0]);
+        hash.AppendData(bytes);
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
+    public bool Equals(BrowserImage? other) => Digest == other?.Digest;
+    public override bool Equals(object? obj) => obj is BrowserImage image && Equals(image);
+    public override int GetHashCode() => Digest.GetHashCode(StringComparison.Ordinal);
+
+    internal const int MaxUploadBytes = 14 * 1024 * 1024 / 10;
+    internal const string UploadError =
+        "Choose a PNG or JPEG under 1.4 MiB, up to 8,192 pixels per side and 16,777,216 pixels in total.";
     private const int MaxSide = 8192;
     private const int MaxPixels = 16 * 1024 * 1024;
-    private const string DataScheme = "data:";
-    private const string Base64Marker = ";base64,";
 
     internal static (byte[] Bytes, string Extension, string ContentType, int Width, int Height)
-        DecodeBase64(string? data, int maxBytes, PackageMemoryBudget budget, string error)
+        DecodeBase64(string? data, PackageMemoryBudget budget)
     {
-        if (data is not { Length: > 0 } || data.Length > Base64Length(maxBytes) ||
+        if (data is not { Length: > 0 } || data.Length > Base64Length(MaxUploadBytes) ||
             data.Length % 4 != 0 || data.Any(char.IsWhiteSpace))
-            throw new InvalidDataException(error);
+            throw new InvalidDataException(UploadError);
 
         var padding = data.EndsWith("==", StringComparison.Ordinal) ? 2 : data[^1] == '=' ? 1 : 0;
         var length = data.Length / 4 * 3 - padding;
-        if (length > maxBytes)
-            throw new InvalidDataException(error);
+        if (length > MaxUploadBytes)
+            throw new InvalidDataException(UploadError);
 
         budget.Charge(length);
         var bytes = new byte[length];
         if (!Convert.TryFromBase64String(data, bytes, out var written) || written != length)
-            throw new InvalidDataException(error);
+            throw new InvalidDataException(UploadError);
         if (ReadPngSize(bytes) is { } png)
             return (bytes, "png", "image/png", png.Width, png.Height);
         if (ReadJpegSize(bytes) is { } jpeg)
             return (bytes, "jpeg", "image/jpeg", jpeg.Width, jpeg.Height);
-        throw new InvalidDataException(error);
+        throw new InvalidDataException(UploadError);
     }
 
     internal static int Base64Length(int bytes) => (bytes + 2) / 3 * 4;
-
-    internal static int DataUrlPrefixLength(string contentType) =>
-        DataScheme.Length + contentType.Length + Base64Marker.Length;
-
-    internal static string ToDataUrl(byte[] bytes, string contentType)
-    {
-        var prefixLength = DataUrlPrefixLength(contentType);
-        return string.Create(prefixLength + Base64Length(bytes.Length), (bytes, contentType, prefixLength),
-            static (destination, state) =>
-            {
-                DataScheme.AsSpan().CopyTo(destination);
-                state.contentType.AsSpan().CopyTo(destination[DataScheme.Length..]);
-                Base64Marker.AsSpan().CopyTo(destination[(state.prefixLength - Base64Marker.Length)..]);
-                if (!Convert.TryToBase64Chars(state.bytes, destination[state.prefixLength..], out _))
-                    throw new InvalidOperationException("The picture data URL buffer is too small.");
-            });
-    }
 
     internal static (int Width, int Height)? ReadPngSize(ReadOnlySpan<byte> bytes)
     {

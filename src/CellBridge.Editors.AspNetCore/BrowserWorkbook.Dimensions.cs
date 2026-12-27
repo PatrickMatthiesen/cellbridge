@@ -43,7 +43,7 @@ internal static partial class BrowserWorkbook
                 workbook.MarkSheetChanged(sheet.SheetId);
                 changed = true;
             }
-            return changed ? SaveCalculation(workbook, calculator) : workbook.UnchangedForEditor();
+            return changed ? SaveCalculation(workbook, calculator, out _) : workbook.UnchangedForEditor();
         });
 }
 

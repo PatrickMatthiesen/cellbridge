@@ -90,8 +90,7 @@ internal static partial class WordEditingPackage
 
         private (byte[] Bytes, string Extension, string ContentType) DecodePicture(string data)
         {
-            var (bytes, extension, contentType, _, _) = BrowserImage.DecodeBase64(data, MaxPictureBytes, _budget,
-                "Use base64 PNG or JPEG picture data within the browser's image limits.");
+            var (bytes, extension, contentType, _, _) = BrowserImage.DecodeBase64(data, _budget);
             return (bytes, extension, contentType);
         }
 

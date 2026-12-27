@@ -110,7 +110,7 @@ public sealed class WordObjectEditTests
         Assert.Equal(120.5, pictures[target].Width);
         Assert.Equal(90, pictures[target].Height);
         Assert.Equal("<New> & detailed", pictures[target].Alt);
-        Assert.Equal("data:image/png;base64," + Convert.ToBase64String(Png), pictures[target].DataUrl);
+        Assert.Equal(Png, pictures[target].Image!.Bytes);
         Assert.Equal(144, pictures[1 - target].Width);
         Assert.Equal("Before", pictures[1 - target].Alt);
         using var documentStream = new MemoryStream(Parts(output)["word/document.xml"]);
@@ -240,13 +240,13 @@ public sealed class WordObjectEditTests
         Assert.Equal(0, output.Position);
 
         var after = WordEditingPackage.ReadView(output);
-        var jpeg = "data:image/jpeg;base64," + Jpeg;
+        var jpeg = new BrowserImage(Convert.FromBase64String(Jpeg), "image/jpeg");
         Assert.Equal(before.Layout.Blocks[1].Picture! with
         {
-            DataUrl = inTable ? before.Layout.Blocks[1].Picture!.DataUrl : jpeg
+            Image = inTable ? before.Layout.Blocks[1].Picture!.Image : jpeg
         }, after.Layout.Blocks[1].Picture);
         var beforeTablePicture = Assert.Single(Paragraphs(before, 2)).Picture!;
-        Assert.Equal(beforeTablePicture with { DataUrl = inTable ? jpeg : beforeTablePicture.DataUrl },
+        Assert.Equal(beforeTablePicture with { Image = inTable ? jpeg : beforeTablePicture.Image },
             Assert.Single(Paragraphs(after, 2)).Picture);
 
         var parts = Parts(output);
@@ -315,7 +315,7 @@ public sealed class WordObjectEditTests
         var oldPath = Assert.Single(Parts(first).Keys, path => path.EndsWith(".png", StringComparison.Ordinal));
         var view = WordEditingPackage.ReadView(first);
         var pngData = Convert.ToBase64String(Png);
-        Assert.Equal("data:image/png;base64," + pngData, view.Layout.Blocks[1].Picture!.DataUrl);
+        Assert.Equal(Png, view.Layout.Blocks[1].Picture!.Image!.Bytes);
         first.Position = 0;
         using var final = WordEditingPackage.EditObject(first, new(1, Data: pngData));
         var parts = Parts(final);
@@ -343,7 +343,7 @@ public sealed class WordObjectEditTests
         using var inserted = WordEditingPackage.InsertPicture(input, new(0, Convert.ToBase64String(Png), "Site plan", 120, 60));
         using var output = WordEditingPackage.EditObject(inserted, new(1, Alt: "", Width: 100, Data: Jpeg, Alignment: "right"));
         var picture = Assert.IsType<WordPictureLayout>(WordEditingPackage.ReadView(output).Layout.Blocks[1].Picture);
-        Assert.Equal(new WordPictureLayout("data:image/jpeg;base64," + Jpeg, 100, 60, "", "right", true, "Picture 1", true), picture);
+        Assert.Equal(new WordPictureLayout(new BrowserImage(Convert.FromBase64String(Jpeg), "image/jpeg"), 100, 60, "", "right", true, "Picture 1", true), picture);
         Assert.Equal("end", (string?)ReadDocument(output, "custom/body.xml").Descendants(XName.Get("jc", strictWord)).Single()
             .Attribute(XName.Get("val", strictWord)));
 

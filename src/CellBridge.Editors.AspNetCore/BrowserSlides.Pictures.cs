@@ -262,8 +262,7 @@ internal static partial class BrowserSlides
 
         private bool ReplacePicture(Slide slide, EditablePicture picture, string data)
         {
-            var (bytes, extension, contentType, _, _) = BrowserImage.DecodeBase64(data, MaxObjectImageBytes, _budget,
-                "Use a base64-encoded PNG or JPEG up to 2 MiB and 16,777,216 pixels.");
+            var (bytes, extension, contentType, _, _) = BrowserImage.DecodeBase64(data, _budget);
             CheckPictureBudget(bytes.Length, picture.Embed);
             var index = 1;
             string path;

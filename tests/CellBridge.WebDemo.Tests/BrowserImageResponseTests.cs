@@ -6,8 +6,12 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using CellBridge.AspNetCore;
 using CellBridge.Authentication;
+using CellBridge.Storage.Abstractions;
+using CellBridge.Storage.InMemory;
+using CellBridge.Storage.Tests;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace CellBridge.WebDemo.Tests;
 
@@ -19,7 +23,7 @@ public sealed class BrowserImageResponseTests
     [InlineData(true, false)]
     [InlineData(true, true)]
     [InlineData(false, false)]
-    public async Task OnlyAnOptedInSaveWithMatchingImagesReturnsTheSmallerResponse(bool word, bool nested)
+    public async Task SavesAndPeerReloadsReuseMatchingImageUrls(bool word, bool nested)
     {
         await using var fixture = await BrowserEditorFixture.StartAsync();
         using var owner = await fixture.SignInAsync("owner");
@@ -35,7 +39,9 @@ public sealed class BrowserImageResponseTests
         Assert.Matches("^[A-F0-9]{64}$", digest!);
         var urls = ImageUrls(initial, word, nested);
         Assert.Equal(word ? 2 : 1, urls.Length);
-        Assert.All(urls, url => Assert.StartsWith("data:image/png;base64,", url));
+        Assert.All(urls, url => Assert.StartsWith(path + "/images/", url));
+        Assert.Equal(LargePng((byte)'a'), await owner.GetByteArrayAsync(urls[0]));
+        if (word) Assert.Equal(LargePng((byte)'b'), await owner.GetByteArrayAsync(urls[1]));
         if (word) Assert.NotEqual(urls[0], urls[1]);
 
         using var shortResponse = await PostAsync(owner, path, initial, word, "First save", digest);
@@ -56,14 +62,15 @@ public sealed class BrowserImageResponseTests
         getWithDigest.Headers.Add(DigestHeader, digest);
         using var opened = await owner.SendAsync(getWithDigest);
         var (reopened, _) = await ReadAsync(opened);
-        AssertFull(reopened);
+        Assert.True(reopened.GetProperty("imagesReused").GetBoolean());
+        Assert.Equal(digest, reopened.GetProperty("imageDigest").GetString());
         Assert.Equal(Version(saved), Version(reopened));
 
         using var ordinaryResponse = await PostAsync(owner, path, reopened, word, "Second save");
         var (ordinary, fullSize) = await ReadAsync(ordinaryResponse);
         AssertFull(ordinary);
-        Assert.True(fullSize > 1024 * 1024);
-        Assert.True(shortSize < fullSize / 100);
+        Assert.True(fullSize < 32 * 1024);
+        Assert.True(shortSize < fullSize);
 
         using var mismatch = await PostAsync(owner, path, ordinary, word, "Third save", new string('0', 64));
         var (full, _) = await ReadAsync(mismatch);
@@ -74,6 +81,314 @@ public sealed class BrowserImageResponseTests
             Assert.False(data.GetProperty("imagesReused").GetBoolean());
             Assert.Equal(digest, data.GetProperty("imageDigest").GetString());
             Assert.Equal(urls, ImageUrls(data, word, nested));
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ImageReadsAuthorizeBeforeRevalidationAndSelectTheRequestedDocumentAndRevision(bool word)
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        using var owner = await fixture.SignInAsync("owner");
+        using var other = await fixture.SignInAsync("other", canCreate: false);
+        var editor = word ? "word" : "slides";
+        var extension = word ? "docx" : "pptx";
+        var (empty, _) = await BrowserEditorFixture.CreateDocumentAsync(owner, $"Blank.{extension}", extension);
+        var created = await fixture.Service.CreateAsync($"/shared/Original.{extension}",
+            word ? WordPackage(false) : SlidesPackage(), new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true));
+        Assert.NotNull(created);
+        var path = $"/api/{editor}/{created.ResourceId:D}";
+        var initial = await owner.GetFromJsonAsync<JsonElement>(path);
+        var url = ImageUrls(initial, word, false)[0]!;
+        using var first = await owner.GetAsync(url);
+        first.EnsureSuccessStatusCode();
+        Assert.True(first.Headers.CacheControl?.Private);
+        Assert.True(first.Headers.CacheControl?.NoCache);
+        Assert.Equal("nosniff", Assert.Single(first.Headers.GetValues("X-Content-Type-Options")));
+        Assert.Equal("image/png", first.Content.Headers.ContentType?.MediaType);
+        var original = await first.Content.ReadAsByteArrayAsync();
+        Assert.Equal(LargePng((byte)'a'), original);
+        var tag = first.Headers.ETag!;
+        Assert.Equal($"\"{url.Split('/')[^1]}\"", tag.Tag);
+
+        using var hit = await Revalidate(owner, url);
+        Assert.Equal(HttpStatusCode.NotModified, hit.StatusCode);
+        Assert.Empty(await hit.Content.ReadAsByteArrayAsync());
+        using var denied = await Revalidate(other, url);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.True(denied.Headers.CacheControl?.NoStore);
+        Assert.Null(denied.Headers.ETag);
+
+        using var crossDocument = await Revalidate(owner, url.Replace(created.ResourceId.ToString("D"), empty.ToString("D")));
+        Assert.Equal(HttpStatusCode.NotFound, crossDocument.StatusCode);
+
+        var data = SlidesTestDeck.PixelBase64;
+        object change = word
+            ? new { version = Version(initial), objectEdit = new { source = 1, data } }
+            : new { version = Version(initial), edit = new { kind = "replaceImage", slide = 0, shape = 8, data } };
+        using var save = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(change) };
+        save.Headers.Add(AuthenticationServices.AntiforgeryHeader, initial.GetProperty("csrfToken").GetString());
+        using var saved = await owner.SendAsync(save);
+        var (updated, _) = await ReadAsync(saved);
+        var replacement = ImageUrls(updated, word, false)[0]!;
+        Assert.NotEqual(url, replacement);
+        Assert.Equal(Convert.FromBase64String(data), await owner.GetByteArrayAsync(replacement));
+        using var stale = await Revalidate(owner, url);
+        Assert.Equal(HttpStatusCode.NotFound, stale.StatusCode);
+
+        var preview = await owner.GetFromJsonAsync<JsonElement>(path + "/versions/1");
+        var historical = ImageUrls(preview, word, false)[0]!;
+        Assert.Equal(url.Replace(path, path + "/versions/1"), historical);
+        Assert.Equal(original, await owner.GetByteArrayAsync(historical));
+        using var historicalDenied = await Revalidate(other, historical);
+        Assert.Equal(HttpStatusCode.Forbidden, historicalDenied.StatusCode);
+        using var wrongRevision = await Revalidate(owner, replacement.Replace(path, path + "/versions/1"));
+        Assert.Equal(HttpStatusCode.NotFound, wrongRevision.StatusCode);
+
+        async Task<HttpResponseMessage> Revalidate(HttpClient client, string path)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, path);
+            request.Headers.IfNoneMatch.Add(tag);
+            return await client.SendAsync(request);
+        }
+    }
+
+    [Fact]
+    public async Task AnUncachedImageCanBeReadDirectlyAndRevocationBlocksConditionalReads()
+    {
+        var store = new InMemoryContentStore();
+        var repository = new MetadataReadRepository(new InMemoryDocumentRepository(store));
+        var service = new CellBridgeDocumentService(new(repository, store));
+        await using var fixture = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        using var reader = await fixture.SignInAsync("reader", canCreate: false);
+        var owner = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        var head = Assert.IsType<DocumentHead>(await fixture.Service.CreateAsync("/shared/Direct.pptx", SlidesPackage(), owner));
+        var id = head.ResourceId;
+        var image = LargePng((byte)'a');
+        var path = $"/api/slides/{id:D}/images/{ImageDigest(image)}";
+        await SetReaderAccessAsync(service, id, owner, DocumentAccess.Read);
+        using var response = await reader.GetAsync(path);
+        response.EnsureSuccessStatusCode();
+        Assert.Equal(image, await response.Content.ReadAsByteArrayAsync());
+        var before = repository.MetadataReads;
+        using var conditional = new HttpRequestMessage(HttpMethod.Get, path);
+        conditional.Headers.IfNoneMatch.Add(response.Headers.ETag!);
+        using var unchanged = await reader.SendAsync(conditional);
+        Assert.Equal(HttpStatusCode.NotModified, unchanged.StatusCode);
+        Assert.Equal(before + 2, repository.MetadataReads); // Select the package and recheck access.
+        await SetReaderAccessAsync(service, id, owner, DocumentAccess.None);
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.IfNoneMatch.Add(response.Headers.ETag!);
+        using var denied = await reader.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.True(denied.Headers.CacheControl?.NoStore);
+    }
+
+    private static async Task SetReaderAccessAsync(CellBridgeDocumentService service, Guid id, CellBridgeActor owner,
+        DocumentAccess access)
+    {
+        var current = await service.GetDocumentMetadataAsync(id, owner);
+        Assert.Equal(DocumentSharingUpdateStatus.Applied, await service.SetRecipientGrantAsync(id,
+            current.LifecycleGeneration, current.AuthorityGeneration, owner, new("reader", "reader", "Reader"), access));
+    }
+
+    private static string ImageDigest(byte[] image)
+    {
+        byte[] content = [.. "image/png\0"u8, .. image];
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(content));
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    public async Task ConcurrentColdPicturesShareOneOpenAndRecheckEachReader(bool readerFirst, bool cancel, bool revoke)
+    {
+        var store = new InMemoryContentStore();
+        var repository = new ImageReadRepository(new InMemoryDocumentRepository(store));
+        var metadata = new MetadataReadRepository(repository);
+        var service = new CellBridgeDocumentService(new(metadata, store));
+        await using var fixture = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        using var owner = await fixture.SignInAsync("owner");
+        using var reader = await fixture.SignInAsync("reader", canCreate: false);
+        var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        var head = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/Two.docx", WordPackage(false, 1024), actor));
+        var id = head.ResourceId;
+        await SetReaderAccessAsync(service, id, actor, DocumentAccess.Read);
+        var a = LargePng((byte)'a', 1024);
+        var b = LargePng((byte)'b', 1024);
+        var path = $"/api/word/{id:D}/images/";
+        using var cancellation = new CancellationTokenSource();
+        var ownerPath = path + ImageDigest(a);
+        var readerPath = path + ImageDigest(b);
+        var ownerRead = readerFirst ? null : owner.GetByteArrayAsync(ownerPath);
+        var readerRead = readerFirst ? reader.GetAsync(readerPath, cancellation.Token) : null;
+        await repository.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Wait for the second request's own selection and final metadata snapshot
+        // before changing the reader's grant, while the first package read is still blocked.
+        var selected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        metadata.AfterNextRead(() =>
+        {
+            metadata.AfterNextRead(() =>
+            {
+                selected.SetResult();
+                return Task.CompletedTask;
+            });
+            return Task.CompletedTask;
+        });
+        ownerRead ??= owner.GetByteArrayAsync(ownerPath);
+        readerRead ??= reader.GetAsync(readerPath, cancellation.Token);
+        try
+        {
+            await selected.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            if (revoke) await SetReaderAccessAsync(service, id, actor, DocumentAccess.None);
+            if (cancel)
+            {
+                cancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => readerRead.WaitAsync(TimeSpan.FromSeconds(10)));
+            }
+        }
+        finally
+        {
+            repository.Resume.SetResult();
+        }
+        Assert.Equal(a, await ownerRead);
+        if (!cancel)
+        {
+            using var response = await readerRead;
+            if (revoke)
+            {
+                Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+                Assert.Null(response.Headers.ETag);
+            }
+            else
+            {
+                response.EnsureSuccessStatusCode();
+                Assert.Equal(b, await response.Content.ReadAsByteArrayAsync());
+            }
+        }
+        Assert.Equal(1, repository.Reads);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedOrAbandonedColdReadCanBeRetried(bool cancel)
+    {
+        var store = new InMemoryContentStore();
+        var repository = new ImageReadRepository(new InMemoryDocumentRepository(store)) { FailFirst = !cancel };
+        var service = new CellBridgeDocumentService(new(repository, store));
+        await using var fixture = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        using var owner = await fixture.SignInAsync("owner");
+        var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        var head = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/Retry.pptx", SlidesPackage(1024), actor));
+        var image = LargePng((byte)'a', 1024);
+        var path = $"/api/slides/{head.ResourceId:D}/versions/1/images/{ImageDigest(image)}";
+        using var cancellation = new CancellationTokenSource();
+        var first = owner.GetAsync(path, cancellation.Token);
+        await repository.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        if (cancel)
+        {
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(TimeSpan.FromSeconds(10)));
+            await repository.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        else
+        {
+            repository.Resume.SetResult();
+            using var response = await first;
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        }
+        Assert.Equal(image, await owner.GetByteArrayAsync(path));
+        Assert.Equal(2, repository.Reads);
+    }
+
+    [Fact]
+    public async Task DeletingDuringAColdHistoricalReadPreventsConditionalDelivery()
+    {
+        var store = new InMemoryContentStore();
+        var repository = new ImageReadRepository(new InMemoryDocumentRepository(store));
+        var service = new CellBridgeDocumentService(new(repository, store));
+        await using var fixture = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        using var owner = await fixture.SignInAsync("owner");
+        var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        var head = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/Delete.pptx", SlidesPackage(1024), actor));
+        var digest = ImageDigest(LargePng((byte)'a', 1024));
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            $"/api/slides/{head.ResourceId:D}/versions/1/images/{digest}");
+        request.Headers.IfNoneMatch.ParseAdd($"\"{digest}\"");
+        var read = owner.SendAsync(request);
+        await repository.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(DocumentDeletionStatus.Deleted, await service.DeleteDocumentAsync(head.ResourceId,
+            head.LifecycleGeneration, head.StateVersion, actor));
+        repository.Resume.SetResult();
+        using var response = await read;
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Null(response.Headers.ETag);
+    }
+
+    private sealed class ImageReadRepository(IDocumentRepository inner) : RepositoryTestProxy(inner)
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Cancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool FailFirst { get; init; }
+        public int Reads;
+
+        public override async ValueTask<PartitionRead?> ReadPartitionAsync(Guid id, PartitionReadRequest request,
+            CancellationToken ct = default)
+        {
+            if (request is { PartitionKind: 0, IncludeBindings: true, StorageIndex: not null } &&
+                Interlocked.Increment(ref Reads) == 1)
+            {
+                Started.SetResult();
+                try
+                {
+                    await Resume.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    Cancelled.TrySetResult();
+                    throw;
+                }
+                if (FailFirst) throw new StorageUnavailableException("Temporary failure");
+            }
+            return await base.ReadPartitionAsync(id, request, ct);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UploadLimitUsesDecodedImageBytesForWordAndSlides(bool word)
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        using var owner = await fixture.SignInAsync("owner");
+        var editor = word ? "word" : "slides";
+        var extension = word ? "docx" : "pptx";
+        var (id, _) = await BrowserEditorFixture.CreateDocumentAsync(owner, $"Limit.{extension}", extension);
+        var path = $"/api/{editor}/{id:D}";
+        var initial = await owner.GetFromJsonAsync<JsonElement>(path);
+        const int limit = 14 * 1024 * 1024 / 10;
+        using var oversized = await Upload(limit + 1);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, oversized.StatusCode);
+        Assert.Contains("1.4 MiB", await oversized.Content.ReadAsStringAsync());
+        using var boundary = await Upload(limit);
+        Assert.Equal(HttpStatusCode.OK, boundary.StatusCode);
+
+        async Task<HttpResponseMessage> Upload(int size)
+        {
+            var data = Convert.ToBase64String(LargePng((byte)'a', size));
+            object body = word
+                ? new { version = Version(initial), pictureInsert = new { source = -1, data, alt = "Photo", width = 72, height = 72 } }
+                : new { version = Version(initial), edit = new { kind = "insertImage", slide = 0, data } };
+            using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(body) };
+            request.Headers.Add(AuthenticationServices.AntiforgeryHeader, initial.GetProperty("csrfToken").GetString());
+            return await owner.SendAsync(request);
         }
     }
 
@@ -126,7 +441,7 @@ public sealed class BrowserImageResponseTests
         return (JsonSerializer.Deserialize<JsonElement>(bytes), bytes.Length);
     }
 
-    private static byte[] SlidesPackage()
+    private static byte[] SlidesPackage(int? imageSize = null)
     {
         using var stream = new MemoryStream();
         stream.Write(SlidesTestDeck.CreateWithContent());
@@ -134,13 +449,13 @@ public sealed class BrowserImageResponseTests
         using (var document = PresentationDocument.Open(stream, isEditable: true))
         {
             var slide = Assert.Single(SlidesTestDeck.OrderedSlides(document));
-            using var png = new MemoryStream(LargePng((byte)'a'));
+            using var png = new MemoryStream(LargePng((byte)'a', imageSize));
             Assert.Single(slide.ImageParts).FeedData(png);
         }
         return stream.ToArray();
     }
 
-    private static byte[] WordPackage(bool nested)
+    private static byte[] WordPackage(bool nested, int? imageSize = null)
     {
         using var stream = new MemoryStream();
         using (var document = WordprocessingDocument.Create(stream, WordprocessingDocumentType.Document))
@@ -170,8 +485,8 @@ public sealed class BrowserImageResponseTests
                 </w:document>
                 """));
             main.FeedData(xml);
-            using var first = new MemoryStream(LargePng((byte)'a'));
-            using var second = new MemoryStream(LargePng((byte)'b'));
+            using var first = new MemoryStream(LargePng((byte)'a', imageSize));
+            using var second = new MemoryStream(LargePng((byte)'b', imageSize));
             main.AddImagePart(ImagePartType.Png, "rIdFirst").FeedData(first);
             main.AddImagePart(ImagePartType.Png, "rIdSecond").FeedData(second);
         }
@@ -190,11 +505,11 @@ public sealed class BrowserImageResponseTests
         </wp:inline></w:drawing></w:r></w:p>
         """;
 
-    private static byte[] LargePng(byte fill)
+    private static byte[] LargePng(byte fill, int? size = null)
     {
         var pixel = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAAAAADRSSBWAAAAC0lEQVR42mOsZwAAAQQAgZPs07IAAAAASUVORK5CYII=");
         const int ihdrEnd = 33;
-        const int commentLength = 1024 * 1024;
+        var commentLength = size - pixel.Length - 12 ?? 1024 * 1024;
         var result = new byte[pixel.Length + commentLength + 12];
         pixel.AsSpan(0, ihdrEnd).CopyTo(result);
         var chunk = result.AsSpan(ihdrEnd, commentLength + 12);

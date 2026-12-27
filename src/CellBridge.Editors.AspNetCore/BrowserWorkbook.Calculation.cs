@@ -46,15 +46,16 @@ internal static partial class BrowserWorkbook
         return key;
     }
 
-    private static MemoryStream SaveCalculation(ExcelPackage workbook, WorkbookCalculator calculator)
+    private static MemoryStream SaveCalculation(ExcelPackage workbook, WorkbookCalculator calculator, out string? key)
     {
+        key = null;
         var output = workbook.SaveForEditor();
         // Transfer validated cell calculations to the exact output without retaining the package.
         if (calculator.Snapshot() is { } snapshot)
         {
             var position = output.Position;
             output.Position = 0;
-            var key = Convert.ToHexString(SHA256.HashData(output));
+            key = Convert.ToHexString(SHA256.HashData(output));
             output.Position = position;
             CalculationCache.Store(key, snapshot);
         }

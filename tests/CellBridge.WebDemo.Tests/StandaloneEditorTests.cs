@@ -88,6 +88,9 @@ public sealed class StandaloneEditorTests
         Assert.Equal("text/html", page.Content.Headers.ContentType?.MediaType);
         Assert.True(page.Headers.CacheControl is { Private: true, NoStore: true });
         var html = await page.Content.ReadAsStringAsync();
+        Assert.Equal(System.Text.Encoding.UTF8.GetByteCount(html), page.Content.Headers.ContentLength);
+        Assert.DoesNotContain("{{", html);
+        Assert.Contains($"data-document-id=\"{id:D}\"", html);
         Assert.Contains($"data-editor-app=\"{sample.AssetName}\"", html);
         Assert.Contains($"data-api-url=\"{EditorRoot}/api/{route}/{id:D}\"", html);
         Assert.Contains("href=\"/portal/files\"", html);
@@ -123,7 +126,10 @@ public sealed class StandaloneEditorTests
                 .Select(match => match.Groups[1].Value).Distinct();
             var engine = Assert.Single(imports);
             Assert.Equal("./word-engine.js", engine);
-            var engineScript = await ReadJavaScriptAsync(owner, new Uri(scriptUrl, engine));
+            var preload = AssetUrl(owner, html, "word-engine.js");
+            Assert.Equal(new Uri(scriptUrl, engine), preload);
+            Assert.Contains($"<link rel=\"modulepreload\" href=\"{preload.PathAndQuery}\">", html);
+            var engineScript = await ReadJavaScriptAsync(owner, preload);
             Assert.Contains("export", engineScript);
         }
         else if (route == "workbooks")
@@ -145,6 +151,16 @@ public sealed class StandaloneEditorTests
         Assert.Contains("href=\"/files?a=&quot;test&quot;&amp;b=2\"", html);
         Assert.DoesNotContain("signed-in", html);
         Assert.DoesNotContain("test-editor-account", html);
+
+        const string returnUrl = "/files?q=<item>&label=\"{{assets}}\"&name=blå";
+        foreach (var sample in Samples)
+        {
+            var url = $"{EditorRoot}/{sample.Route}/{Guid.NewGuid():D}?returnUrl={Uri.EscapeDataString(returnUrl)}";
+            var page = await owner.GetStringAsync(url);
+            Assert.Contains($"href=\"{HtmlEncoder.Default.Encode(returnUrl)}\"", page);
+            Assert.DoesNotContain("<item>", page);
+            if (sample.Route != "word") Assert.DoesNotContain("word-engine.js", page);
+        }
 
         var key = Regex.Match(html, "data-editor-user=\"[a-f0-9]+\"").Value;
         Assert.NotEmpty(key);

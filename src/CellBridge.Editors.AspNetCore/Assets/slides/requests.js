@@ -80,9 +80,11 @@ function validFormat(format, paint = colorHex) {
         (format.align == null || supportedAlignments.includes(format.align));
 }
 
-export async function request(options, previousImages) {
+export async function request(options, previousImages = model.revisionImages) {
+    const headers = { Accept: 'application/json', ...options?.headers };
+    if (previousImages) headers['X-CellBridge-Image-Digest'] = previousImages.digest;
     const response = await fetch(document.body.dataset.apiUrl, {
-        cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' }, ...options,
+        cache: 'no-store', credentials: 'same-origin', ...options, headers,
         redirect: options?.method === 'POST' ? 'manual' : 'follow',
     });
     const data = await response.json().catch(() => null);
@@ -114,8 +116,7 @@ export function postSlideEdit(attempt, edit, restore) {
 }
 
 export function postRevision(attempt, body) {
-    const headers = { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CellBridge-CSRF': model.csrfToken };
+    const headers = { 'Content-Type': 'application/json', 'X-CellBridge-CSRF': model.csrfToken };
     const previousImages = model.revisionImages;
-    if (previousImages) headers['X-CellBridge-Image-Digest'] = previousImages.digest;
     return attempt.post(() => request({ method: 'POST', headers, body }, previousImages));
 }

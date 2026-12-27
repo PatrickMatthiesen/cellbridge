@@ -9,9 +9,13 @@ using DocumentFormat.OpenXml.Packaging;
 namespace CellBridge.Editors.AspNetCore;
 
 internal sealed record BrowserDeck(double Width, double Height, BrowserSlide[] Slides, bool ReadOnly = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? Images = null,
+    [property: JsonIgnore] (byte[] Bytes, string ContentType)[]? Pictures = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool SlideManagementReadOnly = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideThemePalette[]? ThemePalettes = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideThemePalette[]? ThemePalettes = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string[]? Images { get; init; }
+}
 internal sealed record BrowserSlideThemePalette(string Id, string Name, string[] Colors);
 internal sealed record BrowserSlide(uint SlideId, BrowserShape[] Shapes, bool HasUnsupportedContent,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Background = null,
@@ -254,7 +258,6 @@ internal static partial class BrowserSlides
                     change.Text.Length == 0 && change.Format is null)
                 {
                     EditSlide(new BrowserSlideEdit("slideInsert", Math.Max(0, _slides.Count - 1)));
-                    validateProjection = true;
                     continue;
                 }
                 if (change.Slide < 0 || change.Slide >= _slides.Count || change.Paragraph < 0 || change.Shape == 0)
@@ -269,7 +272,6 @@ internal static partial class BrowserSlides
                 if (change.Shape is Title or Body && change.Paragraph == 0 && HasVirtualShape(slide, change.Shape))
                 {
                     Materialize(slide, change.Shape, text, change.Format);
-                    validateProjection = true;
                     continue;
                 }
 

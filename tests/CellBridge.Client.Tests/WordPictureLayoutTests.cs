@@ -24,7 +24,8 @@ public sealed class WordPictureLayoutTests
 
         var view = WordEditingPackage.ReadView(input);
         var picture = Assert.IsType<WordPictureLayout>(Assert.Single(view.Layout.Blocks).Picture);
-        Assert.Equal($"data:{mime};base64," + Convert.ToBase64String(image), picture.DataUrl);
+        Assert.Equal(mime, picture.Image!.ContentType);
+        Assert.Equal(image, picture.Image.Bytes);
         Assert.Equal(144, picture.Width);
         Assert.Equal(72, picture.Height);
         Assert.Equal("A lake", picture.Alt);
@@ -115,11 +116,11 @@ public sealed class WordPictureLayoutTests
         input.Position = 0;
         var edit = new WordPictureInsert(-1, Convert.ToBase64String(image), "", 32, 32);
         var error = Assert.Throws<InvalidDataException>(() => WordEditingPackage.InsertPicture(input, edit));
-        Assert.Equal("Use base64 PNG or JPEG picture data within the browser's image limits.", error.Message);
+        Assert.Equal(BrowserImage.UploadError, error.Message);
     }
 
     [Fact]
-    public void CountsJsonEscapesInRepeatedPicturesAgainstTheSerializedPictureBudget()
+    public void PreservesRepeatedPictureDisplayBudgetWithoutEmbeddingTheImageInJson()
     {
         var image = WithPngComment(256 * 1024, 0xBE);
         using var input = Package(string.Concat(Enumerable.Repeat(Paragraph(Drawing()), 40)),
@@ -127,17 +128,13 @@ public sealed class WordPictureLayoutTests
 
         var blocks = WordEditingPackage.ReadView(input).Layout.Blocks;
         var picture = Assert.IsType<WordPictureLayout>(blocks[0].Picture);
-        const string prefix = "data:image/png;base64,";
-        Assert.StartsWith(prefix, picture.DataUrl);
-        Assert.Contains('+', picture.DataUrl);
+        Assert.Equal(image, picture.Image!.Bytes);
         var json = JsonSerializer.SerializeToUtf8Bytes(picture, JsonSerializerOptions.Web);
-        var roundTrip = Assert.IsType<WordPictureLayout>(
-            JsonSerializer.Deserialize<WordPictureLayout>(json, JsonSerializerOptions.Web));
-        Assert.Equal(image, Convert.FromBase64String(roundTrip.DataUrl[prefix.Length..]));
-
+        Assert.True(json.Length < 1024);
+        var escapedLength = JsonSerializer.SerializeToUtf8Bytes(Convert.ToBase64String(image), JsonSerializerOptions.Web).Length;
         Assert.Null(blocks[^1].Picture);
         var pictureCount = blocks.Count(block => block.Picture is not null);
-        Assert.InRange(pictureCount * json.Length, 1, 8 * 1024 * 1024);
+        Assert.InRange(pictureCount * escapedLength, 1, 8 * 1024 * 1024);
         Assert.True(blocks[pictureCount - 1].Picture!.CanEdit);
         Assert.Null(blocks[pictureCount].Picture);
         input.Position = 0;

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -89,7 +90,7 @@ public static class CellBridgeEditorExtensions
     {
         using var stream = OpenResource(file) ?? throw new InvalidOperationException($"Missing editor template {file}.");
         using var reader = new StreamReader(stream);
-        var template = reader.ReadToEnd();
+        var template = new PageTemplate(reader.ReadToEnd());
         app.MapGet($"/{section}/{{id:guid}}", (HttpContext context, Guid id) =>
         {
             var request = context.Request;
@@ -120,15 +121,65 @@ public static class CellBridgeEditorExtensions
             var subject = CellBridgeActor.FromPrincipal(context.User)?.Identity.Subject;
             var editorUser = subject is null ? "" :
                 Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{routeBase}\0{subject}")));
-            var encoder = HtmlEncoder.Default;
-            var html = template.Replace("{{documentId}}", encoder.Encode(id.ToString("D")), StringComparison.Ordinal)
-                .Replace("{{editorUser}}", editorUser, StringComparison.Ordinal)
-                .Replace("{{assets}}", encoder.Encode(assetUrl), StringComparison.Ordinal)
-                .Replace("{{apiUrl}}", encoder.Encode(apiUrl), StringComparison.Ordinal)
-                .Replace("{{libraryUrl}}", encoder.Encode(libraryUrl), StringComparison.Ordinal);
-            context.Response.Headers.CacheControl = "private, no-store";
-            return Results.Content(html, "text/html; charset=utf-8");
+            return template.Render(id, editorUser, assetUrl, apiUrl, libraryUrl);
         }).RequireAuthorization();
+    }
+
+    private sealed class PageTemplate
+    {
+        private readonly byte[][] literals;
+        private readonly int[] slots;
+        private readonly int literalLength;
+
+        public PageTemplate(string html)
+        {
+            var parts = html.Split(["{{", "}}"], StringSplitOptions.None);
+            literals = new byte[parts.Length / 2 + 1][];
+            slots = new int[parts.Length / 2];
+            for (var index = 0; index < literals.Length; index++)
+            {
+                literals[index] = Encoding.UTF8.GetBytes(parts[index * 2]);
+                literalLength += literals[index].Length;
+                if (index < slots.Length)
+                    slots[index] = parts[index * 2 + 1] switch
+                    {
+                        "documentId" => 0,
+                        "editorUser" => 1,
+                        "assets" => 2,
+                        "apiUrl" => 3,
+                        "libraryUrl" => 4,
+                        var name => throw new InvalidOperationException($"Unknown editor template field {name}."),
+                    };
+            }
+        }
+
+        public IResult Render(Guid id, string editorUser, string assets, string apiUrl, string libraryUrl)
+        {
+            static byte[] Attribute(string value) => Encoding.UTF8.GetBytes(HtmlEncoder.Default.Encode(value));
+            return new PageResult(this, [Attribute(id.ToString("D")), Attribute(editorUser),
+                Attribute(assets), Attribute(apiUrl), Attribute(libraryUrl)]);
+        }
+
+        private sealed class PageResult(PageTemplate template, byte[][] values) : IResult
+        {
+            public async Task ExecuteAsync(HttpContext context)
+            {
+                var response = context.Response;
+                response.Headers.CacheControl = "private, no-store";
+                response.ContentType = "text/html; charset=utf-8";
+                var length = template.literalLength;
+                foreach (var slot in template.slots) length += values[slot].Length;
+                response.ContentLength = length;
+                var writer = response.BodyWriter;
+                for (var index = 0; index < template.slots.Length; index++)
+                {
+                    writer.Write(template.literals[index]);
+                    writer.Write(values[template.slots[index]]);
+                }
+                writer.Write(template.literals[^1]);
+                await writer.FlushAsync(context.RequestAborted);
+            }
+        }
     }
 
     private static string ComputeAssetVersion()

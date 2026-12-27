@@ -20,7 +20,19 @@ import { clearServerHistory, resumeHistory } from './history.js';
 import { showNotice } from './notice.js';
 
 const projectedBaselines = new WeakMap();
-const sameProjection = (before, after) => JSON.stringify(before) === JSON.stringify(after);
+
+// These are server JSON values. Compare strings in place, including the
+// media in nested tables, without constructing two serialized documents.
+function sameProjection(before, after) {
+    if (before === after) return true;
+    if (!before || !after || typeof before !== 'object' || typeof after !== 'object') return false;
+    if (Array.isArray(before)) return Array.isArray(after) && before.length === after.length &&
+        before.every((value, index) => sameProjection(value, after[index]));
+    if (Array.isArray(after)) return false;
+    const keys = Object.keys(before);
+    return keys.length === Object.keys(after).length &&
+        keys.every(key => Object.hasOwn(after, key) && sameProjection(before[key], after[key]));
+}
 
 export function rebuildSavedBaseline(paragraphs) {
     model.sourceByKey.clear();

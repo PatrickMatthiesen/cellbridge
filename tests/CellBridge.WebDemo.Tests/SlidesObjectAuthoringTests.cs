@@ -262,7 +262,7 @@ public sealed class SlidesObjectAuthoringTests
         var picture = Assert.Single(deck.Slides).Shapes[^1];
         Assert.Equal((96, 96), (picture.Width, picture.Height));
         Assert.Equal(1, picture.Drawing?.Image);
-        Assert.Equal(Enumerable.Repeat($"data:image/png;base64,{SlidesTestDeck.PixelBase64}", 2), deck.Images);
+        Assert.Equal(Enumerable.Repeat(SlidesTestDeck.PixelBase64, 2), deck.Pictures!.Select(image => Convert.ToBase64String(image.Bytes)));
         using var moved = Edit(added, new("transform", 0, picture.Id, Y: 55, Height: 104));
         var projected = Assert.Single(BrowserSlides.Read(moved).Slides).Shapes[^1];
         Assert.Equal((55, 104), (projected.Y, projected.Height));
@@ -296,7 +296,7 @@ public sealed class SlidesObjectAuthoringTests
         var deck = BrowserSlides.Read(added);
         var picture = Assert.Single(Assert.Single(deck.Slides).Shapes);
         Assert.Equal((100, 50), (picture.Width, picture.Height));
-        Assert.Equal($"data:image/jpeg;base64,{Jpeg}", Assert.Single(deck.Images!));
+        Assert.Equal(Convert.FromBase64String(Jpeg), Assert.Single(deck.Pictures!).Bytes);
         using var document = Open(added);
         Assert.Empty(new OpenXmlValidator().Validate(document));
     }
@@ -370,7 +370,7 @@ public sealed class SlidesObjectAuthoringTests
         AssertRejected(source, new("insertShape", 0, Type: "rect", Color: "#xx0000"));
         AssertRejected(source, new("insertShape", 0, Type: "textBox", Text: "\u0001"));
         var error = AssertRejected(source, new("insertImage", 0, Data: "bad base64"));
-        Assert.Equal("Use a base64-encoded PNG or JPEG up to 2 MiB and 16,777,216 pixels.", error.Message);
+        Assert.Contains("1.4 MiB", error.Message);
         AssertRejected(source, new("insertImage", 0, Data: "R0lGODlh"));
         AssertRejected(source, new("insertImage", 0, Data: SlidesTestDeck.PixelBase64[..^12]));
         AssertRejected(source, new("transform", 0, 7, Width: double.NaN));

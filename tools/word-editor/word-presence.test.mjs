@@ -11,6 +11,7 @@ const { outputFiles: [script] } = await build({
         resolveDir: fileURLToPath(new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url)),
         contents: `
             export { Decoration, DecorationSet, EditorState } from './word-engine.js';
+            export { createPresence } from './editor-presence.js';
             export { drafts } from './word/access.js';
             export { makeDocument } from './word/document/serialization.js';
             export { model } from './word/document/sources.js';
@@ -204,4 +205,32 @@ test('Word scrolls once below the toolbar, preserving focus, selection, and draf
     stop();
     editor.dispatchEvent(new window.Event('word-pagination'));
     assert.equal(notices, 1);
+});
+
+test('Word observes the editor only while another collaborator is present', t => {
+    const { window, presence, editor, view } = open(t);
+    const mutations = new Set(), sizes = new Set();
+    window.MutationObserver = class {
+        observe(target, options) {
+            assertSameNode(target, view.dom);
+            assert.ok(options.subtree);
+            mutations.add(this);
+        }
+        disconnect() { mutations.delete(this); }
+    };
+    window.ResizeObserver = class {
+        observe(element) { if (element === editor) sizes.add(this); }
+        disconnect() { sizes.delete(this); }
+    };
+    const channel = window.word.createPresence({ presence, snapshot: () => ({ version: 'v1' }) });
+    const alone = { version: 'v1', collaborators: [] };
+    const together = { version: 'v1', collaborators: [{ name: 'Peer' }] };
+    for (const [peer, count] of [[alone, 0], [together, 1], [together, 1], [alone, 0], [together, 1]]) {
+        channel.heartbeat(peer);
+        assert.equal(mutations.size, count);
+        assert.equal(sizes.size, count);
+    }
+    channel.pause();
+    assert.equal(mutations.size, 0);
+    assert.equal(sizes.size, 0);
 });

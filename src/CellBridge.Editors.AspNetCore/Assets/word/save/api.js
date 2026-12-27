@@ -68,15 +68,20 @@ function restoreRevisionPictures(data, revision, digest) {
     pictures.forEach((picture, index) => { picture.dataUrl = previous[index]; });
 }
 
-export async function request(options, revision) {
+export async function request(options, revision = model.revision) {
+    const headers = { Accept: 'application/json', ...options?.headers };
+    const digest = revision?.imageDigest;
+    if (typeof digest === 'string' && /^[A-Fa-f0-9]{64}$/.test(digest)) {
+        headers['X-CellBridge-Image-Digest'] = digest;
+    }
     const response = await fetch(api, {
-        cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' }, ...options,
+        cache: 'no-store', credentials: 'same-origin', ...options, headers,
         redirect: options?.method === 'POST' ? 'manual' : 'follow',
     });
     const result = await response.json().catch(() => null);
     if (response.ok && result !== null) {
         if (result.imagesReused === true) {
-            restoreRevisionPictures(result, revision, options?.headers?.['X-CellBridge-Image-Digest']);
+            restoreRevisionPictures(result, revision, headers['X-CellBridge-Image-Digest']);
         }
         return parseResponse(result);
     }
@@ -90,9 +95,6 @@ export async function post(writer, change, revision = model.revision) {
     if (requestEncoder.encode(body).length > MAX_REQUEST_BYTES) {
         throw new Error('This document exceeds the 2 MiB browser save limit.');
     }
-    const headers = { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CellBridge-CSRF': revision.csrfToken };
-    if (typeof revision.imageDigest === 'string' && /^[A-Fa-f0-9]{64}$/.test(revision.imageDigest)) {
-        headers['X-CellBridge-Image-Digest'] = revision.imageDigest;
-    }
+    const headers = { 'Content-Type': 'application/json', 'X-CellBridge-CSRF': revision.csrfToken };
     return writer.post(() => request({ method: 'POST', headers, body }, revision));
 }

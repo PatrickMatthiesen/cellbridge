@@ -116,8 +116,15 @@ and column counts, then choose **Insert**.
 Double-click a supported divider to fit the row or column to its contents.
 Use **File** > **Download a copy** to save and download the current file. Undo and
 Redo for structural edits use retained revisions in the current tab.
-Restoring an earlier state writes a new revision. Reloads and concurrent
-changes can end the tab's history.
+Restoring an earlier state writes a new revision. Word keeps up to eight
+local editor snapshots in each direction and drops older ones sooner for
+large documents. Reloads and concurrent changes can end the tab's history.
+
+Word and Slides accept PNG and JPEG uploads up to 1.4 MiB each. Saved
+pictures load through the document API's `/images/{digest}` route, including
+under `/versions/{revision}` in a historical preview. Keep the same authentication
+and path base on these routes. The host checks access even when the browser
+can reuse cached bytes.
 
 **File** > **Version history** lists the saved revisions retained by the document
 store, including saves made outside this tab. Choose a revision to open
@@ -126,8 +133,10 @@ can confirm **Restore this version** to add it as a new revision. If the
 current file changed, reload the history before deciding whether to restore.
 
 - **Word.** Choose **File** > **Export as HTML** to download the document
-  body as a web page. For PDF output, choose **Save as PDF via Print** and
-  select the PDF destination in your browser's print dialog.
+  body as a web page. Export embeds each picture and stops if a picture
+  fails to load or loading takes longer than 30 seconds. For PDF output,
+  choose **Save as PDF via Print** and select the PDF destination in your
+  browser's print dialog.
   In **Editing** mode, apply text highlighting from the palette or
   choose **No color**. Set paragraph line spacing to 1, 1.15, 1.5 or 2,
   or choose **Use style spacing**. Open **Paragraph settings** to adjust
@@ -249,9 +258,10 @@ browser presence.
 
 The browser sends numeric positions for Word body text and table cells,
 worksheet cells and ranges, and slide objects, table cells and text.
-Positions travel over a
-same-origin WebSocket at the editor API's `/presence/live` route. If a proxy
-blocks the upgrade, the regular `/presence` checks carry positions instead.
+Positions and saved-version notifications travel over a same-origin WebSocket
+at the editor API's `/presence/live` route. The host rechecks access about
+every four seconds while idle. Visible tabs use HTTP `/presence` checks
+while the socket is unavailable. A healthy socket suppresses duplicate polling.
 Neither path saves cursors to the document.
 
 Browser presence lives in each host process. The host tracks up to 2,048 tabs,

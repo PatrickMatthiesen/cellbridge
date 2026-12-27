@@ -6,7 +6,6 @@ using CellBridge.AspNetCore;
 using CellBridge.Authentication;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
-using CellBridge.Storage.Tests;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -182,6 +181,83 @@ public sealed class BrowserPresenceTests
         var closed = await rejoined.ReceiveAsync(new byte[4096].AsMemory(), ct);
         Assert.Equal(WebSocketMessageType.Close, closed.MessageType);
         Assert.Equal(WebSocketCloseStatus.PolicyViolation, rejoined.CloseStatus);
+    }
+
+    [Fact]
+    public async Task LiveChecksReportGrantsVersionsAndHeartbeatsWithoutPollingForLeaseRenewal()
+    {
+        var clock = new FakeTimeProvider();
+        var content = new InMemoryContentStore();
+        var repository = new MetadataReadRepository(new InMemoryDocumentRepository(content));
+        var documents = new CellBridgeDocumentService(new(repository, content));
+        TestServer? testServer = null;
+        await using var fixture = await BrowserEditorFixture.StartAsync(services =>
+        {
+            services.AddSingleton<TimeProvider>(provider =>
+            {
+                testServer = Assert.IsType<TestServer>(provider.GetRequiredService<IServer>());
+                return clock;
+            });
+            services.AddTransient(_ => documents);
+        });
+        using var owner = await fixture.SignInAsync(OwnerSubject, displayName: OwnerName);
+        using var peer = fixture.CreateClient();
+        var cookie = await SignInForLiveAsync(peer, PeerSubject, PeerName);
+        var (id, _) = await BrowserEditorFixture.CreateDocumentAsync(owner, "Lease.xlsx", "xlsx");
+        var path = $"/api/workbooks/{id:D}";
+        await SetAccessAsync(documents, id, DocumentAccess.Read);
+        var view = await ReadViewAsync(peer, path);
+        var ownerView = await ReadViewAsync(owner, path);
+        var tabId = Guid.NewGuid();
+        var renew = new { view.PresenceScope, tabId, renew = true };
+        await AssertPresenceAsync(peer, path, view, tabId, view.Version, canWrite: false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+        var ct = timeout.Token;
+        using var socket = await ConnectLiveAsync(Assert.IsType<TestServer>(testServer), path, cookie, ct);
+        await SendLiveAsync(socket, new { view.PresenceScope, tabId }, ct);
+        var first = await ReadMessageAsync();
+        Assert.False(first.GetProperty("canWrite").GetBoolean());
+        Assert.Equal(view.Version, first.GetProperty("version").GetString());
+        var reads = repository.MetadataReads;
+        clock.Advance(TimeSpan.FromSeconds(12));
+        using var wrong = await PostAsync(owner, path + "/presence", renew, ownerView.CsrfToken);
+        Assert.Equal(HttpStatusCode.Conflict, wrong.StatusCode);
+        using var missingToken = await PostAsync(peer, path + "/presence", renew, null);
+        Assert.Equal(HttpStatusCode.BadRequest, missingToken.StatusCode);
+        using var renewed = await PostAsync(peer, path + "/presence", renew, view.CsrfToken);
+        Assert.Equal(HttpStatusCode.NoContent, renewed.StatusCode);
+        Assert.Equal(reads, repository.MetadataReads);
+        clock.Advance(TimeSpan.FromSeconds(9));
+        var pulse = await ReadMessageAsync();
+        AssertProperties(pulse, "heartbeat");
+        Assert.True(pulse.GetProperty("heartbeat").GetBoolean());
+        Assert.Equal(reads + 1, repository.MetadataReads);
+
+        await SetAccessAsync(documents, id, ReadWrite);
+        await SendLiveAsync(socket, new { view.Version, location = Location("xlsx") }, ct);
+        var upgraded = await ReadMessageAsync();
+        Assert.True(upgraded.GetProperty("canWrite").GetBoolean());
+        Assert.Equal(view.Version, upgraded.GetProperty("version").GetString());
+
+        using var save = await PostAsync(owner, path, Edit("xlsx", ownerView.Version, "New value"), ownerView.CsrfToken);
+        save.EnsureSuccessStatusCode();
+        var saved = ReadView(await save.Content.ReadFromJsonAsync<JsonElement>());
+        await SendLiveAsync(socket, new { view.Version, location = (object?)null }, ct);
+        var changed = await ReadMessageAsync();
+        Assert.Equal(saved.Version, changed.GetProperty("version").GetString());
+
+        clock.Advance(TimeSpan.FromSeconds(11));
+        using var stale = await PostAsync(peer, path + "/presence", renew, view.CsrfToken);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+
+        async Task<JsonElement> ReadMessageAsync()
+        {
+            var bytes = new byte[4096];
+            var result = await socket.ReceiveAsync(bytes.AsMemory(), ct);
+            Assert.Equal(WebSocketMessageType.Text, result.MessageType);
+            Assert.True(result.EndOfMessage);
+            return JsonSerializer.Deserialize<JsonElement>(bytes.AsSpan(0, result.Count));
+        }
     }
 
     [Theory]
@@ -458,7 +534,7 @@ public sealed class BrowserPresenceTests
     {
         var clock = new FakeTimeProvider();
         var content = new InMemoryContentStore();
-        var repository = new PresenceReadRepository(new InMemoryDocumentRepository(content));
+        var repository = new MetadataReadRepository(new InMemoryDocumentRepository(content));
         var documents = new CellBridgeDocumentService(new(repository, content));
         await using var fixture = await BrowserEditorFixture.StartAsync(services =>
         {
@@ -501,25 +577,6 @@ public sealed class BrowserPresenceTests
 
     private static SubjectIdentity OwnerIdentity => new(OwnerSubject, OwnerSubject, OwnerName);
     private static SubjectIdentity PeerIdentity => new(PeerSubject, PeerSubject, PeerName);
-
-    private sealed class PresenceReadRepository(IDocumentRepository inner) : RepositoryTestProxy(inner)
-    {
-        private Func<Task>? _afterNextRead;
-        private int _metadataReads;
-
-        public int MetadataReads => Volatile.Read(ref _metadataReads);
-
-        public void AfterNextRead(Func<Task> action) => Interlocked.Exchange(ref _afterNextRead, action);
-
-        public override async ValueTask<DocumentHead?> FindAsync(DocumentIdentity identity, CancellationToken ct = default)
-        {
-            Interlocked.Increment(ref _metadataReads);
-            var afterRead = Interlocked.Exchange(ref _afterNextRead, null);
-            var head = await Inner.FindAsync(identity, ct);
-            if (afterRead is not null) await afterRead();
-            return head;
-        }
-    }
 
     private static async Task<CellBridgeDocumentService> SeedGenerationAsync(Guid id, byte[] bytes, long generation)
     {
@@ -662,7 +719,13 @@ public sealed class BrowserPresenceTests
 
             using var document = JsonDocument.Parse(message.ToArray());
             var body = document.RootElement;
-            AssertProperties(body, "collaborators", "version");
+            if (body.TryGetProperty("heartbeat", out var heartbeat))
+            {
+                Assert.True(heartbeat.GetBoolean());
+                continue;
+            }
+            AssertProperties(body, "canWrite", "collaborators", "version");
+            _ = body.GetProperty("canWrite").GetBoolean();
             Assert.Equal(version, body.GetProperty("version").GetString());
             var collaborators = ReadCollaborators(body);
             if (peerName is null && collaborators.Length == 0) return collaborators;

@@ -1,3 +1,4 @@
+import { isDocumentImage } from '../editor-images.js';
 import { distributedAlignments, justifiedAlignments } from './paragraphs.js';
 import { interaction, model, selection } from './state.js';
 
@@ -66,7 +67,7 @@ export function svgElement(tag, attributes) {
 
 export function renderPicture(drawing) {
     const source = model.deck.images?.[drawing.image];
-    if (typeof source !== 'string' || !/^data:image\/(png|jpeg|gif|webp|bmp);base64,/.test(source)) return;
+    if (!isDocumentImage(source) && !/^data:image\/(png|jpeg|gif|webp|bmp);base64,/.test(source)) return;
     const frame = document.createElement('div');
     frame.className = 'shape-picture';
     const image = document.createElement('img');

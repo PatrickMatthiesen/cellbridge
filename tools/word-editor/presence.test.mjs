@@ -19,7 +19,7 @@ const heartbeat = (version = 'v1', canWrite = true, names = []) =>
     Response.json({ version, canWrite, collaborators: names.map(name => ({ name })) });
 
 function openSession(t, {
-    name = 'Word', initial = model, apiUrl = api, presence, socket,
+    name = 'Word', initial = model, apiUrl = api, presence, socket, recovery,
     respond = () => heartbeat(), load = () => version('v2', { text: 'Peer edit' }),
     save = (_, attempt) => attempt.post(() => true),
 } = {}) {
@@ -49,6 +49,7 @@ function openSession(t, {
     };
     window.eval(script);
     const session = window.CellBridgeSession({
+        recovery,
         dirty: () => text !== data.text,
         async save(automatic, attempt) {
             const draft = text;
@@ -98,7 +99,7 @@ function openSession(t, {
     };
 }
 
-function liveSession(t) {
+function liveSession(t, { load, observe, respond } = {}) {
     const sockets = [], jumps = [];
     let head = 2;
     class Socket {
@@ -108,15 +109,18 @@ function liveSession(t) {
         constructor(url) { this.url = url; sockets.push(this); }
         send(payload) { this.sent.push(JSON.parse(payload)); }
         close() { this.readyState = 3; this.onclose(); }
-        receive(collaborators, version = 'v1') {
-            this.onmessage({ data: JSON.stringify({ collaborators, version }) });
+        pulse() { this.onmessage({ data: '{"heartbeat":true}' }); }
+        receive(collaborators, version = 'v1', canWrite = true) {
+            this.onmessage({ data: JSON.stringify({ collaborators, version, canWrite }) });
         }
     }
     const peer = { id: 'alice', name: 'Alice <Editor>', location: { anchor: 4, head: 5 } };
     const page = openSession(t, {
-        socket: Socket,
-        respond: () => Response.json({ version: 'v1', canWrite: true, collaborators: [], live: true }),
+        socket: Socket, load,
+        respond: respond ?? (request => request.body.renew ? new Response(null, { status: 204 })
+            : Response.json({ version: 'v1', canWrite: true, collaborators: [], live: true })),
         presence: {
+            observe,
             read: () => ({ anchor: head, head }),
             describe: location => 'Paragraph ' + location.head,
             markers: ({ head }) => [{ kind: 'caret', rect: { top: 30, bottom: 45, left: head } }],
@@ -201,6 +205,160 @@ test('a live update never draws another revision or replaces an unsaved draft', 
     assert.equal(page.text, 'Keep this');
     assert.deepEqual(page.loads, []);
     assert.deepEqual(page.saves, []);
+});
+
+test('live snapshots and quiet heartbeats drive clean refreshes and renew only the lease', async t => {
+    const { page, sockets, peer } = liveSession(t);
+    await page.advance(0);
+    const [ws] = sockets;
+    ws.receive([]);
+    page.setBusy(true);
+    ws.receive([peer], 'v2');
+    assert.match(page.message, /update is pending/i);
+    assert.deepEqual(page.loads, []);
+    page.setBusy(false);
+    page.session.setDraftDirty(true);
+    ws.pulse();
+    assert.deepEqual(page.loads, []);
+    page.session.setDraftDirty(false);
+    await page.advance(4000);
+    ws.pulse();
+    await page.advance(1000);
+    assert.equal(page.text, 'Peer edit');
+    assert.equal(page.installs.length, 1);
+    assert.equal(page.posts.length, 1);
+    await page.advance(3000);
+    ws.pulse();
+    await page.advance(2000);
+    assert.equal(ws.readyState, 1);
+    assert.deepEqual(page.posts[1].body, { presenceScope: 'scope', tabId: page.posts[0].body.tabId, renew: true });
+    assert.equal(page.posts.length, 2);
+    assert.equal(page.loads.length, 1);
+});
+
+test('a live write downgrade cancels a stale load and blocks draft saves immediately', async t => {
+    const delayed = Promise.withResolvers();
+    const { page, sockets } = liveSession(t, { load: () => delayed.promise });
+    await page.advance(0);
+    const [ws] = sockets;
+    ws.receive([], 'v2');
+    ws.pulse();
+    assert.equal(page.loads.length, 1);
+    page.edit('Keep this');
+    ws.receive([], 'v2', false);
+    assert.equal(page.loads[0].aborted, true);
+    assert.match(page.session.saveBlock, /editing access changed/i);
+    delayed.resolve(version('v2'));
+    await page.advance(2000);
+    assert.equal(page.text, 'Keep this');
+    assert.equal(await page.session.flush(), false);
+    assert.deepEqual(page.saves, []);
+    assert.deepEqual(page.installs, []);
+    assert.equal(page.posts.length, 1);
+});
+
+test('a stalled live socket falls back to one full HTTP check and ignores late frames', async t => {
+    let observing = 0;
+    const { page, sockets, peer, move } = liveSession(t, {
+        observe() {
+            observing++;
+            return () => observing--;
+        },
+    });
+    await page.advance(0);
+    const [ws] = sockets;
+    ws.receive([]);
+    assert.equal(observing, 0);
+    ws.receive([peer]);
+    ws.receive([peer]);
+    assert.equal(observing, 1);
+    ws.receive([]);
+    assert.equal(observing, 0);
+    ws.receive([peer]);
+    move(7);
+    await page.advance(7999);
+    assert.equal(page.posts.length, 1);
+    await page.advance(1);
+    assert.equal(ws.readyState, 3);
+    assert.equal(observing, 0);
+    assert.equal(page.posts.length, 2);
+    assert.deepEqual(page.posts[1].body.location, { anchor: 7, head: 7 });
+    ws.receive([peer], 'v3', false);
+    assert.equal(page.session.saveBlock, '');
+    assert.equal(observing, 0);
+    await page.advance(5000);
+    assert.equal(page.posts.length, 3);
+    page.visibility('hidden');
+    await page.advance(30000);
+    assert.equal(page.posts.length, 4);
+    assert.equal(page.posts.at(-1).body.leave, true);
+});
+
+test('a failed live lease check stops writes on lost sign-in and rejoins an expired tab', async t => {
+    for (const status of [401, 409]) {
+        await t.test(String(status), async subtest => {
+            const { page, sockets } = liveSession(subtest, {
+                respond: request => request.body.renew ? new Response(null, { status })
+                    : Response.json({ version: 'v1', canWrite: true, collaborators: [], live: true }),
+            });
+            await page.advance(0);
+            const [ws] = sockets;
+            ws.receive([]);
+            await page.advance(4000);
+            ws.pulse();
+            await page.advance(6000);
+            await page.advance(0);
+            assert.equal(ws.readyState, 3);
+            if (status === 401) {
+                await page.advance(60000);
+                assert.match(page.session.saveBlock, /sign.in expired/i);
+                assert.equal(page.posts.length, 2);
+            } else {
+                assert.equal(page.posts.length, 3);
+                assert.deepEqual(page.posts[2].body, page.posts[0].body);
+                assert.equal(page.session.saveBlock, '');
+            }
+        });
+    }
+});
+
+test('a handshake timeout or unauthenticated frame restores HTTP checks', async t => {
+    for (const scenario of ['timeout', 'early heartbeat', 'missing grant']) {
+        await t.test(scenario, async subtest => {
+            const { page, sockets } = liveSession(subtest);
+            await page.advance(0);
+            const [ws] = sockets;
+            if (scenario === 'early heartbeat') ws.pulse();
+            if (scenario === 'missing grant') ws.onmessage({ data: '{"version":"v2","collaborators":[]}' });
+            await page.advance(scenario === 'timeout' ? 5000 : 0);
+            assert.equal(ws.readyState, 3);
+            assert.equal(page.posts.length, 2);
+            assert.deepEqual(page.loads, []);
+        });
+    }
+});
+
+test('the recovery download retains its Blob until the browser has started reading it', async t => {
+    const page = openSession(t, { recovery: () => ({ local: 'My draft' }) });
+    const { window, document } = page;
+    const revoked = [];
+    let downloaded;
+    window.URL.createObjectURL = blob => {
+        assert.equal(blob.type, 'text/plain;charset=utf-8');
+        assert.equal(blob.size, 8);
+        return 'blob:local-edits';
+    };
+    window.URL.revokeObjectURL = url => revoked.push(url);
+    window.HTMLAnchorElement.prototype.click = function () { downloaded = [this.href, this.download]; };
+    document.querySelector('.editor-recovery').showModal = () => {};
+    page.session.setRecoveryNeeded(true);
+    document.querySelector('.editor-recovery-action button').click();
+    document.querySelector('.editor-recovery [data-download]').click();
+    assert.deepEqual(downloaded, ['blob:local-edits', 'cellbridge-local-edits.txt']);
+    await page.advance(29999);
+    assert.deepEqual(revoked, []);
+    await page.advance(1);
+    assert.deepEqual(revoked, ['blob:local-edits']);
 });
 
 test('absent scope and a cross-origin API each leave collaboration idle', async t => {

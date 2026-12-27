@@ -162,12 +162,17 @@ function editorFixture(t, data, { wrapAt = Infinity, appendOrigin = false, ignor
                     style: word.paragraphStyle(node.attrs.layout?.paragraph) || null,
                 }, 0],
             },
+            picture: {
+                group: 'block', attrs: { key: {} },
+                toDOM: () => ['div', { contenteditable: 'false' }, ['img']],
+            },
             text: {},
         },
         marks: { origin: { toDOM: () => ['span', 0] } },
     });
     const blocks = data.map(([text, tag, layout], key) =>
-        schema.nodes.paragraph.create({ key, tag, layout }, text ? schema.text(text) : null));
+        tag === 'picture' ? schema.nodes.picture.create({ key }) :
+            schema.nodes.paragraph.create({ key, tag, layout }, text ? schema.text(text) : null));
     let page = { height: 108, footer: [{ text: 'Page \f of \v', align: 'right' }] };
     const plugins = [word.history(), word.pagePlugin(() => page)];
     if (appendOrigin) plugins.push(new word.Plugin({
@@ -392,6 +397,56 @@ test('wraps reuse paragraph bounds, remap earlier typing and skip measuring unch
     view.dispatch(view.state.tr.delete(3, 5));
     flush();
     assert.deepEqual(pages(), [['Ax', 'B', 'C', 'D'], ['E', 'F'], ['G', 'H', 'I\nZ']]);
+});
+
+test('a wrap reuses intact pictures and tables until the table needs a row break', t => {
+    const table = { columns: [1000], rows: ['A', 'B'].map(text => ({
+        cells: [{ paragraphs: [tableParagraph(text, 0)] }],
+    })) };
+    const { view, word, flush, measurements, paper, pages } = editorFixture(t, [
+        ['Lead'], ['', 'picture'], ['', 'div', { table }], ['Tail'], ['More'],
+    ]);
+    flush();
+    const rendered = paper.querySelector('.word-table');
+    assert.deepEqual(pages(), [['Lead', '', 'AB'], ['Tail', 'More']]);
+    measurements.length = 0;
+    view.dispatch(view.state.tr.insertText('\nZ', view.state.doc.content.size - 1));
+    flush();
+    assert.deepEqual(pages(), [['Lead', '', 'AB'], ['Tail', 'More\nZ']]);
+    assertSameNodes(measurements.map(read => read.element), [view.dom, view.dom.lastElementChild, view.dom]);
+
+    measurements.length = 0;
+    view.dispatch(view.state.tr.insertText('\nY', 5));
+    flush();
+    assert.ok(measurements.some(({ measuring, element }) => measuring && element.tagName === 'TR'));
+    assert.equal(rendered.querySelector('.word-table-gap').nextSibling.textContent, 'B');
+    assert.ok(word.undo(view.state, view.dispatch));
+    flush();
+    assertNoNode(rendered.querySelector('.word-table-gap'));
+    assertSameNode(paper.querySelector('.word-table'), rendered);
+    assert.deepEqual(pages(), [['Lead', '', 'AB'], ['Tail', 'More\nZ']]);
+});
+
+test('column typing skips measurement only for a single unchanged fragment at natural width', t => {
+    const { view, flush, measurements, setPage } = editorFixture(t, [...'ABCDEFGHIJK'].map(text => [text]));
+    setPage({ columns: 2 });
+    flush();
+    const first = view.dom.firstElementChild;
+    first.getClientRects = () => [{}];
+    measurements.length = 0;
+    view.dispatch(view.state.tr.insertText('x', 2));
+    flush();
+    assertSameNodes(measurements.map(read => read.element), [view.dom, first]);
+    first.getClientRects = () => [{}, {}];
+    measurements.length = 0;
+    view.dispatch(view.state.tr.insertText('y', 3));
+    flush();
+    assert.ok(measurements.some(({ measuring, element }) => measuring && element === view.dom.lastElementChild));
+    first.getClientRects = () => [{}];
+    measurements.length = 0;
+    view.dispatch(view.state.tr.insertText('\nz', 4));
+    flush();
+    assert.ok(measurements.some(({ measuring, element }) => measuring && element === view.dom.lastElementChild));
 });
 
 test('font loads, zoom and width changes invalidate cached bounds even with an edit already queued', t => {
