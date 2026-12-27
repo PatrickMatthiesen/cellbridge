@@ -62,7 +62,7 @@ public sealed class ListsConsumerTests(ITestOutputHelper output)
             GRANT SELECT,INSERT ON cellbridge_lists.record_discussion_messages TO [runtime];
             GRANT SELECT,INSERT,DELETE ON cellbridge_lists.create_receipts TO [runtime];
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_lists.record_references TO [runtime];
-            GRANT SELECT,INSERT,UPDATE ON cellbridge_lists.saved_views TO [runtime];
+            GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_lists.saved_views TO [runtime];
             GRANT SELECT,INSERT ON cellbridge_lists.audit_events TO [runtime];
             GRANT EXECUTE ON cellbridge_lists.scalar_key TO [runtime];
             GRANT EXECUTE ON cellbridge_lists.uuid_key TO [runtime];
@@ -73,6 +73,12 @@ public sealed class ListsConsumerTests(ITestOutputHelper output)
         await engine.CheckHealthAsync();
         var field = new ListField(Guid.NewGuid(), "Title", ListFieldType.Text);
         var list = await engine.CreateListAsync(actor, workspace, new(Guid.NewGuid(), "Tasks", [field]));
+        var view = await engine.SaveViewAsync(actor, workspace, list.Id,
+            new(Guid.NewGuid(), "Open tasks", new(), [field.Id]));
+        var baseline = await engine.RefreshPageAsync(actor, workspace, list.Id, view.Query);
+        Assert.Equal(ListPageRefreshStatus.Reloaded, baseline.Status);
+        Assert.Empty(baseline.Page!.Records);
+        Assert.NotNull(baseline.Checkpoint);
         var request = new CreateRecordRequest(Guid.NewGuid(), list.SchemaVersion,
             new JsonObject { [field.Id.ToString("D")] = "Package-only record " });
         var created = await engine.CreateRecordAsync(actor, workspace, list.Id, request);
@@ -87,6 +93,11 @@ public sealed class ListsConsumerTests(ITestOutputHelper output)
         var page = await fresh.QueryAsync(actor, workspace, list.Id,
             new([new(field.Id, FilterOperator.Equal, JsonValue.Create("Package-only record "))]));
         Assert.Equal(record.Id, Assert.Single(page.Records).Id);
+        var refreshed = await fresh.RefreshPageAsync(actor, workspace, list.Id, view.Query, baseline.Checkpoint);
+        Assert.Equal(ListPageRefreshStatus.Reloaded, refreshed.Status);
+        Assert.Equal(record.Id, Assert.Single(refreshed.Page!.Records).Id);
+        await fresh.DeleteViewAsync(actor, workspace, list.Id, view.Id, view.Version);
+        Assert.Empty(await fresh.GetViewsAsync(actor, workspace, list.Id));
         Assert.Single(await fresh.GetListsAsync(actor, workspace));
         await migrator.MigrateAsync();
         await new SqlServerListEngine(Options(runtime)).CheckHealthAsync();
