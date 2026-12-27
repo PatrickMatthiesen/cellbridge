@@ -25,7 +25,7 @@ on:
       - 'docs/package-readme.md'
       - 'docs/lists-package-readme.md'
       - 'CellBridge.slnx'
-      - '.github/workflows/capture-kit.yml'
+      - '.github/workflows/ci.yml'
       - '.github/workflows/publish-nuget.yml'
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
