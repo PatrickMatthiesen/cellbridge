@@ -446,7 +446,7 @@ public sealed partial class HttpTests
             : AuthenticateResult.Fail("Invalid token"));
     }
 
-    private sealed partial class FakeEngine : IListEngine, IPagedListEngine
+    private sealed partial class FakeEngine : IListEngine, IPagedListEngine, IListWriteDefinitionReader, IListExportVersionProvider
     {
         public Guid Workspace { get; } = Guid.NewGuid();
         public Guid Text { get; } = Guid.NewGuid();
@@ -502,9 +502,6 @@ public sealed partial class HttpTests
         }
         public Task<ListDefinition> CreateListAsync(ListActor actor, Guid workspaceId, CreateListRequest request, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<ListDefinition> PublishSchemaAsync(ListActor actor, Guid workspaceId, Guid listId, PublishSchemaRequest request, CancellationToken ct = default) => throw new NotImplementedException();
-        public Task<CreateRecordResult> CreateRecordAsync(ListActor actor, Guid workspaceId, Guid listId, CreateRecordRequest request, CancellationToken ct = default) => throw new NotImplementedException();
-        public Task<ListRecord> GetRecordAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, CancellationToken ct = default) => throw new NotImplementedException();
-        public Task<ListRecord> UpdateRecordAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, UpdateRecordRequest request, CancellationToken ct = default) => throw new NotImplementedException();
         public Task DeleteRecordAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, long expectedRevision, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<MergePreview> PreviewMergeAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, MergeRequest request, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<IReadOnlyList<SavedListView>> GetViewsAsync(ListActor actor, Guid workspaceId, Guid listId, CancellationToken ct = default) => throw new NotImplementedException();

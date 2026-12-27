@@ -269,6 +269,9 @@ To continue, repeat the same query including the projection and pass the
 The last page omits this header. Export cursors work across CSV and XLSX.
 Native queries and OData each use their own cursors.
 
+For full-view downloads, CSV/TSV and XLSX imports, and conditional batch writes,
+see the [spreadsheet exchange guide](list-spreadsheet-exchange.md).
+
 CSV prefixes formula-triggering text; XLSX stores text as strings,
 booleans as boolean cells and dates/timestamps as date cells where representable.
 Numbers with more than 15 significant digits become text to preserve precision.
@@ -611,6 +614,6 @@ credentials separate.
 
 The libraries remain experimental. Per-record sharing, field confidentiality,
 formulas, customer SQL, uniqueness, arbitrary-column relationships, attachments,
-bulk import, destructive migrations and full record restoration are not
+destructive migrations and full record restoration are not
 implemented. High-scale operation and live reporting-client compatibility are not
 established by local protocol tests.

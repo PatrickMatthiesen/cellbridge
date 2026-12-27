@@ -109,6 +109,7 @@ public static partial class CellBridgeListsExtensions
         });
         Map(group, "GET", "/{listId:guid}/export.csv", s => ListExtract.Export(s, false));
         Map(group, "GET", "/{listId:guid}/export.xlsx", s => ListExtract.Export(s, true));
+        ListSpreadsheetExchange.MapRoutes(group, Map);
         Map(group, "GET", "/{listId:guid}/odata", ODataFeed.Service);
         Map(group, "GET", "/{listId:guid}/odata/$metadata", ODataFeed.Metadata);
         Map(group, "GET", "/{listId:guid}/odata/Records", ODataFeed.Records);
@@ -178,6 +179,7 @@ public static partial class CellBridgeListsExtensions
             "Unknown sort field." or "Unknown filter field." or "Unknown filter operator." or
             "A required field is missing or null." or "Unknown field ID." or "Duplicate field IDs." or
             "Schema changed." or "The current schema version is required." or "The list schema changed." or
+            "The list changed while the export was being generated." or
             "The record revision changed." or "That record ID was already used." or
             "Body limit exceeded." or "Record body limit exceeded." or "Filter limit exceeded." or
             "Filter count exceeds the configured limit." or "Field count exceeds the configured limit." or

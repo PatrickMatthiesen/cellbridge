@@ -36,7 +36,7 @@ internal static class ListExtract
         var applied = s.Query(query, s.SingleQuery("cursor"), definition, purpose);
         var page = await s.Engine.QueryAsync(s.Actor, s.Workspace, s.List, applied, s.Ct);
         s.CheckSchema(definition, page);
-        var columns = fields.Select(field => new Column(field.Id.ToString(), field.Name, field.Type)).ToArray();
+        var columns = Columns(fields);
         if (xlsx) ValidateWorksheet(columns, page.Records, s.Ct);
 
         var headers = s.Context.Response.Headers;
@@ -46,27 +46,42 @@ internal static class ListExtract
         headers["X-CellBridge-Export-Has-More"] = page.NextRecordId is null ? "false" : "true";
         headers["X-CellBridge-Schema-Version"] = page.SchemaVersion.ToString(CultureInfo.InvariantCulture);
         return xlsx
-            ? Results.Stream(stream => Xlsx(stream, columns, page.Records, s.Ct),
+            ? Results.Stream(stream => Xlsx(stream, columns, page.Records.ToAsyncEnumerable(), s.Ct),
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "records.xlsx")
-            : Results.Stream(stream => Csv(stream, columns, page.Records, s.Ct), "text/csv; charset=utf-8", "records.csv");
+            : Results.Stream(stream => Csv(stream, columns, page.Records.ToAsyncEnumerable(), s.Ct), "text/csv; charset=utf-8", "records.csv");
     }
 
     private readonly record struct Column(string Key, string Name, ListFieldType Type);
 
-    private static async Task Csv(Stream stream, Column[] columns, IReadOnlyList<ListRecord> records, CancellationToken ct)
+    private static Column[] Columns(IReadOnlyList<ListField> fields) =>
+        fields.Select(field => new Column(field.Id.ToString(), field.Name, field.Type)).ToArray();
+
+    internal static Task Write(Stream stream, IReadOnlyList<ListField> fields, IAsyncEnumerable<ListRecord> records,
+        bool xlsx, CancellationToken ct) => xlsx
+            ? Xlsx(stream, Columns(fields), records, ct, distinguishEmptyText: true)
+            : Csv(stream, Columns(fields), records, ct, distinguishEmptyText: true);
+
+    private static async Task Csv(Stream stream, Column[] columns, IAsyncEnumerable<ListRecord> records, CancellationToken ct,
+        bool distinguishEmptyText = false)
     {
         await using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true);
         await writer.WriteAsync("id,number");
         foreach (var column in columns) await Quote(column.Name, true);
         await writer.WriteAsync("\r\n");
-        foreach (var record in records)
+        await foreach (var record in records.WithCancellation(ct))
         {
             ct.ThrowIfCancellationRequested();
             await writer.WriteAsync(record.Id.ToString());
             await writer.WriteAsync(',');
             await writer.WriteAsync(record.Number.ToString(CultureInfo.InvariantCulture));
             foreach (var column in columns)
-                await Quote(Text(record.Values[column.Key]), column.Type is not ListFieldType.Integer and not ListFieldType.Decimal and not ListFieldType.Boolean);
+            {
+                var node = record.Values[column.Key];
+                if (node is not null || !distinguishEmptyText)
+                    await Quote(Text(node), column.Type is not ListFieldType.Integer and not ListFieldType.Decimal and not ListFieldType.Boolean);
+                else
+                    await writer.WriteAsync(',');
+            }
             await writer.WriteAsync("\r\n");
         }
 
@@ -123,7 +138,8 @@ internal static class ListExtract
         }
     }
 
-    private static async Task Xlsx(Stream stream, Column[] columns, IReadOnlyList<ListRecord> records, CancellationToken ct)
+    private static async Task Xlsx(Stream stream, Column[] columns, IAsyncEnumerable<ListRecord> records, CancellationToken ct,
+        bool distinguishEmptyText = false)
     {
         await using var zip = await ZipArchive.CreateAsync(stream, ZipArchiveMode.Create, true, null, ct);
         await Add("[Content_Types].xml", """<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>""");
@@ -144,7 +160,7 @@ internal static class ListExtract
         await Inline("number");
         foreach (var column in columns) await Inline(column.Name);
         await xml.WriteEndElementAsync();
-        foreach (var record in records)
+        await foreach (var record in records.WithCancellation(ct))
         {
             ct.ThrowIfCancellationRequested();
             await xml.WriteStartElementAsync(null, "row", ns);
@@ -154,13 +170,21 @@ internal static class ListExtract
             {
                 var node = record.Values[column.Key];
                 var text = Text(node);
-                if (node is null) await Inline("");
+                if (node is null)
+                {
+                    if (distinguishEmptyText)
+                    {
+                        await xml.WriteStartElementAsync(null, "c", ns);
+                        await xml.WriteEndElementAsync();
+                    }
+                    else await Inline("");
+                }
                 else if (column.Type is ListFieldType.Integer or ListFieldType.Decimal) await Number(text);
                 else if (column.Type == ListFieldType.Boolean) await Value(text == "true" ? "1" : "0", "t", "b");
                 else if (column.Type is ListFieldType.Date or ListFieldType.Timestamp)
                 {
                     var date = DateValue(column.Type, text);
-                    if (date.Year < 1900) await Inline(text);
+                    if (date.Year < 1900 || date.Ticks % TimeSpan.TicksPerMillisecond != 0) await Inline(text);
                     else
                     {
                         var serial = date.ToOADate();
@@ -184,6 +208,8 @@ internal static class ListExtract
 
         async Task Inline(string text)
         {
+            if (text.Length > 32767)
+                throw new ListException(ListFailure.Limit, "XLSX cell text exceeds 32767 UTF-16 units.");
             await xml.WriteStartElementAsync(null, "c", ns);
             await xml.WriteAttributeStringAsync(null, "t", null, "inlineStr");
             await xml.WriteStartElementAsync(null, "is", ns);

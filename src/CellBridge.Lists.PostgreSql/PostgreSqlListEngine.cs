@@ -4,7 +4,7 @@ using Npgsql;
 namespace CellBridge.Lists.PostgreSql;
 
 /// <summary>Lists persistence using the shared EF operation implementation.</summary>
-public sealed partial class PostgreSqlListEngine : IListEngine, IPagedListEngine
+public sealed partial class PostgreSqlListEngine : IListEngine, IPagedListEngine, IListWriteDefinitionReader, IListExportVersionProvider
 {
     private readonly EfListEngine _engine;
     public PostgreSqlListEngine(NpgsqlDataSource runtimeSource, ListLimits? limits = null)
@@ -40,6 +40,10 @@ public sealed partial class PostgreSqlListEngine : IListEngine, IPagedListEngine
         CreateListRequest request, CancellationToken ct = default) => _engine.CreateListAsync(actor, workspaceId, request, ct);
     public Task<ListDefinition> GetListAsync(ListActor actor, Guid workspaceId, Guid listId,
         CancellationToken ct = default) => _engine.GetListAsync(actor, workspaceId, listId, ct);
+    public Task<ListDefinition> GetWriteDefinitionAsync(ListActor actor, Guid workspaceId, Guid listId,
+        CancellationToken ct = default) => _engine.GetWriteDefinitionAsync(actor, workspaceId, listId, ct);
+    public Task<string> GetExportVersionAsync(ListActor actor, Guid workspaceId, Guid listId,
+        CancellationToken ct = default) => _engine.GetExportVersionAsync(actor, workspaceId, listId, ct);
     public Task<ListDefinition> PublishSchemaAsync(ListActor actor, Guid workspaceId, Guid listId,
         PublishSchemaRequest request, CancellationToken ct = default) => _engine.PublishSchemaAsync(actor, workspaceId, listId, request, ct);
     public Task<IReadOnlyList<SavedListView>> GetViewsAsync(ListActor actor, Guid workspaceId,

@@ -10,7 +10,7 @@ namespace CellBridge.Lists.SqlServer;
 /// then construct this engine with restricted runtime credentials.
 /// A supplied external connection must be reserved for one operation at a time.
 /// </remarks>
-public sealed partial class SqlServerListEngine : IListEngine, IPagedListEngine
+public sealed partial class SqlServerListEngine : IListEngine, IPagedListEngine, IListWriteDefinitionReader, IListExportVersionProvider
 {
     private readonly EfListEngine _engine;
     public SqlServerListEngine(DbContextOptions<SqlServerListDbContext> options, ListLimits? limits = null, byte[]? continuationKey = null)
@@ -33,6 +33,10 @@ public sealed partial class SqlServerListEngine : IListEngine, IPagedListEngine
         CreateListRequest request, CancellationToken ct = default) => _engine.CreateListAsync(actor, workspaceId, request, ct);
     public Task<ListDefinition> GetListAsync(ListActor actor, Guid workspaceId, Guid listId,
         CancellationToken ct = default) => _engine.GetListAsync(actor, workspaceId, listId, ct);
+    public Task<ListDefinition> GetWriteDefinitionAsync(ListActor actor, Guid workspaceId, Guid listId,
+        CancellationToken ct = default) => _engine.GetWriteDefinitionAsync(actor, workspaceId, listId, ct);
+    public Task<string> GetExportVersionAsync(ListActor actor, Guid workspaceId, Guid listId,
+        CancellationToken ct = default) => _engine.GetExportVersionAsync(actor, workspaceId, listId, ct);
     public Task<ListDefinition> PublishSchemaAsync(ListActor actor, Guid workspaceId, Guid listId,
         PublishSchemaRequest request, CancellationToken ct = default) => _engine.PublishSchemaAsync(actor, workspaceId, listId, request, ct);
     public Task<IReadOnlyList<SavedListView>> GetViewsAsync(ListActor actor, Guid workspaceId,

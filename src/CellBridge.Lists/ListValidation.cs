@@ -328,8 +328,10 @@ public static class ListValidation
     private static bool SameField(ListField left, ListField right) =>
         JsonSerializer.Serialize(left) == JsonSerializer.Serialize(right);
 
-    private static void ValidateValue(ListField field, JsonNode? value)
+    /// <summary>Validates an individual typed field value, including its nullability.</summary>
+    public static void ValidateValue(ListField field, JsonNode? value)
     {
+        ArgumentNullException.ThrowIfNull(field);
         if (value is null) { Require(!field.Required, "A required field cannot be null."); return; }
         string? text = null;
         try
