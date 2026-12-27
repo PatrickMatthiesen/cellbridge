@@ -29,7 +29,8 @@ public sealed class GenericPartitionGraphSnapshot
     private int _objectVisits;
     private int _referenceVisits;
 
-    private GenericPartitionGraphSnapshot(IEnumerable<DataElement> elements, ExGuid storageIndex, GenericGraphLimits limits)
+    private GenericPartitionGraphSnapshot(IEnumerable<DataElement> elements, ExGuid storageIndex, GenericGraphLimits limits,
+        CellId? onlyRoot = null)
     {
         if (limits.MaxElements <= 0 || limits.MaxPayloadBytes < 0 || limits.MaxRevisionDepth <= 0 ||
             limits.MaxObjectVisits <= 0 || limits.MaxReferenceVisits <= 0)
@@ -57,8 +58,13 @@ public sealed class GenericPartitionGraphSnapshot
             var current = IndexedGraphRecords.ReadCellRevision(Require(elementId, DataElementType.CellManifestDataElementData));
             _cells.Add(cell, ResolveCell(current));
         }
-        foreach (var root in _roots)
-            if (!_cells.ContainsKey(root.Cell)) throw new InvalidDataException("Unresolved storage root cell.");
+        if (onlyRoot is null)
+        {
+            foreach (var root in _roots)
+                if (!_cells.ContainsKey(root.Cell)) throw new InvalidDataException("Unresolved storage root cell.");
+        }
+        else if (_cells.Count != 1 || !_cells.ContainsKey(onlyRoot) || !_roots.Any(r => r.Cell.Equals(onlyRoot)))
+            throw new InvalidDataException("Expected a query scoped to one storage root cell.");
         // Protect every mapping in this selected index, including historical
         // revisions. Objects are interpreted only in their selected cell scope.
         foreach (var revision in _revisionMappings.Keys) ReadRevision(revision);
@@ -73,6 +79,10 @@ public sealed class GenericPartitionGraphSnapshot
         ArgumentNullException.ThrowIfNull(storageIndex);
         return new(elements, storageIndex, limits ?? new());
     }
+
+    // Never return a partial graph to callers as a complete storage snapshot.
+    internal static GenericPartitionGraphSnapshot ReadSingleRoot(IEnumerable<DataElement> elements, ExGuid storageIndex,
+        CellId onlyRoot, GenericGraphLimits? limits) => new(elements, storageIndex, limits ?? new(), onlyRoot);
 
     public Guid SchemaGuid { get; private set; }
     public ExGuid StorageIndex => Copy(_storageIndex);

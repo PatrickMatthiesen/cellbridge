@@ -14,7 +14,7 @@ and preserves the original graph and payloads.
 The storage root IDs and the revision root role IDs are separate namespaces.
 The data cell's first Extended GUID is the wire default context. Its second
 Extended GUID is the root object space ID. The header uses a fixed cell and
-root object. The reader checks the header group ID against the transmitted
+root object. The standard profile checks the header group ID against the transmitted
 header revision ID. It accepts a revision ID that differs from the recommended
 header-derived value because MS-ONESTORE Appendix A note 9 documents that
 behavior for OneNote Online. Sections also require the metadata root
@@ -60,6 +60,24 @@ It rejects cycles in object and object-space links and bounds traversal of
 context links, which can form cycles. Unselected elements and superseded
 payloads retain their original bytes. [MS-ONESTORE §§2.1, 2.6 and 2.7](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-onestore/),
 [MS-FSSHTTPB data model](https://learn.microsoft.com/en-us/openspecs/sharepoint_protocols/ms-fsshttpb/6c7e4447-6ccd-4764-8dbc-17a382fb631d).
+
+## Native OneDrive discovery
+
+The optional `OneNoteOnlineReadProfile.OneDrive` follows the single group
+referenced by the header revision even if the group ID was assigned independently.
+It accepts a TOC writer version of `0x27` and a section header with a zero
+static metadata JCID followed by the data partition. If this section header
+omits the last writer version, `LastWriterVersion` is null.
+
+Use `OneNoteOnlineStore.ReadHeaderCell(elements, storageIndex, OneNoteOnlineReadProfile.OneDrive)`
+for a query that returned just the header cell and the storage manifest. This
+method returns metadata only. The full graph reader still requires both roots.
+
+Desktop OneNote sent MS-FSSHTTPB 14/11 queries and received 13/11 responses
+from personal OneDrive. Individual complete exchanges verified the full TOC
+and section header readers, including chained access HRESULTs. The capture
+also contained cancelled requests. It did not establish a complete section
+upload or a successful sync against CellBridge.
 
 ## Boundaries and interop evidence
 

@@ -95,10 +95,37 @@ public sealed class OneNoteOnlineStoreTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReadsIndependentlyAssignedHeaderGroupThroughTheSelectedRevision(bool toc)
+    {
+        var graph = new Fixture(toc, "header-group").Graph();
+        Assert.Throws<InvalidDataException>(() => OneNoteOnlineStore.Read(graph));
+        var header = OneNoteOnlineStore.Read(graph, OneNoteOnlineReadProfile.OneDrive).Header;
+        Assert.Equal(FileIdentity, header.FileId);
+        Assert.Equal(toc ? 0x27u : 0x2Au, header.LastWriterVersion);
+    }
+
+    [Fact]
+    public void HeaderOnlyQueryAllowsTheObservedOneDriveSectionMetadataWithoutPublishingAnIncompleteGraph()
+    {
+        var fixture = new Fixture(fault: "header-only");
+        Assert.Throws<InvalidDataException>(() => fixture.Graph());
+        Assert.Throws<InvalidDataException>(() => OneNoteOnlineStore.ReadHeaderCell(fixture.Elements, fixture.Index));
+        var header = OneNoteOnlineStore.ReadHeaderCell(fixture.Elements, fixture.Index, OneNoteOnlineReadProfile.OneDrive);
+        Assert.Equal(FileIdentity, header.FileId);
+        Assert.Equal(FileAncestor, header.AncestorFileId);
+        Assert.Null(header.LastWriterVersion);
+        Assert.Throws<InvalidDataException>(() => OneNoteOnlineStore.ReadHeaderCell(fixture.Elements, fixture.Index,
+            OneNoteOnlineReadProfile.OneDrive, new(MaxElements: 2)));
+        var full = new Fixture();
+        Assert.Throws<InvalidDataException>(() => OneNoteOnlineStore.ReadHeaderCell(full.Elements, full.Index));
+    }
+
+    [Theory]
     [InlineData("storage-root")]
     [InlineData("context")]
     [InlineData("header-root")]
-    [InlineData("header-group")]
     [InlineData("header-property")]
     [InlineData("section-class")]
     [InlineData("section-metadata")]
@@ -145,7 +172,7 @@ public sealed class OneNoteOnlineStoreTests
             var manifest = Id(2);
             var headerCell = new CellId(Context, new(1, new("111E4CF3-7FEF-4087-AF6A-B9544ACD334D")));
             var dataCell = fault == "context" ? new(SectionCell.ShortId, SectionCell.LongId) : SectionCell;
-            var headerGroup = fault == "header-group" ? Id(3) : HeaderGroup;
+            var headerGroup = fault is "header-group" or "header-only" ? Id(3) : HeaderGroup;
             var dataRevision = Id(10);
             var baseRevision = Id(11);
             var pageRevision = Id(12);
@@ -154,6 +181,11 @@ public sealed class OneNoteOnlineStoreTests
                 [(headerCell, Id(4), HeaderRevision), (dataCell, Id(5), dataRevision), (PageCell, Id(6), pageRevision)];
             List<(ExGuid Revision, ExGuid Element)> revisions =
                 [(HeaderRevision, Id(14)), (dataRevision, Id(15)), (baseRevision, Id(16)), (pageRevision, Id(17))];
+            if (fault == "header-only")
+            {
+                cells = [cells[0]];
+                revisions = [revisions[0]];
+            }
             if (fault == "contexts")
             {
                 cells.Add((alternate, Id(7), Id(13)));
@@ -184,12 +216,20 @@ public sealed class OneNoteOnlineStoreTests
             var dataRoots = new List<(uint Role, ExGuid Object)> { (1, Content) };
             if (!toc && fault != "section-metadata") dataRoots.Add((2, Metadata));
             Elements.Add(Revision(Id(14), HeaderRevision, ExGuid.Null, headerGroup, [(fault == "header-root" ? 2u : 1u, HeaderObject)]));
+            if (fault == "header-only")
+            {
+                Elements.Add(Group(headerGroup, Jcid(HeaderObject, 0), new Item(HeaderObject, 1, Props([], [], [],
+                    (0x1C001D94, Sized(FileIdentity.ToByteArray())),
+                    (0x1C001D95, Sized(FileAncestor.ToByteArray())),
+                    (0x14001D93, U32(0xCEBE8422))))));
+                return;
+            }
             Elements.Add(Revision(Id(15), dataRevision, baseRevision, Id(20), [(1, Content)]));
             Elements.Add(Revision(Id(16), baseRevision, ExGuid.Null, Id(21),
                 fault == "encryption" ? [(3, Child)] : dataRoots));
             Elements.Add(Revision(Id(17), pageRevision, ExGuid.Null, Id(22), [(1, Content), (2, Metadata)]));
 
-            uint version = fault == "header-version" ? 1u : toc ? 0x1Bu : 0x2Au;
+            uint version = fault == "header-version" ? 1u : toc && fault == "header-group" ? 0x27u : toc ? 0x1Bu : 0x2Au;
             Elements.Add(Group(headerGroup, new Item(HeaderObject, 1, Props([], [], [],
                 (fault == "header-property" ? 0x1C001D90u : 0x1C001D94u, Sized(FileIdentity.ToByteArray())),
                 (0x1C001D95, Sized((toc ? Guid.Empty : FileAncestor).ToByteArray())),

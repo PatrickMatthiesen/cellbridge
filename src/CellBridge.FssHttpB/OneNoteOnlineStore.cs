@@ -9,7 +9,13 @@ public enum OneNoteOnlineKind
     TableOfContents,
 }
 
-public sealed record OneNoteOnlineHeader(Guid FileId, Guid AncestorFileId, uint LastWriterVersion, uint NameCrc);
+public enum OneNoteOnlineReadProfile
+{
+    Standard,
+    OneDrive,
+}
+
+public sealed record OneNoteOnlineHeader(Guid FileId, Guid AncestorFileId, uint? LastWriterVersion, uint NameCrc);
 
 /// <summary>Reads the MS-ONESTORE 2.7 application schema over a complete generic cell graph.</summary>
 public sealed class OneNoteOnlineStore
@@ -63,24 +69,15 @@ public sealed class OneNoteOnlineStore
     /// <summary>Validates an unencrypted .one or .onetoc2 graph without publishing or rewriting its elements.</summary>
     /// <exception cref="InvalidDataException">Malformed OneNote graph or traversal budget exceeded.</exception>
     /// <exception cref="NotSupportedException">Unsupported schema, encryption, or object representation.</exception>
-    public static OneNoteOnlineStore Read(GenericPartitionGraphSnapshot graph)
+    public static OneNoteOnlineStore Read(GenericPartitionGraphSnapshot graph,
+        OneNoteOnlineReadProfile profile = OneNoteOnlineReadProfile.Standard)
     {
         ArgumentNullException.ThrowIfNull(graph);
-        if (!IsOneNoteSchema(graph.SchemaGuid))
-            throw new NotSupportedException($"Unsupported OneNote storage schema {graph.SchemaGuid:D}.");
-
-        var kind = graph.SchemaGuid == SectionSchema ? OneNoteOnlineKind.Section : OneNoteOnlineKind.TableOfContents;
-        var roots = graph.Roots;
-        var headerCell = roots.SingleOrDefault(root => root.Root.Equals(HeaderStorageRoot))?.Cell;
-        var dataCell = roots.SingleOrDefault(root => root.Root.Equals(DataStorageRoot))?.Cell;
-        if (roots.Count != 2 || !HeaderCell.Equals(headerCell) || dataCell is null ||
-            !DefaultContext.Equals(dataCell.LongId) || dataCell.ShortId.IsNull || HeaderCell.Equals(dataCell))
-            throw new InvalidDataException("Invalid OneNote storage root declarations.");
-
+        var (kind, dataCell) = ValidateManifest(graph);
         int remainingProperties = graph.Limits.MaxObjectVisits;
         try
         {
-            var header = ReadHeader(graph, kind, ref remainingProperties);
+            var header = ReadHeader(graph, kind, profile, ref remainingProperties);
             var (contentRoot, cells) = ValidateDataCells(graph, kind, dataCell, ref remainingProperties);
             return new(graph, kind, header, dataCell, contentRoot, cells);
         }
@@ -90,30 +87,72 @@ public sealed class OneNoteOnlineStore
         }
     }
 
-    private static OneNoteOnlineHeader ReadHeader(GenericPartitionGraphSnapshot graph, OneNoteOnlineKind kind,
-        ref int remainingProperties)
+    /// <summary>Reads discovery metadata from a QueryChanges response scoped to the header cell only.</summary>
+    public static OneNoteOnlineHeader ReadHeaderCell(IEnumerable<DataElement> elements, ExGuid storageIndex,
+        OneNoteOnlineReadProfile profile = OneNoteOnlineReadProfile.Standard, GenericGraphLimits? limits = null)
     {
+        ArgumentNullException.ThrowIfNull(elements);
+        ArgumentNullException.ThrowIfNull(storageIndex);
+        try
+        {
+            var graph = GenericPartitionGraphSnapshot.ReadSingleRoot(elements, storageIndex, HeaderCell, limits);
+            var (kind, _) = ValidateManifest(graph);
+            int budget = graph.Limits.MaxObjectVisits;
+            return ReadHeader(graph, kind, profile, ref budget);
+        }
+        catch (EndOfStreamException error)
+        {
+            throw new InvalidDataException("Truncated OneNote header cell.", error);
+        }
+    }
+
+    private static (OneNoteOnlineKind Kind, CellId Data) ValidateManifest(GenericPartitionGraphSnapshot graph)
+    {
+        if (!IsOneNoteSchema(graph.SchemaGuid))
+            throw new NotSupportedException($"Unsupported OneNote storage schema {graph.SchemaGuid:D}.");
+        var kind = graph.SchemaGuid == SectionSchema ? OneNoteOnlineKind.Section : OneNoteOnlineKind.TableOfContents;
+        var roots = graph.Roots;
+        var headerCell = roots.SingleOrDefault(root => root.Root.Equals(HeaderStorageRoot))?.Cell;
+        var dataCell = roots.SingleOrDefault(root => root.Root.Equals(DataStorageRoot))?.Cell;
+        if (roots.Count != 2 || !HeaderCell.Equals(headerCell) || dataCell is null ||
+            !DefaultContext.Equals(dataCell.LongId) || dataCell.ShortId.IsNull || HeaderCell.Equals(dataCell))
+            throw new InvalidDataException("Invalid OneNote storage root declarations.");
+        return (kind, dataCell);
+    }
+
+    private static OneNoteOnlineHeader ReadHeader(GenericPartitionGraphSnapshot graph, OneNoteOnlineKind kind,
+        OneNoteOnlineReadProfile profile, ref int remainingProperties)
+    {
+        if (!Enum.IsDefined(profile)) throw new ArgumentOutOfRangeException(nameof(profile));
         var revision = graph.ReadRevisionMetadata(graph.GetCurrentRevision(HeaderCell));
         if (revision.Roots.Count != 1 || revision.Roots[0].Root.Guid != RootRoleGuid ||
             revision.Roots[0].Root.Value != 1 || !revision.Roots[0].Object.Equals(HeaderObject))
             throw new InvalidDataException("Invalid OneNote header revision root.");
 
-        // The group ID is derived from the transmitted revision ID. The header-derived
-        // revision ID itself is only a SHOULD, and Appendix A <9> documents an exception.
-        var expectedGroup = new ExGuid(revision.Revision.Value ^ 0x80000000,
-            Xor(revision.Revision.Guid, HeaderGroupMask));
-        if (revision.ObjectGroups.Count != 1 || !revision.ObjectGroups[0].Equals(expectedGroup))
+        // OneDrive also assigns independent IDs. Follow the selected revision's only
+        // group and verify the actual header object, never guess an ID from the revision.
+        if (revision.ObjectGroups.Count != 1)
+            throw new InvalidDataException("The OneNote header revision requires one object group.");
+        if (profile == OneNoteOnlineReadProfile.Standard && !revision.ObjectGroups[0].Equals(
+            new ExGuid(revision.Revision.Value ^ 0x80000000, Xor(revision.Revision.Guid, HeaderGroupMask))))
             throw new InvalidDataException("Invalid OneNote header object group ID.");
-        var group = graph.ReadObjectGroup(expectedGroup);
-        if (group.Count != 1 || !group[0].ObjectGuid.Equals(HeaderObject) ||
-            group[0].Declaration.PartitionId != DataPartition || !InlineWithoutReferences(group[0]) ||
-            graph.ReadCurrentObjects(HeaderCell).Skip(1).Any())
+        var group = graph.ReadObjectGroup(revision.ObjectGroups[0]);
+        bool cloudSection = profile == OneNoteOnlineReadProfile.OneDrive && kind == OneNoteOnlineKind.Section;
+        bool hasMetadata = cloudSection && group.Count == 2 &&
+            group[0].ObjectGuid.Equals(HeaderObject) && group[0].Declaration.PartitionId == StaticMetadataPartition &&
+            InlineWithoutReferences(group[0]) && group[0].Content.Length == 4 &&
+            BinaryPrimitives.ReadUInt32LittleEndian(group[0].Content) == 0;
+        if ((!hasMetadata && group.Count != 1) || !group[^1].ObjectGuid.Equals(HeaderObject) ||
+            group[^1].Declaration.PartitionId != DataPartition || !InlineWithoutReferences(group[^1]) ||
+            graph.ReadCurrentObjects(HeaderCell).Skip(group.Count).Any())
             throw new InvalidDataException("Invalid OneNote header object partitions.");
 
         var properties = new Dictionary<uint, ReadOnlyMemory<byte>>();
-        OneNotePropertySet.Validate(group[0], HeaderCell, DefaultContext, ref remainingProperties, properties);
-        uint version = BinaryPrimitives.ReadUInt32LittleEndian(RequireProperty(properties, 0x14001D99, 4));
-        if (version != (kind == OneNoteOnlineKind.Section ? 0x2Au : 0x1Bu))
+        OneNotePropertySet.Validate(group[^1], HeaderCell, DefaultContext, ref remainingProperties, properties);
+        uint? version = hasMetadata && !properties.ContainsKey(0x14001D99) ? null :
+            BinaryPrimitives.ReadUInt32LittleEndian(RequireProperty(properties, 0x14001D99, 4));
+        if (version is not null && version != (kind == OneNoteOnlineKind.Section ? 0x2Au : 0x1Bu) &&
+            !(profile == OneNoteOnlineReadProfile.OneDrive && kind == OneNoteOnlineKind.TableOfContents && version == 0x27))
             throw new NotSupportedException($"Unsupported OneNote header version 0x{version:X} for {kind}.");
         return new(new Guid(RequireProperty(properties, 0x1C001D94, 16)),
             new Guid(RequireProperty(properties, 0x1C001D95, 16)), version,
