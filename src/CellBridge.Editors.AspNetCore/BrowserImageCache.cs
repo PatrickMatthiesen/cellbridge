@@ -7,8 +7,10 @@ namespace CellBridge.Editors.AspNetCore;
 internal sealed class BrowserImageCache(CancellationToken stopping, TimeProvider clock, long sizeLimit = 32 * 1024 * 1024)
     : IDisposable
 {
+    private const int MaxConcurrentLoads = 2;
     private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(2);
     private readonly CancellationTokenSource _shutdown = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+    private readonly SemaphoreSlim _loadSlots = new(MaxConcurrentLoads, MaxConcurrentLoads);
     private readonly object _gate = new();
     private readonly Dictionary<ImageKey, LinkedListNode<Entry>> _entries = [];
     private readonly LinkedList<Entry> _leastRecentlyUsed = [];
@@ -79,10 +81,20 @@ internal sealed class BrowserImageCache(CancellationToken stopping, TimeProvider
 
         async Task<Dictionary<string, BrowserImage>> LoadAsync(CancellationToken token)
         {
-            var images = UniqueImages(await read(token));
-            token.ThrowIfCancellationRequested();
-            StoreProjection(package, extension, images, digest);
-            return images;
+            // The cache byte limit only applies after reconstruction. The shared load owns
+            // the slot until parsing finishes, even if its last waiter cancels.
+            await _loadSlots.WaitAsync(token);
+            try
+            {
+                var images = UniqueImages(await read(token));
+                token.ThrowIfCancellationRequested();
+                StoreProjection(package, extension, images, digest);
+                return images;
+            }
+            finally
+            {
+                _loadSlots.Release();
+            }
         }
     }
 

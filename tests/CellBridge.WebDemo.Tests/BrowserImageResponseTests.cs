@@ -231,21 +231,12 @@ public sealed class BrowserImageResponseTests
 
         // Wait for the second request's own selection and final metadata snapshot
         // before changing the reader's grant, while the first package read is still blocked.
-        var selected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        metadata.AfterNextRead(() =>
-        {
-            metadata.AfterNextRead(() =>
-            {
-                selected.SetResult();
-                return Task.CompletedTask;
-            });
-            return Task.CompletedTask;
-        });
+        var selected = NextImageSelection(metadata);
         ownerRead ??= owner.GetByteArrayAsync(ownerPath);
         readerRead ??= reader.GetAsync(readerPath, cancellation.Token);
         try
         {
-            await selected.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await selected.WaitAsync(TimeSpan.FromSeconds(10));
             if (revoke) await SetReaderAccessAsync(service, id, actor, DocumentAccess.None);
             if (cancel)
             {
@@ -306,6 +297,64 @@ public sealed class BrowserImageResponseTests
         }
         Assert.Equal(image, await owner.GetByteArrayAsync(path));
         Assert.Equal(2, repository.Reads);
+    }
+
+    private static Task NextImageSelection(MetadataReadRepository metadata)
+    {
+        var selected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        metadata.AfterNextRead(() =>
+        {
+            metadata.AfterNextRead(() =>
+            {
+                selected.SetResult();
+                return Task.CompletedTask;
+            });
+            return Task.CompletedTask;
+        });
+        return selected.Task;
+    }
+
+    [Fact]
+    public async Task ColdImageReadsKeepTheirSlotUntilReconstructionFinishes()
+    {
+        var store = new InMemoryContentStore();
+        var repository = new ImageReadRepository(new InMemoryDocumentRepository(store)) { BlockedReads = 2 };
+        var metadata = new MetadataReadRepository(repository);
+        var service = new CellBridgeDocumentService(new(metadata, store));
+        await using var fixture = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        using var owner = await fixture.SignInAsync("owner");
+        var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        var bytes = WordPackage(false, 1024);
+        var image = LargePng((byte)'a', 1024);
+        var paths = new string[3];
+        for (var i = 0; i < paths.Length; i++)
+        {
+            var head = Assert.IsType<DocumentHead>(await service.CreateAsync($"/shared/{i}.docx", bytes, actor));
+            paths[i] = $"/api/word/{head.ResourceId:D}/images/{ImageDigest(image)}";
+        }
+
+        using var cancel = new CancellationTokenSource();
+        var first = owner.GetByteArrayAsync(paths[0], cancel.Token);
+        var second = owner.GetByteArrayAsync(paths[1]);
+        Task<byte[]> queued;
+        try
+        {
+            await repository.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var selected = NextImageSelection(metadata);
+            queued = owner.GetByteArrayAsync(paths[2]);
+            await selected.WaitAsync(TimeSpan.FromSeconds(10));
+            cancel.Cancel();
+            await repository.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(2, repository.Reads);
+        }
+        finally
+        {
+            repository.Resume.SetResult();
+        }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        Assert.Equal(image, await second);
+        Assert.Equal(image, await queued.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(3, repository.Reads);
     }
 
     [Fact]
@@ -445,15 +494,16 @@ public sealed class BrowserImageResponseTests
         public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Cancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool FailFirst { get; init; }
+        public int BlockedReads { get; init; } = 1;
         public int Reads;
 
         public override async ValueTask<PartitionRead?> ReadPartitionAsync(Guid id, PartitionReadRequest request,
             CancellationToken ct = default)
         {
             if (request is { PartitionKind: 0, IncludeBindings: true, StorageIndex: not null } &&
-                Interlocked.Increment(ref Reads) == 1)
+                Interlocked.Increment(ref Reads) <= BlockedReads)
             {
-                Started.SetResult();
+                if (Volatile.Read(ref Reads) == BlockedReads) Started.TrySetResult();
                 try
                 {
                     await Resume.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
@@ -461,6 +511,8 @@ public sealed class BrowserImageResponseTests
                 catch (OperationCanceledException)
                 {
                     Cancelled.TrySetResult();
+                    // A shared batch can still be draining when its first reader cancels.
+                    if (BlockedReads > 1) await Resume.Task.WaitAsync(TimeSpan.FromSeconds(15));
                     throw;
                 }
                 if (FailFirst) throw new StorageUnavailableException("Temporary failure");
