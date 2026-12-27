@@ -19,6 +19,7 @@ namespace CellBridge.WebDemo.Tests;
 
 internal sealed class BrowserEditorFixture(WebApplication app) : IAsyncDisposable
 {
+    public IServiceProvider Services => app.Services;
     public CellBridgeDocumentService Service => app.Services.GetRequiredService<CellBridgeDocumentService>();
 
     public InProcessCellBridgeTransport CreateTransport(CellBridgeActor actor) =>

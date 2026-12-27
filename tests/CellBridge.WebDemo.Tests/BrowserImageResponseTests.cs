@@ -12,6 +12,7 @@ using CellBridge.Storage.Tests;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 
 namespace CellBridge.WebDemo.Tests;
 
@@ -308,6 +309,113 @@ public sealed class BrowserImageResponseTests
     }
 
     [Fact]
+    public async Task HostsShareNeitherInFlightReadsNorCachedImagesEvenWithTheSameDocumentService()
+    {
+        var store = new InMemoryContentStore();
+        var repository = new ImageReadRepository(new InMemoryDocumentRepository(store));
+        var service = new CellBridgeDocumentService(new(repository, store));
+        await using var first = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        await using var second = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        using var owner = await first.SignInAsync("owner");
+        using var otherOwner = await second.SignInAsync("owner");
+        var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        var head = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/Two.docx", WordPackage(false, 1024), actor));
+        var a = LargePng((byte)'a', 1024);
+        var b = LargePng((byte)'b', 1024);
+        var path = $"/api/word/{head.ResourceId:D}/images/";
+        var pending = owner.GetByteArrayAsync(path + ImageDigest(a));
+        try
+        {
+            await repository.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(a, await otherOwner.GetByteArrayAsync(path + ImageDigest(a)).WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Equal(b, await otherOwner.GetByteArrayAsync(path + ImageDigest(b)));
+            Assert.Equal(2, repository.Reads);
+        }
+        finally
+        {
+            repository.Resume.TrySetResult();
+        }
+        Assert.Equal(a, await pending);
+
+        await using var third = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        using var thirdOwner = await third.SignInAsync("owner");
+        Assert.Equal(a, await thirdOwner.GetByteArrayAsync(path + ImageDigest(a)));
+        Assert.Equal(3, repository.Reads);
+    }
+
+    [Theory]
+    [InlineData(true, 8_000L)]
+    [InlineData(false, 6_000L)]
+    public async Task ImageEntriesRetainUsefulHitsUnderPressure(bool oversized, long sizeLimit)
+    {
+        var store = new InMemoryContentStore();
+        var repository = new ImageReadRepository(new InMemoryDocumentRepository(store));
+        repository.Resume.SetResult();
+        var service = new CellBridgeDocumentService(new(repository, store));
+        await using var fixture = await BrowserEditorFixture.StartAsync(services =>
+        {
+            services.AddSingleton(service);
+            services.AddSingleton(provider => new BrowserImageCache(
+                provider.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping, TimeProvider.System, sizeLimit));
+        });
+        using var owner = await fixture.SignInAsync("owner");
+        var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        var bytes = WordPackage(false, 1024, extraPictures: oversized ? 4 : 0);
+        var first = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/First.docx", bytes, actor));
+        var path = $"/api/word/{first.ResourceId:D}";
+        using var view = await owner.GetAsync(path);
+        view.EnsureSuccessStatusCode();
+
+        var a = LargePng((byte)'a', 1024);
+        var b = LargePng((byte)'b', 1024);
+        var aPath = path + "/images/" + ImageDigest(a);
+        var bPath = path + "/images/" + ImageDigest(b);
+        if (oversized)
+        {
+            Assert.Equal(a, await owner.GetByteArrayAsync(aPath));
+            Assert.Equal(1, repository.Reads);
+            var e = LargePng((byte)'e', 1024);
+            var f = LargePng((byte)'f', 1024);
+            Assert.Equal(e, await owner.GetByteArrayAsync(path + "/images/" + ImageDigest(e)));
+            Assert.Equal(f, await owner.GetByteArrayAsync(path + "/images/" + ImageDigest(f)));
+            using var unknown = await owner.GetAsync(path + "/images/" + new string('0', 64));
+            Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+            Assert.Equal(2, repository.Reads);
+        }
+        else
+        {
+            var second = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/Second.docx", bytes, actor));
+            using var secondView = await owner.GetAsync($"/api/word/{second.ResourceId:D}");
+            secondView.EnsureSuccessStatusCode();
+            Assert.Equal(b, await owner.GetByteArrayAsync(bPath));
+            Assert.Equal(2, repository.Reads);
+            Assert.Equal(a, await owner.GetByteArrayAsync(aPath));
+            Assert.Equal(b, await owner.GetByteArrayAsync(bPath));
+            Assert.Equal(3, repository.Reads);
+        }
+    }
+
+    [Fact]
+    public async Task HostStoppingCancelsItsPendingProjection()
+    {
+        var store = new InMemoryContentStore();
+        var repository = new ImageReadRepository(new InMemoryDocumentRepository(store));
+        var service = new CellBridgeDocumentService(new(repository, store));
+        await using var fixture = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        using var owner = await fixture.SignInAsync("owner");
+        var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        var head = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/Stop.docx", WordPackage(false, 1024), actor));
+        var digest = ImageDigest(LargePng((byte)'a', 1024));
+        var pending = owner.GetAsync($"/api/word/{head.ResourceId:D}/images/{digest}");
+        await repository.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        fixture.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+        await repository.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        using var response = await pending.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(response.Headers.ETag);
+    }
+
+    [Fact]
     public async Task DeletingDuringAColdHistoricalReadPreventsConditionalDelivery()
     {
         var store = new InMemoryContentStore();
@@ -455,9 +563,11 @@ public sealed class BrowserImageResponseTests
         return stream.ToArray();
     }
 
-    private static byte[] WordPackage(bool nested, int? imageSize = null)
+    private static byte[] WordPackage(bool nested, int? imageSize = null, int extraPictures = 0)
     {
         using var stream = new MemoryStream();
+        var extra = Enumerable.Range(0, extraPictures)
+            .Select(i => (Id: i + 3, Relationship: $"rIdExtra{i}", Fill: (byte)('c' + i))).ToArray();
         using (var document = WordprocessingDocument.Create(stream, WordprocessingDocumentType.Document))
         {
             var main = document.AddMainDocumentPart();
@@ -481,6 +591,7 @@ public sealed class BrowserImageResponseTests
                     <w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>
                       {{picture}}
                     </w:tc></w:tr></w:tbl>
+                    {{string.Concat(extra.Select(item => Picture(item.Id, item.Relationship)))}}
                   </w:body>
                 </w:document>
                 """));
@@ -489,6 +600,11 @@ public sealed class BrowserImageResponseTests
             using var second = new MemoryStream(LargePng((byte)'b', imageSize));
             main.AddImagePart(ImagePartType.Png, "rIdFirst").FeedData(first);
             main.AddImagePart(ImagePartType.Png, "rIdSecond").FeedData(second);
+            foreach (var item in extra)
+            {
+                using var image = new MemoryStream(LargePng(item.Fill, imageSize));
+                main.AddImagePart(ImagePartType.Png, item.Relationship).FeedData(image);
+            }
         }
         return stream.ToArray();
     }

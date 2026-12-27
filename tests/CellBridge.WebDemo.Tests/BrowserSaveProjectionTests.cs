@@ -76,8 +76,9 @@ public sealed class BrowserSaveProjectionTests
         var head = Assert.IsType<DocumentHead>(await fixture.Service.CreateAsync("/shared/Grid.xlsx", original, Actor));
         using var source = new MemoryStream(original);
         using var scope = new BrowserMergeScope(head.Package, ".xlsx");
+        using var cache = new BrowserFormula.CalculationCache();
         var (candidate, read) = BrowserWorkbook.PrepareCellSave(source,
-            [new("Sheet1", "A1", value, Formula: value.Length > 0)], scope);
+            [new("Sheet1", "A1", value, Formula: value.Length > 0)], scope, cache);
         using var output = candidate;
         if (value.Length == 0)
         {

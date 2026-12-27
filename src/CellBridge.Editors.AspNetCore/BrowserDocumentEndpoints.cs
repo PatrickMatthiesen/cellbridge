@@ -29,8 +29,10 @@ internal static partial class BrowserDocumentEndpoints
     {
         var routes = app.MapGroup("").RequireAuthorization();
         var mount = Guid.NewGuid();
+        var imageCache = word || slides ? app.ServiceProvider.GetRequiredService<BrowserImageCache>() : null;
         if (workbook)
         {
+            var calculations = app.ServiceProvider.GetRequiredService<BrowserFormula.CalculationCache>();
             const string workbookPath = "/api/workbooks/{id:guid}";
             const string mediaType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
             var previewFormat = new DocumentFormat("workbook", ".xlsx", "Excel", 256 * 1024, "256 KiB",
@@ -41,13 +43,14 @@ internal static partial class BrowserDocumentEndpoints
             };
             MapWorkbookOperations(routes, workbookPath + "/operations", format);
             MapDownload(routes, workbookPath, format, mediaType);
-            MapVersions<BrowserSheet[]>(routes, workbookPath, format, mediaType, BrowserWorkbook.Read, WorkbookResponse);
+            MapVersions<BrowserSheet[]>(routes, workbookPath, format, mediaType,
+                (input, scope) => BrowserWorkbook.Read(input, scope, calculations), WorkbookResponse);
             routes.MapPost(workbookPath + "/preview", (Guid id, HttpContext context, CellBridgeDocumentService documents,
                 IAntiforgery antiforgery) => RunAsync(context, id, previewFormat,
                     actor => WithCurrentDocumentAsync<WorkbookSaveRequest>(context, id, actor, documents, antiforgery,
-                        previewFormat, ValidWorkbookPreview, PreviewWorkbook)));
+                        previewFormat, ValidWorkbookPreview, (opened, request) => PreviewWorkbook(opened, request, calculations))));
             MapPresence(routes, workbookPath, format, mount);
-            MapWorkbook(routes, workbookPath, format, mount);
+            MapWorkbook(routes, workbookPath, format, mount, calculations);
         }
 
         if (word)
@@ -58,15 +61,18 @@ internal static partial class BrowserDocumentEndpoints
                 "Send a document version with paragraphs, one review action, one object edit, one page setup, or one restore proof.");
             MapPresence(routes, wordPath, format, mount);
             MapDownload(routes, wordPath, format, mediaType);
-            MapImages(routes, wordPath, format, input => WordImages(BrowserWord.ReadView(input).Layout));
-            MapVersions<BrowserWordView>(routes, wordPath, format, mediaType, BrowserWord.ReadView, WordResponse);
+            MapImages(routes, wordPath, format, imageCache!, input => WordImages(BrowserWord.ReadView(input).Layout));
+            MapVersions<BrowserWordView>(routes, wordPath, format, mediaType, BrowserWord.ReadView, Respond);
             MapDocument<WordSaveRequest, BrowserWordView>(routes, wordPath, format, mount,
                 BrowserWord.ReadView, ValidWordSave, (stream, edit, actor, _) => ApplyWord(stream, edit, actor),
-                WordResponse);
+                Respond);
             MapDocument<WordRevisionRequest, BrowserWordView>(routes, wordPath + "/revisions",
                 format with { InvalidEditMessage = "Send a document version, source, revision ID and decision to accept or reject." },
                 null, BrowserWord.ReadView, ValidWordRevision, (stream, edit, actor, _) => ApplyWordRevision(stream, edit, actor),
                 (view, document, _, _) => WordRevisions(view, document));
+
+            IResult Respond(DocumentView view, BrowserWordView content, string? digest, HistoryResponse history) =>
+                WordResponse(view, content, digest, history, imageCache!);
         }
 
         if (slides)
@@ -77,14 +83,17 @@ internal static partial class BrowserDocumentEndpoints
                 "Send a presentation version and either 1 to 1000 valid paragraph changes, one presentation edit, or one restore proof.");
             MapSlideOperations(routes, slidesPath + "/operations", format);
             MapDownload(routes, slidesPath, format, mediaType);
-            MapImages(routes, slidesPath, format, input => SlideImages(BrowserSlides.Read(input)));
-            MapVersions<BrowserDeck>(routes, slidesPath, format, mediaType, BrowserSlides.Read, SlidesResponse);
+            MapImages(routes, slidesPath, format, imageCache!, input => SlideImages(BrowserSlides.Read(input)));
+            MapVersions<BrowserDeck>(routes, slidesPath, format, mediaType, BrowserSlides.Read, Respond);
             MapPresence(routes, slidesPath, format, mount);
             MapDocument<SlidesSaveRequest, BrowserDeck>(routes, slidesPath, format, mount,
                 BrowserSlides.Read, ValidSlidesSave, (stream, edit, _, _) => (edit.Edit is { } authoring
                     ? BrowserSlides.AuthorForSave(stream, authoring)
                     : BrowserSlides.ApplyForSave(stream, edit.Changes!), null),
-                SlidesResponse);
+                Respond);
+
+            IResult Respond(DocumentView view, BrowserDeck content, string? digest, HistoryResponse history) =>
+                SlidesResponse(view, content, digest, history, imageCache!);
         }
     }
 
@@ -276,10 +285,11 @@ internal static partial class BrowserDocumentEndpoints
         BrowserCoauthor.CommitAsync(context, actor, expected, BrowserPackageInput.GetCommitBytes(updated),
             context.RequestAborted);
 
-    private static Task<IResult> PreviewWorkbook(DocumentDownload opened, WorkbookSaveRequest request)
+    private static Task<IResult> PreviewWorkbook(DocumentDownload opened, WorkbookSaveRequest request,
+        BrowserFormula.CalculationCache calculations)
     {
         var sheets = BrowserWorkbook.Preview(opened.Content, request.Changes!, calculatedOnly: true,
-            isolateInvalidFormulas: request.IsolateInvalidFormulas);
+            isolateInvalidFormulas: request.IsolateInvalidFormulas, cache: calculations);
         return Task.FromResult(Results.Json(new
         {
             request.Version,

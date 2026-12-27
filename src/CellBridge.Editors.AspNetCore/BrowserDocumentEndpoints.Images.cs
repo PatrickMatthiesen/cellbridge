@@ -6,7 +6,6 @@ using CellBridge.AspNetCore;
 using CellBridge.Client;
 using CellBridge.Client.Word;
 using CellBridge.Storage.Abstractions;
-using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Net.Http.Headers;
 
 namespace CellBridge.Editors.AspNetCore;
@@ -15,22 +14,19 @@ internal static partial class BrowserDocumentEndpoints
 {
     private const string ImageDigestHeader = "X-CellBridge-Image-Digest";
 
-    private static readonly MemoryCache ImageCache = new(new MemoryCacheOptions { SizeLimit = 32 * 1024 * 1024 });
-    private static readonly Dictionary<(CellBridgeDocumentService, DocumentPackage, string), ImageLoad> ImageLoads = [];
-
-    private static void MapImages(RouteGroupBuilder routes, string pattern, DocumentFormat format,
+    private static void MapImages(RouteGroupBuilder routes, string pattern, DocumentFormat format, BrowserImageCache cache,
         Func<Stream, IEnumerable<BrowserImage>> read)
     {
         routes.MapGet(pattern + "/images/{digest}", (Guid id, string digest, HttpContext context,
             CellBridgeDocumentService documents) => RunAsync(context, id, format,
-                actor => ReadImageAsync(context, id, null, digest, actor, documents, format, read)));
+                actor => ReadImageAsync(context, id, null, digest, actor, documents, format, cache, read)));
         routes.MapGet(pattern + "/versions/{revision}/images/{digest}", (Guid id, string revision, string digest,
             HttpContext context, CellBridgeDocumentService documents) => RunAsync(context, id, format,
-                actor => ReadImageAsync(context, id, revision, digest, actor, documents, format, read)));
+                actor => ReadImageAsync(context, id, revision, digest, actor, documents, format, cache, read)));
     }
 
     private static async Task<IResult> ReadImageAsync(HttpContext context, Guid id, string? revision, string digest,
-        CellBridgeActor actor, CellBridgeDocumentService documents, DocumentFormat format,
+        CellBridgeActor actor, CellBridgeDocumentService documents, DocumentFormat format, BrowserImageCache cache,
         Func<Stream, IEnumerable<BrowserImage>> read)
     {
         if (digest.Length != 64 || !digest.All(char.IsAsciiHexDigitUpper)) throw new KeyNotFoundException();
@@ -45,92 +41,31 @@ internal static partial class BrowserDocumentEndpoints
         }
 
         // Even a cache hit or 304 must authorize the selected revision and recheck its lifecycle.
-        Dictionary<string, BrowserImage>? images = null;
         DocumentHead current = null!;
         DocumentPackage selectedPackage = null!;
-        IResult? error = null;
         await documents.OpenDocumentIfAsync(new DocumentIdentity.Resource(id), number, actor,
             (head, package, _) =>
             {
                 current = head;
                 selectedPackage = package;
-                error = CheckFormat(head, format) ?? CheckPackageSize(package.Length, format);
-                if (error is null) ImageCache.TryGetValue((package, format.Extension), out images);
                 return false;
             }, ct);
-        if (error is not null) return error;
-        var missed = images is null;
-        images ??= await LoadImagesAsync(documents, current, selectedPackage, format.Extension, read, ct);
-        // A hit already passed the final stored grant check. After a wait, constrain
-        // each fresh access decision to the lifecycle selected by this request.
-        if (missed || !documents.UsesStoredGrants)
-            await RequireAccessAsync(documents, ScopeVersionActor(actor, current, DocumentAccess.Read),
-                current, DocumentAccess.Read, ct);
-        if (!images.TryGetValue(digest, out var image)) throw new KeyNotFoundException();
-        return new ImageResult(image);
-    }
+        if ((CheckFormat(current, format) ?? CheckPackageSize(selectedPackage.Length, format)) is { } error)
+            return error;
 
-    private sealed class ImageLoad
-    {
-        public readonly CancellationTokenSource Cancellation = new();
-        public readonly Lazy<Task<Dictionary<string, BrowserImage>>> Images;
-        public int Waiters;
+        var scoped = ScopeVersionActor(actor, current, DocumentAccess.Read);
+        if (!documents.UsesStoredGrants)
+            await RequireAccessAsync(documents, scoped, current, DocumentAccess.Read, ct);
+        var (image, loaded) = await cache.GetAsync(documents, selectedPackage, format.Extension, digest, ReadAsync, ct);
+        if (loaded)
+            await RequireAccessAsync(documents, scoped, current, DocumentAccess.Read, ct);
+        return new ImageResult(image ?? throw new KeyNotFoundException());
 
-        public ImageLoad(Func<CancellationToken, Task<Dictionary<string, BrowserImage>>> read) =>
-            Images = new(() => read(Cancellation.Token));
-    }
-
-    private static async Task<Dictionary<string, BrowserImage>> LoadImagesAsync(CellBridgeDocumentService documents,
-        DocumentHead head, DocumentPackage package, string extension, Func<Stream, IEnumerable<BrowserImage>> read,
-        CancellationToken ct)
-    {
-        ct.ThrowIfCancellationRequested();
-        var key = (documents, package, extension);
-        ImageLoad load;
-        lock (ImageLoads)
+        async Task<IEnumerable<BrowserImage>> ReadAsync(CancellationToken cancellationToken)
         {
-            if (!ImageLoads.TryGetValue(key, out load!))
-            {
-                if (ImageCache.TryGetValue((package, extension), out Dictionary<string, BrowserImage>? cached))
-                    return cached!;
-                load = new ImageLoad(ReadAsync);
-                ImageLoads.Add(key, load);
-            }
-            load.Waiters++;
-        }
-
-        // Start outside the lock. Only the immutable package read and projection
-        // are shared, never an actor, HttpContext or request cancellation token.
-        var task = load.Images.Value;
-        try
-        {
-            return await task.WaitAsync(ct);
-        }
-        finally
-        {
-            bool last;
-            lock (ImageLoads)
-            {
-                last = --load.Waiters == 0;
-                if ((last || task.IsCompleted) && ImageLoads.GetValueOrDefault(key) == load)
-                    ImageLoads.Remove(key);
-            }
-            if (last)
-            {
-                if (!task.IsCompleted)
-                {
-                    load.Cancellation.Cancel();
-                    await ((Task)task).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                }
-                load.Cancellation.Dispose();
-            }
-        }
-
-        async Task<Dictionary<string, BrowserImage>> ReadAsync(CancellationToken cancellationToken)
-        {
-            await using var content = await documents.Provider.OpenSelectedPackageAsync(head, package, cancellationToken);
+            await using var content = await documents.Provider.OpenSelectedPackageAsync(current, selectedPackage, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            return CacheImages(package, extension, read(content));
+            return read(content).ToArray();
         }
     }
 
@@ -147,30 +82,15 @@ internal static partial class BrowserDocumentEndpoints
         }
     }
 
-    private static Dictionary<string, BrowserImage> CacheImages(DocumentPackage package, string extension,
-        IEnumerable<BrowserImage> images)
-    {
-        var unique = new Dictionary<string, BrowserImage>(StringComparer.Ordinal);
-        long size = 512;
-        foreach (var image in images)
-            if (unique.TryAdd(image.Digest, image)) size += image.Bytes.Length + 512;
-        if (unique.Count != 0)
-            ImageCache.Set((package, extension), unique, new MemoryCacheEntryOptions
-            {
-                Size = size,
-                AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(2)
-            });
-        return unique;
-    }
-
     private static string? ReadImageDigestHeader(HttpRequest request) =>
         request.Headers.TryGetValue(ImageDigestHeader, out var values) &&
         values.Count == 1 && values[0] is { Length: 64 } digest ? digest : null;
 
-    private static IResult WordResponse(DocumentView view, BrowserWordView document, string? clientDigest, HistoryResponse history)
+    private static IResult WordResponse(DocumentView view, BrowserWordView document, string? clientDigest,
+        HistoryResponse history, BrowserImageCache cache)
     {
         var images = WordImages(document.Layout).ToArray();
-        CacheImages(view.Package, ".docx", images);
+        cache.Store(view.Package, ".docx", images);
         var imageDigest = ImageDigest(view.ApiPath, images);
         var imagesReused = imageDigest is not null && imageDigest == clientDigest;
         var canReview = view.CanWrite && !document.ReadOnly;
@@ -183,10 +103,11 @@ internal static partial class BrowserDocumentEndpoints
             document.TrackChanges, view.CsrfToken, imageDigest, imagesReused, history.Token, history.Reset), JsonSerializerOptions.Web);
     }
 
-    private static IResult SlidesResponse(DocumentView view, BrowserDeck deck, string? clientDigest, HistoryResponse history)
+    private static IResult SlidesResponse(DocumentView view, BrowserDeck deck, string? clientDigest,
+        HistoryResponse history, BrowserImageCache cache)
     {
         var images = SlideImages(deck);
-        CacheImages(view.Package, ".pptx", images);
+        cache.Store(view.Package, ".pptx", images);
         var imageDigest = ImageDigest(view.ApiPath, images);
         var imagesReused = imageDigest is not null && imageDigest == clientDigest;
         return Results.Json(new SlidesDocumentResponse(view.Name, view.Version, view.MergeScope, view.PresenceScope,

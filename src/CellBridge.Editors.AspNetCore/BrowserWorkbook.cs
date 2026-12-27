@@ -56,32 +56,33 @@ internal static partial class BrowserWorkbook
     private static readonly string[] RawTypes =
         Array.ConvertAll(Enum.GetNames<ExcelCellType>(), JsonNamingPolicy.CamelCase.ConvertName);
 
-    public static BrowserSheet[] Read(Stream input, BrowserMergeScope? scope = null) =>
-        WithWorkbook(input, (workbook, packageKey, reuse) => Read(workbook, packageKey, reuse, scope),
-            projectSavedPackage: true);
+    public static BrowserSheet[] Read(Stream input, BrowserMergeScope? scope = null, BrowserFormula.CalculationCache? cache = null) =>
+        WithWorkbook(input, (workbook, packageKey, reuse) => Read(workbook, packageKey, reuse, scope, cache),
+            projectSavedPackage: true, trackCalculation: cache is not null);
 
-    private static BrowserSheet[] Read(ExcelPackage workbook, string packageKey, bool reuse, BrowserMergeScope? scope)
+    private static BrowserSheet[] Read(ExcelPackage workbook, string packageKey, bool reuse, BrowserMergeScope? scope,
+        BrowserFormula.CalculationCache? cache)
     {
         var calculator = new BrowserFormula.WorkbookCalculator(workbook, new());
-        StartCalculation(calculator, packageKey, edits: null, reuse);
+        StartCalculation(cache, calculator, packageKey, edits: null, reuse);
         var result = Project(workbook, calculator, scope);
-        BrowserFormula.CalculationCache.Store(packageKey, calculator.Snapshot());
+        cache?.Store(packageKey, calculator.Snapshot());
         return result;
     }
 
     internal static BrowserSheet[] Preview(Stream input, BrowserChange[] changes, bool calculatedOnly = false,
-        bool isolateInvalidFormulas = false) =>
+        bool isolateInvalidFormulas = false, BrowserFormula.CalculationCache? cache = null) =>
         WithWorkbook(input, (workbook, packageKey, reuse) =>
         {
             var calculator = new BrowserFormula.WorkbookCalculator(workbook, new());
             List<BrowserFormula.FormulaCell> edits = [];
             ApplyChanges(workbook, calculator, changes, persist: false, out var valuesChanged, edits, isolateInvalidFormulas);
-            var key = StartCalculation(calculator, packageKey, edits, reuse);
+            var key = StartCalculation(cache, calculator, packageKey, edits, reuse);
             var result = Project(workbook, calculator, scope: null, preview: true, valuesChanged: valuesChanged,
                 calculatedOnly: calculatedOnly);
-            BrowserFormula.CalculationCache.Store(key, calculator.Snapshot());
+            cache?.Store(key, calculator.Snapshot());
             return result;
-        });
+        }, trackCalculation: cache is not null);
 
     private static BrowserSheet[] Project(ExcelPackage workbook,
         BrowserFormula.WorkbookCalculator calculator, BrowserMergeScope? scope, bool preview = false,
@@ -331,11 +332,11 @@ internal static partial class BrowserWorkbook
         var type => RawTypes[(int)type]
     };
 
-    public static MemoryStream Apply(Stream input, BrowserChange[] changes) =>
-        PrepareCellSave(input, changes, scope: null).Package;
+    public static MemoryStream Apply(Stream input, BrowserChange[] changes, BrowserFormula.CalculationCache? cache = null) =>
+        PrepareCellSave(input, changes, scope: null, cache).Package;
 
     internal static (MemoryStream Package, Func<BrowserMergeScope?, BrowserSheet[]>? Read) PrepareCellSave(
-        Stream input, BrowserChange[] changes, BrowserMergeScope? scope) =>
+        Stream input, BrowserChange[] changes, BrowserMergeScope? scope, BrowserFormula.CalculationCache? cache = null) =>
         WithWorkbook<(MemoryStream, Func<BrowserMergeScope?, BrowserSheet[]>?)>(input, (workbook, packageKey, reuse) =>
         {
             var calculator = new BrowserFormula.WorkbookCalculator(workbook, new());
@@ -346,21 +347,22 @@ internal static partial class BrowserWorkbook
                 // worksheets are still open. Style edits may have touched the in-memory style table.
                 if (scope is not null && changes.All(static change => change.Format is null))
                 {
-                    var sheets = Read(workbook, packageKey, reuse, scope);
+                    var sheets = Read(workbook, packageKey, reuse, scope, cache);
                     return (workbook.UnchangedForEditor(), _ => sheets);
                 }
                 return (workbook.UnchangedForEditor(), null);
             }
 
-            StartCalculation(calculator, packageKey, edits, reuse, previewMatches: changes.All(static change => change.Format is null));
+            StartCalculation(cache, calculator, packageKey, edits, reuse,
+                previewMatches: changes.All(static change => change.Format is null));
             if (valuesChanged)
                 BrowserWorkbookCharts.RefreshCaches(workbook, calculator);
-            var output = SaveCalculation(workbook, calculator, out var key);
+            var output = SaveCalculation(cache, workbook, calculator, out var key);
             // The owned output is read-only. Reuse its calculation key, but always parse and validate
             // the serialized workbook before publishing edits.
             return (output, key is null ? null : merge => WithWorkbook(output,
-                (saved, _, useCache) => Read(saved, key, useCache, merge), projectSavedPackage: true, knownKey: key));
-        });
+                (saved, _, useCache) => Read(saved, key, useCache, merge, cache), projectSavedPackage: true, knownKey: key));
+        }, trackCalculation: cache is not null);
 
     private static bool ApplyChanges(ExcelPackage workbook, BrowserFormula.WorkbookCalculator calculator,
         BrowserChange[] changes, bool persist, out bool valuesChanged, List<BrowserFormula.FormulaCell> effectiveEdits,

@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 
 namespace CellBridge.Editors.AspNetCore;
 
@@ -32,6 +33,10 @@ public static class CellBridgeEditorExtensions
     public static IServiceCollection AddCellBridgeEditors(this IServiceCollection services)
     {
         services.TryAddSingleton(services => new BrowserPresenceRegistry(services.GetService<TimeProvider>() ?? TimeProvider.System));
+        services.TryAddSingleton(services => new BrowserImageCache(
+            services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping,
+            services.GetService<TimeProvider>() ?? TimeProvider.System));
+        services.TryAddSingleton(_ => new BrowserFormula.CalculationCache());
         return services.AddAntiforgery();
     }
 

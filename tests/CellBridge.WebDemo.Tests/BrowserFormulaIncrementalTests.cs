@@ -1,11 +1,17 @@
+using System.Security.Cryptography;
+using CellBridge.AspNetCore;
+using CellBridge.Storage.Abstractions;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Spreadsheet;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace CellBridge.WebDemo.Tests;
 
-public sealed class BrowserFormulaIncrementalTests
+public sealed class BrowserFormulaIncrementalTests : IDisposable
 {
+    private readonly BrowserFormula.CalculationCache _cache = new();
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -13,7 +19,7 @@ public sealed class BrowserFormulaIncrementalTests
     {
         using var workbook = CreateWorkbook();
         using var evaluations = new Evaluations();
-        Assert.Equal(7, Results(BrowserWorkbook.Read(workbook)).Length);
+        Assert.Equal(7, Results(BrowserWorkbook.Read(workbook, cache: _cache)).Length);
         Assert.Equal(7, evaluations.Take().Length);
         Read(workbook);
         Assert.Empty(evaluations.Take());
@@ -33,13 +39,13 @@ public sealed class BrowserFormulaIncrementalTests
 
         workbook.Position = 0;
         using var saved = saveDimensions
-            ? BrowserWorkbook.Apply(workbook, changes, [new("Results", true, 1, 22)])
-            : BrowserWorkbook.Apply(workbook, changes);
+            ? BrowserWorkbook.Apply(workbook, changes, [new("Results", true, 1, 22)], _cache)
+            : BrowserWorkbook.Apply(workbook, changes, _cache);
         Assert.Equal(preview, Read(saved));
         Assert.Empty(evaluations.Take());
 
-        using var cold = CreateWorkbook();
-        Assert.Equal(preview, Preview(cold, changes));
+        workbook.Position = 0;
+        Assert.Equal(preview, Results(BrowserWorkbook.Preview(workbook, changes, calculatedOnly: true)));
         Assert.Equal(7, evaluations.Take().Length);
     }
 
@@ -59,7 +65,7 @@ public sealed class BrowserFormulaIncrementalTests
         Assert.Contains(("Results", "D1", "13", "number"), changed);
 
         workbook.Position = 0;
-        using var saved = BrowserWorkbook.Apply(workbook, changeBranch);
+        using var saved = BrowserWorkbook.Apply(workbook, changeBranch, _cache);
         var unchangedBranches = Preview(saved, [new("Inputs", "A1", "4")]);
         Assert.Equal(["2:C1"], evaluations.Take());
         Assert.Contains(("Results", "C1", "24", "number"), unchangedBranches);
@@ -69,7 +75,7 @@ public sealed class BrowserFormulaIncrementalTests
         Assert.Contains(("Results", "B1", "22", "number"), Preview(saved, changeFormula));
         Assert.Equal(["2:A1", "2:B1"], evaluations.Take());
         saved.Position = 0;
-        using var replaced = BrowserWorkbook.Apply(saved, changeFormula);
+        using var replaced = BrowserWorkbook.Apply(saved, changeFormula, _cache);
         var newDependency = Preview(replaced, [new("Inputs", "D1", "8")]);
         Assert.Equal(["2:A1", "2:B1", "2:E1", "2:F1"], evaluations.Take());
         Assert.Contains(("Results", "B1", "16", "number"), newDependency);
@@ -94,7 +100,7 @@ public sealed class BrowserFormulaIncrementalTests
 
         workbook.Position = 0;
         var invalid = BrowserWorkbook.Preview(workbook, [new("Results", "A1", "=SUM(", Formula: true)],
-            calculatedOnly: true, isolateInvalidFormulas: true);
+            calculatedOnly: true, isolateInvalidFormulas: true, cache: _cache);
         Assert.Equal(["A1"], invalid.Single(sheet => sheet.Name == "Results").InvalidFormulas ?? []);
         Assert.Contains(("Results", "B1", "#VALUE!", "error"), Results(invalid));
         evaluations.Take();
@@ -134,21 +140,54 @@ public sealed class BrowserFormulaIncrementalTests
         var formula = "=" + string.Concat(Enumerable.Repeat("ABS(", 30)) + "A2" + new string(')', 30);
         BrowserChange[] changes = [new("Results", "A1", formula, Formula: true)];
         var warm = Preview(workbook, changes);
-        using var cold = CreateWorkbook(chainLength: 35);
-        Assert.Equal(Preview(cold, changes), warm);
+        workbook.Position = 0;
+        Assert.Equal(Results(BrowserWorkbook.Preview(workbook, changes, calculatedOnly: true)), warm);
         Assert.DoesNotContain(warm, cell => cell.Address == "A1");
     }
 
-    private static (string Sheet, string Address, string Value, string? Type)[] Read(Stream workbook)
+    [Fact]
+    public async Task HostedProjectionPrimesOnlyItsOwnCacheAndDisposalClearsIt()
     {
+        var first = await BrowserEditorFixture.StartAsync();
+        await using var second = await BrowserEditorFixture.StartAsync();
+        var secondCache = second.Services.GetRequiredService<BrowserFormula.CalculationCache>();
+        using var workbook = CreateWorkbook();
+        var bytes = workbook.ToArray();
+        var key = Convert.ToHexString(SHA256.HashData(bytes));
+        BrowserFormula.CalculationCache firstCache;
+        await using (first)
+        {
+            firstCache = first.Services.GetRequiredService<BrowserFormula.CalculationCache>();
+            var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+            var head = Assert.IsType<DocumentHead>(await first.Service.CreateAsync("/shared/Formula.xlsx", bytes, actor));
+            using var client = await first.SignInAsync("owner");
+            using var response = await client.GetAsync($"/api/workbooks/{head.ResourceId:D}");
+            response.EnsureSuccessStatusCode();
+
+            Assert.Equal(7, firstCache.Find(key)?.Entries.Count);
+            Assert.Null(secondCache.Find(key));
+        }
+        Assert.Null(firstCache.Find(key));
+
+        using var evaluations = new Evaluations();
         workbook.Position = 0;
-        return Results(BrowserWorkbook.Read(workbook));
+        Assert.Equal(7, Results(BrowserWorkbook.Read(workbook, cache: secondCache)).Length);
+        Assert.Equal(7, evaluations.Take().Length);
+        Assert.Equal(7, secondCache.Find(key)?.Entries.Count);
     }
 
-    private static (string Sheet, string Address, string Value, string? Type)[] Preview(Stream workbook, BrowserChange[] edits)
+    public void Dispose() => _cache.Dispose();
+
+    private (string Sheet, string Address, string Value, string? Type)[] Read(Stream workbook)
     {
         workbook.Position = 0;
-        return Results(BrowserWorkbook.Preview(workbook, edits, calculatedOnly: true));
+        return Results(BrowserWorkbook.Read(workbook, cache: _cache));
+    }
+
+    private (string Sheet, string Address, string Value, string? Type)[] Preview(Stream workbook, BrowserChange[] edits)
+    {
+        workbook.Position = 0;
+        return Results(BrowserWorkbook.Preview(workbook, edits, calculatedOnly: true, cache: _cache));
     }
 
     private static (string Sheet, string Address, string Value, string? Type)[] Results(BrowserSheet[] sheets) =>
