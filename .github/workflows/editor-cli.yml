@@ -68,7 +68,9 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          # The smoke test builds its host with only loopback network access.
           dotnet restore tests/CellBridge.Cli.Tests/NativeOpsSmokeHost/NativeOpsSmokeHost.csproj
+          dotnet msbuild src/CellBridge.Editors.AspNetCore -target:RestoreEditorNpmPackages
           python tests/CellBridge.Cli.Tests/native_ops_smoke.py --dotnet "$(command -v dotnet)" "$RUNNER_TEMP"/cellbridge-cli-packages/CellBridge.Cli.*.nupkg
       - name: Check CLI and operator commands
         if: runner.os == 'Linux'
