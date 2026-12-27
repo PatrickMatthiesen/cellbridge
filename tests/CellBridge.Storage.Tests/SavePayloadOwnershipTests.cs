@@ -11,6 +11,65 @@ namespace CellBridge.Storage.Tests;
 
 public sealed class SavePayloadOwnershipTests
 {
+    [Fact]
+    public async Task CreationPublishesThePreparedHandlesAndDetachesTheSubmittedBytes()
+    {
+        var provider = StorageTestDocuments.Memory();
+        var expected = MinimalDocx.Create("creation");
+        var input = expected.ToArray();
+        var recording = new RecordingStore(provider.Content, () => Array.Clear(input));
+        var prepared = await IndexedDocumentPublicationBuilder.CreateAsync(Guid.NewGuid(), "/creation.docx", input,
+            DocumentSecurity.Create(TestActor.Value.Identity), recording, provider.Limits);
+
+        var added = prepared.Partitions.SelectMany(part => part.AddedElements).ToArray();
+        var batch = Assert.Single(recording.Batches);
+        Assert.Equal(added.Length, batch.Length);
+        foreach (var (descriptor, item) in added.Zip(batch))
+        {
+            Assert.Same(descriptor.Payload, item.Handle);
+            Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(item.Bytes)), item.Handle.Sha256);
+        }
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(expected)), prepared.Head.Package.ContentSha256);
+        var slice = Assert.Single(prepared.Partitions.SelectMany(part => part.Objects), obj => obj.ObjectReferences.IsEmpty);
+        Assert.Same(slice.InlineContentSha256, prepared.Head.Package.ContentSha256);
+        Assert.NotNull(prepared.ZipIndex);
+        Assert.True((await provider.Documents.CreateAsync(prepared)).Created);
+        Assert.Equal(expected, await StorageTestDocuments.PackageAsync(provider, prepared.Head.Package));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CreationChecksExternalBatchHandlesAndKeepsProviderKeys(bool badDigest)
+    {
+        var store = new ExternalBatchStore(badDigest);
+        var bytes = "opaque content"u8.ToArray();
+        ValueTask<PreparedDocumentCreate> Create() => IndexedDocumentPublicationBuilder.CreateAsync(Guid.NewGuid(),
+            "/external.docx", bytes, DocumentSecurity.Create(TestActor.Value.Identity), store, new());
+
+        if (badDigest)
+        {
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => Create().AsTask());
+            return;
+        }
+        var prepared = await Create();
+        Assert.All(prepared.Partitions.SelectMany(part => part.AddedElements), element =>
+            Assert.Equal("custom:" + element.Payload.Sha256, element.Payload.Key));
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(bytes)), prepared.Head.Package.ContentSha256);
+    }
+
+    [Fact]
+    public async Task CreationRejectsEqualLengthBytesThatDisagreeWithTheCapturedGraph()
+    {
+        var document = new StoredDocument("/captured.docx");
+        document.SetContent("captured"u8.ToArray());
+        var graph = document.FilePartition.FileGraph;
+        var provider = StorageTestDocuments.Memory();
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => IndexedDocumentPublicationBuilder.CreateFromGraphAsync(
+            Guid.NewGuid(), 1, document, "tampered"u8.ToArray(), graph, document.FilePartition.KnowledgeSequence,
+            DocumentSecurity.Create(TestActor.Value.Identity), provider.Content, provider.Limits).AsTask());
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
@@ -122,7 +181,7 @@ public sealed class SavePayloadOwnershipTests
         Assert.Equal(fixture.Bytes, await StorageTestDocuments.PackageAsync(provider, result.Current.Package));
     }
 
-    private sealed class RecordingStore(IContentStore inner) : IContentStore, IPreparedContentWriter
+    private sealed class RecordingStore(IContentStore inner, Action? onWrite = null) : IContentStore, IPreparedContentWriter
     {
         public List<PreparedContent[]> Batches { get; } = [];
         public bool Durable => inner.Durable;
@@ -131,6 +190,7 @@ public sealed class SavePayloadOwnershipTests
         public ValueTask WritePreparedAsync(PreparedContent[] batch, CancellationToken cancellationToken)
         {
             Batches.Add(batch);
+            onWrite?.Invoke();
             return inner.WritePreparedAsync(batch, cancellationToken);
         }
 
@@ -138,6 +198,25 @@ public sealed class SavePayloadOwnershipTests
             inner.OpenReadAsync(handle, cancellationToken);
         public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default) =>
             throw new InvalidOperationException("Staging lost the prepared handle.");
+    }
+
+    private sealed class ExternalBatchStore(bool badDigest) : IContentStore, IContentBatchWriter
+    {
+        public bool Durable => false;
+        public bool Shared => false;
+
+        public ValueTask<IReadOnlyList<ContentHandle>> WriteManyAsync(IReadOnlyList<ReadOnlyMemory<byte>> contents,
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IReadOnlyList<ContentHandle>>(contents.Select(bytes =>
+            {
+                var digest = Convert.ToHexStringLower(SHA256.HashData(bytes.Span));
+                return new ContentHandle("custom:" + digest, bytes.Length, badDigest ? new string('0', 64) : digest);
+            }).ToArray());
+
+        public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
     }
 
     private sealed class RecordingStream : MemoryStream

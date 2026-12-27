@@ -3,6 +3,25 @@ namespace CellBridge.Storage.Abstractions;
 /// <summary>Writes bounded batches when the provider supports them.</summary>
 public static class ContentStoreWriter
 {
+    internal static async ValueTask<IReadOnlyList<ContentHandle>> WritePreparedCreateAsync(this IContentStore store,
+        PreparedContent[] contents, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        if (store is IPreparedContentWriter)
+        {
+            await store.WritePreparedAsync(contents, cancellationToken);
+            return contents.Select(item => item.Handle).ToArray();
+        }
+
+        // A store that has no reservation may choose its own object keys.
+        return await WriteExternalAsync(store, contents, cancellationToken);
+    }
+
+    private static ValueTask<IReadOnlyList<ContentHandle>> WriteExternalAsync(IContentStore store,
+        PreparedContent[] contents, CancellationToken cancellationToken) =>
+        WriteBatchesAsync(store, contents.Select(item => (ReadOnlyMemory<byte>)item.Bytes).ToArray(),
+            contents, cancellationToken);
+
     internal static async ValueTask WritePreparedAsync(this IContentStore store, PreparedContent[] contents,
         CancellationToken cancellationToken)
     {
@@ -10,8 +29,7 @@ public static class ContentStoreWriter
         if (store is not IPreparedContentWriter prepared)
         {
             // External providers receive ordinary writes and must return the reserved identities.
-            var written = await store.WriteManyAsync(
-                contents.Select(item => (ReadOnlyMemory<byte>)item.Bytes).ToArray(), cancellationToken);
+            var written = await WriteExternalAsync(store, contents, cancellationToken);
             if (!contents.Select(item => item.Handle).SequenceEqual(written))
                 throw new StorageCorruptionException("Staged content differs from its document reservation.");
             return;
@@ -26,37 +44,51 @@ public static class ContentStoreWriter
         }
     }
 
-    public static async ValueTask<IReadOnlyList<ContentHandle>> WriteManyAsync(this IContentStore store,
-        IReadOnlyList<ReadOnlyMemory<byte>> contents, CancellationToken cancellationToken = default)
+    public static ValueTask<IReadOnlyList<ContentHandle>> WriteManyAsync(this IContentStore store,
+        IReadOnlyList<ReadOnlyMemory<byte>> contents, CancellationToken cancellationToken = default) =>
+        WriteBatchesAsync(store, contents, null, cancellationToken);
+
+    private static async ValueTask<IReadOnlyList<ContentHandle>> WriteBatchesAsync(IContentStore store,
+        IReadOnlyList<ReadOnlyMemory<byte>> contents, PreparedContent[]? prepared, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(contents);
-        var handles = new List<ContentHandle>(contents.Count);
+        var handles = new ContentHandle[contents.Count];
         // Keep provider commands and lock sets bounded even for large graphs.
         for (var offset = 0; offset < contents.Count;)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var count = BatchSize(contents, offset, static item => item.Length);
-            var batch = contents.Skip(offset).Take(count).ToArray();
+            var batch = new ReadOnlyMemory<byte>[count];
+            for (int i = 0; i < count; i++) batch[i] = contents[offset + i];
             if (store is IContentBatchWriter writer)
             {
                 var written = await writer.WriteManyAsync(batch, cancellationToken);
-                if (written.Count != batch.Length)
+                if (written.Count != count)
                     throw new StorageCorruptionException("Content batch returned an incomplete handle list.");
-                for (var i = 0; i < batch.Length; i++)
-                {
-                    if (written[i].Length != batch[i].Length || written[i].Sha256 !=
-                        Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(batch[i].Span)))
-                        throw new StorageCorruptionException("Content batch returned a mismatched handle.");
-                    handles.Add(written[i]);
-                }
+                for (int i = 0; i < count; i++) handles[offset + i] = written[i];
             }
             else
             {
-                foreach (var bytes in batch)
+                for (int i = 0; i < count; i++)
                 {
-                    using var stream = new MemoryStream(bytes.ToArray(), writable: false);
-                    handles.Add(await store.WriteAsync(stream, cancellationToken));
+                    var bytes = prepared is null ? batch[i].ToArray() : prepared[offset + i].Bytes;
+                    using var stream = new MemoryStream(bytes, writable: false);
+                    handles[offset + i] = await store.WriteAsync(stream, cancellationToken);
+                }
+            }
+
+            // Public batches require an independent digest check. For private
+            // save buffers the verified identity is already available.
+            if (prepared is not null || store is IContentBatchWriter)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    var expected = prepared?[offset + i].Handle;
+                    var digest = expected?.Sha256 ?? Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(batch[i].Span));
+                    if (handles[offset + i] is not { Key: not null } handle ||
+                        handle.Length != (expected?.Length ?? batch[i].Length) || handle.Sha256 != digest)
+                        throw new StorageCorruptionException("Content batch returned a mismatched handle.");
                 }
             }
             offset += count;

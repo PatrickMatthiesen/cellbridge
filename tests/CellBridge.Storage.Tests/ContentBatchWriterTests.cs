@@ -52,6 +52,18 @@ public sealed class ContentBatchWriterTests
     }
 
     [Fact]
+    public async Task SequentialCreatesCheckThePayloadButLetTheStoreChooseItsKey()
+    {
+        PreparedContent[] items = [new([1, 2, 3]), new([4, 5])];
+        IContentStore store = new ExternalStreamStore();
+        var written = await store.WritePreparedCreateAsync(items, default);
+        Assert.Equal(items.Select(item => item.Handle with { Key = "external:" + item.Handle.Key }), written);
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => store.WritePreparedAsync(items, default).AsTask());
+        store = new ExternalStreamStore(invalidLength: true);
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => store.WritePreparedCreateAsync(items, default).AsTask());
+    }
+
+    [Fact]
     public async Task PreparedWritesSplitBatchesAndObserveCancellation()
     {
         var writer = new PreparedWriter();
@@ -95,6 +107,21 @@ public sealed class ContentBatchWriterTests
     {
         var hash = Convert.ToHexStringLower(SHA256.HashData(bytes.Span));
         return new(hash, bytes.Length, hash);
+    }
+
+    private sealed class ExternalStreamStore(bool invalidLength = false) : IContentStore
+    {
+        public bool Durable => false;
+        public bool Shared => false;
+
+        public async ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default)
+        {
+            var digest = Convert.ToHexStringLower(await SHA256.HashDataAsync(source, cancellationToken));
+            return new("external:" + digest, invalidLength ? source.Length + 1 : source.Length, digest);
+        }
+
+        public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
     }
 
     private sealed class PreparedWriter : IContentStore, IPreparedContentWriter

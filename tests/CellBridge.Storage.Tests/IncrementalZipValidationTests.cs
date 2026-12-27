@@ -245,6 +245,20 @@ public sealed class IncrementalZipValidationTests
         await Assert.ThrowsAsync<StorageCorruptionException>(() => Validate(rechunked, parent));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task WholeFileValidationIsolatesSmallMediaAndTheDirectoryWithoutReopeningTheZip(bool descriptors, bool prefix)
+    {
+        var bytes = Create(16, descriptors, mediaBytes: 32, prefix: prefix);
+        var (directory, _, media) = Offsets(bytes);
+        bytes[^2] = 3;
+        using var stream = new MemoryStream([.. bytes, 1, 2, 3]);
+        var validated = await OfficePackageValidation.ValidateWholeFileAsync(stream, "/file.docx", Limit, default);
+        Assert.Equal([media, directory], validated.ChunkBoundaries);
+    }
+
     [Fact]
     public async Task ValidatesZip64EndRecordsAndRejectsMismatchedOrOverflowingBounds()
     {
@@ -270,6 +284,8 @@ public sealed class IncrementalZipValidationTests
         bytes.AsSpan(eocd + 8, 12).Fill(0xFF);
         writer.Write(bytes.AsSpan(eocd));
         var zip64 = buffer.ToArray();
+        var whole = await OfficePackageValidation.ValidateWholeFileAsync(buffer, "/file.docx", Limit, default);
+        Assert.Empty(whole.ChunkBoundaries);
         var index = await Validate(_store.Map(zip64));
         Assert.Equal(3, index.Entries.Length);
         zip64[eocd + 32] = 4;

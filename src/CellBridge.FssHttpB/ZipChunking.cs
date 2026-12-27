@@ -19,15 +19,20 @@ internal static class ZipChunking
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxChunkSize);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(minAlignedRecordSize);
-        if (bytes.IsEmpty)
-            return [(0, 0)];
+        return PlanChunks(bytes.Length, FindBoundaries(bytes, minAlignedRecordSize), maxChunkSize);
+    }
 
-        var boundaries = FindBoundaries(bytes, minAlignedRecordSize);
+    internal static IReadOnlyList<(int Offset, int Length)> PlanChunks(int totalLength, IReadOnlyList<int> boundaries,
+        int maxChunkSize = FsshttpdChunker.DefaultChunkSize)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxChunkSize);
+        if (totalLength == 0) return [(0, 0)];
         var chunks = new List<(int Offset, int Length)>();
         int start = 0;
-        for (int i = 0; i <= boundaries.Length; i++)
+        for (int i = 0; i <= boundaries.Count; i++)
         {
-            int end = i < boundaries.Length ? boundaries[i] : bytes.Length;
+            int end = i < boundaries.Count ? boundaries[i] : totalLength;
+            if (end <= start || end > totalLength) throw new InvalidDataException("Invalid ZIP chunk boundary.");
             while (start < end)
             {
                 int length = Math.Min(maxChunkSize, end - start);
@@ -38,7 +43,7 @@ internal static class ZipChunking
         return chunks;
     }
 
-    private static int[] FindBoundaries(ReadOnlySpan<byte> bytes, int minAlignedRecordSize)
+    internal static IReadOnlyList<int> FindBoundaries(ReadOnlySpan<byte> bytes, int minAlignedRecordSize = DefaultMinAlignedRecordSize)
     {
         const uint endSignature = 0x06054b50;
         const uint directorySignature = 0x02014b50;
@@ -86,28 +91,42 @@ internal static class ZipChunking
 
         offsets[count] = (int)directory;
         Array.Sort(offsets);
-        var boundaries = new List<int>();
+        var boundaries = new RecordBoundaries(minAlignedRecordSize);
         for (int i = 0; i < count; i++)
         {
             int start = offsets[i];
             int next = offsets[i + 1];
             if (next - start < 30)
                 return [];
-            // Isolate even small pictures. Otherwise a directory or XML read
-            // could force a media fetch and a text edit would rewrite the image.
             int nameLength = BinaryPrimitives.ReadUInt16LittleEndian(bytes[(start + 26)..]);
             if (nameLength > next - start - 30) return [];
-            var name = bytes.Slice(start + 30, nameLength);
-            if (next - start < minAlignedRecordSize && IsXmlPart(name))
-                continue;
-            if (start != 0 && (boundaries.Count == 0 || boundaries[^1] != start))
-                boundaries.Add(start);
-            boundaries.Add(next);
+            boundaries.Add(start, next, bytes.Slice(start + 30, nameLength));
         }
-        if (directory > 0 && (bytes.Length >= minAlignedRecordSize || boundaries.Count > 0) &&
-            (boundaries.Count == 0 || boundaries[^1] != (int)directory))
-            boundaries.Add((int)directory);
-        return boundaries.ToArray();
+        return boundaries.Finish((int)directory, bytes.Length);
+    }
+
+    // Whole-file validation already checks the names and visits the local
+    // records in offset order. Share the alignment rules without rereading them.
+    internal sealed class RecordBoundaries(int minAlignedRecordSize = DefaultMinAlignedRecordSize)
+    {
+        private readonly List<int> _offsets = [];
+
+        internal void Add(int start, int next, ReadOnlySpan<byte> name)
+        {
+            // Isolate even small pictures. Otherwise a directory or XML read
+            // could force a media fetch and a text edit would rewrite the image.
+            if (next - start < minAlignedRecordSize && IsXmlPart(name)) return;
+            if (start != 0 && (_offsets.Count == 0 || _offsets[^1] != start)) _offsets.Add(start);
+            _offsets.Add(next);
+        }
+
+        internal IReadOnlyList<int> Finish(int directory, int totalLength)
+        {
+            if (directory > 0 && (totalLength >= minAlignedRecordSize || _offsets.Count > 0) &&
+                (_offsets.Count == 0 || _offsets[^1] != directory))
+                _offsets.Add(directory);
+            return _offsets;
+        }
     }
 
     internal static bool IsXmlPart(ReadOnlySpan<byte> name)
