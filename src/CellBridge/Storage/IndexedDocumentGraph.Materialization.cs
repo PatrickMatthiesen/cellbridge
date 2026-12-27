@@ -30,7 +30,8 @@ public static partial class IndexedDocumentGraph
             if (binding.ObjectOrdinal < 0 || binding.ObjectOrdinal >= group.Length)
                 throw new StorageCorruptionException("Resolved object ordinal is outside its group.");
             var def = group[binding.ObjectOrdinal];
-            if (def.ObjectId != binding.Key.ObjectId || def.ObjectPartitionId != binding.Key.ObjectPartitionId)
+            if (def.Scope != root.Scope || def.GroupElement != binding.GroupElement || def.Ordinal != binding.ObjectOrdinal ||
+                def.ObjectId != binding.Key.ObjectId || def.ObjectPartitionId != binding.Key.ObjectPartitionId)
                 throw new StorageCorruptionException("Resolved object binding disagrees with its immutable group.");
             if (!objects.TryAdd(def.ObjectId, def))
                 throw new InvalidDataException("Duplicate resolved file object.");
@@ -40,10 +41,10 @@ public static partial class IndexedDocumentGraph
         var active = new HashSet<ExtendedId>();
         long length = 0;
         int visits = 0;
-        Visit(root.RootObject, null, null);
+        Visit(root.RootObject, null);
         return new FileChunkMap(length, slices.ToImmutable());
 
-        void Visit(ExtendedId objectId, ExtendedId? parentLeafObject, ExtendedId? parentLeafGroup)
+        void Visit(ExtendedId objectId, IndexedObjectDefinition? parentLeaf)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (++visits > 1_000_000)
@@ -55,6 +56,8 @@ public static partial class IndexedDocumentGraph
             if (active.Count > 256)
                 throw new InvalidDataException("Object graph nesting limit exceeded.");
 
+            bool rawDataChild = ObjectGroupGraph.IsRawDataChild(parentLeaf is not null, def.ObjectReferences.Length, def.CellReferences.Length);
+            ObjectGroupPayloadKind? nodeKind;
             ulong? representedSize;
             bool malformed;
             int dataOffset = 0;
@@ -68,6 +71,7 @@ public static partial class IndexedDocumentGraph
                     throw new StorageCorruptionException("Missing indexed metadata for referenced file BLOB.");
                 if (!elementHandles.TryGetValue(blobId, out elementHandle))
                     throw new StorageCorruptionException("Missing element descriptor for referenced file BLOB.");
+                nodeKind = blobMeta.NodeKind;
                 representedSize = blobMeta.NodeRepresentedDataSize;
                 malformed = blobMeta.NodeMalformed;
                 dataOffset = blobMeta.DataOffset;
@@ -78,6 +82,7 @@ public static partial class IndexedDocumentGraph
             {
                 if (!elementHandles.TryGetValue(def.GroupElement, out elementHandle))
                     throw new StorageCorruptionException("Missing element descriptor for referenced object group.");
+                nodeKind = def.NodeKind;
                 representedSize = def.NodeRepresentedDataSize;
                 malformed = def.NodeMalformed;
                 if (def.ObjectReferences.IsEmpty)
@@ -90,8 +95,10 @@ public static partial class IndexedDocumentGraph
                 }
             }
 
-            if (malformed)
+            if (!rawDataChild && malformed)
                 throw new InvalidDataException("Malformed FSSHTTPD file node object.");
+            if (rawDataChild)
+                representedSize = null;
             if (representedSize is { } declared && declared > (ulong)maxBytes)
                 throw new GraphMaterializationLimitException(maxBytes);
 
@@ -102,18 +109,22 @@ public static partial class IndexedDocumentGraph
                     throw new GraphMaterializationLimitException(maxBytes);
                 if (dataLength != 0)
                 {
+                    var dataParent = rawDataChild ? parentLeaf : null;
                     slices.Add(new FileChunkSlice(length, dataLength, elementHandle!, dataOffset, dataSha256!,
-                        def.ObjectId, def.GroupElement, parentLeafObject, parentLeafGroup));
+                        def.ObjectId, def.GroupElement, dataParent?.ObjectId, dataParent?.GroupElement)
+                    {
+                        CanReuseObjectGroup = dataParent is not null &&
+                            dataParent.GroupElement == def.GroupElement && groups[def.GroupElement].Length == 2 &&
+                            dataParent.CellReferences.IsEmpty && dataParent.BlobElement is null && def.BlobElement is null,
+                    });
                 }
                 length += dataLength;
             }
             else
             {
-                bool isLeafWrapper = def.ObjectReferences.Length == 1 && representedSize.HasValue;
-                ExtendedId? childLeafObj = isLeafWrapper ? def.ObjectId : null;
-                ExtendedId? childLeafGrp = isLeafWrapper ? def.GroupElement : null;
+                bool isLeafWrapper = representedSize.HasValue && ObjectGroupGraph.IsLeafWrapper(nodeKind, def.ObjectReferences.Length);
                 foreach (var reference in def.ObjectReferences)
-                    Visit(reference, childLeafObj, childLeafGrp);
+                    Visit(reference, isLeafWrapper ? def : null);
             }
 
             ulong materialized = (ulong)(length - before);

@@ -92,22 +92,50 @@ public sealed class ObjectGroupDataElement
     private static ObjectGroupDataElement Parse(DataElement element, bool interpretFileNodes, ObjectGroupParsingBudget? budget = null)
     {
         var objects = ParseObjects(element, interpretFileNodes, budget, Detach, out var frequencies);
+        if (interpretFileNodes) InterpretFileNodes(objects);
         return new ObjectGroupDataElement(element.DataElementExtendedGuid, element.SerialNumber, objects, frequencies);
+    }
 
-        static ObjectGroupObject Detach(ObjectGroupObjectView obj, bool interpretFileNodes)
+    internal static List<ObjectGroupObject> ReadFileGroup(DataElement element) =>
+        ParseObjects(element, true, null, Detach, out _);
+
+    private static ObjectGroupObject Detach(ObjectGroupObjectView obj) =>
+        new(obj.Declaration, obj.ObjectReferences, obj.CellReferences, obj.Content.ToArray(), ObjectGroupPayloadKind.Raw, null);
+
+    internal static void InterpretFileNodes(List<ObjectGroupObject> objects)
+    {
+        var dataObjects = new HashSet<ExGuid>();
+        for (int i = 0; i < objects.Count; i++)
         {
-            var content = obj.Content.ToArray();
-            var (kind, node) = interpretFileNodes ? ParseNode(content) : (ObjectGroupPayloadKind.Raw, null);
-            return new(obj.Declaration, obj.ObjectReferences, obj.CellReferences, content, kind, node);
+            var obj = objects[i];
+            if (obj.ObjectReferences.Count == 0) continue;
+            objects[i] = InterpretNode(obj);
+            if (ObjectGroupGraph.IsLeafWrapper(objects[i].PayloadKind, obj.ObjectReferences.Count))
+                dataObjects.Add(obj.ObjectReferences[0]);
+        }
+        for (int i = 0; i < objects.Count; i++)
+        {
+            var obj = objects[i];
+            if (obj.ObjectReferences.Count != 0) continue;
+            if (!ObjectGroupGraph.IsRawDataChild(dataObjects.Contains(obj.ObjectGuid), 0, obj.CellReferences.Count))
+                objects[i] = InterpretNode(obj);
+            else if (obj.PayloadKind != ObjectGroupPayloadKind.Raw || obj.Node is not null)
+                objects[i] = obj with { PayloadKind = ObjectGroupPayloadKind.Raw, Node = null };
+        }
+
+        static ObjectGroupObject InterpretNode(ObjectGroupObject obj)
+        {
+            var (kind, node) = ParseNode(obj.Content);
+            return obj with { PayloadKind = kind, Node = node };
         }
     }
 
     internal static IReadOnlyList<ObjectGroupObjectView> ParseOpaqueViews(DataElement element, bool detachContent = false) =>
         ParseObjects<ObjectGroupObjectView>(element, false, new(100_000, 1_000_000),
-            detachContent ? static (obj, _) => obj with { Content = obj.Content.ToArray() } : static (obj, _) => obj, out _);
+            detachContent ? static obj => obj with { Content = obj.Content.ToArray() } : static obj => obj, out _);
 
-    private static List<T> ParseObjects<T>(DataElement element, bool interpretFileNodes, ObjectGroupParsingBudget? budget,
-        Func<ObjectGroupObjectView, bool, T> create, out IReadOnlyList<ulong> frequencies)
+    private static List<T> ParseObjects<T>(DataElement element, bool fileReader, ObjectGroupParsingBudget? budget,
+        Func<ObjectGroupObjectView, T> create, out IReadOnlyList<ulong> frequencies)
     {
         ArgumentNullException.ThrowIfNull(element);
         if (element.DataElementType != DataElementType.ObjectGroupDataElementData)
@@ -116,20 +144,20 @@ public sealed class ObjectGroupDataElement
             throw new InvalidDataException("The object group has no payload.");
 
         var reader = new BinaryReaderEx(element.Data);
-        RequireStart(StreamObjectHeaderStart.Parse(reader), StreamObjectTypeHeaderStart.ObjectGroupDeclarations, strict: !interpretFileNodes);
+        RequireStart(StreamObjectHeaderStart.Parse(reader), StreamObjectTypeHeaderStart.ObjectGroupDeclarations, strict: !fileReader);
 
         var declarations = new List<ObjectGroupObjectDeclaration>();
         while (IsStart(reader))
         {
             var header = StreamObjectHeaderStart.Parse(reader);
-            if (!interpretFileNodes && header.Compound != 0)
+            if (!fileReader && header.Compound != 0)
                 throw new InvalidDataException("Opaque object declarations must not be compound.");
             bool blobDeclaration = header.Type == StreamObjectTypeHeaderStart.ObjectGroupObjectBLOBDataDeclaration;
             if (header.Type != StreamObjectTypeHeaderStart.ObjectGroupObjectDeclare && !blobDeclaration)
             {
                 throw new InvalidDataException($"Unexpected {header.Type} in object-group declarations.");
             }
-            if (blobDeclaration && interpretFileNodes)
+            if (blobDeclaration && fileReader)
                 throw new InvalidDataException("Object-data BLOB declarations are not supported by the file-node reader.");
 
             if (declarations.Count >= 100_000)
@@ -160,17 +188,17 @@ public sealed class ObjectGroupDataElement
             container = StreamObjectHeaderStart.Parse(reader);
         }
 
-        RequireStart(container, StreamObjectTypeHeaderStart.ObjectGroupData, strict: !interpretFileNodes);
+        RequireStart(container, StreamObjectTypeHeaderStart.ObjectGroupData, strict: !fileReader);
         var objects = new List<T>(declarations.Count);
         while (IsStart(reader))
         {
             var header = StreamObjectHeaderStart.Parse(reader);
-            if (!interpretFileNodes && header.Compound != 0)
+            if (!fileReader && header.Compound != 0)
                 throw new InvalidDataException("Opaque object data records must not be compound.");
             bool blobData = header.Type == StreamObjectTypeHeaderStart.ObjectGroupObjectDataBLOBReference;
             if (header.Type != StreamObjectTypeHeaderStart.ObjectGroupObjectData && !blobData)
                 throw new InvalidDataException($"Unexpected {header.Type} in object-group data.");
-            if (blobData && interpretFileNodes)
+            if (blobData && fileReader)
                 throw new InvalidDataException("Object-data BLOB references are not supported by the file-node reader.");
 
             if (objects.Count == declarations.Count)
@@ -207,7 +235,7 @@ public sealed class ObjectGroupDataElement
             }
             RequireEmpty(bodyReader, "object data");
 
-            objects.Add(create(new(declaration, objectReferences, cellReferences, content, contentOffset), interpretFileNodes));
+            objects.Add(create(new(declaration, objectReferences, cellReferences, content, contentOffset)));
         }
 
         RequireEnd(reader, StreamObjectTypeHeaderEnd.ObjectGroupData);
@@ -396,24 +424,24 @@ public sealed class ObjectGroupGraph
     /// <summary>Adapts resolved file-data partitions without treating application metadata as file bytes.</summary>
     internal static ObjectGroupGraph FromOpaqueObjects(IEnumerable<ObjectGroupObject> objects)
     {
+        var fileObjects = objects.Where(o => o.Declaration.PartitionId == 1).ToList();
+        ObjectGroupDataElement.InterpretFileNodes(fileObjects);
         var graph = new ObjectGroupGraph();
-        foreach (var obj in objects.Where(o => o.Declaration.PartitionId == 1))
-        {
-            var (kind, node) = ObjectGroupDataElement.ParseNode(obj.Content);
-            graph.AddObject(obj with { PayloadKind = kind, Node = node });
-        }
+        foreach (var obj in fileObjects)
+            graph.AddObject(obj);
         return graph;
     }
 
     public static ObjectGroupGraph FromDataElements(IEnumerable<DataElement> elements)
     {
         ArgumentNullException.ThrowIfNull(elements);
-        var graph = new ObjectGroupGraph();
+        var objects = new List<ObjectGroupObject>();
         foreach (var element in elements.Where(x => x.DataElementType == DataElementType.ObjectGroupDataElementData))
-        {
-            foreach (var obj in ObjectGroupDataElement.Parse(element).Objects)
-                graph.AddObject(obj);
-        }
+            objects.AddRange(ObjectGroupDataElement.ReadFileGroup(element));
+        ObjectGroupDataElement.InterpretFileNodes(objects);
+        var graph = new ObjectGroupGraph();
+        foreach (var obj in objects)
+            graph.AddObject(obj);
         return graph;
     }
 
@@ -494,11 +522,19 @@ public sealed class ObjectGroupGraph
             throw new ArgumentException("The destination stream must be writable.", nameof(destination));
     }
 
+    internal static bool IsLeafWrapper(ObjectGroupPayloadKind? kind, int objectReferences) =>
+        kind == ObjectGroupPayloadKind.LeafNode && objectReferences == 1;
+
+    // MS-FSSHTTPD 2.4.3 gives a leaf wrapper one child whose reference arrays are empty.
+    // That child's object data is the byte sequence of the file chunk.
+    internal static bool IsRawDataChild(bool leafChild, int objectReferences, int cellReferences) =>
+        leafChild && objectReferences == 0 && cellReferences == 0;
+
     internal readonly record struct FileObject(IReadOnlyList<ExGuid> ObjectReferences,
-        ReadOnlyMemory<byte> Content, ObjectGroupNode? Node);
+        int CellReferenceCount, ReadOnlyMemory<byte> Content, ObjectGroupNode? Node = null);
 
     internal FileObject Lookup(ExGuid id) => _objects.TryGetValue(id, out var obj)
-        ? new(obj.ObjectReferences, obj.Content, obj.Node)
+        ? new(obj.ObjectReferences, obj.CellReferences.Count, obj.Content, obj.Node)
         : throw new InvalidDataException($"Object reference {id} is unresolved.");
 
     private MaterializationPlan PlanMaterialization(ExGuid rootObjectGuid, long maxBytes,
@@ -514,10 +550,10 @@ public sealed class ObjectGroupGraph
         var active = new HashSet<ExGuid>();
         long length = 0;
         int visits = 0;
-        Visit(rootObjectGuid);
+        Visit(rootObjectGuid, leafChild: false);
         return new(length, chunks);
 
-        void Visit(ExGuid objectGuid)
+        void Visit(ExGuid objectGuid, bool leafChild)
         {
             cancellationToken.ThrowIfCancellationRequested();
             // Repeated child references can expand a small DAG exponentially, including
@@ -528,7 +564,9 @@ public sealed class ObjectGroupGraph
             if (!active.Add(objectGuid))
                 throw new InvalidDataException($"Object graph contains a cycle at {objectGuid}.");
             if (active.Count > 256) throw new InvalidDataException("Object graph nesting limit exceeded.");
-            if (obj.Node is not null && obj.Node.RepresentedDataSize > (ulong)maxBytes)
+            var node = IsRawDataChild(leafChild, obj.ObjectReferences.Count, obj.CellReferenceCount)
+                ? null : obj.Node ?? ObjectGroupDataElement.ParseNode(obj.Content).Node;
+            if (node is not null && node.RepresentedDataSize > (ulong)maxBytes)
                 throw new GraphMaterializationLimitException(maxBytes);
 
             var before = length;
@@ -541,13 +579,14 @@ public sealed class ObjectGroupGraph
             }
             else
             {
-                foreach (var reference in obj.ObjectReferences) Visit(reference);
+                bool leafWrapper = IsLeafWrapper(node?.Kind, obj.ObjectReferences.Count);
+                foreach (var reference in obj.ObjectReferences) Visit(reference, leafWrapper);
             }
 
             var materialized = (ulong)(length - before);
-            if (obj.Node is not null && obj.Node.RepresentedDataSize != materialized)
+            if (node is not null && node.RepresentedDataSize != materialized)
                 throw new InvalidDataException(
-                    $"Object {objectGuid} represents {obj.Node.RepresentedDataSize} bytes but its references materialize {materialized} bytes.");
+                    $"Object {objectGuid} represents {node.RepresentedDataSize} bytes but its references materialize {materialized} bytes.");
             active.Remove(objectGuid);
         }
     }

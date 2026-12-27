@@ -13,7 +13,11 @@ public readonly record struct FileChunkSlice(
     ExtendedId DataObjectId,
     ExtendedId DataGroupElement,
     ExtendedId? LeafNodeObjectId = null,
-    ExtendedId? LeafNodeGroupElement = null);
+    ExtendedId? LeafNodeGroupElement = null)
+{
+    // The resolved inline leaf and data are the only declarations in this group.
+    internal bool CanReuseObjectGroup { get; init; }
+}
 
 /// <summary>
 /// Ordered chunk offset table derived purely from resolved FSSHTTPD graph metadata

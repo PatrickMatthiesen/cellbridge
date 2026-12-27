@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Text.Json.Serialization;
+using CellBridge.FssHttpB;
 
 namespace CellBridge.Storage.Abstractions;
 
@@ -31,6 +32,9 @@ public sealed record IndexedObjectDefinition(IndexedGraphScope Scope, ExtendedId
     /// <summary>FSSHTTPD intermediate or leaf node RepresentedDataSize when parsed from partition-1 inline content.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ulong? NodeRepresentedDataSize { get; init; }
+    /// <summary>Kind of the candidate node parsed from inline content.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ObjectGroupPayloadKind? NodeKind { get; init; }
     /// <summary>True when partition-1 inline content begins with an FSSHTTPD node header that fails parsing.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool NodeMalformed { get; init; }
@@ -51,6 +55,8 @@ public sealed record IndexedBlobMetadata(IndexedGraphScope Scope, ExtendedId Ele
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ulong? NodeRepresentedDataSize { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ObjectGroupPayloadKind? NodeKind { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool NodeMalformed { get; init; }
 }

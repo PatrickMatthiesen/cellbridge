@@ -53,6 +53,7 @@ public static partial class IndexedDocumentGraph
                         Convert.ToHexStringLower(SHA256.HashData(blobBytes.Span)))
                     {
                         NodeRepresentedDataSize = blobNode?.RepresentedDataSize,
+                        NodeKind = blobNode?.Kind,
                         NodeMalformed = blobMalformed,
                     }
                 };
@@ -77,6 +78,7 @@ public static partial class IndexedDocumentGraph
             definition = definition with
             {
                 NodeRepresentedDataSize = node?.RepresentedDataSize,
+                NodeKind = node?.Kind,
                 NodeMalformed = malformed,
                 InlineContentOffset = obj.ContentOffset,
                 InlineContentLength = obj.Content.Length,
