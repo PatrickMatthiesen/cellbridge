@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace CellBridge.FssHttpB;
 
 /// <summary>
@@ -71,9 +73,15 @@ public sealed class StringItem
     /// <summary>Serializes the string item to the writer.</summary>
     public void Serialize(BinaryWriterEx writer)
     {
-        byte[] bytes = System.Text.Encoding.Unicode.GetBytes(Value);
-        new Compact64bitInt((ulong)Value.Length).Serialize(writer);
-        writer.WriteBytes(bytes);
+        string value = Value;
+        Write(writer, value, Encoding.Unicode.GetByteCount(value));
+    }
+
+    internal static void Write(BinaryWriterEx writer, string value, int byteCount)
+    {
+        Compact64bitInt.Write(writer, (ulong)value.Length);
+        if (byteCount > 0)
+            writer.Advance(Encoding.Unicode.GetBytes(value.AsSpan(), writer.GetSpan(byteCount)));
     }
 
     /// <summary>Deserializes a string item from the reader.</summary>
@@ -91,7 +99,7 @@ public sealed class StringItem
         }
 
         var bytes = reader.ReadMemory(checked((int)length * 2));
-        return new StringItem(System.Text.Encoding.Unicode.GetString(bytes.Span));
+        return new StringItem(Encoding.Unicode.GetString(bytes.Span));
     }
 
     /// <inheritdoc />

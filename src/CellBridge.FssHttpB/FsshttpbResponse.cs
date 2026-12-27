@@ -100,7 +100,11 @@ public sealed class FsshttpbResponse
     {
         _ = profile.ProtocolVersion();
         int initialCapacity = EstimateInitialCapacity(out long packageCapacity);
-        if (initialCapacity > 0 && packageCapacity >= DataElementPackage.LargePackageThreshold && DataElementPackage is { } package
+        bool ownsWriter = Status || SubResponses.TrueForAll(static subResponse => subResponse.Status || subResponse.Data is
+            null or QueryAccessSubResponseData or QueryChangesSubResponseData or PutChangesSubResponseData
+                or AllocateExtendedGuidRangeSubResponseData or UnknownSubResponseData);
+        if (ownsWriter && initialCapacity > 0 && packageCapacity >= DataElementPackage.LargePackageThreshold
+            && DataElementPackage is { } package
             && TrySerializeLargePackage(profile, package, initialCapacity - (int)packageCapacity) is { } bytes)
         {
             return bytes;
@@ -108,7 +112,8 @@ public sealed class FsshttpbResponse
 
         var writer = new BinaryWriterEx(initialCapacity);
         Serialize(writer, profile);
-        return writer.ToArray();
+        // A custom payload can inspect and retain the complete writer.
+        return ownsWriter ? writer.MoveToArray() : writer.ToArray();
     }
 
     private byte[]? TrySerializeLargePackage(
@@ -117,18 +122,6 @@ public sealed class FsshttpbResponse
         long packageLength = package.GetSerializedLength(profile);
         if (packageLength < DataElementPackage.LargePackageThreshold)
             return null;
-
-        // A custom payload can inspect the complete writer, including the package.
-        // Only stage the suffix when all payloads are independent of earlier bytes.
-        foreach (var subResponse in SubResponses)
-        {
-            if (!subResponse.Status && subResponse.Data is not (
-                null or QueryAccessSubResponseData or QueryChangesSubResponseData or PutChangesSubResponseData
-                or AllocateExtendedGuidRangeSubResponseData or UnknownSubResponseData))
-            {
-                return null;
-            }
-        }
 
         var suffix = new BinaryWriterEx(suffixCapacity);
         SerializeSuffix(suffix);

@@ -38,7 +38,7 @@ public static class PccrcContentInformation
                 }
                 hashes.WriteBytes(SHA256.HashData(block.AsSpan(0, blockLength)));
             }
-            var blockHashes = hashes.ToArray();
+            var blockHashes = hashes.WrittenSpan;
             var hod = SHA256.HashData(blockHashes);
             var secretInput = new byte[64];
             hod.CopyTo(secretInput, 0);
@@ -52,14 +52,15 @@ public static class PccrcContentInformation
             blocks.WriteBytes(blockHashes);
             segments++;
         }
-        var writer = new BinaryWriterEx();
+        const int headerLength = sizeof(ushort) + 4 * sizeof(uint);
+        var writer = new BinaryWriterEx(checked(headerLength + descriptions.Length + blocks.Length));
         writer.WriteUInt16(0x0100);
         writer.WriteUInt32(0x800c); // SHA-256.
         writer.WriteUInt32(0); // Full range, starts at the first segment.
         writer.WriteUInt32(0); // Zero denotes the entire final segment (2.3, example 3.2).
         writer.WriteUInt32(segments);
-        writer.WriteBytes(descriptions.ToArray());
-        writer.WriteBytes(blocks.ToArray());
-        return writer.ToArray();
+        descriptions.CopyTo(writer);
+        blocks.CopyTo(writer);
+        return writer.MoveToArray();
     }
 }

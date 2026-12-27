@@ -88,11 +88,13 @@ public sealed record DataElementWireHash(ulong Schema, byte[] ContentInformation
     public void Serialize(BinaryWriterEx writer)
     {
         if (Schema != 1) throw new InvalidDataException("Data-element hashing schema must be 1.");
-        var body = new BinaryWriterEx();
-        new Compact64bitInt(Schema).Serialize(body);
-        new BinaryItem(ContentInformation).Serialize(body);
-        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.DataElementHash, body.Length).Serialize(writer);
-        writer.WriteBytes(body.ToArray());
+        ReadOnlySpan<byte> content = ContentInformation;
+        int bodyLength = checked(Compact64bitInt.GetSerializedLength(Schema)
+            + Compact64bitInt.GetSerializedLength((ulong)content.Length) + content.Length);
+        StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.DataElementHash, bodyLength);
+        Compact64bitInt.Write(writer, Schema);
+        Compact64bitInt.Write(writer, (ulong)content.Length);
+        writer.WriteBytes(content);
     }
 
     public static DataElementWireHash Deserialize(BinaryReaderEx reader)
@@ -113,14 +115,15 @@ public sealed record ObjectGroupExcludedData(IReadOnlyList<ExGuid> ObjectReferen
 {
     public void Serialize(BinaryWriterEx writer)
     {
+        // Stage the variable references so each list is enumerated only once.
         var body = new BinaryWriterEx();
-        new Compact64bitInt((ulong)ObjectReferences.Count).Serialize(body);
+        Compact64bitInt.Write(body, (ulong)ObjectReferences.Count);
         foreach (var reference in ObjectReferences) reference.Serialize(body);
-        new Compact64bitInt((ulong)CellReferences.Count).Serialize(body);
+        Compact64bitInt.Write(body, (ulong)CellReferences.Count);
         foreach (var cell in CellReferences) cell.Serialize(body);
-        new Compact64bitInt(DataSize).Serialize(body);
-        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.ObjectGroupObjectExcludedData, body.Length).Serialize(writer);
-        writer.WriteBytes(body.ToArray());
+        Compact64bitInt.Write(body, DataSize);
+        StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.ObjectGroupObjectExcludedData, body.Length);
+        body.CopyTo(writer);
     }
 
     public static ObjectGroupExcludedData Deserialize(BinaryReaderEx reader)

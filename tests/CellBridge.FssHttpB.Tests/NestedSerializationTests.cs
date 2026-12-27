@@ -58,6 +58,68 @@ public sealed class NestedSerializationTests
         Assert.Equal(file.ToByteArray(), writer.ToArray().AsSpan(0, writer.Length - 2 * 1024 * 1024).ToArray());
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(32766)]
+    [InlineData(32767)]
+    public void BlobBuilderOwnsBytesAcrossTheLargeHeaderBoundary(int size)
+    {
+        var content = new byte[size];
+        new Random(42).NextBytes(content);
+        var expected = new BinaryWriterEx();
+        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.ObjectDataBLOB, size).Serialize(expected);
+        expected.WriteBytes(content);
+
+        var element = StorageManifestBuilder.BuildObjectDataBlobDataElement(ExGuid.Null, SerialNumber.Null, content);
+        Array.Clear(content);
+        Assert.Equal(expected.ToArray(), element.Data);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(127)]
+    [InlineData(128)]
+    [InlineData(32747)]
+    [InlineData(32748)]
+    [InlineData(32763)]
+    [InlineData(32764)]
+    public void NodeMatchesStagedWireAtSignatureAndBodyLengthBoundaries(int signatureLength)
+    {
+        const ulong representedSize = 0xFEDCBA9876543210UL;
+        byte[] signature = new byte[signatureLength];
+        new Random(42).NextBytes(signature);
+        var signaturePayload = new BinaryWriterEx();
+        new BinaryItem(signature).Serialize(signaturePayload);
+        var body = new BinaryWriterEx();
+        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.SignatureObject, signaturePayload.Length).Serialize(body);
+        body.WriteBytes(signaturePayload.ToArray());
+        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.DataSizeObject, 8).Serialize(body);
+        body.WriteUInt64(representedSize);
+        var expected = new BinaryWriterEx();
+        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.IntermediateNodeObject, body.Length).Serialize(expected);
+        expected.WriteBytes(body.ToArray());
+        new StreamObjectHeaderEnd16Bit(StreamObjectTypeHeaderEnd.RootNodeEnd).Serialize(expected);
+
+        Assert.Equal(expected.ToArray(), FsshttpdNodeSerializer.SerializeIntermediate(representedSize, signature));
+    }
+
+    [Fact]
+    public void LegacyNodeKeepsShortSignatureHeaderLimit()
+    {
+        var chunk = new FsshttpdChunk(0, [0xAA], ExGuid.Null, new byte[126]);
+        var output = FsshttpdNodeSerializer.SerializeSimpleLeaf(chunk);
+        var reader = new BinaryReaderEx(output);
+        Assert.Equal(0, StreamObjectHeaderStart.Parse(reader).Length);
+        Assert.Equal(127, StreamObjectHeaderStart.Parse(reader).Length);
+        Assert.Equal(chunk.Signature, BinaryItem.Deserialize(reader).Content);
+        Assert.Equal(8, StreamObjectHeaderStart.Parse(reader).Length);
+        Assert.Equal(chunk.Length, reader.ReadUInt64());
+        Assert.Equal(StreamObjectTypeHeaderEnd.IntermediateNodeEnd, StreamObjectHeaderEnd.Parse(reader).Type);
+        Assert.Equal(0, reader.Remaining);
+        Assert.Throws<ArgumentOutOfRangeException>("length",
+            () => FsshttpdNodeSerializer.SerializeSimpleLeaf(chunk with { Signature = new byte[127] }));
+    }
+
     private static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
     private static StorageManifestBuilder.StableIdentity Identity()

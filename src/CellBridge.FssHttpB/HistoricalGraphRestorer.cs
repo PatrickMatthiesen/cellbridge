@@ -10,15 +10,18 @@ public static class HistoricalGraphRestorer
         ExGuid revision, ExGuid baseRevision, IEnumerable<RevisionRootReference> roots)
     {
         var payload = new BinaryWriterEx();
-        var record = new BinaryWriterEx();
-        revision.Serialize(record); baseRevision.Serialize(record);
-        Write(payload, StreamObjectTypeHeaderStart.RevisionManifest, record);
+        StreamObjectHeaderStart.WriteStart32Bit(payload, StreamObjectTypeHeaderStart.RevisionManifest,
+            revision.GetSerializedLength() + baseRevision.GetSerializedLength());
+        revision.Serialize(payload);
+        baseRevision.Serialize(payload);
         foreach (var root in roots)
         {
-            record = new(); root.Root.Serialize(record); root.Object.Serialize(record);
-            Write(payload, StreamObjectTypeHeaderStart.RevisionManifestRootDeclare, record);
+            StreamObjectHeaderStart.WriteStart32Bit(payload, StreamObjectTypeHeaderStart.RevisionManifestRootDeclare,
+                root.Root.GetSerializedLength() + root.Object.GetSerializedLength());
+            root.Root.Serialize(payload);
+            root.Object.Serialize(payload);
         }
-        return new(DataElementType.RevisionManifestDataElementData, elementId, serial) { Data = payload.ToArray() };
+        return new(DataElementType.RevisionManifestDataElementData, elementId, serial) { Data = payload.MoveToArray() };
     }
 
     public static HistoricalGraphPublication Rebase(GenericPartitionGraphSnapshot current,
@@ -68,16 +71,8 @@ public static class HistoricalGraphRestorer
             var revision = NextId();
             var revisionElement = NextId();
             var serial = NextSerial();
-            var body = new BinaryWriterEx();
-            var record = new BinaryWriterEx();
-            revision.Serialize(record); selected.GetCurrentRevision(cell).Serialize(record);
-            Write(body, StreamObjectTypeHeaderStart.RevisionManifest, record);
-            foreach (var root in selected.GetRevisionRoots(cell))
-            {
-                record = new(); root.Root.Serialize(record); root.Object.Serialize(record);
-                Write(body, StreamObjectTypeHeaderStart.RevisionManifestRootDeclare, record);
-            }
-            elements.Add(revisionElement, new(DataElementType.RevisionManifestDataElementData, revisionElement, serial) { Data = body.ToArray() });
+            elements.Add(revisionElement, BuildInheritedRevision(revisionElement, serial,
+                revision, selected.GetCurrentRevision(cell), selected.GetRevisionRoots(cell)));
             var mapping = new StorageIndexMapping(StreamObjectTypeHeaderStart.StorageIndexRevisionMapping,
                 revision, null, revisionElement, NextSerial());
             revisions.Add(revision, mapping);
@@ -92,19 +87,17 @@ public static class HistoricalGraphRestorer
         var payload = new BinaryWriterEx();
         foreach (var mapping in mappings)
         {
-            var body = new BinaryWriterEx();
-            mapping.Cell?.Serialize(body); mapping.Revision?.Serialize(body);
-            mapping.Target.Serialize(body); mapping.Serial.Serialize(body);
-            Write(payload, mapping.Type, body);
+            int length = (mapping.Cell?.GetSerializedLength() ?? 0)
+                + (mapping.Revision?.GetSerializedLength() ?? 0)
+                + mapping.Target.GetSerializedLength() + mapping.Serial.GetSerializedLength();
+            StreamObjectHeaderStart.WriteStart32Bit(payload, mapping.Type, length);
+            mapping.Cell?.Serialize(payload);
+            mapping.Revision?.Serialize(payload);
+            mapping.Target.Serialize(payload);
+            mapping.Serial.Serialize(payload);
         }
         var indexId = NextId();
-        elements.Add(indexId, new(DataElementType.StorageIndexDataElementData, indexId, NextSerial()) { Data = payload.ToArray() });
+        elements.Add(indexId, new(DataElementType.StorageIndexDataElementData, indexId, NextSerial()) { Data = payload.MoveToArray() });
         return new(GenericPartitionGraphSnapshot.Create(elements.Values, indexId, limits), knowledge);
-    }
-
-    private static void Write(BinaryWriterEx writer, StreamObjectTypeHeaderStart type, BinaryWriterEx body)
-    {
-        new StreamObjectHeaderStart32Bit(type, body.Length).Serialize(writer);
-        writer.WriteBytes(body.ToArray());
     }
 }

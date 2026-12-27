@@ -40,26 +40,22 @@ public static class StorageManifestBuilder
         ArgumentNullException.ThrowIfNull(dataElementGuid);
         ArgumentNullException.ThrowIfNull(serialNumber);
 
-        var payload = new BinaryWriterEx();
-        var mapping = new BinaryWriterEx();
-        if (emitNullManifestMapping)
-        {
-            ExGuid.Null.Serialize(mapping);
-            SerialNumber.Null.Serialize(mapping);
-        }
-
         // A FileContents StorageIndexDataElementData has no manifest mapping
         // object at all.  SharePoint's captured 13/11 response starts the
         // data payload with the next mapping/end marker; emitting a zero
         // length StorageIndexManifestMapping header (even with an empty
         // payload) shifts the remainder of the response and is rejected by
         // Word.  Metadata responses use the explicit null mapping.
+        byte[] data = [];
         if (emitNullManifestMapping)
         {
-            new StreamObjectHeaderStart16Bit(
-                StreamObjectTypeHeaderStart.StorageIndexManifestMapping,
-                mapping.Length).Serialize(payload);
-            payload.WriteBytes(mapping.ToArray());
+            const int mappingLength = 2; // The null ExGUID and serial each occupy one byte.
+            var payload = new BinaryWriterEx(sizeof(ushort) + mappingLength);
+            StreamObjectHeaderStart.WriteStart16Bit(payload, StreamObjectTypeHeaderStart.StorageIndexManifestMapping,
+                mappingLength);
+            payload.WriteByte(0);
+            payload.WriteByte(0);
+            data = payload.MoveToArray();
         }
 
         return new DataElement(
@@ -67,7 +63,7 @@ public static class StorageManifestBuilder
             dataElementGuid,
             serialNumber)
         {
-            Data = payload.ToArray(),
+            Data = data,
         };
     }
 
@@ -98,51 +94,34 @@ public static class StorageManifestBuilder
         ArgumentNullException.ThrowIfNull(revisionMapping);
         ArgumentNullException.ThrowIfNull(revisionMappingSerial);
 
-        var payload = new BinaryWriterEx();
+        int manifestLength = manifestMapping.GetSerializedLength() + manifestMappingSerial.GetSerializedLength();
+        int cellLength = cellId.GetSerializedLength() + cellMapping.GetSerializedLength()
+            + cellMappingSerial.GetSerializedLength();
+        int revisionLength = revision.GetSerializedLength() + revisionMapping.GetSerializedLength()
+            + revisionMappingSerial.GetSerializedLength();
+        var payload = new BinaryWriterEx(3 * sizeof(ushort) + manifestLength + cellLength + revisionLength);
 
-        var manifest = new BinaryWriterEx();
-        manifestMapping.Serialize(manifest);
-        manifestMappingSerial.Serialize(manifest);
-        WriteStorageIndexObject(
-            payload,
-            StreamObjectTypeHeaderStart.StorageIndexManifestMapping,
-            manifest.ToArray());
+        StreamObjectHeaderStart.WriteStart16Bit(payload, StreamObjectTypeHeaderStart.StorageIndexManifestMapping, manifestLength);
+        manifestMapping.Serialize(payload);
+        manifestMappingSerial.Serialize(payload);
 
-        var cell = new BinaryWriterEx();
-        cellId.Serialize(cell);
-        cellMapping.Serialize(cell);
-        cellMappingSerial.Serialize(cell);
-        WriteStorageIndexObject(
-            payload,
-            StreamObjectTypeHeaderStart.StorageIndexCellMapping,
-            cell.ToArray());
+        StreamObjectHeaderStart.WriteStart16Bit(payload, StreamObjectTypeHeaderStart.StorageIndexCellMapping, cellLength);
+        cellId.Serialize(payload);
+        cellMapping.Serialize(payload);
+        cellMappingSerial.Serialize(payload);
 
-        var revisionData = new BinaryWriterEx();
-        revision.Serialize(revisionData);
-        revisionMapping.Serialize(revisionData);
-        revisionMappingSerial.Serialize(revisionData);
-        WriteStorageIndexObject(
-            payload,
-            StreamObjectTypeHeaderStart.StorageIndexRevisionMapping,
-            revisionData.ToArray());
+        StreamObjectHeaderStart.WriteStart16Bit(payload, StreamObjectTypeHeaderStart.StorageIndexRevisionMapping, revisionLength);
+        revision.Serialize(payload);
+        revisionMapping.Serialize(payload);
+        revisionMappingSerial.Serialize(payload);
 
         return new DataElement(
             DataElementType.StorageIndexDataElementData,
             dataElementGuid,
             serialNumber)
         {
-            Data = payload.ToArray(),
+            Data = payload.MoveToArray(),
         };
-    }
-
-    private static void WriteStorageIndexObject(
-        BinaryWriterEx output,
-        StreamObjectTypeHeaderStart type,
-        byte[] data)
-    {
-        var header = new StreamObjectHeaderStart16Bit(type, data.Length);
-        header.Serialize(output);
-        output.WriteBytes(data);
     }
 
     /// <summary>Creates the data-element-only 13/11 response shape.</summary>
@@ -253,12 +232,10 @@ public static class StorageManifestBuilder
     {
         ArgumentNullException.ThrowIfNull(content);
 
-        var payloadWriter = new BinaryWriterEx();
-
         // Object Data BLOB stream object: header + raw data.
-        var blobHeader = new StreamObjectHeaderStart32Bit(
-            StreamObjectTypeHeaderStart.ObjectDataBLOB, content.Length);
-        blobHeader.Serialize(payloadWriter);
+        int headerSize = StreamObjectHeaderStart.Get32BitHeaderSize(content.Length);
+        var payloadWriter = new BinaryWriterEx(checked(headerSize + content.Length));
+        StreamObjectHeaderStart.WriteStart32Bit(payloadWriter, StreamObjectTypeHeaderStart.ObjectDataBLOB, content.Length);
         payloadWriter.WriteBytes(content);
 
         return new DataElement(
@@ -266,7 +243,7 @@ public static class StorageManifestBuilder
             dataElementGuid,
             serialNumber)
         {
-            Data = payloadWriter.ToArray(),
+            Data = payloadWriter.MoveToArray(),
         };
     }
 
@@ -292,31 +269,26 @@ public static class StorageManifestBuilder
         ExGuid rootDeclare,
         CellId cellId)
     {
-        var payloadWriter = new BinaryWriterEx();
+        const int schemaLength = 16;
+        int rootLength = rootDeclare.GetSerializedLength() + cellId.GetSerializedLength();
+        var payloadWriter = new BinaryWriterEx(2 * sizeof(ushort) + schemaLength + rootLength);
 
         // Storage Manifest Schema GUID: 16-bit header + 16 raw GUID bytes.
-        var schemaHeader = new StreamObjectHeaderStart16Bit(
-            StreamObjectTypeHeaderStart.StorageManifestSchemaGUID, 16);
-        schemaHeader.Serialize(payloadWriter);
+        StreamObjectHeaderStart.WriteStart16Bit(payloadWriter,
+            StreamObjectTypeHeaderStart.StorageManifestSchemaGUID, schemaLength);
         ExGuid.WriteGuid(payloadWriter, StorageManifestSchemaGuid);
 
         // Storage Manifest Root Declare: 16-bit header + Root ExGuid + Cell ID.
-        var rootWriter = new BinaryWriterEx();
-        rootDeclare.Serialize(rootWriter);
-        cellId.Serialize(rootWriter);
-        byte[] rootPayload = rootWriter.ToArray();
-
-        var rootHeader = new StreamObjectHeaderStart16Bit(
-            StreamObjectTypeHeaderStart.StorageManifestRootDeclare, rootPayload.Length);
-        rootHeader.Serialize(payloadWriter);
-        payloadWriter.WriteBytes(rootPayload);
+        StreamObjectHeaderStart.WriteStart16Bit(payloadWriter, StreamObjectTypeHeaderStart.StorageManifestRootDeclare, rootLength);
+        rootDeclare.Serialize(payloadWriter);
+        cellId.Serialize(payloadWriter);
 
         return new DataElement(
             DataElementType.StorageManifestDataElementData,
             dataElementGuid,
             serialNumber)
         {
-            Data = payloadWriter.ToArray(),
+            Data = payloadWriter.MoveToArray(),
         };
     }
 
@@ -338,24 +310,19 @@ public static class StorageManifestBuilder
         SerialNumber serialNumber,
         ExGuid currentRevision)
     {
-        var payloadWriter = new BinaryWriterEx();
-
         // Cell Manifest Current Revision: 16-bit header + revision ExGuid.
-        var revisionWriter = new BinaryWriterEx();
-        currentRevision.Serialize(revisionWriter);
-        byte[] revisionPayload = revisionWriter.ToArray();
-
-        var revisionHeader = new StreamObjectHeaderStart16Bit(
-            StreamObjectTypeHeaderStart.CellManifestCurrentRevision, revisionPayload.Length);
-        revisionHeader.Serialize(payloadWriter);
-        payloadWriter.WriteBytes(revisionPayload);
+        int revisionLength = currentRevision.GetSerializedLength();
+        var payloadWriter = new BinaryWriterEx(sizeof(ushort) + revisionLength);
+        StreamObjectHeaderStart.WriteStart16Bit(payloadWriter,
+            StreamObjectTypeHeaderStart.CellManifestCurrentRevision, revisionLength);
+        currentRevision.Serialize(payloadWriter);
 
         return new DataElement(
             DataElementType.CellManifestDataElementData,
             dataElementGuid,
             serialNumber)
         {
-            Data = payloadWriter.ToArray(),
+            Data = payloadWriter.MoveToArray(),
         };
     }
 
@@ -408,40 +375,26 @@ public static class StorageManifestBuilder
         var payloadWriter = new BinaryWriterEx();
 
         // Revision Manifest: 16-bit header + Revision ID + Base Revision ID.
-        var manifestWriter = new BinaryWriterEx();
-        revisionId.Serialize(manifestWriter);
-        baseRevisionId.Serialize(manifestWriter);
-        byte[] manifestPayload = manifestWriter.ToArray();
-
-        var manifestHeader = new StreamObjectHeaderStart16Bit(
-            StreamObjectTypeHeaderStart.RevisionManifest, manifestPayload.Length);
-        manifestHeader.Serialize(payloadWriter);
-        payloadWriter.WriteBytes(manifestPayload);
+        int manifestLength = revisionId.GetSerializedLength() + baseRevisionId.GetSerializedLength();
+        StreamObjectHeaderStart.WriteStart16Bit(payloadWriter, StreamObjectTypeHeaderStart.RevisionManifest, manifestLength);
+        revisionId.Serialize(payloadWriter);
+        baseRevisionId.Serialize(payloadWriter);
 
         // Revision Manifest Root Declare: 16-bit header + Root ExGuid + Object ExGuid.
-        var rootWriter = new BinaryWriterEx();
-        rootDeclare.Serialize(rootWriter);
-        objectDeclare.Serialize(rootWriter);
-        byte[] rootPayload = rootWriter.ToArray();
-
-        var rootHeader = new StreamObjectHeaderStart16Bit(
-            StreamObjectTypeHeaderStart.RevisionManifestRootDeclare, rootPayload.Length);
-        rootHeader.Serialize(payloadWriter);
-        payloadWriter.WriteBytes(rootPayload);
+        int rootLength = rootDeclare.GetSerializedLength() + objectDeclare.GetSerializedLength();
+        StreamObjectHeaderStart.WriteStart16Bit(payloadWriter, StreamObjectTypeHeaderStart.RevisionManifestRootDeclare, rootLength);
+        rootDeclare.Serialize(payloadWriter);
+        objectDeclare.Serialize(payloadWriter);
 
         // Revision Manifest Object Group References: one object-group ExGuid
         // per reference, in the order supplied by the caller.
         foreach (var objectGroup in objectGroups)
         {
             ArgumentNullException.ThrowIfNull(objectGroup);
-            var groupWriter = new BinaryWriterEx();
-            objectGroup.Serialize(groupWriter);
-            byte[] groupPayload = groupWriter.ToArray();
-            var groupHeader = new StreamObjectHeaderStart16Bit(
+            StreamObjectHeaderStart.WriteStart16Bit(payloadWriter,
                 StreamObjectTypeHeaderStart.RevisionManifestObjectGroupReferences,
-                groupPayload.Length);
-            groupHeader.Serialize(payloadWriter);
-            payloadWriter.WriteBytes(groupPayload);
+                objectGroup.GetSerializedLength());
+            objectGroup.Serialize(payloadWriter);
         }
 
         return new DataElement(
@@ -449,7 +402,7 @@ public static class StorageManifestBuilder
             dataElementGuid,
             serialNumber)
         {
-            Data = payloadWriter.ToArray(),
+            Data = payloadWriter.MoveToArray(),
         };
     }
 
