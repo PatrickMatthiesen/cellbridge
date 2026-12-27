@@ -195,7 +195,8 @@ public static class DocumentPublicationRules
         var fence = publication.Fence;
         if (CheckAuthority(current, publication) is { } denied) return denied;
         var lockError = publication.Receipt.Operation.Family == SaveOperationFamily.WholeFile
-            ? DocumentControlReducer.ValidateWholeFile(current, publication.Admission, publication.HostLockToken)
+            ? DocumentControlReducer.ValidateWholeFile(current, publication.Admission, publication.HostLockToken,
+                fence.ExpectedRevisionNumber)
             : DocumentControlReducer.ValidateWrite(current, publication.Admission, publication.LockAttributes);
         if (lockError is not null)
             return Error(head, lockError, "Current lock validation failed.");

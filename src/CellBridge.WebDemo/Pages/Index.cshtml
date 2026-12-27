@@ -10,7 +10,7 @@
         <div class="masthead-row">
             <div>
                 <h1>One place for<br /><em>shared files.</em></h1>
-                <p class="lede">Edit documents, workbooks and presentations in your browser or open them in desktop Office.</p>
+                <p class="lede">Write notes in your browser. Edit documents, workbooks and presentations here or in desktop Office.</p>
             </div>
             <div class="catalog-mark" aria-hidden="true"><span>CB</span><small>LIBRARY<br />/ 01</small></div>
         </div>
@@ -27,12 +27,14 @@
         <details class="create-document" open="@(Model.CreateError is not null)">
             <summary class="button button-primary">New document <span aria-hidden="true">+</span></summary>
             <form method="post" asp-page-handler="Create" class="create-form">
-                <h2>Create a test file</h2>
+                <h2>Create a file</h2>
                 <label asp-for="NewType">File type</label>
                 <select asp-for="NewType">
                     <option value="docx">Word document (.docx)</option>
                     <option value="xlsx">Excel workbook (.xlsx)</option>
                     <option value="pptx">PowerPoint presentation (.pptx)</option>
+                    <option value="md">Markdown note (.md)</option>
+                    <option value="txt">Plain text note (.txt)</option>
                 </select>
                 <label asp-for="NewName">Name</label>
                 <input asp-for="NewName" placeholder="My test document" maxlength="120" required aria-describedby="name-help" />
@@ -83,7 +85,14 @@
             @foreach (var document in Model.Documents)
             {
                 var extension = System.IO.Path.GetExtension(document.Name).TrimStart('.').ToUpperInvariant();
-                var editor = extension == "DOCX" ? "word" : extension is "XLSX" or "XLSM" ? "workbooks" : extension == "PPTX" ? "slides" : null;
+                var editor = extension switch
+                {
+                    "DOCX" => "word",
+                    "XLSX" or "XLSM" => "workbooks",
+                    "PPTX" => "slides",
+                    "MD" or "TXT" => "notes",
+                    _ => null,
+                };
                 <article class="file-card">
                     <div class="file-card-top"><span class="file-type type-@extension.ToLowerInvariant()">@(string.IsNullOrEmpty(extension) ? "FILE" : extension)</span><span class="version">v@(document.Version)</span></div>
                     <div class="file-card-body">
@@ -104,14 +113,21 @@
                         {
                             <a class="button button-primary" href="@document.OfficeLaunchUrl" title="Open @document.Name in @document.ApplicationLabel">Open in @document.ApplicationLabel <span>↗</span></a>
                         }
-                        else
+                        else if (editor is null)
                         {
                             <span class="unsupported">Office launch unavailable</span>
                         }
                         @if (editor is not null && document.ResourceId != Guid.Empty)
                         {
                             var editorUrl = Url.Content($"~/{editor}/{document.ResourceId}");
-                            <a class="button button-quiet" href="@editorUrl">Edit in browser</a>
+                            @if (editor == "notes")
+                            {
+                                <a class="button button-primary" href="@editorUrl">Open note</a>
+                            }
+                            else
+                            {
+                                <a class="button button-quiet" href="@editorUrl">Edit in browser</a>
+                            }
                         }
                         @if (document.DownloadUri is not null)
                         {

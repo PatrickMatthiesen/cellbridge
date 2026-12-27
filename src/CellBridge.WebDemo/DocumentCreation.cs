@@ -18,12 +18,12 @@ public sealed record DocumentCreationResult(
 }
 
 /// <summary>
-/// Creates demo library documents using the shared blank Office templates.
+/// Creates blank Office documents and UTF-8 notes in the demo library.
 /// </summary>
 public static class DocumentCreation
 {
     private static readonly HashSet<string> SupportedTypes =
-        new(StringComparer.OrdinalIgnoreCase) { "docx", "xlsx", "pptx" };
+        new(StringComparer.OrdinalIgnoreCase) { "docx", "xlsx", "pptx", "md", "txt" };
 
     public static DocumentCreationResult TryCreate(DocumentStore store, string? name, string? type)
     {
@@ -51,7 +51,7 @@ public static class DocumentCreation
     {
         if (string.IsNullOrWhiteSpace(type) || !SupportedTypes.Contains(type.Trim().TrimStart('.')))
         {
-            error = "Type must be one of: docx, xlsx, pptx.";
+            error = "Choose docx, xlsx, pptx, md or txt.";
             return null;
         }
 
@@ -64,6 +64,7 @@ public static class DocumentCreation
             "docx" => OfficeDocumentTemplates.CreateWordDocument(),
             "xlsx" => OfficeDocumentTemplates.CreateExcelWorkbook(),
             "pptx" => OfficeDocumentTemplates.CreatePowerPointPresentation(),
+            "md" or "txt" => Array.Empty<byte>(),
             _ => throw new InvalidOperationException("Unsupported document type."),
         };
 

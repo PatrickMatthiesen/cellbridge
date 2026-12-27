@@ -20,6 +20,7 @@ public sealed partial class CellBridgeDocumentService
         SaveWholeFileCoreAsync(resourceId, content, operationKey, actor, null, hostLockToken, cancellationToken);
 
     /// <summary>Saves against the specified lifecycle and application revision, or replays an exact accepted retry.</summary>
+    /// <remarks>UTF-8 .md and .txt notes accept conditional writes without acquiring a lease when no lock is active.</remarks>
     public ValueTask<WholeFileSaveResult> SaveWholeFileIfCurrentAsync(Guid resourceId, Stream content,
         string operationKey, CellBridgeActor actor, long expectedLifecycleGeneration, ulong expectedRevision,
         string? hostLockToken = null, CancellationToken cancellationToken = default) =>
@@ -48,7 +49,8 @@ public sealed partial class CellBridgeDocumentService
         {
             RequireExpected(before.Head);
             RequireExpected(prior.Current);
-            if (DocumentControlReducer.ValidateWholeFile(before, Admission(actor, before.Head), hostLockToken) is { } lockError)
+            if (DocumentControlReducer.ValidateWholeFile(before, Admission(actor, before.Head), hostLockToken,
+                expected?.Revision) is { } lockError)
                 throw new DocumentOperationLockException(lockError);
         }
 

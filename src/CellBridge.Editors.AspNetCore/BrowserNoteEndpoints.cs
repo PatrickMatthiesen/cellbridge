@@ -3,7 +3,6 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using CellBridge.AspNetCore;
-using CellBridge.FssHttp;
 using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.Antiforgery;
 
@@ -132,13 +131,14 @@ internal static class BrowserNoteEndpoints
         else
         {
             if (command.Text is null) return Error(400, "Send the note text.");
+            if (command.Text.Contains('\0')) return Error(422, "A note cannot contain NUL characters.");
             if (StrictUtf8.GetByteCount(command.Text) > MaxNoteBytes) return TooLarge();
             bytes = StrictUtf8.GetBytes(command.Text);
             operation = $"notes:save:{operationId:D}";
         }
 
         using var content = new MemoryStream(bytes, writable: false);
-        var result = await documents.SaveWholeFileIfCurrentAsync(id, content, operation, actor, generation, revision,
+        var result = await documents.SaveWholeFileIfCurrentAsync(id, content, operation, scoped, generation, revision,
             cancellationToken: ct);
         return Results.Json(new
         {
@@ -202,8 +202,7 @@ internal static class BrowserNoteEndpoints
 
     internal static async ValueTask<DocumentHead> ReadHeadAsync(CellBridgeDocumentService documents, Guid id,
         CellBridgeActor actor, CancellationToken ct) =>
-        await documents.ResolveAsync(new FssHttpRequest { UseResourceId = true, ResourceId = id.ToString("D") }, actor, ct)
-            ?? throw new KeyNotFoundException();
+        await documents.GetDocumentMetadataAsync(id, actor, ct);
 
     private static CellBridgeActor Scope(CellBridgeActor actor, DocumentHead head, DocumentAccess access) =>
         actor with { AccessLimit = new(head.ResourceId, access & (actor.AccessLimit?.Access ?? EditAccess))

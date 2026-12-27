@@ -70,8 +70,9 @@ public sealed class BrowserNotesEndpointTests
         await using var fixture = await StartAsync();
         var head = (await fixture.Service.CreateAsync("/Plain.txt", "Plain text"u8.ToArray(), Owner))!;
         var incompatible = (await fixture.Service.CreateAsync("/Plain.bin", [], Owner))!;
-        var invalid = (await fixture.Service.CreateAsync("/Invalid.txt", [0xff], Owner))!;
-        var oversized = (await fixture.Service.CreateAsync("/Large.md", new byte[256 * 1024 + 1], Owner))!;
+        await Assert.ThrowsAsync<InvalidDataException>(async () =>
+            await fixture.Service.CreateAsync("/Invalid.txt", [0xff], Owner));
+        var oversized = (await fixture.Service.CreateAsync("/Large.md", Encoding.UTF8.GetBytes(new string('a', 256 * 1024 + 1)), Owner))!;
         using var owner = await fixture.SignInAsync(Owner.Identity.Subject);
         var api = Api(head.ResourceId);
         var note = await owner.GetFromJsonAsync<JsonElement>(api);
@@ -97,7 +98,8 @@ public sealed class BrowserNotesEndpointTests
 
         await AssertGetStatus(Api(incompatible.ResourceId), HttpStatusCode.UnsupportedMediaType);
         await AssertGetStatus(Api(Guid.NewGuid()), HttpStatusCode.NotFound);
-        await AssertGetStatus(Api(invalid.ResourceId), HttpStatusCode.UnprocessableEntity);
+        using var nul = await SendAsync(owner, api, Command(note, "embedded\0zero"), csrf);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, nul.StatusCode);
         await AssertGetStatus(Api(oversized.ResourceId), HttpStatusCode.RequestEntityTooLarge);
         var unchanged = await owner.GetFromJsonAsync<JsonElement>(api);
         Assert.Equal(note.GetProperty("revision").GetString(), unchanged.GetProperty("revision").GetString());
@@ -107,6 +109,77 @@ public sealed class BrowserNotesEndpointTests
             using var response = await owner.GetAsync(path);
             Assert.Equal(expected, response.StatusCode);
         }
+    }
+
+    [Theory]
+    [InlineData("md", "")]
+    [InlineData("txt", "Already saved")]
+    public async Task BrowserSavesReplaysAndRestoresWithoutOverwritingAnotherWriter(string extension, string original)
+    {
+        await using var fixture = await StartAsync();
+        var head = (await fixture.Service.CreateAsync($"/shared/Plan.{extension}", Encoding.UTF8.GetBytes(original), Owner))!;
+        using var owner = await fixture.SignInAsync(Owner.Identity.Subject);
+        var api = Api(head.ResourceId);
+        var start = await owner.GetFromJsonAsync<JsonElement>(api);
+        var csrf = start.GetProperty("csrfToken").GetString();
+        var first = Command(start, "# Café\r\n- [x] One\r\n");
+        using var write = await SendAsync(owner, api, first, csrf);
+        Assert.Equal(HttpStatusCode.OK, write.StatusCode);
+        using var retry = await SendAsync(owner, api, first, csrf);
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        Assert.Equal(await write.Content.ReadAsStringAsync(), await retry.Content.ReadAsStringAsync());
+        var saved = await owner.GetFromJsonAsync<JsonElement>(api);
+        Assert.Equal("# Café\r\n- [x] One\r\n", saved.GetProperty("text").GetString());
+        Assert.Equal("2", saved.GetProperty("revision").GetString());
+
+        using var stale = await SendAsync(owner, api, Command(start, "overwritten"), csrf);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        var locks = new SharedDocumentLocks(fixture.Service);
+        Assert.True((await locks.ApplyAsync(head.ResourceId, HostLockOperation.Acquire, "editor", Owner)).Success);
+        using var blocked = await SendAsync(owner, api, Command(saved, "locked"), csrf);
+        Assert.Equal(HttpStatusCode.Locked, blocked.StatusCode);
+        Assert.True((await locks.ApplyAsync(head.ResourceId, HostLockOperation.Release, "editor", Owner)).Success);
+        using var second = await SendAsync(owner, api, Command(saved, "next"), csrf);
+        Assert.Equal(HttpStatusCode.OK, second.StatusCode);
+        var restorePath = $"{api}/versions/1/restore";
+        using var staleRestore = await SendAsync(owner, restorePath, Command(saved, null), csrf);
+        Assert.Equal(HttpStatusCode.Conflict, staleRestore.StatusCode);
+        var latest = await owner.GetFromJsonAsync<JsonElement>(api);
+        Assert.Equal("next", latest.GetProperty("text").GetString());
+        var restore = Command(latest, null);
+        using var restored = await SendAsync(owner, restorePath, restore, csrf);
+        Assert.Equal(HttpStatusCode.OK, restored.StatusCode);
+        using var repeated = await SendAsync(owner, restorePath, restore, csrf);
+        Assert.Equal(HttpStatusCode.OK, repeated.StatusCode);
+        var final = await owner.GetFromJsonAsync<JsonElement>($"/api/notes/{head.ResourceId:D}");
+        Assert.Equal(original, final.GetProperty("text").GetString());
+        Assert.Equal("4", final.GetProperty("revision").GetString());
+        var history = await owner.GetFromJsonAsync<JsonElement>(api + "/versions");
+        Assert.Equal(4, history.GetProperty("items").GetArrayLength());
+        var previous = await owner.GetFromJsonAsync<JsonElement>(api + "/versions/3");
+        Assert.Equal("next", previous.GetProperty("text").GetString());
+    }
+
+    [Theory]
+    [InlineData("md", "markdown")]
+    [InlineData("txt", "text")]
+    public async Task LibraryCreatesEmptyNotesWithOpenAndDownloadActions(string type, string format)
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        var workspace = new DocumentWorkspace(fixture.Service);
+        var result = await workspace.CreateAsync("Our plan", type, Owner, default);
+        Assert.Equal(201, result.StatusCode);
+        var id = result.Document!.ResourceId;
+        using var owner = await fixture.SignInAsync(Owner.Identity.Subject);
+        var library = await owner.GetStringAsync("/library");
+        Assert.Contains($"href=\"/notes/{id}\"", library);
+        Assert.Contains("Open note", library);
+        Assert.Contains($"download=\"Our plan.{type}\"", library);
+        var page = await owner.GetStringAsync($"/notes/{id}");
+        Assert.Contains($"data-notes-api=\"/api/notes/{id}\"", page);
+        var note = await owner.GetFromJsonAsync<JsonElement>($"/api/notes/{id}");
+        Assert.Equal(format, note.GetProperty("format").GetString());
+        Assert.Equal("", note.GetProperty("text").GetString());
     }
 
     private static Task<BrowserEditorFixture> StartAsync() => BrowserEditorFixture.StartAsync(

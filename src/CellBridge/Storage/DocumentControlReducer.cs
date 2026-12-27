@@ -118,7 +118,8 @@ public static class DocumentControlReducer
         return true;
     }
 
-    public static string? ValidateWholeFile(DocumentControlRead current, DocumentActorAdmission admission, string? token)
+    public static string? ValidateWholeFile(DocumentControlRead current, DocumentActorAdmission admission, string? token,
+        ulong? expectedRevision = null)
     {
         if (!Access(current, admission).HasFlag(DocumentAccess.Write)) return "FileUnauthorizedAccess";
         var coordination = current.Coordination;
@@ -127,8 +128,12 @@ public static class DocumentControlReducer
         if (token is not null)
             return coordination.HostLock is { } host && host.ExpiresUtc > current.UtcNow &&
                 host.Token == token && host.OwnerSubject == admission.Actor.Subject ? null : "InvalidCoauthSession";
-        return current.Head.Package.Length == 0 && !(coordination.HostLock is { } active && active.ExpiresUtc > current.UtcNow)
-            ? null : "FileAlreadyLockedOnServer";
+        if (coordination.HostLock is { } active && active.ExpiresUtc > current.UtcNow) return "FileAlreadyLockedOnServer";
+        // Text editors use revision-based concurrency. Requiring a separate lease for
+        // every autosave would strand a locked note after a client disconnect.
+        // CheckFence enforces the lifecycle and exact revision at publication.
+        if (expectedRevision.HasValue && current.Head.Package.HostFileExtension is ".md" or ".txt") return null;
+        return current.Head.Package.Length == 0 ? null : "FileAlreadyLockedOnServer";
     }
 
     public static ControlResult Apply(DocumentControlRead current, DocumentControlCommand command, StorageLimits limits)

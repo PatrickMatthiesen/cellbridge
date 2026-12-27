@@ -149,7 +149,8 @@ public static class IndexedPartitionSavePreparer
         if (hostExtension is not null && validatedFile is null && historicalPackage is null)
             return Reject(operation.RequestId, CellErrorCode.RequestNotSupported, "Standalone host files require a whole-file save.");
         var writeError = writeContext?.Operation.Family == SaveOperationFamily.WholeFile
-            ? DocumentControlReducer.ValidateWholeFile(control, admission, writeContext.HostLockToken)
+            ? DocumentControlReducer.ValidateWholeFile(control, admission, writeContext.HostLockToken,
+                writeContext.ExpectedRevisionNumber)
             : DocumentControlReducer.ValidateWrite(control, admission, attributes);
         if (writeError is { } lockError)
             return new(new(), ErrorCode: lockError);

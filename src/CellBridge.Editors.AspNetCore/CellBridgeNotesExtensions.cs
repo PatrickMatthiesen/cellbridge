@@ -39,7 +39,7 @@ public static partial class CellBridgeEditorExtensions
                     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; " +
                     "base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
                 context.Response.Headers["Referrer-Policy"] = "no-referrer";
-                return template.Render(id, "", assetUrl, apiUrl, libraryUrl);
+                return template.Render(id, "", assetUrl, apiUrl, libraryUrl, discussionUrl: "");
             })).RequireAuthorization();
 
         app.MapGet(NotesAssetPath + "/{version}/{file}", (HttpContext context, string version, string file) =>
