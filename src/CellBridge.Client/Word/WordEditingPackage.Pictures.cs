@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Serialization;
 using System.Xml.Linq;
+using CellBridge.AspNetCore;
 using DocumentFormat.OpenXml.Packaging;
 
 namespace CellBridge.Client.Word;
@@ -268,6 +269,18 @@ internal static partial class WordEditingPackage
                 return null;
             remainingInput -= (int)length;
             var base64Length = BrowserImage.Base64Length((int)length);
+
+            // Reuse admission-verified image dimensions and digest without fetching untouched media chunks.
+            if (_zip.TryGetValidatedEntry(path) is { } validated)
+            {
+                if (validated.UncompressedBytes != length || validated.Image is not { } info || info.Format != contentType)
+                    return null;
+                var cachedInlineSize = "data:;base64,".Length + contentType.Length + base64Length + info.Base64PlusCount * 5;
+                return new PictureData(
+                    includeDataUrl ? _zip.ImageReference(contentType, validated) : null,
+                    info.Width * info.Height, cachedInlineSize);
+            }
+
             byte[] bytes;
             try
             {
@@ -284,35 +297,14 @@ internal static partial class WordEditingPackage
                 return null;
             }
 
-            var size = contentType == "image/png" ? BrowserImage.ReadPngSize(bytes) : BrowserImage.ReadJpegSize(bytes);
+            var size = contentType == "image/png" ? OfficeImageMetadata.ReadPngSize(bytes) : OfficeImageMetadata.ReadJpegSize(bytes);
             if (size is not { } dimensions)
                 return null;
             // Preserve the same display budget for imported documents, object edits and replacements.
             // Count the equivalent inline JSON size without encoding or allocating a base64 string.
-            var inlineSize = "data:;base64,".Length + contentType.Length + base64Length + CountBase64PlusSigns(bytes) * 5;
+            var inlineSize = "data:;base64,".Length + contentType.Length + base64Length + OfficeImageMetadata.CountBase64PlusSigns(bytes) * 5;
             return new PictureData(includeDataUrl ? new BrowserImage(bytes, contentType) : null,
                 dimensions.Width * dimensions.Height, inlineSize);
-        }
-
-        private static int CountBase64PlusSigns(ReadOnlySpan<byte> bytes)
-        {
-            // '+' is alphabet index 62. The padded tail can produce it only in its first two sextets.
-            const int plus = 62;
-            var count = 0;
-            while (bytes.Length >= 3)
-            {
-                var group = (bytes[0] << 16) | (bytes[1] << 8) | bytes[2];
-                count += (group >> 18) == plus ? 1 : 0;
-                count += ((group >> 12) & 63) == plus ? 1 : 0;
-                count += ((group >> 6) & 63) == plus ? 1 : 0;
-                count += (group & 63) == plus ? 1 : 0;
-                bytes = bytes[3..];
-            }
-            if (!bytes.IsEmpty && (bytes[0] >> 2) == plus)
-                count++;
-            if (bytes.Length == 2 && (((bytes[0] & 3) << 4) | (bytes[1] >> 4)) == plus)
-                count++;
-            return count;
         }
     }
 }

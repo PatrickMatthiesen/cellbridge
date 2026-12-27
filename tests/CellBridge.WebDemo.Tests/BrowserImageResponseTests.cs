@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
@@ -6,6 +8,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using CellBridge.AspNetCore;
 using CellBridge.Authentication;
+using CellBridge.Client;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
 using CellBridge.Storage.Tests;
@@ -19,6 +22,236 @@ namespace CellBridge.WebDemo.Tests;
 public sealed class BrowserImageResponseTests
 {
     private const string DigestHeader = "X-CellBridge-Image-Digest";
+
+    [Theory]
+    [InlineData("word", "docx")]
+    [InlineData("slides", "pptx")]
+    [InlineData("workbooks", "xlsx")]
+    public async Task BrowserProjectionAndDeltaSaveLeaveMediaInStorage(string editor, string extension)
+    {
+        var store = new RecordingStore();
+        var service = new CellBridgeDocumentService(new(new InMemoryDocumentRepository(store), store));
+        await using var fixture = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        using var owner = await fixture.SignInAsync("owner");
+        var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        var source = editor switch
+        {
+            "word" => WordPackage(false),
+            "slides" => SlidesPackage(),
+            _ => OfficeDocumentTemplates.CreateExcelWorkbook(),
+        };
+        var bytes = StoreMediaLast(source, editor == "workbooks");
+        var original = Assert.IsType<DocumentHead>(await service.CreateAsync($"/shared/Lazy.{extension}", bytes, actor));
+        var path = $"/api/{editor}/{original.ResourceId:D}";
+        await using var before = Assert.IsType<ChunkMapStream>(await service.Provider.Packages.OpenReadAsync(original.Package));
+        var images = before.ZipIndex!.Entries.Where(e => e.FullName.EndsWith(".png", StringComparison.OrdinalIgnoreCase)).ToArray();
+        Assert.NotEmpty(images);
+        var media = images.SelectMany(e => CoveringHandles(before, e)).ToHashSet();
+        Assert.True(media.Count >= 2);
+        store.Opened.Clear();
+        var initial = await owner.GetFromJsonAsync<JsonElement>(path);
+        Assert.DoesNotContain(store.Opened, media.Contains);
+
+        if (editor != "workbooks")
+        {
+            var url = ImageUrls(initial, editor == "word", false)[0]!;
+            var expected = LargePng((byte)'a');
+            var sha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(expected));
+            var image = Assert.Single(images, e => e.UncompressedSha256 == sha256);
+            store.Opened.Clear();
+            using var conditional = new HttpRequestMessage(HttpMethod.Get, url);
+            conditional.Headers.IfNoneMatch.Add(new($"\"{ImageDigest(expected)}\"", isWeak: true));
+            using var unchanged = await owner.SendAsync(conditional);
+            Assert.Equal(HttpStatusCode.NotModified, unchanged.StatusCode);
+            Assert.Equal($"\"{ImageDigest(expected)}\"", unchanged.Headers.ETag!.Tag);
+            Assert.Empty(store.Opened);
+            Assert.Equal(expected, await owner.GetByteArrayAsync(url));
+            Assert.Equal(CoveringHandles(before, image), store.Opened);
+        }
+
+        store.Opened.Clear();
+        var change = new string(new Random(5).GetItems("abcde0123456789".ToCharArray(), 10240));
+        using var response = editor == "workbooks"
+            ? await SaveWorkbookAsync()
+            : await PostAsync(owner, path, initial, editor == "word", change);
+        var (saved, _) = await ReadAsync(response);
+        Assert.NotEqual(Version(initial), Version(saved));
+        Assert.DoesNotContain(store.Opened, media.Contains);
+        var current = await service.GetDocumentMetadataAsync(original.ResourceId, actor);
+        Assert.Null(current.Package.ContentSha256);
+        await using var after = Assert.IsType<ChunkMapStream>(await service.Provider.Packages.OpenReadAsync(current.Package));
+        foreach (var image in images)
+        {
+            var retained = Assert.Single(after.ZipIndex!.Entries, e => e.FullName == image.FullName);
+            Assert.NotEqual(image.LocalHeaderOffset, retained.LocalHeaderOffset);
+            Assert.Equal(image.LocalRecordSlices.AsEnumerable(), retained.LocalRecordSlices);
+            Assert.Equal(CoveringHandles(before, image), CoveringHandles(after, retained));
+        }
+        Assert.DoesNotContain(store.Opened, media.Contains);
+
+        async Task<HttpResponseMessage> SaveWorkbookAsync()
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, path)
+            {
+                Content = JsonContent.Create(new { version = Version(initial),
+                    changes = new[] { new { sheet = "Sheet1", address = "A1", value = change, formula = false },
+                        new { sheet = "Sheet1", address = "B1", value = "=1+1", formula = true } } })
+            };
+            request.Headers.Add(AuthenticationServices.AntiforgeryHeader, initial.GetProperty("csrfToken").GetString());
+            return await owner.SendAsync(request);
+        }
+
+        static IEnumerable<ContentHandle> CoveringHandles(ChunkMapStream package, ValidatedZipEntry entry) =>
+            package.ChunkMap.Slices.Where(s => s.StartOffset < entry.LocalHeaderOffset + entry.LocalRecordLength &&
+                s.StartOffset + s.Length > entry.LocalHeaderOffset).Select(s => s.ElementHandle).Distinct();
+    }
+
+    [Fact]
+    public async Task WorkbookSdkEditsKeepUnopenedThumbnailHandlesAcrossPartCreationAndDeletion()
+    {
+        var store = new RecordingStore();
+        var service = new CellBridgeDocumentService(new(new InMemoryDocumentRepository(store), store));
+        await using var fixture = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        using var owner = await fixture.SignInAsync("owner");
+        var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        using var template = new MemoryStream(OfficeDocumentTemplates.CreateExcelWorkbook());
+        using var cells = BrowserWorkbook.Apply(template, [
+            new("Sheet1", "A1", "Category"), new("Sheet1", "B1", "Total"),
+            new("Sheet1", "A2", "Jan"), new("Sheet1", "B2", "=1+2", Formula: true),
+            new("Sheet1", "A3", "Feb"), new("Sheet1", "B3", "5"),
+        ]);
+        using var source = new MemoryStream();
+        cells.CopyTo(source);
+        source.Position = 0;
+        var image = LargePng((byte)'c');
+        using (var sdk = System.IO.Packaging.Package.Open(source, FileMode.Open, FileAccess.ReadWrite))
+        {
+            var part = sdk.CreatePart(new Uri("/docProps/thumbnail.png", UriKind.Relative), "image/png");
+            sdk.CreateRelationship(part.Uri, System.IO.Packaging.TargetMode.Internal,
+                "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail");
+            using var target = part.GetStream();
+            target.Write(image);
+        }
+        var original = (await service.CreateAsync("/shared/Thumbnail.xlsx", StoreMediaLast(source.ToArray(), false), actor))!;
+        var path = $"/api/workbooks/{original.ResourceId:D}";
+        await using var before = Assert.IsType<ChunkMapStream>(await service.Provider.Packages.OpenReadAsync(original.Package));
+        var entry = Assert.Single(before.ZipIndex!.Entries, e => e.FullName == "docProps/thumbnail.png");
+        var media = before.ChunkMap.Slices.Where(s => s.StartOffset >= entry.LocalHeaderOffset &&
+            s.StartOffset < entry.LocalHeaderOffset + entry.LocalRecordLength).Select(s => s.ElementHandle).ToArray();
+        Assert.True(media.Length > 1);
+        store.Opened.Clear();
+        var view = await owner.GetFromJsonAsync<JsonElement>(path);
+        BrowserWorkbookEdit[] edits = [
+            new("freezePanes", "Sheet1", "B2"),
+            new("createTable", "Sheet1", "A1:B3", Name: "Sales"),
+            new("deleteTable", "Sheet1", "A2"),
+            new("addChart", "Sheet1", "A1:B3", Name: "Totals", Type: "column"),
+            new("insertRow", "Sheet1", "A1"),
+        ];
+        foreach (var edit in edits)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, path)
+            {
+                Content = JsonContent.Create(new { version = Version(view), edit })
+            };
+            request.Headers.Add(AuthenticationServices.AntiforgeryHeader, view.GetProperty("csrfToken").GetString());
+            using var response = await owner.SendAsync(request);
+            Assert.True(response.IsSuccessStatusCode, $"{edit.Kind} failed: {await response.Content.ReadAsStringAsync()}");
+            var previous = Version(view);
+            (view, _) = await ReadAsync(response);
+            Assert.NotEqual(previous, Version(view));
+            Assert.DoesNotContain(store.Opened, media.Contains);
+        }
+
+        var current = await service.GetDocumentMetadataAsync(original.ResourceId, actor);
+        await using var after = Assert.IsType<ChunkMapStream>(await service.Provider.Packages.OpenReadAsync(current.Package));
+        var retained = Assert.Single(after.ZipIndex!.Entries, e => e.FullName == entry.FullName);
+        Assert.Equal(entry.LocalRecordSlices.AsEnumerable(), retained.LocalRecordSlices);
+        Assert.All(media, handle => Assert.Contains(after.ChunkMap.Slices, s => s.ElementHandle == handle));
+        using var document = SpreadsheetDocument.Open(after, false);
+        var sheet = Assert.Single(document.WorkbookPart!.WorksheetParts);
+        Assert.Empty(sheet.TableDefinitionParts);
+        Assert.Single(sheet.DrawingsPart!.ChartParts);
+        using var actual = new MemoryStream();
+        using var thumbnail = document.ThumbnailPart!.GetStream();
+        thumbnail.CopyTo(actual);
+        Assert.Equal(image, actual.ToArray());
+    }
+
+    private static byte[] StoreMediaLast(byte[] source, bool addImage)
+    {
+        using var input = new ZipArchive(new MemoryStream(source));
+        using var result = new MemoryStream();
+        using (var output = new ZipArchive(result, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var part in input.Entries.OrderBy(e => e.FullName.EndsWith(".png", StringComparison.OrdinalIgnoreCase)))
+            {
+                using var from = part.Open();
+                using var to = output.CreateEntry(part.FullName, CompressionLevel.NoCompression).Open();
+                from.CopyTo(to);
+            }
+            if (addImage)
+            {
+                using var to = output.CreateEntry("xl/media/image1.png", CompressionLevel.NoCompression).Open();
+                to.Write(LargePng((byte)'a'));
+            }
+        }
+        return result.ToArray();
+    }
+
+    [Fact]
+    public async Task ConcurrentReadersOfOneLazyPictureShareThePayloadReadWhenOneCancels()
+    {
+        var store = new RecordingStore();
+        var service = new CellBridgeDocumentService(new(new InMemoryDocumentRepository(store), store));
+        var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        var head = (await service.CreateAsync("/shared/Lazy.docx", WordPackage(false, 1024), actor))!;
+        await using var package = Assert.IsType<ChunkMapStream>(await service.Provider.Packages.OpenReadAsync(head.Package));
+        var entry = package.ZipIndex!.Entries.First(e => e.FullName.EndsWith(".png", StringComparison.OrdinalIgnoreCase));
+        var picture = BrowserImage.CreateLazy("image/png", entry, package.ChunkMap);
+        using var cache = new BrowserImageCache(default, TimeProvider.System);
+        cache.Store(head.Package, ".docx", [picture]);
+        store.Opened.Clear();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.BeforeRead = token =>
+        {
+            started.TrySetResult();
+            return resume.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+        };
+        ValueTask<(BrowserImage? Image, bool Loaded)> Get(CancellationToken token = default) =>
+            cache.GetAsync(service, head.Package, ".docx", picture.Digest,
+                _ => throw new InvalidOperationException("The projection is cached."), token);
+
+        using var cancellation = new CancellationTokenSource();
+        var first = Get(cancellation.Token).AsTask();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var second = Get().AsTask();
+        cancellation.Cancel();
+        try { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(TimeSpan.FromSeconds(5))); }
+        finally { resume.TrySetResult(); }
+        var result = await second;
+        Assert.True(result.Image!.HasBytes);
+        Assert.Equal(picture.Digest, result.Image.Digest);
+        Assert.Same(result.Image, (await Get()).Image);
+        Assert.Single(store.Opened);
+    }
+
+    private sealed class RecordingStore : IContentStore
+    {
+        private readonly InMemoryContentStore _inner = new();
+        public ConcurrentQueue<ContentHandle> Opened { get; } = new();
+        public bool Durable => false;
+        public bool Shared => false;
+        public ValueTask<ContentHandle> WriteAsync(Stream stream, CancellationToken ct = default) => _inner.WriteAsync(stream, ct);
+        public Func<CancellationToken, Task>? BeforeRead { get; set; }
+        public async ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken ct = default)
+        {
+            Opened.Enqueue(handle);
+            if (BeforeRead is { } before) await before(ct);
+            return await _inner.OpenReadAsync(handle, ct);
+        }
+    }
 
     [Theory]
     [InlineData(true, false)]
@@ -201,7 +434,8 @@ public sealed class BrowserImageResponseTests
 
     private static string ImageDigest(byte[] image)
     {
-        byte[] content = [.. "image/png\0"u8, .. image];
+        var hash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(image));
+        byte[] content = [.. "image/png\0"u8, .. Encoding.ASCII.GetBytes(hash)];
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(content));
     }
 
@@ -215,9 +449,14 @@ public sealed class BrowserImageResponseTests
     {
         var store = new InMemoryContentStore();
         var repository = new ImageReadRepository(new InMemoryDocumentRepository(store));
-        var metadata = new MetadataReadRepository(repository);
-        var service = new CellBridgeDocumentService(new(metadata, store));
-        await using var fixture = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        var service = new CellBridgeDocumentService(new(repository, store));
+        var clock = new ImageCacheClock();
+        await using var fixture = await BrowserEditorFixture.StartAsync(services =>
+        {
+            services.AddSingleton(service);
+            services.AddSingleton(provider => new BrowserImageCache(
+                provider.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping, clock));
+        });
         using var owner = await fixture.SignInAsync("owner");
         using var reader = await fixture.SignInAsync("reader", canCreate: false);
         var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
@@ -234,9 +473,9 @@ public sealed class BrowserImageResponseTests
         var readerRead = readerFirst ? reader.GetAsync(readerPath, cancellation.Token) : null;
         await repository.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
-        // Wait for the second request's own selection and final metadata snapshot
-        // before changing the reader's grant, while the first package read is still blocked.
-        var selected = NextImageSelection(metadata);
+        // A metadata read can finish before the second reader joins the load.
+        // Observe entry into the cache lock while the first load is still blocked.
+        var selected = clock.NextLookup();
         ownerRead ??= owner.GetByteArrayAsync(ownerPath);
         readerRead ??= reader.GetAsync(readerPath, cancellation.Token);
         try
@@ -304,19 +543,21 @@ public sealed class BrowserImageResponseTests
         Assert.Equal(2, repository.Reads);
     }
 
-    private static Task NextImageSelection(MetadataReadRepository metadata)
+    private sealed class ImageCacheClock : TimeProvider
     {
-        var selected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        metadata.AfterNextRead(() =>
+        private TaskCompletionSource? _next;
+        public Task NextLookup()
         {
-            metadata.AfterNextRead(() =>
-            {
-                selected.SetResult();
-                return Task.CompletedTask;
-            });
-            return Task.CompletedTask;
-        });
-        return selected.Task;
+            var next = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Interlocked.Exchange(ref _next, next);
+            return next.Task;
+        }
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            Interlocked.Exchange(ref _next, null)?.TrySetResult();
+            return TimeProvider.System.GetUtcNow();
+        }
     }
 
     [Fact]
@@ -324,9 +565,14 @@ public sealed class BrowserImageResponseTests
     {
         var store = new InMemoryContentStore();
         var repository = new ImageReadRepository(new InMemoryDocumentRepository(store)) { BlockedReads = 2 };
-        var metadata = new MetadataReadRepository(repository);
-        var service = new CellBridgeDocumentService(new(metadata, store));
-        await using var fixture = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        var service = new CellBridgeDocumentService(new(repository, store));
+        var clock = new ImageCacheClock();
+        await using var fixture = await BrowserEditorFixture.StartAsync(services =>
+        {
+            services.AddSingleton(service);
+            services.AddSingleton(provider => new BrowserImageCache(
+                provider.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping, clock));
+        });
         using var owner = await fixture.SignInAsync("owner");
         var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
         var bytes = WordPackage(false, 1024);
@@ -345,7 +591,7 @@ public sealed class BrowserImageResponseTests
         try
         {
             await repository.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            var selected = NextImageSelection(metadata);
+            var selected = clock.NextLookup();
             queued = owner.GetByteArrayAsync(paths[2]);
             await selected.WaitAsync(TimeSpan.FromSeconds(10));
             cancel.Cancel();

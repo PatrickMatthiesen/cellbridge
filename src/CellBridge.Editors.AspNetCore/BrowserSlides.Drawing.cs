@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using System.Xml.Linq;
+using CellBridge.AspNetCore;
 using CellBridge.Client;
 using DocumentFormat.OpenXml.Packaging;
 
@@ -36,10 +37,10 @@ internal static partial class BrowserSlides
 {
     private sealed partial class Deck
     {
-        private const long MaxProjectedImages = 8 * 1024 * 1024;
+        private const long MaxProjectedImages = OfficeImageMetadata.MaxBytes;
         private readonly Dictionary<ImagePart, int?> _imageIndexes = [];
         private readonly HashSet<ImagePart> _editablePictureImages = [];
-        private readonly List<(byte[] Bytes, string ContentType)> _images = [];
+        private readonly List<BrowserImage> _images = [];
         private long _remainingImageBytes = MaxProjectedImages;
 
         private (string? Color, BrowserSlideGradient? Gradient) ReadBackground(Slide slide, out bool incomplete)
@@ -205,20 +206,31 @@ internal static partial class BrowserSlides
             if (_imageIndexes.TryGetValue(image, out var index))
                 return index;
 
-            var length = _zip.PartLength(PartPath(image));
+            var path = PartPath(image);
+            var length = _zip.PartLength(path);
             var contentType = image.ContentType;
             if (IsPreviewImage(contentType) && length > 0 && length <= _remainingImageBytes)
             {
                 _remainingImageBytes -= length;
-                _budget.Charge(length + 512);
-                using var stream = image.GetStream(FileMode.Open, FileAccess.Read);
-                var bytes = new byte[(int)length];
-                stream.ReadExactly(bytes);
-                if (contentType == "image/png" && BrowserImage.ReadPngSize(bytes) is not null ||
-                    contentType == "image/jpeg" && BrowserImage.ReadJpegSize(bytes) is not null)
-                    _editablePictureImages.Add(image);
-                index = _images.Count;
-                _images.Add((bytes, contentType));
+                if (_zip.TryGetValidatedEntry(path) is { } validated && validated.UncompressedBytes == length)
+                {
+                    if (validated.Image is { } info && info.Format == contentType)
+                        _editablePictureImages.Add(image);
+                    index = _images.Count;
+                    _images.Add(_zip.ImageReference(contentType, validated));
+                }
+                else
+                {
+                    _budget.Charge(length + 512);
+                    using var stream = image.GetStream(FileMode.Open, FileAccess.Read);
+                    var bytes = new byte[(int)length];
+                    stream.ReadExactly(bytes);
+                    if (contentType == "image/png" && OfficeImageMetadata.ReadPngSize(bytes) is not null ||
+                        contentType == "image/jpeg" && OfficeImageMetadata.ReadJpegSize(bytes) is not null)
+                        _editablePictureImages.Add(image);
+                    index = _images.Count;
+                    _images.Add(new BrowserImage(bytes, contentType));
+                }
             }
             _imageIndexes.Add(image, index);
             return index;

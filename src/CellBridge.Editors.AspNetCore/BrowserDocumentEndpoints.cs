@@ -282,8 +282,7 @@ internal static partial class BrowserDocumentEndpoints
 
     private static Task<DocumentPackage> CommitPackageAsync(HttpContext context, CellBridgeActor actor,
         DocumentPackage expected, MemoryStream updated) =>
-        BrowserCoauthor.CommitAsync(context, actor, expected, BrowserPackageInput.GetCommitBytes(updated),
-            context.RequestAborted);
+        BrowserCoauthor.CommitAsync(context, actor, expected, updated, context.RequestAborted);
 
     private static Task<IResult> PreviewWorkbook(DocumentDownload opened, WorkbookSaveRequest request,
         BrowserFormula.CalculationCache calculations)

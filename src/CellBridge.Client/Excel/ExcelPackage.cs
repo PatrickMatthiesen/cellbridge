@@ -31,6 +31,7 @@ internal sealed class ExcelPackage : IDisposable
     private readonly XElement _sheetList;
     private readonly XElement _relationships;
     private readonly RawOfficeZip.EditorInput? _editorInput;
+    private System.IO.Packaging.Package? _typedPackageView;
     private Lazy<SpreadsheetDocument>? _typedDocument;
     private Dictionary<string, (uint SheetId, XElement Table, CellRange Range)>? _tablesByName;
     private Dictionary<XElement, HashSet<string>>? _tableColumnNames;
@@ -48,7 +49,7 @@ internal sealed class ExcelPackage : IDisposable
     }
 
     internal ExcelPackage(RawOfficeZip.EditorInput input, ExcelWorkbookLimits limits, PackageMemoryBudget budget)
-        : this(input.Bytes, limits, budget, requireStandardWorkbook: true, input)
+        : this(null, limits, budget, requireStandardWorkbook: true, input)
     {
         _editorInput = input;
     }
@@ -59,17 +60,17 @@ internal sealed class ExcelPackage : IDisposable
     {
     }
 
-    private ExcelPackage(byte[] bytes, ExcelWorkbookLimits limits, PackageMemoryBudget budget,
+    private ExcelPackage(byte[]? bytes, ExcelWorkbookLimits limits, PackageMemoryBudget budget,
         bool requireStandardWorkbook, RawOfficeZip.EditorInput? editorInput, RawOfficeZip.Snapshot? snapshot = null)
     {
         _limits = limits;
         _budget = budget;
         _requireStandardWorkbook = requireStandardWorkbook;
-        if ((editorInput?.Length ?? bytes.Length) > limits.MaxPackageBytes)
+        if ((editorInput?.Length ?? bytes!.Length) > limits.MaxPackageBytes)
             throw new InvalidDataException("The workbook exceeds the package size limit.");
 
         _zip = editorInput is null
-            ? (snapshot ?? new RawOfficeZip.Snapshot(bytes)).Open(limits.PackageLimits, budget)
+            ? (snapshot ?? new RawOfficeZip.Snapshot(bytes!)).Open(limits.PackageLimits, budget)
             : new RawOfficeZip(editorInput, limits.PackageLimits, budget);
         try
         {
@@ -326,14 +327,17 @@ internal sealed class ExcelPackage : IDisposable
     {
         if (_typedDocument is null)
         {
-            if (_editorInput is not { } input)
+            if (_editorInput is null)
                 return null;
-            _typedDocument = new(() => SpreadsheetDocument.Open(
-                new MemoryStream(input.Bytes, 0, input.Length, writable: false), false, new OpenSettings
+            _typedDocument = new(() =>
+            {
+                _typedPackageView = OfficePackageView.Open(_zip, _budget);
+                return SpreadsheetDocument.Open(_typedPackageView, new OpenSettings
                 {
                     MaxCharactersInPart = _limits.MaxPartBytes,
                     MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013)
-                }));
+                });
+            });
         }
 
         var document = _typedDocument.Value;
@@ -866,12 +870,24 @@ internal sealed class ExcelPackage : IDisposable
 
     internal MemoryStream UnchangedForEditor() => _zip.UnchangedForEditor();
 
+    internal OfficePackageEdit? CreatePartEdit() =>
+        _editorInput?.ChunkMapStream is not null && !_zip.PartPaths.Any(OfficePackageView.IsInterleavedPiece)
+            ? new(_zip, _limits.PackageLimits, _budget) : null;
+
     internal MemoryStream CopyForAuthoring()
     {
         var input = _editorInput ?? throw new InvalidOperationException("Workbook authoring requires editor input.");
         Charge(input.Length);
         var copy = new MemoryStream(input.Length);
-        copy.Write(input.Content);
+        if (input.HasBytes)
+        {
+            copy.Write(input.Content);
+        }
+        else
+        {
+            using var source = _zip.OpenPackageStream();
+            source.CopyTo(copy);
+        }
         copy.Position = 0;
         return copy;
     }
@@ -996,6 +1012,7 @@ internal sealed class ExcelPackage : IDisposable
         }
         finally
         {
+            _typedPackageView?.Close();
             _zip.Dispose();
         }
     }

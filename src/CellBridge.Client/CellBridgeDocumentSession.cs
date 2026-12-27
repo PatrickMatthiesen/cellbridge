@@ -67,15 +67,21 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     internal bool IsReader => _options.Mode == CellBridgeDocumentSessionMode.Reader;
     internal bool IsEagerWriter => _options.Mode == CellBridgeDocumentSessionMode.EagerWriter;
 
-    public static async Task<CellBridgeDocumentSession> OpenAsync(ICellBridgeClientTransport transport, Uri documentUri,
-        CellBridgeDocumentSessionOptions? options = null, CancellationToken cancellationToken = default)
+    public static Task<CellBridgeDocumentSession> OpenAsync(ICellBridgeClientTransport transport, Uri documentUri,
+        CellBridgeDocumentSessionOptions? options = null, CancellationToken cancellationToken = default) =>
+        OpenCoreAsync(transport, documentUri, options ?? new(), synchronize: true, cancellationToken);
+
+    internal static async Task<CellBridgeDocumentSession> OpenCoreAsync(ICellBridgeClientTransport transport, Uri documentUri,
+        CellBridgeDocumentSessionOptions options, bool synchronize, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(documentUri);
         if (!documentUri.IsAbsoluteUri || documentUri.Scheme is not ("http" or "https"))
             throw new ArgumentException("An absolute HTTP(S) document URI is required.", nameof(documentUri));
 
-        options ??= new();
+        if (!synchronize && (options.HostManagedCommit is null || options.AutomaticallyRenewParticipation ||
+            options.Mode != CellBridgeDocumentSessionMode.EagerWriter))
+            throw new InvalidOperationException("Only a one-shot host commit can use an already selected package.");
         ValidateOptions(options);
         var session = new CellBridgeDocumentSession(transport, documentUri, options);
         try
@@ -101,7 +107,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 }
             }
             cancellationToken.ThrowIfCancellationRequested();
-            await session.SyncCoreAsync(cancellationToken);
+            if (synchronize) await session.SyncCoreAsync(cancellationToken);
             if (realTimeTarget is { } target)
             {
                 try
@@ -312,6 +318,54 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             return result;
         }
         finally { _gate.Release(); }
+    }
+
+    // A one-shot editor already opened the immutable package through the host's authorized
+    // reader. The normal PutChanges path fences that exact version. BrowserCoauthor verifies
+    // the accepted receipt and digest, so no client graph download or retry is needed.
+    internal async Task<CellBridgeCommitResult> CommitHostDeltaAsync(CompositePackageStream edit,
+        IDocumentRepository repository, CancellationToken cancellationToken)
+    {
+        ThrowIfClosing();
+        if (_options.HostManagedCommit is not { ExpectedPackage: var expected } || !_joinedAsWriter ||
+            _state is not null || _lastSubmittedPackageDigest is not null || edit.ParentPackage != expected ||
+            edit.Length > _options.MaxPackageBytes || edit.ParentChunkMap.PackageDigest != expected.PackageDigest)
+            throw new InvalidOperationException("The selected document does not match the host edit.");
+
+        var root = expected.Root;
+        var index = IndexedDocumentGraph.Restore(root.StorageIndex);
+        var cell = IndexedDocumentGraph.Restore(root.Cell);
+        var manifest = await repository.FindMappingAsync(root.Scope, root.StorageIndex, new(IndexedMappingKind.Manifest), cancellationToken);
+        var currentCell = await repository.FindMappingAsync(root.Scope, root.StorageIndex, new(IndexedMappingKind.Cell, root.Cell), cancellationToken);
+        if (manifest is null || currentCell is null)
+            return new(CellBridgeCommitStatus.Conflict, index.ToString());
+
+        var prior = new DataElement(DataElementType.StorageIndexDataElementData, index, SerialNumber.Null)
+        {
+            Data = StorageIndexPatch.Serialize([
+                new(StreamObjectTypeHeaderStart.StorageIndexManifestMapping, null, null,
+                    IndexedDocumentGraph.Restore(manifest.Target), new(manifest.Serial.Guid, manifest.Serial.Value)),
+                new(StreamObjectTypeHeaderStart.StorageIndexCellMapping, null, cell,
+                    IndexedDocumentGraph.Restore(currentCell.Target), new(currentCell.Serial.Guid, currentCell.Serial.Value)),
+            ]),
+        };
+        var (binary, digest) = DocumentSessionGraph.CreateDeltaSave(prior, cell, edit, _options.MaxGraphBytes, cancellationToken);
+        _lastSubmittedPackageDigest = digest;
+        var upload = CreateCellRequest(Guid.Empty, binary);
+        upload.SubRequestDataAttributes["CoauthVersioning"] = "false";
+        var request = CreateRequest(upload);
+        request.ExpectedPackage = expected;
+        var outer = await SendSingleAsync(request, cancellationToken);
+        if (outer.FailedCoalesceHResult is not null)
+            return new(CellBridgeCommitStatus.OutcomeUnknown, index.ToString());
+        var (_, operation) = ReadCell(outer, RequestTypes.PutChanges);
+        if (operation is { Status: true, Error: { Type: ErrorType.Cell, ErrorCode: (ulong)CellErrorCode.CoherencyFailure } })
+            return new(CellBridgeCommitStatus.Conflict, index.ToString());
+        CheckCellError(operation.Status, operation.Error);
+        var saved = (operation.Data as PutChangesSubResponseData)?.PutChangesResponse?.AppliedStorageIndexID;
+        if (saved is null || saved.IsNull)
+            throw new InvalidDataException("Save omitted its applied storage index identifier.");
+        return new(CellBridgeCommitStatus.Committed, saved.ToString());
     }
 
     internal bool HasPendingCommit(string revision, byte[] package) =>

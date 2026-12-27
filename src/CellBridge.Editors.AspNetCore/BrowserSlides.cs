@@ -9,7 +9,7 @@ using DocumentFormat.OpenXml.Packaging;
 namespace CellBridge.Editors.AspNetCore;
 
 internal sealed record BrowserDeck(double Width, double Height, BrowserSlide[] Slides, bool ReadOnly = false,
-    [property: JsonIgnore] (byte[] Bytes, string ContentType)[]? Pictures = null,
+    [property: JsonIgnore] BrowserImage[]? Pictures = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool SlideManagementReadOnly = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BrowserSlideThemePalette[]? ThemePalettes = null)
 {
@@ -113,7 +113,7 @@ internal static partial class BrowserSlides
         var inputPackage = RawOfficeZip.EditorInput.Read(input, Limits.MaxPackageBytes,
             "The presentation exceeds the browser's file size limit.", projectSavedPackage);
         var budget = new PackageMemoryBudget(Limits.MaxSessionBytes);
-        budget.Charge(inputPackage.Bytes.LongLength + inputPackage.BufferCapacity);
+        budget.Charge(inputPackage.AllocatedBytes + inputPackage.BufferCapacity);
         try
         {
             using var zip = new RawOfficeZip(inputPackage, Limits, budget);

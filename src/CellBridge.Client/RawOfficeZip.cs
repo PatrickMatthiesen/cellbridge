@@ -1,26 +1,33 @@
+using CellBridge.AspNetCore;
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Text;
 using System.Xml;
 using System.Xml.Linq;
+using CellBridge.Storage.Abstractions;
 using CellBridge.Xml;
 
 namespace CellBridge.Client;
 
-/// <summary>Rebuilds the ZIP directory and copies untouched local records verbatim.</summary>
+/// <summary>Rebuilds the ZIP directory and copies untouched local records verbatim, supporting lazy stream backing.</summary>
 internal sealed class RawOfficeZip : IDisposable
 {
-    private const uint EndSignature = 0x06054b50;
     private const uint DirectorySignature = 0x02014b50;
     private const uint LocalSignature = 0x04034b50;
     private static readonly Uri PackageRoot = new("https://package.invalid/");
-    private readonly byte[] _bytes;
+    private readonly byte[]? _bytes;
+    private readonly ChunkMapStream? _chunkMapStream;
+    private readonly CompositePackageStream? _compositeStream;
+    private readonly Stream _stream;
     private readonly int _packageLength;
-    private readonly ZipArchive _archive;
+    private readonly ZipArchive? _archive;
     private readonly int _end;
     private readonly int _directory;
+    private readonly byte[] _centralAndEnd;
     private readonly Entry[] _entries;
     private readonly Entry[] _localEntries;
-    private readonly Dictionary<string, ZipArchiveEntry> _parts;
+    private readonly Dictionary<string, Entry> _parts;
+    private readonly IReadOnlyDictionary<string, ValidatedZipEntry>? _validatedEntries;
     private bool _ownsValidatedEditorInput;
 
     // The owner supplies private, immutable bytes for a single revision. A fresh archive still
@@ -41,24 +48,60 @@ internal sealed class RawOfficeZip : IDisposable
 
     internal sealed class EditorInput
     {
+        private readonly byte[]? _bytes;
+
         private EditorInput(byte[] bytes, int length, int bufferCapacity, bool verifiedProjection)
         {
-            Bytes = bytes;
+            _bytes = bytes;
             Length = length;
             BufferCapacity = bufferCapacity;
             VerifiedProjection = verifiedProjection;
         }
 
-        // The budget charges the entire allocation. Only the logical package
-        // is available to ZIP readers, hashes and the commit.
-        internal byte[] Bytes { get; }
+        private EditorInput(ChunkMapStream chunkMapStream, int length)
+        {
+            ChunkMapStream = chunkMapStream;
+            Length = length;
+            VerifiedProjection = chunkMapStream.ZipIndex is not null;
+        }
+
+        private EditorInput(CompositePackageStream compositeStream, int length)
+        {
+            CompositeStream = compositeStream;
+            Length = length;
+            VerifiedProjection = true;
+        }
+
+        internal byte[] Bytes => _bytes ?? throw new InvalidOperationException("Stream-backed editor input has no contiguous byte buffer.");
+        internal bool HasBytes => _bytes is not null;
+        internal ChunkMapStream? ChunkMapStream { get; }
+        internal CompositePackageStream? CompositeStream { get; }
         internal int Length { get; }
+        internal long AllocatedBytes => _bytes?.LongLength ?? 0;
         internal ReadOnlySpan<byte> Content => Bytes.AsSpan(0, Length);
         internal int BufferCapacity { get; }
         internal bool VerifiedProjection { get; }
+        internal string? KnownPackageDigest => ChunkMapStream?.ChunkMap.PackageDigest ??
+            (CompositeStream is { } edit ? DocumentSessionGraph.ComputeEditDigest(edit) : null);
 
         internal static EditorInput Read(Stream input, long maxBytes, string sizeError, bool projectSavedPackage = false)
         {
+            if (input is ChunkMapStream chunkMap && chunkMap.CanSeek && chunkMap.Position == 0)
+            {
+                if (chunkMap.Length > maxBytes || chunkMap.Length > Array.MaxLength)
+                    throw new InvalidDataException(sizeError);
+                chunkMap.Position = chunkMap.Length;
+                return new EditorInput(chunkMap, (int)chunkMap.Length);
+            }
+
+            if (input is CompositePackageStream composite && composite.CanSeek && composite.Position == 0)
+            {
+                if (composite.Length > maxBytes || composite.Length > Array.MaxLength)
+                    throw new InvalidDataException(sizeError);
+                composite.Position = composite.Length;
+                return new EditorInput(composite, (int)composite.Length);
+            }
+
             if (projectSavedPackage && input is EditorOutputStream output &&
                 output.CanSeek && output.Position == 0)
             {
@@ -118,7 +161,8 @@ internal sealed class RawOfficeZip : IDisposable
     internal static ReadOnlyMemory<byte>? GetEditorCommitBytes(MemoryStream package) =>
         package is EditorOutputStream output ? output.GetCommitBytes() : default(ReadOnlyMemory<byte>?);
 
-    private sealed record Entry(string Name, int CentralOffset, int CentralLength, int LocalOffset, int CompressedSize)
+    private sealed record Entry(string Name, int CentralOffset, int CentralLength, int LocalOffset, int CompressedSize,
+        long Length, uint ExternalAttributes, ZipArchiveEntry? ArchiveEntry)
     {
         internal int LocalLength { get; set; }
     }
@@ -130,77 +174,178 @@ internal sealed class RawOfficeZip : IDisposable
     }
 
     internal RawOfficeZip(EditorInput input, OfficePackageLimits limits, PackageMemoryBudget budget)
-        : this(input.Bytes, input.Length, limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries,
-            validateExpanded: !input.VerifiedProjection)
+        : this(
+            input.HasBytes ? input.Bytes : null,
+            input.ChunkMapStream,
+            input.CompositeStream,
+            input.Length,
+            limits.MaxExpandedBytes,
+            budget,
+            limits.MaxPartBytes,
+            limits.MaxEntries,
+            validateExpanded: !input.VerifiedProjection,
+            skipLocalHeaderReads: input.VerifiedProjection)
     {
-        _ownsValidatedEditorInput = !input.VerifiedProjection;
+        _ownsValidatedEditorInput = !input.VerifiedProjection || input.ChunkMapStream is not null;
     }
 
     private RawOfficeZip(byte[] buffer, int packageLength, long maxExpandedBytes, PackageMemoryBudget budget,
         long maxPartBytes, int maxEntries, bool validateExpanded, IReadOnlyList<long>? writtenPartLengths = null)
+        : this(buffer, null, null, packageLength, maxExpandedBytes, budget, maxPartBytes, maxEntries,
+            validateExpanded, skipLocalHeaderReads: false, writtenPartLengths)
+    {
+    }
+
+    private RawOfficeZip(byte[]? buffer, ChunkMapStream? chunkMapStream, CompositePackageStream? compositeStream,
+        int packageLength, long maxExpandedBytes, PackageMemoryBudget budget,
+        long maxPartBytes, int maxEntries, bool validateExpanded, bool skipLocalHeaderReads,
+        IReadOnlyList<long>? writtenPartLengths = null)
     {
         _bytes = buffer;
+        _chunkMapStream = chunkMapStream;
+        _compositeStream = compositeStream;
         _packageLength = packageLength;
-        var bytes = buffer.AsSpan(0, packageLength);
-        _end = FindEnd(bytes);
-        if (_end < 0)
-            throw new InvalidDataException("The package ZIP directory is missing.");
-        var directory = U32(bytes, _end + 16);
-        var size = U32(bytes, _end + 12);
-        var count = U16(bytes, _end + 10);
-        if (U32(bytes, _end + 4) != 0 || count != U16(bytes, _end + 8) ||
-            count == ushort.MaxValue || (long)directory + size != _end)
-            throw new InvalidDataException("A single-disk ZIP32 package is required.");
-        if (count > maxEntries)
-            throw new InvalidDataException("The package exceeds the ZIP entry limit.");
-        _directory = (int)directory;
-        budget.Charge(count * 640L + size * 2L + 65_536);
 
-        _archive = new ZipArchive(new MemoryStream(buffer, 0, packageLength, writable: false));
+        if (chunkMapStream?.ZipIndex is { } zipIndex)
+        {
+            var dict = new Dictionary<string, ValidatedZipEntry>(zipIndex.Entries.Length, StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in zipIndex.Entries)
+                dict.TryAdd(entry.FullName, entry);
+            _validatedEntries = dict;
+        }
+        else if (compositeStream?.ProjectedEntries is { } projected)
+        {
+            _validatedEntries = projected;
+        }
+
+        if (buffer is not null)
+        {
+            _stream = new MemoryStream(buffer, 0, packageLength, writable: false);
+        }
+        else if (chunkMapStream is not null)
+        {
+            _stream = chunkMapStream.CreateIndependentView();
+        }
+        else if (compositeStream is not null)
+        {
+            _stream = compositeStream.CreateIndependentView();
+        }
+        else
+        {
+            throw new ArgumentException("RawOfficeZip requires a byte buffer or seekable package stream.");
+        }
+
         try
         {
-            if (_archive.Entries.Count != count || (writtenPartLengths is not null && writtenPartLengths.Count != count))
+            int tailStart = 0;
+            byte[] tailBuf;
+            if (buffer is not null)
+            {
+                _end = OfficePackageValidation.FindEnd(buffer.AsSpan(0, packageLength));
+                tailBuf = [];
+            }
+            else
+            {
+                int maxTail = Math.Min(packageLength, 22 + ushort.MaxValue);
+                int lastLeaf = chunkMapStream?.ChunkMap.Slices.LastOrDefault().Length ?? maxTail;
+                int tailLength = Math.Min(22, maxTail);
+                while (true)
+                {
+                    tailStart = packageLength - tailLength;
+                    tailBuf = new byte[tailLength];
+                    ReadExactFromStream(_stream, tailStart, tailBuf);
+                    int relEnd = OfficePackageValidation.FindEnd(tailBuf);
+                    _end = relEnd < 0 ? -1 : tailStart + relEnd;
+                    if (_end >= 0 || tailLength == maxTail) break;
+                    tailLength = lastLeaf > tailLength ? Math.Min(lastLeaf, maxTail) : maxTail;
+                }
+            }
+            if (_end < 0)
+                throw new InvalidDataException("The package ZIP directory is missing.");
+
+            ReadOnlySpan<byte> eocdSpan = buffer is not null
+                ? buffer.AsSpan(_end, packageLength - _end)
+                : tailBuf.AsSpan(_end - tailStart);
+            var directory = U32(eocdSpan, 16);
+            var size = U32(eocdSpan, 12);
+            var count = U16(eocdSpan, 10);
+            if (U32(eocdSpan, 4) != 0 || count != U16(eocdSpan, 8) ||
+                count == ushort.MaxValue || (long)directory + size != _end)
+                throw new InvalidDataException("A single-disk ZIP32 package is required.");
+            if (count > maxEntries)
+                throw new InvalidDataException("The package exceeds the ZIP entry limit.");
+            _directory = (int)directory;
+            budget.Charge(count * 640L + size * 2L + 65_536);
+
+            int centralAndEndLength = packageLength - _directory;
+            _centralAndEnd = new byte[centralAndEndLength];
+            if (buffer is not null)
+                buffer.AsSpan(_directory, centralAndEndLength).CopyTo(_centralAndEnd);
+            else
+                ReadExactFromStream(_stream, _directory, _centralAndEnd);
+
+            // ZipArchive scans backwards past the directory, even with no ZIP comment.
+            // On a validated stream that probe alone can fetch the last image. Use our
+            // parsed directory and open only requested records for these packages.
+            if (buffer is not null || !skipLocalHeaderReads)
+            {
+                _stream.Position = 0;
+                _archive = new ZipArchive(_stream, ZipArchiveMode.Read, leaveOpen: true);
+            }
+            if ((_archive is not null && _archive.Entries.Count != count) ||
+                (writtenPartLengths is not null && writtenPartLengths.Count != count))
                 throw new InvalidDataException("The ZIP directory entry count is invalid.");
             _entries = new Entry[count];
-            _parts = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+            _parts = new Dictionary<string, Entry>(count, StringComparer.OrdinalIgnoreCase);
             var centralOffset = _directory;
             long expanded = 0;
             Span<byte> expandedBuffer = validateExpanded ? stackalloc byte[8192] : [];
             for (var i = 0; i < count; i++)
             {
-                if (centralOffset > _end - 46 || U32(bytes, centralOffset) != DirectorySignature ||
-                    U16(bytes, centralOffset + 34) != 0 || (U16(bytes, centralOffset + 8) & 1) != 0)
+                int rel = centralOffset - _directory;
+                if (centralOffset > _end - 46 || U32(_centralAndEnd, rel) != DirectorySignature ||
+                    U16(_centralAndEnd, rel + 34) != 0 || (U16(_centralAndEnd, rel + 8) & 1) != 0)
                     throw new InvalidDataException("The ZIP directory contains an unsupported entry.");
-                var nameSize = U16(bytes, centralOffset + 28);
-                var centralLength = 46 + nameSize + U16(bytes, centralOffset + 30) + U16(bytes, centralOffset + 32);
-                var localOffset = U32(bytes, centralOffset + 42);
-                var compressedSize = U32(bytes, centralOffset + 20);
+                var nameSize = U16(_centralAndEnd, rel + 28);
+                var centralLength = 46 + nameSize + U16(_centralAndEnd, rel + 30) + U16(_centralAndEnd, rel + 32);
+                var localOffset = U32(_centralAndEnd, rel + 42);
+                var compressedSize = U32(_centralAndEnd, rel + 20);
                 if (centralLength > _end - centralOffset || localOffset > int.MaxValue || compressedSize > int.MaxValue)
                     throw new InvalidDataException("The ZIP entry extends past the directory or uses ZIP64.");
-                var part = _archive.Entries[i];
-                if (!_parts.TryAdd(part.FullName, part))
+                var archiveEntry = _archive?.Entries[i];
+                var name = archiveEntry?.FullName ?? Encoding.UTF8.GetString(_centralAndEnd, rel + 46, nameSize);
+                var part = new Entry(name, centralOffset, centralLength, (int)localOffset, (int)compressedSize,
+                    archiveEntry?.Length ?? U32(_centralAndEnd, rel + 24), U32(_centralAndEnd, rel + 38), archiveEntry);
+                if (!_parts.TryAdd(name, part))
                     throw new InvalidDataException("The package contains duplicate part names.");
-                _entries[i] = new Entry(part.FullName, centralOffset, centralLength, (int)localOffset, (int)compressedSize);
+                _entries[i] = part;
                 centralOffset += centralLength;
                 if (part.Length > maxPartBytes || part.Length > maxExpandedBytes - expanded)
                     throw new InvalidDataException("The package exceeds the expanded size limit.");
                 if (writtenPartLengths is not null && writtenPartLengths[i] != part.Length)
                     throw new InvalidDataException("The ZIP entry expanded size does not match its header.");
                 if (validateExpanded)
-                    ValidateExpandedSize(part, expandedBuffer, maxExpandedBytes - expanded);
+                    ValidateExpandedSize(archiveEntry!, expandedBuffer, maxExpandedBytes - expanded);
                 expanded += part.Length;
             }
             if (centralOffset != _end)
                 throw new InvalidDataException("The ZIP directory length is invalid.");
             _localEntries = _entries.OrderBy(entry => entry.LocalOffset).ToArray();
-            ValidateLocalRecords();
+            ValidateLocalRecords(skipLocalHeaderReads);
             ExpandedBytes = expanded;
         }
         catch
         {
-            _archive.Dispose();
+            _archive?.Dispose();
+            _stream.Dispose();
             throw;
         }
+    }
+
+    private static void ReadExactFromStream(Stream stream, long offset, Span<byte> destination)
+    {
+        stream.Position = offset;
+        stream.ReadExactly(destination);
     }
 
     private static void ValidateExpandedSize(ZipArchiveEntry part, Span<byte> buffer, long remainingBytes)
@@ -225,14 +370,61 @@ internal sealed class RawOfficeZip : IDisposable
     internal bool ContainsPathPrefix(string prefix) =>
         _parts.Keys.Any(path => path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
     internal long PartLength(string part) => GetPart(part).Length;
-    internal string? FindPartPath(string part) => _parts.GetValueOrDefault(part)?.FullName;
-    internal Stream OpenPart(string part) => GetPart(part).Open();
-    internal Stream OpenPackageStream() => new MemoryStream(_bytes, 0, _packageLength, writable: false);
+    internal string? FindPartPath(string part) => _parts.GetValueOrDefault(part)?.Name;
+    internal BrowserImage ImageReference(string contentType, ValidatedZipEntry entry) =>
+        BrowserImage.CreateLazy(contentType, entry, _chunkMapStream?.ChunkMap ?? _compositeStream!.ParentChunkMap);
+
+    internal ValidatedZipEntry? TryGetValidatedEntry(string part) => _validatedEntries?.GetValueOrDefault(part);
+    internal Stream OpenPart(string part) => OpenPart(GetPart(part));
+
+    private Stream OpenPart(Entry entry)
+    {
+        if (entry.ArchiveEntry is { } original)
+            return original.Open();
+
+        int headerLength;
+        if (TryGetValidatedEntry(entry.Name) is { } retained)
+        {
+            // An edit may have moved this record, but its header is unchanged.
+            headerLength = retained.LocalHeaderLength;
+        }
+        else
+        {
+            // A generated replacement is absent from the source validation index.
+            Span<byte> header = stackalloc byte[30];
+            ReadExactFromStream(_stream, entry.LocalOffset, header);
+            if (U32(header, 0) != LocalSignature)
+                throw new InvalidDataException("The ZIP local record is invalid.");
+            headerLength = 30 + U16(header, 26) + U16(header, 28);
+        }
+
+        if (headerLength > entry.LocalLength - entry.CompressedSize)
+            throw new InvalidDataException("The ZIP entry overlaps another record.");
+        var payload = new OfficePackageValidation.BoundedSubStream(_stream,
+            entry.LocalOffset + headerLength, entry.CompressedSize);
+        return U16(_centralAndEnd, entry.CentralOffset - _directory + 10) switch
+        {
+            0 => payload,
+            8 => new DeflateStream(payload, CompressionMode.Decompress),
+            _ => throw new InvalidDataException("The ZIP entry uses unsupported compression."),
+        };
+    }
+
+    internal Stream OpenPackageStream()
+    {
+        if (_bytes is not null)
+            return new MemoryStream(_bytes, 0, _packageLength, writable: false);
+        if (_chunkMapStream is not null)
+            return _chunkMapStream.CreateIndependentView();
+        if (_compositeStream is not null)
+            return _compositeStream.CreateIndependentView();
+        throw new InvalidOperationException("No backing stream available.");
+    }
 
     internal string? ReadRootAttribute(string part, XName name)
     {
         var entry = GetPart(part);
-        using var stream = entry.Open();
+        using var stream = OpenPart(entry);
         using var reader = XmlReader.Create(stream, new XmlReaderSettings
         {
             DtdProcessing = DtdProcessing.Prohibit,
@@ -253,7 +445,7 @@ internal sealed class RawOfficeZip : IDisposable
             MaxCharactersInDocument = entry.Length,
         };
         budget.Charge(entry.Length * 4);
-        using var stream = entry.Open();
+        using var stream = OpenPart(entry);
         using var reader = XmlReader.Create(stream, settings);
         Action<XmlReader> checkNode = node =>
         {
@@ -268,24 +460,33 @@ internal sealed class RawOfficeZip : IDisposable
         return XDocument.Load(checkedReader, LoadOptions.PreserveWhitespace);
     }
 
-    private ZipArchiveEntry GetPart(string part) => _parts.TryGetValue(part, out var entry)
+    private Entry GetPart(string part) => _parts.TryGetValue(part, out var entry)
         ? entry : throw new InvalidDataException($"The package is missing '{part}'.");
 
     internal MemoryStream RewriteForEditor(IReadOnlyDictionary<string, XDocument> changes, IReadOnlySet<string> removed,
         OfficePackageLimits limits, PackageMemoryBudget budget, (string Path, ReadOnlyMemory<byte> Data)? addedPart = null,
         (string Path, ReadOnlyMemory<byte> Data)? replacedPart = null,
-        IReadOnlyList<(string Path, ReadOnlyMemory<byte> Data)>? additionalParts = null)
+        IReadOnlyList<(string Path, ReadOnlyMemory<byte> Data)>? additionalParts = null,
+        IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? sdkParts = null)
     {
         RequireValidatedEditorInput();
-        return new EditorOutputStream(Rewrite(changes, removed, limits, budget, addedPart, replacedPart, additionalParts), verified: true);
+        var edit = PlanRewrite(changes, removed, limits, budget, addedPart, replacedPart, additionalParts, sdkParts);
+        return _chunkMapStream is not null
+            ? new CompositePackageStream(_chunkMapStream, edit.Segments, edit.Length, edit.ProjectedEntries)
+            : new EditorOutputStream(Materialize(edit), verified: true);
     }
 
     internal MemoryStream UnchangedForEditor()
     {
         RequireValidatedEditorInput();
         _ownsValidatedEditorInput = false;
-        return new EditorOutputStream(_bytes, verified: true, _packageLength);
+        return _chunkMapStream is not null
+            ? new CompositePackageStream(_chunkMapStream, UnchangedSegments(), _packageLength, _validatedEntries)
+            : new EditorOutputStream(_bytes!, verified: true, _packageLength);
     }
+
+    private ZipSegment[] UnchangedSegments() =>
+        _packageLength == 0 ? [] : [ZipSegment.FromParent(0, _packageLength)];
 
     private void RequireValidatedEditorInput()
     {
@@ -293,27 +494,155 @@ internal sealed class RawOfficeZip : IDisposable
             throw new InvalidOperationException("Editor output requires a fully validated editor input snapshot.");
     }
 
-    internal byte[] Rewrite(IReadOnlyDictionary<string, XDocument> changes, IReadOnlySet<string> removed,
-        OfficePackageLimits limits, PackageMemoryBudget budget, (string Path, ReadOnlyMemory<byte> Data)? addedPart = null,
-        (string Path, ReadOnlyMemory<byte> Data)? replacedPart = null,
-        IReadOnlyList<(string Path, ReadOnlyMemory<byte> Data)>? additionalParts = null)
+    private readonly record struct RewritePlan(ZipSegment[] Segments, int Length,
+        IReadOnlyDictionary<string, ValidatedZipEntry>? ProjectedEntries);
+
+    // One rewrite plan serves the byte-returning client API and the browser's
+    // stream. Only the former needs to copy the retained local records.
+    private RewritePlan PlanRewrite(IReadOnlyDictionary<string, XDocument> changes, IReadOnlySet<string> removed,
+        OfficePackageLimits limits, PackageMemoryBudget budget, (string Path, ReadOnlyMemory<byte> Data)? addedPart,
+        (string Path, ReadOnlyMemory<byte> Data)? replacedPart,
+        IReadOnlyList<(string Path, ReadOnlyMemory<byte> Data)>? additionalParts,
+        IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? sdkParts = null)
     {
         var binaryAdditions = additionalParts ?? [];
         if (addedPart is { } binaryAddition)
             binaryAdditions = [binaryAddition, .. binaryAdditions];
 
-        if (changes.Count == 0 && removed.Count == 0 && binaryAdditions.Count == 0 && replacedPart is null)
+        if (changes.Count == 0 && removed.Count == 0 && binaryAdditions.Count == 0 && replacedPart is null && sdkParts is not { Count: > 0 })
         {
             if (_packageLength > limits.MaxPackageBytes)
                 throw new InvalidDataException("The edited file exceeds the package size limit.");
-            return _bytes.AsSpan(0, _packageLength).ToArray();
+            return new(UnchangedSegments(), _packageLength, _validatedEntries);
         }
 
-        long replacedLength = 0;
+        var (changedZip, changedNames, added, entryCount, prefixLength, endLength, packageLength) =
+            BuildChangedParts(changes, removed, limits, budget, binaryAdditions, replacedPart, sdkParts);
+        using (changedZip)
+        {
+            var segments = new List<ZipSegment>();
+            if (prefixLength > 0)
+                AppendSourceSegment(segments, 0, prefixLength);
+
+            var position = prefixLength;
+            var offsets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in _localEntries)
+            {
+                if (removed.Contains(entry.Name))
+                    continue;
+                offsets.Add(entry.Name, position);
+                if (changedNames.TryGetValue(entry.Name, out var replacement))
+                {
+                    segments.Add(ZipSegment.FromBytes(changedZip._bytes!.AsMemory(replacement.LocalOffset, replacement.LocalLength)));
+                    position += replacement.LocalLength;
+                }
+                else
+                {
+                    AppendSourceSegment(segments, entry.LocalOffset, entry.LocalLength);
+                    position += entry.LocalLength;
+                }
+            }
+            foreach (var entry in added)
+            {
+                offsets.Add(entry.Name, position);
+                segments.Add(ZipSegment.FromBytes(changedZip._bytes!.AsMemory(entry.LocalOffset, entry.LocalLength)));
+                position += entry.LocalLength;
+            }
+
+            var directoryOffset = position;
+            int tailCapacity = (int)packageLength - directoryOffset;
+            var tailBytes = new byte[tailCapacity];
+            int tailPos = 0;
+            foreach (var entry in _entries)
+            {
+                if (removed.Contains(entry.Name))
+                    continue;
+                if (changedNames.TryGetValue(entry.Name, out var replacement))
+                    changedZip.WriteCentral(tailBytes, ref tailPos, replacement, offsets[entry.Name]);
+                else
+                    WriteCentral(tailBytes, ref tailPos, entry, offsets[entry.Name]);
+            }
+            foreach (var entry in added)
+                changedZip.WriteCentral(tailBytes, ref tailPos, entry, offsets[entry.Name]);
+
+            if (directoryOffset + tailPos != packageLength - endLength)
+                throw new InvalidDataException("The edited package ZIP length does not match the calculated size.");
+            var end = tailBytes.AsSpan(tailPos);
+            _centralAndEnd.AsSpan(_end - _directory, endLength).CopyTo(end);
+            var count = checked((ushort)entryCount);
+            BinaryPrimitives.WriteUInt16LittleEndian(end[8..], count);
+            BinaryPrimitives.WriteUInt16LittleEndian(end[10..], count);
+            BinaryPrimitives.WriteUInt32LittleEndian(end[12..], (uint)tailPos);
+            BinaryPrimitives.WriteUInt32LittleEndian(end[16..], (uint)directoryOffset);
+            segments.Add(ZipSegment.FromBytes(tailBytes));
+
+            Dictionary<string, ValidatedZipEntry>? projectedEntries = null;
+            if (_validatedEntries is not null)
+            {
+                projectedEntries = new Dictionary<string, ValidatedZipEntry>(_validatedEntries.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var (name, validated) in _validatedEntries)
+                {
+                    if (!changedNames.ContainsKey(name) && !removed.Contains(name))
+                        projectedEntries[name] = validated;
+                }
+            }
+            return new(segments.ToArray(), checked((int)packageLength), projectedEntries);
+        }
+    }
+
+    private static void AppendSourceSegment(List<ZipSegment> segments, long sourceOffset, int length)
+    {
+        if (length <= 0) return;
+        if (segments.Count > 0 && segments[^1] is { IsSource: true } last &&
+            last.SourceOffset + last.Length == sourceOffset &&
+            (long)last.Length + length <= int.MaxValue)
+        {
+            segments[^1] = last with { Length = last.Length + length };
+            return;
+        }
+        segments.Add(ZipSegment.FromParent(sourceOffset, length));
+    }
+
+    internal byte[] Rewrite(IReadOnlyDictionary<string, XDocument> changes, IReadOnlySet<string> removed,
+        OfficePackageLimits limits, PackageMemoryBudget budget, (string Path, ReadOnlyMemory<byte> Data)? addedPart = null,
+        (string Path, ReadOnlyMemory<byte> Data)? replacedPart = null,
+        IReadOnlyList<(string Path, ReadOnlyMemory<byte> Data)>? additionalParts = null) =>
+        Materialize(PlanRewrite(changes, removed, limits, budget, addedPart, replacedPart, additionalParts));
+
+    private byte[] Materialize(RewritePlan edit)
+    {
+        var output = new byte[edit.Length];
+        int position = 0;
+        foreach (var segment in edit.Segments)
+        {
+            var target = output.AsSpan(position, segment.Length);
+            if (!segment.IsSource)
+                segment.Literal.Span.CopyTo(target);
+            else if (_bytes is not null)
+                _bytes.AsSpan(checked((int)segment.SourceOffset), segment.Length).CopyTo(target);
+            else
+                ReadExactFromStream(_stream, segment.SourceOffset, target);
+            position += segment.Length;
+        }
+        if (position != edit.Length)
+            throw new InvalidDataException("Edited package length disagrees with its ZIP records.");
+        return output;
+    }
+
+    private (RawOfficeZip ChangedZip, Dictionary<string, Entry> ChangedNames, Entry[] Added, int EntryCount,
+        int PrefixLength, int EndLength, long PackageLength) BuildChangedParts(
+        IReadOnlyDictionary<string, XDocument> changes,
+        IReadOnlySet<string> removed,
+        OfficePackageLimits limits,
+        PackageMemoryBudget budget,
+        IReadOnlyList<(string Path, ReadOnlyMemory<byte> Data)> binaryAdditions,
+        (string Path, ReadOnlyMemory<byte> Data)? replacedPart,
+        IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? sdkParts)
+    {
         if (replacedPart is { } binaryReplacement)
         {
             var path = binaryReplacement.Path;
-            replacedLength = ValidateReplacementPath(path, changes.Keys, removed, binaryAdditions.Select(part => part.Path));
+            ValidateReplacementPath(path, changes.Keys, removed, binaryAdditions.Select(part => part.Path));
             if (binaryReplacement.Data.Length > limits.MaxPartBytes || binaryReplacement.Data.Length > limits.MaxExpandedBytes)
                 throw new InvalidDataException("The replacement part exceeds the package part or expanded size limit.");
         }
@@ -338,87 +667,64 @@ internal sealed class RawOfficeZip : IDisposable
             }
             if (replacedPart is { } replacementPart)
                 writtenPartLengths.Add(WriteBinaryPart(zip, replacementPart.Path, replacementPart.Data.Span));
+            if (sdkParts is not null)
+                foreach (var (name, data) in sdkParts)
+                {
+                    if (removed.Contains(name) || data.Length > limits.MaxPartBytes)
+                        throw new InvalidDataException("Invalid edited package part.");
+                    writtenPartLengths.Add(WriteBinaryPart(zip, FindPartPath(name) ?? name, data.Span));
+                }
         }
+        // The private stream no longer writes. Its buffer stays alive through any
+        // literal slices retained by the composite output.
+        var replacementBytes = replacements.GetBuffer();
         // The private archive writes its directory in entry creation order. Check its structure and
         // compare each expanded size to the bytes supplied to the writer.
-        using var changedZip = new RawOfficeZip(replacements.GetBuffer(), (int)replacements.Length,
+        var changedZip = new RawOfficeZip(replacementBytes, checked((int)replacements.Length),
             limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries, validateExpanded: false,
             writtenPartLengths: writtenPartLengths);
-        var changedNames = changedZip._entries.ToDictionary(entry => entry.Name, StringComparer.OrdinalIgnoreCase);
-        var added = changedZip._entries.Where(entry => !_parts.ContainsKey(entry.Name)).ToArray();
-        long expanded = ExpandedBytes - replacedLength + changedZip.ExpandedBytes;
-        foreach (var name in changes.Keys)
-            if (Contains(name))
+        try
+        {
+            var changedNames = changedZip._entries.ToDictionary(entry => entry.Name, StringComparer.OrdinalIgnoreCase);
+            var added = changedZip._entries.Where(entry => !_parts.ContainsKey(entry.Name)).ToArray();
+            long expanded = ExpandedBytes + changedZip.ExpandedBytes;
+            foreach (var name in changedNames.Keys)
+                if (Contains(name))
+                    expanded -= PartLength(name);
+            foreach (var name in removed)
                 expanded -= PartLength(name);
-        foreach (var name in removed)
-            expanded -= PartLength(name);
-        var entryCount = _entries.Length - removed.Count + added.Length;
-        if (expanded > limits.MaxExpandedBytes || entryCount > limits.MaxEntries || entryCount >= ushort.MaxValue)
-            throw new InvalidDataException("The edited package exceeds the expanded size or ZIP32 entry limit.");
+            var entryCount = _entries.Length - removed.Count + added.Length;
+            if (expanded > limits.MaxExpandedBytes || entryCount > limits.MaxEntries || entryCount >= ushort.MaxValue)
+                throw new InvalidDataException("The edited package exceeds the expanded size or ZIP32 entry limit.");
 
-        var prefixLength = _localEntries.Length == 0 ? _directory : _localEntries[0].LocalOffset;
-        var endLength = _packageLength - _end;
-        long packageLength = (long)prefixLength + endLength;
-        foreach (var entry in _entries)
-        {
-            if (removed.Contains(entry.Name))
-                continue;
-            var source = changedNames.GetValueOrDefault(entry.Name) ?? entry;
-            packageLength += (long)source.LocalLength + source.CentralLength;
-        }
-        foreach (var entry in added)
-            packageLength += (long)entry.LocalLength + entry.CentralLength;
-        if (packageLength > limits.MaxPackageBytes || packageLength > Array.MaxLength)
-            throw new InvalidDataException("The edited file exceeds the package size limit.");
+            var prefixLength = _localEntries.Length == 0 ? _directory : _localEntries[0].LocalOffset;
+            var endLength = _packageLength - _end;
+            long packageLength = (long)prefixLength + endLength;
+            foreach (var entry in _entries)
+            {
+                if (removed.Contains(entry.Name))
+                    continue;
+                var source = changedNames.GetValueOrDefault(entry.Name) ?? entry;
+                packageLength += (long)source.LocalLength + source.CentralLength;
+            }
+            foreach (var entry in added)
+                packageLength += (long)entry.LocalLength + entry.CentralLength;
+            if (packageLength > limits.MaxPackageBytes || packageLength > Array.MaxLength)
+                throw new InvalidDataException("The edited file exceeds the package size limit.");
 
-        var output = new byte[(int)packageLength];
-        _bytes.AsSpan(0, prefixLength).CopyTo(output);
-        var position = prefixLength;
-        var offsets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (var entry in _localEntries)
-        {
-            if (removed.Contains(entry.Name))
-                continue;
-            offsets.Add(entry.Name, position);
-            if (changedNames.TryGetValue(entry.Name, out var replacement))
-                changedZip.WriteLocal(output, ref position, replacement);
-            else
-                WriteLocal(output, ref position, entry);
+            return (changedZip, changedNames, added, entryCount, prefixLength, endLength, packageLength);
         }
-        foreach (var entry in added)
+        catch
         {
-            offsets.Add(entry.Name, position);
-            changedZip.WriteLocal(output, ref position, entry);
+            changedZip.Dispose();
+            throw;
         }
-        var directoryOffset = position;
-        foreach (var entry in _entries)
-        {
-            if (removed.Contains(entry.Name))
-                continue;
-            if (changedNames.TryGetValue(entry.Name, out var replacement))
-                changedZip.WriteCentral(output, ref position, replacement, offsets[entry.Name]);
-            else
-                WriteCentral(output, ref position, entry, offsets[entry.Name]);
-        }
-        foreach (var entry in added)
-            changedZip.WriteCentral(output, ref position, entry, offsets[entry.Name]);
-
-        if (position != output.Length - endLength)
-            throw new InvalidDataException("The edited package ZIP length does not match the calculated size.");
-        var end = output.AsSpan(position);
-        _bytes.AsSpan(_end, endLength).CopyTo(end);
-        var count = checked((ushort)entryCount);
-        BinaryPrimitives.WriteUInt16LittleEndian(end[8..], count);
-        BinaryPrimitives.WriteUInt16LittleEndian(end[10..], count);
-        BinaryPrimitives.WriteUInt32LittleEndian(end[12..], (uint)(position - directoryOffset));
-        BinaryPrimitives.WriteUInt32LittleEndian(end[16..], (uint)directoryOffset);
-        return output;
     }
 
-    private long ValidateReplacementPath(string path, IEnumerable<string> changed, IReadOnlySet<string> removed,
+    private void ValidateReplacementPath(string path, IEnumerable<string> changed, IReadOnlySet<string> removed,
         IEnumerable<string> added)
     {
-        if (string.IsNullOrEmpty(path) || !_parts.TryGetValue(path, out var part) || part.FullName != path ||
+        if (string.IsNullOrEmpty(path) || !_parts.TryGetValue(path, out var part) || part.Name != path ||
             Uri.TryCreate(path, UriKind.Absolute, out _) || CanonicalPartPath(path) != path ||
             path.Split('/').Any(segment => segment.Length == 0 || segment.EndsWith('.')) ||
             path.Contains("%2f", StringComparison.OrdinalIgnoreCase) || path.Contains("%5c", StringComparison.OrdinalIgnoreCase) ||
@@ -431,8 +737,6 @@ internal sealed class RawOfficeZip : IDisposable
 
         if (changed.Any(ConflictsWithReplacement) || removed.Any(ConflictsWithReplacement) || added.Any(ConflictsWithReplacement))
             throw new InvalidDataException("The replacement part conflicts with another package edit.");
-        return part.Length;
-
         bool ConflictsWithReplacement(string other)
         {
             var candidate = CanonicalPartPath(other.TrimStart('/')) ?? other;
@@ -445,7 +749,7 @@ internal sealed class RawOfficeZip : IDisposable
     private static string? CanonicalPartPath(string path) =>
         Uri.TryCreate(PackageRoot, "./" + path, out var uri) ? uri.AbsolutePath[1..] : null;
 
-    private static bool IsDirectory(ZipArchiveEntry entry)
+    private static bool IsDirectory(Entry entry)
     {
         const int DosDirectory = 0x10;
         const int UnixTypeMask = 0xf000;
@@ -504,97 +808,71 @@ internal sealed class RawOfficeZip : IDisposable
         }
     }
 
-    private void WriteLocal(Span<byte> output, ref int position, Entry entry)
-    {
-        _bytes.AsSpan(entry.LocalOffset, entry.LocalLength).CopyTo(output[position..]);
-        position += entry.LocalLength;
-    }
-
     private void WriteCentral(Span<byte> output, ref int position, Entry entry, int localOffset)
     {
         var central = output.Slice(position, entry.CentralLength);
-        _bytes.AsSpan(entry.CentralOffset, entry.CentralLength).CopyTo(central);
+        _centralAndEnd.AsSpan(entry.CentralOffset - _directory, entry.CentralLength).CopyTo(central);
         BinaryPrimitives.WriteInt32LittleEndian(central[42..], localOffset);
         position += entry.CentralLength;
     }
 
-    private void ValidateLocalRecords()
+    private void ValidateLocalRecords(bool skipLocalHeaderReads)
     {
+        byte[]? headerBuf = _bytes is null && !skipLocalHeaderReads ? new byte[30] : null;
+        byte[]? nameBuf = null;
         for (var i = 0; i < _localEntries.Length; i++)
         {
             var entry = _localEntries[i];
             var next = i + 1 == _localEntries.Length ? _directory : _localEntries[i + 1].LocalOffset;
             var start = entry.LocalOffset;
-            if (start > next - 30 || U32(_bytes, start) != LocalSignature)
+            int cdRel = entry.CentralOffset - _directory;
+            var cdNameSize = U16(_centralAndEnd, cdRel + 28);
+            if (start > next - 30)
                 throw new InvalidDataException("The ZIP local record is invalid.");
-            var nameSize = U16(_bytes, start + 26);
-            if ((long)start + 30 + nameSize + U16(_bytes, start + 28) + entry.CompressedSize > next ||
-                nameSize != U16(_bytes, entry.CentralOffset + 28) ||
-                !_bytes.AsSpan(start + 30, nameSize).SequenceEqual(_bytes.AsSpan(entry.CentralOffset + 46, nameSize)))
-                throw new InvalidDataException("ZIP local records overlap or disagree with the directory.");
+            if (skipLocalHeaderReads)
+            {
+                if ((long)start + 30 + cdNameSize + entry.CompressedSize > next)
+                    throw new InvalidDataException("ZIP local records overlap or disagree with the directory.");
+                entry.LocalLength = next - start;
+                continue;
+            }
+
+            if (_bytes is not null)
+            {
+                if (U32(_bytes, start) != LocalSignature)
+                    throw new InvalidDataException("The ZIP local record is invalid.");
+                var nameSize = U16(_bytes, start + 26);
+                if ((long)start + 30 + nameSize + U16(_bytes, start + 28) + entry.CompressedSize > next ||
+                    nameSize != cdNameSize ||
+                    !_bytes.AsSpan(start + 30, nameSize).SequenceEqual(_centralAndEnd.AsSpan(cdRel + 46, nameSize)))
+                    throw new InvalidDataException("ZIP local records overlap or disagree with the directory.");
+            }
+            else
+            {
+                ReadExactFromStream(_stream, start, headerBuf!);
+                if (U32(headerBuf, 0) != LocalSignature)
+                    throw new InvalidDataException("The ZIP local record is invalid.");
+                var nameSize = U16(headerBuf, 26);
+                var extraSize = U16(headerBuf, 28);
+                if ((long)start + 30 + nameSize + extraSize + entry.CompressedSize > next || nameSize != cdNameSize)
+                    throw new InvalidDataException("ZIP local records overlap or disagree with the directory.");
+                if (nameBuf is null || nameBuf.Length < nameSize)
+                    nameBuf = new byte[Math.Max((int)nameSize, 256)];
+                ReadExactFromStream(_stream, start + 30, nameBuf.AsSpan(0, nameSize));
+                if (!nameBuf.AsSpan(0, nameSize).SequenceEqual(_centralAndEnd.AsSpan(cdRel + 46, nameSize)))
+                    throw new InvalidDataException("ZIP local records overlap or disagree with the directory.");
+            }
             // The copied span includes any data descriptor and padding after the compressed bytes.
             entry.LocalLength = next - start;
         }
     }
 
-    // Read local record boundaries without opening or decompressing the package.
-    // Unsupported ZIP layouts can still use the default file chunking.
-    internal static int[] LargeRecordBoundaries(ReadOnlySpan<byte> bytes, int minimumSize)
-    {
-        int end = FindEnd(bytes);
-        if (end < 0 || U32(bytes, end + 4) != 0)
-            return [];
-        uint directory = U32(bytes, end + 16);
-        uint directorySize = U32(bytes, end + 12);
-        int count = U16(bytes, end + 10);
-        if (count == ushort.MaxValue || count != U16(bytes, end + 8) ||
-            (long)directory + directorySize != end || count > directorySize / 46)
-            return [];
-
-        var offsets = new int[count + 1];
-        int central = (int)directory;
-        for (int i = 0; i < count; i++)
-        {
-            if (central > end - 46 || U32(bytes, central) != DirectorySignature)
-                return [];
-            uint local = U32(bytes, central + 42);
-            if ((long)local + 30 > directory || U32(bytes, (int)local) != LocalSignature)
-                return [];
-            offsets[i] = (int)local;
-            int length = 46 + U16(bytes, central + 28) + U16(bytes, central + 30) + U16(bytes, central + 32);
-            if (length > end - central)
-                return [];
-            central += length;
-        }
-        if (central != end)
-            return [];
-        offsets[count] = (int)directory;
-        Array.Sort(offsets);
-        var boundaries = new List<int>();
-        for (int i = 0; i < count; i++)
-        {
-            int start = offsets[i];
-            int next = offsets[i + 1];
-            if (next - start < 30)
-                return [];
-            if (next - start < minimumSize)
-                continue;
-            if (start != 0 && (boundaries.Count == 0 || boundaries[^1] != start))
-                boundaries.Add(start);
-            boundaries.Add(next);
-        }
-        return boundaries.ToArray();
-    }
-
-    private static int FindEnd(ReadOnlySpan<byte> bytes)
-    {
-        for (int i = bytes.Length - 22, min = Math.Max(0, bytes.Length - 22 - ushort.MaxValue); i >= min; i--)
-            if (U32(bytes, i) == EndSignature && U16(bytes, i + 20) == bytes.Length - i - 22)
-                return i;
-        return -1;
-    }
-
     private static uint U32(ReadOnlySpan<byte> bytes, int offset) => BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(offset, 4));
     private static ushort U16(ReadOnlySpan<byte> bytes, int offset) => BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(offset, 2));
-    public void Dispose() => _archive.Dispose();
+
+    public void Dispose()
+    {
+        _archive?.Dispose();
+        _stream.Dispose();
+    }
 }

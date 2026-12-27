@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Xml.Linq;
+using CellBridge.Client;
 using CellBridge.Client.Excel;
 using DocumentFormat.OpenXml.Packaging;
 using AxisShift = CellBridge.Editors.AspNetCore.BrowserWorkbookStructure.AxisShift;
@@ -369,8 +370,8 @@ internal static partial class BrowserWorkbookVisuals
 
 internal static partial class BrowserWorkbook
 {
-    private static void CompleteShiftedChartCaches(MemoryStream output,
-        IReadOnlyList<BrowserWorkbookVisuals.ShiftedChart> charts)
+    private static bool CompleteShiftedChartCaches(MemoryStream output,
+        IReadOnlyList<BrowserWorkbookVisuals.ShiftedChart> charts, OfficePackageEdit? parts)
     {
         // Evaluate against the finished worksheets, after rebasing cell formulas, names and tables.
         // The source workbook's calculator still sees the pre-edit package.
@@ -383,14 +384,13 @@ internal static partial class BrowserWorkbook
             return charts.Where(chart => chart.Changed).ToDictionary(chart => chart.Uri);
         });
         if (changed.Count == 0)
-            return;
+            return false;
 
         output.Position = 0;
-        using (var document = SpreadsheetDocument.Open(output, isEditable: true, new OpenSettings
-        {
-            AutoSave = false,
-            MaxCharactersInPart = Limits.MaxPartBytes
-        }))
+        var settings = new OpenSettings { AutoSave = false, MaxCharactersInPart = Limits.MaxPartBytes };
+        using (var package = parts?.Open())
+        using (var document = package is null ? SpreadsheetDocument.Open(output, isEditable: true, settings)
+            : SpreadsheetDocument.Open(package, settings))
         {
             foreach (var part in document.WorkbookPart!.WorksheetParts.SelectMany(sheet => sheet.DrawingsPart?.ChartParts ?? []))
                 if (changed.Remove(part.Uri, out var chart))
@@ -400,5 +400,6 @@ internal static partial class BrowserWorkbook
         }
         if (output.Length > Limits.MaxPackageBytes)
             throw InputError("The edited workbook exceeds the browser's file size limit.");
+        return true;
     }
 }

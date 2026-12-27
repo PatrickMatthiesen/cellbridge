@@ -582,7 +582,7 @@ internal static partial class BrowserWorkbook
         {
             var package = RawOfficeZip.EditorInput.Read(input, Limits.MaxPackageBytes,
                 "The workbook exceeds the browser's file size limit.", projectSavedPackage);
-            var key = knownKey ?? (trackCalculation ? Convert.ToHexString(SHA256.HashData(package.Content)) : "");
+            var key = knownKey ?? (trackCalculation ? ComputeCacheKey(package) : "");
             try
             {
                 return Run(reuse: trackCalculation);
@@ -595,7 +595,7 @@ internal static partial class BrowserWorkbook
             T Run(bool reuse)
             {
                 var budget = new PackageMemoryBudget(Limits.MaxSessionBytes);
-                budget.Charge(package.Bytes.LongLength + package.BufferCapacity);
+                budget.Charge(package.AllocatedBytes + package.BufferCapacity);
                 using var workbook = new ExcelPackage(package, Limits, budget);
                 return action(workbook, key, reuse);
             }
@@ -606,4 +606,7 @@ internal static partial class BrowserWorkbook
             throw new InvalidDataException("Open a valid, unencrypted .xlsx workbook in the browser.", error);
         }
     }
+
+    private static string ComputeCacheKey(RawOfficeZip.EditorInput package) =>
+        package.KnownPackageDigest ?? Convert.ToHexString(SHA256.HashData(package.Content));
 }

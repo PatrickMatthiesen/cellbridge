@@ -14,7 +14,7 @@ internal sealed class BrowserImageCache(CancellationToken stopping, TimeProvider
     private readonly object _gate = new();
     private readonly Dictionary<ImageKey, LinkedListNode<Entry>> _entries = [];
     private readonly LinkedList<Entry> _leastRecentlyUsed = [];
-    private readonly Dictionary<(CellBridgeDocumentService, DocumentPackage, string), ImageLoad> _loads = [];
+    private readonly Dictionary<(CellBridgeDocumentService, ImageKey), ImageLoad> _loads = [];
     private long _size;
     private bool _disposed;
 
@@ -23,20 +23,34 @@ internal sealed class BrowserImageCache(CancellationToken stopping, TimeProvider
 
     internal async ValueTask<(BrowserImage? Image, bool Loaded)> GetAsync(CellBridgeDocumentService documents,
         DocumentPackage package, string extension, string digest,
-        Func<CancellationToken, Task<IEnumerable<BrowserImage>>> read, CancellationToken ct)
+        Func<CancellationToken, Task<IEnumerable<BrowserImage>>> read, CancellationToken ct, bool metadataOnly = false)
+    {
+        var key = new ImageKey(package, extension, digest);
+        var (image, loaded) = await FindOrLoadAsync(documents, key, read, source: null, ct);
+        if (image is null || image.HasBytes || metadataOnly) return (image, loaded);
+        // Share package projection across pictures, but read each requested
+        // payload independently. A cancelled client releases only its own wait.
+        var (materialized, _) = await FindOrLoadAsync(documents, key, read, image, ct);
+        return (materialized, true);
+    }
+
+    private async ValueTask<(BrowserImage? Image, bool Loaded)> FindOrLoadAsync(CellBridgeDocumentService documents,
+        ImageKey imageKey, Func<CancellationToken, Task<IEnumerable<BrowserImage>>> read, BrowserImage? source, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var imageKey = new ImageKey(package, extension, digest);
-        var loadKey = (documents, package, extension);
+        var (package, extension, _) = imageKey;
+        string digest = imageKey.Digest!;
+        var projection = imageKey with { Digest = null };
+        var loadKey = (documents, source is null ? projection : imageKey);
         ImageLoad load;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _shutdown.Token.ThrowIfCancellationRequested();
             var now = clock.GetUtcNow();
-            if (Find(imageKey, now)?.Image is { } cached)
+            if (Find(imageKey, now)?.Image is { } cached && (source is null || cached.HasBytes))
                 return (cached, false);
-            if (Find(new(package, extension, null), now)?.Digests is { } known && !known.Contains(digest))
+            if (source is null && Find(projection, now)?.Digests is { } known && !known.Contains(digest))
                 return (null, false);
             if (!_loads.TryGetValue(loadKey, out load!))
             {
@@ -46,18 +60,22 @@ internal sealed class BrowserImageCache(CancellationToken stopping, TimeProvider
             load.Waiters++;
         }
 
-        // Share only the immutable package projection. Each request authorizes independently.
+        // Each request authorizes independently, including after a shared read.
         var task = load.Images.Value;
         try
         {
-            var images = await task.WaitAsync(ct);
-            var image = images.GetValueOrDefault(digest);
+            var result = await task.WaitAsync(ct);
+            var image = result.Image ?? result.Projection?.GetValueOrDefault(digest);
             if (image is not null)
             {
                 lock (_gate)
                 {
                     if (!_disposed && !_shutdown.IsCancellationRequested)
+                    {
+                        if (image.HasBytes && _entries.TryGetValue(imageKey, out var existing) && existing.Value.Image?.HasBytes == false)
+                            Remove(existing);
                         Admit(new(imageKey, ImageSize(image), clock.GetUtcNow() + Lifetime, Image: image), evict: true);
+                    }
                 }
             }
             return (image, true);
@@ -79,17 +97,22 @@ internal sealed class BrowserImageCache(CancellationToken stopping, TimeProvider
             }
         }
 
-        async Task<Dictionary<string, BrowserImage>> LoadAsync(CancellationToken token)
+        async Task<LoadResult> LoadAsync(CancellationToken token)
         {
-            // The cache byte limit only applies after reconstruction. The shared load owns
-            // the slot until parsing finishes, even if its last waiter cancels.
+            // Keep the slot until I/O finishes, even if the last waiter cancels.
             await _loadSlots.WaitAsync(token);
             try
             {
+                if (source is not null)
+                {
+                    var bytes = await source.LoadAsync(documents.Provider, token);
+                    token.ThrowIfCancellationRequested();
+                    return new(Image: bytes);
+                }
                 var images = UniqueImages(await read(token));
                 token.ThrowIfCancellationRequested();
                 StoreProjection(package, extension, images, digest);
-                return images;
+                return new(Projection: images);
             }
             finally
             {
@@ -176,7 +199,7 @@ internal sealed class BrowserImageCache(CancellationToken stopping, TimeProvider
         return unique;
     }
 
-    private static long ImageSize(BrowserImage image) => image.Bytes.LongLength + 512;
+    private static long ImageSize(BrowserImage image) => image.CacheSize + 512;
 
     public void Dispose()
     {
@@ -199,13 +222,15 @@ internal sealed class BrowserImageCache(CancellationToken stopping, TimeProvider
     private sealed record Entry(ImageKey Key, long Size, DateTimeOffset Expires,
         BrowserImage? Image = null, HashSet<string>? Digests = null);
 
+    private readonly record struct LoadResult(Dictionary<string, BrowserImage>? Projection = null, BrowserImage? Image = null);
+
     private sealed class ImageLoad
     {
         internal readonly CancellationTokenSource Cancellation;
-        internal readonly Lazy<Task<Dictionary<string, BrowserImage>>> Images;
+        internal readonly Lazy<Task<LoadResult>> Images;
         internal int Waiters;
 
-        internal ImageLoad(Func<CancellationToken, Task<Dictionary<string, BrowserImage>>> read, CancellationToken stopping)
+        internal ImageLoad(Func<CancellationToken, Task<LoadResult>> read, CancellationToken stopping)
         {
             Cancellation = CancellationTokenSource.CreateLinkedTokenSource(stopping);
             Images = new(() => read(Cancellation.Token));
