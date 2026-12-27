@@ -100,7 +100,8 @@ public sealed partial class CellBridgeInProcessHost
 
     internal Task<ChunkMapStream?> ReadOfficePackageAsync(Guid resourceId, CellBridgeActor actor, string publicOrigin,
         string applicationPathBase, DocumentPackage? previous, DocumentPackage? accepted, int maxBytes,
-        Func<Stream, CancellationToken, ValueTask> prepare, CancellationToken cancellationToken) =>
+        long maxGraphBytes, Action onPackageRead, Func<Stream, CancellationToken, ValueTask> prepare,
+        CancellationToken cancellationToken) =>
         RunAdmittedAsync<ChunkMapStream?>(actor, publicOrigin, applicationPathBase, async (_, _, token) =>
         {
             try
@@ -111,7 +112,8 @@ public sealed partial class CellBridgeInProcessHost
                     // The save receipt selected the exact revision. A concurrent save may
                     // already have advanced the head when the session opens that revision.
                     var head = await documents.GetDocumentMetadataAsync(resourceId, actor, token);
-                    stream = await documents.Provider.OpenSelectedPackageAsync(head, accepted, token);
+                    stream = await documents.Provider.OpenSelectedPackageAsync(head, accepted, token,
+                        maxSelectedElementBytes: maxGraphBytes);
                     try
                     {
                         await prepare(stream, token);
@@ -137,12 +139,20 @@ public sealed partial class CellBridgeInProcessHost
                                 package.PackageDigest != previous.PackageDigest || package.ZipIndexSha256 != previous.ZipIndexSha256)
                                 throw new InvalidDataException("The file graph returned different package bytes under the same storage index.");
                             return false;
-                        }, token, prepareTransfer: prepare);
+                        }, token, prepareTransfer: prepare, maxSelectedElementBytes: maxGraphBytes);
                     stream = result.Download?.Content;
                 }
 
-                if (stream is null or ChunkMapStream)
-                    return (ChunkMapStream?)stream;
+                if (stream is null)
+                    return null;
+                if (stream is ChunkMapStream packageStream)
+                {
+                    // Track successful selection and all later cache misses, including
+                    // reads through independent cursors after this revision is superseded.
+                    packageStream.ObserveElementLoads(onPackageRead);
+                    onPackageRead();
+                    return packageStream;
+                }
                 await stream.DisposeAsync();
                 throw new InvalidDataException("The host did not return a chunk-backed Office package.");
             }

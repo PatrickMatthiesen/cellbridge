@@ -120,11 +120,12 @@ public sealed class StorageProvider(IDocumentRepository documents, IContentStore
 
     // The caller already selected this exact descriptor from a head, revision or delivery record.
     internal ValueTask<Stream> OpenSelectedPackageAsync(DocumentHead owner, DocumentPackage package, CancellationToken ct,
-        bool includeZipIndex = true)
+        bool includeZipIndex = true, long? maxSelectedElementBytes = null)
     {
         if (package.ResourceId != owner.ResourceId || package.LifecycleGeneration != owner.LifecycleGeneration)
             throw new StorageCorruptionException("The selected package belongs to another document incarnation.");
-        return PackageReader(ReadSelectedPackageBindingsAsync, includeZipIndex).OpenReadAsync(package, ct);
+        return PackageReader(ReadSelectedPackageBindingsAsync, includeZipIndex, maxSelectedElementBytes)
+            .OpenReadAsync(package, ct);
     }
 
     private static bool IsPrunedRevision(DocumentRevisionSelection selected, DocumentPackage package) =>
@@ -156,7 +157,7 @@ public sealed class StorageProvider(IDocumentRepository documents, IContentStore
 
     private IDocumentPackageReader PackageReader(
         Func<DocumentPackage, CancellationToken, ValueTask<IReadOnlyList<IndexedObjectBinding>>> readBindings,
-        bool includeZipIndex = true) =>
+        bool includeZipIndex = true, long? maxSelectedElementBytes = null) =>
         new GraphDocumentPackageReader(async (package, ct) =>
         {
             var bindings = await readBindings(package, ct);
@@ -165,6 +166,7 @@ public sealed class StorageProvider(IDocumentRepository documents, IContentStore
         includeZipIndex ? (package, ct) => Documents.ReadPackageIndexAsync(
             package.ResourceId, package.LifecycleGeneration, package.PackageDigest, ct) : null)
         {
+            MaxSelectedElementBytes = maxSelectedElementBytes,
             WasPruned = async (package, ct) =>
                 await Documents.ReadRevisionAsync(package.ResourceId, package.RevisionNumber, ct) is { } selected &&
                 selected.Current.ResourceId == package.ResourceId && IsPrunedRevision(selected, package),

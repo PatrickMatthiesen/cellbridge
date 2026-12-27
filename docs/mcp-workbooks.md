@@ -389,7 +389,9 @@ membership and coauthoring locks. Reopen the document to get a new handle.
 The registry enforces `IdleSessionTimeout`, token expiry and the configured
 per-actor and total session limits. Present a refreshed bearer token on a tool
 call before the document session expires to keep it open. Every read checks
-current access. Reads refresh participation when 30 seconds have elapsed
+current access. Tool calls that fetch package bytes recheck read access and
+document lifecycle before returning, including reads of retained revisions
+and conflict values. Reads refresh participation when 30 seconds have elapsed
 since the last join or refresh. Writes always refresh participation first.
 On graceful shutdown, the host closes active document sessions and releases
 their editing participation.
@@ -398,7 +400,10 @@ their editing participation.
 `MaxTotalSessionBytes` sets a process-wide admission budget for opening and
 open documents. Each handle reserves 13 times the package limit, including
 four times that limit for protocol graphs and eight times for revision and
-editing data. The defaults of 64 MiB per package and 8 GiB total allow nine
+editing data. The graph allowance also caps the total size of distinct
+physical elements backing a selected package before warm-up. Retained
+revisions reserve space for their chunk caches when that exceeds ZIP length.
+The defaults of 64 MiB per package and 8 GiB total allow nine
 handles across all users, subject to the session count limits. The budget
 must cover at least one handle. It covers these data allowances and excludes
 runtime overhead and temporary allocations. Close unused handles to free

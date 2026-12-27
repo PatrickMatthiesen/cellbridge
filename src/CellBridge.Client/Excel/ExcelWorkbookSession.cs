@@ -217,14 +217,20 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
             Publish(old);
             return old;
         }
-        if (snapshot.Package.Length > Math.Min(_limits.MaxPackageBytes, _limits.MaxSessionBytes))
+        if (snapshot.Package.Length > _limits.MaxPackageBytes || snapshot.RetainedBytes > _limits.MaxSessionBytes)
+        {
+            snapshot.ClearUnretainedCache();
             throw new InvalidDataException("The workbook exceeds the Excel session package limit.");
+        }
         var protectedBytes = _history.Where(entry => entry.Revision == keep || entry == _syncBaseline)
-            .Sum(entry => entry.Package.Length);
-        if (snapshot.Package.Length + protectedBytes + (_unresolved?.Package.Length ?? 0) > _limits.MaxSessionBytes)
+            .Sum(entry => entry.RetainedBytes);
+        if (snapshot.RetainedBytes + protectedBytes + (_unresolved?.Package.Length ?? 0) > _limits.MaxSessionBytes)
+        {
+            snapshot.ClearUnretainedCache();
             throw new InvalidDataException("The workbook exceeds the Excel session memory budget.");
+        }
         _history.AddLast(snapshot);
-        _retainedBytes += snapshot.Package.Length;
+        _retainedBytes += snapshot.RetainedBytes;
         TrimHistory(keep);
         Publish(snapshot);
         return snapshot;
@@ -240,7 +246,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
             var eviction = _history.First!;
             while (eviction.Value.Revision == keep || eviction.Value == _syncBaseline || eviction.Value == latest)
                 eviction = eviction.Next!;
-            _retainedBytes -= eviction.Value.Package.Length;
+            _retainedBytes -= eviction.Value.RetainedBytes;
             _history.Remove(eviction);
         }
     }

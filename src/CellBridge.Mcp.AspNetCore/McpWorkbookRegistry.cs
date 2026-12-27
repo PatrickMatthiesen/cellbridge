@@ -80,7 +80,7 @@ internal sealed class McpWorkbookRegistry(
                         invocation.ExpiresAt, options.IdleSessionTimeout, clock.GetUtcNow(),
                         Convert.ToHexString(RandomNumberGenerator.GetBytes(HandleBytes)),
                         new McpWorkbookTransport(host, key.ResourceId, document.LifecycleGeneration, key.Subject,
-                            _leaseTimeoutSeconds, clock));
+                            _leaseTimeoutSeconds, clock, options.GraphBytes));
                     entry.Gate.Wait(0);
                     _workbooks.Add(key, entry);
                     _handles.Add(entry.Handle, entry);
@@ -114,6 +114,7 @@ internal sealed class McpWorkbookRegistry(
 
                 entry.ExpiresAt = invocation.ExpiresAt;
                 entry.Transport.Invocation = invocation.Bind(entry, document.CanWrite);
+                var packageReads = entry.Transport.PackageReads;
                 if (opening)
                 {
                     entry.ParticipationTimestamp = clock.GetTimestamp();
@@ -134,7 +135,7 @@ internal sealed class McpWorkbookRegistry(
                 }
 
                 var revision = format == McpDocumentFormat.Excel ? entry.Workbook!.GetValidatedRevision() : entry.Revision;
-                token.ThrowIfCancellationRequested();
+                await RevalidatePackageReadsAsync(entry, invocation, packageReads, token);
                 if (entry.Closing)
                     throw Unavailable(format);
                 entry.LastUsed = clock.GetUtcNow();
@@ -211,6 +212,7 @@ internal sealed class McpWorkbookRegistry(
             var document = await EnsureAccessAsync(entry, invocation, access, token);
             entry.ExpiresAt = invocation.ExpiresAt;
             entry.Transport.Invocation = invocation.Bind(entry, document.CanWrite);
+            var packageReads = entry.Transport.PackageReads;
             if (closing)
             {
                 if (!await CloseEntryAsync(entry))
@@ -225,7 +227,7 @@ internal sealed class McpWorkbookRegistry(
                 await RenewIfDueAsync(entry, access, token);
 
             var result = await use(entry, token);
-            token.ThrowIfCancellationRequested();
+            await RevalidatePackageReadsAsync(entry, invocation, packageReads, token);
             entry.LastUsed = clock.GetUtcNow();
             return result;
         }
@@ -234,6 +236,21 @@ internal sealed class McpWorkbookRegistry(
             entry.Transport.Invocation = null;
             entry.Gate.Release();
         }
+    }
+
+    private async Task RevalidatePackageReadsAsync(McpWorkbookEntry entry, McpWorkbookInvocation invocation,
+        long packageReads, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (entry.Transport.PackageReads == packageReads)
+            return;
+
+        // A callback can read from both the current and retained revisions. A write
+        // can also expose their contents in conflict details, so recheck read access.
+        await EnsureAccessAsync(entry, invocation, DocumentAccess.Read, token);
+        token.ThrowIfCancellationRequested();
+        if (entry.Closing || !sessions.IsOwnedBy(entry.Key.SessionId, entry.Key.Subject))
+            throw Unavailable(entry.Format);
     }
 
     private async Task RenewIfDueAsync(McpWorkbookEntry entry, DocumentAccess access, CancellationToken token)

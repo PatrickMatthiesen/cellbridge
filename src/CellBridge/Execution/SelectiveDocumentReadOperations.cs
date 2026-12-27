@@ -113,7 +113,8 @@ public sealed partial class CellBridgeDocumentService
     internal async ValueTask<(DocumentDownload? Download, DocumentAccess Access)> OpenDocumentIfAsync(
         DocumentIdentity identity, ulong? revisionNumber,
         CellBridgeActor actor, Func<DocumentHead, DocumentPackage, DateTime, bool> shouldOpen, CancellationToken cancellationToken,
-        Func<Stream, CancellationToken, ValueTask>? prepareTransfer = null, bool includeZipIndex = true)
+        Func<Stream, CancellationToken, ValueTask>? prepareTransfer = null, bool includeZipIndex = true,
+        long? maxSelectedElementBytes = null)
     {
         var head = await provider.Documents.FindAsync(identity, cancellationToken) ?? throw MissingDocument();
         actor = await AuthorizeActorAsync(actor, head, DocumentAccess.Read, cancellationToken, fresh: actor.Authorization is null);
@@ -137,7 +138,8 @@ public sealed partial class CellBridgeDocumentService
                 throw new StorageCorruptionException("The current package disagrees with the latest revision number.");
         }
         var stream = shouldOpen(head, package, modifiedUtc)
-            ? await provider.OpenSelectedPackageAsync(head, package, cancellationToken, includeZipIndex) : null;
+            ? await provider.OpenSelectedPackageAsync(head, package, cancellationToken, includeZipIndex,
+                maxSelectedElementBytes) : null;
         try
         {
             if (stream is not null && prepareTransfer is not null)

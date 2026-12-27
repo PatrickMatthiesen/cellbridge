@@ -41,11 +41,13 @@ public sealed class ChunkMapStream : Stream
         _reader = reader;
         Package = source.Package;
         ZipIndex = source.ZipIndex;
+        MaxRetainedCacheBytes = source.MaxRetainedCacheBytes;
     }
 
     public FileChunkMap ChunkMap => _map;
     public DocumentPackage? Package { get; internal init; }
     public ValidatedZipIndex? ZipIndex { get; internal init; }
+    internal long MaxRetainedCacheBytes { get; init; }
 
     public override bool CanRead => Volatile.Read(ref _reader) is not null;
     public override bool CanSeek => CanRead;
@@ -149,6 +151,14 @@ public sealed class ChunkMapStream : Stream
 
     internal long CacheBudgetBytes => GetReader().CacheBudgetBytes;
 
+    // The LRU can retain one element larger than its ordinary budget.
+    internal static long GetSelectedCacheUpperBound(FileChunkMap map) =>
+        Math.Min(map.PhysicalBytes, Math.Max(DefaultCacheBudgetBytes, map.LargestElementBytes));
+
+    internal void ObserveElementLoads(Action observer) => GetReader().ElementLoading = observer;
+
+    internal void ClearElementCache() => GetReader().ClearElementCache();
+
     internal async ValueTask WarmRangesAsync(IReadOnlyList<(long Offset, long Length)> ranges,
         CancellationToken cancellationToken)
     {
@@ -232,6 +242,17 @@ public sealed class ChunkMapStream : Stream
         private long _cachedBytes;
 
         internal long CacheBudgetBytes => cacheBudgetBytes;
+        internal Action? ElementLoading { get; set; }
+
+        internal void ClearElementCache()
+        {
+            lock (_cacheLock)
+            {
+                _cache.Clear();
+                _lru.Clear();
+                _cachedBytes = 0;
+            }
+        }
 
         internal ReadOnlyMemory<byte> ReadSlice(int index, long end)
         {
@@ -277,6 +298,7 @@ public sealed class ChunkMapStream : Stream
         private async ValueTask<byte[]> LoadElementAsync(int index, long end, List<int>? warmSlices, int warmIndex,
             CancellationToken ct)
         {
+            ElementLoading?.Invoke();
             var handle = map.Slices[index].ElementHandle;
             if (content is not IContentBatchReader)
             {

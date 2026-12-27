@@ -34,9 +34,9 @@ internal sealed class OfficeRevisionSession<T> where T : class
         _open = open;
         _tryCache = tryCache;
         var initial = documentSession.BorrowOfficeRevision();
-        CheckSize(initial.Package.Length);
+        CheckSize(initial.RetainedBytes);
         _history.AddLast(initial);
-        _retainedBytes = initial.Package.Length;
+        _retainedBytes = initial.RetainedBytes;
         _view = new(initial, _maxSessionBytes - _retainedBytes);
         GetModel(_view); // Validate even when there is no room to retain the parsed model.
     }
@@ -128,8 +128,8 @@ internal sealed class OfficeRevisionSession<T> where T : class
                 if (result.Package is not { } package)
                     return new(OfficeWriteStatus.Conflict, Current.Revision, result.Conflicts);
 
-                CheckSize(package.Length + Current.Package.Length +
-                    (original == Current ? 0 : original.Package.Length));
+                CheckSize(package.Length + Current.RetainedBytes +
+                    (original == Current ? 0 : original.RetainedBytes));
                 lock (_history)
                 {
                     TrimHistory(package.Length, original);
@@ -238,8 +238,18 @@ internal sealed class OfficeRevisionSession<T> where T : class
             return;
         if (Find(snapshot.Revision) is null)
         {
-            CheckSize(snapshot.Package.Length + (keep?.Package.Length ?? 0));
-            Remember(snapshot, keep, _open(snapshot.Package));
+            T model;
+            try
+            {
+                CheckSize(snapshot.RetainedBytes + (keep?.RetainedBytes ?? 0));
+                model = _open(snapshot.Package);
+            }
+            catch
+            {
+                snapshot.ClearUnretainedCache();
+                throw;
+            }
+            Remember(snapshot, keep, model);
         }
         else
             Remember(snapshot, keep);
@@ -255,7 +265,7 @@ internal sealed class OfficeRevisionSession<T> where T : class
         {
             var retained = Find(snapshot.Revision);
             if (retained is null)
-                _retainedBytes += snapshot.Package.Length;
+                _retainedBytes += snapshot.RetainedBytes;
             else
                 _history.Remove(retained);
             snapshot = retained ?? snapshot;
@@ -284,7 +294,7 @@ internal sealed class OfficeRevisionSession<T> where T : class
             var eviction = _history.First!;
             while (eviction == _history.Last || eviction.Value == keep)
                 eviction = eviction.Next!;
-            _retainedBytes -= eviction.Value.Package.Length;
+            _retainedBytes -= eviction.Value.RetainedBytes;
             _history.Remove(eviction);
         }
     }

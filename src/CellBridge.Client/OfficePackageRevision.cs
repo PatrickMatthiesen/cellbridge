@@ -2,7 +2,20 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.Client;
 
-internal sealed record OfficePackageRevision(string Revision, RawOfficeZip.Snapshot Package);
+internal sealed record OfficePackageRevision(string Revision, RawOfficeZip.Snapshot Package)
+{
+    // A logical ZIP slice can keep a larger physical element alive in the shared cache.
+    // Reserve its worst-case cache size even if this revision has not been read yet.
+    internal long RetainedBytes => Math.Max(Package.Length, Package.Stream?.MaxRetainedCacheBytes ?? 0);
+
+    // The transport can have installed this snapshot before revision history
+    // rejects it. Drop its cache while leaving the underlying snapshot readable.
+    internal void ClearUnretainedCache()
+    {
+        if (Package.Stream is { MaxRetainedCacheBytes: > 0 } stream)
+            stream.ClearElementCache();
+    }
+}
 
 internal sealed class OfficePackageUpdate
 {

@@ -74,6 +74,7 @@ public sealed class GraphDocumentPackageReader(
     Func<DocumentPackage, CancellationToken, ValueTask<ValidatedZipIndex?>>? loadIndex = null) : IDocumentPackageReader
 {
     internal Func<DocumentPackage, CancellationToken, ValueTask<bool>>? WasPruned { get; init; }
+    internal long? MaxSelectedElementBytes { get; init; }
 
     public async ValueTask<Stream> OpenReadAsync(DocumentPackage package, CancellationToken cancellationToken = default)
     {
@@ -82,6 +83,10 @@ public sealed class GraphDocumentPackageReader(
         var map = await loadMap(package, cancellationToken);
         if (map.TotalLength != package.Length || map.PackageDigest != package.PackageDigest)
             throw new StorageCorruptionException("Derived package disagrees with its recorded length or digest.");
+
+        // A pruned index can require reading payloads to rebuild it.
+        if (map.PhysicalBytes > MaxSelectedElementBytes)
+            throw new InvalidDataException("The selected package's physical elements exceed the graph byte limit.");
 
         ValidatedZipIndex? index = null;
         if (loadIndex is not null && package.ZipIndexSha256 is not null)
@@ -105,6 +110,10 @@ public sealed class GraphDocumentPackageReader(
             }
             index.ValidateFor(package, maxDocumentBytes);
         }
-        return new ChunkMapStream(map, content, maxObjectBytes) { Package = package, ZipIndex = index };
+        return new ChunkMapStream(map, content, maxObjectBytes)
+        {
+            Package = package, ZipIndex = index,
+            MaxRetainedCacheBytes = MaxSelectedElementBytes.HasValue ? ChunkMapStream.GetSelectedCacheUpperBound(map) : 0,
+        };
     }
 }
