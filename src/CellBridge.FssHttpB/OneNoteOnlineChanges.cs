@@ -6,8 +6,8 @@ public sealed class OneNoteOnlineCoherencyException : IOException
     internal OneNoteOnlineCoherencyException(string message) : base(message) { }
 }
 
-/// <summary>Applies one complete MS-FSSHTTPB Put Changes to an MS-ONESTORE snapshot.</summary>
-public static class OneNoteOnlineChanges
+/// <summary>Validates and applies complete MS-FSSHTTPB Put Changes for MS-ONESTORE.</summary>
+public static partial class OneNoteOnlineChanges
 {
     private const byte ImplyNullExpected = 0x01;
     // Favor Coherency Failure, Abort Remaining, Multi-Request Put Hint and Return Complete Knowledge.
@@ -31,19 +31,7 @@ public static class OneNoteOnlineChanges
         ArgumentNullException.ThrowIfNull(put);
         ArgumentNullException.ThrowIfNull(elements);
 
-        if ((put.Flags & ~SupportedFlags) != 0 ||
-            (put.AdditionalFlagsBits & DefinedAdditionalFlags & ~(CheckForIdReuse | RequireStorageMappingsRooted)) != 0)
-            throw new NotSupportedException("Unsupported OneNote Put Changes flags.");
-        if (put.StorageIndex is null || put.StorageIndex.IsNull || put.ExpectedStorageIndex is null ||
-            (!put.HasAdditionalFlags && (put.AdditionalFlagsBits != 0 || put.AdditionalFlagsTrailingBytes.Length != 0)))
-            throw new InvalidDataException("Invalid OneNote Put Changes fields.");
-        if (put.HasAdditionalFlags && put.AdditionalFlagsTrailingBytes.Length != 0)
-        {
-            var reserved = new BinaryReaderEx(put.AdditionalFlagsTrailingBytes);
-            _ = ReadRecords(() => Compact64bitInt.ReadValue(reserved), "Invalid OneNote Put Changes additional flags.");
-            if (reserved.Remaining != 0)
-                throw new InvalidDataException("Invalid OneNote Put Changes additional flags.");
-        }
+        ValidatePutFields(put);
 
         var stored = current.Elements.ToDictionary(element => element.DataElementExtendedGuid);
         var uploaded = ReadUpload(elements, current.Limits);
@@ -117,37 +105,7 @@ public static class OneNoteOnlineChanges
             return current;
         }
 
-        var claims = new Dictionary<SerialNumber, (ExGuid? Element, StorageIndexMapping? Mapping)>();
-        foreach (var element in stored.Values)
-        {
-            Claim(element.SerialNumber, element.DataElementExtendedGuid, null);
-            if (element.DataElementType == DataElementType.StorageIndexDataElementData)
-                foreach (var mapping in element.DataElementExtendedGuid.Equals(current.StorageIndex)
-                    ? actual : ReadIndex(element, current.Limits))
-                    Claim(mapping.Serial, null, mapping);
-        }
-        foreach (var update in updates) Claim(update.Serial, null, update);
-        foreach (var element in added) Claim(element.SerialNumber, element.DataElementExtendedGuid, null);
-
-        // One new namespace yields a compact Knowledge range for records with
-        // null serials, without renumbering existing records or client claims.
-        var indexId = new ExGuid(1, Guid.NewGuid());
-        ulong serialValue = 0;
-        SerialNumber NextSerial() => new(indexId.Guid, ++serialValue);
-        foreach (var element in added)
-            stored.Add(element.DataElementExtendedGuid, element.SerialNumber.IsNull
-                ? new(element.DataElementType, element.DataElementExtendedGuid, NextSerial()) { Data = element.Data }
-                : element);
-        var applied = updates.Select(update => update.Serial.IsNull
-            ? update with { Serial = actualByKey.TryGetValue(Key(update), out var prior) &&
-                prior.Target.Equals(update.Target) ? prior.Serial : NextSerial() }
-            : update).ToArray();
-        var mergedIndex = new DataElement(DataElementType.StorageIndexDataElementData, indexId, NextSerial())
-        {
-            Data = StorageIndexPatch.Merge(actual, applied),
-        };
-        var candidate = ReadRecords(() => GenericPartitionGraphSnapshot.CreateOnline(
-            stored.Values.Append(mergedIndex), indexId, current.Limits), "Invalid merged OneNote graph.");
+        var (candidate, applied) = MergeGraph(stored, added, actualByKey, updates, current.Limits, current.StorageIndex);
         var after = ReadStore(candidate);
         if (before.Kind != after.Kind || before.Header.FileId != after.Header.FileId ||
             before.Header.AncestorFileId != after.Header.AncestorFileId)
@@ -166,6 +124,63 @@ public static class OneNoteOnlineChanges
             !required.Contains(element.DataElementExtendedGuid)))
             throw new InvalidDataException("The OneNote upload contains an unreferenced data element.");
         return candidate;
+    }
+
+    private static void ValidatePutFields(PutChangesSubRequestData put)
+    {
+        if ((put.Flags & ~SupportedFlags) != 0 ||
+            (put.AdditionalFlagsBits & DefinedAdditionalFlags & ~(CheckForIdReuse | RequireStorageMappingsRooted)) != 0)
+            throw new NotSupportedException("Unsupported OneNote Put Changes flags.");
+        if (put.StorageIndex is null || put.StorageIndex.IsNull || put.ExpectedStorageIndex is null ||
+            put.AdditionalFlagsTrailingBytes is null ||
+            (!put.HasAdditionalFlags && (put.AdditionalFlagsBits != 0 || put.AdditionalFlagsTrailingBytes.Length != 0)))
+            throw new InvalidDataException("Invalid OneNote Put Changes fields.");
+        if (put.HasAdditionalFlags && put.AdditionalFlagsTrailingBytes.Length != 0)
+        {
+            var reserved = new BinaryReaderEx(put.AdditionalFlagsTrailingBytes);
+            _ = ReadRecords(() => Compact64bitInt.ReadValue(reserved), "Invalid OneNote Put Changes additional flags.");
+            if (reserved.Remaining != 0)
+                throw new InvalidDataException("Invalid OneNote Put Changes additional flags.");
+        }
+    }
+
+    private static (GenericPartitionGraphSnapshot Snapshot, StorageIndexMapping[] Applied) MergeGraph(
+        Dictionary<ExGuid, DataElement> stored, List<DataElement> added,
+        Dictionary<(StreamObjectTypeHeaderStart, ExGuid?, CellId?), StorageIndexMapping> actual,
+        IReadOnlyList<StorageIndexMapping> updates, GenericGraphLimits limits, ExGuid? currentIndex = null)
+    {
+        var claims = new Dictionary<SerialNumber, (ExGuid? Element, StorageIndexMapping? Mapping)>();
+        foreach (var element in stored.Values)
+        {
+            Claim(element.SerialNumber, element.DataElementExtendedGuid, null);
+            if (element.DataElementType != DataElementType.StorageIndexDataElementData) continue;
+            IEnumerable<StorageIndexMapping> mappings = element.DataElementExtendedGuid.Equals(currentIndex)
+                ? actual.Values : ReadIndex(element, limits);
+            foreach (var mapping in mappings) Claim(mapping.Serial, null, mapping);
+        }
+        foreach (var update in updates) Claim(update.Serial, null, update);
+        foreach (var element in added) Claim(element.SerialNumber, element.DataElementExtendedGuid, null);
+
+        // One new namespace yields a compact Knowledge range for records with
+        // null serials, without renumbering existing records or client claims.
+        var indexId = new ExGuid(1, Guid.NewGuid());
+        ulong serialValue = 0;
+        SerialNumber NextSerial() => new(indexId.Guid, ++serialValue);
+        foreach (var element in added)
+            stored.Add(element.DataElementExtendedGuid, element.SerialNumber.IsNull
+                ? new(element.DataElementType, element.DataElementExtendedGuid, NextSerial()) { Data = element.Data }
+                : element);
+        var applied = updates.Select(update => update.Serial.IsNull
+            ? update with { Serial = actual.TryGetValue(Key(update), out var prior) &&
+                prior.Target.Equals(update.Target) ? prior.Serial : NextSerial() }
+            : update).ToArray();
+        var mergedIndex = new DataElement(DataElementType.StorageIndexDataElementData, indexId, NextSerial())
+        {
+            Data = StorageIndexPatch.Merge(actual.Values.ToArray(), applied),
+        };
+        var candidate = ReadRecords(() => GenericPartitionGraphSnapshot.CreateOnline(
+            stored.Values.Append(mergedIndex), indexId, limits), "Invalid merged OneNote graph.");
+        return (candidate, applied);
 
         void Claim(SerialNumber serial, ExGuid? element, StorageIndexMapping? mapping)
         {
@@ -176,7 +191,8 @@ public static class OneNoteOnlineChanges
         }
     }
 
-    private static Dictionary<ExGuid, DataElement> ReadUpload(IEnumerable<DataElement> elements, GenericGraphLimits limits)
+    private static Dictionary<ExGuid, DataElement> ReadUpload(IEnumerable<DataElement> elements, GenericGraphLimits limits,
+        bool allowIdenticalDuplicates = true)
     {
         var result = new Dictionary<ExGuid, DataElement>();
         long bytes = 0;
@@ -195,8 +211,8 @@ public static class OneNoteOnlineChanges
                 throw new NotSupportedException("Partial or unknown OneNote upload elements are unsupported.");
             if (result.TryGetValue(id, out var previous))
             {
-                if (!SamePayload(previous, element) || !previous.SerialNumber.Equals(element.SerialNumber))
-                    throw new InvalidDataException("The OneNote upload contains conflicting duplicate elements.");
+                if (!allowIdenticalDuplicates || !SamePayload(previous, element) || !previous.SerialNumber.Equals(element.SerialNumber))
+                    throw new InvalidDataException("The OneNote upload contains duplicate or conflicting elements.");
                 continue;
             }
             result.Add(new(id.Value, id.Guid), new(element.DataElementType, new(id.Value, id.Guid),

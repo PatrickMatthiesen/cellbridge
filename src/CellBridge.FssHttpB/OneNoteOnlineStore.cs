@@ -164,7 +164,7 @@ public sealed class OneNoteOnlineStore
         uint? version = hasMetadata && !properties.ContainsKey(0x14001D99) ? null :
             BinaryPrimitives.ReadUInt32LittleEndian(RequireProperty(properties, 0x14001D99, 4));
         if (version is not null && version != (kind == OneNoteOnlineKind.Section ? 0x2Au : 0x1Bu) &&
-            !(profile == OneNoteOnlineReadProfile.OneDrive && kind == OneNoteOnlineKind.TableOfContents && version == 0x27))
+            !(profile == OneNoteOnlineReadProfile.OneDrive && version == 0x27))
             throw new NotSupportedException($"Unsupported OneNote header version 0x{version:X} for {kind}.");
         return new(new Guid(RequireProperty(properties, 0x1C001D94, 16)),
             new Guid(RequireProperty(properties, 0x1C001D95, 16)), version,
