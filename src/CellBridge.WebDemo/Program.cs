@@ -94,6 +94,7 @@ builder.Services.AddCellBridgeAuthentication(builder.Configuration);
 var mcpConfigurationError = builder.Services.AddWebDemoMcp(builder.Configuration);
 builder.Services.AddWebDemoSharingRecipients();
 builder.AddWebDemoDiscussions();
+builder.AddWebDemoDocumentFollows();
 var listsConnection = builder.Configuration.GetConnectionString("lists");
 Func<IServiceProvider, Task>? checkListsHealth = null;
 if (!string.IsNullOrWhiteSpace(listsConnection))

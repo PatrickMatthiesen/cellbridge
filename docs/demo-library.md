@@ -23,6 +23,42 @@ Each page continues after the last file shown. Restart the search to see new
 files that sort earlier. Page links are specific to your account and search
 and expire after one hour.
 
+## Follow saved activity
+
+On an enabled host, choose **Follow activity** on a file and then **Follow**.
+Open **Following** from the library to see your followed files and how many have
+unread saves. Each file shows how many revisions were saved after your last read
+position, including your own saves. Following starts at the current saved
+revision. **Mark as read** advances through the revision shown on that page.
+A save that arrives after the page read remains unread. **Unfollow** removes
+the file and read position from your list.
+
+The page supports Markdown and plain-text notes, Office files recognized by the
+library, and OneNote `.one` sections. Follow each OneNote section you want to
+track. The notebook index does not aggregate section activity. Reading or opening
+a file leaves its read position alone. The page shows committed saved revisions,
+including restores, and refreshes on request. Drafts, live edits and push
+notifications are outside this feature.
+
+To opt in on a single WebDemo instance, set these values in the WebDemo
+configuration:
+
+- `DocumentFollows:Enabled` to `true`.
+- `DocumentFollows:Root` to a persistent local directory outside the web root.
+  Give only the service account access. On Windows, configure the directory ACL
+  for that account.
+- `DocumentFollows:Scope` to a stable identifier unique to this deployment and
+  document store. Use a new scope when replacing the document store.
+
+Preserve the directory and the host's [Data Protection keys](authentication.md#protect-authentication-keys)
+across restarts. An in-memory document store still loses its files when the host
+restarts. The follow directory contains protected per-account files with up to 32
+resource IDs, lifecycle generations and read positions each. Names and activity
+are looked up on the Following page under current read permissions. Deleted,
+replaced and inaccessible resources are omitted from the page and its counts.
+The host can reclaim their slots when adding a follow at the limit. The setting
+is off by default and the file store supports a single WebDemo instance.
+
 ## Create and edit a document
 
 Choose **New document**, select Word, Excel or PowerPoint and enter a filename.

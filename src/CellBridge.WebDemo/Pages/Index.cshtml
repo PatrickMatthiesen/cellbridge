@@ -1,7 +1,9 @@
 @page "/library"
 @model CellBridge.WebDemo.Pages.IndexModel
+@inject Microsoft.Extensions.DependencyInjection.IServiceProviderIsService Services
 @{
     ViewData["Title"] = "Document library";
+    var followsEnabled = Services.IsService(typeof(DocumentFollows));
 }
 
 <main class="shell">
@@ -16,6 +18,10 @@
         </div>
     </header>
     <p>Signed in as @(User.FindFirst("cellbridge:display-name")?.Value ?? User.Identity?.Name).</p>
+    @if (followsEnabled)
+    {
+        <p><a class="text-link" asp-page="/Following">Following</a></p>
+    }
     <form method="post" action="/auth/logout">
         @Html.AntiForgeryToken()
         <button type="submit" class="button button-quiet">Sign out</button>
@@ -156,6 +162,10 @@
                         @if (document.ResourceId != Guid.Empty)
                         {
                             <a class="button button-quiet" href="@Url.Content($"~/_layouts/15/sharedialog.aspx?resourceId={document.ResourceId}")">Copy link / access</a>
+                            @if (followsEnabled && DocumentFollows.Supports(document.Path))
+                            {
+                                <a class="button button-quiet" asp-page="/Following" asp-route-document="@document.ResourceId">Follow activity</a>
+                            }
                             @if (document.CanDelete)
                             {
                                 <a class="button button-quiet" asp-page="/Delete" asp-route-resourceId="@document.ResourceId">Delete</a>

@@ -4,6 +4,7 @@ using System.Security.Claims;
 using System.Text.RegularExpressions;
 using CellBridge.AspNetCore;
 using CellBridge.Authentication;
+using CellBridge.Storage;
 using CellBridge.Storage.InMemory;
 using CellBridge.Storage.Tests;
 using CellBridge.Storage.Abstractions;
@@ -411,15 +412,16 @@ public sealed partial class LibraryIntegrationTests
                 "name=\"__RequestVerificationToken\"[^>]*value=\"([^\"]+)\"").Groups[1].Value);
         }
         public static async Task<Fixture> Start(bool notebooks = false, string mount = "",
-            Func<IDocumentRepository, IDocumentRepository>? decorate = null)
+            Func<IDocumentRepository, IDocumentRepository>? decorate = null,
+            Action<WebApplicationBuilder>? configure = null, StorageProvider? storage = null)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions
             { ApplicationName = typeof(WebDemoEndpoints).Assembly.GetName().Name, EnvironmentName = "Development" });
             builder.WebHost.UseTestServer().UseStaticWebAssets();
             builder.Logging.ClearProviders();
-            var content = new InMemoryContentStore();
-            var repository = new InMemoryDocumentRepository(content);
-            builder.Services.AddCellBridge(new(new CountingRepository(decorate?.Invoke(repository) ?? repository), content),
+            var content = storage?.Content ?? new InMemoryContentStore();
+            var repository = storage?.Documents ?? new InMemoryDocumentRepository(content);
+            builder.Services.AddCellBridge(new(new CountingRepository(decorate?.Invoke(repository) ?? repository), content, storage?.Limits),
                 requireDurability: false, configure: options => options.EnableOneNoteDiscovery = notebooks);
             builder.Services.AddSingleton(new AuthenticationOrigin("https://office.example"));
             builder.Services.AddAuthentication("test-cookie").AddCookie("test-cookie", options =>
@@ -437,6 +439,7 @@ public sealed partial class LibraryIntegrationTests
             builder.Services.AddAuthorization();
             builder.Services.AddAntiforgery(options => options.HeaderName = AuthenticationServices.AntiforgeryHeader);
             builder.Services.AddWebDemo();
+            configure?.Invoke(builder);
             var app = builder.Build();
             if (mount.Length != 0) app.UsePathBase(mount);
             app.UseWebDemoAssetCompression();
