@@ -398,12 +398,12 @@ public sealed partial class HttpTests
         public string Path => pathBase + $"/api/workspaces/{Engine.Workspace}/lists/{Engine.Definition.Id}";
         public Task<HttpResponseMessage> Post(string path, string body) => Client.PostAsync(Path + path, new StringContent(body, Encoding.UTF8, "application/json"));
         public static async Task<Host> Create(Action<CellBridgeListsOptions>? configure = null, Action<HttpContext>? requestSetup = null,
-            Action<IServiceCollection>? configureServices = null, string pathBase = "")
+            Action<IServiceCollection>? configureServices = null, string pathBase = "", FakeEngine? engine = null)
         {
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
             builder.Logging.ClearProviders();
-            var engine = new FakeEngine();
+            engine ??= new FakeEngine();
             builder.Services.AddSingleton<IListEngine>(engine);
             builder.Services.AddAuthentication().AddScheme<AuthenticationSchemeOptions, IntegrationHandler>("integration", _ => { });
             builder.Services.AddAntiforgery(o => o.HeaderName = "X-CSRF-TOKEN");

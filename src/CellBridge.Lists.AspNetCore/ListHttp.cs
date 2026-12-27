@@ -75,6 +75,7 @@ public static partial class CellBridgeListsExtensions
         MapResourceLinks(group);
         MapListSummaries(group);
         MapListRollups(group);
+        MapListForms(group, endpoints.ServiceProvider.GetService<CellBridgeListsOptions>()?.Forms);
         Map(group, "POST", "/{listId:guid}/records/query", async s =>
         {
             var body = await s.Read<ListQueryRequest>();
@@ -347,6 +348,9 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
                 ValidateFields(request.Fields);
                 break;
             case CreateRecordRequest request:
+                ValidateJson(request.Values);
+                break;
+            case SubmitListFormRequest request:
                 ValidateJson(request.Values);
                 break;
             case UpdateRecordRequest request:

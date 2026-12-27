@@ -24,6 +24,8 @@ public sealed class CellBridgeListsOptions
     public bool EnableSummaries { get; set; }
     /// <summary>Expose the authenticated related-record rollup endpoint. Defaults to off.</summary>
     public bool EnableRollups { get; set; }
+    /// <summary>Opt in to authenticated forms for the registered list and form versions.</summary>
+    public ListForms? Forms { get; set; }
 }
 
 public sealed record ListQueryRequest(ListQuery Query, string? Cursor = null);
