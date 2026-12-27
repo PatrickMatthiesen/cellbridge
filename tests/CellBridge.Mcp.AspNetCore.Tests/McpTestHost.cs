@@ -31,6 +31,7 @@ internal sealed class McpTestHost(WebApplication app, StorageProvider storage) :
 
     public Uri Origin { get; } = new(app.Urls.Single());
     public Uri WorkbookUrl => new(Origin, WorkbookPath);
+    public CellBridgeInProcessHost InProcess => app.Services.GetRequiredService<CellBridgeInProcessHost>();
 
     public static async Task<McpTestHost> StartAsync(bool enableRealTime = false,
         Action<CellBridgeMcpOptions>? configure = null, Action<CellBridgeOptions>? configureProtocol = null,

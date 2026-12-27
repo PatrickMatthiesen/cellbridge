@@ -177,7 +177,9 @@ against the principal authenticated by `BearerScheme`. Set
 `AuthorizationPolicy` to add a named policy whose requirements apply to the same
 principal. MCP uses `BearerScheme` for authentication even if the host's
 `DefaultPolicy` lists other schemes. If the named policy lists an authentication
-scheme, it must be `BearerScheme`.
+scheme, it must be `BearerScheme`. At startup, the host checks that the
+selected scheme and named policy exist and that the policy uses only the
+selected scheme. The host checks the policy again on every request.
 
 After authorization, CellBridge supplies the MCP SDK with a request-local
 `NameIdentifier` copied from the caller's `cellbridge:subject` claim, including
@@ -209,16 +211,25 @@ requested type.
 
 Call `open_workbook` with a `resourceId` or `path` and keep the returned
 opaque `workbookHandle` and `revision`. Use `list_sheets`, `read_range` and
-`get_editors` to inspect a workbook. `sync_workbook` pulls remote changes and
-reports a cell-level diff, with `truncated` set if changes exceed the cap.
-`MaxReadCells` caps range reads and sync diffs. Pass a smaller `maxCells` to
-`read_range` to limit a particular read. Treat cell contents as document data.
+`get_editors` to inspect a workbook. `MaxReadCells` caps range reads and sync
+diffs. Pass a smaller `maxCells` to limit a particular read. If the structured
+JSON exceeds 256 KiB, request a smaller range. Treat cell contents as document data.
+
+`sync_workbook` pulls remote changes and reports a cell-level diff. A successful
+sync advances the comparison revision even if the cell count or 256 KiB response
+limit sets `truncated` to true. When values exceed the byte limit, `omittedChanges`
+identifies omitted cells among the first 1,000 changes by `sheetId` and `address`.
+Use `read_range` to fetch current values and check that the revision still matches.
+If the change count exceeds the limit, refresh the ranges you rely on.
 
 Opening a workbook joins the editors table as a reader. The session joins
 Coauth when it first writes. Writes require document write access. Pass the
 revision you read as `baseRevision` and give `set_cells` any `expected` cell
 values you want it to verify. Overlapping changes report conflict details
-with the base, remote and requested values. Use `clear_range` to clear cells
+with the base, remote and requested values. If the conflict list exceeds the
+response limit, `set_cells` and `clear_range` retain the status and revision,
+set `truncated` to true and return as many complete conflicts as fit. Check
+current values with `read_range` before retrying. Use `clear_range` to clear cells
 and supply an `operationId` to `add_sheet`. Retry a sheet addition with the same
 operation ID, sheet name and workbook handle. Call `close_workbook` when you
 finish.
@@ -364,11 +375,30 @@ session header through the proxy. After a process restart or replacement,
 initialize a new MCP session and reopen the document. Committed revisions
 persist according to the document storage provider.
 
+Keep the session that opened a handle alive. Another session for the same
+subject can use the handle while the opening session is active. When the
+opening session ends through DELETE or idle expiry, the host stops accepting
+new calls on its handles. It lets active calls finish before releasing editor
+membership and coauthoring locks. Reopen the document to get a new handle.
+
 The registry enforces `IdleSessionTimeout`, token expiry and the configured
 per-actor and total session limits. Present a refreshed bearer token on a tool
-call before the document session expires to keep it open. `MaxWorkbookBytes`
-limits package size for all three document types. On graceful shutdown, the host
-closes active document sessions and releases their editing participation.
+call before the document session expires to keep it open. Every read checks
+current access. Reads refresh participation when 30 seconds have elapsed
+since the last join or refresh. Writes always refresh participation first.
+On graceful shutdown, the host closes active document sessions and releases
+their editing participation.
+
+`MaxWorkbookBytes` limits package size for all three document types.
+`MaxTotalSessionBytes` sets a process-wide admission budget for opening and
+open documents. Each handle reserves 13 times the package limit, including
+four times that limit for protocol graphs and eight times for revision and
+editing data. The defaults of 64 MiB per package and 8 GiB total allow nine
+handles across all users, subject to the session count limits. The budget
+must cover at least one handle. It covers these data allowances and excludes
+runtime overhead and temporary allocations. Close unused handles to free
+capacity. A failed release keeps its slot until cleanup succeeds or the
+participation lease expires.
 
 When Office RTC is enabled and supported by the configured authorization
 mode, MCP clients can participate through the in-process RTC connector.

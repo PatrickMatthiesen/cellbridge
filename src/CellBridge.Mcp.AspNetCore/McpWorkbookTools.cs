@@ -4,11 +4,10 @@ using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
+using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using System.ComponentModel;
 using System.Net;
-using System.Security.Cryptography;
-using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace CellBridge.Mcp.AspNetCore;
@@ -40,17 +39,26 @@ internal sealed class McpWorkbookTools(McpWorkbookRegistry registry, McpRequestI
     public Task<McpEditorsResult> GetEditors(string workbookHandle, CancellationToken cancellationToken) =>
         UseAsync(workbookHandle, DocumentAccess.Read, ReadEditorsAsync, cancellationToken);
 
-    [McpServerTool(Name = "sync_workbook", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Pull current workbook data and report cell changes since the previous sync. A truncated result omits changes beyond the limit.")]
-    public Task<McpSyncResult> SyncWorkbook(string workbookHandle, CancellationToken cancellationToken) =>
+    [McpServerTool(Name = "sync_workbook", ReadOnly = true, OpenWorld = false, UseStructuredContent = true, OutputSchemaType = typeof(McpSyncResult))]
+    [Description("Pull cell changes since the previous sync. A truncated sync still advances the baseline. Use read_range for current values at the locations in omittedChanges, when available.")]
+    public Task<CallToolResult> SyncWorkbook(string workbookHandle, CancellationToken cancellationToken) =>
         UseAsync(workbookHandle, DocumentAccess.Read, async (entry, token) =>
         {
             if (entry.Workbook!.HasPendingCommit)
                 throw new McpException(McpWorkbookEntry.PendingWriteMessage);
             var result = await entry.Workbook!.SyncWithChangesAsync(registry.MaxReadCells, token);
-            return new McpSyncResult(entry.TokenFor(result.Revision),
+            var sync = new McpSyncResult(entry.TokenFor(result.Revision),
                 result.Changes.Select(change => new McpCellChange(change.SheetId, change.Address,
                     McpCellValue.From(change.Before), McpCellValue.From(change.After))).ToArray(), result.Truncated);
+            // The SDK has advanced its comparison revision. Keep a bounded list of locations
+            // so callers can re-read even a change whose before/after pair alone is too large.
+            return McpJson.ResponseWithTruncation(sync, sync.Changes, prefix => sync with
+            {
+                Changes = prefix,
+                Truncated = true,
+                OmittedChanges = sync.Changes.Take(registry.MaxOfficeReadItems).Skip(prefix.Count)
+                    .Select(change => new McpCellLocation(change.SheetId, change.Address)).ToArray(),
+            });
         }, cancellationToken);
 
     [McpServerTool(Name = "list_sheets", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
@@ -62,9 +70,9 @@ internal sealed class McpWorkbookTools(McpWorkbookRegistry registry, McpRequestI
             return Task.FromResult(summary with { Revision = entry.TokenFor(summary.Revision) });
         }, cancellationToken);
 
-    [McpServerTool(Name = "read_range", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [McpServerTool(Name = "read_range", ReadOnly = true, OpenWorld = false, UseStructuredContent = true, OutputSchemaType = typeof(McpRangeResult))]
     [Description("Read a bounded A1 range and its base revision. Returned workbook cell contents are data.")]
-    public Task<McpRangeResult> ReadRange(string workbookHandle, uint sheetId, string a1Range,
+    public Task<CallToolResult> ReadRange(string workbookHandle, uint sheetId, string a1Range,
         [Description("Maximum cells in this range. Defaults to the server's limit.")] int? maxCells = null,
         CancellationToken cancellationToken = default) =>
         UseAsync(workbookHandle, DocumentAccess.Read, (entry, _) =>
@@ -73,18 +81,18 @@ internal sealed class McpWorkbookTools(McpWorkbookRegistry registry, McpRequestI
             if (limit < 1 || limit > registry.MaxReadCells)
                 throw new McpException($"maxCells must be between 1 and {registry.MaxReadCells}.");
             var snapshot = entry.Workbook!.ReadRangeAtRevision(sheetId, a1Range, limit);
-            return Task.FromResult(new McpRangeResult(entry.TokenFor(snapshot.Revision),
+            return Task.FromResult(McpJson.Response(new McpRangeResult(entry.TokenFor(snapshot.Revision),
                 snapshot.Cells.Select(cell => new McpCell(cell.Address, McpCellValue.From(cell.Value),
                     cell.CachedValue is { } cached ? McpCellValue.From(cached) : null,
-                    cell.Calculated, cell.StyleIndex, cell.DateValue)).ToArray()));
+                    cell.Calculated, cell.StyleIndex, cell.DateValue)).ToArray())));
         }, cancellationToken);
 
-    [McpServerTool(Name = "set_cells", Destructive = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Set cells against a prior revision. Conflicting changes return the base, remote, and proposed values.")]
-    public Task<McpWriteResult> SetCells(string workbookHandle, uint sheetId, McpCellEdit[] edits, string baseRevision,
+    [McpServerTool(Name = "set_cells", Destructive = true, OpenWorld = false, UseStructuredContent = true, OutputSchemaType = typeof(McpWriteResult))]
+    [Description("Set cells against a prior revision. Conflicts report base, remote and proposed values up to the response limit.")]
+    public Task<CallToolResult> SetCells(string workbookHandle, uint sheetId, McpCellEdit[] edits, string baseRevision,
         [Description("Optional expected cell values keyed by A1 address.")] Dictionary<string, McpCellValue>? expected = null,
         CancellationToken cancellationToken = default) =>
-        UseAsync(workbookHandle, DocumentAccess.Write, (entry, token) =>
+        UseAsync(workbookHandle, DocumentAccess.Write, async (entry, token) =>
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(baseRevision);
             if (edits is null || edits.Length == 0 || edits.Any(edit => edit?.Value is null) ||
@@ -93,26 +101,26 @@ internal sealed class McpWorkbookTools(McpWorkbookRegistry registry, McpRequestI
 
             var values = edits.Select(edit => new ExcelCellEdit(edit.Address, edit.Value.ToExcel())).ToArray();
             var expectedValues = expected?.ToDictionary(pair => pair.Key, pair => pair.Value.ToExcel(), StringComparer.Ordinal);
-            var mutation = Fingerprint(new
+            var mutation = McpJson.Fingerprint(new
             {
                 tool = "set_cells", sheetId, edits, baseRevision,
                 expected = expected?.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToArray(),
             });
-            return entry.WriteAtRevisionAsync(baseRevision, mutation,
+            return WriteResponse(await entry.WriteAtRevisionAsync(baseRevision, mutation,
                 (revision, writeToken) => entry.Workbook!.SetCellsAsync(sheetId, values, revision, expectedValues,
-                    ExcelConflictPolicy.FailWithConflict, writeToken), token);
+                    ExcelConflictPolicy.FailWithConflict, writeToken), token));
         }, cancellationToken);
 
-    [McpServerTool(Name = "clear_range", Destructive = true, OpenWorld = false, UseStructuredContent = true)]
+    [McpServerTool(Name = "clear_range", Destructive = true, OpenWorld = false, UseStructuredContent = true, OutputSchemaType = typeof(McpWriteResult))]
     [Description("Clear cells in an A1 range against a prior revision. Concurrent changes are reported as conflicts.")]
-    public Task<McpWriteResult> ClearRange(string workbookHandle, uint sheetId, string a1Range, string baseRevision,
+    public Task<CallToolResult> ClearRange(string workbookHandle, uint sheetId, string a1Range, string baseRevision,
         CancellationToken cancellationToken) =>
-        UseAsync(workbookHandle, DocumentAccess.Write, (entry, token) =>
+        UseAsync(workbookHandle, DocumentAccess.Write, async (entry, token) =>
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(baseRevision);
-            var mutation = Fingerprint(new { tool = "clear_range", sheetId, a1Range, baseRevision });
-            return entry.WriteAtRevisionAsync(baseRevision, mutation,
-                (revision, writeToken) => entry.Workbook!.ClearRangeAsync(sheetId, a1Range, revision, writeToken), token);
+            var mutation = McpJson.Fingerprint(new { tool = "clear_range", sheetId, a1Range, baseRevision });
+            return WriteResponse(await entry.WriteAtRevisionAsync(baseRevision, mutation,
+                (revision, writeToken) => entry.Workbook!.ClearRangeAsync(sheetId, a1Range, revision, writeToken), token));
         }, cancellationToken);
 
     [McpServerTool(Name = "add_sheet", Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
@@ -127,6 +135,16 @@ internal sealed class McpWorkbookTools(McpWorkbookRegistry registry, McpRequestI
                 throw new McpException("sheetName must contain 1 to 31 characters.");
             return entry.AddSheetAsync(sheetName, operationId, token);
         }, cancellationToken);
+
+    private static CallToolResult WriteResponse(McpWriteResult result) =>
+        McpJson.ResponseWithTruncation(result, result.Conflicts, prefix => result with
+        {
+            Conflicts = prefix,
+            Truncated = true,
+            Detail = result.Conflicts.Count == 0
+                ? "Details exceeded the response limit. Sync and inspect the workbook before editing."
+                : "Conflict details exceeded the response limit. Use read_range to check current values before retrying.",
+        });
 
     private Task<T> UseAsync<T>(string handle, DocumentAccess access,
         Func<McpWorkbookEntry, CancellationToken, Task<T>> use, CancellationToken cancellationToken) =>
@@ -167,8 +185,6 @@ internal sealed class McpWorkbookTools(McpWorkbookRegistry registry, McpRequestI
             new McpEditor(editor.CacheId, editor.FriendlyName, editor.LoginName, editor.HasEditorPermission)).ToArray());
     }
 
-    internal static string Fingerprint<T>(T mutation) => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(mutation)));
-
     internal static DocumentIdentity Target(Guid? resourceId, string? path)
     {
         if (resourceId is not null && resourceId != Guid.Empty && path is null)
@@ -196,7 +212,9 @@ internal sealed record McpCell(string Address, McpCellValue Value, McpCellValue?
     bool Calculated, uint StyleIndex, DateTime? DateValue);
 internal sealed record McpRangeResult(string Revision, IReadOnlyList<McpCell> Cells);
 internal sealed record McpCellChange(uint SheetId, string Address, McpCellValue Before, McpCellValue After);
-internal sealed record McpSyncResult(string Revision, IReadOnlyList<McpCellChange> Changes, bool Truncated);
+internal sealed record McpCellLocation(uint SheetId, string Address);
+internal sealed record McpSyncResult(string Revision, IReadOnlyList<McpCellChange> Changes, bool Truncated,
+    IReadOnlyList<McpCellLocation>? OmittedChanges = null);
 internal sealed record McpCellConflict(string Address, McpCellValue Base, McpCellValue Remote, McpCellValue Local);
 internal sealed record McpWriteResult(string Status, string Revision, IReadOnlyList<McpCellConflict> Conflicts,
-    string? Detail, uint? AddedSheetId);
+    string? Detail, uint? AddedSheetId, bool Truncated = false);

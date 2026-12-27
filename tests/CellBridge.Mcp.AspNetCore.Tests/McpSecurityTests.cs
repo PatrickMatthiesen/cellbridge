@@ -9,6 +9,21 @@ namespace CellBridge.Mcp.AspNetCore.Tests;
 
 public sealed class McpSecurityTests
 {
+    [Theory]
+    [InlineData("MissingBearer", null, "MissingBearer")]
+    [InlineData("TestBearer", "MissingPolicy", "MissingPolicy")]
+    [InlineData("TestBearer", "WrongScheme", "selected bearer scheme")]
+    public async Task InvalidMcpAuthenticationConfigurationFailsAtStartup(string scheme, string? policy, string expected)
+    {
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => McpTestHost.StartAsync(configure: options =>
+        {
+            options.BearerScheme = scheme;
+            options.AuthorizationPolicy = policy;
+        }, configureAuthorization: options => options.AddPolicy("WrongScheme",
+            builder => builder.AddAuthenticationSchemes("TestCookie").RequireAuthenticatedUser())));
+        Assert.Contains(expected, error.Message);
+    }
+
     [Fact]
     public async Task McpRejectsHostCookieAndUntrustedOrigin()
     {

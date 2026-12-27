@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Server;
 
 namespace CellBridge.Mcp.AspNetCore;
@@ -33,6 +34,7 @@ internal sealed class McpTransportSessions(CellBridgeMcpOptions options)
 
     public Task RunSession(HttpContext context, McpServer server, CancellationToken cancellationToken)
     {
+        var registry = context.RequestServices.GetRequiredService<McpWorkbookRegistry>();
         var reservation = context.Features.Get<PendingSession>()
             ?? throw new InvalidOperationException("The MCP endpoint did not reserve a session.");
         var sessionId = server.SessionId
@@ -46,10 +48,11 @@ internal sealed class McpTransportSessions(CellBridgeMcpOptions options)
         // The SDK flows the execution context of each POST to its own message handlers.
         // Keep the server run loop independent of the initialization request.
         using (ExecutionContext.SuppressFlow())
-            return Task.Run(() => RunAsync(server, sessionId, reservation.Subject, cancellationToken));
+            return Task.Run(() => RunAsync(server, sessionId, reservation.Subject, registry, cancellationToken));
     }
 
-    private async Task RunAsync(McpServer server, string sessionId, string subject, CancellationToken cancellationToken)
+    private async Task RunAsync(McpServer server, string sessionId, string subject,
+        McpWorkbookRegistry registry, CancellationToken cancellationToken)
     {
         try
         {
@@ -62,6 +65,8 @@ internal sealed class McpTransportSessions(CellBridgeMcpOptions options)
                 _owners.Remove(sessionId);
                 Release(subject);
             }
+            // Never wait on a document gate while holding the transport lock.
+            await registry.CloseSessionAsync(sessionId);
         }
     }
 

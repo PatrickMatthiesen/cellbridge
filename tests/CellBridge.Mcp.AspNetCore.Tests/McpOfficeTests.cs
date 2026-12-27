@@ -536,7 +536,7 @@ public sealed class McpOfficeTests
     }
 
     [Fact]
-    public async Task SameSubjectCanUseDocumentHandleAcrossDifferentMcpSessions()
+    public async Task SameSubjectCanUseDocumentHandleOnlyWhileOpeningTransportIsAlive()
     {
         await using var host = await McpTestHost.StartAsync();
         var word = await host.CreateOfficeDocumentAsync(WordPath, WordPackage());
@@ -549,9 +549,6 @@ public sealed class McpOfficeTests
         var opened = await SuccessAsync(openSession, "open_word_document", new { path = WordPath });
         var documentHandle = opened.GetProperty("documentHandle").GetString();
         var baseRevision = Revision(opened);
-
-        // Ending the opening transport session (DELETE /mcp) does not evict the document handle.
-        await openSession.EndAsync();
 
         var readSession = new McpHttpSession(owner);
         await readSession.InitializeAsync();
@@ -574,9 +571,13 @@ public sealed class McpOfficeTests
 
         var closeSession = new McpHttpSession(owner);
         await closeSession.InitializeAsync();
-        Assert.True((await SuccessAsync(closeSession, "close_word_document", new { documentHandle }))
-            .GetProperty("closed").GetBoolean());
+        await openSession.EndAsync();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while ((await host.ReadControlAsync(word.ResourceId)).Editors.Length != 0)
+            await Task.Delay(TimeSpan.FromMilliseconds(50), deadline.Token);
         await AssertReleasedAsync(host, word.ResourceId);
+        Assert.Contains("Word document unavailable.",
+            await ErrorAsync(closeSession, "read_word_paragraphs", new { documentHandle }));
     }
 
     [Fact]
@@ -589,6 +590,10 @@ public sealed class McpOfficeTests
         using var listing = await mcp.SendAsync("tools/list");
         var tools = McpHttpSession.AssertResult(await McpHttpSession.ReadMessageAsync(listing))
             .GetProperty("tools").EnumerateArray().ToDictionary(tool => tool.GetProperty("name").GetString()!);
+        Assert.True(tools["read_word_paragraphs"].GetProperty("outputSchema").GetProperty("properties")
+            .TryGetProperty("paragraphs", out _));
+        Assert.True(tools["execute_excel_command"].GetProperty("outputSchema").GetProperty("properties")
+            .TryGetProperty("version", out _));
         string[] reads =
         [
             "open_word_document", "get_word_editors", "sync_word_document", "get_word_summary",
@@ -742,6 +747,24 @@ public sealed class McpOfficeTests
             Assert.Equal(new[] { "Agenda", "Draft", "Appendix" },
                 paragraphs.GetProperty("paragraphs").EnumerateArray().Select(Text));
         }
+    }
+
+    [Fact]
+    public async Task LargeValidResponseUsesTheSameJsonForTextAndStructuredContent()
+    {
+        var text = new string('x', 200_000);
+        await using var host = await McpTestHost.StartAsync();
+        var document = await host.CreateOfficeDocumentAsync(WordPath, WordPackage(text));
+        using var http = host.CreateHttp("owner");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+        var opened = await SuccessAsync(mcp, "open_word_document", new { resourceId = document.ResourceId });
+        var documentHandle = opened.GetProperty("documentHandle").GetString();
+        var result = await mcp.CallAsync("read_word_paragraphs", new { documentHandle, startIndex = 1 });
+        var structured = result.GetProperty("structuredContent");
+        Assert.Equal(text, Text(Assert.Single(structured.GetProperty("paragraphs").EnumerateArray())));
+        using var fallback = JsonDocument.Parse(Text(Assert.Single(result.GetProperty("content").EnumerateArray()))!);
+        Assert.True(JsonElement.DeepEquals(structured, fallback.RootElement));
     }
 
     [Fact]

@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Text;
 using System.Xml;
+using System.Xml.Linq;
 using CellBridge.Client;
 using CellBridge.FssHttp;
 using CellBridge.Storage.Abstractions;
@@ -12,7 +13,11 @@ using Microsoft.Extensions.Logging;
 namespace CellBridge.AspNetCore;
 
 /// <summary>The canonical identity and URL of an authorized document.</summary>
-public sealed record CellBridgeResolvedDocument(Guid ResourceId, long LifecycleGeneration, string Path, string CanonicalUrl);
+public sealed record CellBridgeResolvedDocument(Guid ResourceId, long LifecycleGeneration, string Path, string CanonicalUrl)
+{
+    /// <summary>Write permission at resolution time, or null when the authority needs a separate write check.</summary>
+    public bool? CanWrite { get; init; }
+}
 
 /// <summary>Admits trusted in-process callers to the same protocol engine and request limits as the HTTP host.</summary>
 public sealed partial class CellBridgeInProcessHost
@@ -66,16 +71,21 @@ public sealed partial class CellBridgeInProcessHost
                 if (observed is null || observed.IsDeleted) return null;
                 var authorized = await documents.AuthorizeActorAsync(actor, observed, requiredAccess, token, fresh: true)
                     .ConfigureAwait(false);
-                var current = await documents.RevalidateReadStateAsync(observed, token).ConfigureAwait(false);
+                var current = await documents.RevalidateAfterAuthorizationAsync(observed, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (current is null || current.IsDeleted || current.LifecycleGeneration != observed.LifecycleGeneration) return null;
-                if (!documents.Access(authorized, current).HasFlag(requiredAccess))
+                var access = documents.Access(authorized, current);
+                if (!access.HasFlag(requiredAccess))
                 {
                     if (options.ConcealUnauthorizedDownloads) return null;
                     throw Rejected(HttpStatusCode.Forbidden, "Document access denied.");
                 }
                 return new(current.ResourceId, current.LifecycleGeneration, current.Path,
-                    DocumentRequestResolver.CanonicalUrl(current, publicBase));
+                    DocumentRequestResolver.CanonicalUrl(current, publicBase))
+                {
+                    CanWrite = authorized.Authorization is not null && requiredAccess == DocumentAccess.Read
+                        ? null : access.HasFlag(DocumentAccess.Write),
+                };
             }, cancellationToken);
     }
 
@@ -152,15 +162,18 @@ public sealed partial class CellBridgeInProcessHost
     private async Task<CellStorageExecution> ExecuteAdmittedAsync(CellStorageRequest request, CellBridgeActor actor,
         string origin, string applicationPathBase, CancellationToken token)
     {
-        string envelope;
+        var capture = captures.IsEnabled;
+        string? envelope = null;
         string contentType;
         MtomResponseMessage? mtom = null;
         try
         {
             long binaryBytes = 0;
             bool hasBinaryParts = false;
+            bool hasRawXml = false;
             foreach (var subRequest in request.Requests.SelectMany(file => file.SubRequests))
             {
+                hasRawXml |= subRequest.SubRequestDataXml is not null;
                 if (subRequest.SubRequestDataBinaryMemory is not { } binary) continue;
                 hasBinaryParts = true;
                 binaryBytes += binary.Length;
@@ -168,22 +181,31 @@ public sealed partial class CellBridgeInProcessHost
             }
 
             List<ReadOnlyMemory<byte>>? parts = hasBinaryParts ? [] : null;
-            envelope = CellStorageRequestSerializer.Serialize(request, parts);
-            if (parts is not null)
-                mtom = MtomResponseMessage.Create(envelope, request.SoapNamespace, parts);
-
-            long bodyLength = mtom?.ContentLength ?? Encoding.UTF8.GetByteCount(envelope);
-            if (bodyLength > options.MaxRequestBytes) throw BodyTooLarge();
-            if (mtom is not null && (mtom.PartCount > options.MaxMtomParts ||
-                mtom.MaxPartHeaderBytes > options.MaxMtomHeaderBytes))
-                throw Rejected(HttpStatusCode.BadRequest, "The request exceeds the CellBridge MTOM limits.");
-
-            // Use the wire model for execution. XML attributes and binary sizes are normalized by the
-            // same codec as the HTTP transport. Keep the original binary memories to avoid a full body copy.
-            contentType = mtom?.ContentType ?? request.SoapContentType;
-            // Only the trusted in-process caller can bind an application revision.
+            var root = CellStorageRequestSerializer.BuildEnvelope(request, parts);
             var expectedPackage = request.ExpectedPackage;
-            request = CellStorageRequestParser.Parse(envelope);
+            contentType = request.SoapContentType;
+            if (!capture && !hasRawXml && FitsWireLimits(root, parts, request.SoapNamespace, binaryBytes))
+            {
+                // Both paths validate and normalize a detached request through the same codec.
+                request = CellStorageRequestParser.ParseEnvelope(root);
+            }
+            else
+            {
+                // Raw XML needs reader normalization. Near a limit, measure the exact wire message.
+                envelope = root.ToString(SaveOptions.DisableFormatting);
+                if (parts is not null)
+                    mtom = MtomResponseMessage.Create(envelope, request.SoapNamespace, parts);
+
+                long bodyLength = mtom?.ContentLength ?? Encoding.UTF8.GetByteCount(envelope);
+                if (bodyLength > options.MaxRequestBytes) throw BodyTooLarge();
+                if (mtom is not null && (mtom.PartCount > options.MaxMtomParts ||
+                    mtom.MaxPartHeaderBytes > options.MaxMtomHeaderBytes))
+                    throw Rejected(HttpStatusCode.BadRequest, "The request exceeds the CellBridge MTOM limits.");
+
+                contentType = mtom?.ContentType ?? contentType;
+                request = CellStorageRequestParser.Parse(envelope);
+            }
+            // Only the trusted in-process caller can bind an application revision.
             request.ExpectedPackage = expectedPackage;
             if (parts is not null)
             {
@@ -206,12 +228,12 @@ public sealed partial class CellBridgeInProcessHost
         token.ThrowIfCancellationRequested();
         var captureId = Guid.NewGuid().ToString("N");
         logger.LogInformation("In-process FSSHTTP request id={CaptureId} files={FileCount}", captureId, request.Requests.Count);
-        if (captures.IsEnabled)
+        if (capture)
             await CaptureMessageAsync(captureId, "request", contentType, envelope, mtom, token).ConfigureAwait(false);
 
         var execution = await processor.ExecuteAsync(request, origin, actor, token, applicationPathBase).ConfigureAwait(false);
         logger.LogInformation("In-process FSSHTTP response id={CaptureId} files={FileCount}", captureId, execution.Response.Responses.Count);
-        if (captures.IsEnabled && !token.IsCancellationRequested)
+        if (capture && !token.IsCancellationRequested)
         {
             try
             {
@@ -229,6 +251,45 @@ public sealed partial class CellBridgeInProcessHost
         }
         if (!execution.IsCancelled && execution.AcceptedSaves.IsEmpty) token.ThrowIfCancellationRequested();
         return execution;
+    }
+
+    // MTOM boundaries and content IDs have fixed lengths for a single attachment.
+    private static readonly MtomResponseMessage Soap11Framing =
+        MtomResponseMessage.Create("", CellStorageRequest.Soap11Namespace, [ReadOnlyMemory<byte>.Empty]);
+    private static readonly MtomResponseMessage Soap12Framing =
+        MtomResponseMessage.Create("", CellStorageRequest.Soap12Namespace, [ReadOnlyMemory<byte>.Empty]);
+
+    private bool FitsWireLimits(XElement root, List<ReadOnlyMemory<byte>>? parts, string soapNamespace, long binaryBytes)
+    {
+        long available = options.MaxRequestBytes;
+        if (parts is not null)
+        {
+            var framing = soapNamespace == CellStorageRequest.Soap11Namespace ? Soap11Framing : Soap12Framing;
+            if (parts.Count != 1 || framing.PartCount > options.MaxMtomParts ||
+                framing.MaxPartHeaderBytes > options.MaxMtomHeaderBytes)
+                return false;
+            available -= framing.ContentLength + binaryBytes;
+        }
+
+        // Generated elements have fixed protocol names and no text nodes. Allow 256 bytes
+        // per tag pair including namespace declarations, and up to six bytes per attribute
+        // character (&quot;). This also bounds the SOAP character count. Leave user-supplied
+        // namespaces to the wire writer, which validates prefix bindings.
+        available = Math.Min(available, CellStorageRequestParser.MaximumSoapCharacters);
+        foreach (var node in root.DescendantNodesAndSelf())
+        {
+            if (node is not XElement element) return false;
+            available -= 256;
+            foreach (var attribute in element.Attributes())
+            {
+                if (element != root && (attribute.IsNamespaceDeclaration || attribute.Name.Namespace != XNamespace.None))
+                    return false;
+                available -= 4L + 3L * attribute.Name.LocalName.Length + 6L * attribute.Value.Length;
+                XmlConvert.VerifyXmlChars(attribute.Value);
+            }
+            if (available < 0) return false;
+        }
+        return true;
     }
 
     private async Task CaptureMessageAsync(string captureId, string direction, string contentType,
