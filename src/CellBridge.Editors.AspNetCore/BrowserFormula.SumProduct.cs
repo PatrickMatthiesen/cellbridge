@@ -21,21 +21,19 @@ internal static partial class BrowserFormula
             if (ranges.Any(range => RowCount(range.Cells) != rows || ColumnCount(range.Cells) != columns))
                 return ValueError;
 
+            var offsets = AggregateOffsets(ranges, rows, columns, ranges.Length, depth, out var trackCell);
             var total = 0d;
-            for (var row = 0; row < rows; row++)
+            foreach (var (row, column) in offsets)
             {
-                for (var column = 0; column < columns; column++)
+                var product = 1d;
+                foreach (var range in ranges)
                 {
-                    var product = 1d;
-                    foreach (var range in ranges)
-                    {
-                        var result = ResolveOffset(range, row, column, depth);
-                        if (result is not { } value || value.Type == ExcelCellType.Error)
-                            return result;
-                        product *= value.Type == ExcelCellType.Number ? value.Number : 0;
-                    }
-                    total += product;
+                    var result = ResolveAggregateOffset(range, row, column, depth, trackCell);
+                    if (result is not { } value || value.Type == ExcelCellType.Error)
+                        return result;
+                    product *= value.Type == ExcelCellType.Number ? value.Number : 0;
                 }
+                total += product;
             }
             return Number(total);
         }

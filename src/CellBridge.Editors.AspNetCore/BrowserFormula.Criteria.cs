@@ -182,6 +182,7 @@ internal static partial class BrowserFormula
             var arguments = call.Arguments;
             var average = call.Function is Function.AverageIf or Function.AverageIfs;
             var sumValues = call.Function is Function.SumIf or Function.SumIfs;
+            var hasResultRange = average || sumValues;
             var sumBooleans = call.Function == Function.SumIfs;
             var single = call.Function is Function.AverageIf or Function.SumIf;
             var pairsStart = call.Function is Function.AverageIfs or Function.SumIfs ? 1 : 0;
@@ -193,7 +194,7 @@ internal static partial class BrowserFormula
             var columns = shape.End.Column - shape.Start.Column + 1;
 
             WorkbookRange resultRange = default;
-            if (average || sumValues)
+            if (hasResultRange)
             {
                 var resultArgument = single ? arguments[^1] : arguments[0];
                 var range = single && arguments.Length == 2 ? firstRange : FindRange(_sheet, resultArgument);
@@ -213,7 +214,7 @@ internal static partial class BrowserFormula
                 }
             }
 
-            var filters = new (WorkbookRange Range, Criterion Criterion)[pairs];
+            var filters = new (WorkbookRange Range, Criterion Criterion, bool TrackCell)[pairs];
             for (var pair = 0; pair < pairs; pair++)
             {
                 var index = pairsStart + pair * 2;
@@ -226,7 +227,7 @@ internal static partial class BrowserFormula
                     return evaluated;
                 if (criterion.Type == ExcelCellType.String && criterion.RawValue!.Length > MaxLookupTextLength)
                     return null;
-                filters[pair] = (range, ReadCriterion(criterion));
+                filters[pair] = (range, ReadCriterion(criterion), true);
             }
 
             if (call.Function == Function.CountIf &&
@@ -248,37 +249,63 @@ internal static partial class BrowserFormula
                 return Number(matched);
             }
 
+            var ranges = new WorkbookRange[pairs + (hasResultRange ? 1 : 0)];
+            var blankSteps = 0;
+            var matchesAllBlanks = true;
+            for (var pair = 0; pair < pairs; pair++)
+            {
+                var (range, criterion, _) = filters[pair];
+                ranges[pair] = range;
+                if (matchesAllBlanks)
+                {
+                    blankSteps++;
+                    matchesAllBlanks = MatchesMissingAggregateCriterion(criterion);
+                }
+            }
+            if (hasResultRange)
+                ranges[^1] = resultRange;
+            if (matchesAllBlanks)
+                // A matched blank result contributes no numeric value, but COUNTIFS counts a matched blank offset.
+                blankSteps = hasResultRange ? blankSteps + 1 : 0;
+
+            var offsets = AggregateOffsets(ranges, rows, columns, blankSteps, depth, out var trackCell);
+            var trackResultCell = true;
+            if (!trackCell)
+            {
+                var trackedRanges = ranges.AsSpan(0, blankSteps);
+                for (var pair = 0; pair < pairs; pair++)
+                    filters[pair].TrackCell = !trackedRanges.Contains(filters[pair].Range);
+                trackResultCell = !trackedRanges.Contains(resultRange);
+            }
+
             var count = 0;
             var sum = 0d;
-            for (var row = 0; row < rows; row++)
+            foreach (var (row, column) in offsets)
             {
-                for (var column = 0; column < columns; column++)
+                var matches = true;
+                foreach (var (range, criterion, trackFilterCell) in filters)
                 {
-                    var matches = true;
-                    foreach (var (range, criterion) in filters)
+                    if (ResolveAggregateOffset(range, row, column, depth, trackFilterCell) is not { } candidate)
+                        return null;
+                    if (!MatchesCriterion(criterion, candidate, depth))
                     {
-                        if (ReadOffset(range, row, column) is not { } candidate)
-                            return null;
-                        if (!MatchesCriterion(criterion, candidate, depth))
-                        {
-                            matches = false;
-                            break;
-                        }
+                        matches = false;
+                        break;
                     }
-                    if (!matches)
-                        continue;
-                    if (average || sumValues)
-                    {
-                        var evaluated = ReadOffset(resultRange, row, column);
-                        if (evaluated is not { } value || value.Type == ExcelCellType.Error)
-                            return evaluated;
-                        if ((value.Type != ExcelCellType.Number && !(sumBooleans && value.Type == ExcelCellType.Boolean)) ||
-                            !TryNumericValue(value, out var number))
-                            continue;
-                        sum += number;
-                    }
-                    count++;
                 }
+                if (!matches)
+                    continue;
+                if (hasResultRange)
+                {
+                    var evaluated = ResolveAggregateOffset(resultRange, row, column, depth, trackResultCell);
+                    if (evaluated is not { } value || value.Type == ExcelCellType.Error)
+                        return evaluated;
+                    if ((value.Type != ExcelCellType.Number && !(sumBooleans && value.Type == ExcelCellType.Boolean)) ||
+                        !TryNumericValue(value, out var number))
+                        continue;
+                    sum += number;
+                }
+                count++;
             }
             if (average)
                 return count == 0 ? DivisionError : Number(sum / count);
@@ -286,11 +313,12 @@ internal static partial class BrowserFormula
 
             bool SameShape(CellRange range) => range.End.Row - range.Start.Row + 1 == rows &&
                 range.End.Column - range.Start.Column + 1 == columns;
-
-            CalculationValue? ReadOffset(WorkbookRange range, int row, int column) =>
-                Resolve(new FormulaCell(range.Sheet, new CellAddress(
-                    range.Cells.Start.Row + row, range.Cells.Start.Column + column)), depth);
         }
+
+        // A missing cell compares as empty text only for a non-wildcard text criterion.
+        private static bool MatchesMissingAggregateCriterion(Criterion criterion) =>
+            criterion.Operand.Type == ExcelCellType.String && !criterion.UsesPattern &&
+            IsTrue(Compare(criterion.Operator, CalculationValue.String(""), criterion.Operand).RawValue);
 
         private static Criterion ReadCriterion(CalculationValue value)
         {
