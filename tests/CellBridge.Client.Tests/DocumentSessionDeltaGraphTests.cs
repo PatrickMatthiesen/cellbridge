@@ -29,7 +29,11 @@ public sealed class DocumentSessionDeltaGraphTests
         current = await PublishMixedGraphAsync(service, current, original, split, blob, shadowed);
 
         var resolved = await ResolveAsync(provider, current.Package.Root);
-        Assert.Equal(5, resolved.Bindings.Length);
+        Assert.Equal(shadowed ? 6 : 5, resolved.Bindings.Length);
+        var transport = new InProcessCellBridgeTransport(new CellBridgeRequestProcessor(service), "https://host.test", Owner);
+        await using var reader = await CellBridgeDocumentSession.OpenAsync(transport, new Uri("https://host.test/book.xlsx"),
+            new() { Mode = CellBridgeDocumentSessionMode.Reader, EnableRealTime = false });
+        Assert.Equal(original, reader.GetSnapshot().Package);
         await using var first = await OpenAsync(provider, current);
         var retained = first.ChunkMap.Slices[0];
         var changes = new[] { "first browser edit", "second browser edit" };
@@ -50,6 +54,7 @@ public sealed class DocumentSessionDeltaGraphTests
             var fromWire = await ResolveAsync(provider, saved.Package.Root);
             Assert.Contains(fromWire.Bindings, binding =>
                 binding.Key.ObjectId == retained.DataObjectId && binding.GroupElement == retained.DataGroupElement);
+            Assert.Equal(changed, (await reader.SyncAsync()).Package);
             current = saved;
         }
 
@@ -129,6 +134,11 @@ public sealed class DocumentSessionDeltaGraphTests
         };
         var firstBytes = bytes[..split];
         var secondBytes = bytes[split..];
+        // Redirecting a leaf leaves its old data object in the inherited bindings.
+        // Its bytes look like a malformed file node, but no selected object uses it.
+        var previousTail = shadowed ? (byte[])secondBytes.Clone() : secondBytes;
+        if (shadowed)
+            new byte[] { 0x04, 0x61, 0x94, 0xEA }.CopyTo(previousTail, 0);
         var elements = new DataElementPackage
         {
             DataElements =
@@ -141,7 +151,7 @@ public sealed class DocumentSessionDeltaGraphTests
                     new(Id(10), FsshttpdNodeSerializer.SerializeSimpleRoot((ulong)bytes.Length), [Id(11), Id(13)]),
                     new(Id(11), Leaf(firstBytes), [Id(12)]),
                     new(Id(12), shadowed ? new byte[split] : firstBytes, [], blob && !shadowed ? Id(15) : null)),
-                Group(Id(6), new(Id(13), Leaf(secondBytes), [Id(14)]), new(Id(14), secondBytes, [])),
+                Group(Id(6), new(Id(13), Leaf(previousTail), [Id(14)]), new(Id(14), previousTail, [])),
             },
         };
         if (blob)
@@ -150,7 +160,8 @@ public sealed class DocumentSessionDeltaGraphTests
         if (shadowed)
         {
             updates.Add(new(StreamObjectTypeHeaderStart.StorageIndexRevisionMapping, selected, null, Id(9), new(space, 3)));
-            elements.DataElements.Add(Group(Id(7), new Item(Id(12), firstBytes, [], blob ? Id(15) : null)));
+            elements.DataElements.Add(Group(Id(7), new Item(Id(12), firstBytes, [], blob ? Id(15) : null),
+                new(Id(13), Leaf(secondBytes), [Id(16)]), new(Id(16), secondBytes, [])));
             elements.DataElements.Add(StorageManifestBuilder.BuildRevisionManifestDataElement(Id(9), SerialNumber.Null,
                 selected, Id(2), FileRoot, Id(10), Id(7)));
         }

@@ -212,7 +212,10 @@ public sealed partial class PartitionGraphSnapshot
     {
         var selfContained = TrySelectedFileObjects();
         if (selfContained is not null) return selfContained;
-        var resolved = GenericPartitionGraphSnapshot.Create(_elements.Values, _storageIndex);
+        // Every ancestor needs its own manifest. Bound this iterative walk by
+        // the admitted elements, as the server does for a file query.
+        var resolved = GenericPartitionGraphSnapshot.Create(_elements.Values, _storageIndex,
+            new(MaxRevisionDepth: _elements.Count));
         return ObjectGroupGraph.FromOpaqueObjects(resolved.GetObjects(_cell));
     }
 

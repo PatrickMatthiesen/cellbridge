@@ -424,11 +424,11 @@ public sealed class ObjectGroupGraph
     /// <summary>Adapts resolved file-data partitions without treating application metadata as file bytes.</summary>
     internal static ObjectGroupGraph FromOpaqueObjects(IEnumerable<ObjectGroupObject> objects)
     {
-        var fileObjects = objects.Where(o => o.Declaration.PartitionId == 1).ToList();
-        ObjectGroupDataElement.InterpretFileNodes(fileObjects);
+        // An inherited data object can outlive the wrapper that referenced it.
+        // Only the walk from the selected root can determine its current role.
         var graph = new ObjectGroupGraph();
-        foreach (var obj in fileObjects)
-            graph.AddObject(obj);
+        foreach (var obj in objects.Where(o => o.Declaration.PartitionId == 1))
+            graph.AddObject(obj.Node is null ? obj : obj with { Node = null, PayloadKind = ObjectGroupPayloadKind.Raw });
         return graph;
     }
 
