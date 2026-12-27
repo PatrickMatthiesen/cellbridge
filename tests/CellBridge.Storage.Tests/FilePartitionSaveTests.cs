@@ -485,7 +485,8 @@ public sealed class FilePartitionSaveTests
         public async Task<string> StateJsonAsync(ClientDocument document)
         {
             var snapshot = (await Provider.Documents.ExportDocumentAsync(document.Head.ResourceId))!;
-            return JsonSerializer.Serialize(snapshot with { Current = snapshot.Current with { UtcNow = DateTime.UnixEpoch } });
+            // A recovery export preserves every row, but does not promise a database scan order.
+            return PortabilityTests.CanonicalSnapshots([snapshot]);
         }
 
         public ValueTask<CellExecution> ExecuteAsync(ClientDocument document, FsshttpbCellRequest request) =>
