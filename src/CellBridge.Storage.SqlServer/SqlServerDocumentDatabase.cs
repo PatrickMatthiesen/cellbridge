@@ -78,14 +78,20 @@ internal sealed partial class SqlServerDocumentDatabase : IDocumentDatabase<SqlS
         }
 
         var constraintsAndIndexes = await db.Database.SqlQueryRaw<int>("""
-            SELECT CASE WHEN EXISTS (
-                SELECT 1 FROM sys.check_constraints
-                WHERE parent_object_id = OBJECT_ID(N'cellbridge_documents.schema_version', N'U')
-                    AND name = N'schema_singleton' AND is_disabled = 0 AND is_not_trusted = 0
-            ) AND EXISTS (
-                SELECT 1 FROM sys.check_constraints
-                WHERE parent_object_id = OBJECT_ID(N'cellbridge_documents.repository_revisions', N'U')
-                    AND name = N'CK_repository_revisions_projection' AND is_disabled = 0 AND is_not_trusted = 0
+            SELECT CASE WHEN NOT EXISTS (
+                SELECT 1 FROM (VALUES
+                    (N'cellbridge_documents.schema_version', N'schema_singleton'),
+                    (N'cellbridge_documents.objects', N'objects_length'),
+                    (N'cellbridge_documents.chunks', N'chunks_ordinal'),
+                    (N'cellbridge_documents.chunks', N'chunks_length'),
+                    (N'cellbridge_documents.repository_revisions', N'CK_repository_revisions_projection')
+                ) AS expected(table_name, constraint_name)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM sys.check_constraints
+                    WHERE parent_object_id = OBJECT_ID(expected.table_name, N'U')
+                        AND name = expected.constraint_name AND is_disabled = 0 AND is_not_trusted = 0
+                        AND is_not_for_replication = 0
+                )
             ) AND EXISTS (
                 SELECT 1 FROM sys.indexes idx
                 JOIN sys.index_columns key_column ON key_column.object_id = idx.object_id
@@ -93,7 +99,15 @@ internal sealed partial class SqlServerDocumentDatabase : IDocumentDatabase<SqlS
                 JOIN sys.columns col ON col.object_id = key_column.object_id AND col.column_id = key_column.column_id
                 WHERE idx.object_id = OBJECT_ID(N'cellbridge_documents.repository_references', N'U')
                     AND idx.name = N'IX_repository_references_pending' AND idx.has_filter = 1
-                    AND idx.is_disabled = 0 AND col.name = N'IsPending'
+                    AND idx.type = 2 AND idx.is_unique = 0 AND idx.is_disabled = 0 AND idx.is_hypothetical = 0
+                    AND col.name = N'IsPending' AND col.system_type_id = TYPE_ID(N'bit')
+                    AND col.is_nullable = 0 AND col.is_computed = 0
+                    AND NOT EXISTS (
+                        SELECT 1 FROM sys.index_columns extra_key
+                        WHERE extra_key.object_id = idx.object_id AND extra_key.index_id = idx.index_id
+                            AND extra_key.key_ordinal > 1
+                    )
+                    AND idx.filter_definition COLLATE Latin1_General_100_BIN2 = N'([IsPending]=(1))'
             ) THEN 1 ELSE 0 END AS Value
             """).SingleAsync(ct);
         if (constraintsAndIndexes != 1)

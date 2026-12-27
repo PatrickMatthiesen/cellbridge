@@ -62,10 +62,35 @@ public sealed class StorageInitializationTests
     public Task MissingSchemaVersionRejectsSetupAndHealth() =>
         RejectSchemaChangeAsync("DELETE FROM cellbridge_schema", "SELECT count(*) FROM cellbridge_schema", 0L);
 
+    [Theory]
+    [InlineData("cellbridge_objects", "cellbridge_objects_length_check")]
+    [InlineData("cellbridge_chunks", "cellbridge_chunks_ordinal_check")]
+    [InlineData("cellbridge_chunks", "cellbridge_chunks_length_check")]
+    public Task MissingContentConstraintRejectsSetupAndHealth(string table, string constraint) => RejectSchemaChangeAsync(
+        $"ALTER TABLE {table} DROP CONSTRAINT {constraint}",
+        $"SELECT count(*) FROM pg_constraint WHERE conrelid = '{table}'::regclass AND conname = '{constraint}'", 0L);
+
     [PostgreSqlFact]
-    public Task MissingChunkConstraintRejectsSetupAndHealth() => RejectSchemaChangeAsync(
-        "ALTER TABLE cellbridge_chunks DROP CONSTRAINT cellbridge_chunks_length_check",
-        "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cellbridge_chunks'::regclass AND conname = 'cellbridge_chunks_length_check'", 0L);
+    public Task UnvalidatedContentConstraintRejectsSetupAndHealth() => RejectSchemaChangeAsync(
+        """
+        ALTER TABLE cellbridge_objects DROP CONSTRAINT cellbridge_objects_length_check;
+        ALTER TABLE cellbridge_objects ADD CONSTRAINT cellbridge_objects_length_check CHECK (length >= 0) NOT VALID;
+        """,
+        """
+        SELECT count(*) FROM pg_constraint WHERE conrelid = 'cellbridge_objects'::regclass
+            AND conname = 'cellbridge_objects_length_check' AND NOT convalidated
+        """, 1L);
+
+    [PostgreSqlFact]
+    public Task InvertedPendingIndexRejectsSetupAndHealth() => RejectSchemaChangeAsync(
+        """
+        DROP INDEX "IX_repository_references_pending";
+        CREATE INDEX "IX_repository_references_pending" ON cellbridge_repository_references ("IsPending") WHERE "IsPending" = false;
+        """,
+        """
+        SELECT count(*) FROM pg_index WHERE indexrelid = '"IX_repository_references_pending"'::regclass
+            AND pg_get_expr(indpred, indrelid) = '("IsPending" = false)'
+        """, 1L);
 
     private static Task RejectSchemaChangeAsync(string changeSql, string checkSql, long expected) =>
         EfPostgreSqlMigrationTests.WithInitializedDatabaseAsync(new(), async source =>

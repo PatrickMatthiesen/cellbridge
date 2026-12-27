@@ -59,6 +59,7 @@ internal sealed record SqlServerDocuments(string Admin, string Runtime, StorageL
             GRANT SELECT,INSERT ON cellbridge_documents.objects TO [{name}];
             GRANT SELECT,INSERT ON cellbridge_documents.chunks TO [{name}];
             GRANT SELECT ON cellbridge_documents.schema_version TO [{name}];
+            GRANT VIEW DEFINITION ON OBJECT::cellbridge_documents.repository_references TO [{name}];
             """, connection)) await grant.ExecuteNonQueryAsync();
         var runtime = new SqlConnectionStringBuilder(admin) { UserID = name, Password = password }.ConnectionString;
         return new(admin, runtime, configuration);

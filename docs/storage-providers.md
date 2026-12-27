@@ -106,6 +106,10 @@ SQL Server requires `DELAYED_DURABILITY = DISABLED` and
 `ALLOW_SNAPSHOT_ISOLATION = ON`. Explicit initialization enables snapshot isolation.
 Runtime credentials need access to the normalized document tables, immutable
 objects/chunks and recovery receipts, and read access to the schema version.
+The setup tool grants the runtime role `VIEW DEFINITION` on
+`cellbridge_documents.repository_references` so health checks can verify that
+the filtered index selects pending references. This grant applies only to that
+table.
 
 ### SQL Server retention permissions
 

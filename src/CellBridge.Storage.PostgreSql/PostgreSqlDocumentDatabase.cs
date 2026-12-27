@@ -68,6 +68,7 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
             SELECT NOT EXISTS (
                 SELECT 1 FROM (VALUES
                     ('cellbridge_schema', 'cellbridge_schema_singleton_check'),
+                    ('cellbridge_objects', 'cellbridge_objects_length_check'),
                     ('cellbridge_objects', 'cellbridge_objects_object_key_check'),
                     ('cellbridge_objects', 'cellbridge_objects_sha256_check'),
                     ('cellbridge_chunks', 'cellbridge_chunks_ordinal_check'),
@@ -82,10 +83,13 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
             ) AND EXISTS (
                 SELECT 1 FROM pg_index index_definition
                 JOIN pg_class index_relation ON index_relation.oid = index_definition.indexrelid
+                JOIN pg_am access_method ON access_method.oid = index_relation.relam
                 JOIN pg_attribute key ON key.attrelid = index_definition.indrelid AND key.attnum = index_definition.indkey[0]
                 WHERE index_definition.indrelid = to_regclass('cellbridge_repository_references')
-                    AND index_relation.relname = 'IX_repository_references_pending'
-                    AND index_definition.indisvalid AND index_definition.indnkeyatts = 1 AND key.attname = 'IsPending'
+                    AND index_relation.relname = 'IX_repository_references_pending' AND access_method.amname = 'btree'
+                    AND index_definition.indisvalid AND index_definition.indisready AND index_definition.indislive
+                    AND NOT index_definition.indisunique AND index_definition.indnkeyatts = 1
+                    AND key.attname = 'IsPending' AND key.attnotnull AND NOT key.attisdropped AND key.attgenerated = ''
                     AND pg_get_expr(index_definition.indpred, index_definition.indrelid) = '("IsPending" = true)'
             )
             """, connection, transaction);

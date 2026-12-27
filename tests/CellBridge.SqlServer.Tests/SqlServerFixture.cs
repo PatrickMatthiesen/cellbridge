@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using CellBridge.Lists.SqlServer;
+using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.Tests;
 using CellBridge.TestInfrastructure;
 using Microsoft.Data.SqlClient;
@@ -71,6 +72,51 @@ public sealed class SqlServerFixture : IAsyncLifetime
 [Collection("SQL Server")]
 public sealed class SqlServerSetupTests(SqlServerFixture fixture, ITestOutputHelper output)
 {
+    [Fact]
+    public async Task SetupLimitsViewDefinitionToTheReferencesTable()
+    {
+        const string pendingFilter = """
+            SELECT filter_definition FROM sys.indexes
+            WHERE object_id = OBJECT_ID(N'cellbridge_documents.repository_references')
+                AND name = N'IX_repository_references_pending' AND has_filter = 1
+            """;
+        var documents = await SqlServerDocuments.CreateAsync(fixture);
+        var runtime = new SqlConnectionStringBuilder(documents.Runtime);
+        var provider = documents.Provider();
+        await using var owner = new SqlConnection(documents.Admin);
+        await owner.OpenAsync();
+        await using (var revoke = new SqlCommand($"""
+            REVOKE VIEW DEFINITION ON OBJECT::cellbridge_documents.repository_references FROM [{runtime.UserID}]
+            """, owner))
+            await revoke.ExecuteNonQueryAsync();
+
+        Assert.Equal(DBNull.Value, await SqlServerContentTests.ScalarAsync<object>(documents.Runtime, pendingFilter));
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => provider.CheckHealthAsync().AsTask());
+
+        await DocumentSetupCommand.RunAsync(new()
+        {
+            ["Storage__Provider"] = "SqlServer", ["ConnectionStrings__documents"] = documents.Admin,
+            ["Storage__RuntimeRole"] = runtime.UserID, ["Storage__RuntimePassword"] = runtime.Password,
+        });
+        Assert.Equal("([IsPending]=(1))", await SqlServerContentTests.ScalarAsync<string>(documents.Runtime, pendingFilter));
+        await provider.CheckHealthAsync();
+
+        await using var connection = new SqlConnection(documents.Runtime);
+        await connection.OpenAsync();
+        await using var permissions = new SqlCommand("""
+            SELECT HAS_PERMS_BY_NAME('cellbridge_documents.repository_references', 'OBJECT', 'VIEW DEFINITION'),
+                   HAS_PERMS_BY_NAME('cellbridge_documents.chunks', 'OBJECT', 'VIEW DEFINITION'),
+                   HAS_PERMS_BY_NAME('cellbridge_documents', 'SCHEMA', 'VIEW DEFINITION'),
+                   HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION')
+            """, connection);
+        await using var reader = await permissions.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal(1, reader.GetInt32(0));
+        Assert.Equal(0, reader.GetInt32(1));
+        Assert.Equal(0, reader.GetInt32(2));
+        Assert.Equal(0, reader.GetInt32(3));
+    }
+
     [Fact]
     public async Task SetupCommandGrantsHistoryDeletesOnlyWhenRetentionIsEnabled()
     {
