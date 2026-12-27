@@ -41,20 +41,26 @@ public static class MetadataVersioningResponseBuilder
             SubResponseXml = new XElement("GetVersionsResponse", new XElement("GetVersionsResult", results)).ToString(SaveOptions.DisableFormatting) };
     }
 
-    public static FssHttpSubResponse BuildGetDocMetaInfo(DocumentHead document)
+    public static FssHttpSubResponse BuildGetDocMetaInfo(DocumentHead document) =>
+        BuildDocPropsResponse(GetDocumentProperties(document));
+
+    internal static Dictionary<string, string> GetDocumentProperties(DocumentHead document) =>
+        GetDocumentProperties(document.Package.Length, document.ContentVersion, document.CreatedUtc,
+            document.Security.ModifiedBy?.Login ?? "unknown", document.Security.CreatedBy?.Login ?? "unknown");
+
+    private static Dictionary<string, string> GetDocumentProperties(long length, uint version, DateTime createdUtc,
+        string modifiedBy, string author) => new(StringComparer.Ordinal)
     {
-        var properties = new XElement("DocProps",
-            Property("vti_filesize", document.Package.Length.ToString(CultureInfo.InvariantCulture)),
-            Property("vti_contentversion", document.ContentVersion.ToString(CultureInfo.InvariantCulture)),
-            Property("vti_docstoreversion", document.ContentVersion.ToString(CultureInfo.InvariantCulture)),
-            Property("vti_modifiedby", document.Security.ModifiedBy?.Login ?? "unknown"),
-            Property("vti_author", document.Security.CreatedBy?.Login ?? "unknown"),
-            Property("vti_timecreated", FormatProtocolDate(document.CreatedUtc)),
-            Property("vti_contentversionisdirty", "false"), Property("vti_level", CapturedItemLevel),
-            Property("vti_streamschema", CapturedStreamSchema));
-        return new() { Type = SubRequestType.GetDocMetaInfo, ErrorCode = "Success", HResult = "0",
-            SubResponseDataXml = properties.ToString(SaveOptions.DisableFormatting) };
-    }
+        ["vti_filesize"] = length.ToString(CultureInfo.InvariantCulture),
+        ["vti_contentversion"] = version.ToString(CultureInfo.InvariantCulture),
+        ["vti_docstoreversion"] = version.ToString(CultureInfo.InvariantCulture),
+        ["vti_modifiedby"] = modifiedBy,
+        ["vti_author"] = author,
+        ["vti_timecreated"] = FormatProtocolDate(createdUtc),
+        ["vti_contentversionisdirty"] = "false",
+        ["vti_level"] = CapturedItemLevel,
+        ["vti_streamschema"] = CapturedStreamSchema,
+    };
 
     // These are the values observed repeatedly in the SharePoint capture for
     // Document.docx (20260925T084814Z-session-f088f59e). They describe the
@@ -73,26 +79,19 @@ public static class MetadataVersioningResponseBuilder
     {
         ArgumentNullException.ThrowIfNull(document);
 
-        string user = document.Security.ModifiedBy?.Login ?? userName ?? "unknown";
-        var properties = new XElement("DocProps",
-            Property("vti_filesize", document.ContentLength.ToString(CultureInfo.InvariantCulture)),
-            Property("vti_contentversion", document.ContentVersion.ToString(CultureInfo.InvariantCulture)),
-            Property("vti_docstoreversion", document.ContentVersion.ToString(CultureInfo.InvariantCulture)),
-            Property("vti_modifiedby", user),
-            Property("vti_author", document.Security.CreatedBy?.Login ?? userName ?? "unknown"),
-            Property("vti_timecreated", FormatProtocolDate(document.CreatedUtc)),
-            Property("vti_contentversionisdirty", "false"),
-            Property("vti_level", CapturedItemLevel),
-            Property("vti_streamschema", CapturedStreamSchema));
-
-        return new FssHttpSubResponse
-        {
-            Type = SubRequestType.GetDocMetaInfo,
-            ErrorCode = "Success",
-            HResult = "0",
-            SubResponseDataXml = properties.ToString(SaveOptions.DisableFormatting),
-        };
+        return BuildDocPropsResponse(GetDocumentProperties(document.ContentLength, document.ContentVersion, document.CreatedUtc,
+            document.Security.ModifiedBy?.Login ?? userName ?? "unknown",
+            document.Security.CreatedBy?.Login ?? userName ?? "unknown"));
     }
+
+    private static FssHttpSubResponse BuildDocPropsResponse(Dictionary<string, string> properties) => new()
+    {
+        Type = SubRequestType.GetDocMetaInfo,
+        ErrorCode = "Success",
+        HResult = "0",
+        SubResponseDataXml = new XElement("DocProps", properties.Select(pair => Property(pair.Key, pair.Value)))
+            .ToString(SaveOptions.DisableFormatting),
+    };
 
     /// <summary>
     /// Creates the nested GetVersions result used by SharePoint's SOAP

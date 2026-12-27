@@ -397,7 +397,7 @@ static async Task<IResult> HandleAdmittedCellStoragePost(HttpContext ctx, CellBr
     CellStorageRequest request;
     try
     {
-        request = CellStorageRequestParser.Parse(soapXml);
+        request = CellStorageRequestParser.ParseForExecution(soapXml);
     }
     catch (Exception ex)
     {

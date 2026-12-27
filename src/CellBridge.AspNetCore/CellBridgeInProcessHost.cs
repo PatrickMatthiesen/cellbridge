@@ -187,7 +187,7 @@ public sealed partial class CellBridgeInProcessHost
             if (!capture && !hasRawXml && FitsWireLimits(root, parts, request.SoapNamespace, binaryBytes))
             {
                 // Both paths validate and normalize a detached request through the same codec.
-                request = CellStorageRequestParser.ParseEnvelope(root);
+                request = CellStorageRequestParser.ParseEnvelopeForExecution(root);
             }
             else
             {
@@ -203,7 +203,7 @@ public sealed partial class CellBridgeInProcessHost
                     throw Rejected(HttpStatusCode.BadRequest, "The request exceeds the CellBridge MTOM limits.");
 
                 contentType = mtom?.ContentType ?? contentType;
-                request = CellStorageRequestParser.Parse(envelope);
+                request = CellStorageRequestParser.ParseForExecution(envelope);
             }
             // Only the trusted in-process caller can bind an application revision.
             request.ExpectedPackage = expectedPackage;

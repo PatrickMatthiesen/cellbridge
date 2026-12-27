@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Xml.Linq;
 using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
 
@@ -144,6 +145,15 @@ public sealed class FssHttpSubRequest
     /// <summary>The complete SubRequestData element as XML, if supplied.</summary>
     public string? SubRequestDataXml { get; set; }
 
+    internal ParsedSubRequestData? ParsedData { get; set; }
+    internal bool HasSubRequestDataElement => SubRequestDataXml is not null || ParsedData is not null;
+
+    internal string? ReadSubRequestDataText() =>
+        SubRequestDataXml is { } xml ? XElement.Parse(xml).Value : ParsedData?.Text;
+
+    internal IReadOnlyList<string>? ReadPropertyIds() =>
+        SubRequestDataXml is { } xml ? ParsedSubRequestData.ReadPropertyIds(XElement.Parse(xml)) : ParsedData?.PropertyIds;
+
     private ReadOnlyMemory<byte>? _binary;
     private byte[]? _binaryArray;
     internal bool? IsCellUpload { get; set; }
@@ -161,6 +171,44 @@ public sealed class FssHttpSubRequest
 
     /// <summary>SubRequestData attributes (e.g. CoauthID, ExclusiveLockID, BinaryDataSize).</summary>
     public Dictionary<string, string> SubRequestDataAttributes { get; } = new(StringComparer.Ordinal);
+}
+
+// Internal execution requests retain only the inputs used by the operations.
+internal sealed class ParsedSubRequestData(string? text = null, IReadOnlyList<string>? propertyIds = null)
+{
+    private static readonly ParsedSubRequestData Empty = new();
+
+    public string? Text { get; } = text;
+    public IReadOnlyList<string>? PropertyIds { get; } = propertyIds;
+
+    internal static ParsedSubRequestData FromElement(FssHttpSubRequest request, XElement element) =>
+        request.Type switch
+        {
+            SubRequestType.Cell when element.Value is { Length: > 0 } inline => new(text: inline),
+            SubRequestType.EditorsTable when request.SubRequestDataAttributes.GetValueOrDefault("EditorsTableRequestType") ==
+                "UpdateEditorMetadata" => new(text: element.Value),
+            SubRequestType.Properties when request.SubRequestDataAttributes.GetValueOrDefault("Properties") ==
+                "PropertyGet" => ReadPropertyIds(element) is { } ids ? new(propertyIds: ids) : Empty,
+            _ => Empty,
+        };
+
+    internal static IReadOnlyList<string>? ReadPropertyIds(XElement input)
+    {
+        var containers = input.Elements().Where(e => e.Name.LocalName == "PropertyIds");
+        using var matches = containers.GetEnumerator();
+        if (!matches.MoveNext()) return null;
+        var container = matches.Current;
+        if (matches.MoveNext()) return null;
+
+        var ids = new List<string>();
+        foreach (var element in container.Elements())
+        {
+            if (ids.Count == 256 || element.Name.LocalName != "PropertyId" || element.Attribute("id") is not { } id)
+                return null;
+            ids.Add(id.Value);
+        }
+        return ids;
+    }
 }
 
 /// <summary>
