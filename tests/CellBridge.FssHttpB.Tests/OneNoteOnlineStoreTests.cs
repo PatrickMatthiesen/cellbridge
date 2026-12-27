@@ -154,6 +154,16 @@ public sealed class OneNoteOnlineStoreTests
     }
 
     [Fact]
+    public void OnlyTheOneDriveProfileAcceptsSectionWriterVersion27()
+    {
+        var graph = new Fixture(fault: "native-section-version").Graph();
+        Assert.Throws<NotSupportedException>(() => OneNoteOnlineStore.Read(graph));
+        Assert.Equal(0x27u, OneNoteOnlineStore.Read(graph, OneNoteOnlineReadProfile.OneDrive).Header.LastWriterVersion);
+        Assert.Throws<NotSupportedException>(() => OneNoteOnlineStore.Read(
+            new Fixture(fault: "header-version").Graph(), OneNoteOnlineReadProfile.OneDrive));
+    }
+
+    [Fact]
     public void HeaderOnlyQueryAllowsTheObservedOneDriveSectionMetadataWithoutPublishingAnIncompleteGraph()
     {
         var fixture = new Fixture(fault: "header-only");
@@ -276,7 +286,13 @@ public sealed class OneNoteOnlineStoreTests
                 fault == "encryption" ? [(3, Child)] : dataRoots));
             Elements.Add(Revision(Id(17), pageRevision, ExGuid.Null, Id(22), [(1, Content), (2, Metadata)]));
 
-            uint version = fault == "header-version" ? 1u : toc && fault == "header-group" ? 0x27u : toc ? 0x1Bu : 0x2Au;
+            uint version = fault switch
+            {
+                "header-version" => 1,
+                "native-section-version" => 0x27,
+                "header-group" when toc => 0x27,
+                _ => toc ? 0x1Bu : 0x2Au,
+            };
             Elements.Add(Group(headerGroup, new Item(HeaderObject, 1, Props([], [], [],
                 (fault == "header-property" ? 0x1C001D90u : 0x1C001D94u, Sized(FileIdentity.ToByteArray())),
                 (0x1C001D95, Sized((toc ? Guid.Empty : FileAncestor).ToByteArray())),
