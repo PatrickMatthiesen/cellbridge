@@ -350,8 +350,9 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
 
     internal MtomResponseMessage.Part? PrepareAttachment(FsshttpbResponse response, CancellationToken cancellationToken)
     {
-        if (response.Status || response.DataElementPackage is not { } package ||
-            !package.DataElements.Any(element => _elements.TryGetValue(element, out _)))
+        // Even an index-only response must borrow the request's shared payload.
+        // The segmented serializer copies small values into each Cell's framing.
+        if (response.Status || response.DataElementPackage is not { DataElements.Count: > 0 })
             return null;
 
         var (length, write) = response.PrepareStreamedPackage(FsshttpbSerializationProfile.SharePoint13_11,

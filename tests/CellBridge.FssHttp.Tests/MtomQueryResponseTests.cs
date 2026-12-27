@@ -251,24 +251,53 @@ public sealed class MtomQueryResponseTests
                 new Dictionary<string, string>(), TestActor.Value, null, default, head, ownsPackage: false, scratchSpool);
     }
 
-    [Fact]
-    public async Task IdenticalGeneratedIndexesShareOneBufferAcrossCells()
+    [Theory]
+    [InlineData(DocumentPartitionKind.FileContents)]
+    [InlineData(DocumentPartitionKind.Metadata)]
+    [InlineData(DocumentPartitionKind.EditorsTable)]
+    public async Task IdenticalGeneratedIndexesShareOneBufferAcrossCells(DocumentPartitionKind partition)
     {
         const long limit = 8192;
         var service = new CellBridgeDocumentService(TestStorage.Memory(new() { MaxGraphBytes = limit }));
         var head = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/repeated.bin", [1], TestActor.Value));
         await using var spool = new QueryResponseSpool(limit);
-
-        var first = await ExecuteCellAsync(service, head, new() { SubRequests = { Query(1) } }, spool);
-        var firstIndex = GetIndex(first);
-        var expectedWire = await ReadCellWireAsync(first, spool);
-        for (int i = 1; i < 64; i++)
+        var cells = Enumerable.Range(1, 64).Select(i => CellRequest((ulong)i, Query(1))).ToArray();
+        if (partition != DocumentPartitionKind.FileContents)
         {
-            var repeated = await ExecuteCellAsync(service, head, new() { SubRequests = { Query(1) } }, spool);
-            Assert.Same(firstIndex.Data, GetIndex(repeated).Data);
-            Assert.Equal(expectedWire, await ReadCellWireAsync(repeated, spool));
+            var id = partition == DocumentPartitionKind.Metadata
+                ? StoredDocument.MetadataPartitionId : StoredDocument.EditorsTablePartitionId;
+            foreach (var cell in cells) cell.SubRequestDataAttributes["PartitionID"] = id.ToString("D");
         }
+        var request = new CellStorageRequest { Requests = { FileRequest(head.Path, 1, cells) } };
+        var processor = new CellBridgeRequestProcessor(service);
+        var execution = await processor.ExecuteAsync(request, "http://localhost", TestActor.Value, default, "", spool);
+        var responses = Assert.Single(execution.Response.Responses).SubResponses;
+        Assert.Equal(cells.Length, responses.Count);
+        var elements = responses[0].BinaryResponse!.DataElementPackage!.DataElements;
+        if (partition == DocumentPartitionKind.Metadata) Assert.Single(elements);
+        var index = Assert.Single(elements, element => element.DataElementType == DataElementType.StorageIndexDataElementData);
+        Assert.NotEmpty(index.Data!);
+        var mtom = execution.Response.PrepareMtomMessage();
+        using var wire = new IndexCountingStream(index.Data!);
+        await mtom.WriteToAsync(wire);
+        Assert.Equal(mtom.ContentLength, wire.Length);
+        Assert.Equal(cells.Length, wire.IndexWrites);
+        var parts = MtomMessageParser.ParseViews(wire.ToArray(), mtom.ContentType);
+        Assert.Equal(cells.Length + 1, parts.Count);
+        foreach (var part in parts.Skip(2))
+            Assert.True(parts[1].ContentMemory.Span.SequenceEqual(part.ContentMemory.Span));
         Assert.False(spool.IsOnDisk);
+    }
+
+    private sealed class IndexCountingStream(ReadOnlyMemory<byte> index) : MemoryStream
+    {
+        public int IndexWrites { get; private set; }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken = default)
+        {
+            if (bytes.Equals(index)) IndexWrites++;
+            return base.WriteAsync(bytes, cancellationToken);
+        }
     }
 
     [Fact]

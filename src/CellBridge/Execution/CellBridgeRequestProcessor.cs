@@ -427,7 +427,8 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
         if (!(querySpool?.ObservedQueries.ContainsKey(resourceId) ?? false) &&
             log.IsEnabled(LogLevel.Debug) && length <= 64 * 1024)
         {
-            var inspection = FsshttpbResponseInspector.Inspect(subResponse.SubResponseDataBase64!);
+            var inspection = FsshttpbResponseInspector.Inspect(
+                fsshttpbResponse.ToByteArray(FsshttpbSerializationProfile.SharePoint13_11));
             log.LogDebug(
                 "Cell response dump token={Token} partition={Partition}:{NewLine}{Dump}",
                 subRequest.SubRequestToken,
