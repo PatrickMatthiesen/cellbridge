@@ -95,6 +95,23 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
     }
 
     [Fact]
+    public async Task VersionOneWithoutNormalizedStorageRejectsSetupAndHealthBeforeWrites()
+    {
+        var documents = await SqlServerDocuments.CreateAsync(fixture);
+        var options = documents.Options(admin: true);
+        await using var admin = new SqlServerDocumentDbContext(options);
+        await admin.Database.ExecuteSqlRawAsync("""
+            EXEC sp_rename N'cellbridge_documents.repository_package_indexes', N'unavailable_indexes';
+            DELETE FROM cellbridge_documents.__CellBridgeDocumentMigrationsHistory;
+            """);
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => new SqlServerStorageMigrator(options).MigrateAsync());
+        var provider = documents.Provider();
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => provider.CheckHealthAsync().AsTask());
+        Assert.Empty(await admin.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(0, await ScalarAsync<int>(documents.Admin, "SELECT COUNT(*) FROM cellbridge_documents.objects"));
+    }
+
+    [Fact]
     public async Task ConcurrentIdenticalWritesDeduplicateAcrossRestrictedHostsAndReadersReleaseConnections()
     {
         var runtime = await CreateRuntimeAsync();

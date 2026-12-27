@@ -201,9 +201,11 @@ removes its persisted data. See [account setup](authentication.md#first-setup).
 Outside Aspire, run `tools/CellBridge.Storage.Setup` with the setup connection
 string before starting the host. Both database providers use document schema
 version 1 with the `20261227120000_InitialNormalizedDocumentStorage` migration.
-Setup recognizes the migration history as well as the version number. It
-rejects superseded document schemas and does not drop existing tables. The
-Lists and authentication schemas have independent histories.
+Setup checks the migration history as well as the version number. It
+rejects superseded document schemas and leaves existing data in place.
+The provider health check verifies access to the package index table
+before writing its content probe. Lists and authentication have independent
+schema histories.
 
 ### Configuration
 

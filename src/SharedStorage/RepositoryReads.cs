@@ -405,5 +405,11 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
         return IndexedDocumentGraph.Replay(checkpoint, tail, sequence, checkpointPolicy);
     }
     public ValueTask CheckHealthAsync(CancellationToken cancellationToken = default) => new(ReadAsync(async db =>
-        { await database.CheckHealthAsync(db, cancellationToken); return true; }, cancellationToken).AsTask());
+    {
+        await database.CheckHealthAsync(db, cancellationToken);
+        // An older schema also used version 1. Require the normalized index
+        // before the provider writes its content probe. An empty table is fine.
+        _ = await db.Set<RepositoryPackageIndexRow>().AnyAsync(cancellationToken);
+        return true;
+    }, cancellationToken).AsTask());
 }

@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using CellBridge.AspNetCore;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.PostgreSql;
@@ -18,6 +17,26 @@ public sealed class StorageInitializationTests
 
     [PostgreSqlFact]
     public Task FutureVersionIsRejectedWithoutChangingDocuments() => RejectSchemaAsync(99);
+
+    [PostgreSqlFact]
+    public Task VersionOneWithoutNormalizedStorageRejectsSetupAndHealthBeforeWrites() =>
+        EfPostgreSqlMigrationTests.WithInitializedDatabaseAsync(new(), async source =>
+        {
+            await using (var change = source.CreateCommand("""
+                ALTER TABLE cellbridge_repository_package_indexes RENAME TO unavailable_indexes;
+                DELETE FROM "__CellBridgeDocumentMigrationsHistory";
+                """))
+                await change.ExecuteNonQueryAsync();
+            var states = new PostgreSqlStateStore(source);
+            var provider = new StorageProvider(states, new PostgreSqlContentStore(source));
+            await Assert.ThrowsAsync<StorageUnavailableException>(() => states.InitializeAsync());
+            await Assert.ThrowsAsync<StorageUnavailableException>(() => provider.CheckHealthAsync().AsTask());
+            await using var verify = source.CreateCommand("""
+                SELECT (SELECT count(*) FROM cellbridge_objects) +
+                       (SELECT count(*) FROM "__CellBridgeDocumentMigrationsHistory")
+                """);
+            Assert.Equal(0L, await verify.ExecuteScalarAsync());
+        });
 
     private static Task RejectSchemaAsync(int schemaVersion) =>
         EfPostgreSqlMigrationTests.WithInitializedDatabaseAsync(new(), async source =>
