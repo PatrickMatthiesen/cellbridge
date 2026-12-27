@@ -82,7 +82,7 @@ class ToolCommands(unittest.TestCase):
     def test_configuration_and_input_failures(self):
         self.invoke("Admin", ["set-user", "--subject", "local:id", "--enabled", "false"], 1, "ConnectionStrings__cellbridge")
         self.invoke("Storage.Setup", [], 1, "ConnectionStrings__cellbridge")
-        self.invoke("Storage.Setup", ["--help"], 0, "3 through 10 to 11")
+        self.invoke("Storage.Setup", ["--help"], 0, "(schema version 1) for PostgreSQL or SQL Server")
         self.invoke("Storage.Setup", [], 2, "Storage:Provider", env={"Storage__Provider": "typo"})
         for tool, args in (("Lists.Setup", []), ("Storage.Setup", ["--initialize-lists"])):
             self.invoke(tool, args, 2, "Lists:Provider", env={"Lists__Provider": "typo"})

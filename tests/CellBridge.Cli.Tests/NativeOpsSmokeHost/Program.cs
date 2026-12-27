@@ -104,20 +104,23 @@ foreach (string backend in new[] { "native", "office" })
     await SeedAsync($"{backend}.xlsx", OfficeDocumentTemplates.CreateExcelWorkbook());
     await SeedAsync($"{backend}.pptx", CreatePresentation());
 }
-await SeedAsync("workbook-as-presentation.pptx", OfficeDocumentTemplates.CreateExcelWorkbook());
+// Exercise an extension mismatch after a valid upload, as a user can do by renaming a file.
+await SeedAsync("workbook.xlsx", OfficeDocumentTemplates.CreateExcelWorkbook(), renameTo: "workbook-as-presentation.pptx");
 await SeedAsync("malformed-presentation.pptx", CreateMalformedPresentation());
 
-async Task SeedAsync(string name, byte[] package)
+async Task SeedAsync(string name, byte[] package, string? renameTo = null)
 {
     var path = "/shared/" + name;
     var actor = new CellBridgeActor(Identity(owner), CanCreate: true);
     var head = await documents.CreateAsync(path, package, actor)
         ?? throw new InvalidOperationException($"Could not seed {path}.");
+    if (renameTo is not null)
+        head = await documents.RenameDocumentAsync(head.ResourceId, renameTo, actor);
     var grant = await documents.SetRecipientGrantAsync(head.ResourceId, head.LifecycleGeneration,
         head.AuthorityGeneration, actor, Identity(reader), DocumentAccess.Read);
     if (grant != DocumentSharingUpdateStatus.Applied)
         throw new InvalidOperationException($"Could not give the smoke reader access to {path}: {grant}.");
-    fixtures.Add(name, new { id = head.ResourceId, path });
+    fixtures.Add(renameTo ?? name, new { id = head.ResourceId, path = head.Path });
 }
 
 await app.StartAsync();
