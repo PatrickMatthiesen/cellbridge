@@ -100,7 +100,8 @@ internal static partial class BrowserDocumentEndpoints
         return Results.Json(new WordDocumentResponse(view.Name, view.Version, view.MergeScope, view.PresenceScope,
             view.CanWrite, canEdit, canReview, view.CanWrite && document.CanEditPageSetup, document.Paragraphs,
             imagesReused || images.Length == 0 ? document.Layout : WithImageUrls(document.Layout, view.ApiPath), document.Revisions, document.Comments,
-            document.TrackChanges, view.CsrfToken, imageDigest, imagesReused, history.Token, history.Reset), JsonSerializerOptions.Web);
+            document.TrackChanges, view.CsrfToken, imageDigest, imagesReused,
+            images.Length == 0 ? null : RevisionText(view.Package.RevisionNumber), history.Token, history.Reset), JsonSerializerOptions.Web);
     }
 
     private static IResult SlidesResponse(DocumentView view, BrowserDeck deck, string? clientDigest,
@@ -119,6 +120,7 @@ internal static partial class BrowserDocumentEndpoints
     private sealed record WordDocumentResponse(string Name, string Version, string? MergeScope, string? PresenceScope,
         bool CanWrite, bool CanEdit, bool CanReview, bool CanEditPageSetup, BrowserParagraph[] Paragraphs, WordLayout Layout,
         BrowserRevision[] Revisions, BrowserComment[] Comments, bool TrackChanges, string CsrfToken, string? ImageDigest, bool ImagesReused,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ImageRevision,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? History,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool HistoryReset);
 

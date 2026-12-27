@@ -52,7 +52,11 @@ public sealed class BrowserImageResponseTests
         Assert.NotEqual(Version(initial), Version(saved));
         Assert.Equal(initial.GetProperty("mergeScope").GetString(), saved.GetProperty("mergeScope").GetString());
         if (word)
+        {
+            Assert.Equal("1", initial.GetProperty("imageRevision").GetString());
+            Assert.Equal("2", saved.GetProperty("imageRevision").GetString());
             Assert.All(ImageUrls(saved, word, nested), url => Assert.Equal("", url));
+        }
         else
             Assert.False(saved.GetProperty("deck").TryGetProperty("images", out _));
 
@@ -139,6 +143,7 @@ public sealed class BrowserImageResponseTests
         Assert.Equal(HttpStatusCode.NotFound, stale.StatusCode);
 
         var preview = await owner.GetFromJsonAsync<JsonElement>(path + "/versions/1");
+        if (word) Assert.Equal("1", preview.GetProperty("imageRevision").GetString());
         var historical = ImageUrls(preview, word, false)[0]!;
         Assert.Equal(url.Replace(path, path + "/versions/1"), historical);
         Assert.Equal(original, await owner.GetByteArrayAsync(historical));
