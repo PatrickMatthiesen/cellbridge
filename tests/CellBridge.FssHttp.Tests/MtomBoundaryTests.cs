@@ -6,6 +6,22 @@ namespace CellBridge.FssHttp.Tests;
 public sealed class MtomBoundaryTests
 {
     [Fact]
+    public void OnlyCompleteDelimiterLinesTerminateThePartAndHeaderLimitsAreInclusive()
+    {
+        const string header = "Content-ID: <test>";
+        const string payload = "--b inline\r\n--b--bad\r\n--b \tgarbage\n--b\r\nrest";
+        const string type = "multipart/related; boundary=b";
+        var message = Encoding.ASCII.GetBytes($"preamble\r\n--b \t\r\n{header}\r\n\r\n{payload}\r\n--b--\t ");
+        foreach (var limit in new[] { header.Length, int.MaxValue })
+        {
+            var part = Assert.Single(MtomMessageParser.ParseViews(message, type, maxHeaderBytes: limit));
+            Assert.Equal(payload, Encoding.ASCII.GetString(part.ContentMemory.Span));
+        }
+        Assert.Throws<InvalidDataException>(() => MtomMessageParser.ParseViews(message, type,
+            maxHeaderBytes: header.Length - 1));
+    }
+
+    [Fact]
     public void BorrowedPartsShareTheOwnedBufferWhileCompatibilityPartsAreDetached()
     {
         var message = Encoding.ASCII.GetBytes("--b\r\nContent-ID: <part>\r\n\r\nABC\r\n--b--\r\n");

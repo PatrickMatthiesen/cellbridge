@@ -45,16 +45,9 @@ public static class MtomMessageParser
         var delimiter = Encoding.ASCII.GetBytes("--" + boundary);
         var bytes = message.Span;
         var parts = new List<MtomPart>();
-        var position = 0;
-
-        while (true)
+        var delimiterPosition = FindBoundary(bytes, delimiter, 0);
+        while (delimiterPosition >= 0)
         {
-            var delimiterPosition = FindBoundary(bytes, delimiter, position);
-            if (delimiterPosition < 0)
-            {
-                break;
-            }
-
             var contentStart = delimiterPosition + delimiter.Length;
             if (contentStart + 1 < bytes.Length && bytes[contentStart] == '-' && bytes[contentStart + 1] == '-')
             {
@@ -81,14 +74,16 @@ public static class MtomMessageParser
                 partEnd -= 2;
             }
 
-            var separator = IndexOf(bytes, new byte[] { 13, 10, 13, 10 }, contentStart, Math.Min(partEnd, contentStart + maxHeaderBytes + 4));
-            if (separator < 0)
+            // Include the separator itself in the search window, even at the exact header limit.
+            var window = (int)Math.Min(partEnd - contentStart, (long)maxHeaderBytes + 4);
+            var headerLength = window < 4 ? -1 : bytes.Slice(contentStart, window).IndexOf("\r\n\r\n"u8);
+            if (headerLength < 0)
             {
                 throw new InvalidDataException("MTOM part is missing its header separator.");
             }
 
-            var headers = Encoding.ASCII.GetString(bytes.Slice(contentStart, separator - contentStart));
-            var bodyStart = separator + 4;
+            var headers = Encoding.ASCII.GetString(bytes.Slice(contentStart, headerLength));
+            var bodyStart = contentStart + headerLength + 4;
             var headersByName = ParseHeaders(headers);
 
             if (parts.Count >= maxParts) throw new InvalidDataException("MTOM part limit exceeded.");
@@ -99,7 +94,7 @@ public static class MtomMessageParser
                 ContentMemory = copyParts ? message[bodyStart..partEnd].ToArray() : message[bodyStart..partEnd],
             });
 
-            position = nextDelimiter;
+            delimiterPosition = nextDelimiter;
         }
 
         if (parts.Count == 0)
@@ -119,11 +114,13 @@ public static class MtomMessageParser
 
     private static int FindBoundary(ReadOnlySpan<byte> source, byte[] delimiter, int start)
     {
-        for (var i = start; i <= source.Length - delimiter.Length; i++)
+        while (start <= source.Length - delimiter.Length)
         {
+            var offset = source[start..].IndexOf(delimiter);
+            if (offset < 0) break;
+            var i = start + offset;
+            start = i + 1;
             if (i != 0 && (i < 2 || source[i - 2] != '\r' || source[i - 1] != '\n'))
-                continue;
-            if (!source.Slice(i, delimiter.Length).SequenceEqual(delimiter))
                 continue;
             var after = i + delimiter.Length;
             if (after + 1 < source.Length && source[after] == '-' && source[after + 1] == '-')
@@ -151,19 +148,5 @@ public static class MtomMessageParser
         }
 
         return result;
-    }
-
-    private static int IndexOf(ReadOnlySpan<byte> source, byte[] value, int start, int? end = null)
-    {
-        var limit = end ?? source.Length;
-        for (var i = start; i <= limit - value.Length; i++)
-        {
-            if (source.Slice(i, value.Length).SequenceEqual(value))
-            {
-                return i;
-            }
-        }
-
-        return -1;
     }
 }

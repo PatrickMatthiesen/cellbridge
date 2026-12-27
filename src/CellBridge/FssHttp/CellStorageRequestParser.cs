@@ -30,8 +30,11 @@ public static class CellStorageRequestParser
         ArgumentNullException.ThrowIfNull(soapXml);
         using var textReader = new StringReader(soapXml);
         using var xmlReader = XmlReader.Create(textReader, ReaderSettings);
-        var doc = XDocument.Load(xmlReader);
-        var envelope = doc.Root;
+        return ParseEnvelope(XDocument.Load(xmlReader).Root);
+    }
+
+    internal static CellStorageRequest ParseEnvelope(XElement? envelope)
+    {
         var parsedSoapNamespace = envelope?.Name.NamespaceName;
         if (envelope?.Name.LocalName != "Envelope" || parsedSoapNamespace is not
             ("" or CellStorageRequest.Soap11Namespace or CellStorageRequest.Soap12Namespace))
