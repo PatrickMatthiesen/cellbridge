@@ -13,6 +13,7 @@ public sealed class FixtureAuthenticationIsolationTests
     {
         await using var builder = await DistributedApplicationTestingBuilder.CreateAsync<Projects.CellBridge_AppHost>(
             ["--environment", "Testing", "--Parameters:Entra:Enabled=true",
+                "--Parameters:Entra:DiscoverAccountTypes=true",
                 "--Parameters:EntraClientSecret=operator-secret-canary",
                 "--Parameters:Entra:TenantId=11111111-1111-1111-1111-111111111111",
                 "--Parameters:Entra:ClientId=22222222-2222-2222-2222-222222222222"]);
@@ -26,6 +27,7 @@ public sealed class FixtureAuthenticationIsolationTests
             await callback.Callback(context);
 
         Assert.DoesNotContain("Authentication__Entra__Enabled", variables.Keys);
+        Assert.DoesNotContain("Authentication__Entra__DiscoverAccountTypes", variables.Keys);
         Assert.DoesNotContain("Authentication__Entra__ClientSecret", variables.Keys);
         Assert.DoesNotContain(variables.Values.OfType<string>(), value => value.Contains("operator-secret-canary", StringComparison.Ordinal));
     }

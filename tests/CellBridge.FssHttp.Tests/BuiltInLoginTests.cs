@@ -264,7 +264,7 @@ public sealed class BuiltInLoginTests
         const string completion = "/mount/_cellbridge/auth/complete";
         using var page = await client.GetAsync("/mount/sign-in?next=" + Uri.EscapeDataString(completion));
         var html = await page.Content.ReadAsStringAsync();
-        Assert.Contains("novalidate", html);
+        Assert.DoesNotContain("novalidate", html);
         client.DefaultRequestHeaders.Add("Cookie", page.Headers.GetValues("Set-Cookie").Single().Split(';')[0]);
         using var failed = await client.PostAsync("/mount/sign-in", Form(html, user, password, completion));
         Assert.Equal(HttpStatusCode.Redirect, failed.StatusCode);

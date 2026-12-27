@@ -635,7 +635,7 @@ Custom HTML is optional. These helpers handle sign-in and CSRF. Enable the Offic
 forms challenge/completion flow separately with
 `AddCellBridgeOfficeFormsAuthentication` for the selected cookie. OAuth-to-forms
 fallback requires another explicit opt-in and defaults to disabled. See
-[login integration](docs/package-integration.md#use-the-built-in-login-page).
+[login integration](docs/package-integration.md#use-the-built-in-login-pages).
 
 Native Office Entra authentication is included in `CellBridge.AspNetCore`.
 Enable it through the `AddCellBridge` hosting callback with `Authentication`,

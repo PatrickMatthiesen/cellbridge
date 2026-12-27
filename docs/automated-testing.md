@@ -251,8 +251,8 @@ temporary storage.
 Other external inputs are `Parameters__ApplicationName`,
 `Parameters__WireCaptureDirectory`, `Parameters__CaptureUpstream`,
 `Parameters__CaptureOutput` and `Parameters__CaptureUpstreamCa`.
-Non-secret local values can live in ignored `src/CellBridge.AppHost/apphost.settings.json`;
-environment variables override the file. These inputs do not select resources.
+Keep non-secret local settings in the ignored `src/CellBridge.AppHost/apphost.settings.json`.
+AppHost user secrets override the file. Environment variables override both.
 Never stop another worktree's AppHost. Finish an active capture with
 `tools/capture/stop.py` before stopping its AppHost.
 
@@ -461,6 +461,11 @@ dotnet run -c Release --project benchmark/CellBridge.Benchmarks -- --list flat
 dotnet run -c Release --project benchmark/CellBridge.Benchmarks
 ```
 
+BenchmarkDotNet searches below the solution directory for each benchmark project.
+If it reports multiple matches, check for extra project copies in ignored folders
+such as `artifacts/tmp/`. Keep temporary copies of the benchmark sources outside
+the solution directory while running these commands.
+
 The unified parent process starts one disposable PostgreSQL environment through
 Aspire, passes connections to BenchmarkDotNet's child processes, and disposes it
 after the run. Measured child processes do not host Aspire health checks or
@@ -547,8 +552,8 @@ restarts, add an absolute directory to ignored `src/CellBridge.AppHost/apphost.s
 ```
 
 Restart Aspire and verify a SOAP request creates request/response/summary files.
-Environment overrides take precedence. Test fixtures load this file but disable
-server capture and remove the SharePoint capture process before starting. Remove
+Test fixtures skip this file and user secrets, disable server capture and
+remove the SharePoint capture process before starting. Remove
 the setting when finished.
 
 Keep routes at their original roots. The host accepts forwarded HTTPS/Host

@@ -240,14 +240,15 @@ still succeeds after the cached Graph token expires. The dropdown-only behavior
 applies after Azure accepts the registration change and the application can read
 it; it does not bypass Azure's registration or client restrictions.
 
-Set `Authentication:Entra:DiscoverAccountTypes=false` only to select WebDemo's
-fixed-home-tenant behavior explicitly. Package consumers opt into discovery as
-described below.
+Set `Parameters__Entra__DiscoverAccountTypes=false` in the AppHost environment
+to select WebDemo's fixed home tenant. The AppHost passes this setting to
+`Authentication:Entra:DiscoverAccountTypes`. Package consumers opt into
+discovery as described below.
 
 ## First setup
 
 Start the sample through Aspire. Its `storage-init` job initializes storage
-schema version 7 and authentication schema version 1. The web host checks the
+schema version 11 and authentication schema version 1. The web host checks the
 schema at startup. Creating a document records the signed-in user as its owner.
 
 Retrieve `ConnectionStrings__cellbridge` privately from the web resource's
@@ -652,7 +653,7 @@ The sample account database is outside the reusable NuGet packages.
 `CellBridge.AspNetCore` packages the default login HTML, optional renderer and
 Office forms challenge/completion flow and native Entra authentication. The account
 database and browser provider setup remain host-owned.
-See [login integration](package-integration.md#use-the-built-in-login-page).
+See [login integration](package-integration.md#use-the-built-in-login-pages).
 Keep passwords, tokens, cookies and connection strings out of shared captures.
 The authentication database holds cookie protection keys; protect its access
 and backups.

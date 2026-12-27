@@ -35,7 +35,7 @@ public static class CellBridgeLoginPage
             """;
         var continuation = page.RequiresTwoFactor ? $$"""
             <p class="alternate"><a href="{{encode.Encode(page.FormAction)}}?method={{(page.UseRecoveryCode ? "authenticator" : "recovery")}}">{{(page.UseRecoveryCode ? "Use an authenticator code" : "Use a recovery code")}}</a></p>
-            <form method="post" action="{{encode.Encode(page.RestartAction!)}}" novalidate>
+            <form method="post" action="{{encode.Encode(page.RestartAction!)}}">
               <input type="hidden" name="{{encode.Encode(page.Antiforgery.FormFieldName)}}" value="{{encode.Encode(page.Antiforgery.RequestToken!)}}">
               <input type="hidden" name="{{CellBridgeLogin.StateField}}" value="{{encode.Encode(page.ProtectedState!)}}">
               <button class="restart" name="cancel" value="1" type="submit">Start over</button>
@@ -72,7 +72,7 @@ public static class CellBridgeLoginPage
                 label { display: block; margin-bottom: 8px; font-size: 18px; font-weight: 600; }
                 .field { margin-bottom: 20px; }
                 input { display: block; width: 100%; min-height: 56px; padding: 12px 14px; border: 1px solid #a9bfc2; border-radius: 5px; background: #fff; color: #24353b; font: inherit; }
-                input:focus { outline: 0; border: 2px solid #087f83; padding: 11px 13px; box-shadow: 0 0 0 2px #dcefed; }
+                input:focus { outline: 2px solid #065f63; outline-offset: 2px; border: 2px solid #087f83; padding: 11px 13px; box-shadow: 0 0 0 2px #dcefed; }
                 input[type="hidden"] { display: none; }
                 button { display: block; width: 100%; min-height: 56px; margin-top: 24px; padding: 12px 16px; border: 1px solid #087f83; border-radius: 5px; background: #087f83; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
                 button:hover { background: #065f63; }
@@ -88,6 +88,9 @@ public static class CellBridgeLoginPage
                 button.restart { background: #fff; color: #065f63; margin-top: 16px; }
                 @media (max-width: 520px) { .sign-in { width: auto; margin: 18px; padding: 24px; } h1 { font-size: 28px; } }
                 @media (max-height: 680px) { .sign-in { margin-top: 20px; margin-bottom: 20px; padding: 26px; } .field { margin-bottom: 16px; } .error { margin-bottom: 16px; padding: 10px 12px; } }
+                @media (forced-colors: active) {
+                  input:focus, button:focus, a:focus, .external-sign-in-action:focus-visible { outline: 3px solid Highlight; outline-offset: 3px; }
+                }
                 {{officeStyles}}
               </style>
             </head>
@@ -97,7 +100,7 @@ public static class CellBridgeLoginPage
                 <h1>{{(page.RequiresTwoFactor ? "Verify your sign-in" : "Sign in to " + applicationName)}}</h1>
                 {{(page.SignInFailed ? "<p class=\"error\" role=\"alert\">Sign-in failed. " + (page.RequiresTwoFactor ? "Check your code or start over." : "Check your credentials or try again later.") + "</p>" : "")}}
                 {{externalSignIn}}
-                <form method="post" action="{{encode.Encode(page.FormAction)}}" novalidate>
+                <form method="post" action="{{encode.Encode(page.FormAction)}}">
                   <input type="hidden" name="{{encode.Encode(page.Antiforgery.FormFieldName)}}" value="{{encode.Encode(page.Antiforgery.RequestToken!)}}">
                   <input type="hidden" name="{{encode.Encode(page.ReturnUrlParameter)}}" value="{{encode.Encode(page.ReturnUrl)}}">
                   {{(page.ProtectedState is null ? "" : "<input type=\"hidden\" name=\"" + CellBridgeLogin.StateField + "\" value=\"" + encode.Encode(page.ProtectedState) + "\">")}}
