@@ -44,6 +44,7 @@ internal sealed partial class PowerPointPackage : IDisposable
     private PowerPointPackage(RawOfficeZip.Snapshot snapshot, PackageMemoryBudget budget)
         : this(OpenZip(snapshot, budget), budget, Limits.MaxXmlDepth, ownsZip: true)
     {
+        _usePackageView = snapshot.Stream is not null;
     }
 
     private PowerPointPackage(RawOfficeZip.EditorInput input, PackageMemoryBudget budget)
@@ -83,7 +84,7 @@ internal sealed partial class PowerPointPackage : IDisposable
 
     private static RawOfficeZip OpenZip(RawOfficeZip.Snapshot snapshot, PackageMemoryBudget budget)
     {
-        CheckSize(snapshot.Bytes);
+        CheckSize(snapshot.Length);
         return snapshot.Open(Limits, budget);
     }
 
@@ -103,9 +104,9 @@ internal sealed partial class PowerPointPackage : IDisposable
     internal static byte[] ReadBytes(Stream input, CancellationToken cancellationToken) =>
         BrowserPackageInput.Read(input, Limits.MaxPackageBytes, SizeError, cancellationToken).Bytes;
 
-    internal static void CheckSize(byte[] bytes)
+    internal static void CheckSize(long length)
     {
-        if (bytes.LongLength > Limits.MaxPackageBytes)
+        if (length > Limits.MaxPackageBytes)
             throw new InvalidDataException(SizeError);
     }
 
@@ -333,6 +334,8 @@ internal sealed partial class PowerPointPackage : IDisposable
     }
 
     internal byte[] Save() => _zip.Rewrite(_changed, _removed, Limits, _budget);
+
+    internal OfficePackageUpdate SaveForSession() => _zip.RewriteForSession(_changed, _removed, Limits, _budget);
 
     internal MemoryStream SaveForEditor() => _zip.RewriteForEditor(_changed, _removed, Limits, _budget);
 

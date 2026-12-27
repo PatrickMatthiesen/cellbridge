@@ -90,20 +90,19 @@ internal sealed class DocumentSessionGraph
             : (Content.Length, Convert.ToHexStringLower(SHA256.HashData(Content.Span)));
     }
 
-    private readonly record struct EditChunk(ZipSegment Segment, FileChunkSlice? Retained = null)
+    private readonly record struct EditChunk(long Offset, int Length, ReadOnlyMemory<byte> Literal = default,
+        FileChunkSlice? Retained = null)
     {
-        internal SaveChunk Read(ChunkMapStream parent, CancellationToken cancellationToken)
+        internal SaveChunk Read(CompositePackageStream view, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (Retained is { } slice)
-                return new(default, slice);
-            if (!Segment.IsSource)
-                return new(Segment.Literal);
+            if (Retained is { } slice) return new(default, slice);
+            if (!Literal.IsEmpty) return new(Literal);
 
-            var edge = new byte[Segment.Length];
-            parent.Position = Segment.SourceOffset;
-            parent.ReadExactly(edge);
-            return new(edge);
+            var bytes = GC.AllocateUninitializedArray<byte>(Length);
+            view.Position = Offset;
+            view.ReadExactly(bytes);
+            return new(bytes);
         }
     }
 
@@ -112,8 +111,11 @@ internal sealed class DocumentSessionGraph
 
     // Formula results must use the exact same cache key before and after the
     // save is published, without hashing the unchanged portions of the ZIP.
-    internal static string ComputeEditDigest(CompositePackageStream edit) =>
-        ChunkTreeDigest.Compute(PlanEditChunks(edit, default).Select(chunk => chunk.Read(edit.ParentStream, default).Digest));
+    internal static string ComputeEditDigest(CompositePackageStream edit)
+    {
+        using var view = edit.CreateIndependentView();
+        return ChunkTreeDigest.Compute(PlanEditChunks(edit, default).Select(chunk => chunk.Read(view, default).Digest));
+    }
 
     internal (FsshttpbCellRequest Request, string PackageDigest) CreateSave(CellId cell, byte[] package, long maxBytes) =>
         BuildSave(Index, cell, package.Length, ChunkPackage(package), maxBytes, this);
@@ -144,7 +146,8 @@ internal sealed class DocumentSessionGraph
             namespaces.Add(leaf.Guid);
             byDigest.TryAdd((slice.Length, slice.DataSha256), slice);
         }
-        return BuildSave(index, cell, edit.Length, plan.Select(chunk => chunk.Read(edit.ParentStream, cancellationToken)),
+        using var view = edit.CreateIndependentView();
+        return BuildSave(index, cell, edit.Length, plan.Select(chunk => chunk.Read(view, cancellationToken)),
             maxBytes, null, new(baseRevision, namespaces, byDigest));
     }
 
@@ -249,6 +252,9 @@ internal sealed class DocumentSessionGraph
     private static IEnumerable<EditChunk> PlanEditChunks(CompositePackageStream edit, CancellationToken cancellationToken)
     {
         var map = edit.ParentChunkMap;
+        const int alignment = ZipChunking.DefaultMinAlignedRecordSize;
+        EditChunk? pending = null;
+        long position = 0;
         foreach (var segment in edit.Segments)
         {
             int consumed = 0;
@@ -256,29 +262,46 @@ internal sealed class DocumentSessionGraph
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 int count = Math.Min(segment.Length - consumed, FsshttpdChunker.DefaultChunkSize);
-                if (!segment.IsSource)
+                FileChunkSlice? retained = null;
+                if (segment.IsSource)
                 {
-                    yield return new(ZipSegment.FromBytes(segment.Literal.Slice(consumed, count)));
-                    consumed += count;
-                    continue;
+                    long start = segment.SourceOffset + consumed;
+                    var slice = map.Slices[map.FindSliceIndex(start)];
+                    if (start == slice.StartOffset && slice.Length <= segment.Length - consumed &&
+                        slice.LeafNodeObjectId is not null && slice.LeafNodeGroupElement is not null)
+                    {
+                        retained = slice;
+                        count = slice.Length;
+                    }
+                    else
+                    {
+                        // Only the surviving edge of a cut leaf needs new framing.
+                        count = (int)Math.Min(count, slice.StartOffset + slice.Length - start);
+                    }
                 }
-
-                long start = segment.SourceOffset + consumed;
-                var slice = map.Slices[map.FindSliceIndex(start)];
-                if (start == slice.StartOffset && slice.Length <= segment.Length - consumed &&
-                    slice.LeafNodeObjectId is not null && slice.LeafNodeGroupElement is not null)
-                {
-                    yield return new(ZipSegment.FromParent(start, slice.Length), slice);
-                    consumed += slice.Length;
-                    continue;
-                }
-
-                // At a cut through an existing leaf, only the surviving edge needs new framing.
-                count = (int)Math.Min(count, slice.StartOffset + slice.Length - start);
-                yield return new(ZipSegment.FromParent(start, count));
+                var chunk = new EditChunk(position, count, segment.IsSource ? default : segment.Literal.Slice(consumed, count), retained);
                 consumed += count;
+                position += count;
+
+                // Pack adjacent small edits and cut edges into one new leaf.
+                // Keep whole parent leaves, large records and the final ZIP
+                // directory separate so subsequent edits can reuse them.
+                bool separate = retained is not null || !segment.CanPackXml || count >= alignment;
+                if (pending is { } previous)
+                {
+                    if (!separate && count <= alignment - previous.Length)
+                    {
+                        pending = new(previous.Offset, previous.Length + count);
+                        continue;
+                    }
+                    yield return previous;
+                    pending = null;
+                }
+                if (separate) yield return chunk;
+                else pending = chunk;
             }
         }
+        if (pending is { } last) yield return last;
     }
 
     internal DocumentSessionGraph ApplySave(FsshttpbCellRequest request, FsshttpbResponse response,

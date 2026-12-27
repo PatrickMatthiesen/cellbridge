@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Security.Cryptography;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.SqlServer;
+using CellBridge.Tests;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 
@@ -37,14 +38,36 @@ public sealed class SqlServerContentBatchReadTests(SqlServerFixture fixture)
         commands.Sql.Clear();
         Assert.Empty(await reader.ReadManyAsync([]));
         Assert.Empty(commands.Sql);
+        var efCommands = new List<string>();
+        var sequential = new SqlServerContentStore(new DbContextOptionsBuilder<SqlServerDocumentDbContext>(options)
+            .LogTo((id, _) => id == RelationalEventId.CommandExecuted,
+                data => efCommands.Add(((CommandExecutedEventData)data).Command.CommandText)).Options);
+        // EF executes both queries with an interceptor and only the metadata
+        // query per batch when the chunks use sequential access.
+        await RelationalQueryStagingScenario.VerifyAsync(writer, expected, handles,
+            (reader, commands.Sql, 4), (sequential, efCommands, 2));
 
         await using var admin = new SqlServerDocumentDbContext(options);
         await admin.Database.ExecuteSqlAsync($"UPDATE cellbridge_documents.chunks SET Bytes=0x01020304 WHERE [Key]={handles[2].Key}");
         await Assert.ThrowsAsync<StorageCorruptionException>(() => reader.ReadManyAsync([handles[2]]).AsTask());
+        await RelationalQueryStagingScenario.RejectCorruptionAsync(handles[2], sequential, reader);
+        await admin.Database.ExecuteSqlRawAsync("ALTER TABLE cellbridge_documents.chunks DROP CONSTRAINT chunks_length");
+        await admin.Database.ExecuteSqlAsync($"""
+            UPDATE cellbridge_documents.chunks
+            SET Bytes=CONVERT(varbinary(max), REPLICATE(CONVERT(varchar(max), 'x'), 65537))
+            WHERE [Key]={handles[1].Key} AND Ordinal=0
+            """);
+        await RelationalQueryStagingScenario.RejectCorruptionAsync(handles[1], sequential, reader);
+        await admin.Database.ExecuteSqlAsync($"""
+            INSERT INTO cellbridge_documents.chunks ([Key], Ordinal, Bytes) VALUES ({handles[0].Key}, 0, 0x01)
+            """);
+        await RelationalQueryStagingScenario.RejectCorruptionAsync(handles[0], sequential, reader);
         await admin.Database.ExecuteSqlAsync($"UPDATE cellbridge_documents.objects SET Length=1 WHERE [Key]={handles[0].Key}");
         await Assert.ThrowsAsync<StorageCorruptionException>(() => reader.ReadManyAsync([handles[0]]).AsTask());
+        await RelationalQueryStagingScenario.RejectCorruptionAsync(handles[0], sequential, reader);
         var missing = new ContentHandle(new string('0', 64), 0, new string('0', 64));
         await Assert.ThrowsAsync<StorageCorruptionException>(() => reader.ReadManyAsync([missing]).AsTask());
+        await RelationalQueryStagingScenario.RejectCorruptionAsync(missing, sequential, reader);
     }
 
     private sealed class ReadCommands : DbCommandInterceptor

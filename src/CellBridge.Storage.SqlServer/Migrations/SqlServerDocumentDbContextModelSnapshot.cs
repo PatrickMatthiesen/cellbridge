@@ -107,7 +107,8 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("BindingKey")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("varchar(64)")
+                    .UseCollation("Latin1_General_100_BIN2");
 
                 b.Property<byte[]>("Json")
                     .IsRequired()
@@ -133,7 +134,8 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("BindingKey")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("varchar(64)")
+                    .UseCollation("Latin1_General_100_BIN2");
 
                 b.Property<byte[]>("Json")
                     .IsRequired()
@@ -162,7 +164,8 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("BindingKey")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("varchar(64)")
+                    .UseCollation("Latin1_General_100_BIN2");
 
                 b.Property<byte[]>("Json")
                     .IsRequired()
@@ -281,7 +284,8 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("ElementKey")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("varchar(64)")
+                    .UseCollation("Latin1_General_100_BIN2");
 
                 b.Property<byte[]>("Json")
                     .IsRequired()
@@ -322,12 +326,14 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("OwnerKey")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("varchar(64)")
+                    .UseCollation("Latin1_General_100_BIN2");
 
                 b.Property<string>("RecordKey")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("varchar(64)")
+                    .UseCollation("Latin1_General_100_BIN2");
 
                 b.Property<byte[]>("Json")
                     .IsRequired()
@@ -361,7 +367,9 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                     .IsRequired()
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("char(64)")
+                    .UseCollation("Latin1_General_100_BIN2")
+                    .IsFixedLength();
 
                 b.Property<string>("PathKey")
                     .IsRequired()
@@ -439,7 +447,8 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("MappingKey")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("varchar(64)")
+                    .UseCollation("Latin1_General_100_BIN2");
 
                 b.Property<long>("StartSequence")
                     .HasColumnType("bigint");
@@ -474,7 +483,8 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("IndexKey")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("varchar(64)")
+                    .UseCollation("Latin1_General_100_BIN2");
 
                 b.Property<byte[]>("Json")
                     .IsRequired()
@@ -513,7 +523,8 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("MappingKey")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("varchar(64)")
+                    .UseCollation("Latin1_General_100_BIN2");
 
                 b.Property<byte[]>("Json")
                     .IsRequired()
@@ -539,7 +550,9 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("PackageDigest")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("char(64)")
+                    .UseCollation("Latin1_General_100_BIN2")
+                    .IsFixedLength();
 
                 b.Property<byte[]>("Json")
                     .IsRequired()
@@ -589,7 +602,9 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("PathHash")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("char(64)")
+                    .UseCollation("Latin1_General_100_BIN2")
+                    .IsFixedLength();
 
                 b.Property<string>("PathKey")
                     .IsRequired()
@@ -625,7 +640,9 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("OperationHash")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("char(64)")
+                    .UseCollation("Latin1_General_100_BIN2")
+                    .IsFixedLength();
 
                 b.Property<byte[]>("Json")
                     .IsRequired()
@@ -645,7 +662,8 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("ObjectKey")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("varchar(64)")
+                    .UseCollation("Latin1_General_100_BIN2");
 
                 b.Property<long>("AdmissionBytes")
                     .ValueGeneratedOnAdd()
@@ -667,10 +685,16 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                     .IsRequired()
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("char(64)")
+                    .UseCollation("Latin1_General_100_BIN2")
+                    .IsFixedLength();
 
                 b.HasKey("ResourceId", "ObjectKey")
                     .HasName("PK_repository_references");
+
+                b.HasIndex("IsPending")
+                    .HasDatabaseName("IX_repository_references_pending")
+                    .HasFilter("[IsPending] = 1");
 
                 b.ToTable("repository_references", "cellbridge_documents");
             });
@@ -711,7 +735,8 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("ElementKey")
                     .HasMaxLength(64)
                     .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
+                    .HasColumnType("varchar(64)")
+                    .UseCollation("Latin1_General_100_BIN2");
 
                 b.Property<long>("StartSequence")
                     .HasColumnType("bigint");

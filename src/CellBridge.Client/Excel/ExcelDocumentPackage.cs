@@ -34,10 +34,10 @@ internal static class ExcelDocumentPackage
 
         var (result, updated) = Execute(new RawOfficeZip.Snapshot(package.Bytes), command, version, canEdit, limits, limits.MaxCellsPerOperation,
             cancellationToken, package.BufferCapacity);
-        return (result, updated is null ? null : BrowserPackageInput.CreateOwnedStream(updated));
+        return (result, updated is null ? null : BrowserPackageInput.CreateOwnedStream(updated.Bytes!));
     }
 
-    internal static (ExcelDocumentResult Result, byte[]? UpdatedPackage) Execute(RawOfficeZip.Snapshot input,
+    internal static (ExcelDocumentResult Result, OfficePackageUpdate? UpdatedPackage) Execute(RawOfficeZip.Snapshot input,
         ExcelDocumentCommand command, string version, bool canEdit, ExcelWorkbookLimits limits, int maxReadCells,
         CancellationToken cancellationToken, int inputBufferCapacity = 0)
     {
@@ -46,9 +46,9 @@ internal static class ExcelDocumentPackage
 
         return ExecuteCore(budget =>
         {
-            budget.Charge(input.Bytes.LongLength + inputBufferCapacity);
+            budget.Charge(input.Length + inputBufferCapacity);
             return new ExcelPackage(input, limits, budget, requireStandardWorkbook: true);
-        }, static workbook => workbook.Save(), command, version, canEdit, limits, maxReadCells, cancellationToken);
+        }, static workbook => workbook.SaveForSession(), command, version, canEdit, limits, maxReadCells, cancellationToken);
     }
 
     private static (ExcelDocumentResult Result, TPackage? UpdatedPackage) ExecuteCore<TPackage>(

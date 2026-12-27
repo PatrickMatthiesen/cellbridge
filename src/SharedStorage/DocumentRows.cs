@@ -1,6 +1,10 @@
 namespace CellBridge.Storage.Shared;
 
-internal sealed class SchemaVersionRow { public int Version { get; set; } }
+internal sealed class SchemaVersionRow
+{
+    public bool Singleton { get; set; } = true;
+    public int Version { get; set; }
+}
 internal sealed class ObjectRow
 {
     public required string ObjectKey { get; set; }

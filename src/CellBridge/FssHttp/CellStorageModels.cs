@@ -251,7 +251,7 @@ public sealed class CellStorageResponse
     /// <summary>Serializes this response to a SOAP envelope string.</summary>
     public string ToSoapEnvelope() => SerializeSoapEnvelope(null);
 
-    private string SerializeSoapEnvelope(List<IReadOnlyList<ReadOnlyMemory<byte>>>? binaryParts)
+    private string SerializeSoapEnvelope(List<MtomResponseMessage.Part>? binaryParts)
     {
         var sb = new StringBuilder();
         var normalize = SoapNamespace is not (CellStorageRequest.Soap11Namespace or CellStorageRequest.Soap12Namespace);
@@ -376,7 +376,7 @@ public sealed class CellStorageResponse
                         if (binaryParts is not null && subResponse.BinaryLength > 0)
                         {
                             var contentId = MtomResponseMessage.ContentId(binaryParts.Count + 1);
-                            binaryParts.Add(subResponse.BinarySegments);
+                            binaryParts.Add(subResponse.BinaryPart);
                             sb.Append("<xop:Include href=\"cid:").Append(contentId).Append("\" />");
                         }
                         else
@@ -423,9 +423,9 @@ public sealed class CellStorageResponse
     /// </summary>
     public MtomResponseMessage PrepareMtomMessage()
     {
-        var binaryParts = new List<IReadOnlyList<ReadOnlyMemory<byte>>>();
+        var binaryParts = new List<MtomResponseMessage.Part>();
         var xml = SerializeSoapEnvelope(binaryParts);
-        return MtomResponseMessage.CreateSegmented(xml, SoapNamespace, binaryParts);
+        return MtomResponseMessage.Create(xml, SoapNamespace, binaryParts);
     }
 
     private static string XmlEscape(string value) => value
@@ -513,10 +513,11 @@ public sealed class FssHttpSubResponse
 
     private byte[]? _binary;
     private IReadOnlyList<ReadOnlyMemory<byte>>? _segments;
+    private MtomResponseMessage.Part? _streamedBinary;
 
-    internal bool HasBinaryData => _binary is not null || _segments is not null;
-    internal long BinaryLength => _binary?.LongLength ?? _segments?.Sum(segment => (long)segment.Length) ?? 0;
-    internal IReadOnlyList<ReadOnlyMemory<byte>> BinarySegments => _segments ?? [_binary!];
+    internal bool HasBinaryData => _binary is not null || _segments is not null || _streamedBinary is not null;
+    internal long BinaryLength => _streamedBinary?.Length ?? _binary?.LongLength ?? _segments?.Sum(segment => (long)segment.Length) ?? 0;
+    internal MtomResponseMessage.Part BinaryPart => _streamedBinary ?? new(_segments ?? [_binary!]);
 
     /// <summary>Prepares a Cell response for MTOM. Keep its element buffers unchanged until transmission completes.</summary>
     public void SetBinaryResponse(FsshttpbResponse response,
@@ -525,6 +526,15 @@ public sealed class FssHttpSubResponse
         ArgumentNullException.ThrowIfNull(response);
         _segments = response.PrepareSegments(profile);
         _binary = null;
+        _streamedBinary = null;
+        BinaryResponse = response;
+    }
+
+    internal void SetStreamedBinaryResponse(FsshttpbResponse response, MtomResponseMessage.Part part)
+    {
+        _streamedBinary = part;
+        _binary = null;
+        _segments = null;
         BinaryResponse = response;
     }
 
@@ -533,6 +543,7 @@ public sealed class FssHttpSubResponse
     {
         get
         {
+            if (_streamedBinary is not null) throw new InvalidOperationException("This Cell response requires MTOM streaming.");
             if (_segments is null) return _binary;
             var bytes = GC.AllocateUninitializedArray<byte>(checked((int)BinaryLength));
             int offset = 0;
@@ -548,6 +559,7 @@ public sealed class FssHttpSubResponse
         {
             _binary = value;
             _segments = null;
+            _streamedBinary = null;
             BinaryResponse = null;
         }
     }

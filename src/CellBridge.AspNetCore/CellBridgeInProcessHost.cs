@@ -96,6 +96,66 @@ public sealed partial class CellBridgeInProcessHost
         return new InProcessOfficeRealTimeConnector(this, actor);
     }
 
+    internal IDocumentRepository PackageRepository => documents.Provider.Documents;
+
+    internal Task<ChunkMapStream?> ReadOfficePackageAsync(Guid resourceId, CellBridgeActor actor, string publicOrigin,
+        string applicationPathBase, DocumentPackage? previous, DocumentPackage? accepted, int maxBytes,
+        Func<Stream, CancellationToken, ValueTask> prepare, CancellationToken cancellationToken) =>
+        RunAdmittedAsync<ChunkMapStream?>(actor, publicOrigin, applicationPathBase, async (_, _, token) =>
+        {
+            try
+            {
+                Stream? stream;
+                if (accepted is not null)
+                {
+                    // The save receipt selected the exact revision. A concurrent save may
+                    // already have advanced the head when the session opens that revision.
+                    var head = await documents.GetDocumentMetadataAsync(resourceId, actor, token);
+                    stream = await documents.Provider.OpenSelectedPackageAsync(head, accepted, token);
+                    try
+                    {
+                        await prepare(stream, token);
+                        if (!await documents.RevalidateDocumentReadAsync(actor, head, token))
+                            throw new UnauthorizedAccessException("Access to the saved revision changed.");
+                    }
+                    catch
+                    {
+                        await stream.DisposeAsync();
+                        throw;
+                    }
+                }
+                else
+                {
+                    var result = await documents.OpenDocumentIfAsync(new DocumentIdentity.Resource(resourceId), null, actor,
+                        (_, package, _) =>
+                        {
+                            if (package.Length > maxBytes)
+                                throw new InvalidDataException("The file exceeds the configured package size limit.");
+                            if (previous is null || package.Root.StorageIndex != previous.Root.StorageIndex)
+                                return true;
+                            if (package.Root != previous.Root || package.Length != previous.Length ||
+                                package.PackageDigest != previous.PackageDigest || package.ZipIndexSha256 != previous.ZipIndexSha256)
+                                throw new InvalidDataException("The file graph returned different package bytes under the same storage index.");
+                            return false;
+                        }, token, prepareTransfer: prepare);
+                    stream = result.Download?.Content;
+                }
+
+                if (stream is null or ChunkMapStream)
+                    return (ChunkMapStream?)stream;
+                await stream.DisposeAsync();
+                throw new InvalidDataException("The host did not return a chunk-backed Office package.");
+            }
+            catch (UnauthorizedAccessException)
+            {
+                throw new CellBridgeProtocolException("FileUnauthorizedAccess");
+            }
+            catch (KeyNotFoundException)
+            {
+                throw new CellBridgeProtocolException("FileNotExistsOrCannotBeCreated");
+            }
+        }, cancellationToken);
+
     internal bool TryResolveOrigin(string? candidate, out string origin)
     {
         origin = "";

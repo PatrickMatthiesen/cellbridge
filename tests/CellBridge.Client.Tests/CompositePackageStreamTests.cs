@@ -15,6 +15,11 @@ public sealed class CompositePackageStreamTests
             ZipSegment.FromBytes("BC"u8.ToArray()), ZipSegment.FromParent(0, 3),
         ], 8, null);
         Assert.Equal(3, parent.Position);
+        Assert.Equal(new[] { (4L, 2L), (0L, 2L) }, edit.ParentRanges(1, 6));
+        Assert.Equal(new[] { (5L, 1L), (0L, 1L) }, edit.ParentRanges(2, 4));
+        Assert.Empty(edit.ParentRanges(3, 2));
+        Assert.Equal(3, edit.TailProbeLength);
+        Assert.Equal(0, edit.Position);
         parent.Dispose();
         Assert.False(edit.CanWrite);
         Assert.False(edit.TryGetBuffer(out _));

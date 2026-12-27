@@ -114,13 +114,15 @@ runtime access without permission to migrate schemas or delete content objects.
 Before enabling revision retention, rerun `tools/CellBridge.Storage.Setup` with
 the SQL Server setup connection, the existing runtime role and password, and
 the same `Storage:RetainLatestRevisions` value you plan to use in the host.
-Setup grants that role `DELETE` on `cellbridge_documents.repository_revisions`.
+Setup grants that role `DELETE` on `cellbridge_documents.repository_revisions`
+and `cellbridge_documents.repository_package_indexes`.
 Clearing `Storage:RetainLatestRevisions` stops future revision pruning. The SQL
-Server grant remains in effect. To remove the grant, a database administrator
-must run this statement in the document database with the actual runtime role.
+Server grants remain in effect. To remove them, a database administrator
+can run these statements in the document database with the actual runtime role.
 
 ```sql
 REVOKE DELETE ON OBJECT::cellbridge_documents.repository_revisions FROM [runtime_role];
+REVOKE DELETE ON OBJECT::cellbridge_documents.repository_package_indexes FROM [runtime_role];
 ```
 
 Use a non-retrying EF execution strategy. `EnableRetryOnFailure` is rejected
@@ -244,7 +246,9 @@ ACLs that also cover newly created files. On Windows, files inherit the parent
 ACL. Restrict content, recovery output and service temporary directories.
 
 Request bodies larger than 256 KiB, whole-file uploads and content writes can
-use temporary files. Aspire points `TMPDIR`, `TMP` and `TEMP` at `artifacts/tmp`
+use temporary files. HTTP MTOM queries also use temporary files when
+[response staging](protocol-version-decision.md#response-serialization)
+exceeds 256 KiB. Aspire points `TMPDIR`, `TMP` and `TEMP` at `artifacts/tmp`
 by default. `Parameters__TemporaryDirectory` overrides it. Other hosts can set
 the operating system's temporary directory before starting the process. Use a
 private disk-backed directory. A `tmpfs` temporary directory consumes RAM.
@@ -276,7 +280,8 @@ as you read it. ETags and Office wire hashes retain their own semantics.
 `ChunkMapStream` checks the map against the package descriptor on open.
 Seeking reads no payloads. Reading fetches and verifies each intersecting
 physical element and checks the corresponding file slice before returning it.
-The default per-stream cache retains up to 4 MiB or one larger element.
+Independent views of one download share verified slices and a cache that
+retains up to 4 MiB or one larger element by default. Each view has its own cursor.
 A small read can require a large object when a client groups many parts
 together. Corruption in an untouched element surfaces when the element is
 read or during offline validation. An error after HTTP output starts can
@@ -320,9 +325,13 @@ size and CRC checks. Both reused and freshly verified expanded sizes count
 toward `MaxDocumentBytes`. These checks do not certify every Office XML part
 or establish desktop compatibility.
 
-The browser editors and the Excel and PowerPoint operations endpoints read
-XML from this stream. Word and PowerPoint can
-project image URLs and dimensions from the verified index. An authorized
+The browser editors, in-process MCP handles and the Excel and PowerPoint
+operations endpoints prefetch the ZIP directory and relevant XML
+asynchronously within the cache budget. One batch can cover parts at
+different offsets without reading the media between them. Synchronous
+readers can still fetch parts outside that budget.
+Word and PowerPoint can project image URLs and dimensions from the verified
+index. An authorized
 `/images/{digest}` request fetches the selected image on demand. A matching
 `If-None-Match` can return 304 from the authorized projection. Rewrites
 combine replacement records and a rebuilt directory with existing file
@@ -330,8 +339,11 @@ ranges. A save can reference a self-contained leaf group directly. If a
 retained group has other bindings or a separate BLOB, the save inherits
 the selected parent revision to preserve its effective object definitions.
 Repeated saves that retain such a group extend the revision chain. Cuts
-through a leaf require reading and reframing the surviving bytes. Whole-file imports
-isolate binary records and large ZIP entries to improve reuse. Excel SDK edits
+through a leaf require reading and reframing the surviving bytes. A delta
+can combine adjacent small XML edits and cut XML ranges in one new leaf
+of up to 64 KiB. It keeps whole parent leaves, binary records and the ZIP
+directory separate. Whole-file imports isolate binary records and large
+ZIP entries to improve reuse. Excel SDK edits
 collect changed and deleted parts in a writable overlay. Standalone byte
 inputs and interleaved OPC pieces can require a contiguous package.
 
@@ -405,8 +417,9 @@ disabled. A storage failure never switches the host to volatile storage.
 
 Physical writes accept non-seekable streams, enforce the object limit and publish
 complete immutable objects under their SHA-256 keys. The filesystem store hashes
-the input while writing a private temporary file in the content directory. It
-flushes the file to disk before renaming it. With PostgreSQL, the store commits
+stream input while writing a private temporary file in the content directory.
+For a prepared save it reuses the digest of each private, immutable buffer.
+It flushes the file to disk before renaming it. With PostgreSQL, the store commits
 the object reservation before publishing the file. Linux synchronizes directories
 and newly created parent entries. Windows uses `MOVEFILE_WRITE_THROUGH` for the
 rename. If the key already exists, the store verifies the existing file before
@@ -632,6 +645,6 @@ Creation maps quota failures to HTTP 507; file saves use Win32 `ERROR_DISK_FULL`
 112. Oversized HTTP bodies return 413, and a proxy can reject a request earlier.
 Defaults are admission bounds rather than qualified Office file-size claims.
 Opt-in [revision retention](revision-history.md#retention-and-upgrades) removes
-application revision rows only. Protocol graphs, validation indexes, receipts
-and physical content references remain stored and count toward their limits. See
+expired application revisions and unused ZIP validation indexes. Protocol graphs,
+receipts and physical content references remain stored and count toward their limits. See
 [protocol retention](protocol-version-decision.md#synchronization-knowledge).

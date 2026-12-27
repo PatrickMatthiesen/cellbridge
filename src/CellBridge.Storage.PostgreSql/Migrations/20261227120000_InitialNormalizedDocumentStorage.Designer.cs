@@ -28,7 +28,8 @@ partial class InitialNormalizedDocumentStorage
         modelBuilder.Entity("CellBridge.Storage.Shared.ChunkRow", b =>
             {
                 b.Property<string>("ObjectKey")
-                    .HasColumnType("text")
+                    .HasMaxLength(64)
+                    .HasColumnType("character varying(64)")
                     .HasColumnName("object_key");
 
                 b.Property<int>("Ordinal")
@@ -43,13 +44,19 @@ partial class InitialNormalizedDocumentStorage
                 b.HasKey("ObjectKey", "Ordinal")
                     .HasName("cellbridge_chunks_pkey");
 
-                b.ToTable("cellbridge_chunks");
+                b.ToTable("cellbridge_chunks", t =>
+                    {
+                        t.HasCheckConstraint("cellbridge_chunks_length_check", "octet_length(bytes) BETWEEN 1 AND 65536");
+
+                        t.HasCheckConstraint("cellbridge_chunks_ordinal_check", "ordinal >= 0");
+                    });
             });
 
         modelBuilder.Entity("CellBridge.Storage.Shared.ObjectRow", b =>
             {
                 b.Property<string>("ObjectKey")
-                    .HasColumnType("text")
+                    .HasMaxLength(64)
+                    .HasColumnType("character varying(64)")
                     .HasColumnName("object_key");
 
                 b.Property<long>("Length")
@@ -58,7 +65,8 @@ partial class InitialNormalizedDocumentStorage
 
                 b.Property<string>("Sha256")
                     .IsRequired()
-                    .HasColumnType("text")
+                    .HasMaxLength(64)
+                    .HasColumnType("character varying(64)")
                     .HasColumnName("sha256");
 
                 b.HasKey("ObjectKey")
@@ -67,6 +75,10 @@ partial class InitialNormalizedDocumentStorage
                 b.ToTable("cellbridge_objects", t =>
                     {
                         t.HasCheckConstraint("cellbridge_objects_length_check", "length >= 0");
+
+                        t.HasCheckConstraint("cellbridge_objects_object_key_check", "object_key COLLATE \"C\" ~ '^[0-9a-f]{64}$'");
+
+                        t.HasCheckConstraint("cellbridge_objects_sha256_check", "sha256 COLLATE \"C\" ~ '^[0-9a-f]{64}$'");
                     });
             });
 
@@ -670,6 +682,10 @@ partial class InitialNormalizedDocumentStorage
                 b.HasKey("ResourceId", "ObjectKey")
                     .HasName("PK_repository_references");
 
+                b.HasIndex("IsPending")
+                    .HasDatabaseName("IX_repository_references_pending")
+                    .HasFilter("\"IsPending\" = true");
+
                 b.ToTable("cellbridge_repository_references");
             });
 
@@ -731,14 +747,23 @@ partial class InitialNormalizedDocumentStorage
 
         modelBuilder.Entity("CellBridge.Storage.Shared.SchemaVersionRow", b =>
             {
+                b.Property<bool>("Singleton")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("boolean")
+                    .HasDefaultValue(true)
+                    .HasColumnName("singleton");
+
                 b.Property<int>("Version")
                     .HasColumnType("integer")
                     .HasColumnName("version");
 
-                b.HasKey("Version")
+                b.HasKey("Singleton")
                     .HasName("cellbridge_schema_pkey");
 
-                b.ToTable("cellbridge_schema");
+                b.ToTable("cellbridge_schema", t =>
+                    {
+                        t.HasCheckConstraint("cellbridge_schema_singleton_check", "singleton");
+                    });
             });
 
         modelBuilder.Entity("CellBridge.Storage.Shared.ChunkRow", b =>

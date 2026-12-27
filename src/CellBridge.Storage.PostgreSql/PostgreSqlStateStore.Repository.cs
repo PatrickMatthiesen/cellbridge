@@ -3,10 +3,13 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.Storage.PostgreSql;
 
-public sealed partial class PostgreSqlStateStore : IDocumentRepository, IIndexedSaveSource, IIndexedGroupBatchSource, IAtomicDocumentPublisher
+public sealed partial class PostgreSqlStateStore : IDocumentRepository, IIndexedSaveSource, IIndexedGroupBatchSource, IPreparedDocumentPublisher
 {
     bool IAtomicDocumentPublisher.SupportsAtomicContent(IContentStore content) =>
         content is PostgreSqlContentStore sql && sql.DatabaseIdentity.Length != 0 && sql.DatabaseIdentity == databaseIdentity;
+    ValueTask<PublicationResult> IPreparedDocumentPublisher.PublishPreparedAsync(PreparedDocumentPublication publication,
+        IContentStore content, PreparedContent[] batch, CancellationToken ct) =>
+        ((IAtomicDocumentPublisher)this).PublishWithContentAsync(publication, content, new PreparedContentBatch(batch), ct);
     ValueTask<PublicationResult> IAtomicDocumentPublisher.PublishWithContentAsync(PreparedDocumentPublication publication, IContentStore content,
         IReadOnlyList<ReadOnlyMemory<byte>> contents, CancellationToken ct) => ((IAtomicDocumentPublisher)this).SupportsAtomicContent(content)
             ? repository.PublishWithContentAsync(publication, contents, ((PostgreSqlContentStore)content).content, content, ct)

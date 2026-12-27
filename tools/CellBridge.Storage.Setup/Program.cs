@@ -87,7 +87,10 @@ async Task RunAsync()
         }
         if (limits.RetainLatestRevisions.HasValue)
         {
-            await using var grant = new SqlCommand($"GRANT DELETE ON cellbridge_documents.repository_revisions TO {identifier}", connection);
+            await using var grant = new SqlCommand($"""
+                GRANT DELETE ON cellbridge_documents.repository_revisions TO {identifier};
+                GRANT DELETE ON cellbridge_documents.repository_package_indexes TO {identifier};
+                """, connection);
             await grant.ExecuteNonQueryAsync();
         }
         await using var visibilityGrant = new SqlCommand($"GRANT SELECT,INSERT ON cellbridge_documents.repository_visibility TO {identifier}; GRANT UPDATE (EndSequence) ON cellbridge_documents.repository_visibility TO {identifier}", connection);

@@ -15,7 +15,7 @@ public sealed partial class ExcelWorkbookSession
             return Volatile.Read(ref _view);
         try
         {
-            var snapshot = _document.BorrowSnapshot();
+            var snapshot = _document.BorrowOfficeRevision();
             if (_view.Revision != snapshot.Revision)
                 Remember(snapshot);
             return _view;
@@ -23,9 +23,9 @@ public sealed partial class ExcelWorkbookSession
         finally { _gate.Release(); }
     }
 
-    private void Publish(WorkbookRevision snapshot)
+    private void Publish(OfficePackageRevision snapshot)
     {
-        var available = _limits.MaxSessionBytes - _retainedBytes - (_unresolved?.Package.LongLength ?? 0);
+        var available = _limits.MaxSessionBytes - _retainedBytes - (_unresolved?.Package.Length ?? 0);
         if (_view is null || _view.Revision != snapshot.Revision || _view.Available != available)
             Volatile.Write(ref _view, new ReadView(snapshot, _limits, available));
     }
@@ -39,14 +39,14 @@ public sealed partial class ExcelWorkbookSession
 
     // Cache detached projections, never live archives or caller-provided collections.
     // Standard commands and legacy reads differ in how they resolve worksheet parts.
-    private sealed class ReadView(WorkbookRevision source, ExcelWorkbookLimits limits, long available)
+    private sealed class ReadView(OfficePackageRevision source, ExcelWorkbookLimits limits, long available)
     {
         private ExcelWorkbookSummary? _summary;
         private (uint Sheet, string Range, int Limit, ExcelCell[] Cells)? _range;
         private bool _validated;
         private (ExcelDocumentCommand Command, string Version, bool CanEdit, int Limit, ExcelDocumentResult Result)? _command;
 
-        internal WorkbookRevision Source => source;
+        internal OfficePackageRevision Source => source;
         internal string Revision => source.Revision;
         internal long Available => available;
         private RawOfficeZip.Snapshot Package => source.Package;
@@ -113,10 +113,10 @@ public sealed partial class ExcelWorkbookSession
             }
         }
 
-        internal (ExcelDocumentResult Result, byte[]? Updated) Execute(ExcelDocumentCommand command,
+        internal (ExcelDocumentResult Result, OfficePackageUpdate? Updated) Execute(ExcelDocumentCommand command,
             string version, bool canEdit, int maxReadCells, CancellationToken cancellationToken)
         {
-            var settings = limits with { MaxSessionBytes = available + Package.Bytes.LongLength };
+            var settings = limits with { MaxSessionBytes = available + Package.Length };
             if (command.IsWrite)
                 return ExcelDocumentPackage.Execute(Package, command, version, canEdit, settings, maxReadCells, cancellationToken);
 

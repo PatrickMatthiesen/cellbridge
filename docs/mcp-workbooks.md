@@ -363,8 +363,13 @@ Supply a unique `operationId` per handle for `insert_word_paragraph`,
 these operations, send the same ID, base revision and arguments. The handle
 retains the confirmed result and returns it without repeating the edit.
 
-The Word and PowerPoint clients update affected Open XML parts in single-disk
-ZIP32 packages. They copy untouched ZIP entries without recompressing them.
+In-process Excel, Word and PowerPoint handles open a revision through its
+file chunk map. Edits combine changed Open XML parts with ranges from the
+original ZIP. The client submits a graph delta and checks the accepted
+revision against the proposed package digest. An unchanged image can stay
+in storage when the edit reuses its complete chunks. An edit that cuts
+through a chunk reads that chunk. A package without a validation index
+requires full ZIP validation when first opened.
 
 ## Session routing and lifetime
 

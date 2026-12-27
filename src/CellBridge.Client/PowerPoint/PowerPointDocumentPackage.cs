@@ -21,9 +21,9 @@ internal static class PowerPointDocumentPackage
             cancellationToken);
     }
 
-    internal static (PowerPointDocumentResult Result, byte[]? UpdatedPackage) ExecuteSnapshot(PowerPointPresentation input,
+    internal static (PowerPointDocumentResult Result, OfficePackageUpdate? UpdatedPackage) ExecuteSnapshot(PowerPointPresentation input,
         PowerPointDocumentCommand command, string version, bool canEdit, CancellationToken cancellationToken) =>
-        ExecuteCore(() => new PowerPointPackage(input.Snapshot), static package => package.Save(),
+        ExecuteCore(() => new PowerPointPackage(input.Snapshot), static package => package.SaveForSession(),
             command, version, canEdit, cancellationToken, input);
 
     internal static bool IsRead(PowerPointDocumentOperation operation) =>

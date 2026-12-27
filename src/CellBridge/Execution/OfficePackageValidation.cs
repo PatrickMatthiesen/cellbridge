@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Immutable;
 using System.IO.Compression;
+using System.IO.Hashing;
 using System.Security.Cryptography;
 using System.Text;
 using System.Xml;
@@ -28,8 +29,6 @@ internal static class OfficePackageValidation
     private const string WordMainPart = "word/document.xml";
     private const string WorkbookMainPart = "xl/workbook.xml";
     private const string PresentationMainPart = "ppt/presentation.xml";
-
-    private static readonly uint[] Crc32Table = BuildCrc32Table();
 
     internal static async ValueTask ValidateDocumentAsync(Stream content, string documentUrl,
         long maxExpandedBytes, CancellationToken cancellationToken)
@@ -176,6 +175,7 @@ internal static class OfficePackageValidation
         long totalExpanded = 0;
         var validated = new List<ValidatedZipEntry>(byLocal.Length);
         var localHeaderFixed = new byte[30];
+        var crc = new Crc32();
         var copyBuffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
         try
         {
@@ -251,7 +251,7 @@ internal static class OfficePackageValidation
                 int localRecordLength = checked((int)(localHeaderLength + entry.CompressedSize + descriptorLength));
 
                 var (uncompressedBytes, sha256, imageInfo) = await InflateAndVerifyEntryAsync(
-                    content, payloadOffset, entry, maxExpandedBytes, totalExpanded, copyBuffer, cancellationToken);
+                    content, payloadOffset, entry, maxExpandedBytes, totalExpanded, copyBuffer, crc, cancellationToken);
                 totalExpanded = checked(totalExpanded + uncompressedBytes);
 
                 validated.Add(new ValidatedZipEntry(
@@ -519,7 +519,7 @@ internal static class OfficePackageValidation
 
     private static async ValueTask<(long UncompressedBytes, string Sha256, ValidatedImageInfo? Image)> InflateAndVerifyEntryAsync(
         Stream content, long payloadOffset, CdEntry entry, long maxExpandedBytes, long alreadyExpanded,
-        byte[] buffer, CancellationToken ct)
+        byte[] buffer, Crc32 crc, CancellationToken ct)
     {
         using var subStream = new BoundedSubStream(content, payloadOffset, entry.CompressedSize, requireDeflateEnd: entry.CompressionMethod == 8);
         using Stream reader = entry.CompressionMethod == 8
@@ -528,7 +528,7 @@ internal static class OfficePackageValidation
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
         byte[]? picture = null;
-        uint crc = 0xFFFFFFFFu;
+        crc.Reset();
         long inflated = 0;
         try
         {
@@ -542,7 +542,7 @@ internal static class OfficePackageValidation
                     throw new InvalidDataException("ZIP entry expanded past its declared uncompressed size.");
 
                 var span = buffer.AsSpan(0, read);
-                crc = UpdateCrc32(crc, span);
+                crc.Append(span);
                 sha.AppendData(span);
                 // Inspect by signature. OPC picture parts need not have an image extension.
                 if (inflated == 0 && span[0] is 0x89 or 0xFF && entry.UncompressedSize <= OfficeImageMetadata.MaxBytes)
@@ -562,7 +562,7 @@ internal static class OfficePackageValidation
             }
             if (inflated != entry.UncompressedSize)
                 throw new InvalidDataException("ZIP entry expanded size disagrees with its header.");
-            if (~crc != entry.Crc32)
+            if (crc.GetCurrentHashAsUInt32() != entry.Crc32)
                 throw new InvalidDataException("ZIP entry CRC-32 checksum is invalid.");
 
             var imageInfo = picture is null ? null : OfficeImageMetadata.Inspect(picture.AsSpan(0, (int)inflated));
@@ -647,27 +647,6 @@ internal static class OfficePackageValidation
                 throw new InvalidDataException("Unexpected end of ZIP archive.");
             total += read;
         }
-    }
-
-    private static uint[] BuildCrc32Table()
-    {
-        var table = new uint[256];
-        for (uint i = 0; i < 256; i++)
-        {
-            uint c = i;
-            for (int bit = 0; bit < 8; bit++)
-                c = (c & 1) != 0 ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
-        }
-        return table;
-    }
-
-    private static uint UpdateCrc32(uint crc, ReadOnlySpan<byte> data)
-    {
-        var table = Crc32Table;
-        foreach (byte b in data)
-            crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8);
-        return crc;
     }
 
     internal sealed class BoundedSubStream(Stream source, long start, long length, bool requireDeflateEnd = false) : Stream

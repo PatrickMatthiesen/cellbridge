@@ -9,20 +9,55 @@ public sealed class NegotiatedHashExecutionTests
     private static readonly ProtocolHashingOptions Configuration = new(new byte[32]);
 
     [Theory]
-    [InlineData(true)] [InlineData(false)]
-    public void SaveSharedGroupsStayFullRegardlessOfOperationOrder(bool saveFirst)
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancellationAtCommitKeepsTheAcknowledgementAfterAQuery(bool stageQuery)
+    {
+        using var cancellation = new CancellationTokenSource();
+        await using var spool = stageQuery ? new QueryResponseSpool() : null;
+        var response = new FsshttpbResponse();
+        var assembler = new QueryChangesResponseAssembler(response, 10000, new(HashesInsteadOfData: true),
+            Configuration, spool);
+        var raw = RawGroup(1024);
+        var expected = raw.Data!;
+        var save = Result(new(raw.DataElementType, raw.DataElementExtendedGuid, raw.SerialNumber) { Data = expected },
+            RequestTypes.PutChanges, 2);
+        assembler.Append(Result(raw, RequestTypes.QueryChanges, 1), cancellationToken: cancellation.Token);
+        cancellation.Cancel();
+        Assert.True(assembler.CanAppend(save.DataElementPackage));
+        assembler.AppendSave(save);
+
+        Assert.Equal([RequestTypes.QueryChanges, RequestTypes.PutChanges], response.SubResponses.Select(s => s.RequestType));
+        var element = Assert.Single(response.DataElementPackage!.DataElements);
+        Assert.Equal(expected, (spool?.Materialize(element) ?? element).Data);
+    }
+
+    [Theory]
+    [InlineData(true, false)] [InlineData(false, false)]
+    [InlineData(true, true)] [InlineData(false, true)]
+    public async Task SaveSharedGroupsStayFullRegardlessOfOperationOrder(bool saveFirst, bool stageQuery)
     {
         var raw = RawGroup(1024);
         var response = new FsshttpbResponse();
-        var assembler = new QueryChangesResponseAssembler(response, 10000, new(HashesInsteadOfData: true), Configuration);
-        var query = Result(raw, RequestTypes.QueryChanges, 1);
-        var save = Result(raw, RequestTypes.PutChanges, 2);
+        await using var spool = stageQuery ? new QueryResponseSpool() : null;
+        var assembler = new QueryChangesResponseAssembler(response, 10000, new(HashesInsteadOfData: true), Configuration, spool);
+        var query = Result(Clone(raw), RequestTypes.QueryChanges, 1);
+        var save = Result(Clone(raw), RequestTypes.PutChanges, 2);
         if (saveFirst) { Assert.True(assembler.CanAppend(save.DataElementPackage)); assembler.AppendSave(save); assembler.Append(query); }
-        else { assembler.Append(query); Assert.True(IsHash(Assert.Single(response.DataElementPackage!.DataElements)));
+        else { assembler.Append(query); Assert.True(IsHash(Output()));
             Assert.True(assembler.CanAppend(save.DataElementPackage)); assembler.AppendSave(save); }
-        Assert.Equal(raw.Data, Assert.Single(response.DataElementPackage!.DataElements).Data);
+        Assert.Equal(raw.Data, Output().Data);
         Assert.Equal(2, response.SubResponses.Count);
         Assert.False(IsHash(raw));
+
+        DataElement Output()
+        {
+            var element = Assert.Single(response.DataElementPackage!.DataElements);
+            return spool?.Materialize(element) ?? element;
+        }
+
+        static DataElement Clone(DataElement element) =>
+            new(element.DataElementType, element.DataElementExtendedGuid, element.SerialNumber) { Data = element.Data };
     }
 
     [Theory]

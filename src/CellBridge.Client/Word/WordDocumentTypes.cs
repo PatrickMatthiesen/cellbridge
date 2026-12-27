@@ -25,5 +25,3 @@ public sealed record WordAppendParagraph(string Text) : WordEdit;
 public sealed record WordAddComment(WordParagraphReference Target, string Text, string Author, string? Initials = null) : WordEdit;
 
 public sealed record WordEditConflict(int EditIndex, WordParagraphReference? Target, string Message);
-
-internal sealed record WordMergeResult(byte[]? Package, IReadOnlyList<WordEditConflict> Conflicts);

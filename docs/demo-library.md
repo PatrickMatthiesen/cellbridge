@@ -104,6 +104,13 @@ Open desktop Excel can show **Refresh Recommended** after a peer save. Reopen
 to load the committed workbook before making more edits. If Excel already has
 unsaved edits, keep its unmerged copy before closing the merge conflict pane.
 
+Excel can report `Workbook.Saved = true` before all the requests for an edit
+finish. A peer can publish a replacement between two of those requests. If
+the second request returns `CoherencyFailure`, Excel can show **Merge Conflict**
+after `Save` returns. Check the edited cells in a fresh server download. A new
+ETag alone can reflect the peer's edit. Reopen the current workbook and reapply
+any missing changes from the unmerged copy.
+
 Two captured native Excel `PutChanges` requests had two revision roots in
 the file partition. Root `2:84defab9-aaa3-4a0d-a3a8-520c77ac7073` carried the
 saved workbook. Root `1:6385c870-7f8d-428c-9445-de467fcdaebf` carried a

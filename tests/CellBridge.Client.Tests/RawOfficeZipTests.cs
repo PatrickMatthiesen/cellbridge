@@ -1,8 +1,10 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Xml.Linq;
+using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.Client.Tests;
 
@@ -12,6 +14,188 @@ public sealed class RawOfficeZipTests
     private const string EmbeddedWorkbook = "ppt/embeddings/workbook.xlsx";
     private static ReadOnlySpan<byte> Prefix => "package prefix"u8;
     private static readonly OfficePackageLimits Limits = new();
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task WarmedDirectoryAndPartsOpenAcrossViewsWithoutReadingMedia(bool comment, bool mediaBetweenParts,
+        bool splitDirectory)
+    {
+        var (source, store, kept, changed, media, tail) = await IndexedArchiveAsync(comment,
+            mediaBetweenParts: mediaBetweenParts, splitDirectory: splitDirectory);
+        using (source)
+        {
+            await OfficePackagePrefetch.WarmAsync(source, CancellationToken.None);
+            Assert.Equal(0, source.Position);
+            Assert.Equal(splitDirectory ? [tail, source.ChunkMap.Slices[^2].ElementHandle, changed, kept]
+                : new[] { tail, changed, kept }, store.Reads);
+            Assert.Equal(splitDirectory ? new[] { 1, 3 } : [3], store.BatchSizes);
+            store.AllowReads = false;
+            using var raw = new RawOfficeZip(ReadEditorInput(source), Limits, Budget());
+            Assert.Equal("kept", raw.ReadXml("keep.xml", Budget()).Root!.Name.LocalName);
+            using var edit = raw.RewriteForEditor(new Dictionary<string, XDocument> { ["change.xml"] = new(new XElement("larger-replacement")) },
+                new HashSet<string>(), Limits, Budget());
+            Assert.IsType<CompositePackageStream>(edit);
+            await OfficePackagePrefetch.WarmAsync(edit, CancellationToken.None);
+            source.Dispose();
+            using var reopened = new RawOfficeZip(ReadEditorInput(edit), Limits, Budget());
+            Assert.Equal("larger-replacement", reopened.ReadXml("change.xml", Budget()).Root!.Name.LocalName);
+            Assert.Equal("kept", reopened.ReadXml("keep.xml", Budget()).Root!.Name.LocalName);
+            Assert.DoesNotContain(media, store.Reads);
+        }
+    }
+
+    [Fact]
+    public async Task WarmEditEdgesBatchesPartialSlicesWhileKeepingReusableMediaCold()
+    {
+        var (source, store, kept, changed, media, _) = await IndexedArchiveAsync(comment: false, mediaBetweenParts: true);
+        using (source)
+        {
+            var slices = source.ChunkMap.Slices;
+            using var edit = new CompositePackageStream(source, [
+                ZipSegment.FromParent(slices[0].StartOffset + 1, slices[0].Length - 1),
+                ZipSegment.FromParent(slices[1].StartOffset, slices[1].Length),
+                ZipSegment.FromParent(slices[2].StartOffset, slices[2].Length - 1),
+            ], slices[0].Length + slices[1].Length + slices[2].Length - 2, null);
+
+            await OfficePackagePrefetch.WarmEditEdgesAsync(edit, CancellationToken.None);
+
+            Assert.Equal(new[] { changed, kept }, store.Reads);
+            Assert.Equal(2, Assert.Single(store.BatchSizes));
+            Assert.DoesNotContain(media, store.Reads);
+            Assert.Equal(0, edit.Position);
+        }
+    }
+
+    [Fact]
+    public async Task WarmUpCanCancelAndHonorsThePhysicalCacheBudget()
+    {
+        var (source, store, kept, changed, media, tail) = await IndexedArchiveAsync(comment: false, largePart: true);
+        using (source)
+        {
+            using var cancellation = new CancellationTokenSource();
+            store.BeforeRead = ct =>
+            {
+                cancellation.Cancel();
+                return Task.FromCanceled(ct);
+            };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                OfficePackagePrefetch.WarmAsync(source, cancellation.Token).AsTask());
+            Assert.Equal(0, source.Position);
+            Assert.Equal(tail, Assert.Single(store.Reads));
+            store.Reads.Clear();
+            store.BeforeRead = null;
+            await OfficePackagePrefetch.WarmAsync(source, CancellationToken.None);
+            Assert.Equal(new[] { tail, kept }, store.Reads);
+            Assert.DoesNotContain(changed, store.Reads);
+            Assert.DoesNotContain(media, store.Reads);
+        }
+    }
+
+    private static async Task<(ChunkMapStream Stream, AsyncZipStore Store, ContentHandle Kept, ContentHandle Changed,
+        ContentHandle Media, ContentHandle Tail)> IndexedArchiveAsync(bool comment, bool largePart = false,
+        bool mediaBetweenParts = false, bool splitDirectory = false)
+    {
+        using var buffer = new MemoryStream();
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var change = largePart ? "<original>" + new string('a', 4 * 1024 * 1024) + "</original>" : "<original/>";
+            var parts = new[] { ("change.xml", change), ("keep.xml", "<kept/>"), ("media.bin", new string('a', 2000)) };
+            if (mediaBetweenParts) (parts[1], parts[2]) = (parts[2], parts[1]);
+            foreach (var (name, value) in parts)
+            {
+                using var output = zip.CreateEntry(name, CompressionLevel.NoCompression).Open();
+                output.Write(Encoding.UTF8.GetBytes(value));
+            }
+            zip.Comment = ArchiveComment;
+        }
+
+        var bytes = buffer.ToArray();
+        var records = ReadCentralDirectory(bytes);
+        if (!comment)
+        {
+            Array.Resize(ref bytes, bytes.Length - ArchiveComment.Length);
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(bytes.Length - 2), 0);
+        }
+        var store = new AsyncZipStore();
+        var directory = records[0].Offset;
+        var starts = records.Select(record => record.LocalOffset).Append(directory);
+        if (splitDirectory) starts = starts.Append(records[1].Offset);
+        var boundaries = starts.Append(bytes.Length).ToArray();
+        var slices = new List<FileChunkSlice>();
+        for (int i = 0; i < boundaries.Length - 1; i++)
+        {
+            byte[] element = bytes[boundaries[i]..boundaries[i + 1]];
+            string key = Convert.ToHexStringLower(SHA256.HashData(element));
+            var handle = new ContentHandle(key, element.Length, key);
+            store.Objects.Add(key, element);
+            var elementId = new ExtendedId((uint)i + 1, Guid.Empty);
+            slices.Add(new(boundaries[i], element.Length, handle, 0, key, elementId, elementId, elementId, elementId));
+        }
+        var map = new FileChunkMap(bytes.Length, [.. slices]);
+        var entries = records.Select((record, i) =>
+        {
+            int header = 30 + ReadUInt16(bytes, record.LocalOffset + 26) + ReadUInt16(bytes, record.LocalOffset + 28);
+            var size = ReadInt32(bytes, record.Offset + 24);
+            var hash = Convert.ToHexStringLower(SHA256.HashData(bytes.AsSpan(record.LocalOffset + header, size)));
+            return new ValidatedZipEntry(record.Name, 0, 0, 0, size, size, hash, record.LocalOffset, header,
+                slices[i].Length, map.GetCoveringSlices(record.LocalOffset, slices[i].Length));
+        }).ToArray();
+        var zipIndex = new ValidatedZipIndex(ValidatedZipIndex.CurrentFormatVersion, map.PackageDigest, bytes.Length,
+            entries.Sum(entry => entry.UncompressedBytes), [.. entries]);
+        var id = Guid.NewGuid();
+        var rootId = new ExtendedId(1, id);
+        var root = new DocumentPackageRoot(new IndexedGraphScope(id, 1, 0), rootId, new(rootId, rootId), rootId, rootId);
+        var package = new DocumentPackage(id, 1, 1, DocumentPackage.CurrentReconstructionVersion, root, bytes.Length, map.PackageDigest)
+        {
+            ZipIndexSha256 = zipIndex.ComputeDigest(),
+        };
+        var reader = new GraphDocumentPackageReader((_, _) => ValueTask.FromResult(map), store, bytes.Length, bytes.Length,
+            (_, _) => ValueTask.FromResult<ValidatedZipIndex?>(zipIndex));
+        var stream = Assert.IsType<ChunkMapStream>(await reader.OpenReadAsync(package));
+        return (stream, store, slices[mediaBetweenParts ? 2 : 1].ElementHandle, slices[0].ElementHandle,
+            slices[mediaBetweenParts ? 1 : 2].ElementHandle, slices[^1].ElementHandle);
+    }
+
+    private sealed class AsyncZipStore : IContentStore, IContentBatchReader
+    {
+        internal Dictionary<string, byte[]> Objects { get; } = new(StringComparer.Ordinal);
+        internal List<ContentHandle> Reads { get; } = [];
+        internal List<int> BatchSizes { get; } = [];
+        internal bool AllowReads { get; set; } = true;
+        internal Func<CancellationToken, Task>? BeforeRead { get; set; }
+        public bool Durable => false;
+        public bool Shared => false;
+
+        public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public async ValueTask<IReadOnlyDictionary<string, byte[]>> ReadManyAsync(
+            IReadOnlyCollection<ContentHandle> handles, CancellationToken ct = default)
+        {
+            BatchSizes.Add(handles.Count);
+            var result = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            foreach (var handle in handles)
+            {
+                await using var stream = await OpenReadAsync(handle, ct);
+                var bytes = new byte[handle.Length];
+                await stream.ReadExactlyAsync(bytes, ct);
+                result.Add(handle.Key, bytes);
+            }
+            return result;
+        }
+
+        public async ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken ct = default)
+        {
+            Assert.True(AllowReads, "The synchronous ZIP reader missed a warmed chunk.");
+            Reads.Add(handle);
+            if (BeforeRead is { } before) await before(ct);
+            await Task.Yield();
+            return new MemoryStream(Objects[handle.Key], writable: false);
+        }
+    }
 
     [Fact]
     public void ReusingASnapshotStillChecksLimitsAndNeverCachesFailedValidation()

@@ -94,7 +94,10 @@ public static class IndexedPartitionSavePreparer
     }
 
     private sealed record ProtocolSnapshot(IndexedGraphScope Scope, IReadOnlyDictionary<ExtendedId, DataElement> Elements,
-        (SaveOperationIdentity Operation, string Digest) Identity, IReadOnlyList<StorageIndexMapping>? Updates);
+        (SaveOperationIdentity Operation, string Digest) Identity, IReadOnlyList<StorageIndexMapping>? Updates)
+    {
+        internal Dictionary<ExtendedId, PreparedContent> Payloads { get; } = new(Elements.Count);
+    }
 
     public static ValueTask<IndexedPreparedSave> PrepareAsync(SavePreparationRead preparation,
         FsshttpbCellSubRequest operation, DataElementPackage package, DocumentActorAdmission admission,
@@ -199,14 +202,21 @@ public static class IndexedPartitionSavePreparer
                 if (serial.Guid == before.Identity.SerialGuid) knowledge = Math.Max(knowledge, serial.Value);
             // Serials depend on the current graph. Keep their wrappers local to this attempt.
             var admitted = new Dictionary<ExtendedId, DataElement>(incoming.Count);
+            // The serial can change on reprepare. The owned payload and its hash cannot.
+            var prepared = snapshot?.Payloads ?? new Dictionary<ExtendedId, PreparedContent>(incoming.Count);
             foreach (var (id, element) in incoming)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 StorageLimits.Check("graph object bytes", element.Data!.LongLength, limits.MaxObjectBytes);
+                existing.TryGetValue(id, out var old);
+                if ((old is not null || element.DataElementType != DataElementType.StorageIndexDataElementData) &&
+                    !prepared.ContainsKey(id))
+                    prepared.Add(id, new(element.Data));
                 SerialNumber serial;
-                if (existing.TryGetValue(id, out var old))
+                if (old is not null)
                 {
                     if (old.Type != (uint)element.DataElementType || old.Payload.Length != element.Data.LongLength ||
-                        old.Payload.Sha256 != Convert.ToHexStringLower(SHA256.HashData(element.Data)))
+                        old.Payload.Sha256 != prepared[id].Handle.Sha256)
                         return Reject(operation.RequestId, CellErrorCode.InvalidObject, "An immutable element identity was reused for different content.");
                     serial = new(old.Serial.Guid, old.Serial.Value);
                 }
@@ -362,16 +372,14 @@ public static class IndexedPartitionSavePreparer
 
                 // Resolve element handles without reading untouched payloads from IContentStore.
                 var elementHandles = new Dictionary<ExtendedId, ContentHandle>(fileGroupIds.Length + fileBlobIds.Count);
-                var inMemoryElements = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.Ordinal);
+                var inMemoryElements = new Dictionary<string, PreparedContent>(StringComparer.Ordinal);
                 var storedIdsNeeded = new List<ExtendedId>();
                 foreach (var elementId in fileGroupIds.Concat(fileBlobIds))
                 {
-                    if (incoming.TryGetValue(elementId, out var inc))
+                    if (prepared.TryGetValue(elementId, out var payload))
                     {
-                        var sha = Convert.ToHexStringLower(SHA256.HashData(inc.Data!));
-                        var handle = new ContentHandle(sha, inc.Data!.LongLength, sha);
-                        elementHandles[elementId] = handle;
-                        inMemoryElements[handle.Key] = inc.Data!;
+                        elementHandles[elementId] = payload.Handle;
+                        inMemoryElements[payload.Handle.Key] = payload;
                     }
                     else
                     {
@@ -413,9 +421,10 @@ public static class IndexedPartitionSavePreparer
                     using var flatHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                     foreach (var slice in chunkMap.Slices)
                     {
-                        if (!inMemoryElements.TryGetValue(slice.ElementHandle.Key, out var elBytes))
-                            elBytes = await content.ReadVerifiedAsync(slice.ElementHandle, limits.MaxObjectBytes, cancellationToken);
-                        flatHash.AppendData(elBytes.Span.Slice(slice.OffsetInElement, slice.Length));
+                        var bytes = inMemoryElements.TryGetValue(slice.ElementHandle.Key, out var payload)
+                            ? payload.Bytes
+                            : await content.ReadVerifiedAsync(slice.ElementHandle, limits.MaxObjectBytes, cancellationToken);
+                        flatHash.AppendData(bytes, slice.OffsetInElement, slice.Length);
                     }
                     if (Convert.ToHexStringLower(flatHash.GetHashAndReset()) != validatedFile.Value.Sha256)
                         throw new StorageCorruptionException("The resolved graph disagrees with the validated whole-file upload.");
@@ -496,22 +505,20 @@ public static class IndexedPartitionSavePreparer
             }
             // These arrays are owned by this request. Validate the candidate before staging,
             // then let the content writer bound each physical transaction independently of publication.
-            var payloads = addedIds.Select(id => (ReadOnlyMemory<byte>)incoming[id].Data!).ToList();
             var storesResponse = identity.Operation.Family == SaveOperationFamily.Protocol;
-            if (storesResponse) payloads.Add(responseBytes);
-            IReadOnlyList<ContentHandle> newHandles;
+            var payloads = new PreparedContent[addedIds.Length + (storesResponse ? 1 : 0)];
+            for (int i = 0; i < addedIds.Length; i++) payloads[i] = prepared[addedIds[i]];
+            if (storesResponse) payloads[^1] = new(responseBytes);
             using (CellBridgeMetrics.Measure(CellBridgePhase.ContentStaging))
-                newHandles = await content.WriteManyAsync(payloads, cancellationToken);
+                await content.WritePreparedAsync(payloads, cancellationToken);
             // Protocol acknowledgements share staging with canonical elements. Trusted whole-file
             // and restore operations retain their typed receipt without a binary response object.
-            ContentHandle? responseHandle = storesResponse ? newHandles[^1] : null;
-            var handlesById = addedIds.Select((id, ordinal) => (Id: id, Handle: newHandles[ordinal]))
-                .ToDictionary(pair => pair.Id, pair => pair.Handle);
+            ContentHandle? responseHandle = storesResponse ? payloads[^1].Handle : null;
             var staged = ImmutableArray.CreateBuilder<GraphElementState>();
             staged.AddRange(reactivated);
             foreach (var (id, element) in incoming.Where(pair => pair.Value.DataElementType != DataElementType.StorageIndexDataElementData))
             {
-                var handle = existing.TryGetValue(id, out var old) ? old.Payload : handlesById[id];
+                var handle = existing.TryGetValue(id, out var old) ? old.Payload : prepared[id].Handle;
                 staged.Add(new(id, (uint)element.DataElementType, new(element.SerialNumber.Guid, element.SerialNumber.Value), handle)
                     { MappingSerials = [] });
             }

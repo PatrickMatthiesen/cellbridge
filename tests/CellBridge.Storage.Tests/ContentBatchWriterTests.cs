@@ -39,6 +39,33 @@ public sealed class ContentBatchWriterTests
     }
 
     [Fact]
+    public async Task PreparedWritesToExternalStoresVerifyReservedKeysAndContent()
+    {
+        PreparedContent[] items = [new([1, 2, 3]), new([4, 5, 6])];
+        foreach (var store in new IContentStore[]
+                 {
+                     new RecordingWriter { CorruptResult = true },
+                     new RecordingWriter { WrongKey = true },
+                     new RecordingWriter { Incomplete = true },
+                 })
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => store.WritePreparedAsync(items, default).AsTask());
+    }
+
+    [Fact]
+    public async Task PreparedWritesSplitBatchesAndObserveCancellation()
+    {
+        var writer = new PreparedWriter();
+        IContentStore store = writer;
+        var inputs = Enumerable.Range(0, 130).Select(i => new PreparedContent(BitConverter.GetBytes(i % 65))).ToArray();
+        await store.WritePreparedAsync(inputs, default);
+        Assert.Equal([64, 64, 2], writer.Batches.Select(batch => batch.Length));
+        Assert.Equal(inputs, writer.Batches.SelectMany(batch => batch));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.WritePreparedAsync(inputs, new(true)).AsTask());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.WritePreparedAsync([], new(true)).AsTask());
+        Assert.Equal(3, writer.Batches.Count);
+    }
+
+    [Fact]
     public async Task EmptyBatchesStillHonorCancellation()
     {
         IContentStore store = new RecordingWriter();
@@ -70,18 +97,37 @@ public sealed class ContentBatchWriterTests
         return new(hash, bytes.Length, hash);
     }
 
+    private sealed class PreparedWriter : IContentStore, IPreparedContentWriter
+    {
+        public bool Durable => false;
+        public bool Shared => false;
+        public List<PreparedContent[]> Batches { get; } = [];
+        public ValueTask WritePreparedAsync(PreparedContent[] batch, CancellationToken cancellationToken)
+        {
+            Batches.Add(batch);
+            return ValueTask.CompletedTask;
+        }
+        public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+    }
+
     private sealed class RecordingWriter : IContentStore, IContentBatchWriter
     {
         public bool Durable => false;
         public bool Shared => false;
         public bool CorruptResult { get; init; }
+        public bool WrongKey { get; init; }
+        public bool Incomplete { get; init; }
         public List<int> BatchSizes { get; } = [];
         public ValueTask<IReadOnlyList<ContentHandle>> WriteManyAsync(IReadOnlyList<ReadOnlyMemory<byte>> contents,
             CancellationToken cancellationToken = default)
         {
             BatchSizes.Add(contents.Count);
-            return ValueTask.FromResult<IReadOnlyList<ContentHandle>>(contents.Select(bytes =>
-                CorruptResult ? Handle(bytes) with { Sha256 = new string('0', 64) } : Handle(bytes)).ToArray());
+            return ValueTask.FromResult<IReadOnlyList<ContentHandle>>(Incomplete ? [] : contents.Select(bytes =>
+                CorruptResult ? Handle(bytes) with { Sha256 = new string('0', 64) } :
+                WrongKey ? Handle(bytes) with { Key = "unexpected" } : Handle(bytes)).ToArray());
         }
         public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default) =>
             throw new InvalidOperationException("The batch path must be used.");

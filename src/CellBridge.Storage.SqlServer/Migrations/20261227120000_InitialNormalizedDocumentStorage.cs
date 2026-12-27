@@ -48,7 +48,7 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
             CREATE TABLE cellbridge_documents.repository_heads (
                 [PathKey] nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [ResourceId] uniqueidentifier NOT NULL,
-                [PathHash] varchar(64) NOT NULL,
+                [PathHash] char(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [Lifecycle] bigint NOT NULL,
                 [StateVersion] bigint NOT NULL,
                 [IsDeleted] bit NOT NULL,
@@ -93,7 +93,7 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
                 [ResourceId] uniqueidentifier NOT NULL,
                 [Lifecycle] bigint NOT NULL,
                 [Partition] int NOT NULL,
-                [ElementKey] varchar(64) NOT NULL,
+                [ElementKey] varchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [SerialGuid] uniqueidentifier NOT NULL,
                 [SerialValue] decimal(20,0) NOT NULL,
                 [Json] varbinary(max) NOT NULL,
@@ -105,7 +105,7 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
                 [ResourceId] uniqueidentifier NOT NULL,
                 [Lifecycle] bigint NOT NULL,
                 [Partition] int NOT NULL,
-                [ElementKey] varchar(64) NOT NULL,
+                [ElementKey] varchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [StartSequence] bigint NOT NULL,
                 [EndSequence] bigint NULL,
                 CONSTRAINT [PK_repository_visibility] PRIMARY KEY ([ResourceId], [Lifecycle], [Partition], [ElementKey], [StartSequence])
@@ -118,8 +118,8 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
                 [Lifecycle] bigint NOT NULL,
                 [Partition] int NOT NULL,
                 [Kind] varchar(16) NOT NULL,
-                [OwnerKey] varchar(64) NOT NULL,
-                [RecordKey] varchar(64) NOT NULL,
+                [OwnerKey] varchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
+                [RecordKey] varchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [Json] varbinary(max) NOT NULL,
                 CONSTRAINT [PK_repository_graph] PRIMARY KEY ([ResourceId], [Lifecycle], [Partition], [Kind], [OwnerKey], [RecordKey])
             );
@@ -128,7 +128,7 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
                 [ResourceId] uniqueidentifier NOT NULL,
                 [Lifecycle] bigint NOT NULL,
                 [Partition] int NOT NULL,
-                [BindingKey] varchar(64) NOT NULL,
+                [BindingKey] varchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [Json] varbinary(max) NOT NULL,
                 CONSTRAINT [PK_repository_bindings] PRIMARY KEY ([ResourceId], [Lifecycle], [Partition], [BindingKey])
             );
@@ -138,7 +138,7 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
                 [Lifecycle] bigint NOT NULL,
                 [Partition] int NOT NULL,
                 [Sequence] bigint NOT NULL,
-                [BindingKey] varchar(64) NOT NULL,
+                [BindingKey] varchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [Json] varbinary(max) NOT NULL,
                 CONSTRAINT [PK_repository_binding_changes] PRIMARY KEY ([ResourceId], [Lifecycle], [Partition], [Sequence], [BindingKey])
             );
@@ -148,7 +148,7 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
                 [Lifecycle] bigint NOT NULL,
                 [Partition] int NOT NULL,
                 [Sequence] bigint NOT NULL,
-                [BindingKey] varchar(64) NOT NULL,
+                [BindingKey] varchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [Json] varbinary(max) NOT NULL,
                 CONSTRAINT [PK_repository_checkpoints] PRIMARY KEY ([ResourceId], [Lifecycle], [Partition], [Sequence], [BindingKey])
             );
@@ -166,13 +166,13 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
                 [Lifecycle] bigint NOT NULL,
                 [Family] int NOT NULL,
                 [Partition] int NOT NULL,
-                [OperationHash] varchar(64) NOT NULL,
+                [OperationHash] char(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [Json] varbinary(max) NOT NULL,
                 CONSTRAINT [PK_repository_receipts] PRIMARY KEY ([ResourceId], [Lifecycle], [Family], [Partition], [OperationHash])
             );
 
             CREATE TABLE cellbridge_documents.repository_paths (
-                [PathHash] varchar(64) NOT NULL,
+                [PathHash] char(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [PathKey] nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [ResourceId] uniqueidentifier NOT NULL,
                 CONSTRAINT [PK_repository_paths] PRIMARY KEY ([PathHash])
@@ -190,14 +190,15 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
 
             CREATE TABLE cellbridge_documents.repository_references (
                 [ResourceId] uniqueidentifier NOT NULL,
-                [ObjectKey] varchar(64) NOT NULL,
+                [ObjectKey] varchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [Length] bigint NOT NULL,
-                [Sha256] varchar(64) NOT NULL,
+                [Sha256] char(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [ReferenceCount] bigint NOT NULL,
                 [IsPending] bit NOT NULL CONSTRAINT [DF_repository_references_IsPending] DEFAULT 0,
                 [AdmissionBytes] bigint NOT NULL CONSTRAINT [DF_repository_references_AdmissionBytes] DEFAULT 0,
                 CONSTRAINT [PK_repository_references] PRIMARY KEY ([ResourceId], [ObjectKey])
             );
+            CREATE INDEX [IX_repository_references_pending] ON cellbridge_documents.repository_references ([IsPending]) WHERE [IsPending] = 1;
 
             CREATE TABLE cellbridge_documents.repository_deltas (
                 [ResourceId] uniqueidentifier NOT NULL,
@@ -215,7 +216,7 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
                 [ResourceId] uniqueidentifier NOT NULL,
                 [Lifecycle] bigint NOT NULL,
                 [Partition] int NOT NULL,
-                [MappingKey] varchar(64) NOT NULL,
+                [MappingKey] varchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [Json] varbinary(max) NOT NULL,
                 CONSTRAINT [PK_repository_mappings] PRIMARY KEY ([ResourceId], [Lifecycle], [Partition], [MappingKey])
             );
@@ -224,7 +225,7 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
                 [ResourceId] uniqueidentifier NOT NULL,
                 [Lifecycle] bigint NOT NULL,
                 [Partition] int NOT NULL,
-                [MappingKey] varchar(64) NOT NULL,
+                [MappingKey] varchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [StartSequence] bigint NOT NULL,
                 [EndSequence] bigint NULL,
                 [Json] varbinary(max) NOT NULL,
@@ -239,7 +240,7 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
                 [ResourceId] uniqueidentifier NOT NULL,
                 [Lifecycle] bigint NOT NULL,
                 [Partition] int NOT NULL,
-                [IndexKey] varchar(64) NOT NULL,
+                [IndexKey] varchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [Sequence] bigint NOT NULL,
                 CONSTRAINT [PK_repository_mapping_roots] PRIMARY KEY ([ResourceId], [Lifecycle], [Partition], [IndexKey])
             );
@@ -258,7 +259,7 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
             CREATE TABLE cellbridge_documents.repository_package_indexes (
                 [ResourceId] uniqueidentifier NOT NULL,
                 [Lifecycle] bigint NOT NULL,
-                [PackageDigest] varchar(64) NOT NULL,
+                [PackageDigest] char(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
                 [Json] varbinary(max) NOT NULL,
                 CONSTRAINT [PK_repository_package_indexes] PRIMARY KEY ([ResourceId], [Lifecycle], [PackageDigest])
             );

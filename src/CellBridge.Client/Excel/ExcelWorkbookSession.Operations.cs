@@ -34,7 +34,7 @@ public sealed partial class ExcelWorkbookSession
                 if (!CanWriteOperations)
                     return UnsupportedProvider();
 
-                var existing = Remember(_document.BorrowSnapshot());
+                var existing = Remember(_document.BorrowOfficeRevision());
                 if (OperationVersion(existing.Revision) != command.Version)
                 {
                     if (_history.Any(snapshot => OperationVersion(snapshot.Revision) == command.Version))
@@ -44,8 +44,8 @@ public sealed partial class ExcelWorkbookSession
                 }
             }
 
-            var current = Remember(await (command.IsWrite ? _document.SyncForEditAsync(cancellationToken) :
-                _document.SyncForReadAsync(cancellationToken)).ConfigureAwait(false));
+            var current = Remember(await (command.IsWrite ? _document.SyncOfficeAsync(explicitSync: false, cancellationToken) :
+                _document.SyncOfficeAsync(explicitSync: true, cancellationToken)).ConfigureAwait(false));
             if (command.IsWrite && !CanWriteOperations)
                 return UnsupportedProvider();
 

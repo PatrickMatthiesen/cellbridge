@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using CellBridge.Lists.SqlServer;
+using CellBridge.Storage.Tests;
 using CellBridge.TestInfrastructure;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
@@ -70,6 +71,51 @@ public sealed class SqlServerFixture : IAsyncLifetime
 [Collection("SQL Server")]
 public sealed class SqlServerSetupTests(SqlServerFixture fixture, ITestOutputHelper output)
 {
+    [Fact]
+    public async Task SetupCommandGrantsHistoryDeletesOnlyWhenRetentionIsEnabled()
+    {
+        var admin = await fixture.CreateDatabaseAsync();
+        var role = "cb_setup_" + Guid.NewGuid().ToString("N");
+        var password = "Cb!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+        var settings = new Dictionary<string, string>
+        {
+            ["Storage__Provider"] = "SqlServer", ["ConnectionStrings__documents"] = admin,
+            ["Storage__RuntimeRole"] = role, ["Storage__RuntimePassword"] = password,
+        };
+        await DocumentSetupCommand.RunAsync(settings);
+        await CheckPermissionsAsync(0);
+        settings["Storage__RetainLatestRevisions"] = "2";
+        await DocumentSetupCommand.RunAsync(settings);
+        await CheckPermissionsAsync(1);
+
+        await using var owner = new SqlConnection(admin);
+        await owner.OpenAsync();
+        await using (var change = new SqlCommand("UPDATE cellbridge_documents.schema_version SET Version = 2", owner))
+            await change.ExecuteNonQueryAsync();
+        await DocumentSetupCommand.RunAsync(settings, expectSuccess: false);
+        await using var verify = new SqlCommand("SELECT Version FROM cellbridge_documents.schema_version", owner);
+        Assert.Equal(2, await verify.ExecuteScalarAsync());
+
+        async Task CheckPermissionsAsync(int expected)
+        {
+            var runtime = new SqlConnectionStringBuilder(admin) { UserID = role, Password = password };
+            await using var connection = new SqlConnection(runtime.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new SqlCommand("""
+                SELECT HAS_PERMS_BY_NAME('cellbridge_documents.repository_revisions', 'OBJECT', 'DELETE'),
+                       HAS_PERMS_BY_NAME('cellbridge_documents.repository_package_indexes', 'OBJECT', 'DELETE'),
+                       HAS_PERMS_BY_NAME('cellbridge_documents.objects', 'OBJECT', 'DELETE'),
+                       HAS_PERMS_BY_NAME('cellbridge_documents.chunks', 'OBJECT', 'DELETE')
+                """, connection);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(expected, reader.GetInt32(0));
+            Assert.Equal(expected, reader.GetInt32(1));
+            Assert.Equal(0, reader.GetInt32(2));
+            Assert.Equal(0, reader.GetInt32(3));
+        }
+    }
+
     [Fact]
     public async Task OwnedEngineUsesDeveloperEditionAndSeparateEmptyDatabases()
     {

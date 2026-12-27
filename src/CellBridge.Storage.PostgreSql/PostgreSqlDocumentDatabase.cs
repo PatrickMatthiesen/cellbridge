@@ -17,7 +17,10 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
     public CellBridgeDbContext CreateContext() => factory?.CreateDbContext() ?? new(options);
     public IDocumentLocking<CellBridgeDbContext> Locks => this;
     public Task ConfigureAsync(CellBridgeDbContext db, CancellationToken ct) => ConfigureSettingsAsync(db, ct);
-    public async Task CheckConfigurationAsync(CellBridgeDbContext db, CancellationToken ct)
+    Task IDocumentDatabase<CellBridgeDbContext>.CheckConfigurationAsync(CellBridgeDbContext db, CancellationToken ct) =>
+        CheckConfigurationAsync(db, ct);
+
+    internal static async Task CheckConfigurationAsync(CellBridgeDbContext db, CancellationToken ct)
     {
         if (!await ValidateDatabaseConfigurationAsync(db, ct))
             throw new StorageUnavailableException("Storage requires fsync=on and exactly schema version 1.");
@@ -36,10 +39,55 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
 
     internal static async Task ConfigureTransactionAsync(CellBridgeDbContext context, CancellationToken cancellationToken)
     {
-        var valid = await ValidateDatabaseConfigurationAsync(context, cancellationToken);
-        if (!valid)
-            throw new StorageUnavailableException("Storage requires fsync=on and exactly schema version 1.");
+        await CheckConfigurationAsync(context, cancellationToken);
         await ConfigureSettingsAsync(context, cancellationToken);
+    }
+
+    internal static async Task CheckSchemaLayoutAsync(CellBridgeDbContext db, CancellationToken ct)
+    {
+        var (connection, transaction) = PostgreSqlDatabase.GetTransaction(db);
+        var tables = db.Model.GetRelationalModel().Tables.ToArray();
+        await using var columns = new NpgsqlCommand("""
+            SELECT relation.relname, attribute.attname, format_type(attribute.atttypid, attribute.atttypmod)
+            FROM unnest($1::text[]) AS expected(name)
+            JOIN pg_class relation ON relation.oid = to_regclass(expected.name) AND relation.relkind = 'r'
+            JOIN pg_attribute attribute ON attribute.attrelid = relation.oid
+                AND attribute.attnum > 0 AND NOT attribute.attisdropped
+            """, connection, transaction);
+        columns.Parameters.AddWithValue(tables.Select(table => table.Name).ToArray());
+        var actual = new HashSet<(string Table, string Column, string Type)>();
+        await using (var reader = await columns.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct))
+                actual.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2)));
+        if (tables.Any(table => table.Columns.Any(column => !actual.Contains((table.Name, column.Name, column.StoreType)))))
+            throw new StorageUnavailableException("The document database does not match the normalized storage schema.");
+
+        await using var constraints = new NpgsqlCommand("""
+            SELECT NOT EXISTS (
+                SELECT 1 FROM (VALUES
+                    ('cellbridge_schema', 'cellbridge_schema_singleton_check'),
+                    ('cellbridge_objects', 'cellbridge_objects_object_key_check'),
+                    ('cellbridge_objects', 'cellbridge_objects_sha256_check'),
+                    ('cellbridge_chunks', 'cellbridge_chunks_ordinal_check'),
+                    ('cellbridge_chunks', 'cellbridge_chunks_length_check')
+                ) AS expected(table_name, constraint_name)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conrelid = to_regclass(expected.table_name) AND conname = expected.constraint_name
+                        AND contype = 'c' AND convalidated
+                )
+            ) AND EXISTS (
+                SELECT 1 FROM pg_index index_definition
+                JOIN pg_class index_relation ON index_relation.oid = index_definition.indexrelid
+                JOIN pg_attribute key ON key.attrelid = index_definition.indrelid AND key.attnum = index_definition.indkey[0]
+                WHERE index_definition.indrelid = to_regclass('cellbridge_repository_references')
+                    AND index_relation.relname = 'IX_repository_references_pending'
+                    AND index_definition.indisvalid AND index_definition.indnkeyatts = 1 AND key.attname = 'IsPending'
+                    AND pg_get_expr(index_definition.indpred, index_definition.indrelid) = '("IsPending" = true)'
+            )
+            """, connection, transaction);
+        if (await constraints.ExecuteScalarAsync(ct) is not true)
+            throw new StorageUnavailableException("The document database is missing normalized storage constraints or indexes.");
     }
 
     internal static async Task ValidateRecoverySchemaAsync(NpgsqlConnection connection,
@@ -63,7 +111,7 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
 
     private static Task<bool> ValidateDatabaseConfigurationAsync(CellBridgeDbContext context,
         CancellationToken cancellationToken) => context.Database.SqlQueryRaw<bool>("""
-            SELECT count(*) = 1 AND min(version) = 1 AND max(version) = 1
+            SELECT count(*) = 1 AND bool_and(singleton AND version = 1)
                 AND current_setting('fsync') = 'on' AS "Value"
             FROM cellbridge_schema
             """).SingleAsync(cancellationToken);

@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Security.Cryptography;
 
 namespace CellBridge.Storage.Abstractions;
@@ -5,23 +6,15 @@ namespace CellBridge.Storage.Abstractions;
 /// <summary>
 /// Lazy seekable read-only stream over an FSSHTTPD <see cref="FileChunkMap"/>.
 /// Fetches and SHA-256-verifies only the chunks whose byte ranges are actually read,
-/// with a bounded LRU cache so memory stays O(chunk size) even on large files.
+/// with a bounded LRU cache shared by independent read views.
 /// </summary>
 public sealed class ChunkMapStream : Stream
 {
     private const long DefaultCacheBudgetBytes = 4L * 1024 * 1024;
     private readonly FileChunkMap _map;
-    private readonly IContentStore _content;
-    private readonly long _maxObjectBytes;
-    private readonly long _cacheBudgetBytes;
-    private readonly IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? _inMemoryElements;
-    private readonly Dictionary<string, LinkedListNode<CachedElement>> _cache = new(StringComparer.Ordinal);
-    private readonly LinkedList<CachedElement> _lru = new();
-    private readonly HashSet<int> _verifiedSlices = [];
-    private long _cachedBytes;
+    private SharedReader? _reader;
     private long _position;
     private int _lastSliceIndex = -1;
-    private bool _disposed;
 
     public ChunkMapStream(
         FileChunkMap map,
@@ -31,7 +24,7 @@ public sealed class ChunkMapStream : Stream
         : this(map, content, maxObjectBytes, null, cacheBudgetBytes) { }
 
     internal ChunkMapStream(FileChunkMap map, IContentStore content, long maxObjectBytes,
-        IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? inMemoryElements,
+        IReadOnlyDictionary<string, PreparedContent>? inMemoryElements,
         long cacheBudgetBytes = DefaultCacheBudgetBytes)
     {
         ArgumentNullException.ThrowIfNull(map);
@@ -39,18 +32,23 @@ public sealed class ChunkMapStream : Stream
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxObjectBytes);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(cacheBudgetBytes);
         _map = map;
-        _content = content;
-        _maxObjectBytes = maxObjectBytes;
-        _inMemoryElements = inMemoryElements;
-        _cacheBudgetBytes = cacheBudgetBytes;
+        _reader = new SharedReader(map, content, maxObjectBytes, inMemoryElements, cacheBudgetBytes);
+    }
+
+    private ChunkMapStream(ChunkMapStream source, SharedReader reader)
+    {
+        _map = source._map;
+        _reader = reader;
+        Package = source.Package;
+        ZipIndex = source.ZipIndex;
     }
 
     public FileChunkMap ChunkMap => _map;
     public DocumentPackage? Package { get; internal init; }
     public ValidatedZipIndex? ZipIndex { get; internal init; }
 
-    public override bool CanRead => !_disposed;
-    public override bool CanSeek => !_disposed;
+    public override bool CanRead => Volatile.Read(ref _reader) is not null;
+    public override bool CanSeek => CanRead;
     public override bool CanWrite => false;
     public override long Length
     {
@@ -92,7 +90,7 @@ public sealed class ChunkMapStream : Stream
 
     public override int Read(Span<byte> buffer)
     {
-        ThrowIfDisposed();
+        var reader = GetReader();
         if (buffer.IsEmpty || _position >= _map.TotalLength)
             return 0;
 
@@ -101,8 +99,7 @@ public sealed class ChunkMapStream : Stream
         {
             int sliceIndex = LocateSlice(_position);
             var slice = _map.Slices[sliceIndex];
-            var elementBytes = LoadElementSync(sliceIndex, buffer.Length);
-            var sliceBytes = ExtractAndVerifySlice(sliceIndex, slice, elementBytes);
+            var sliceBytes = reader.ReadSlice(sliceIndex, ReadEnd(buffer.Length));
             int offsetInSlice = checked((int)(_position - slice.StartOffset));
             int available = sliceBytes.Length - offsetInSlice;
             int toCopy = Math.Min(buffer.Length, available);
@@ -122,7 +119,7 @@ public sealed class ChunkMapStream : Stream
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
+        var reader = GetReader();
         cancellationToken.ThrowIfCancellationRequested();
         if (buffer.IsEmpty || _position >= _map.TotalLength)
             return 0;
@@ -133,8 +130,9 @@ public sealed class ChunkMapStream : Stream
             cancellationToken.ThrowIfCancellationRequested();
             int sliceIndex = LocateSlice(_position);
             var slice = _map.Slices[sliceIndex];
-            var elementBytes = await LoadElementAsync(sliceIndex, buffer.Length, cancellationToken).ConfigureAwait(false);
-            var sliceBytes = ExtractAndVerifySlice(sliceIndex, slice, elementBytes);
+            var sliceBytes = await reader.ReadSliceAsync(sliceIndex, ReadEnd(buffer.Length), cancellationToken)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             int offsetInSlice = checked((int)(_position - slice.StartOffset));
             int available = sliceBytes.Length - offsetInSlice;
             int toCopy = Math.Min(buffer.Length, available);
@@ -146,16 +144,40 @@ public sealed class ChunkMapStream : Stream
         return totalRead;
     }
 
-    /// <summary>Creates an independent read view sharing the same underlying chunk map and content store.</summary>
-    internal ChunkMapStream CreateIndependentView()
+    /// <summary>Creates an independent cursor over the same map and verified content cache.</summary>
+    internal ChunkMapStream CreateIndependentView() => new(this, GetReader());
+
+    internal long CacheBudgetBytes => GetReader().CacheBudgetBytes;
+
+    internal async ValueTask WarmRangesAsync(IReadOnlyList<(long Offset, long Length)> ranges,
+        CancellationToken cancellationToken)
     {
-        ThrowIfDisposed();
-        return new ChunkMapStream(_map, _content, _maxObjectBytes, _inMemoryElements, _cacheBudgetBytes)
+        var reader = GetReader();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (ranges.Count == 0) return;
+
+        var slices = new List<int>();
+        var seen = new HashSet<int>();
+        foreach (var (offset, length) in ranges)
         {
-            Package = Package,
-            ZipIndex = ZipIndex,
-        };
+            cancellationToken.ThrowIfCancellationRequested();
+            if (offset < 0 || length < 0 || offset > _map.TotalLength || length > _map.TotalLength - offset)
+                throw new ArgumentOutOfRangeException(nameof(ranges), "Requested range is outside the chunk map.");
+            if (length == 0) continue;
+
+            long end = offset + length;
+            for (int index = _map.FindSliceIndex(offset); index < _map.Slices.Length && _map.Slices[index].StartOffset < end; index++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (seen.Add(index)) slices.Add(index);
+            }
+        }
+
+        for (int i = 0; i < slices.Count; i++)
+            await reader.ReadSliceAsync(slices[i], 0, cancellationToken, slices, i).ConfigureAwait(false);
     }
+
+    private long ReadEnd(int count) => _position + Math.Min(_map.TotalLength - _position, count);
 
     private int LocateSlice(long offset)
     {
@@ -182,130 +204,178 @@ public sealed class ChunkMapStream : Stream
         return found;
     }
 
-    private ReadOnlyMemory<byte> LoadElementSync(int index, int count)
-    {
-        if (TryGetCached(_map.Slices[index].ElementHandle.Key, out var cached))
-            return cached;
-        // Synchronous ZIP readers can run on a single-threaded synchronization
-        // context. Avoid blocking that context on the provider's continuations.
-        if (SynchronizationContext.Current is not null)
-            return Task.Run(async () => await LoadElementAsync(index, count, default)).GetAwaiter().GetResult();
-        var pending = LoadElementAsync(index, count, default);
-        return pending.IsCompletedSuccessfully ? pending.Result : pending.AsTask().GetAwaiter().GetResult();
-    }
-
-    private async ValueTask<ReadOnlyMemory<byte>> LoadElementAsync(int index, int count, CancellationToken ct)
-    {
-        var handle = _map.Slices[index].ElementHandle;
-        if (TryGetCached(handle.Key, out var cached))
-            return cached;
-        if (_content is not IContentBatchReader)
-        {
-            var bytes = await _content.ReadVerifiedAsync(handle, _maxObjectBytes, ct).ConfigureAwait(false);
-            CacheElement(handle.Key, bytes);
-            return bytes;
-        }
-
-        // Batch only the slices intersecting this particular Read. A one-byte
-        // range must never fetch the following leaf, even when it is adjacent.
-        long end = _position + Math.Min(_map.TotalLength - _position, count);
-        long limit = Math.Min(1024 * 1024, _cacheBudgetBytes);
-        var handles = new Dictionary<string, ContentHandle>(StringComparer.Ordinal) { [handle.Key] = handle };
-        long size = handle.Length;
-        for (int next = index + 1; next < _map.Slices.Length && handles.Count < 64; next++)
-        {
-            var slice = _map.Slices[next];
-            if (slice.StartOffset >= end) break;
-            var candidate = slice.ElementHandle;
-            if (handles.ContainsKey(candidate.Key) || _cache.ContainsKey(candidate.Key) ||
-                _inMemoryElements?.ContainsKey(candidate.Key) == true) continue;
-            if (candidate.Length > limit - size) break;
-            size += candidate.Length;
-            handles.Add(candidate.Key, candidate);
-        }
-        var batch = await _content.ReadManyVerifiedAsync(handles.Values, _maxObjectBytes, ct).ConfigureAwait(false);
-        foreach (var (key, bytes) in batch) CacheElement(key, bytes);
-        return batch[handle.Key];
-    }
-
-    private bool TryGetCached(string key, out ReadOnlyMemory<byte> bytes)
-    {
-        if (_inMemoryElements is not null && _inMemoryElements.TryGetValue(key, out bytes))
-            return true;
-        if (_cache.TryGetValue(key, out var node))
-        {
-            if (node != _lru.Last)
-            {
-                _lru.Remove(node);
-                _lru.AddLast(node);
-            }
-            bytes = node.Value.Bytes;
-            return true;
-        }
-        bytes = default;
-        return false;
-    }
-
-    private void CacheElement(string key, byte[] bytes)
-    {
-        if (_cache.ContainsKey(key)) return;
-        long length = bytes.LongLength;
-        // If a single element exceeds the cache budget, evict everything else and retain
-        // just this active element so sequential reads through it don't re-fetch it.
-        if (length > _cacheBudgetBytes)
-        {
-            _cache.Clear();
-            _lru.Clear();
-            _cachedBytes = 0;
-        }
-        else
-        {
-            while (_cachedBytes + length > _cacheBudgetBytes && _lru.First is { } oldest)
-            {
-                _cache.Remove(oldest.Value.Key);
-                _lru.RemoveFirst();
-                _cachedBytes -= oldest.Value.Bytes.LongLength;
-            }
-        }
-        var node = _lru.AddLast(new CachedElement(key, bytes));
-        _cache.Add(key, node);
-        _cachedBytes += length;
-    }
-
-    private ReadOnlyMemory<byte> ExtractAndVerifySlice(int sliceIndex, FileChunkSlice slice, ReadOnlyMemory<byte> elementBytes)
-    {
-        if (slice.OffsetInElement < 0 || slice.Length < 0 ||
-            slice.OffsetInElement + (long)slice.Length > elementBytes.Length)
-            throw new StorageCorruptionException("Chunk slice bounds exceed its physical storage element.");
-        var data = elementBytes.Slice(slice.OffsetInElement, slice.Length);
-        if (!_verifiedSlices.Contains(sliceIndex))
-        {
-            var actualSha = Convert.ToHexStringLower(SHA256.HashData(data.Span));
-            if (!string.Equals(actualSha, slice.DataSha256, StringComparison.Ordinal))
-                throw new StorageCorruptionException("Chunk slice content disagrees with its verified Merkle leaf digest.");
-            _verifiedSlices.Add(sliceIndex);
-        }
-        return data;
-    }
-
     public override void Flush() { }
     public override void SetLength(long value) => throw new NotSupportedException();
     public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
     protected override void Dispose(bool disposing)
     {
-        if (!_disposed)
-        {
-            _disposed = true;
-            _cache.Clear();
-            _lru.Clear();
-            _verifiedSlices.Clear();
-            _cachedBytes = 0;
-        }
+        // A live view or an already-started read keeps its own reference to the shared reader.
+        Interlocked.Exchange(ref _reader, null);
         base.Dispose(disposing);
     }
 
-    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(!CanRead, this);
 
-    private readonly record struct CachedElement(string Key, byte[] Bytes);
+    private SharedReader GetReader() => Volatile.Read(ref _reader) ?? throw new ObjectDisposedException(nameof(ChunkMapStream));
+
+    private sealed class SharedReader(FileChunkMap map, IContentStore content, long maxObjectBytes,
+        IReadOnlyDictionary<string, PreparedContent>? inMemoryElements, long cacheBudgetBytes)
+    {
+        private readonly Lock _cacheLock = new();
+        // A waiting view rechecks the cache after the active miss or batch finishes. Each
+        // caller keeps its own cancellation token and can retry a miss another view failed.
+        private readonly SemaphoreSlim _loadGate = new(1, 1);
+        private readonly Dictionary<string, LinkedListNode<CachedElement>> _cache = new(StringComparer.Ordinal);
+        private readonly LinkedList<CachedElement> _lru = new();
+        private readonly BitArray _verifiedSlices = new(map.Slices.Length);
+        private long _cachedBytes;
+
+        internal long CacheBudgetBytes => cacheBudgetBytes;
+
+        internal ReadOnlyMemory<byte> ReadSlice(int index, long end)
+        {
+            var slice = map.Slices[index];
+            if (TryGetElement(slice.ElementHandle, out var cached))
+                return ExtractAndVerifySlice(index, slice, cached);
+
+            // A synchronous caller may have a single-threaded synchronization context.
+            // Start the fallback read without capturing that context in the store.
+            var context = SynchronizationContext.Current;
+            ValueTask<ReadOnlyMemory<byte>> pending;
+            try
+            {
+                if (context is not null) SynchronizationContext.SetSynchronizationContext(null);
+                pending = ReadSliceAsync(index, end, default);
+            }
+            finally
+            {
+                if (context is not null) SynchronizationContext.SetSynchronizationContext(context);
+            }
+            return pending.IsCompletedSuccessfully ? pending.Result : pending.AsTask().GetAwaiter().GetResult();
+        }
+
+        internal async ValueTask<ReadOnlyMemory<byte>> ReadSliceAsync(int index, long end, CancellationToken ct,
+            List<int>? warmSlices = null, int warmIndex = 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            var slice = map.Slices[index];
+            if (!TryGetElement(slice.ElementHandle, out var bytes))
+            {
+                await _loadGate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (!TryGetElement(slice.ElementHandle, out bytes))
+                        bytes = await LoadElementAsync(index, end, warmSlices, warmIndex, ct).ConfigureAwait(false);
+                }
+                finally { _loadGate.Release(); }
+            }
+            ct.ThrowIfCancellationRequested();
+            return ExtractAndVerifySlice(index, slice, bytes);
+        }
+
+        private async ValueTask<byte[]> LoadElementAsync(int index, long end, List<int>? warmSlices, int warmIndex,
+            CancellationToken ct)
+        {
+            var handle = map.Slices[index].ElementHandle;
+            if (content is not IContentBatchReader)
+            {
+                var bytes = await content.ReadVerifiedAsync(handle, maxObjectBytes, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                lock (_cacheLock) CacheElement(handle.Key, bytes);
+                return bytes;
+            }
+
+            // Only admit slices named by the warm-up or intersecting the current read.
+            long limit = Math.Min(1024 * 1024, cacheBudgetBytes);
+            var handles = new Dictionary<string, ContentHandle>(StringComparer.Ordinal) { [handle.Key] = handle };
+            long size = handle.Length;
+            int first = warmSlices is null ? index + 1 : warmIndex + 1;
+            int count = warmSlices?.Count ?? map.Slices.Length;
+            lock (_cacheLock)
+            {
+                for (int next = first; next < count && handles.Count < 64; next++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var slice = map.Slices[warmSlices is null ? next : warmSlices[next]];
+                    if (warmSlices is null && slice.StartOffset >= end) break;
+                    var candidate = slice.ElementHandle;
+                    if (handles.ContainsKey(candidate.Key) || _cache.ContainsKey(candidate.Key) ||
+                        inMemoryElements?.ContainsKey(candidate.Key) == true) continue;
+                    if (candidate.Length > limit - size) break;
+                    size += candidate.Length;
+                    handles.Add(candidate.Key, candidate);
+                }
+            }
+            var batch = await content.ReadManyVerifiedAsync(handles.Values, maxObjectBytes, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            lock (_cacheLock)
+                foreach (var (key, bytes) in batch) CacheElement(key, bytes);
+            return batch[handle.Key];
+        }
+
+        private bool TryGetElement(ContentHandle handle, out ReadOnlyMemory<byte> bytes)
+        {
+            if (inMemoryElements is not null && inMemoryElements.TryGetValue(handle.Key, out var overlay))
+            {
+                if (overlay.Handle != handle || overlay.Bytes.LongLength != handle.Length)
+                    throw new StorageCorruptionException("In-memory content disagrees with its referenced handle.");
+                StorageLimits.Check("content read bytes", handle.Length, maxObjectBytes);
+                bytes = overlay.Bytes;
+                return true;
+            }
+            lock (_cacheLock)
+            {
+                if (_cache.TryGetValue(handle.Key, out var node))
+                {
+                    if (node != _lru.Last)
+                    {
+                        _lru.Remove(node);
+                        _lru.AddLast(node);
+                    }
+                    bytes = node.Value.Bytes;
+                    return true;
+                }
+                bytes = default;
+                return false;
+            }
+        }
+
+        private void CacheElement(string key, byte[] bytes)
+        {
+            // Keep one active element if it alone exceeds the cache budget. Use subtraction
+            // so even a cache budget of long.MaxValue cannot overflow the comparison.
+            while (bytes.LongLength > cacheBudgetBytes - _cachedBytes && _lru.First is { } oldest)
+            {
+                _cache.Remove(oldest.Value.Key);
+                _lru.RemoveFirst();
+                _cachedBytes -= oldest.Value.Bytes.LongLength;
+            }
+            _cache.Add(key, _lru.AddLast(new CachedElement(key, bytes)));
+            _cachedBytes += bytes.LongLength;
+        }
+
+        private ReadOnlyMemory<byte> ExtractAndVerifySlice(int index, FileChunkSlice slice, ReadOnlyMemory<byte> elementBytes)
+        {
+            if (slice.OffsetInElement + (long)slice.Length > elementBytes.Length)
+                throw new StorageCorruptionException("Chunk slice bounds exceed its physical storage element.");
+            var data = elementBytes.Slice(slice.OffsetInElement, slice.Length);
+            lock (_cacheLock)
+            {
+                // The map rejects conflicting handles for a key. Every cache fill verifies
+                // that handle, so a successful slice check also survives LRU eviction.
+                if (!_verifiedSlices[index])
+                {
+                    bool matchesElement = slice.OffsetInElement == 0 && slice.Length == elementBytes.Length &&
+                        string.Equals(slice.DataSha256, slice.ElementHandle.Sha256, StringComparison.Ordinal);
+                    if (!matchesElement && Convert.ToHexStringLower(SHA256.HashData(data.Span)) != slice.DataSha256)
+                        throw new StorageCorruptionException("Chunk slice content disagrees with its verified Merkle leaf digest.");
+                    _verifiedSlices[index] = true;
+                }
+            }
+            return data;
+        }
+
+        private readonly record struct CachedElement(string Key, byte[] Bytes);
+    }
 }

@@ -144,8 +144,10 @@ internal sealed partial class PowerPointPackage
 
     private string PartFingerprint(string path)
     {
+        if (_zip.TryGetValidatedEntry(path) is { } entry)
+            return entry.UncompressedSha256;
         using var stream = _zip.OpenPart(path);
-        return Convert.ToHexString(SHA256.HashData(stream));
+        return Convert.ToHexStringLower(SHA256.HashData(stream));
     }
 
     private string NextPart(string relativePrefix) =>

@@ -11,7 +11,7 @@ namespace CellBridge.Mcp.AspNetCore;
 // The client disables background protocol renewal and uses the transport only inside that gate.
 internal sealed class McpWorkbookTransport(CellBridgeInProcessHost host, Guid resourceId, long generation, string subject,
     int leaseTimeoutSeconds, TimeProvider clock)
-    : ICellBridgeClientTransport
+    : ICellBridgeClientTransport, IHostOfficePackageTransport
 {
     public bool SupportsConditionalReview => true;
 
@@ -19,6 +19,27 @@ internal sealed class McpWorkbookTransport(CellBridgeInProcessHost host, Guid re
     public CellBridgeActor Actor => (Invocation ?? throw new CellBridgeProtocolException("FileUnauthorizedAccess")).Actor;
     private Guid _clientId;
     private long? _lastLeaseRequest;
+
+    IDocumentRepository IHostOfficePackageTransport.Repository => host.PackageRepository;
+
+    async ValueTask<ChunkMapStream?> IHostOfficePackageTransport.ReadCurrentAsync(DocumentPackage? previous,
+        int maxBytes, CancellationToken cancellationToken)
+    {
+        var invocation = Invocation ?? throw new CellBridgeProtocolException("FileUnauthorizedAccess");
+        invocation.ThrowIfExpired();
+        return await host.ReadOfficePackageAsync(resourceId, invocation.Actor, invocation.PublicOrigin,
+            invocation.PathBase, previous, null, maxBytes, OfficePackagePrefetch.WarmAsync, cancellationToken);
+    }
+
+    async ValueTask<ChunkMapStream> IHostOfficePackageTransport.ReadAcceptedAsync(DocumentPackage package,
+        CancellationToken cancellationToken)
+    {
+        var invocation = Invocation ?? throw new CellBridgeProtocolException("FileUnauthorizedAccess");
+        invocation.ThrowIfExpired();
+        return (await host.ReadOfficePackageAsync(resourceId, invocation.Actor, invocation.PublicOrigin,
+            invocation.PathBase, null, package, checked((int)package.Length), OfficePackagePrefetch.WarmAsync,
+            cancellationToken))!;
+    }
 
     // The server applies its default to shorter leases. Measure from the end of the last possible renewal,
     // including a failed response, so time spent executing the request does not shorten the bound.

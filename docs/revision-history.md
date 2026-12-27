@@ -145,8 +145,15 @@ still leave pending references charged against the document's stored-byte limit.
 The repository checks the final history count under the document guard at
 publication.
 
-The policy retains protocol graph records, ZIP validation indexes, operation
-receipts and physical content references. Receipt, graph and stored-byte limits still apply. Restore fails for
+When publication removes revisions, it also removes ZIP validation indexes
+whose package digest no longer appears in the new head, a retained revision
+or a pending delivery. It deducts the UTF-8 size of the deleted JSON records
+from `StoredBytes`. A download that selected an expired revision before the
+commit can rebuild its index from the selected graph and verify the recorded
+checksum. A missing index for a retained revision is a storage error.
+
+The policy retains protocol graph records, operation receipts and physical
+content references. Receipt, graph and stored-byte limits still apply. Restore fails for
 an incomplete graph or an unsupported transition from legacy inline metadata to
 opaque application metadata.
 
@@ -159,7 +166,7 @@ restore in a separate database.
   limits.
 - For SQL Server, back up the document database with SQL Server's backup tools.
   The portability CLI only connects to PostgreSQL. Rerun setup to grant the runtime
-  role [permission to delete expired revision rows](storage-providers.md#sql-server-retention-permissions).
+  role [permission to delete expired revisions and unused indexes](storage-providers.md#sql-server-retention-permissions).
 - If the host manages permissions externally, back up its permission data at the
   same recovery point as the document database.
 - For filesystem content, preserve every immutable file referenced by the database

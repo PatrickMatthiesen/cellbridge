@@ -8,6 +8,39 @@ namespace CellBridge.Storage.Tests;
 
 public sealed class ContentBatchReaderTests
 {
+    [Theory]
+    [InlineData("gap")]
+    [InlineData("overlap")]
+    [InlineData("interleaved")]
+    [InlineData("oversized")]
+    [InlineData("corrupt")]
+    [InlineData("empty")]
+    public async Task StagingRejectsInvalidChunksWithoutExposingAPartialObject(string fault)
+    {
+        using var output = new MemoryStream();
+        await using var staging = new ContentBatchStaging(output);
+        var handle = Handle([1, 2, 3]);
+        await staging.AppendAsync(handle, 0, new byte[] { 1 }, default);
+        var next = fault == "interleaved" ? Handle([1, 2, 4]) : handle;
+        int offset = fault switch { "gap" => 2, "overlap" => 0, _ => 1 };
+        byte[] chunk = fault switch { "empty" => [], "oversized" => [2, 3, 4], "corrupt" => [2, 4], _ => [2, 3] };
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => staging.AppendAsync(next, offset, chunk, default).AsTask());
+        Assert.Throws<StorageCorruptionException>(() => staging.OffsetOf(handle));
+    }
+
+    [Fact]
+    public async Task StagingCancellationStopsAtTheLastChunkAndWithholdsTheOffset()
+    {
+        using var output = new MemoryStream();
+        await using var staging = new ContentBatchStaging(output);
+        var handle = Handle([1, 2]);
+        await staging.AppendAsync(handle, 0, new byte[] { 1 }, default);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            staging.AppendAsync(handle, 1, new byte[] { 2 }, new(true)).AsTask());
+        Assert.Equal(1, output.Length);
+        Assert.Throws<StorageCorruptionException>(() => staging.OffsetOf(handle));
+    }
+
     [Fact]
     public async Task BatchesAreBoundedAndAliasesReadOnce()
     {

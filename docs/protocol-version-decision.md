@@ -138,7 +138,25 @@ the SOAP body, as in the MS-FSSHTTP schema and captured OneDrive responses.
 The response preserves the request's SOAP 1.1 or SOAP 1.2 envelope namespace and
 uses the matching XML media type, including the MTOM root-part metadata.
 
-`FssHttpSubResponse.SetBinaryResponse` prepares binary framing and borrows
+For HTTP MTOM `QueryChanges`, the server checks each selected element's
+length and SHA-256 before sending any bytes. The in-memory content store
+lends its immutable buffers to the response. Other stores read up to 64
+elements at a time. PostgreSQL and SQL Server stream ordered chunks of up
+to 64 KiB each. They group up to 32 MiB of elements per query and stream a
+larger element on its own. Other providers materialize up to 1 MiB per
+batch and stream larger elements individually.
+
+The server stages up to 256 KiB of data that it cannot borrow in memory,
+then moves that data to a private temporary file. The file is deleted
+when the request ends. Allow temporary disk space for concurrent responses.
+Negotiated hashing can require a complete object group in memory.
+After the last storage read the server rechecks access and the document
+lifecycle before capture or HTTP output. Capture and HTTP use the same
+verified bytes and exact `Content-Length`. The HTTP writer groups framing
+and data into blocks of up to 256 KiB and reads file ranges directly into
+the response pipe.
+
+For ordinary in-memory results, `FssHttpSubResponse.SetBinaryResponse` prepares binary framing and borrows
 the data-element buffers. `MtomResponseMessage` writes those segments between
 the multipart headers and boundaries. Capture and HTTP use the same prepared
 message and content length. Keep borrowed buffers unchanged until both writes

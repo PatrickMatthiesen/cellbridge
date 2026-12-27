@@ -124,7 +124,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
     internal async ValueTask<CellExecution> ExecuteAsync(Guid id, DocumentPartitionKind kind,
         FsshttpbCellRequest request, IReadOnlyDictionary<string, string> attributes,
         CellBridgeActor actor, DocumentPackage? expectedPackage, CancellationToken cancellationToken,
-        DocumentHead? resolved, bool ownsPackage)
+        DocumentHead? resolved, bool ownsPackage, QueryResponseSpool? querySpool = null)
     {
         ArgumentNullException.ThrowIfNull(actor);
         var response = new FsshttpbResponse();
@@ -146,7 +146,8 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
         {
             // Each operation has its own publication boundary. Queries keep
             // their own knowledge/constraints and share a union of immutable payloads.
-            var queries = new QueryChangesResponseAssembler(response, provider.Limits.MaxGraphBytes, request.HashOptions, hashing);
+            var queries = new QueryChangesResponseAssembler(response, provider.Limits.MaxGraphBytes, request.HashOptions,
+                hashing, querySpool);
             for (int i = 0; i < request.SubRequests.Count; i++)
             {
                 var operation = request.SubRequests[i];
@@ -213,10 +214,11 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                 }
                 if (operation.RequestType == RequestTypes.QueryChanges)
                 {
+                    querySpool?.Observe(state);
                     var query = await QueryPartitionAsync(id, selectedKind, operation, operationActor,
-                        selectedKind == DocumentPartitionKind.FileContents ? expectedPackage : null, cancellationToken);
+                        selectedKind == DocumentPartitionKind.FileContents ? expectedPackage : null, cancellationToken, querySpool);
                     state = query.State;
-                    queries.Append(query.Response, operation.Data as QueryChangesSubRequestData);
+                    queries.Append(query.Response, operation.Data as QueryChangesSubRequestData, cancellationToken);
                     continue;
                 }
                 switch (operation.RequestType)
@@ -241,7 +243,8 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
         {
             return Cancelled();
         }
-        catch (Exception ex) when (accepted.Count != 0 && AcceptedSaveException.CanWrap(ex))
+        catch (Exception ex) when (accepted.Count != 0 && (AcceptedSaveException.CanWrap(ex) ||
+            querySpool?.ObservedQueries.ContainsKey(id) == true && ex is (UnauthorizedAccessException or InvalidDataException)))
         {
             throw AcceptedSaveException.Wrap(accepted.ToImmutable(), ex);
         }

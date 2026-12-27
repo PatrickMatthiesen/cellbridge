@@ -49,9 +49,26 @@ public sealed class FileSystemContentWriteTests
         var corrupt = new byte[length];
         await File.WriteAllBytesAsync(path, corrupt);
         await Assert.ThrowsAsync<StorageCorruptionException>(() => store.WriteAsync(new MemoryStream(bytes)).AsTask());
+        await Assert.ThrowsAsync<StorageCorruptionException>(() =>
+            ((IContentStore)store).WritePreparedAsync([new(bytes)], default).AsTask());
         await Assert.ThrowsAsync<StorageCorruptionException>(() => store.OpenReadAsync(handle).AsTask());
         Assert.Equal(path, Assert.Single(Directory.GetFiles(root)));
         Assert.Equal(corrupt, await File.ReadAllBytesAsync(path));
+    }
+
+    [Fact]
+    public async Task PreparedBuffersPublishOnceAndRespectObjectLimits()
+    {
+        using var files = new PortabilityTests.TemporaryFiles();
+        var root = files.Path("objects");
+        IContentStore store = new FileSystemContentStore(root, maxObjectBytes: 65537);
+        Assert.IsAssignableFrom<IPreparedContentWriter>(store);
+        var item = new PreparedContent(RandomNumberGenerator.GetBytes(65537));
+        await store.WritePreparedAsync([item, item], default);
+        Assert.Equal(item.Bytes, await store.ReadVerifiedAsync(item.Handle));
+        await Assert.ThrowsAsync<StorageQuotaExceededException>(() =>
+            store.WritePreparedAsync([new(new byte[65538])], default).AsTask());
+        Assert.Single(Directory.GetFiles(root));
     }
 
     [Fact]
@@ -84,9 +101,11 @@ public sealed class FileSystemContentWriteTests
 public sealed class PostgreSqlFileSystemContentWriteTests
 {
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public Task InterruptedCommitLeavesOnlyReservationAndRetryPublishes(bool cancel) =>
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public Task InterruptedCommitLeavesOnlyReservationAndRetryPublishes(bool cancel, bool prepared) =>
         RepositoryTestDatabase.WithDatabase(new(), async source =>
         {
             using var files = new PortabilityTests.TemporaryFiles();
@@ -104,7 +123,10 @@ public sealed class PostgreSqlFileSystemContentWriteTests
                     else throw new NpgsqlException("Lost reservation commit reply.");
                 })).Options;
             var store = new PostgreSqlFileSystemContentStore(options, root);
-            var write = store.WriteAsync(new MemoryStream(bytes), cancellation.Token).AsTask();
+            Assert.IsAssignableFrom<IPreparedContentWriter>(store);
+            var item = new PreparedContent(bytes);
+            Task write = prepared ? store.WritePreparedAsync([item], cancellation.Token).AsTask()
+                : store.WriteAsync(new MemoryStream(bytes), cancellation.Token).AsTask();
             if (cancel) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write);
             else await Assert.ThrowsAsync<StorageUnavailableException>(() => write);
             Assert.Empty(Directory.GetFiles(root));
@@ -118,6 +140,7 @@ public sealed class PostgreSqlFileSystemContentWriteTests
                 Assert.False(await reader.ReadAsync());
             }
             var retry = new PostgreSqlFileSystemContentStore(source, root);
+            if (prepared) await retry.WritePreparedAsync([item], default);
             var handle = await retry.WriteAsync(new MemoryStream(bytes));
             Assert.Equal(new ContentHandle(digest, bytes.Length, digest), handle);
             Assert.Equal(bytes, await retry.ReadVerifiedAsync(handle));
@@ -143,6 +166,8 @@ public sealed class PostgreSqlFileSystemContentWriteTests
                 await insert.ExecuteNonQueryAsync();
             }
             await Assert.ThrowsAsync<StorageCorruptionException>(() => store.WriteAsync(new MemoryStream(bytes)).AsTask());
+            await Assert.ThrowsAsync<StorageCorruptionException>(() =>
+                store.WritePreparedAsync([new(bytes)], default).AsTask());
             Assert.Empty(Directory.GetFiles(root));
         });
 

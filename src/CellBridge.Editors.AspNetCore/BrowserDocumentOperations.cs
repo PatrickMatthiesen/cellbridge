@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CellBridge.AspNetCore;
+using CellBridge.Client;
 using CellBridge.Client.Excel;
 using CellBridge.Client.PowerPoint;
 using CellBridge.Storage.Abstractions;
@@ -70,6 +71,15 @@ internal static partial class BrowserDocumentEndpoints
                 operations: true, async (opened, access) =>
                 {
                     var version = isWrite ? expectedVersion! : Version(opened.Package);
+                    if (opened.Content is ChunkMapStream indexed)
+                    {
+                        if (command is ExcelDocumentCommand excel && excel.IsValid() &&
+                            (excel.Version is null || excel.Version == version))
+                            await OfficePackagePrefetch.WarmWorkbookOperationAsync(indexed, excel, ct);
+                        else if (command is PowerPointDocumentCommand slides &&
+                            PowerPointDocumentPackage.Validate(slides) is null && (slides.Version is null || slides.Version == version))
+                            await OfficePackagePrefetch.WarmPresentationOperationAsync(indexed, slides, ct);
+                    }
                     var (result, updatedPackage) = execute(opened.Content, command, version,
                         access.HasFlag(DocumentAccess.Write), ct);
                     using var updated = updatedPackage;

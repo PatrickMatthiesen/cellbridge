@@ -1,6 +1,8 @@
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using CellBridge.AspNetCore;
 using CellBridge.FssHttpB;
+using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using CellBridge.TestFixtures;
 using CellBridge.Tests;
@@ -75,7 +77,7 @@ public sealed class SavePayloadOwnershipTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task SaveUsesSnapshotAfterCallerClearsInlineOrBlobPayload(bool blob)
+    public async Task RepreparingAfterCallerClearsPayloadReusesOwnedBytesAndHandles(bool blob)
     {
         var provider = StorageTestDocuments.Memory();
         var service = new CellBridgeDocumentService(provider);
@@ -93,12 +95,49 @@ public sealed class SavePayloadOwnershipTests
         var (keys, graph) = owned.ReadGraphRequest();
         var preparation = await provider.Documents.PrepareSaveAsync(head.ResourceId,
             new(0, owned.Identity.Operation, keys) { IncludeBindings = true, Graph = graph });
-        var prepared = await owned.PrepareAsync(preparation!, StorageTestDocuments.Admission(head),
-            new Dictionary<string, string>(), provider.Documents, provider.Content, provider.Limits, default, _ => true);
+        var recording = new RecordingStore(provider.Content);
+        var admission = StorageTestDocuments.Admission(head);
+        using var staging = new DocumentStagingContent(provider.Documents, recording, admission, provider.Limits);
+        ValueTask<IndexedPreparedSave> Prepare() => owned.PrepareAsync(preparation!, admission,
+            new Dictionary<string, string>(), provider.Documents, staging, provider.Limits, default, _ => true);
+        Assert.NotNull((await Prepare()).Publication);
+        var prepared = await Prepare();
         var publication = Assert.IsType<PreparedDocumentPublication>(prepared.Publication);
-        var result = await provider.Documents.PublishAsync(publication);
+        Assert.Equal(2, recording.Batches.Count);
+        var first = recording.Batches[0];
+        var second = recording.Batches[1];
+        var added = publication.Partitions.SelectMany(part => part.AddedElements).ToArray();
+        Assert.NotEmpty(added);
+        Assert.Equal(added.Length + 1, second.Length);
+        Assert.Same(publication.Receipt.Response, second[^1].Handle);
+        for (int i = 0; i < second.Length - 1; i++)
+        {
+            Assert.Same(first[i].Bytes, second[i].Bytes);
+            Assert.Same(first[i].Handle, second[i].Handle);
+            Assert.Contains(added, element => ReferenceEquals(element.Payload, second[i].Handle));
+            Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(second[i].Bytes)), second[i].Handle.Sha256);
+        }
+        var result = await staging.PublishAsync(publication, default);
         Assert.Equal(PublicationStatus.Accepted, result.Status);
         Assert.Equal(fixture.Bytes, await StorageTestDocuments.PackageAsync(provider, result.Current.Package));
+    }
+
+    private sealed class RecordingStore(IContentStore inner) : IContentStore, IPreparedContentWriter
+    {
+        public List<PreparedContent[]> Batches { get; } = [];
+        public bool Durable => inner.Durable;
+        public bool Shared => inner.Shared;
+
+        public ValueTask WritePreparedAsync(PreparedContent[] batch, CancellationToken cancellationToken)
+        {
+            Batches.Add(batch);
+            return inner.WritePreparedAsync(batch, cancellationToken);
+        }
+
+        public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default) =>
+            inner.OpenReadAsync(handle, cancellationToken);
+        public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("Staging lost the prepared handle.");
     }
 
     private sealed class RecordingStream : MemoryStream

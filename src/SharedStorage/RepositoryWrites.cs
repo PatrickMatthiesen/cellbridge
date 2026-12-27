@@ -145,7 +145,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             if (!DocumentControlReducer.Access(head, admission).HasFlag(DocumentAccess.Write)) return false;
             if (limits.RetainLatestRevisions is not null && head.Counters.Revisions >= limits.MaxHistoryRevisions)
             {
-                var removable = await PlanRevisionPruningAsync(db, head, cancellationToken);
+                var (removable, _, _) = await PlanRevisionPruningAsync(db, head, cancellationToken);
                 StorageLimits.Check("history revisions", head.Counters.Revisions + 1L - removable.Length, limits.MaxHistoryRevisions);
             }
             var references = await PrefetchAsync(db, db.Set<RepositoryReferenceRow>().AsNoTracking().Where(value => value.ResourceId == head.ResourceId),

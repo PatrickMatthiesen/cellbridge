@@ -163,7 +163,12 @@ public sealed class StorageProvider(IDocumentRepository documents, IContentStore
             return await IndexedDocumentGraph.LoadPackageChunkMapAsync(package.Root, bindings, Documents, Limits, ct);
         }, Content, Limits.MaxDocumentBytes, Limits.MaxObjectBytes,
         includeZipIndex ? (package, ct) => Documents.ReadPackageIndexAsync(
-            package.ResourceId, package.LifecycleGeneration, package.PackageDigest, ct) : null);
+            package.ResourceId, package.LifecycleGeneration, package.PackageDigest, ct) : null)
+        {
+            WasPruned = async (package, ct) =>
+                await Documents.ReadRevisionAsync(package.ResourceId, package.RevisionNumber, ct) is { } selected &&
+                selected.Current.ResourceId == package.ResourceId && IsPrunedRevision(selected, package),
+        };
 
     public void Require(bool durable, bool multipleInstances)
     {

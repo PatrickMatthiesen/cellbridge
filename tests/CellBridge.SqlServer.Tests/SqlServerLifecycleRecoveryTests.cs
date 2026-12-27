@@ -120,7 +120,12 @@ public sealed class SqlServerLifecycleRecoveryTests(SqlServerFixture fixture)
         var snapshot = Assert.Single(recovery.Snapshots);
         Assert.Equal(new ulong[] { 2, 3, 6, 7, 8 }, snapshot.ApplicationRevisions.Select(revision => revision.RevisionNumber));
         Assert.Equal(new ulong[] { 6, 7, 8 }, snapshot.Deliveries.Select(delivery => delivery.Package.RevisionNumber));
+        AssertPackageIndexes(snapshot);
         Assert.Equal(NormalizedDocumentRecovery.StoredBytes(snapshot), head.Counters.StoredBytes);
+        var rejected = await SqlServerDocuments.RejectSaveAsync(reopened, head, "next pending delivery");
+        Assert.Contains("history revisions", Assert.Single(rejected.Response.SubResponses).Error!.ErrorMessage);
+        Assert.Equal(SqlServerDocuments.SnapshotJson(recovery),
+            SqlServerDocuments.SnapshotJson(await reopened.Documents.CaptureRecoveryAsync()));
 
         var target = await SqlServerDocuments.CreateAsync(fixture, limits);
         var destination = target.Provider();
@@ -133,6 +138,14 @@ public sealed class SqlServerLifecycleRecoveryTests(SqlServerFixture fixture)
         var pending = (await destination.Documents.ReadNextDeliveryAsync(id))!;
         Assert.Equal(6UL, pending.Revision.Package.RevisionNumber);
         Assert.Equal(pendingBytes, await SqlServerDocuments.PackageAsync(destination, pending.Revision.Package));
+
+        var completed = await destination.Documents.UpdateDeliveryAsync(new DocumentDeliveryCommand.Complete(id, pending, "remote-1"));
+        Assert.True(completed.Applied);
+        head = await SqlServerDocuments.SaveAsync(destination, completed.Current!, "next pending delivery");
+        var drained = Assert.Single((await destination.Documents.CaptureRecoveryAsync()).Snapshots);
+        Assert.Equal(new ulong[] { 2, 3, 7, 8, 9 }, drained.ApplicationRevisions.Select(revision => revision.RevisionNumber));
+        AssertPackageIndexes(drained);
+        Assert.Equal(NormalizedDocumentRecovery.StoredBytes(drained), head.Counters.StoredBytes);
     }
 
     [Fact]
@@ -147,12 +160,13 @@ public sealed class SqlServerLifecycleRecoveryTests(SqlServerFixture fixture)
         var proposal = await SqlServerDocuments.ProposalAsync(provider, initial, bytes);
         var before = SqlServerDocuments.SnapshotJson(await provider.Documents.CaptureRecoveryAsync());
 
-        var fault = new FailRetainedPublicationCommit();
+        var fault = new FailRetainedPublicationCommit(initial.Package.PackageDigest);
         var failingService = new CellBridgeDocumentService(database.Provider(fault));
         var attributes = new Dictionary<string, string>();
         await Assert.ThrowsAsync<StorageUnavailableException>(() => failingService.ExecuteAsync(id, DocumentPartitionKind.FileContents,
             proposal, attributes, actor).AsTask());
         Assert.True(fault.OldRevisionWasDeleted);
+        Assert.True(fault.OldIndexWasDeleted);
 
         var reopened = database.Provider();
         Assert.Equal(before, SqlServerDocuments.SnapshotJson(await reopened.Documents.CaptureRecoveryAsync()));
@@ -164,6 +178,9 @@ public sealed class SqlServerLifecycleRecoveryTests(SqlServerFixture fixture)
         Assert.Equal(1, page.Current.Counters.Revisions);
         Assert.Equal(1, page.Current.Counters.SaveReceipts);
         Assert.Equal(bytes, await SqlServerDocuments.PackageAsync(reopened, page.Current.Package));
+        var snapshot = Assert.Single((await reopened.Documents.CaptureRecoveryAsync()).Snapshots);
+        AssertPackageIndexes(snapshot);
+        Assert.Equal(NormalizedDocumentRecovery.StoredBytes(snapshot), page.Current.Counters.StoredBytes);
         await database.AssertInventoryAsync();
     }
 
@@ -209,9 +226,14 @@ public sealed class SqlServerLifecycleRecoveryTests(SqlServerFixture fixture)
         await target.AssertInventoryAsync();
     }
 
-    private sealed class FailRetainedPublicationCommit : DbTransactionInterceptor
+    private static void AssertPackageIndexes(NormalizedDocumentSnapshot snapshot) =>
+        Assert.Equal(snapshot.ApplicationRevisions.Select(revision => revision.Package.PackageDigest).Distinct().Order(StringComparer.Ordinal),
+            snapshot.PackageIndexes.Select(index => index.PackageDigest).Order(StringComparer.Ordinal));
+
+    private sealed class FailRetainedPublicationCommit(string expiredDigest) : DbTransactionInterceptor
     {
         public bool OldRevisionWasDeleted { get; private set; }
+        public bool OldIndexWasDeleted { get; private set; }
 
         public override async ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
             TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
@@ -223,6 +245,12 @@ public sealed class SqlServerLifecycleRecoveryTests(SqlServerFixture fixture)
             command.Transaction = transaction;
             command.CommandText = "SELECT COUNT(*) FROM cellbridge_documents.repository_revisions WHERE RevisionNumber = 1";
             OldRevisionWasDeleted = Equals(0, await command.ExecuteScalarAsync(cancellationToken));
+            command.CommandText = "SELECT COUNT(*) FROM cellbridge_documents.repository_package_indexes WHERE PackageDigest = @digest";
+            var digest = command.CreateParameter();
+            digest.ParameterName = "@digest";
+            digest.Value = expiredDigest;
+            command.Parameters.Add(digest);
+            OldIndexWasDeleted = Equals(0, await command.ExecuteScalarAsync(cancellationToken));
             throw new IOException("Injected retention publication failure before commit");
         }
     }

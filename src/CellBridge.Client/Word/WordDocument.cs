@@ -27,7 +27,7 @@ public sealed class WordDocument
     public static WordDocument Open(byte[] package)
     {
         ArgumentNullException.ThrowIfNull(package);
-        WordPackage.CheckSize(package);
+        WordPackage.CheckSize(package.LongLength);
         return OpenSnapshot(new(package.ToArray()));
     }
 
@@ -150,11 +150,12 @@ public sealed class WordDocument
         _paragraphs = paragraphs;
     }
 
-    internal static WordMergeResult Merge(WordDocument original, WordDocument latest, IReadOnlyList<WordEdit> edits)
+    internal static (OfficePackageUpdate? Package, IReadOnlyList<WordEditConflict> Conflicts) Merge(
+        WordDocument original, WordDocument latest, IReadOnlyList<WordEdit> edits)
     {
         using var current = new WordPackage(latest.Snapshot, latest._parts);
         var conflicts = Apply(original._paragraphs, current, edits);
-        return conflicts.Count == 0 ? new(current.Save(), []) : new(null, conflicts);
+        return (conflicts.Count == 0 ? current.SaveForSession() : null, conflicts);
     }
 
     private static IReadOnlyList<WordEditConflict> Apply(WordParagraphs original, WordPackage latest, IReadOnlyList<WordEdit> edits)

@@ -1,11 +1,12 @@
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Metadata.Builders;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 
 namespace CellBridge.Storage.Shared;
 
 internal static class RepositoryModel
 {
+    internal const string BinaryKeyCollation = "Latin1_General_100_BIN2";
+
     internal static readonly (Type Type, string Table)[] Tables =
     [
         (typeof(RepositoryHeadRow), "heads"), (typeof(RepositoryCoordinationRow), "coordination"),
@@ -40,7 +41,12 @@ internal static class RepositoryModel
                     }
                     if (property.Name == "PathKey") column.HasColumnType(postgres ? "text" : "nvarchar(max)");
                     if (property.Name is not ("Json" or "PathKey")) column.HasMaxLength(property.Name == "Kind" ? 16 : 64).IsUnicode(false);
-                    if (property.Name == "PathKey") column.UseCollation(postgres ? "C" : "Latin1_General_100_BIN2");
+                    if (property.Name == "PathKey") column.UseCollation(postgres ? "C" : BinaryKeyCollation);
+                    if (!postgres && property.Name is not ("Json" or "PathKey" or "Kind"))
+                    {
+                        column.UseCollation(BinaryKeyCollation);
+                        if (property.Name is "PathHash" or "OperationHash" or "Sha256" or "PackageDigest") column.IsFixedLength();
+                    }
                 }
                 if (property.PropertyType == typeof(decimal) || property.PropertyType == typeof(decimal?)) column.HasPrecision(20, 0);
                 if (property.PropertyType == typeof(Guid)) column.ValueGeneratedNever();
@@ -77,6 +83,8 @@ internal static class RepositoryModel
         model.Entity<RepositoryDeliveryRow>().HasIndex(x => new { x.ResourceId, x.Sequence }).HasDatabaseName("IX_repository_deliveries_0").IsUnique();
         model.Entity<RepositoryReferenceRow>().HasKey(x => new { x.ResourceId, x.ObjectKey });
         model.Entity<RepositoryReferenceRow>().Property(x => x.IsPending).HasDefaultValue(false);
+        model.Entity<RepositoryReferenceRow>().HasIndex(x => x.IsPending).HasDatabaseName("IX_repository_references_pending")
+            .HasFilter(postgres ? "\"IsPending\" = true" : "[IsPending] = 1");
         model.Entity<RepositoryReferenceRow>().Property(x => x.AdmissionBytes).HasDefaultValue(0L);
         model.Entity<RepositoryPackageIndexRow>().HasKey(x => new { x.ResourceId, x.Lifecycle, x.PackageDigest });
         foreach (var (type, table) in Tables)

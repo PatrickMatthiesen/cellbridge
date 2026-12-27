@@ -9,7 +9,7 @@ public sealed partial class CellBridgeDocumentService
 {
     private async ValueTask<CellExecution> QueryPartitionAsync(Guid id, DocumentPartitionKind kind,
         FsshttpbCellSubRequest operation, CellBridgeActor actor, DocumentPackage? expectedPackage,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, QueryResponseSpool? querySpool)
     {
         var request = operation.Data as QueryChangesSubRequestData;
         ulong? revisionNumber = null;
@@ -39,6 +39,7 @@ public sealed partial class CellBridgeDocumentService
                 controls = expired.Current;
                 Demand(actor, controls.Head, DocumentAccess.Read);
             }
+            querySpool?.Observe(controls.Head);
             if (unsupportedControls)
                 return new(FileQueryResponseBuilder.Unsupported(operation.RequestId), controls.Head);
             var document = StoredDocument.RestoreControl(controls);
@@ -62,6 +63,7 @@ public sealed partial class CellBridgeDocumentService
         }
         if (read.Current.IsDeleted) throw MissingDocument();
         Demand(actor, read.Current, DocumentAccess.Read);
+        querySpool?.Observe(read.Current);
         // A host-managed save can race a replacement between query pages. Check
         // the authorized snapshot before following the old cell or reading payloads.
         if (expectedPackage is not null && (!MatchesPackageRevision(expectedPackage, read.Current) ||
@@ -184,6 +186,7 @@ public sealed partial class CellBridgeDocumentService
         {
             var selectedElements = new List<DataElement>(selection.PayloadIds.Count);
             List<int>? unloaded = null;
+            List<(DataElement Element, ContentHandle Handle)>? staged = null;
             for (int i = 0; i < read.Elements.Length; i++)
             {
                 if (!selection.PayloadIds.Contains(metadata[i].DataElementExtendedGuid)) continue;
@@ -192,10 +195,15 @@ public sealed partial class CellBridgeDocumentService
                     selectedElements.Add(existing);
                 else
                 {
-                    (unloaded ??= new(selection.PayloadIds.Count)).Add(i);
+                    if (querySpool is null)
+                        (unloaded ??= new(selection.PayloadIds.Count)).Add(i);
+                    else
+                        (staged ??= new(selection.PayloadIds.Count)).Add((metadata[i], element.Payload));
                     selectedElements.Add(metadata[i]);
                 }
             }
+            if (staged is not null)
+                await querySpool!.StageAsync(provider.Content, staged, provider.Limits.MaxObjectBytes, cancellationToken);
             if (unloaded is not null)
             {
                 var bytes = await provider.Content.ReadManyVerifiedAsync(
@@ -214,9 +222,15 @@ public sealed partial class CellBridgeDocumentService
             payloads = selectedElements;
         }
         var response = FileQueryResponseBuilder.Build(operation.RequestId, selection, payloads, request);
-        var current = await CurrentAsync(id, cancellationToken);
-        Demand(actor, current, DocumentAccess.Read);
-        if (current.LifecycleGeneration != read.Current.LifecycleGeneration) throw new UnauthorizedAccessException("The document lifecycle changed.");
+        // HTTP revalidates the query identity after the entire SOAP batch has
+        // finished reading storage. Direct execution returns the typed payload here.
+        if (querySpool is null)
+        {
+            var current = await CurrentAsync(id, cancellationToken);
+            Demand(actor, current, DocumentAccess.Read);
+            if (current.LifecycleGeneration != read.Current.LifecycleGeneration)
+                throw new UnauthorizedAccessException("The document lifecycle changed.");
+        }
         return new(response, read.Current);
 
         async ValueTask<CellExecution> MissingRevisionAsync()
@@ -233,14 +247,22 @@ public sealed partial class CellBridgeDocumentService
         {
             if (selectedScope != scope) throw new StorageCorruptionException("Cross-document graph reference.");
             if (elementId == indexId) { SerializeIndex(); return index; }
-            if (loaded.TryGetValue(elementId, out var cached)) return cached;
+            if (loaded.TryGetValue(elementId, out var cached)) return querySpool?.Materialize(cached) ?? cached;
             var element = descriptors is null
                 ? read.Elements.FirstOrDefault(e => e.Id == elementId)
                 : descriptors.GetValueOrDefault(elementId);
             element ??= (await provider.Documents.ReadElementsAsync(scope, [elementId], ct)).SingleOrDefault()
                     ?? throw new StorageCorruptionException("Missing selected graph element.");
-            var value = new DataElement((DataElementType)element.Type, StorageIds.Restore(element.Id), new(element.Serial.Guid, element.Serial.Value))
-            { Data = await provider.Content.ReadVerifiedAsync(element.Payload, provider.Limits.MaxObjectBytes, ct) };
+            var value = new DataElement((DataElementType)element.Type, StorageIds.Restore(element.Id),
+                new(element.Serial.Guid, element.Serial.Value));
+            if (querySpool is not null)
+            {
+                var wrapper = await querySpool.ReadWrapperAsync(provider.Content, value, element.Payload,
+                    provider.Limits.MaxObjectBytes, ct);
+                loaded.Add(elementId, value);
+                return wrapper;
+            }
+            value.Data = await provider.Content.ReadVerifiedAsync(element.Payload, provider.Limits.MaxObjectBytes, ct);
             loaded.Add(elementId, value);
             return value;
         }

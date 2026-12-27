@@ -84,10 +84,10 @@ internal static partial class WordEditingPackage
         Func<Document, T> action, int inputBufferCapacity = 0, LayoutMode layout = LayoutMode.None,
         RawOfficeZip.EditorInput? editorInput = null, RawOfficeZip.Snapshot? snapshot = null)
     {
-        if ((editorInput?.Length ?? bytes!.Length) > limits.MaxPackageBytes)
+        if ((editorInput?.Length ?? snapshot?.Length ?? bytes!.Length) > limits.MaxPackageBytes)
             throw new InvalidDataException(packageError);
         var budget = new PackageMemoryBudget(limits.MaxSessionBytes);
-        budget.Charge((editorInput?.AllocatedBytes ?? bytes!.LongLength) + inputBufferCapacity);
+        budget.Charge((editorInput?.AllocatedBytes ?? snapshot?.AllocatedBytes ?? bytes!.LongLength) + inputBufferCapacity);
         using var zip = PackageOperation(() => editorInput is null
             ? (snapshot ?? new RawOfficeZip.Snapshot(bytes!)).Open(limits, budget)
             : new RawOfficeZip(editorInput, limits, budget), packageError);

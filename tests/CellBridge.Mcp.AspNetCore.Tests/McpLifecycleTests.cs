@@ -79,6 +79,32 @@ public sealed class McpLifecycleTests
     }
 
     [Fact]
+    public async Task LosingReadAccessDuringSavedPackagePreparationDoesNotInstallTheRevision()
+    {
+        LifecycleRepository? repository = null;
+        await using var host = await McpTestHost.StartAsync(wrapRepository: inner => repository = new(inner));
+        var document = await host.CreateWorkbookAsync();
+        var id = document.ResourceId;
+        await host.SetPeerAccessAsync(id, DocumentAccess.Read | DocumentAccess.Write);
+        using var http = host.CreateHttp("peer");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+        var opened = await OpenAsync(mcp, new { resourceId = id });
+        var workbookHandle = Handle(opened);
+        repository!.OnNewPackage = async digest =>
+        {
+            if (digest == document.Package.PackageDigest) return;
+            repository.OnNewPackage = null;
+            await host.SetPeerAccessAsync(id, DocumentAccess.None);
+        };
+        var outcome = await SetNumberAsync(mcp, workbookHandle, 1, "A1", "11", Revision(opened));
+        Assert.Null(repository.OnNewPackage);
+        AssertWriteStatus(outcome, "OutcomeUnknown");
+        Assert.Equal(document.LatestRevisionNumber + 1, (await host.ReadControlAsync(id)).Head.LatestRevisionNumber);
+        await ErrorAsync(mcp, "list_sheets", new { workbookHandle });
+    }
+
+    [Fact]
     public async Task WritesRejoinAfterLosingTheirLockEvenWithinTheReadRenewalInterval()
     {
         await using var host = await McpTestHost.StartAsync(clock: new AdjustableClock(DateTimeOffset.UtcNow));
@@ -410,6 +436,16 @@ public sealed class McpLifecycleTests
 
     private sealed class LifecycleRepository(IDocumentRepository inner) : RepositoryTestProxy(inner)
     {
+        public Func<string, Task>? OnNewPackage;
+
+        public override async ValueTask<ValidatedZipIndex?> ReadPackageIndexAsync(Guid id, long lifecycleGeneration,
+            string packageDigest, CancellationToken ct = default)
+        {
+            var index = await base.ReadPackageIndexAsync(id, lifecycleGeneration, packageDigest, ct);
+            if (OnNewPackage is { } notify) await notify(packageDigest);
+            return index;
+        }
+
         public Func<CancellationToken, Task>? PauseNextFind;
         public volatile bool FailRelease;
         public Guid? FailReleaseForResource;

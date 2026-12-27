@@ -44,9 +44,9 @@ public sealed partial class PowerPointPresentationSession : IPowerPointDocumentS
         ArgumentNullException.ThrowIfNull(edit);
         return InSessionAsync(() => _session.ApplyAsync(baseRevision, (original, latest) =>
         {
-            var result = PowerPointPresentation.Merge(original, latest, edit);
-            return result.Succeeded
-                ? new(result.Presentation!.Snapshot.Bytes, [], result.AddedSlideId)
+            var result = PowerPointPresentation.MergeForSession(original, latest, edit);
+            return result.Conflict is null
+                ? new(result.Package, [], result.AddedSlideId)
                 : new(null, [result.Conflict!]);
         }, cancellationToken), cancellationToken);
     }

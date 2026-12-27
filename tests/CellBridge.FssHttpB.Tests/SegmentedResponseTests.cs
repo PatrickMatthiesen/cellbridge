@@ -52,4 +52,43 @@ public sealed class SegmentedResponseTests
         await response.WriteToAsync(stream);
         Assert.Equal(response.ToByteArray(), stream.ToArray());
     }
+
+    [Theory]
+    [InlineData(FsshttpbSerializationProfile.Current)]
+    [InlineData(FsshttpbSerializationProfile.SharePoint13_11)]
+    public async Task StreamedPackageMatchesRegularFramingAndHonorsCancellation(FsshttpbSerializationProfile profile)
+    {
+        var response = new FsshttpbResponse
+        {
+            DataElementPackage = new(),
+            SubResponses = { new() { RequestId = 1, RequestType = RequestTypes.QueryChanges, Data = new QueryChangesSubResponseData() },
+                new() { RequestId = 2, RequestType = RequestTypes.QueryAccess, Data = new QueryAccessSubResponseData() } },
+        };
+        var payloads = new Dictionary<DataElement, byte[]>();
+        foreach (int size in new[] { 0, 7, 120_000 })
+        {
+            var element = StorageManifestBuilder.BuildObjectDataBlobDataElement(new((uint)size, Guid.NewGuid()),
+                new(Guid.NewGuid(), (ulong)size), new byte[size]);
+            if (size == 0) element.Data = [];
+            response.DataElementPackage.DataElements.Add(element);
+            payloads.Add(element, element.Data!);
+        }
+        var expected = response.ToByteArray(profile);
+        foreach (var element in payloads.Keys) element.Data = null;
+        using var output = new MemoryStream();
+        using var cancellation = new CancellationTokenSource();
+        var (length, write) = response.PrepareStreamedPackage(profile, element => payloads[element].LongLength,
+            async (element, destination, token) =>
+            {
+                await destination.WriteAsync(payloads[element], token);
+                if (token.CanBeCanceled) await cancellation.CancelAsync();
+            }, CancellationToken.None);
+        await write(output, CancellationToken.None);
+        Assert.Equal(expected.LongLength, length);
+        Assert.Equal(expected, output.ToArray());
+
+        output.SetLength(0);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write(output, cancellation.Token).AsTask());
+        Assert.InRange(output.Length, 1, expected.LongLength - 1);
+    }
 }

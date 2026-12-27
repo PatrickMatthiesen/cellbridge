@@ -110,7 +110,7 @@ internal static class ZipChunking
         return boundaries.ToArray();
     }
 
-    private static bool IsXmlPart(ReadOnlySpan<byte> name)
+    internal static bool IsXmlPart(ReadOnlySpan<byte> name)
     {
         // OPC allows a picture at a nonstandard path, including .bin parts.
         // Coalesce only recognized small XML records into a shared leaf.

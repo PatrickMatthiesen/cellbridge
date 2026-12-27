@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using CellBridge.AspNetCore;
+using CellBridge.Client;
 using CellBridge.FssHttp;
 using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.Antiforgery;
@@ -20,12 +21,13 @@ internal static partial class BrowserDocumentEndpoints
             RunAsync(context, id, format, actor => ListVersionsAsync(context, id, actor, documents, antiforgery, format)));
         versions.MapGet("/{revision}", (Guid id, string revision, HttpContext context, CellBridgeDocumentService documents,
             IAntiforgery antiforgery) => RunAsync(context, id, format, actor =>
-                ReadVersionAsync(context, id, revision, actor, documents, format, opened =>
+                ReadVersionAsync(context, id, revision, actor, documents, format, async opened =>
                 {
+                    await OfficePackagePrefetch.WarmAsync(opened.Content, context.RequestAborted);
                     var content = read(opened.Content, null);
                     var view = View(context, antiforgery, opened.Current.Path, opened.Package, actor,
                         canWrite: false, mergeScope: null, mount: null);
-                    return Task.FromResult(respond(view, content, ReadImageDigestHeader(context.Request), default));
+                    return respond(view, content, ReadImageDigestHeader(context.Request), default);
                 })));
         versions.MapGet("/{revision}/download", (Guid id, string revision, HttpContext context, CellBridgeDocumentService documents) =>
             RunAsync(context, id, format, actor => DownloadPackageAsync(context, id, revision, actor, documents, format, mediaType)));
@@ -120,6 +122,7 @@ internal static partial class BrowserDocumentEndpoints
             // A reloaded list can cross a lifecycle change even while the old preview is on screen.
             if (opened.Current.Package != head.Package || Version(opened.Package) != sourceVersion) return Stale(format);
             // Validate the same immutable package that native restore will publish, using the editor's normal limits.
+            await OfficePackagePrefetch.WarmAsync(opened.Content, ct);
             _ = read(opened.Content, null);
 
             var latest = await ResolveVersionHeadAsync(documents, id, actor, ct);

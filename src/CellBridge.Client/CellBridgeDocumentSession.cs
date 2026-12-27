@@ -14,7 +14,7 @@ using CellBridge.Storage.Abstractions;
 namespace CellBridge.Client;
 
 /// <summary>Maintains the protocol state for one open Office document.</summary>
-public sealed class CellBridgeDocumentSession : IAsyncDisposable
+public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
 {
     public const string ExcelSchemaLockId = "{29358EC1-E813-4793-8E70-ED0344E7B73C}";
 
@@ -186,7 +186,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             ThrowIfClosing();
             var current = State;
             var editors = await QueryPartitionAsync(StoredDocument.EditorsTablePartitionId, null,
-                _options.MaxGraphBytes - current.File.Size - (current.Metadata?.Size ?? 0), cancellationToken);
+                _options.MaxGraphBytes - (current.File?.Size ?? 0) - (current.Metadata?.Size ?? 0), cancellationToken);
             Volatile.Write(ref _state, current with { Editors = editors });
             return GetEditors();
         }
@@ -220,15 +220,12 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
 
     /// <summary>Synchronizes all partitions and returns the published revision without copying the Office package.</summary>
     public async Task<string> SyncRevisionAsync(CancellationToken cancellationToken = default) =>
-        (await SyncForReadAsync(cancellationToken).ConfigureAwait(false)).Revision;
+        (await SyncStateAsync(explicitSync: true, cancellationToken).ConfigureAwait(false)).Revision;
 
-    internal Task<CellBridgeDocumentSnapshot> SyncForReadAsync(CancellationToken cancellationToken) =>
-        SyncAsync(explicitSync: true, detached: false, cancellationToken);
+    private async Task<CellBridgeDocumentSnapshot> SyncAsync(bool explicitSync, bool detached, CancellationToken cancellationToken) =>
+        Snapshot(await SyncStateAsync(explicitSync, cancellationToken).ConfigureAwait(false), detached);
 
-    internal Task<CellBridgeDocumentSnapshot> SyncForEditAsync(CancellationToken cancellationToken) =>
-        SyncAsync(explicitSync: false, detached: false, cancellationToken);
-
-    private async Task<CellBridgeDocumentSnapshot> SyncAsync(bool explicitSync, bool detached, CancellationToken cancellationToken)
+    private async Task<SessionState> SyncStateAsync(bool explicitSync, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);
         try
@@ -238,7 +235,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 throw new InvalidOperationException("Retry the unresolved save with its original revision and package before syncing.");
             if (!explicitSync && _fileNeedsRefresh)
                 throw new InvalidOperationException("Call SyncAsync and inspect the document before editing after an unverified save.");
-            return Snapshot(await SyncCoreAsync(cancellationToken), detached);
+            return await SyncCoreAsync(cancellationToken);
         }
         finally { _gate.Release(); }
     }
@@ -267,12 +264,14 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             ThrowIfClosing();
             if (_options.Mode == CellBridgeDocumentSessionMode.Reader)
                 throw new InvalidOperationException("A reader session cannot commit changes.");
+            if (_transport is IHostOfficePackageTransport)
+                throw new InvalidOperationException("An in-process Office package session requires a host delta.");
             if (_fileNeedsRefresh)
                 throw new InvalidOperationException("Sync and inspect the document before attempting another save.");
 
             var current = State;
             if (_pending is { } existing && (existing.Revision != expectedRevision ||
-                !package.Span.SequenceEqual(existing.Package)))
+                existing.Package is null || !package.Span.SequenceEqual(existing.Package)))
                 throw new InvalidOperationException("A save is unresolved. Retry it with its original revision and package.");
             // Check the host's immutable package under the gate, without making a public snapshot.
             if (expectedRevision != current.Revision ||
@@ -287,7 +286,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 var bytes = takeOwnership &&
                     MemoryMarshal.TryGetArray(package, out var segment) && segment.Array is { } owned &&
                     owned.Length == package.Length ? owned : package.ToArray();
-                var (binary, packageDigest) = current.File.CreateSave(current.FileCell, bytes,
+                var (binary, packageDigest) = current.File!.CreateSave(current.FileCell!, bytes,
                     _options.MaxGraphBytes - current.AuxiliaryGraphBytes);
                 _lastSubmittedPackageDigest = packageDigest;
                 var upload = CreateCellRequest(Guid.Empty, binary);
@@ -332,24 +331,11 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             edit.Length > _options.MaxPackageBytes || edit.ParentChunkMap.PackageDigest != expected.PackageDigest)
             throw new InvalidOperationException("The selected document does not match the host edit.");
 
-        var root = expected.Root;
-        var index = IndexedDocumentGraph.Restore(root.StorageIndex);
-        var cell = IndexedDocumentGraph.Restore(root.Cell);
-        var manifest = await repository.FindMappingAsync(root.Scope, root.StorageIndex, new(IndexedMappingKind.Manifest), cancellationToken);
-        var currentCell = await repository.FindMappingAsync(root.Scope, root.StorageIndex, new(IndexedMappingKind.Cell, root.Cell), cancellationToken);
-        if (manifest is null || currentCell is null)
+        var index = IndexedDocumentGraph.Restore(expected.Root.StorageIndex);
+        var prepared = await PrepareDeltaAsync(edit, expected, repository, _options.MaxGraphBytes, cancellationToken);
+        if (prepared is not { } delta)
             return new(CellBridgeCommitStatus.Conflict, index.ToString());
-
-        var prior = new DataElement(DataElementType.StorageIndexDataElementData, index, SerialNumber.Null)
-        {
-            Data = StorageIndexPatch.Serialize([
-                new(StreamObjectTypeHeaderStart.StorageIndexManifestMapping, null, null,
-                    IndexedDocumentGraph.Restore(manifest.Target), new(manifest.Serial.Guid, manifest.Serial.Value)),
-                new(StreamObjectTypeHeaderStart.StorageIndexCellMapping, null, cell,
-                    IndexedDocumentGraph.Restore(currentCell.Target), new(currentCell.Serial.Guid, currentCell.Serial.Value)),
-            ]),
-        };
-        var (binary, digest) = DocumentSessionGraph.CreateDeltaSave(prior, cell, edit, _options.MaxGraphBytes, cancellationToken);
+        var (binary, digest) = delta;
         _lastSubmittedPackageDigest = digest;
         var upload = CreateCellRequest(Guid.Empty, binary);
         upload.SubRequestDataAttributes["CoauthVersioning"] = "false";
@@ -369,7 +355,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     }
 
     internal bool HasPendingCommit(string revision, byte[] package) =>
-        Volatile.Read(ref _pending) is { } pending && pending.Revision == revision &&
+        Volatile.Read(ref _pending) is { Package: not null } pending && pending.Revision == revision &&
         package.AsSpan().SequenceEqual(pending.Package);
 
     internal bool CanRetryConditionalReview => !IsReader && Volatile.Read(ref _pending) is { HadAmbiguousResponse: true } &&
@@ -472,8 +458,9 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         _pending = null;
         _fileNeedsRefresh = true;
 
-        return await VerifyAcknowledgedSaveAsync(current, pending, response, save, outer.MayContainHotboxData,
-            cancellationToken);
+        return pending.HostEdit is { } edit
+            ? await VerifyHostSaveAsync(current, pending, edit, save, cancellationToken)
+            : await VerifyAcknowledgedSaveAsync(current, pending, response, save, outer.MayContainHotboxData, cancellationToken);
     }
 
     private async Task<CellBridgeCommitResult> VerifyAcknowledgedSaveAsync(SessionState current, PendingSave pending,
@@ -486,8 +473,8 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         {
             try
             {
-                var file = current.File.ApplySave(pending.Binary, response, save, maxGraphBytes);
-                next = VerifySavedFile(current, file, pending.Package);
+                var file = current.File!.ApplySave(pending.Binary, response, save, maxGraphBytes);
+                next = VerifySavedFile(current, file, pending.Package!);
             }
             catch (Exception error) when (error is InvalidDataException or IOException or ArgumentException or OverflowException)
             {
@@ -501,7 +488,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 // Query without retained elements or knowledge so the server supplies its own serials and mappings.
                 var file = await QueryPartitionAsync(Guid.Empty, null, maxGraphBytes, cancellationToken,
                     receiptMayContainHotboxData ? QueryPurpose.VerifyCachedSave : QueryPurpose.VerifySave);
-                next = VerifySavedFile(current, file, pending.Package);
+                next = VerifySavedFile(current, file, pending.Package!);
             }
             catch (Exception refreshError) when (IsAmbiguous(refreshError) ||
                 refreshError is CellBridgeProtocolException or ArgumentException or OverflowException)
@@ -665,6 +652,9 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     private async Task<SessionState> SyncCoreAsync(CancellationToken cancellationToken)
     {
         var current = Volatile.Read(ref _state);
+        if (_transport is IHostOfficePackageTransport host)
+            return await SyncHostPackageAsync(host, current, cancellationToken);
+
         long maxFileGraphBytes = _options.MaxGraphBytes - (current?.AuxiliaryGraphBytes ?? 0);
         var knownFile = _fileNeedsRefresh ? null : current?.File;
         var (file, fileGraph) = _options.HostManagedCommit.HasValue
@@ -695,7 +685,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             // knowledge so new snapshots can replace old ones without retaining history.
             var editors = await QueryPartitionAsync(StoredDocument.EditorsTablePartitionId, null,
                 _options.MaxGraphBytes - file.Size - metadata.Size, cancellationToken);
-            if (current is not null && ReferenceEquals(current.File.Index, file.Index))
+            if (current?.File is { } previous && ReferenceEquals(previous.Index, file.Index))
             {
                 next = current with { File = file, Metadata = metadata, Editors = editors };
             }
@@ -729,10 +719,10 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         if (expectedPackage is not null && !graph.ContentEquals(expectedPackage, _options.MaxPackageBytes))
             throw new InvalidDataException("The file graph does not reproduce the proposed package.");
         var package = expectedPackage ?? graph.Materialize(_options.MaxPackageBytes);
-        if (current is not null && current.File.Index.DataElementExtendedGuid.Equals(file.Index.DataElementExtendedGuid) &&
+        if (current?.File is { } previousFile && previousFile.Index.DataElementExtendedGuid.Equals(file.Index.DataElementExtendedGuid) &&
             !(current.Package is { } previous
                 ? package.AsSpan().SequenceEqual(previous)
-                : current.File.ReadFile().ContentEquals(package, _options.MaxPackageBytes)))
+                : previousFile.ReadFile().ContentEquals(package, _options.MaxPackageBytes)))
             throw new InvalidDataException("The file graph returned different package bytes under the same storage index.");
         return (graph.FileCell, package);
     }
@@ -1137,6 +1127,8 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             save?.MarkDispatched();
             execution = await _transport.ExecuteAsync(request, cancellationToken);
         }
+        if (save?.HostEdit is not null)
+            save.Accepted = execution.AcceptedSaves is [var accepted] ? accepted : null;
         if (execution.IsCancelled)
             throw new OperationCanceledException("The response is incomplete.", cancellationToken);
         if (execution.Response.Fault is { } fault)
@@ -1236,25 +1228,32 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     private CellBridgeDocumentSnapshot Snapshot(SessionState state, bool detached) =>
         new(state.Revision, state.Package is { } bytes
             ? detached ? bytes.ToArray() : bytes
-            : state.File.ReadFile().Materialize(_options.MaxPackageBytes));
+            : state.HostFile is { Stream: { } source }
+                ? ReadPackageBytes(source)
+                : state.File!.ReadFile().Materialize(_options.MaxPackageBytes));
 
-    private sealed record SessionState(DocumentSessionGraph File, DocumentSessionGraph? Metadata,
-        DocumentSessionGraph? Editors, CellId FileCell, byte[]? Package)
+    private sealed record SessionState(DocumentSessionGraph? File, DocumentSessionGraph? Metadata,
+        DocumentSessionGraph? Editors, CellId? FileCell, byte[]? Package)
     {
-        internal string Revision => File.Index.DataElementExtendedGuid.ToString();
+        internal string Revision => HostFile?.Stream?.Package is { } package
+            ? IndexedDocumentGraph.Restore(package.Root.StorageIndex).ToString()
+            : File!.Index.DataElementExtendedGuid.ToString();
         internal long AuxiliaryGraphBytes => (Metadata?.Size ?? 0) + (Editors?.Size ?? 0);
         internal (long Length, string Digest)? PackageDigest { get; init; }
+        internal RawOfficeZip.Snapshot? HostFile { get; init; }
 
         internal bool MatchesPackage(DocumentPackage expected) => PackageDigest is { } digest
             ? digest == (expected.Length, expected.PackageDigest)
             : Package is { } package && package.LongLength == expected.Length &&
-              File.ReadFile().GetPackageDigest(Math.Max(expected.Length, 1)) == (expected.Length, expected.PackageDigest);
+              File!.ReadFile().GetPackageDigest(Math.Max(expected.Length, 1)) == (expected.Length, expected.PackageDigest);
     }
 
-    private sealed record PendingSave(string Revision, byte[] Package, FsshttpbCellRequest Binary, CellStorageRequest Request)
+    private sealed record PendingSave(string Revision, byte[]? Package, FsshttpbCellRequest Binary, CellStorageRequest Request)
     {
         internal bool WasDispatched { get; set; }
         internal void MarkDispatched() => WasDispatched = true;
         internal bool HadAmbiguousResponse { get; set; }
+        internal HostSave? HostEdit { get; init; }
+        internal AcceptedSave? Accepted { get; set; }
     }
 }

@@ -8,6 +8,9 @@ namespace CellBridge.Storage.PostgreSql;
 
 internal sealed partial class PostgreSqlDocumentDatabase
 {
+    public bool SupportsSequentialChunkReads(CellBridgeDbContext db) =>
+        db.Database.GetDbConnection() is NpgsqlConnection;
+
     public async Task<bool> TryInsertChunksAsync(CellBridgeDbContext db, IReadOnlyList<ChunkRow> chunks,
         CancellationToken ct)
     {

@@ -45,10 +45,63 @@ internal sealed partial class SqlServerDocumentDatabase : IDocumentDatabase<SqlS
 
     public static async Task CheckConfigurationAsync(SqlServerDocumentDbContext db, CancellationToken ct)
     {
-        var versions = await db.SchemaVersions.AsNoTracking().Select(row => row.Version).ToListAsync(ct);
-        if (versions.Count != 1 || versions[0] != 1)
-            throw new StorageUnavailableException("Document schema version 1 is required. Run explicit storage initialization.");
+        await CheckSchemaVersionAsync(db, ct);
         await CheckDurabilityAsync(db, ct);
+    }
+
+    internal static async Task CheckSchemaVersionAsync(SqlServerDocumentDbContext db, CancellationToken ct)
+    {
+        var versions = await db.SchemaVersions.AsNoTracking().OrderBy(row => row.Id).Take(2).ToListAsync(ct);
+        if (versions.Count != 1 || versions[0] is not { Id: 1, Version: 1 })
+            throw new StorageUnavailableException("Document schema version 1 is required. Run explicit storage initialization.");
+    }
+
+    internal static async Task CheckSchemaLayoutAsync(SqlServerDocumentDbContext db, CancellationToken ct)
+    {
+        var columns = await db.Database.SqlQueryRaw<SchemaColumn>("""
+            SELECT document_table.name AS TableName, document_column.name AS ColumnName,
+                TYPE_NAME(document_column.system_type_id) AS TypeName, document_column.max_length AS ByteLength,
+                document_column.collation_name AS Collation
+            FROM sys.tables document_table
+            JOIN sys.columns document_column ON document_column.object_id = document_table.object_id
+            WHERE document_table.schema_id = SCHEMA_ID(N'cellbridge_documents')
+            """).ToListAsync(ct);
+        var actual = columns.ToDictionary(column => (column.TableName, column.ColumnName));
+        foreach (var table in db.Model.GetRelationalModel().Tables)
+        foreach (var column in table.Columns)
+        {
+            if (!actual.TryGetValue((table.Name, column.Name), out var stored) ||
+                (column.StoreType is "varchar(64)" or "char(64)" &&
+                    (stored.TypeName != column.StoreType[..^4] || stored.ByteLength != 64 || stored.Collation != RepositoryModel.BinaryKeyCollation)))
+                throw new StorageUnavailableException("The document database does not match the normalized storage schema.");
+        }
+
+        var constraintsAndIndexes = await db.Database.SqlQueryRaw<int>("""
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM sys.check_constraints
+                WHERE parent_object_id = OBJECT_ID(N'cellbridge_documents.schema_version', N'U')
+                    AND name = N'schema_singleton' AND is_disabled = 0 AND is_not_trusted = 0
+            ) AND EXISTS (
+                SELECT 1 FROM sys.indexes idx
+                JOIN sys.index_columns key_column ON key_column.object_id = idx.object_id
+                    AND key_column.index_id = idx.index_id AND key_column.key_ordinal = 1
+                JOIN sys.columns col ON col.object_id = key_column.object_id AND col.column_id = key_column.column_id
+                WHERE idx.object_id = OBJECT_ID(N'cellbridge_documents.repository_references', N'U')
+                    AND idx.name = N'IX_repository_references_pending' AND idx.has_filter = 1
+                    AND idx.is_disabled = 0 AND col.name = N'IsPending'
+            ) THEN 1 ELSE 0 END AS Value
+            """).SingleAsync(ct);
+        if (constraintsAndIndexes != 1)
+            throw new StorageUnavailableException("The document database is missing normalized storage constraints or indexes.");
+    }
+
+    private sealed class SchemaColumn
+    {
+        public required string TableName { get; set; }
+        public required string ColumnName { get; set; }
+        public required string TypeName { get; set; }
+        public short ByteLength { get; set; }
+        public string? Collation { get; set; }
     }
 
     public static async Task CheckDurabilityAsync(SqlServerDocumentDbContext db, CancellationToken ct)
