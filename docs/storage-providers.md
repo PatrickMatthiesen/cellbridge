@@ -294,7 +294,10 @@ Host creation accepts opaque content as well as Office files. For DOCX, XLSX
 and PPTX paths it recognizes ZIPs by their signature or end record and
 validates them before writing graph elements. An opaque host seed has no
 ZIP index. Protocol file saves and whole-file Office uploads always require
-a valid package for the selected extension.
+a valid package for the selected extension. After a rename, internal recovery
+checks each Office revision using the main part in its own ZIP directory.
+Portable archives require an index for each revision and check every package
+against the selected path.
 
 For Office saves, CellBridge reads the ZIP end record and central directory,
 checks the file type and bounds each local record by the next record or

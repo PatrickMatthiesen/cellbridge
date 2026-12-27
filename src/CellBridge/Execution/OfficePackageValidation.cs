@@ -25,13 +25,17 @@ internal static class OfficePackageValidation
     private const uint LocalHeaderSignature = 0x04034b50;
     private const uint DataDescriptorSignature = 0x08074b50;
     private const int MaxZipEntries = 100_000;
+    private const string WordMainPart = "word/document.xml";
+    private const string WorkbookMainPart = "xl/workbook.xml";
+    private const string PresentationMainPart = "ppt/presentation.xml";
 
     private static readonly uint[] Crc32Table = BuildCrc32Table();
 
     internal static async ValueTask ValidateDocumentAsync(Stream content, string documentUrl,
         long maxExpandedBytes, CancellationToken cancellationToken)
     {
-        _ = await ValidateCoreAsync(content, chunkMap: null, documentUrl, maxExpandedBytes, parentIndex: null, cancellationToken);
+        _ = await ValidateCoreAsync(content, chunkMap: null, DocumentExtension(documentUrl), maxExpandedBytes,
+            parentIndex: null, cancellationToken);
     }
 
     internal static async ValueTask<ValidatedZipIndex> ValidateChunkedDocumentAsync(
@@ -41,7 +45,16 @@ internal static class OfficePackageValidation
         ValidatedZipIndex? parentIndex,
         CancellationToken cancellationToken)
     {
-        var result = await ValidateCoreAsync(content, content.ChunkMap, documentUrl, maxExpandedBytes, parentIndex, cancellationToken);
+        var result = await ValidateCoreAsync(content, content.ChunkMap, DocumentExtension(documentUrl), maxExpandedBytes,
+            parentIndex, cancellationToken);
+        return result.ToIndex(content.ChunkMap);
+    }
+
+    internal static async ValueTask<ValidatedZipIndex> ValidateRecoveryPackageAsync(
+        ChunkMapStream content, long maxExpandedBytes, CancellationToken cancellationToken)
+    {
+        var result = await ValidateCoreAsync(content, content.ChunkMap, requiredExtension: null, maxExpandedBytes,
+            parentIndex: null, cancellationToken);
         return result.ToIndex(content.ChunkMap);
     }
 
@@ -51,8 +64,11 @@ internal static class OfficePackageValidation
         long maxExpandedBytes,
         CancellationToken cancellationToken)
     {
-        return await ValidateCoreAsync(content, chunkMap: null, documentUrl, maxExpandedBytes, parentIndex: null, cancellationToken);
+        return await ValidateCoreAsync(content, chunkMap: null, DocumentExtension(documentUrl), maxExpandedBytes,
+            parentIndex: null, cancellationToken);
     }
+
+    private static string DocumentExtension(string documentUrl) => Path.GetExtension(documentUrl)?.ToLowerInvariant() ?? "";
 
     // Whole-file uploads are validated before the FSSHTTPD graph is built.
     // Bind new records to their final leaf slices only after resolving the graph.
@@ -86,14 +102,14 @@ internal static class OfficePackageValidation
     private static async ValueTask<ValidatedDocumentResult> ValidateCoreAsync(
         Stream content,
         FileChunkMap? chunkMap,
-        string documentUrl,
+        string? requiredExtension,
         long maxExpandedBytes,
         ValidatedZipIndex? parentIndex,
         CancellationToken cancellationToken)
     {
         try
         {
-            return await InspectAsync(content, chunkMap, documentUrl, maxExpandedBytes, parentIndex, cancellationToken);
+            return await InspectAsync(content, chunkMap, requiredExtension, maxExpandedBytes, parentIndex, cancellationToken);
         }
         catch (Exception error) when (error is OverflowException or DecoderFallbackException)
         {
@@ -102,7 +118,7 @@ internal static class OfficePackageValidation
     }
 
     private static async ValueTask<ValidatedDocumentResult> InspectAsync(Stream content, FileChunkMap? chunkMap,
-        string documentUrl, long maxExpandedBytes, ValidatedZipIndex? parentIndex, CancellationToken cancellationToken)
+        string? requiredExtension, long maxExpandedBytes, ValidatedZipIndex? parentIndex, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!content.CanSeek)
@@ -112,12 +128,12 @@ internal static class OfficePackageValidation
         if (totalLength < 22)
             throw new InvalidDataException("The proposed package is not a valid ZIP archive.");
 
-        var extension = Path.GetExtension(documentUrl).ToLowerInvariant();
-        var mainPart = extension switch
+        var mainPart = requiredExtension switch
         {
-            ".docx" => "word/document.xml",
-            ".xlsx" => "xl/workbook.xml",
-            ".pptx" => "ppt/presentation.xml",
+            ".docx" => WordMainPart,
+            ".xlsx" => WorkbookMainPart,
+            ".pptx" => PresentationMainPart,
+            null => null,
             _ => throw new InvalidDataException("The proposed file type is not supported."),
         };
 
@@ -129,6 +145,11 @@ internal static class OfficePackageValidation
         await ReadExactAtAsync(content, cdOffset, cdBytes, cancellationToken);
         var cdEntries = ParseCentralDirectory(cdBytes, entryCount, cdOffset, maxExpandedBytes);
 
+        // Internal recovery can include packages from before an extension-changing rename.
+        mainPart ??= cdEntries.Any(entry => entry.FullName == WordMainPart) ? WordMainPart
+            : cdEntries.Any(entry => entry.FullName == PresentationMainPart) ? PresentationMainPart
+            : WorkbookMainPart;
+
         bool hasContentTypes = false;
         bool hasConventionalPart = false;
         foreach (var entry in cdEntries)
@@ -138,7 +159,7 @@ internal static class OfficePackageValidation
             if (string.Equals(entry.FullName, mainPart, StringComparison.Ordinal))
                 hasConventionalPart = true;
         }
-        bool findWorkbook = extension == ".xlsx" && !hasConventionalPart;
+        bool findWorkbook = mainPart == WorkbookMainPart && !hasConventionalPart;
         if (!hasContentTypes || (!hasConventionalPart && !findWorkbook))
             throw new InvalidDataException("The proposed package does not match the document's file type.");
 

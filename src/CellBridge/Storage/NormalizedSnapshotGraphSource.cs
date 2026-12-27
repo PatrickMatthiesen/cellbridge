@@ -97,19 +97,11 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
             if (map.PackageDigest != package.PackageDigest || map.TotalLength != package.Length)
                 throw new StorageCorruptionException("Recovered graph disagrees with its package.");
             if (!verified.Add((package.PackageDigest, package.ContentSha256, package.ZipIndexSha256))) continue;
-            var validationPath = path;
             if (package.ZipIndexSha256 is not null)
             {
                 if (!packageIndexes.TryGetValue(package.PackageDigest, out var index))
                     throw new StorageCorruptionException("Missing ZIP validation index during recovery.");
                 index.ValidateFor(package, limits.MaxDocumentBytes);
-                // A rename changes only the current path. Internal recovery must
-                // still verify every historical package in its original format.
-                // Portable archives additionally enforce the selected path.
-                if (!portableEntryLimit.HasValue)
-                    validationPath = index.Entries.Any(e => e.FullName == "word/document.xml") ? "revision.docx"
-                        : index.Entries.Any(e => e.FullName == "ppt/presentation.xml") ? "revision.pptx"
-                        : "revision.xlsx"; // Includes workbooks with a relocated main part.
             }
             await using var stream = new ChunkMapStream(map, content, limits.MaxObjectBytes);
             if (package.ContentSha256 is { } flat &&
@@ -131,8 +123,9 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
             }
             try
             {
-                var computed = await OfficePackageValidation.ValidateChunkedDocumentAsync(stream, validationPath,
-                    limits.MaxDocumentBytes, parentIndex: null, ct);
+                var computed = portableEntryLimit.HasValue
+                    ? await OfficePackageValidation.ValidateChunkedDocumentAsync(stream, path, limits.MaxDocumentBytes, parentIndex: null, ct)
+                    : await OfficePackageValidation.ValidateRecoveryPackageAsync(stream, limits.MaxDocumentBytes, ct);
                 if (portableEntryLimit is { } limit) StorageLimits.Check("recovery entries", computed.Entries.Length, limit);
                 // A rename can give an opaque host upload an Office extension. Such
                 // revisions have a verified flat hash but no reusable ZIP evidence.

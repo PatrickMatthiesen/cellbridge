@@ -122,6 +122,45 @@ public sealed class NormalizedDocumentRecoveryValidationTests
         Assert.Equal(bytes, await StorageTestDocuments.PackageAsync(new(target, content), renamed.Package));
     }
 
+    [Fact]
+    public async Task InternalRecoveryKeepsAnUnindexedWorkbookAfterReplacementWithAPresentation()
+    {
+        using var files = new PortabilityTests.TemporaryFiles();
+        var content = new InMemoryContentStore();
+        var repository = new InMemoryDocumentRepository(content);
+        var source = new StorageProvider(repository, content);
+        var service = new CellBridgeDocumentService(source);
+        var workbook = MinimalXlsx.Create();
+        var presentation = MinimalPptx.Create();
+        var created = (await service.CreateAsync("/upload.bin", workbook, TestActor.Value))!;
+        Assert.Null(created.Package.ZipIndexSha256);
+        await service.RenameDocumentAsync(created.ResourceId, "deck.pptx", TestActor.Value);
+        var locks = new SharedDocumentLocks(service);
+        Assert.True((await locks.ApplyAsync(created.ResourceId, HostLockOperation.Acquire, "host", TestActor.Value)).Success);
+        using var replacement = new MemoryStream(presentation);
+        await service.SaveWholeFileAsync(created.ResourceId, replacement, "replace", TestActor.Value, "host");
+        Assert.True((await locks.ApplyAsync(created.ResourceId, HostLockOperation.Release, "host", TestActor.Value)).Success);
+
+        var snapshot = (await repository.ExportDocumentAsync(created.ResourceId))!;
+        Assert.Equal("/deck.pptx", snapshot.Current.Head.Path);
+        Assert.NotNull(snapshot.Current.Head.Package.ZipIndexSha256);
+        var target = new InMemoryDocumentRepository(content);
+        var receipt = new RecoveryReceipt(Guid.NewGuid(), new string('b', 64), 1, 1);
+        Assert.Equal(receipt, await target.ImportRecoveryAsync(new([snapshot], []), receipt));
+
+        var restored = (await target.ExportDocumentAsync(created.ResourceId))!;
+        var historical = Assert.Single(restored.ApplicationRevisions, revision => revision.RevisionNumber == created.Package.RevisionNumber);
+        Assert.Null(historical.Package.ZipIndexSha256);
+        var destination = new StorageProvider(target, content);
+        Assert.Equal(presentation, await StorageTestDocuments.PackageAsync(destination, restored.Current.Head.Package));
+        Assert.Equal(workbook, await StorageTestDocuments.PackageAsync(destination, historical.Package));
+
+        var rejected = await Assert.ThrowsAsync<StorageCorruptionException>(() => new PortableArchive()
+            .ExportAsync(source, files.Path("history.zip"), PortabilityTests.Context).AsTask());
+        Assert.Equal("The proposed package does not match the document's file type.",
+            Assert.IsType<InvalidDataException>(rejected.InnerException).Message);
+    }
+
     private static async Task<NormalizedDocumentSnapshot> SnapshotAsync(InMemoryContentStore? content = null, bool rename = false)
     {
         content ??= new InMemoryContentStore();
