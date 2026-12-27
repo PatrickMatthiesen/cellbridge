@@ -65,6 +65,7 @@ internal sealed partial class EfListEngine
     {
         ArgumentNullException.ThrowIfNull(template);
         ListTemplates.Validate(template, new ListLimits());
+        template = template with { Fields = template.Fields.Select(ListValidation.CopyWithCanonicalDefault).ToArray() };
         var engine = new EfListEngine(options, null, null);
         return engine.RegisterAsync(Guid.NewGuid(), true, async db =>
         {

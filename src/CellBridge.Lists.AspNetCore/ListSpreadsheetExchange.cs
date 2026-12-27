@@ -30,8 +30,7 @@ internal static class ListSpreadsheetExchange
         if (request.OperationId == Guid.Empty || request.SchemaVersion <= 0 ||
             request.Format is not ("csv" or "tsv" or "xlsx") || (request.Sheet is not null && request.Format != "xlsx"))
             throw HttpState.Invalid();
-        // Published field constraints are stable. An older apply can still replay a create receipt.
-        // The engine requires the current schema before creating any new record.
+        // An older apply can replay a receipt using its original defaults.
         if (!apply || request.SchemaVersion > definition.SchemaVersion)
             CheckVersion(request.SchemaVersion, definition.SchemaVersion);
 
@@ -41,13 +40,14 @@ internal static class ListSpreadsheetExchange
             CheckVersion(request.SchemaVersion, (await WriteDefinition(s)).SchemaVersion);
             return Results.Json(new { schemaVersion = definition.SchemaVersion, workbook.Headers, rows = Array.Empty<PreparedRow>() }, HttpState.Json);
         }
-        var mapping = MapColumns(request.Columns, definition, workbook.Headers.Count);
+        var currentSchema = request.SchemaVersion == definition.SchemaVersion;
+        var mapping = MapColumns(request.Columns, definition, workbook.Headers.Count, currentSchema);
         var prepared = new List<PreparedRow>(workbook.Rows.Count);
         foreach (var row in workbook.Rows)
         {
             s.Ct.ThrowIfCancellationRequested();
             var id = RecordId(s, request.OperationId, row.Number);
-            prepared.Add(await Prepare(s, definition, row, id, mapping, workbook.Date1904, checkReferences: !apply));
+            prepared.Add(await Prepare(s, definition, row, id, mapping, workbook.Date1904, apply, currentSchema));
         }
 
         if (!apply)
@@ -136,7 +136,7 @@ internal static class ListSpreadsheetExchange
     }
 
     private static async Task<PreparedRow> Prepare(HttpState s, ListDefinition definition, SpreadsheetRow row, Guid id,
-        IReadOnlyList<MappedColumn> mapping, bool date1904, bool checkReferences)
+        IReadOnlyList<MappedColumn> mapping, bool date1904, bool apply, bool currentSchema)
     {
         if (row.Error is { } error) return new(row.Number, id, null, [new(error)]);
         var errors = new List<RowError>();
@@ -155,7 +155,8 @@ internal static class ListSpreadsheetExchange
             try
             {
                 value = ConvertValue(cell, field, date1904);
-                ListValidation.ValidateValue(field, value);
+                if (value is not null || (currentSchema && field.DefaultValue is null))
+                    ListValidation.ValidateValue(field, value);
             }
             catch (Exception exception) when (exception is ListException or FormatException or JsonException or ArgumentException)
             {
@@ -170,14 +171,19 @@ internal static class ListSpreadsheetExchange
         if (errors.Count != 0) return new(row.Number, id, null, errors);
         try
         {
-            ListValidation.ValidateValues(definition, values, s.Options.Limits);
+            if (currentSchema)
+            {
+                var expanded = ListValidation.PrepareCreateValues(definition, values, s.Options.Limits);
+                // Submit the original cells so receipt identity preserves omission.
+                if (!apply) values = expanded;
+            }
         }
         catch (ListException exception) when (exception.Failure is ListFailure.Limit or ListFailure.Validation)
         {
             return new(row.Number, id, null, [new(exception.Failure == ListFailure.Limit ? "recordLimit" : "invalidValue")]);
         }
 
-        if (checkReferences)
+        if (!apply)
         {
             foreach (var (index, field) in mapping)
             {
@@ -246,7 +252,8 @@ internal static class ListSpreadsheetExchange
             CultureInfo.InvariantCulture);
     }
 
-    private static MappedColumn[] MapColumns(IReadOnlyList<ColumnMapping> columns, ListDefinition definition, int headerCount)
+    private static MappedColumn[] MapColumns(IReadOnlyList<ColumnMapping> columns, ListDefinition definition,
+        int headerCount, bool currentSchema)
     {
         if (columns.Count == 0 || columns.Count > definition.Fields.Count) throw HttpState.Invalid();
         var source = new HashSet<int>();
@@ -259,8 +266,8 @@ internal static class ListSpreadsheetExchange
                 throw HttpState.Invalid();
             mapping.Add(new(column.Column - 1, field));
         }
-        if (fields.Values.Any(field => field.Required))
-            throw new ListException(ListFailure.Validation, "Map every required field before importing.");
+        if (currentSchema && fields.Values.Any(field => field.Required && field.DefaultValue is null))
+            throw new ListException(ListFailure.Validation, "Map every required field without a default before importing.");
         return mapping.ToArray();
     }
 

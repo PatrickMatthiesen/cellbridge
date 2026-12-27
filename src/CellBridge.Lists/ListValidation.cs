@@ -59,6 +59,7 @@ public static partial class ListValidation
             }
             else Require(field.Choices is null or { Count: 0 }, "Only choice fields may declare choices.");
             ValidateTypedConstraints(field);
+            ValidateDefault(field);
             if (field.Type == ListFieldType.Reference)
                 Require(field.ReferenceListId is not null && field.ReferenceListId != Guid.Empty && field.ReferenceDisplayFieldId != Guid.Empty, "A reference field needs a nonempty target list ID.");
             else Require(field.ReferenceListId is null && field.ReferenceDisplayFieldId is null, "Only reference fields may declare a target.");
@@ -97,6 +98,44 @@ public static partial class ListValidation
         }
         var oldIds = previous.Fields.Select(f => f.Id).ToHashSet();
         Require(next.Fields.Where(f => !oldIds.Contains(f.Id)).All(f => !f.Required && !f.Protected), "New fields must be optional workspace extensions.");
+    }
+
+    private static void ValidateDefault(ListField field)
+    {
+        if (field.DefaultValue is null) return;
+        Require(field.Type is not (ListFieldType.Reference or ListFieldType.Document or ListFieldType.Note or
+            ListFieldType.Person or ListFieldType.Group), "This field type does not support a default.");
+        if (field.Type is ListFieldType.Choice or ListFieldType.MultipleChoice)
+            Require(field.Choices?.All(choice => choice is not null) != false, "Choices cannot be null.");
+        ValidateValue(field, field.DefaultValue);
+    }
+
+    internal static ListField CopyWithCanonicalDefault(ListField field)
+    {
+        if (field.DefaultValue is not { } value) return field;
+        ValidateDefault(field);
+        // Keep decimal spelling within JSONB's scale, including equivalent zero inputs.
+        var copy = IsStructured(field.Type) ? CanonicalStructuredValue(value)
+            : IsDecimal(field.Type) ? JsonNode.Parse(((decimal)Scalar(field, value)!)
+                .ToString("0.############", CultureInfo.InvariantCulture))
+            : value.DeepClone();
+        return field with { DefaultValue = copy };
+    }
+
+    internal static JsonObject PrepareCreateValues(ListDefinition definition, JsonObject values, ListLimits limits)
+    {
+        JsonObject? expanded = null;
+        foreach (var field in definition.Fields)
+        {
+            if (field.DefaultValue is not { } value) continue;
+            var key = field.Id.ToString("D");
+            if (values.ContainsKey(key)) continue;
+            expanded ??= (JsonObject)values.DeepClone();
+            expanded.Add(key, value.DeepClone());
+        }
+        var prepared = expanded ?? values;
+        ValidateValues(definition, prepared, limits);
+        return prepared;
     }
 
     public static void ValidateValues(ListDefinition definition, JsonObject values, ListLimits limits)
@@ -388,7 +427,8 @@ public static partial class ListValidation
 
     private static IEnumerable<string> ChoiceIds(ListField field) => (field.Choices ?? []).Select(c => c.Id).Order(StringComparer.Ordinal);
     private static bool SameField(ListField left, ListField right) =>
-        JsonSerializer.Serialize(left) == JsonSerializer.Serialize(right);
+        JsonNode.DeepEquals(left.DefaultValue, right.DefaultValue) &&
+        JsonSerializer.Serialize(left with { DefaultValue = null }) == JsonSerializer.Serialize(right with { DefaultValue = null });
 
     /// <summary>Validates an individual typed field value, including its nullability.</summary>
     public static void ValidateValue(ListField field, JsonNode? value)

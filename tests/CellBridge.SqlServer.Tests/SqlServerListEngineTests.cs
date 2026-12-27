@@ -18,6 +18,13 @@ public sealed partial class SqlServerListEngineTests(SqlServerFixture fixture)
     private static readonly ListActor Admin = new("administrator");
 
     [Fact]
+    public async Task FieldDefaultsApplyOnlyToOmittedCreateValues()
+    {
+        var env = await SetupAsync();
+        await CellBridge.Lists.Tests.ListsFieldConstraintsScenario.VerifyDefaultsAsync(env.Engine, Admin, env.Workspace);
+    }
+
+    [Fact]
     public async Task RestrictedRuntimeCreatesReadsAndRetriesWithoutDdlOrExtraCharges()
     {
         var env = await SetupAsync();

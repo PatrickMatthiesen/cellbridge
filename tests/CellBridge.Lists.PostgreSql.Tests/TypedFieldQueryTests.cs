@@ -28,6 +28,11 @@ public sealed class TypedFieldSqlShapeTests
 public sealed class PostgreSqlTypedFieldQueryTests(ListDatabaseFixture database)
 {
     [PostgreSqlFact]
+    public async Task FieldDefaultsApplyOnlyToOmittedCreateValues() =>
+        await ListsFieldConstraintsScenario.VerifyDefaultsAsync(database.Engine, database.AdminActor,
+            await database.NewWorkspaceAsync("field defaults"));
+
+    [PostgreSqlFact]
     public async Task Typed_fields_persist_and_query_with_keyset_paging() =>
         await new ListsTypedQueryScenario().VerifyAsync(database.Engine, database.AdminActor,
             await database.NewWorkspaceAsync("typed field queries"));

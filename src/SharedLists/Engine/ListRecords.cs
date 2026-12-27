@@ -51,7 +51,7 @@ internal sealed partial class EfListEngine
                     throw Conflict("That record ID has a different create receipt.");
                 if (context.ReceiptDefinition is null)
                     throw new ListException(ListFailure.Unavailable, "The receipt schema version is missing.");
-                ListValidation.ValidateValues(context.ReceiptDefinition, request.Values, _limits);
+                ListValidation.PrepareCreateValues(context.ReceiptDefinition, request.Values, _limits);
                 return new CreateRecordResult(request.Id, receipt.Revision, receipt.Number, true);
             }
             if (context.Receipt is not null)
@@ -63,8 +63,8 @@ internal sealed partial class EfListEngine
             if (receiptAdmitted) throw Conflict("That record ID was already used.");
             var definition = context.Definition;
             if (request.SchemaVersion != definition.SchemaVersion) throw Conflict("The current schema version is required.");
-            ListValidation.ValidateValues(definition, request.Values, _limits);
-            var references = ReferenceAssignments(definition, request.Values);
+            var values = ListValidation.PrepareCreateValues(definition, request.Values, _limits);
+            var references = ReferenceAssignments(definition, values);
             if (references.Count != 0)
             {
                 try
@@ -82,8 +82,8 @@ internal sealed partial class EfListEngine
             try
             {
                 return await InsertRecordAsync(db, connection, transaction, workspaceId, listId, request, actor.Subject,
-                    digest, ListJson.RecordValues(request.Values), references,
-                    request.Values.Select(x => Guid.Parse(x.Key)).ToArray(), definition, authorization, ct);
+                    digest, ListJson.RecordValues(values), references,
+                    values.Select(x => Guid.Parse(x.Key)).ToArray(), definition, authorization, ct);
             }
             catch (Exception ex) when (IsReferenceViolation(ex))
             { throw Validation("The reference target does not exist."); }
@@ -518,7 +518,7 @@ internal sealed partial class EfListEngine
         if (replay.DefinitionJson is null)
             throw new ListException(ListFailure.Unavailable, "The receipt schema version is missing.");
         var definition = ListJson.Deserialize<ListDefinition>(replay.DefinitionJson);
-        ListValidation.ValidateValues(definition, request.Values, _limits);
+        ListValidation.PrepareCreateValues(definition, request.Values, _limits);
         return new CreateRecordResult(request.Id, replay.Revision, replay.Number, true);
     }
 

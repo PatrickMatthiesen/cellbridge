@@ -20,6 +20,44 @@ namespace CellBridge.Lists.PostgreSql.Tests;
 [Collection("lists-postgresql")]
 public sealed class AsyncHostAuthorizationHttpTests(ListDatabaseFixture database)
 {
+    [PostgreSqlFact]
+    public async Task SpreadsheetPreviewAndApplyUseTheSameDefaultsAcrossReceiptRetries()
+    {
+        var workspace = await database.NewWorkspaceAsync("spreadsheet defaults");
+        var engine = database.Engine;
+        var actor = database.AdminActor;
+        var name = new ListField(Guid.NewGuid(), "Name", ListFieldType.Text, Required: true, DefaultValue: "new");
+        var count = new ListField(Guid.NewGuid(), "Count", ListFieldType.Integer, Required: true, DefaultValue: 3);
+        var note = new ListField(Guid.NewGuid(), "Note", ListFieldType.Text, DefaultValue: "pending");
+        var list = await engine.CreateListAsync(actor, workspace, new(Guid.NewGuid(), "Import", [name, count, note]));
+        await using var host = await HttpHost.CreateAsync(engine, actor.Subject, tenant: null);
+        var path = $"/api/workspaces/{workspace}/lists/{list.Id}/import";
+        var body = new
+        {
+            format = "csv", data = "count,note\n,\"\"\n", schemaVersion = 1, operationId = Guid.NewGuid(),
+            columns = new[] { new { column = 1, fieldId = count.Id }, new { column = 2, fieldId = note.Id } }
+        };
+        var preview = await RowAsync("preview");
+        Assert.Equal("ready", preview["status"]!.GetValue<string>());
+        var values = preview["values"]!;
+        Assert.Equal("new", values[name.Id.ToString("D")]!.GetValue<string>());
+        Assert.Equal(3, values[count.Id.ToString("D")]!.GetValue<long>());
+        Assert.Equal("", values[note.Id.ToString("D")]!.GetValue<string>());
+        Assert.Equal("created", (await RowAsync("apply"))["status"]!.GetValue<string>());
+        var record = await engine.GetRecordAsync(actor, workspace, list.Id, preview["id"]!.GetValue<Guid>());
+        Assert.True(JsonNode.DeepEquals(values, record.Values));
+        await engine.PublishSchemaAsync(actor, workspace, list.Id,
+            new(1, list.Name, [name with { DefaultValue = null }, count with { DefaultValue = null }, note]));
+        Assert.Equal("replayed", (await RowAsync("apply"))["status"]!.GetValue<string>());
+
+        async Task<JsonNode> RowAsync(string action)
+        {
+            using var response = await host.Client.PostAsJsonAsync(path + "/" + action, body);
+            response.EnsureSuccessStatusCode();
+            return Assert.Single((await response.Content.ReadFromJsonAsync<JsonObject>())!["rows"]!.AsArray())!;
+        }
+    }
+
     [PostgreSqlTheory]
     [InlineData(false)]
     [InlineData(true)]
@@ -113,7 +151,7 @@ public sealed class AsyncHostAuthorizationHttpTests(ListDatabaseFixture database
     {
         public HttpClient Client { get; } = client;
 
-        public static async Task<HttpHost> CreateAsync(IListEngine engine, string subject, string tenant)
+        public static async Task<HttpHost> CreateAsync(IListEngine engine, string subject, string? tenant)
         {
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();

@@ -32,7 +32,8 @@ public sealed record ListField(Guid Id, string Name, ListFieldType Type, bool Re
     int MaxLength = 1024, IReadOnlyList<FieldChoice>? Choices = null, FieldDisplay? Display = null,
     bool Protected = false, Guid? ReferenceListId = null, Guid? ReferenceDisplayFieldId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? MaxSelections = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CurrencyCode = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CurrencyCode = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JsonNode? DefaultValue = null);
 public sealed record ListTemplate(Guid Id, string Name, long Version, IReadOnlyList<ListField> Fields);
 public sealed record ListDefinition(Guid Id, Guid WorkspaceId, string Name, long SchemaVersion,
     IReadOnlyList<ListField> Fields, Guid? TemplateId = null, long? TemplateVersion = null,

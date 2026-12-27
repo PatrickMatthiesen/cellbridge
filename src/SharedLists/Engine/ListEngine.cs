@@ -194,7 +194,7 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
         ValidateActor(actor);
         ArgumentNullException.ThrowIfNull(request);
         if (request.Fields is null || request.Fields.Any(field => field is null)) throw Validation("Fields are required and cannot contain null.");
-        request = request with { Fields = request.Fields.ToArray() };
+        request = request with { Fields = request.Fields.Select(ListValidation.CopyWithCanonicalDefault).ToArray() };
         if (request.Id == Guid.Empty) throw Validation("A list ID is required.");
         var requirements = new List<(Guid?, ListAuthorizationAction)> { (null, ListAuthorizationAction.CreateList) };
         requirements.AddRange(request.Fields.Where(x => x.Type == ListFieldType.Reference)
@@ -310,7 +310,7 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
         ValidateActor(actor);
         ArgumentNullException.ThrowIfNull(request);
         if (request.Fields is null || request.Fields.Any(field => field is null)) throw Validation("Fields are required and cannot contain null.");
-        request = request with { Fields = request.Fields.ToArray() };
+        request = request with { Fields = request.Fields.Select(ListValidation.CopyWithCanonicalDefault).ToArray() };
         var sourceRequirements = new (Guid?, ListAuthorizationAction)[] { (listId, ListAuthorizationAction.Design) };
         var authorization = await AuthorizeOperationAsync(actor, workspaceId, sourceRequirements, ct);
         if (_authorizationProvider is not null)
