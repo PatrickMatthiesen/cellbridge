@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.IO.Pipelines;
 
 namespace CellBridge.FssHttp;
@@ -16,7 +15,9 @@ internal sealed class MtomPipeStream(PipeWriter writer) : Stream
         {
             cancellationToken.ThrowIfCancellationRequested();
             int count = Math.Min(FlushBytes - _pending, buffer.Length);
-            writer.Write(buffer.Span[..count]);
+            // Reserve the entire range so the pipe doesn't split a large payload into small segments.
+            buffer.Span[..count].CopyTo(writer.GetSpan(count));
+            writer.Advance(count);
             buffer = buffer[count..];
             _pending += count;
             if (_pending == FlushBytes) await FlushAsync(cancellationToken);

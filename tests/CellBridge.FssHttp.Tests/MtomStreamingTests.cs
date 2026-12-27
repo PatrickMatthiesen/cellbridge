@@ -152,6 +152,12 @@ public sealed class MtomStreamingTests
         var block = await pipe.Reader.ReadAsync(deadline.Token);
         Assert.False(write.IsCompleted);
         Assert.True(payload.AsSpan(0, MtomPipeStream.FlushBytes).SequenceEqual(block.Buffer.ToArray()));
+        // The small framing writes can share one segment. The payload should
+        // fit in at most one more, even when the first segment is nearly full.
+        int segments = 0;
+        foreach (var segment in block.Buffer)
+            if (!segment.IsEmpty) segments++;
+        Assert.InRange(segments, 1, 2);
         pipe.Reader.AdvanceTo(block.Buffer.End);
         await write;
 
