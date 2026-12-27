@@ -15,9 +15,10 @@ public static partial class OneNoteStandaloneReader
 
     /// <summary>Reads an unencrypted .one section or .onetoc2 table of contents into an online cell graph.</summary>
     /// <remarks>The filename identifies the expected kind. The graph preserves the stored header identity and name CRC.
-    /// Each reachable context contains its effective objects and roots from the latest committed active revision.</remarks>
+    /// Each reachable context contains its effective objects and roots from the latest committed active revision.
+    /// Supported inline file data is preserved without opening external references.</remarks>
     /// <exception cref="InvalidDataException">Malformed data, a mismatched file kind, or exceeded import limits.</exception>
-    /// <exception cref="NotSupportedException">Encryption, file data, or another unsupported representation.</exception>
+    /// <exception cref="NotSupportedException">Encryption, external file data, or another unsupported representation.</exception>
     public static GenericPartitionGraphSnapshot Read(ReadOnlyMemory<byte> bytes, string fileName, GenericGraphLimits? limits = null)
     {
         ArgumentNullException.ThrowIfNull(fileName);
@@ -88,6 +89,7 @@ public static partial class OneNoteStandaloneReader
 
             var spaces = new Dictionary<ExGuid, Chunk>();
             ExGuid? rootSpace = null;
+            Chunk? fileDataStore = null;
             foreach (var node in ReadList(root))
             {
                 var body = new BinaryReaderEx(node.Body);
@@ -105,13 +107,18 @@ public static partial class OneNoteStandaloneReader
                             throw Invalid("Duplicate OneNote object space.");
                         break;
                     case 0x090:
-                        throw Unsupported("Standalone OneNote file data stores are unsupported.");
+                        node.Require(2, 0);
+                        if (isToc) throw Unsupported("OneNote TOC file data stores are unsupported.");
+                        if (fileDataStore is not null) throw Invalid("Duplicate standalone OneNote file data store.");
+                        fileDataStore = node.Reference;
+                        break;
                     default:
                         throw UnsupportedNode(node.Id);
                 }
             }
             if (rootSpace is null || !spaces.ContainsKey(rootSpace) || (isToc && spaces.Count != 1))
                 throw Invalid("Invalid standalone OneNote root object space.");
+            if (fileDataStore is Chunk location) ReadFileDataStore(location);
 
             var graph = BuildGraph(new(fileId, ancestorId, version, nameCrc), rootSpace, ReadRootedSpaces(spaces, rootSpace));
             CheckRegionOverlaps();
@@ -346,7 +353,7 @@ public static partial class OneNoteStandaloneReader
         internal bool Absent => Nil || (Offset == 0 && Length == 0);
     }
 
-    private enum RegionKind { Transaction, NodeFragment, Property, RefCounts }
+    private enum RegionKind { Transaction, NodeFragment, Property, RefCounts, FileData }
     private readonly record struct Region(int Start, int End, RegionKind Kind);
 
     private readonly record struct Node(int Id, int BaseType, Chunk Reference, ReadOnlyMemory<byte> Body)

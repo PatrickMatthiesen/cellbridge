@@ -123,7 +123,7 @@ public static partial class OneNoteStandaloneReader
                 throw Invalid("Standalone OneNote TOC objects cannot carry cell reference slots.");
             if (declaration.Flags != ((oids.Length == 0 ? 0u : 1u) | (cellReferences.Count == 0 ? 0u : 2u)))
                 throw Invalid("OneNote object declaration disagrees with its reference streams.");
-            return new(id, declaration.Jcid, declaration.Data, oids, cellReferences);
+            return new(id, declaration.Jcid, declaration.Data, oids, cellReferences, declaration.File?.Id);
         }
 
         private (ExGuid[] References, uint Flags) ReadStream(BinaryReaderEx reader, Dictionary<uint, Guid> table)
@@ -143,6 +143,7 @@ public static partial class OneNoteStandaloneReader
             var elements = new List<DataElement>();
             var mappings = new List<StorageIndexMapping>();
             var emittedRevisions = new HashSet<ExGuid>();
+            var fileBlobs = new Dictionary<Guid, ExGuid>();
             var serialGuid = Guid.NewGuid();
             ulong sequence = 0;
             long payload = 0;
@@ -207,9 +208,12 @@ public static partial class OneNoteStandaloneReader
             void AddRevision(ExGuid head, IEnumerable<(uint Role, ExGuid Id)> roots, List<ImportedObject> objects)
             {
                 // Compact the effective snapshot into a base-free revision.
-                int groupSize = GetGroupSize(objects);
+                foreach (var obj in objects)
+                    if (obj.FileId is Guid id && !fileBlobs.ContainsKey(id))
+                        fileBlobs.Add(id, AddFileBlob(_inlineFiles[id]));
+                int groupSize = GetGroupSize(objects, fileBlobs);
                 CheckElement(groupSize);
-                var group = AddElement(DataElementType.ObjectGroupDataElementData, WriteGroup(objects, groupSize));
+                var group = AddElement(DataElementType.ObjectGroupDataElementData, WriteGroup(objects, fileBlobs, groupSize));
                 var writer = new BinaryWriterEx();
                 WriteRoot(writer, StreamObjectTypeHeaderStart.RevisionManifest, head, ExGuid.Null);
                 foreach (var (role, id) in roots)
@@ -219,6 +223,20 @@ public static partial class OneNoteStandaloneReader
                 group.Serialize(writer);
                 var target = AddElement(DataElementType.RevisionManifestDataElementData, writer.MoveToArray());
                 AddMapping(StreamObjectTypeHeaderStart.StorageIndexRevisionMapping, head, null, target);
+            }
+
+            ExGuid AddFileBlob(ReadOnlyMemory<byte> data)
+            {
+                // The OneNote File Data partition uses a BinaryItem inside the
+                // FSSHTTPB Object Data BLOB envelope.
+                int length = checked(Compact64bitInt.GetSerializedLength((ulong)data.Length) + data.Length);
+                int size = checked(StreamObjectHeaderStart.Get32BitHeaderSize(length) + length);
+                CheckElement(size);
+                var writer = new BinaryWriterEx(size);
+                StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.ObjectDataBLOB, length);
+                Compact64bitInt.Write(writer, (ulong)data.Length);
+                writer.WriteBytes(data.Span);
+                return AddElement(DataElementType.ObjectDataBLOBDataElementData, writer.MoveToArray());
             }
         }
 
@@ -240,7 +258,7 @@ public static partial class OneNoteStandaloneReader
             return writer.MoveToArray();
         }
 
-        private static int GetGroupSize(List<ImportedObject> objects)
+        private static int GetGroupSize(List<ImportedObject> objects, Dictionary<Guid, ExGuid> fileBlobs)
         {
             int length = 6; // Two compound headers and two end markers.
             foreach (var obj in objects)
@@ -251,11 +269,18 @@ public static partial class OneNoteStandaloneReader
                 if (obj.Jcid is not null)
                     length = checked(length + 2 + DeclarationLength(obj.Id, 4, 0, 0) +
                         StreamObjectHeaderStart.Get32BitHeaderSize(7) + 7);
+                if (obj.FileId is Guid fileId)
+                {
+                    int blobLength = fileBlobs[fileId].GetSerializedLength();
+                    int referenceLength = 2 + blobLength;
+                    length = checked(length + 2 + obj.Id.GetSerializedLength() + blobLength + 3 +
+                        StreamObjectHeaderStart.Get32BitHeaderSize(referenceLength) + referenceLength);
+                }
             }
             return length;
         }
 
-        private static byte[] WriteGroup(List<ImportedObject> objects, int size)
+        private static byte[] WriteGroup(List<ImportedObject> objects, Dictionary<Guid, ExGuid> fileBlobs, int size)
         {
             var writer = new BinaryWriterEx(size);
             StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.ObjectGroupDeclarations, 0);
@@ -263,6 +288,17 @@ public static partial class OneNoteStandaloneReader
             {
                 if (obj.Jcid is not null) Declare(obj.Id, 4, 4, 0, 0);
                 Declare(obj.Id, 1, obj.Data.Length, obj.ObjectReferences.Count, obj.CellReferences.Count);
+                if (obj.FileId is Guid fileId)
+                {
+                    var blob = fileBlobs[fileId];
+                    StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.ObjectGroupObjectBLOBDataDeclaration,
+                        obj.Id.GetSerializedLength() + blob.GetSerializedLength() + 3);
+                    obj.Id.Serialize(writer);
+                    blob.Serialize(writer);
+                    Compact64bitInt.Write(writer, 2); // File Data partition.
+                    Compact64bitInt.Write(writer, 0);
+                    Compact64bitInt.Write(writer, 0);
+                }
             }
             StreamObjectHeaderEnd.WriteEnd8Bit(writer, StreamObjectTypeHeaderEnd.ObjectGroupDeclarations);
             StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.ObjectGroupData, 0);
@@ -284,6 +320,15 @@ public static partial class OneNoteStandaloneReader
                 foreach (var cell in obj.CellReferences) cell.Serialize(writer);
                 Compact64bitInt.Write(writer, (ulong)obj.Data.Length);
                 writer.WriteBytes(obj.Data.Span);
+                if (obj.FileId is Guid fileId)
+                {
+                    var blob = fileBlobs[fileId];
+                    StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.ObjectGroupObjectDataBLOBReference,
+                        2 + blob.GetSerializedLength());
+                    Compact64bitInt.Write(writer, 0); // Object references.
+                    Compact64bitInt.Write(writer, 0); // Cell references.
+                    blob.Serialize(writer);
+                }
             }
             StreamObjectHeaderEnd.WriteEnd8Bit(writer, StreamObjectTypeHeaderEnd.ObjectGroupData);
             return writer.MoveToArray();
@@ -331,5 +376,5 @@ public static partial class OneNoteStandaloneReader
 
     private sealed record RootedRevision(CellId Cell, ExGuid Id, SortedDictionary<uint, ExGuid> Roots, List<ImportedObject> Objects);
     private sealed record ImportedObject(ExGuid Id, uint? Jcid, ReadOnlyMemory<byte> Data,
-        IReadOnlyList<ExGuid> ObjectReferences, IReadOnlyList<CellId> CellReferences);
+        IReadOnlyList<ExGuid> ObjectReferences, IReadOnlyList<CellId> CellReferences, Guid? FileId = null);
 }

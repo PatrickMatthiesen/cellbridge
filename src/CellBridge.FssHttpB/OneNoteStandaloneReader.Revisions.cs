@@ -219,8 +219,10 @@ public static partial class OneNoteStandaloneReader
                         node.Require(0, 20);
                         signature = ReadId(new(node.Body), allowNull: true);
                         break;
-                    case 0x0A4 or 0x0A5 or 0x0C4 or 0x0C5:
-                        uint count = ReadDeclaration(node, table, space, revision, signature);
+                    case 0x0A4 or 0x0A5 or 0x0C4 or 0x0C5 or 0x072 or 0x073:
+                        uint count = node.Id is 0x072 or 0x073
+                            ? ReadFileDataDeclaration(node, table, space, revision)
+                            : ReadDeclaration(node, table, space, revision, signature);
                         BinaryPrimitives.WriteUInt32LittleEndian(countBytes, count);
                         crc = UpdateCrc(crc, countBytes);
                         break;
@@ -228,8 +230,6 @@ public static partial class OneNoteStandaloneReader
                         node.Require(0, 0);
                         if (index != nodes.Length) throw Invalid("Unexpected nodes after the OneNote object group end.");
                         return (table, crc);
-                    case 0x072 or 0x073:
-                        throw Unsupported("Standalone OneNote file data objects are unsupported.");
                     default:
                         throw UnsupportedNode(node.Id);
                 }
@@ -417,6 +417,7 @@ public static partial class OneNoteStandaloneReader
             internal readonly Dictionary<ExGuid, Revision> Revisions = [];
             internal readonly Dictionary<ExGuid, ExGuid> Active = [];
             internal readonly Dictionary<ExGuid, uint> Classes = [];
+            internal readonly Dictionary<ExGuid, InlineFile> InlineFiles = [];
             internal readonly Dictionary<ExGuid, Chunk> ReadOnlyChunks = [];
             internal readonly Dictionary<(ExGuid, ExGuid), Chunk> SignedChunks = [];
         }
@@ -431,6 +432,6 @@ public static partial class OneNoteStandaloneReader
         }
 
         private sealed record Declaration(uint Jcid, ReadOnlyMemory<byte> Data, uint Flags,
-            Dictionary<uint, Guid> Table, bool UpdatesObject);
+            Dictionary<uint, Guid> Table, bool UpdatesObject, InlineFile? File = null);
     }
 }
