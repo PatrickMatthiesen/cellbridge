@@ -246,6 +246,10 @@ internal static class OfficeDocumentDiscovery
             [Replication + "resourcetag"] = new(Replication + "resourcetag",
                 $"rt:{head.ResourceId:D}@{head.ContentVersion.ToString("D11", CultureInfo.InvariantCulture)}"),
         };
+        // A stored online graph and its exported standalone file have different
+        // lengths. HEAD returns the export size without projecting every section
+        // while walking a notebook directory.
+        if (head.Package.IsOneNoteOnline) properties.Remove(Dav + "getcontentlength");
         var contentType = OfficeDocumentFormat.ForPath(head.Path)?.MediaType;
         if (head.Package.HostFileExtension is ".one" or ".onetoc2") contentType = "application/octet-stream";
         if (contentType is not null) properties[Dav + "getcontenttype"] = new(Dav + "getcontenttype", contentType);

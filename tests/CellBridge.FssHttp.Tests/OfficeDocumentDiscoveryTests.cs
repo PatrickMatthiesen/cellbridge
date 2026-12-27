@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Xml.Linq;
 using CellBridge.AspNetCore;
+using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
 using CellBridge.TestFixtures;
@@ -17,6 +18,52 @@ public sealed class OfficeDocumentDiscoveryTests
 {
     private static readonly XNamespace Dav = "DAV:";
     private const string AllProperties = "<D:propfind xmlns:D='DAV:'><D:allprop/></D:propfind>";
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DownloadsAuthorizedStandaloneOneNoteFilesWithConsistentHeadRangesAndHistory(bool toc)
+    {
+        await using var fixture = await Fixture.Start(notebooks: true);
+        var name = toc ? "Open Notebook.onetoc2" : "Team.one";
+        var graph = toc ? OneNoteOnlineFactory.CreateTableOfContents(name) : OneNoteOnlineFactory.CreateSection(name);
+        var path = "/shared/Notebook/" + Uri.EscapeDataString(name);
+        var created = (await fixture.Service.CreateOneNoteFileAsync(path, graph, TestActor.Value))!;
+        using var client = fixture.Client("writer");
+        using var denied = fixture.Client("other");
+        using var response = await client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var bytes = await response.Content.ReadAsByteArrayAsync();
+        Assert.Equal("attachment", response.Content.Headers.ContentDisposition?.DispositionType);
+        Assert.Equal("application/octet-stream", response.Content.Headers.ContentType?.MediaType);
+        Assert.NotEqual(created.Package.Length, bytes.Length);
+        var original = OneNoteOnlineStore.Read(graph);
+        var imported = OneNoteOnlineStore.Read(OneNoteStandaloneReader.Read(bytes, name), OneNoteOnlineReadProfile.OneDrive);
+        Assert.Equal(original.Header.FileId, imported.Header.FileId);
+        Assert.Equal(original.ContentRoot, imported.ContentRoot);
+        using var head = await client.SendAsync(new(HttpMethod.Head, path));
+        Assert.Equal(bytes.Length, head.Content.Headers.ContentLength);
+        Assert.Equal(response.Headers.ETag, head.Headers.ETag);
+        Assert.Empty(await head.Content.ReadAsByteArrayAsync());
+        using var range = await client.SendAsync(new(HttpMethod.Get, path) { Headers = { Range = new(0, 1023) } });
+        Assert.Equal(HttpStatusCode.PartialContent, range.StatusCode);
+        Assert.Equal(bytes[..1024], await range.Content.ReadAsByteArrayAsync());
+        Assert.Equal(bytes.Length, range.Content.Headers.ContentRange?.Length);
+        using var cached = await client.SendAsync(new(HttpMethod.Get, path) { Headers = { IfNoneMatch = { response.Headers.ETag! } } });
+        Assert.Equal(HttpStatusCode.NotModified, cached.StatusCode);
+        var history = $"/_cellbridge/history/{created.ResourceId:D}/{created.LifecycleGeneration}/{created.LatestRevisionNumber}";
+        Assert.Equal(bytes, await client.GetByteArrayAsync(history));
+        using var inaccessible = await denied.GetAsync(path);
+        Assert.True(inaccessible.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound);
+        using var hidden = await denied.GetAsync(history);
+        Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+        var copy = await fixture.Service.ImportOneNoteFileAsync("/shared/Imported/" + Uri.EscapeDataString(name),
+            bytes, TestActor.Value);
+        Assert.True(copy!.Package.IsOneNoteOnline);
+        var reopened = await fixture.Service.ReadOneNoteFileAsync(new DocumentIdentity.Resource(copy.ResourceId),
+            null, TestActor.Value);
+        Assert.Equal(original.Header, reopened.Header);
+    }
 
     [Theory]
     [InlineData(true, false)]

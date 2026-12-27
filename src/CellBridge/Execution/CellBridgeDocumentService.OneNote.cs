@@ -25,6 +25,20 @@ public sealed partial class CellBridgeDocumentService
         return CreateAsync(escapedPath, OneNoteOnlinePackage.Encode(graph), actor, cancellationToken);
     }
 
+    /// <summary>Imports the rooted current contents of a standalone OneNote file as
+    /// a new synchronizable resource. This is separate from storing an opaque original.</summary>
+    public ValueTask<DocumentHead?> ImportOneNoteFileAsync(string escapedPath, ReadOnlyMemory<byte> file,
+        CellBridgeActor actor, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(actor);
+        if (!actor.CanCreate) throw new UnauthorizedAccessException("Document import denied.");
+        cancellationToken.ThrowIfCancellationRequested();
+        StorageLimits.Check("standalone OneNote bytes", file.Length, provider.Limits.MaxDocumentBytes);
+        var name = Path.GetFileName(DocumentStore.NormalizeUrl(escapedPath));
+        var graph = OneNoteStandaloneReader.Read(file, name, provider.Limits.GraphTraversalLimits());
+        return CreateOneNoteFileAsync(escapedPath, graph, actor, cancellationToken);
+    }
+
     /// <summary>Reads the authorized online graph of a current or historical OneNote file.
     /// A native client can publish linked cells in separate requests. Check
     /// <see cref="OneNoteOnlineStore.PendingCells"/> before exporting a snapshot.</summary>

@@ -104,6 +104,9 @@ public sealed partial class CellBridgeDocumentService
     }
 
     /// <summary>Returns headers and verified canonical bytes from one immutable selection.</summary>
+    /// <remarks>For an online OneNote resource these are the stored graph bytes. Use
+    /// <see cref="ReadOneNoteFileAsync"/> and <see cref="CellBridge.FssHttpB.OneNoteStandaloneWriter"/>
+    /// to produce a standalone OneNote file.</remarks>
     public async ValueTask<DocumentDownload> OpenDocumentAsync(DocumentIdentity identity, ulong? revisionNumber, CellBridgeActor actor,
         CancellationToken cancellationToken = default) =>
         (await OpenDocumentIfAsync(identity, revisionNumber, actor, static (_, _, _) => true, cancellationToken)).Download!;
