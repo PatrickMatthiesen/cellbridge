@@ -25,7 +25,7 @@ internal static partial class BrowserFormula
             foreach (var range in sources)
                 _trace?.AddRange(range);
             trackCell = false;
-            return SparseAggregateOffsets(sources, length, columns, blankSteps, depth);
+            return SparseAggregateOffsets(sources, rows, columns, blankSteps, depth);
         }
 
         private static IEnumerable<(int Row, int Column)> DenseAggregateOffsets(int rows, int columns)
@@ -36,42 +36,53 @@ internal static partial class BrowserFormula
         }
 
         private IEnumerable<(int Row, int Column)> SparseAggregateOffsets(
-            WorkbookRange[] sources, long length, int columns, int blankSteps, int depth)
+            WorkbookRange[] sources, int rows, int columns, int blankSteps, int depth)
         {
             // Merge stored positions in offset order so the caller sees the usual evaluation order.
             var pending = new PriorityQueue<int, long>(sources.Length);
             var addresses = new IEnumerator<CellAddress>[sources.Length];
-            try
+            // A search for an empty column visits every stored row. Bound lookahead in each
+            // source until the caller has evaluated and paid for the preceding rows.
+            for (var startRow = 0; startRow < rows;)
             {
-                for (var index = 0; index < sources.Length; index++)
+                var endRow = Math.Min(rows, Math.Max(1, startRow * 4));
+                try
                 {
-                    var range = sources[index];
-                    var worksheet = _workbook.GetWorksheet(range.Sheet);
-                    addresses[index] = worksheet.Addresses(range.Cells).GetEnumerator();
-                    if (addresses[index].MoveNext())
-                        pending.Enqueue(index, Offset(index));
-                }
-
-                var next = 0L;
-                while (pending.TryPeek(out _, out var offset))
-                {
-                    ChargeSkippedCells(depth, (offset - next) * blankSteps);
-                    yield return ((int)(offset / columns), (int)(offset % columns));
-                    next = offset + 1;
-                    do
+                    for (var index = 0; index < sources.Length; index++)
                     {
-                        var index = pending.Dequeue();
+                        var range = sources[index];
+                        var worksheet = _workbook.GetWorksheet(range.Sheet);
+                        var cells = range.Cells;
+                        var window = new CellRange(
+                            new CellAddress(cells.Start.Row + startRow, cells.Start.Column),
+                            new CellAddress(cells.Start.Row + endRow - 1, cells.End.Column));
+                        addresses[index] = worksheet.Addresses(window).GetEnumerator();
                         if (addresses[index].MoveNext())
                             pending.Enqueue(index, Offset(index));
                     }
-                    while (pending.TryPeek(out _, out var following) && following == offset);
+
+                    var next = (long)startRow * columns;
+                    while (pending.TryPeek(out _, out var offset))
+                    {
+                        ChargeSkippedCells(depth, (offset - next) * blankSteps);
+                        yield return ((int)(offset / columns), (int)(offset % columns));
+                        next = offset + 1;
+                        do
+                        {
+                            var index = pending.Dequeue();
+                            if (addresses[index].MoveNext())
+                                pending.Enqueue(index, Offset(index));
+                        }
+                        while (pending.TryPeek(out _, out var following) && following == offset);
+                    }
+                    ChargeSkippedCells(depth, ((long)endRow * columns - next) * blankSteps);
                 }
-                ChargeSkippedCells(depth, (length - next) * blankSteps);
-            }
-            finally
-            {
-                foreach (var enumerator in addresses)
-                    enumerator?.Dispose();
+                finally
+                {
+                    foreach (var enumerator in addresses)
+                        enumerator?.Dispose();
+                }
+                startRow = endRow;
             }
 
             long Offset(int index)
