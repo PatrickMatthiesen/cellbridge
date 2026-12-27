@@ -18,6 +18,7 @@
         </div>
     </header>
     <p>Signed in as @(User.FindFirst("cellbridge:display-name")?.Value ?? User.Identity?.Name).</p>
+    <p><a class="text-link" asp-page="/Notes">Notes</a></p>
     @if (followsEnabled)
     {
         <p><a class="text-link" asp-page="/Following">Following</a></p>

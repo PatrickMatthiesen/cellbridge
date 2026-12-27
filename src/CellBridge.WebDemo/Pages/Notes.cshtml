@@ -1,0 +1,144 @@
+@page "/library/notes"
+@model NotesModel
+@{
+    ViewData["Title"] = "Notes";
+    var markdownPrefix = Request.PathBase.HasValue ? "../notes/" : "/notes/";
+}
+
+<main class="shell notes-page">
+    <header class="masthead">
+        <a class="brand" asp-page="/Index"><img src="~/images/cellbridge-logo.png" asp-append-version="true" alt="CellBridge" width="420" height="112" /></a>
+        <div class="masthead-row"><h1>Notes</h1></div>
+        <p><a class="text-link" asp-page="/Index">Back to the library</a></p>
+    </header>
+
+    @if (Model.CanCreate)
+    {
+        <section class="create-toolbar" aria-label="Create a note">
+            <details class="create-document" open="@(Model.NoteCreateError is not null)">
+                <summary class="button button-primary">New note <span aria-hidden="true">+</span></summary>
+                <form method="post" asp-page="/Index" asp-page-handler="Create" class="create-form">
+                    <input type="hidden" name="openNote" value="true" />
+                    <label for="note-name">Name</label>
+                    <input id="note-name" name="NewName" maxlength="120" required />
+                    <label for="note-format">Format</label>
+                    <select id="note-format" name="NewType">
+                        <option value="md">Markdown (.md)</option>
+                        <option value="txt">Plain text (.txt)</option>
+                    </select>
+                    @if (Model.NoteCreateError is not null)
+                    {
+                        <p class="create-error" role="alert">@Model.NoteCreateError</p>
+                    }
+                    <button class="button button-primary" type="submit">Create and open</button>
+                </form>
+            </details>
+        </section>
+    }
+
+    @if (Model.Error is not null)
+    {
+        <section class="state-card state-error" role="alert">
+            <div>
+                <h2>Could not load notes</h2>
+                <p>@Model.Error</p>
+                <a class="text-link" asp-page="/Notes">Back to the first page</a>
+            </div>
+        </section>
+    }
+    else
+    {
+        @if (Model.Backlinks is { } target)
+        {
+            <section aria-label="Backlink target" class="notes-target">
+                <h2>Notes linking to <a href="@Url.Content($"~/notes/{target:D}")">@Model.TargetName</a></h2>
+                <a class="text-link" asp-page="/Notes">Show all notes</a>
+            </section>
+        }
+
+        <form method="get" asp-page="/Notes" role="search" class="notes-search" aria-describedby="notes-scope">
+            @if (Model.Backlinks is not null)
+            {
+                <input type="hidden" name="backlinks" value="@Model.Backlinks" />
+            }
+            <div>
+                <label for="note-search">Title or text</label>
+                <input id="note-search" name="search" type="search" maxlength="120" value="@Model.Search" />
+            </div>
+            <div class="notes-tag-filter">
+                <label for="note-tag">Tag</label>
+                <input id="note-tag" name="tag" type="search" maxlength="33" placeholder="#project-alpha" value="@Model.Tag" />
+            </div>
+            <button type="submit" class="button button-primary">Search</button>
+            @if (Model.Search is not null || Model.Tag is not null)
+            {
+                <a class="text-link" asp-page="/Notes" asp-route-backlinks="@Model.Backlinks">Clear filters</a>
+            }
+        </form>
+        <p id="notes-scope">Each page checks up to @NoteDiscovery.WindowSize library files. Text, tags and backlinks use saved UTF-8 notes up to @(NoteDiscovery.MaxNoteBytes / 1024) KiB.</p>
+        <p id="notes-loading" role="status"></p>
+
+        @if (Model.Notes.Count == 0)
+        {
+            <p class="no-results">@(Model.NextCursor is not null ? "No matching notes in this group of files. Continue to check the next group." : "No matching notes in this group of files.")</p>
+        }
+        else
+        {
+            <section class="file-grid" aria-label="Matching notes">
+                @foreach (var note in Model.Notes)
+                {
+                    <article class="file-card">
+                        <div class="file-card-body">
+                            <h2><a href="@Url.Content($"~/notes/{note.Id:D}")">@note.Name</a></h2>
+                            @if (note.BodyStatus is not null)
+                            {
+                                <p class="notes-body-status">@note.BodyStatus
+                                    <a class="text-link" asp-page="/Index" asp-route-document="@note.Id">View in library</a>
+                                </p>
+                            }
+                            @if (note.Tags.Length > 0)
+                            {
+                                <ul class="note-tags" aria-label="Tags">
+                                    @foreach (var tag in note.Tags)
+                                    {
+                                        <li><a class="text-link" asp-page="/Notes" asp-route-search="@Model.Search"
+                                               asp-route-tag="@tag" asp-route-backlinks="@Model.Backlinks">#@tag</a></li>
+                                    }
+                                </ul>
+                            }
+                        </div>
+                        <div class="file-actions">
+                            <a class="button button-quiet" asp-page="/Notes" asp-route-backlinks="@note.Id">Backlinks</a>
+                            <details class="note-copy">
+                                <summary class="button button-quiet">Markdown link</summary>
+                                <input aria-label="Markdown link for @note.Name" type="text" readonly value="@($"[Note]({markdownPrefix}{note.Id:D})")" />
+                                <button class="button button-quiet" type="button" hidden>Copy</button>
+                                <span role="status"></span>
+                            </details>
+                        </div>
+                    </article>
+                }
+            </section>
+        }
+
+        @if (Model.Cursor is not null || Model.NextCursor is not null)
+        {
+            <nav class="toolbar" aria-label="Notes pages">
+                @if (Model.Cursor is not null)
+                {
+                    <a class="button button-quiet" asp-page="/Notes" asp-route-search="@Model.Search"
+                       asp-route-tag="@Model.Tag" asp-route-backlinks="@Model.Backlinks">First page</a>
+                }
+                @if (Model.NextCursor is not null)
+                {
+                    <a class="button button-primary" rel="next" asp-page="/Notes" asp-route-search="@Model.Search"
+                       asp-route-tag="@Model.Tag" asp-route-backlinks="@Model.Backlinks" asp-route-cursor="@Model.NextCursor">Check more files</a>
+                }
+            </nav>
+        }
+    }
+</main>
+
+@section Scripts {
+    <script src="~/js/find-notes.js" asp-append-version="true" defer></script>
+}

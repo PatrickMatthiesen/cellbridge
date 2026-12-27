@@ -57,4 +57,20 @@ kbd { border: 1px solid var(--line); padding: 3px 6px; color: var(--muted); font
 .create-form .create-error { color: #982c1f; }
 .create-form button { width: fit-content; cursor: pointer; }
 .create-success { margin: 12px 0; color: var(--green); font-size: .85rem; }
+.notes-search { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-top: 24px; }
+.notes-search div { display: grid; flex: 1 1 180px; gap: 5px; max-width: 380px; }
+.notes-search .notes-tag-filter { max-width: 220px; }
+.notes-search label { font-size: .85rem; font-weight: 600; }
+.notes-search input, .note-copy input { width: 100%; min-width: 0; padding: 8px; border: 1px solid var(--line); font: inherit; }
+.notes-search a { align-self: center; }
+.notes-target h2, .notes-page .file-card h2 { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+.notes-page h2 a { color: inherit; text-underline-offset: 3px; }
+.notes-page .file-card { min-height: 135px; }
+.notes-page .file-actions { flex-wrap: wrap; align-items: start; justify-content: start; }
+.notes-body-status, #notes-scope, #notes-loading, .note-copy { color: var(--muted); font-size: .85rem; }
+.note-tags { display: flex; flex-wrap: wrap; gap: 6px 12px; list-style: none; padding: 0; overflow-wrap: anywhere; }
+.note-copy { max-width: 100%; }
+.note-copy summary { cursor: pointer; }
+.note-copy[open] { flex-basis: 100%; }
+.note-copy input { margin: 6px 0; }
 @media (max-width: 580px) { .shell { padding: 26px 18px 48px; }.masthead { padding-bottom: 38px; }.masthead-row { align-items: start; margin-top: 34px; }.catalog-mark { display: none; } h1 { font-size: clamp(3.4rem, 16vw, 5.5rem); }.toolbar { align-items: start; flex-direction: column; }.search { width: 100%; }.file-grid { grid-template-columns: 1fr; }.file-card { min-height: 270px; } }

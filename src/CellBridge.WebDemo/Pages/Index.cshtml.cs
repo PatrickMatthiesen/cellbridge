@@ -32,12 +32,16 @@ public sealed class IndexModel(
     [BindProperty] public string NewType { get; set; } = "docx";
     [TempData] public string? CreatedMessage { get; set; }
 
-    public async Task<IActionResult> OnPostCreateAsync(CancellationToken cancellationToken)
+    public async Task<IActionResult> OnPostCreateAsync([FromForm] bool openNote, CancellationToken cancellationToken)
     {
         if (!User.HasClaim("cellbridge:create", "true")) return Forbid();
         if (string.IsNullOrWhiteSpace(NewName) || NewName.Length > 120)
         {
             CreateError = "Enter a name of up to 120 characters and choose a document type.";
+        }
+        else if (openNote && NewType is not ("md" or "txt"))
+        {
+            CreateError = "Choose Markdown or plain text.";
         }
         else
         {
@@ -48,6 +52,8 @@ public sealed class IndexModel(
                 var result = await workspace.CreateAsync(NewName.Trim(), NewType, actor, cancellationToken);
                 if (result.Document is { } created)
                 {
+                    if (openNote) return LocalRedirect(Url.Content($"~/notes/{created.ResourceId:D}"));
+
                     // A new name may sort beyond the first page of a large library.
                     CreatedMessage = Path.GetExtension(created.Name).ToLowerInvariant() is ".md" or ".txt"
                         ? "Note created. Open it in your browser."
@@ -61,6 +67,11 @@ public sealed class IndexModel(
                 logger.LogWarning(exception, "Unable to create a document.");
                 CreateError = "The document store is unavailable. Refresh the library before retrying to check whether the file was created.";
             }
+        }
+        if (openNote)
+        {
+            TempData[nameof(NotesModel.NoteCreateError)] = CreateError;
+            return RedirectToPage("/Notes");
         }
         await OnGetAsync(cancellationToken);
         return Page();
