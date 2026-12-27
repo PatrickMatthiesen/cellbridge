@@ -243,6 +243,7 @@ public sealed partial class CellBridgeInProcessHost
             List<ReadOnlyMemory<byte>>? parts = hasBinaryParts ? [] : null;
             var root = CellStorageRequestSerializer.BuildEnvelope(request, parts);
             var expectedPackage = request.ExpectedPackage;
+            var expectedHostPackage = request.ExpectedHostPackage;
             contentType = request.SoapContentType;
             if (!capture && !hasRawXml && FitsWireLimits(root, parts, request.SoapNamespace, binaryBytes))
             {
@@ -267,6 +268,7 @@ public sealed partial class CellBridgeInProcessHost
             }
             // Only the trusted in-process caller can bind an application revision.
             request.ExpectedPackage = expectedPackage;
+            request.ExpectedHostPackage = expectedHostPackage;
             if (parts is not null)
             {
                 var attachments = parts.Select((content, index) => (content, id: "cid:" + MtomResponseMessage.ContentId(index + 1)))

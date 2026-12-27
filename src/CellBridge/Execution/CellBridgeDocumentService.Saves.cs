@@ -12,6 +12,7 @@ public sealed partial class CellBridgeDocumentService
     private async ValueTask<CellExecution> SaveAsync(DocumentHead initial, DocumentPartitionKind kind,
         FsshttpbCellSubRequest operation, DataElementPackage? package, bool ownsPackage, IReadOnlyDictionary<string, string> attributes,
         CellBridgeActor actor, Func<DataElementPackage?, bool> canAppend, DocumentPackage? expectedPackage,
+        DocumentPackage? expectedHostPackage,
         CancellationToken cancellationToken)
     {
         using var timing = CellBridgeMetrics.Measure(CellBridgePhase.SaveTotal);
@@ -48,12 +49,18 @@ public sealed partial class CellBridgeDocumentService
             var head = preparation.Control.Head;
             actor = await AuthorizeActorAsync(actor, head, DocumentAccess.Write, cancellationToken);
             if (!Access(actor, head).HasFlag(DocumentAccess.Write)) return Wrap(CellBridgeAuthorization.Denied(operation), head);
-            if (head.LifecycleGeneration != initial.LifecycleGeneration)
+            if (head.LifecycleGeneration != initial.LifecycleGeneration || expectedHostPackage is not null &&
+                (expectedHostPackage.ResourceId != head.ResourceId || expectedHostPackage.LifecycleGeneration != head.LifecycleGeneration))
                 return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The document lifecycle changed."), head);
             if (expectedPackage is not null && !MatchesPackageRevision(expectedPackage, head))
                 return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The selected file version changed."), head);
+            // An accepted host save already moved its file index. Replay still checks the receipt and authorization.
             if (preparation.Receipt is not null)
-                return await RepeatSaveAsync(id, identity, digest, requestId, actor, canAppend, cancellationToken);
+                return await ReplayAsync(cancellationToken);
+            // Publication checks this same partition index under the document guard. A
+            // reprepare must still use the host's selected index.
+            if (expectedHostPackage is not null && expectedHostPackage.Root.StorageIndex != preparation.Partition.Partition.StorageIndex)
+                return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The selected file version changed."), head);
             if (!MatchesEtag(attributes, head)) return new(new(), head, "CellRequestFail");
             // Retry may move a graph root, but it cannot replace the lease authority
             // observed when this binary operation was admitted.
@@ -106,13 +113,13 @@ public sealed partial class CellBridgeDocumentService
             {
                 var receipt = await provider.Documents.ReadReceiptAsync(id, identity, CancellationToken.None);
                 if (receipt?.Receipt is null) throw;
-                var recovered = await RepeatSaveAsync(id, identity, digest, requestId, actor, canAppend, CancellationToken.None);
+                var recovered = await ReplayAsync(CancellationToken.None);
                 if (!recovered.HasAcceptedSave) throw;
                 return recovered with { IsCancelled = error is OperationCanceledException };
             }
             if (result.Status == PublicationStatus.Reprepare) continue;
             if (result.Status == PublicationStatus.Replay)
-                return await RepeatSaveAsync(id, identity, digest, requestId, actor, canAppend, cancellationToken);
+                return await ReplayAsync(cancellationToken);
             if (result.Status == PublicationStatus.ProtocolError)
             {
                 if (result.ErrorCode is "AccessDenied" or "FileUnauthorizedAccess") return Wrap(CellBridgeAuthorization.Denied(operation), result.Current);
@@ -135,13 +142,18 @@ public sealed partial class CellBridgeDocumentService
             // A concurrent copy of this exact operation may already have committed.
             var receipt = await provider.Documents.ReadReceiptAsync(id, identity, cancellationToken);
             return receipt?.Receipt is not null
-                ? await RepeatSaveAsync(id, identity, digest, requestId, actor, canAppend, cancellationToken)
+                ? await ReplayAsync(cancellationToken)
                 : new(new(), current, "InvalidCoauthSession");
         }
+
+        ValueTask<CellExecution> ReplayAsync(CancellationToken ct) =>
+            RepeatSaveAsync(id, identity, digest, requestId, actor, canAppend,
+                expectedHostPackage is not null && expectedPackage is null, ct);
     }
 
     private async ValueTask<CellExecution> RepeatSaveAsync(Guid id, SaveOperationIdentity identity, string digest,
-        ulong requestId, CellBridgeActor actor, Func<DataElementPackage?, bool> canAppend, CancellationToken cancellationToken)
+        ulong requestId, CellBridgeActor actor, Func<DataElementPackage?, bool> canAppend, bool allowMetadataRevision,
+        CancellationToken cancellationToken)
     {
         try { return await ReadAsync(cancellationToken); }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -184,7 +196,9 @@ public sealed partial class CellBridgeDocumentService
             if (!Access(actor, current.Current).HasFlag(DocumentAccess.Write))
                 return Wrap(CellBridgeAuthorization.Denied(new(RequestTypes.PutChanges) { RequestId = requestId }), current.Current);
             if (current.Receipt != receipt || current.Current.LifecycleGeneration != identity.LifecycleGeneration ||
-                identity.PartitionKind == 0 && (current.Current.ContentVersion != read.Current.ContentVersion || current.Current.Package != read.Current.Package))
+                identity.PartitionKind == 0 && (current.Current.ContentVersion != read.Current.ContentVersion ||
+                    (allowMetadataRevision ? current.Current.Package.Root.StorageIndex != read.Current.Package.Root.StorageIndex :
+                        current.Current.Package != read.Current.Package)))
                 return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The accepted operation changed during response preparation."), current.Current);
             if (identity.PartitionKind != 0)
             {

@@ -38,6 +38,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(actor);
         var expectedPackage = request.ExpectedPackage;
+        var expectedHostPackage = request.ExpectedHostPackage;
         if (!Uri.TryCreate(publicOrigin, UriKind.Absolute, out var origin) ||
             origin.Scheme is not ("http" or "https") || origin.UserInfo.Length != 0 ||
             origin.Query.Length != 0 || origin.Fragment.Length != 0 || origin.AbsolutePath != "/" ||
@@ -149,7 +150,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                         else if (subRequest.Type == SubRequestType.Cell)
                         {
                             var cell = await HandleCellSubRequest(service, doc.ResourceId, subRequest, subResponse, log,
-                                operationActor, accepted, expectedPackage, cancellationToken, singleOperation ? doc : null,
+                                operationActor, accepted, expectedPackage, expectedHostPackage, cancellationToken, singleOperation ? doc : null,
                                 querySpool);
                             executedHead = cell?.State;
                             hasAcceptedSave |= cell?.HasAcceptedSave ?? false;
@@ -336,7 +337,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
         FssHttpSubRequest subRequest,
         FssHttpSubResponse subResponse,
         ILogger log, CellBridgeActor actor, ImmutableArray<AcceptedSave>.Builder accepted,
-        DocumentPackage? expectedPackage, CancellationToken cancellationToken, DocumentHead? resolved,
+        DocumentPackage? expectedPackage, DocumentPackage? expectedHostPackage, CancellationToken cancellationToken, DocumentHead? resolved,
         QueryResponseSpool? querySpool)
     {
 
@@ -396,7 +397,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
         // bytes. The decoded graph stays private to this operation, including retries.
         var execution = await service.ExecuteAsync(resourceId, partitionKind, fsshttpbRequest,
             subRequest.SubRequestDataAttributes, actor, expectedPackage, cancellationToken, resolved, ownsPackage: true,
-            querySpool: querySpool);
+            querySpool: querySpool, expectedHostPackage: expectedHostPackage);
         accepted.AddRange(execution.AcceptedSaves);
         if (execution.IsCancelled)
         {

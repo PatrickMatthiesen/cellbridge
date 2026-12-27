@@ -67,6 +67,9 @@ public sealed class CellStorageRequest
     [System.Xml.Serialization.XmlIgnore]
     public DocumentPackage? ExpectedPackage { get; set; }
 
+    // A trusted host edit selects the file index and lifecycle independently of metadata revisions.
+    internal DocumentPackage? ExpectedHostPackage { get; set; }
+
     /// <summary>The SOAP envelope namespace used by the request.</summary>
     public string SoapNamespace { get; set; } = Soap11Namespace;
 

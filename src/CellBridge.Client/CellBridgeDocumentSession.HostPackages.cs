@@ -97,11 +97,12 @@ public sealed partial class CellBridgeDocumentSession
                 upload.SubRequestDataAttributes["CoauthVersioning"] =
                     status.SubResponseDataAttributes.GetValueOrDefault("CoauthStatus") == "Coauthoring" ? "true" : "false";
 
-                // PutChanges binds the original manifest and cell mappings. Keep the exact
-                // request for replay so the server can check its receipt before the mapping fence.
+                // Keep the selected file and exact PutChanges proposal for receipt replay.
+                var request = CreateRequest(upload);
+                request.ExpectedHostPackage = expected;
                 var index = ((PutChangesSubRequestData)binary.SubRequests[0].Data!).StorageIndex;
                 var operationKey = FormattableString.Invariant($"{index.Value}:{index.Guid:D}");
-                _pending = pending = new(revision, null, binary, CreateRequest(upload))
+                _pending = pending = new(revision, null, binary, request)
                 {
                     HostEdit = new(update, expected, digest, operationKey),
                 };
