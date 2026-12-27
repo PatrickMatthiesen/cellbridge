@@ -70,12 +70,16 @@ internal static class PostgreSqlListJson
         for (var i = 0; i < query.Filters.Count; i++)
         {
             var filter = query.Filters[i];
-            if (!IsNumericZero(filter.Value)) continue;
+            var canonical = NormalizeFilter(filter);
+            if (canonical == filter) continue;
             normalized ??= query.Filters.ToArray();
-            normalized[i] = filter with { Value = JsonValue.Create(0) };
+            normalized[i] = canonical;
         }
         return normalized is null ? query : query with { Filters = normalized };
     }
+
+    public static RecordFilter NormalizeFilter(RecordFilter filter) =>
+        IsNumericZero(filter.Value) ? filter with { Value = JsonValue.Create(0) } : filter;
 
     private static bool IsNumericZero(JsonNode? value) =>
         value is JsonValue scalar && scalar.TryGetValue<decimal>(out var number) && number == 0m;

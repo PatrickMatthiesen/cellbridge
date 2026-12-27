@@ -33,7 +33,11 @@ internal sealed partial class EfListEngine
         ArgumentNullException.ThrowIfNull(request);
         if (request.VisibleFields is null) throw Validation("Visible fields are required.");
         if (request.ExpectedVersion < 0) throw Validation("Expected view version must be zero or positive.");
-        request = request with { VisibleFields = request.VisibleFields.ToArray() };
+        request = request with
+        {
+            VisibleFields = request.VisibleFields.ToArray(),
+            Presentation = SnapshotPresentation(request.Presentation)
+        };
         var (access, action) = ViewAccess(request.Scope);
         var ownerKey = request.Scope == ListViewScope.Personal ? ViewOwnerKey(actor) : null;
         var storageId = ViewStorageId(request.Id, ownerKey);
@@ -64,6 +68,11 @@ internal sealed partial class EfListEngine
                 throw Limit("The saved view limit has been reached.");
 
             view = view with { Query = ListJson.NormalizeQuery(view.Query) };
+            if (view.Presentation?.FormattingRules is { Count: > 0 } rules)
+                view = view with { Presentation = view.Presentation with
+                {
+                    FormattingRules = rules.Select(rule => rule with { Condition = ListJson.NormalizeFilter(rule.Condition) }).ToArray()
+                } };
             var previousBytes = existing is null ? -64 : await CanonicalJsonBytesAsync(db, existing.Definition, ct);
             var row = existing ?? new SavedViewRow { WorkspaceId = workspaceId, ListId = listId, ViewId = storageId };
             row.Definition = ListJson.Serialize(view);
@@ -144,6 +153,28 @@ internal sealed partial class EfListEngine
         if (view.Version != expectedVersion) throw Conflict("The saved view version has changed.");
     }
 
+    private static ListViewPresentation? SnapshotPresentation(ListViewPresentation? presentation)
+    {
+        if (presentation is null) return null;
+        var gallery = presentation.Gallery;
+        if (gallery?.DetailFieldIds is { } details)
+        {
+            ListValidation.Budget(details.Count <= ListViewPresentation.MaxGalleryDetails, "Too many gallery detail fields.");
+            gallery = gallery with { DetailFieldIds = details.ToArray() };
+        }
+        var rules = presentation.FormattingRules;
+        if (rules is not null)
+        {
+            ListValidation.Budget(rules.Count <= ListViewPresentation.MaxFormattingRules, "Too many view formatting rules.");
+            rules = rules.Select(rule =>
+            {
+                if (rule?.Condition is not { } condition) throw Validation("A view formatting rule requires a condition.");
+                return rule with { Condition = condition with { Value = condition.Value?.DeepClone() } };
+            }).ToArray();
+        }
+        return presentation with { Gallery = gallery, FormattingRules = rules };
+    }
+
     private void ValidateView(ListDefinition definition, StoredListView view)
     {
         if (view.Id == Guid.Empty || view.ListId != definition.Id || string.IsNullOrWhiteSpace(view.Name) ||
@@ -153,21 +184,8 @@ internal sealed partial class EfListEngine
         var fields = definition.Fields.ToDictionary(field => field.Id);
         if (view.VisibleFields is null || view.VisibleFields.Distinct().Count() != view.VisibleFields.Count ||
             view.VisibleFields.Any(id => !fields.ContainsKey(id))) throw Validation("A view contains an unknown or duplicate field.");
-        if (view.Presentation is not { } presentation) return;
-        ListField? Field(Guid? id) => id is null ? null : fields.GetValueOrDefault(id.Value)
-            ?? throw Validation("A view presentation contains an unknown field.");
-        var group = Field(presentation.GroupByFieldId);
-        var start = Field(presentation.CalendarStartFieldId);
-        var end = Field(presentation.CalendarEndFieldId);
-        var valid = presentation.Layout switch
-        {
-            ListViewLayout.Table => start is null && end is null,
-            ListViewLayout.Board => group?.Type == ListFieldType.Choice && start is null && end is null,
-            ListViewLayout.Calendar => start?.Type is ListFieldType.Date or ListFieldType.Timestamp &&
-                (end is null || end.Id != start.Id && end.Type == start.Type),
-            _ => false
-        };
-        if (!valid) throw Validation("The view presentation fields do not match its layout.");
+        if (view.Presentation is { } presentation)
+            ListValidation.ValidateViewPresentation(fields, presentation, _limits);
     }
 
     private sealed record StoredListView(Guid Id, Guid ListId, string Name, ListQuery Query,

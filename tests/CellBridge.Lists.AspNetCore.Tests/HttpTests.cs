@@ -507,7 +507,9 @@ public sealed partial class HttpTests
         public Task DeleteRecordAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, long expectedRevision, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<MergePreview> PreviewMergeAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, MergeRequest request, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<IReadOnlyList<SavedListView>> GetViewsAsync(ListActor actor, Guid workspaceId, Guid listId, CancellationToken ct = default) => throw new NotImplementedException();
-        public Task<SavedListView> SaveViewAsync(ListActor actor, Guid workspaceId, Guid listId, SaveViewRequest request, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<SavedListView> SaveViewAsync(ListActor actor, Guid workspaceId, Guid listId, SaveViewRequest request, CancellationToken ct = default) =>
+            Task.FromResult(new SavedListView(request.Id, listId, request.Name, request.Query, request.VisibleFields,
+                request.ExpectedVersion + 1, request.Scope, request.Presentation));
         public Task DeleteViewAsync(ListActor actor, Guid workspaceId, Guid listId, Guid viewId, long expectedVersion,
             ListViewScope scope = ListViewScope.Shared, CancellationToken ct = default)
         {

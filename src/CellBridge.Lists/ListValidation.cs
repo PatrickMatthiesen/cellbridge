@@ -237,32 +237,36 @@ public static partial class ListValidation
             }
         }
         foreach (var filter in query.Filters ?? [])
-        {
-            Require(filter is not null, "Filters cannot be null.");
-            Require(fields.TryGetValue(filter.FieldId, out var field), "Unknown filter field.");
-            Require(Enum.IsDefined(filter.Operator), "Unknown filter operator.");
-            if (filter.Value is null)
-                Require(filter.Operator is FilterOperator.Equal or FilterOperator.NotEqual, "Null only supports equality comparisons.");
-            else
-            {
-                Require(!IsStructured(field.Type), "This field type only supports null comparisons.");
-                ValidateValue(field with { Required = false, Unique = false }, filter.Value);
-                if (filter.Operator is FilterOperator.Contains or FilterOperator.StartsWith)
-                {
-                    Require(field.Type == ListFieldType.Text, "Text search requires a text field.");
-                    Budget(((string)Scalar(field, filter.Value)!).Length <= 4000, "Text search value exceeds the configured bounds.");
-                }
-                if (field.Type is ListFieldType.Boolean or ListFieldType.Choice or ListFieldType.Reference or
-                    ListFieldType.Url or ListFieldType.Person or ListFieldType.Group or ListFieldType.Document or ListFieldType.Note)
-                    Require(filter.Operator is FilterOperator.Equal or FilterOperator.NotEqual, "This field type only supports equality comparisons.");
-            }
-        }
+            ValidateFilter(fields, filter);
 
         void ValidateSort(Guid id)
         {
             Require(fields.TryGetValue(id, out var field), "Unknown sort field.");
             Require(!IsStructured(field.Type), "This field type does not support sorting.");
         }
+    }
+
+    private static ListField ValidateFilter(IReadOnlyDictionary<Guid, ListField> fields, RecordFilter filter)
+    {
+        Require(filter is not null, "Filters cannot be null.");
+        Require(fields.TryGetValue(filter.FieldId, out var field), "Unknown filter field.");
+        Require(Enum.IsDefined(filter.Operator), "Unknown filter operator.");
+        if (filter.Value is null)
+            Require(filter.Operator is FilterOperator.Equal or FilterOperator.NotEqual, "Null only supports equality comparisons.");
+        else
+        {
+            Require(!IsStructured(field.Type), "This field type only supports null comparisons.");
+            ValidateValue(field with { Required = false, Unique = false }, filter.Value);
+            if (filter.Operator is FilterOperator.Contains or FilterOperator.StartsWith)
+            {
+                Require(field.Type == ListFieldType.Text, "Text search requires a text field.");
+                Budget(((string)Scalar(field, filter.Value)!).Length <= 4000, "Text search value exceeds the configured bounds.");
+            }
+            if (field.Type is ListFieldType.Boolean or ListFieldType.Choice or ListFieldType.Reference or
+                ListFieldType.Url or ListFieldType.Person or ListFieldType.Group or ListFieldType.Document or ListFieldType.Note)
+                Require(filter.Operator is FilterOperator.Equal or FilterOperator.NotEqual, "This field type only supports equality comparisons.");
+        }
+        return field;
     }
 
     internal static IReadOnlyList<ListSort> QuerySorts(ListQuery query) =>

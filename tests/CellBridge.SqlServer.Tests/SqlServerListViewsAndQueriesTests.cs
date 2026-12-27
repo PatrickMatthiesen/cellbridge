@@ -8,6 +8,13 @@ namespace CellBridge.SqlServer.Tests;
 public sealed partial class SqlServerListEngineTests
 {
     [Fact]
+    public async Task PresentationRoundTripsAcrossSharedAndPersonalViews()
+    {
+        var env = await SetupAsync();
+        await CellBridge.Tests.ListViewPresentationScenario.VerifyAsync(env.Engine, env.Workspace, Admin);
+    }
+
+    [Fact]
     public async Task LegacyViewUpgradeAndPersonalLifecycleUseTheStoredVersion()
     {
         var env = await SetupAsync();

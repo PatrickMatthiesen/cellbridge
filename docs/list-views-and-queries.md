@@ -25,6 +25,9 @@ when creating a view after deleting a previous one.
   type. These settings guide the caller's display. Record queries still return
   ordinary pages. Save a query without a page cursor.
 
+See [timeline, gallery and conditional formatting](list-view-presentation.md)
+for the other presentation settings and examples.
+
 The .NET equivalents are `GetViewsAsync`, `SaveViewAsync` and `DeleteViewAsync`.
 SQL Server deployments with a manually provisioned runtime role need
 `GRANT DELETE ON OBJECT::cellbridge_lists.saved_views TO cellbridge_lists_runtime`

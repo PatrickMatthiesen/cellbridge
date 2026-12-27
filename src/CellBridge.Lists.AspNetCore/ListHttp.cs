@@ -347,6 +347,16 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
                 break;
             case SaveViewRequest request:
                 ValidateQueryEnvelope(request.Query);
+                if (request.Presentation?.FormattingRules is { } rules)
+                {
+                    if (rules.Count > ListViewPresentation.MaxFormattingRules)
+                        throw new ListException(ListFailure.Limit, "Too many view formatting rules.");
+                    foreach (var rule in rules)
+                    {
+                        if (rule?.Condition is not { } condition) throw Invalid();
+                        ValidateJson(condition.Value);
+                    }
+                }
                 break;
             case ResolveReferencesRequest request:
                 if (request.Lookups is not { Count: > 0 } ||

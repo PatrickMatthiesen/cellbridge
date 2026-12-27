@@ -9,6 +9,13 @@ namespace CellBridge.Lists.PostgreSql.Tests;
 public sealed class ListViewAndReferenceLifecycleTests(ListDatabaseFixture database)
 {
     [PostgreSqlFact]
+    public async Task PresentationRoundTripsAcrossSharedAndPersonalViews()
+    {
+        var workspace = await database.NewWorkspaceAsync("view presentation");
+        await CellBridge.Tests.ListViewPresentationScenario.VerifyAsync(database.Engine, workspace, database.AdminActor);
+    }
+
+    [PostgreSqlFact]
     public async Task ConcurrentViewUpdatesAndDeletesOnlySucceedAtTheCurrentVersion()
     {
         var workspace = await database.NewWorkspaceAsync("view lifecycle");

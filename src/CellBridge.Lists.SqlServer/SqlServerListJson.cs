@@ -25,4 +25,5 @@ internal static class SqlServerListJson
 
     internal static JsonObject NormalizeOwnedRecordValues(JsonObject values) => Object(RecordValues(values));
     internal static ListQuery NormalizeQuery(ListQuery query) => query;
+    internal static RecordFilter NormalizeFilter(RecordFilter filter) => filter;
 }

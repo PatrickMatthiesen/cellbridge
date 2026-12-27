@@ -22,6 +22,7 @@
   <ItemGroup>
     <Compile Include="../ListsTypedQueryScenario.cs" Link="ListsTypedQueryScenario.cs" />
     <Compile Include="../ListsFieldConstraintsScenario.cs" Link="ListsFieldConstraintsScenario.cs" />
+    <Compile Include="../ListViewPresentationScenario.cs" Link="ListViewPresentationScenario.cs" />
     <Compile Include="../ListSummaryScenario.cs" Link="ListSummaryScenario.cs" />
     <Compile Include="../ListRecordBatchScenario.cs" Link="ListRecordBatchScenario.cs" />
     <EmbeddedResource Include="../../testdata/lists/postgresql-schema3.sql">

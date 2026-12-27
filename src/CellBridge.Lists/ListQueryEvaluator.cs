@@ -96,6 +96,9 @@ public static class ListQueryEvaluator
         }
     }
 
+    internal static bool Matches(ListField field, JsonNode? value, RecordFilter filter) =>
+        Matches(Normalize(field, value), Normalize(field, filter.Value), filter.Operator);
+
     private static bool Matches(object? left, object? right, FilterOperator op)
     {
         // Missing and explicit null both compare as null in queries, unlike merge snapshots.

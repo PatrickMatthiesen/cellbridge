@@ -7,6 +7,57 @@ namespace CellBridge.Lists.AspNetCore.Tests;
 
 public sealed partial class HttpTests
 {
+    [Theory]
+    [InlineData("Timeline")]
+    [InlineData("Gallery")]
+    public async Task Presentation_json_round_trips_and_rejects_untyped_styles(string layout)
+    {
+        await using var host = await Host.Create();
+        var path = host.Path + "/views";
+        var rule = new JsonObject
+        {
+            ["condition"] = new JsonObject { ["fieldId"] = host.Engine.Integer, ["operator"] = "GreaterThan", ["value"] = 4 },
+            ["style"] = "Highlight",
+            ["color"] = "Green",
+            ["targetFieldId"] = host.Engine.Text
+        };
+        var presentation = new JsonObject { ["layout"] = layout, ["formattingRules"] = new JsonArray(rule) };
+        if (layout == "Timeline")
+            presentation["timeline"] = new JsonObject { ["startFieldId"] = host.Engine.Date, ["scale"] = "Month" };
+        else
+            presentation["gallery"] = new JsonObject { ["titleFieldId"] = host.Engine.Text, ["detailFieldIds"] = new JsonArray((JsonNode)host.Engine.Date) };
+        var body = new JsonObject
+        {
+            ["id"] = Guid.NewGuid(), ["name"] = "Projects", ["scope"] = "Personal",
+            ["query"] = new JsonObject(), ["visibleFields"] = new JsonArray((JsonNode)host.Engine.Text),
+            ["presentation"] = presentation
+        };
+        using var response = await host.Client.PutAsJsonAsync(path, body);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var saved = (await response.Content.ReadFromJsonAsync<JsonObject>())!;
+        Assert.Equal("Personal", saved["scope"]!.GetValue<string>());
+        Assert.Equal(1, saved["version"]!.GetValue<int>());
+        var hints = saved["presentation"]!;
+        Assert.Equal(layout, hints["layout"]!.GetValue<string>());
+        if (layout == "Timeline")
+            Assert.Equal("Month", hints["timeline"]!["scale"]!.GetValue<string>());
+        else
+            Assert.Equal(host.Engine.Date, hints["gallery"]!["detailFieldIds"]![0]!.GetValue<Guid>());
+        Assert.True(JsonNode.DeepEquals(rule, hints["formattingRules"]![0]));
+
+        rule["css"] = "color: red";
+        Assert.Equal(HttpStatusCode.BadRequest, (await host.Client.PutAsJsonAsync(path, body)).StatusCode);
+        rule.Remove("css");
+        rule["style"] = "color: red";
+        Assert.Equal(HttpStatusCode.BadRequest, (await host.Client.PutAsJsonAsync(path, body)).StatusCode);
+        rule["style"] = "Highlight";
+        ((JsonArray)presentation["formattingRules"]!).Add((JsonNode?)null);
+        Assert.Equal(HttpStatusCode.BadRequest, (await host.Client.PutAsJsonAsync(path, body)).StatusCode);
+        presentation["formattingRules"] = new JsonArray(Enumerable.Range(0, ListViewPresentation.MaxFormattingRules + 1)
+            .Select(_ => rule.DeepClone()).ToArray());
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, (await host.Client.PutAsJsonAsync(path, body)).StatusCode);
+    }
+
     [Fact]
     public async Task Native_cursor_binds_filter_mode_and_each_sort_field()
     {
