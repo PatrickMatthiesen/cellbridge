@@ -49,9 +49,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the LocalFileHeader structure.
         /// </summary>
         /// <param name="s">A stream containing LocalFileHeader structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.LocalFileHeaderSignature = ReadINT32();
             this.VersionNeededToExtract = ReadINT16();
             byte temp = CurrentByte();
@@ -66,7 +65,7 @@ namespace CellBridge.OfficeInspectors.Parsers
             this.ExtraFieldLength = ReadINT16();
             if (this.FileNameLength > 0)
             {
-                this.FileName = ReadString(System.Text.Encoding.UTF8, "", FileNameLength);
+                this.FileName = System.Text.Encoding.UTF8.GetString(ReadBytes(FileNameLength));
             }
 
             if (this.ExtraFieldLength > 0)

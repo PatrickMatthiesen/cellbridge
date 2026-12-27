@@ -7,7 +7,10 @@ namespace CellBridge.Storage.Abstractions;
 public static partial class IndexedDocumentGraph
 {
     /// <summary>Extracts metadata for one newly admitted immutable element, without loading its ancestors.</summary>
-    public static IndexedElementMetadata ReadMetadata(IndexedGraphScope scope, DataElement element)
+    public static IndexedElementMetadata ReadMetadata(IndexedGraphScope scope, DataElement element) =>
+        ReadMetadata(scope, element, null);
+
+    internal static IndexedElementMetadata ReadMetadata(IndexedGraphScope scope, DataElement element, ParsedFileElements? parsed)
     {
         ArgumentNullException.ThrowIfNull(element);
         var id = Capture(element.DataElementExtendedGuid);
@@ -36,14 +39,14 @@ public static partial class IndexedDocumentGraph
                     revision.Roots.Select(root => new IndexedRevisionRoot(Capture(root.Root), Capture(root.Object))).ToImmutableArray(),
                     revision.ObjectGroups.Select(Capture).ToImmutableArray()) };
             case DataElementType.ObjectGroupDataElementData:
-                var objects = ObjectGroupDataElement.ParseOpaque(element).Objects;
+                var objects = parsed?.ReadGroup(id, element) ?? ObjectGroupDataElement.ParseOpaqueViews(element);
                 return new() { ObjectGroupElement = id, Objects = objects.Select((obj, ordinal) => new IndexedObjectDefinition(scope, id,
-                    ordinal, Capture(obj.ObjectGuid), obj.Declaration.PartitionId,
+                    ordinal, Capture(obj.Declaration.ObjectGuid), obj.Declaration.PartitionId,
                     obj.ObjectReferences.Select(Capture).ToImmutableArray(), obj.CellReferences.Select(Capture).ToImmutableArray(),
                     obj.Declaration.BlobReference is { } blob ? Capture(blob) : null)
                     { DefinitionDigest = ObjectDigest(obj) }).ToImmutableArray() };
             case DataElementType.ObjectDataBLOBDataElementData:
-                _ = IndexedGraphRecords.ReadBlob(element);
+                _ = parsed?.ReadBlob(id, element) ?? IndexedGraphRecords.ReadBlobView(element);
                 return new();
             default:
                 return new();
@@ -66,10 +69,10 @@ public static partial class IndexedDocumentGraph
     public static CellId Restore(IndexedCellId cell) => new(Restore(cell.LongId), Restore(cell.ShortId));
     internal static bool IsNull(ExtendedId id) => id.Value == 0 && id.Guid == Guid.Empty;
 
-    private static string ObjectDigest(ObjectGroupObject obj)
+    private static string ObjectDigest(ObjectGroupObjectView obj)
     {
         var writer = new BinaryWriterEx();
-        obj.ObjectGuid.Serialize(writer);
+        obj.Declaration.ObjectGuid.Serialize(writer);
         writer.WriteUInt64(obj.Declaration.PartitionId);
         writer.WriteUInt64(obj.Declaration.DataSize);
         writer.WriteUInt64(obj.Declaration.ObjectReferencesCount);
@@ -80,7 +83,7 @@ public static partial class IndexedDocumentGraph
         foreach (var reference in obj.CellReferences) reference.Serialize(writer);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         hash.AppendData(writer.ToArray());
-        hash.AppendData(obj.Content);
+        hash.AppendData(obj.Content.Span);
         return Convert.ToHexStringLower(hash.GetHashAndReset());
     }
 }

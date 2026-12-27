@@ -39,7 +39,7 @@ internal static partial class BrowserSlides
         private const long MaxProjectedImages = 8 * 1024 * 1024;
         private readonly Dictionary<ImagePart, int?> _imageIndexes = [];
         private readonly HashSet<ImagePart> _editablePictureImages = [];
-        private readonly List<string> _images = [];
+        private readonly List<(byte[] Bytes, string ContentType)> _images = [];
         private long _remainingImageBytes = MaxProjectedImages;
 
         private (string? Color, BrowserSlideGradient? Gradient) ReadBackground(Slide slide, out bool incomplete)
@@ -210,7 +210,7 @@ internal static partial class BrowserSlides
             if (IsPreviewImage(contentType) && length > 0 && length <= _remainingImageBytes)
             {
                 _remainingImageBytes -= length;
-                _budget.Charge(length * 4);
+                _budget.Charge(length + 512);
                 using var stream = image.GetStream(FileMode.Open, FileAccess.Read);
                 var bytes = new byte[(int)length];
                 stream.ReadExactly(bytes);
@@ -218,7 +218,7 @@ internal static partial class BrowserSlides
                     contentType == "image/jpeg" && BrowserImage.ReadJpegSize(bytes) is not null)
                     _editablePictureImages.Add(image);
                 index = _images.Count;
-                _images.Add(BrowserImage.ToDataUrl(bytes, contentType));
+                _images.Add((bytes, contentType));
             }
             _imageIndexes.Add(image, index);
             return index;

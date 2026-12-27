@@ -39,9 +39,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the bit16StreamObjectHeaderStart structure.
         /// </summary>
         /// <param name="s">A stream containing bit16StreamObjectHeaderStart structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             int index = 0;
             int temp = ReadUshort();
             if ((temp & 3) != 0)

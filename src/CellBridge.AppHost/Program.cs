@@ -5,8 +5,8 @@ var builder = DistributedApplication.CreateBuilder(args);
 var isTesting = builder.Environment.IsEnvironment("Testing");
 // Disposable test hosts must not load the operator's credentials or demo routing.
 if (!isTesting)
-    builder.Configuration.AddUserSecrets<Program>()
-        .AddJsonFile(Path.Combine(builder.AppHostDirectory, "apphost.settings.json"), optional: true);
+    builder.Configuration.AddJsonFile(Path.Combine(builder.AppHostDirectory, "apphost.settings.json"), optional: true)
+        .AddUserSecrets<Program>();
 builder.Configuration.AddEnvironmentVariables();
 
 var repositoryDirectory = Path.GetFullPath(Path.Combine(builder.AppHostDirectory, "../.."));
@@ -61,7 +61,7 @@ webdemo.WithEnvironment("Authentication__ApplicationName", builder.AddParameter(
 // Optional Entra configuration stays in operator settings or environment, not source.
 if (!isTesting)
 {
-    foreach (var setting in new[] { "Enabled", "TenantId", "ClientId" })
+    foreach (var setting in new[] { "Enabled", "TenantId", "ClientId", "DiscoverAccountTypes" })
         if (builder.Configuration["Parameters:Entra:" + setting] is { Length: > 0 } value)
             webdemo.WithEnvironment("Authentication__Entra__" + setting, value);
     if (builder.Configuration["Parameters:Entra:Enabled"]?.Equals("true", StringComparison.OrdinalIgnoreCase) == true)

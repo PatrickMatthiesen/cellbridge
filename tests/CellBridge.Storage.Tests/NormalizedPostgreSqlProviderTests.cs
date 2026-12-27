@@ -15,6 +15,11 @@ namespace CellBridge.Storage.Tests;
 public sealed class NormalizedPostgreSqlProviderTests
 {
     [PostgreSqlFact]
+    public Task CatalogContinuationUsesTheLastVisiblePathAndResourceId() =>
+        BudgetAndQueryTests.WithDatabase(new(), source => NormalizedProviderScenarios.CatalogContinuationAsync(
+            new(new PostgreSqlStateStore(source), new PostgreSqlContentStore(source))));
+
+    [PostgreSqlFact]
     public Task ReadPartitionKeepsCatalogAndMappingsOnOneCoherentSnapshot() => BudgetAndQueryTests.WithDatabase(new(), async source =>
     {
         var content = new PostgreSqlContentStore(source);
@@ -81,14 +86,19 @@ public sealed class NormalizedPostgreSqlProviderTests
         await Assert.ThrowsAsync<StorageQuotaExceededException>(() => new PostgreSqlStorageMigrator(options, new() { MaxDocumentBytes = 1 }).MigrateAsync());
         await using (var command = source.CreateCommand("SELECT version=8 AND to_regclass('cellbridge_repository_heads') IS NULL FROM cellbridge_schema"))
             Assert.Equal(true, await command.ExecuteScalarAsync());
-        await new PostgreSqlStorageMigrator(options).MigrateAsync();
+        var reads = new NormalizedLegacyDatabase.BackfillReads(sqlServer: false);
+        var migrationOptions = new DbContextOptionsBuilder<CellBridgeDbContext>(options).AddInterceptors(reads).Options;
+        var migrator = new PostgreSqlStorageMigrator(migrationOptions);
+        await migrator.MigrateAsync();
+        reads.AssertSingleQuery();
         var content = new PostgreSqlContentStore(options);
         IDocumentRepository repository = new PostgreSqlStateStore(options, validationContent: content);
         await NormalizedLegacyFixture.VerifyAsync(new(repository, content), oldContent, legacy);
         Assert.Equal(NormalizedLegacyDatabase.OldReceipt, await repository.FindRecoveryReceiptAsync(NormalizedLegacyDatabase.OldReceipt.OperationId));
         await using (var context = new CellBridgeDbContext(options))
             Assert.Equal(original, await NormalizedLegacyDatabase.LegacyRowsAsync(context, false));
-        await new PostgreSqlStorageMigrator(options).MigrateAsync();
+        await migrator.MigrateAsync();
+        reads.AssertSingleQuery();
     }
     private static async Task<string> CreateDatabaseAsync(string connectionString)
     {

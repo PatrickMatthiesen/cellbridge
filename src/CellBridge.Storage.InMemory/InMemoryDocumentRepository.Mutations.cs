@@ -60,12 +60,26 @@ public sealed partial class InMemoryDocumentRepository
     {
         EnsureOnline(cancellationToken);
         var entry = await PrepareCreateAsync(create, cancellationToken);
-        // Claims are never removed by rename/delete. A stale Office path cannot become another document.
-        if (!_paths.TryAdd(entry.Head.PathKey, entry.Head.ResourceId))
-            return new(false, await FindAsync(new DocumentIdentity.Path(entry.Head.PathKey), cancellationToken));
-        if (_documents.TryAdd(entry.Head.ResourceId, entry)) return new(true, entry.Head);
-        _paths.TryRemove(new KeyValuePair<string, Guid>(entry.Head.PathKey, entry.Head.ResourceId));
-        return new(false, await FindAsync(new DocumentIdentity.Resource(entry.Head.ResourceId, true), cancellationToken));
+        var head = entry.Head;
+        DocumentIdentity conflict;
+        lock (_catalogLock)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // Claims are never removed by rename/delete. A stale Office path cannot become another document.
+            if (!_paths.TryAdd(head.PathKey, head.ResourceId))
+                conflict = new DocumentIdentity.Path(head.PathKey);
+            else if (_documents.TryAdd(head.ResourceId, entry))
+            {
+                _catalog.Add(head.PathKey, entry);
+                return new(true, head);
+            }
+            else
+            {
+                _paths.TryRemove(new KeyValuePair<string, Guid>(head.PathKey, head.ResourceId));
+                conflict = new DocumentIdentity.Resource(head.ResourceId, true);
+            }
+        }
+        return new(false, await FindAsync(conflict, cancellationToken));
     }
 
     private async ValueTask<Entry> PrepareCreateAsync(PreparedDocumentCreate create, CancellationToken cancellationToken)

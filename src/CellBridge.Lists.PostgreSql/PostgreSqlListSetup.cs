@@ -64,7 +64,7 @@ public static class PostgreSqlListSetup
                 await using var version = new NpgsqlCommand(
                     "SELECT version FROM cellbridge_lists.schema_version", connection, transaction);
                 schemaVersion = await version.ExecuteScalarAsync(cancellationToken) as int?;
-                if (schemaVersion is not (1 or 2 or 3 or 4))
+                if (schemaVersion is not (1 or 2 or 3 or 4 or 5))
                     throw new InvalidOperationException("The list schema version is missing or unsupported.");
             }
         }
@@ -104,18 +104,18 @@ public static class PostgreSqlListSetup
         }
         else
         {
-            if (!historyTableExisted || !await HasExactCurrentHistoryAsync(connection, transaction,
+            if (!historyTableExisted || !await HasExactHistoryAsync(connection, transaction, schemaVersion.Value,
                     cancellationToken))
                 throw new InvalidOperationException(
-                    "The Lists migration history does not match schema version 4.");
+                    $"The Lists migration history does not match schema version {schemaVersion}.");
         }
 
         // The shared advisory lock prevents another initializer from observing the legacy baseline.
         // EF is enlisted in this transaction so schema changes, data transforms and history commit together.
         await db.Database.MigrateAsync(cancellationToken);
         if (await db.SchemaVersions.AsNoTracking().Where(row => row.Singleton)
-                .Select(row => row.Version).SingleAsync(cancellationToken) != 4)
-            throw new InvalidOperationException("The list schema migration did not reach version 4.");
+                .Select(row => row.Version).SingleAsync(cancellationToken) != 5)
+            throw new InvalidOperationException("The list schema migration did not reach version 5.");
 
         await using (var ownership = new NpgsqlCommand("""
             SELECT EXISTS (
@@ -232,17 +232,20 @@ public static class PostgreSqlListSetup
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private static async Task<bool> HasExactCurrentHistoryAsync(NpgsqlConnection connection,
-        NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    private static async Task<bool> HasExactHistoryAsync(NpgsqlConnection connection,
+        NpgsqlTransaction transaction, int version, CancellationToken cancellationToken)
     {
         // Migration IDs identify this schema. ProductVersion records the EF tool version.
+        var expected = new List<string>
+        {
+            PostgreSqlListMigrationSql.CurrentMigrationId, PostgreSqlListMigrationSql.QueryFunctionsMigrationId
+        };
+        if (version == 5) expected.Add(PostgreSqlListMigrationSql.ReceiptExpiryMigrationId);
         await using var command = new NpgsqlCommand($"""
-            SELECT count(*)=2 AND count(DISTINCT "MigrationId")=2 AND count(*) FILTER (WHERE "MigrationId" IN
-              ('{PostgreSqlListMigrationSql.CurrentMigrationId}',
-               '{PostgreSqlListMigrationSql.QueryFunctionsMigrationId}'))=2
+            SELECT array_agg("MigrationId" ORDER BY "MigrationId" COLLATE "C")
             FROM {SchemaName}."{MigrationsHistoryTable}"
             """, connection, transaction);
-        return (bool)(await command.ExecuteScalarAsync(cancellationToken)
-            ?? throw new InvalidOperationException("PostgreSQL did not return the migration history state."));
+        return await command.ExecuteScalarAsync(cancellationToken) is string[] history &&
+            history.SequenceEqual(expected, StringComparer.Ordinal);
     }
 }

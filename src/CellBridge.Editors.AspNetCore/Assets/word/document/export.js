@@ -1,15 +1,18 @@
+import { isDocumentImage } from '../../editor-images.js';
 import { DOMSerializer } from '../../word-engine.js';
 import { drafts, editing } from '../access.js';
 import { byId, controls } from '../controls.js';
-import { sync, view } from '../session.js';
+import { session, sync, view } from '../session.js';
 import { validLink } from './format.js';
 import { blockDOM, noteBody, noteMarker } from './preview.js';
 import { schema } from './schema.js';
+import { model } from './sources.js';
 
 const download = byId('word-export-html');
+let exporting = false;
 
 export function updateExport() {
-    download.disabled = !view || Boolean(drafts.object || drafts.review || drafts.comment ||
+    download.disabled = exporting || !view || Boolean(drafts.object || drafts.review || drafts.comment ||
         editing.reviewing || sync.reconciling);
 }
 
@@ -30,7 +33,7 @@ function renderBlock(html, serializer, block) {
     return paragraph;
 }
 
-function documentHTML(title) {
+function documentHTML(title, doc) {
     const html = document.implementation.createHTMLDocument(title);
     html.documentElement.lang = document.documentElement.lang;
     const charset = html.createElement('meta');
@@ -52,7 +55,7 @@ img, svg { max-width: 100%; height: auto; }`;
     html.head.append(style);
     const serializer = DOMSerializer.fromSchema(schema);
     let list;
-    view.state.doc.forEach(block => {
+    doc.forEach(block => {
         const content = renderBlock(html, serializer, block);
         if (block.attrs.list) {
             const tag = block.attrs.list === 'ordered' ? 'ol' : 'ul';
@@ -77,7 +80,8 @@ img, svg { max-width: 100%; height: auto; }`;
         element.replaceWith(link);
     }
     for (const element of html.body.querySelectorAll('*')) {
-        if (element.matches('img') && !/^data:image\/(png|jpeg|gif|webp);base64,/i.test(element.src)) {
+        if (element.matches('img') && !isDocumentImage(element.getAttribute('src')) &&
+            !/^data:image\/(png|jpeg|gif|webp);base64,/i.test(element.src)) {
             element.replaceWith(element.alt);
             continue;
         }
@@ -87,19 +91,115 @@ img, svg { max-width: 100%; height: auto; }`;
                 attr === 'role' && element.getAttribute('role') === 'button') element.removeAttribute(attr);
         }
     }
-    return '<!doctype html>\n' + html.documentElement.outerHTML;
+    return html;
+}
+
+const pictureConcurrency = 4;
+const pictureDeadlineMs = 30_000;
+
+async function pictureDataUrl(source, signal) {
+    const response = await fetch(source, { credentials: 'same-origin', mode: 'same-origin', redirect: 'error', signal });
+    signal.throwIfAborted();
+    if (response.status === 404) return null;
+    const type = response.headers.get('Content-Type');
+    if (!response.ok || !['image/png', 'image/jpeg'].includes(type)) throw new Error();
+    const blob = await response.blob();
+    signal.throwIfAborted();
+    const reader = new FileReader();
+    const abort = () => reader.abort();
+    signal.addEventListener('abort', abort);
+    try {
+        return await new Promise((resolve, reject) => {
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = reader.onabort = reject;
+            reader.readAsDataURL(blob);
+        });
+    } finally {
+        signal.removeEventListener('abort', abort);
+    }
+}
+
+async function embedPictures(pictures, revision) {
+    const api = document.body.dataset.apiUrl.replace(/\/$/, '');
+    const sources = new Map();
+    for (const picture of pictures) {
+        const source = picture.getAttribute('src');
+        if (!isDocumentImage(source)) continue;
+        const path = source.slice(api.length);
+        if (!sources.has(path)) sources.set(path, []);
+        sources.get(path).push(picture);
+    }
+    if (!sources.size) return false;
+
+    // The displayed digest can disappear from the latest version during a local edit.
+    let pictureApi = api;
+    if (!/\/versions\/\d+$/.test(api)) {
+        if (typeof revision !== 'string' || !/^[1-9]\d{0,19}$/.test(revision)) throw new Error();
+        pictureApi = `${api}/versions/${revision}`;
+    }
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    const abort = () => controller.abort();
+    const timeout = setTimeout(abort, pictureDeadlineMs);
+    window.addEventListener('pagehide', abort);
+    const pending = sources.entries();
+    let missingPictures = false;
+    async function worker() {
+        for (const [path, targets] of pending) {
+            signal.throwIfAborted();
+            const url = await pictureDataUrl(pictureApi + path, signal);
+            signal.throwIfAborted();
+            if (url === null) {
+                missingPictures = true;
+                for (const picture of targets) {
+                    picture.replaceWith(picture.alt ? `[Picture unavailable: ${picture.alt}]` : '[Picture unavailable]');
+                }
+            } else {
+                for (const picture of targets) picture.src = url;
+            }
+        }
+    }
+
+    try {
+        const cancelled = new Promise((_, reject) =>
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+        const workers = Array.from({ length: Math.min(pictureConcurrency, sources.size) }, worker);
+        await Promise.race([Promise.all(workers), cancelled]);
+        signal.throwIfAborted();
+        return missingPictures;
+    } finally {
+        clearTimeout(timeout);
+        window.removeEventListener('pagehide', abort);
+        abort();
+    }
 }
 
 export function bindExport() {
-    download.addEventListener('click', () => {
+    download.addEventListener('click', async () => {
         updateExport();
         if (download.disabled || view.composing) return;
         const name = controls.name.textContent.replace(/\.docx$/i, '') || 'Document';
-        const url = URL.createObjectURL(new Blob([documentHTML(name)], { type: 'text/html;charset=utf-8' }));
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = name + '.html';
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        exporting = true;
+        updateExport();
+        try {
+            const doc = view.state.doc;
+            const { imageRevision } = model.revision;
+            const html = documentHTML(name, doc);
+            const missingPictures = html.images.length && await embedPictures(html.images, imageRevision);
+            const url = URL.createObjectURL(new Blob(['<!doctype html>\n', html.documentElement.outerHTML],
+                { type: 'text/html;charset=utf-8' }));
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = name + '.html';
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            session.reportFileAction(missingPictures ? 'Exported this document with placeholders for unavailable pictures.' : '');
+        } catch {
+            session.reportFileAction('Could not export this document with its pictures. Check your connection and try again.');
+        } finally {
+            exporting = false;
+            updateExport();
+        }
     });
 }

@@ -59,7 +59,7 @@ static class DocumentCommands
         }
         catch (JsonException)
         {
-            return PrintFailure(json, 2, "invalidCommand", "Stdin must contain one valid JSON command with an explicit operation.");
+            return PrintFailure(json, 1, "requestFailed", "The server returned invalid JSON for the document operation.");
         }
         catch (NotSupportedException)
         {
@@ -77,10 +77,9 @@ static class DocumentCommands
         {
             return PrintFailure(json, 1, "notFound", "The requested document or operation endpoint was not found.");
         }
-        catch (Exception error) when (error is HttpRequestException or IOException or InvalidDataException or
-            InvalidOperationException or FormatException or TimeoutException or OperationCanceledException)
+        catch (Exception error) when (CliErrors.IsExpected(error))
         {
-            return PrintFailure(json, 1, "requestFailed", "Could not complete the document operation.");
+            return PrintFailure(json, 1, "requestFailed", CliErrors.Describe(error));
         }
     }
 
@@ -89,8 +88,16 @@ static class DocumentCommands
         Func<CellBridgeDocumentSession, Func<TCommand, CancellationToken, Task<TResult>>> officeSession,
         CancellationToken ct) where TCommand : class
     {
-        var command = await JsonSerializer.DeserializeAsync<TCommand>(Console.OpenStandardInput(), OperationsJson, ct)
-            ?? throw new JsonException();
+        TCommand command;
+        try
+        {
+            command = await JsonSerializer.DeserializeAsync<TCommand>(Console.OpenStandardInput(), OperationsJson, ct)
+                ?? throw new JsonException();
+        }
+        catch (JsonException)
+        {
+            throw new CliUsageException("Stdin must contain one valid JSON command with an explicit operation.");
+        }
         if (target.DocumentUrl is null)
         {
             using var client = new NativeDocumentClient(target.Origin, mount, target.Prefix);
@@ -221,7 +228,7 @@ static class DocumentCommands
         if (Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.IsWellFormedOriginalString() &&
             uri.Scheme is "http" or "https" && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0)
             return uri;
-        throw new ArgumentException("Supply an absolute HTTP(S) URL without credentials, a query or a fragment.");
+        throw new ArgumentException("Supply an absolute HTTPS URL without credentials, a query or a fragment. HTTP is allowed on loopback only.");
     }
 
     private static bool Enabled(string name) => Environment.GetEnvironmentVariable(name) == "1";
@@ -247,7 +254,7 @@ static class DocumentCommands
         return exitCode;
     }
 
-    private static void PrintUsage(string app)
+    internal static void PrintUsage(string app)
     {
         Console.WriteLine($"""
             cellbridge --backend native|office {app} execute <document-guid-or-url> [--server <origin>] [--prefix <path>] --json

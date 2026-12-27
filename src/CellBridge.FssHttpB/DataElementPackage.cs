@@ -71,9 +71,11 @@ public sealed class DataElementPackage
     }
 
     /// <summary>Deserializes a data element package from the reader.</summary>
-    public static DataElementPackage Deserialize(BinaryReaderEx reader)
+    public static DataElementPackage Deserialize(BinaryReaderEx reader) =>
+        Deserialize(reader, StreamObjectHeaderStart.Parse(reader));
+
+    internal static DataElementPackage Deserialize(BinaryReaderEx reader, StreamObjectHeaderStart start)
     {
-        var start = StreamObjectHeaderStart.Parse(reader);
         if (start.Type != StreamObjectTypeHeaderStart.DataElementPackage)
         {
             throw new InvalidDataException($"Expected DataElementPackage header, got {start.Type}.");
@@ -88,16 +90,14 @@ public sealed class DataElementPackage
         reader.ReadByte(); // Reserved
         reader.Skip(start.Length - 1);
 
-        while (!IsHeaderEnd(reader))
+        while (!StreamObjectHeaderEnd.IsNext(reader))
         {
-            int pos = reader.Position;
             var header = StreamObjectHeaderStart.Parse(reader);
-            reader.Position = pos;
 
             if (header.Type == StreamObjectTypeHeaderStart.DataElement)
             {
                 if (package.DataElements.Count >= 100_000) throw new InvalidDataException("Data element count limit exceeded.");
-                package.DataElements.Add(DataElement.Deserialize(reader));
+                package.DataElements.Add(DataElement.Deserialize(reader, header));
             }
             else
             {
@@ -112,14 +112,6 @@ public sealed class DataElementPackage
         }
 
         return package;
-    }
-
-    private static bool IsHeaderEnd(BinaryReaderEx reader)
-    {
-        int position = reader.Position;
-        int discriminator = reader.ReadByte() & 0x03;
-        reader.Position = position;
-        return discriminator is 0x1 or 0x3;
     }
 }
 
@@ -209,9 +201,11 @@ public sealed class DataElement
     }
 
     /// <summary>Deserializes a data element from the reader (data kept raw).</summary>
-    public static DataElement Deserialize(BinaryReaderEx reader)
+    public static DataElement Deserialize(BinaryReaderEx reader) =>
+        Deserialize(reader, StreamObjectHeaderStart.Parse(reader));
+
+    internal static DataElement Deserialize(BinaryReaderEx reader, StreamObjectHeaderStart start)
     {
-        var start = StreamObjectHeaderStart.Parse(reader);
         if (start.Type != StreamObjectTypeHeaderStart.DataElement)
         {
             throw new InvalidDataException($"Expected DataElement header, got {start.Type}.");
@@ -226,7 +220,7 @@ public sealed class DataElement
             ExGuid.Deserialize(reader),
             SerialNumber.Deserialize(reader))
         {
-            DataElementType = (DataElementType)Compact64bitInt.Deserialize(reader).Value,
+            DataElementType = (DataElementType)Compact64bitInt.ReadValue(reader),
         };
 
         if (reader.Position != metadataEnd)
@@ -263,25 +257,17 @@ public sealed class DataElement
     /// </summary>
     private static void SkipDataElementPayload(BinaryReaderEx reader)
     {
-        while (reader.Remaining > 0 && !IsHeaderEnd(reader))
+        while (reader.Remaining > 0 && !StreamObjectHeaderEnd.IsNext(reader))
         {
             SkipStreamObject(reader);
         }
-    }
-
-    private static bool IsHeaderEnd(BinaryReaderEx reader)
-    {
-        int position = reader.Position;
-        bool result = (reader.ReadByte() & 0x03) is 0x1 or 0x3;
-        reader.Position = position;
-        return result;
     }
 
     private static void SkipStreamObject(BinaryReaderEx reader, int depth = 0)
     {
         if (depth > 32)
             throw new InvalidDataException("Data element object nesting limit exceeded.");
-        var header = StreamObjectHeaderStart.Parse(reader);
+        var header = StreamObjectHeaderStart.ReadFields(reader);
         if (header.Length > reader.Remaining)
             throw new InvalidDataException("Data element object length exceeds the remaining payload.");
         int immediateEnd = checked(reader.Position + header.Length);
@@ -296,7 +282,7 @@ public sealed class DataElement
         // region (legacy captures) or after a zero-length immediate region
         // (the Interop-TestSuites representation). In either case, a header
         // end marks the boundary.
-        while (reader.Remaining > 0 && !IsHeaderEnd(reader))
+        while (reader.Remaining > 0 && !StreamObjectHeaderEnd.IsNext(reader))
         {
             SkipStreamObject(reader, depth + 1);
         }

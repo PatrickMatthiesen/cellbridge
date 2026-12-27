@@ -17,13 +17,12 @@ internal static class SqlServerListDatabase
         if (new SqlConnectionStringBuilder(check.Database.GetDbConnection().ConnectionString).MultipleActiveResultSets)
             throw new ArgumentException("CellBridge Lists requires MultipleActiveResultSets=false.", nameof(options));
         return new DbContextOptionsBuilder<SqlServerListDbContext>(options)
-            .UseSqlServer(sql => sql.MigrationsHistoryTable(SqlServerListDbContext.MigrationsHistoryTable,
+            .UseSqlServer(sql => sql.UseRelationalNulls(false).MigrationsHistoryTable(SqlServerListDbContext.MigrationsHistoryTable,
                 SqlServerListDbContext.Schema))
             .UseQueryTrackingBehavior(QueryTrackingBehavior.TrackAll).Options;
     }
 
-    // All participants take the workspace lock first. Reads hold Shared; registration
-    // and mutations hold Exclusive until commit. Record identity locks come second.
+    // Authorization changes and registration take the workspace lock exclusively.
     internal static Task LockAsync(SqlServerListDbContext db, string resource, bool exclusive,
         ListLimits limits, CancellationToken ct) => db.Database.ExecuteSqlAsync($"""
             DECLARE @result int;

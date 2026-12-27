@@ -1,3 +1,4 @@
+using System.Text;
 using CellBridge.FssHttpB;
 
 namespace CellBridge.FssHttpB.Tests;
@@ -72,5 +73,33 @@ public sealed class ResponseCodecTests
 
         wire[14] ^= 0b00000010; // Change the length in the 32-bit response header.
         Assert.Throws<InvalidDataException>(() => FsshttpbResponse.FromBytes(wire));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(127)]
+    [InlineData(128)]
+    [InlineData(16382)]
+    [InlineData(16383)]
+    public void ResponseErrorPreservesSupplementalUtf16WireBytes(int length)
+    {
+        const uint code = 0x80070005;
+        // Include a surrogate pair and an unpaired surrogate to exercise UTF-16 fallback.
+        string message = length == 0 ? "" : "\U0001F4C4\uD800" + new string('é', length - 3);
+        var item = new BinaryWriterEx();
+        new Compact64bitInt((ulong)message.Length).Serialize(item);
+        item.WriteBytes(Encoding.Unicode.GetBytes(message));
+        var expected = new BinaryWriterEx();
+        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.ResponseError, 16).Serialize(expected);
+        expected.WriteBytes(new Guid("8454C8F2-E401-405A-A198-A10B6991B56E").ToByteArray());
+        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.HRESULTError, 4).Serialize(expected);
+        expected.WriteUInt32(code);
+        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.ErrorStringSupplementalInfo, item.Length).Serialize(expected);
+        expected.WriteBytes(item.ToArray());
+        new StreamObjectHeaderEnd16Bit(StreamObjectTypeHeaderEnd.Error).Serialize(expected);
+
+        var actual = new BinaryWriterEx();
+        new ResponseError(ErrorType.HResult, code, message).Serialize(actual);
+        Assert.Equal(expected.ToArray(), actual.ToArray());
     }
 }

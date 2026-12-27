@@ -30,6 +30,11 @@ public sealed class LoginPageRenderingTests
         Assert.Contains("name=\"returnUrl\" value=\"/library?view=one&amp;sort=name\"", html);
         Assert.Contains("autocomplete=\"username\"", html);
         Assert.Contains("autocomplete=\"current-password\"", html);
+        Assert.DoesNotContain("novalidate", html);
+        Assert.Contains("maxlength=\"256\" required", html);
+        Assert.Contains("maxlength=\"1024\" required", html);
+        Assert.Contains("forced-colors: active", html);
+        Assert.DoesNotContain("outline: 0", html);
     }
 
     [Theory]
@@ -47,6 +52,7 @@ public sealed class LoginPageRenderingTests
         });
 
         Assert.DoesNotContain("class=\"external-sign-in-action\"", html, StringComparison.Ordinal);
+        Assert.DoesNotContain("novalidate", html);
         if (isOffice)
         {
             Assert.Contains("name=\"login\"", html);

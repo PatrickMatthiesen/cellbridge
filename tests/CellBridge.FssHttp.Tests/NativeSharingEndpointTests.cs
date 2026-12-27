@@ -7,6 +7,7 @@ using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -88,6 +89,27 @@ public sealed class NativeSharingEndpointTests
         Assert.Equal(HttpStatusCode.NotImplemented, unsupported.StatusCode);
     }
 
+    [Fact]
+    public async Task RecipientResolutionUsesTheDeadlineAndReturnsTimeoutWithTheOriginalRequestToken()
+    {
+        await using var fixture = await Fixture.Start(slowResolver: new SlowRecipientResolver());
+        await TestStorage.SetPermissionsAsync(fixture.Provider, fixture.State.ResourceId,
+            fixture.State.Security with { Grants = fixture.State.Security.Grants.Add("tests:reader", DocumentAccess.Read) });
+        using var request = SharingReadRequest(FilePath);
+        using var response = await fixture.Client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.RequestTimeout, response.StatusCode);
+    }
+
+    private sealed class SlowRecipientResolver : ICellBridgeSharingRecipientResolver
+    {
+        public async ValueTask<CellBridgeSharingRecipient?> ResolveAsync(string subject,
+            CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);
+            return null;
+        }
+    }
+
     [Theory]
     [InlineData("/shared/Budget%2520plan.docx", "/shared/Budget%20plan.docx")]
     [InlineData("/shared/nested%252Ffolder/Budget%252Fplan.docx", "/shared/nested%2Ffolder/Budget%2Fplan.docx")]
@@ -121,7 +143,8 @@ public sealed class NativeSharingEndpointTests
         public DocumentHead State => state;
         public HttpClient Client => client;
 
-        public static async Task<Fixture> Start(bool registerResolver = false, string filePath = FilePath)
+        public static async Task<Fixture> Start(bool registerResolver = false, string filePath = FilePath,
+            ICellBridgeSharingRecipientResolver? slowResolver = null)
         {
             var provider = TestStorage.Memory();
             var builder = WebApplication.CreateBuilder();
@@ -129,9 +152,24 @@ public sealed class NativeSharingEndpointTests
             TestActor.Register(builder.Services);
             if (registerResolver)
                 builder.Services.AddSingleton<ICellBridgeSharingRecipientResolver, TestRecipientResolver>();
-            builder.Services.AddCellBridge(provider, requireDurability: false,
-                configure: options => options.PublicOrigin = PublicOrigin);
+            if (slowResolver is not null) builder.Services.AddSingleton(slowResolver);
+            builder.Services.AddCellBridge(provider, requireDurability: false, configure: options =>
+            {
+                options.PublicOrigin = PublicOrigin;
+                if (slowResolver is not null) options.RequestTimeout = TimeSpan.FromMilliseconds(250);
+            });
             var app = builder.Build();
+            app.Use(async (context, next) =>
+            {
+                var original = context.RequestAborted;
+                context.Response.OnStarting(() =>
+                {
+                    Assert.Equal(original, context.RequestAborted);
+                    return Task.CompletedTask;
+                });
+                await next();
+                Assert.Equal(original, context.RequestAborted);
+            });
             app.UseAuthentication();
             app.UseAuthorization();
             app.MapGroup("").RequireAuthorization().MapNativeSharing();

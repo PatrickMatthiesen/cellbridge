@@ -37,9 +37,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ObjectDeclaration structure.
         /// </summary>
         /// <param name="s">A stream containing ObjectDeclaration structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.ObjectGroupObjectDeclaration = new StreamObjectHeader();
             this.ObjectGroupObjectDeclaration = this.ObjectGroupObjectDeclaration.TryParse(s);
             this.ObjectExtendedGUID = new ExtendedGUID();

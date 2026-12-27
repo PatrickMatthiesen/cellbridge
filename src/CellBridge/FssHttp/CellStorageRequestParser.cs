@@ -25,13 +25,23 @@ public static class CellStorageRequestParser
     /// Parses a SOAP envelope containing an ExecuteCellStorageRequest into a
     /// <see cref="CellStorageRequest"/>.
     /// </summary>
-    public static CellStorageRequest Parse(string soapXml)
+    public static CellStorageRequest Parse(string soapXml) => Parse(soapXml, preserveDataXml: true);
+
+    internal static CellStorageRequest ParseForExecution(string soapXml) => Parse(soapXml, preserveDataXml: false);
+
+    private static CellStorageRequest Parse(string soapXml, bool preserveDataXml)
     {
         ArgumentNullException.ThrowIfNull(soapXml);
         using var textReader = new StringReader(soapXml);
         using var xmlReader = XmlReader.Create(textReader, ReaderSettings);
-        var doc = XDocument.Load(xmlReader);
-        var envelope = doc.Root;
+        return ParseEnvelope(XDocument.Load(xmlReader).Root, preserveDataXml);
+    }
+
+    internal static CellStorageRequest ParseEnvelopeForExecution(XElement? envelope) =>
+        ParseEnvelope(envelope, preserveDataXml: false);
+
+    private static CellStorageRequest ParseEnvelope(XElement? envelope, bool preserveDataXml)
+    {
         var parsedSoapNamespace = envelope?.Name.NamespaceName;
         if (envelope?.Name.LocalName != "Envelope" || parsedSoapNamespace is not
             ("" or CellStorageRequest.Soap11Namespace or CellStorageRequest.Soap12Namespace))
@@ -119,18 +129,23 @@ public static class CellStorageRequestParser
                             subRequest.SubRequestDataAttributes[attribute.Name.LocalName] = attribute.Value;
                     }
 
-                    // Capture any Include href (XOP MTOM reference) or inline content.
+                    // MTOM attachments are resolved by the host after parsing the envelope.
                     var include = subRequestData.Element(XopIncludeNs + "Include");
                     if (include is not null)
                     {
                         subRequest.SubRequestDataAttributes["IncludeHref"] =
                             (string?)include.Attribute("href") ?? string.Empty;
                     }
-
-                    subRequest.SubRequestDataXml = subRequestData.ToString(SaveOptions.DisableFormatting);
                 }
 
                 ValidateSubRequestData(subRequest, subRequestData is not null);
+                if (subRequestData is not null)
+                {
+                    if (preserveDataXml)
+                        subRequest.SubRequestDataXml = subRequestData.ToString(SaveOptions.DisableFormatting);
+                    else
+                        subRequest.ParsedData = ParsedSubRequestData.FromElement(subRequest, subRequestData);
+                }
 
                 fileRequest.SubRequests.Add(subRequest);
             }

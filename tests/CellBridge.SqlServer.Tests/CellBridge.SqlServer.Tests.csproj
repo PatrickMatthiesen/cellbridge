@@ -15,6 +15,7 @@
     <Compile Include="../CellBridge.Storage.Tests/NormalizedProviderScenarios.cs" Link="NormalizedProviderScenarios.cs" />
     <Compile Include="../CellBridge.Storage.Tests/PublicationPrefetchScenario.cs" Link="PublicationPrefetchScenario.cs" />
     <Compile Include="../CellBridge.Storage.Tests/NormalizedRelationalSchemaAssertions.cs" Link="NormalizedRelationalSchemaAssertions.cs" />
+    <Compile Include="../CellBridge.Storage.Tests/CatalogIndexScenario.cs" Link="CatalogIndexScenario.cs" />
     <Compile Include="../CellBridge.Storage.Tests/NormalizedProviderFaults.cs" Link="NormalizedProviderFaults.cs" />
     <Compile Include="../CellBridge.Storage.Tests/NormalizedLegacyFixture.cs" Link="NormalizedLegacyFixture.cs" />
     <Compile Include="../CellBridge.Storage.Tests/NormalizedLegacyDatabase.cs" Link="NormalizedLegacyDatabase.cs" />

@@ -714,6 +714,40 @@ test('Undo and Redo of saved headers keep the focused outline button and body no
     assert.deepEqual(requests.map(request => request.restore), [undefined, undefined, 'v2', 'v1', 'v4', 'v3']);
 });
 
+test('Header history compares pictures in place and refreshes the body when the media changes', async t => {
+    const header = text => ({ header: [{ text, align: 'left' }], headerText: text });
+    const page = { ...storyDimensions, headerDistance: 24, ...header('Original') };
+    const replacement = 'data:image/png;base64,Ag==';
+    const word = await openWord(t, {
+        initialPicture: originalPicture, page,
+        respond({ pageSetup, restore }, revision) {
+            const layout = structuredClone(revision.layout);
+            Object.assign(layout.page, header(pageSetup?.headerText ?? 'Original'));
+            if (restore === 'v2') layout.blocks[2].picture.dataUrl = replacement;
+            return { history: revision.version, layout };
+        },
+    });
+    const input = editPageStory(word, 'header');
+    word.input(input.id, 'Updated');
+    storyKey(word, 'Enter');
+    await setImmediate();
+    const image = word.editor.querySelector('img');
+    assert.equal(image.src, originalPicture.dataUrl);
+    const stringify = word.window.JSON.stringify;
+    let serializedBlocks = 0;
+    word.window.JSON.stringify = (value, ...args) => {
+        if (value?.[2]?.picture) serializedBlocks++;
+        return stringify(value, ...args);
+    };
+    word.click('undo');
+    await setImmediate();
+    assertSameNode(word.editor.querySelector('img'), image);
+    word.click('redo');
+    await setImmediate();
+    assert.equal(word.editor.querySelector('img').src, replacement);
+    assert.equal(serializedBlocks, 0);
+});
+
 test('A shared numbered footer edits only its label in place and preserves the page fields', async t => {
     const footer = [{ text: 'Project delivery\tPage \f of \v', align: 'left', paragraph: { bold: true } }];
     const word = await openWord(t, { page: { ...storyDimensions, headerDistance: 23.05, footerDistance: 24.45,

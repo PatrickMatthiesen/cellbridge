@@ -22,7 +22,7 @@ public sealed class AllocateExtendedGuidRangeSubRequestData : ISubRequestData
             header.HeaderType != StreamObjectHeaderStart.HeaderType32Bit || header.Compound != 0)
             throw new InvalidDataException("Expected a 32-bit Allocate Extended GUID Range request.");
         var body = new BinaryReaderEx(reader.ReadMemory(header.Length));
-        var result = new AllocateExtendedGuidRangeSubRequestData { RequestIdCount = Compact64bitInt.Deserialize(body).Value };
+        var result = new AllocateExtendedGuidRangeSubRequestData { RequestIdCount = Compact64bitInt.ReadValue(body) };
         body.ReadByte();
         if (body.Remaining != 0) throw new InvalidDataException("Allocation request has trailing bytes.");
         return result;
@@ -58,8 +58,8 @@ public sealed class AllocateExtendedGuidRangeSubResponseData : ISubResponseData
         var result = new AllocateExtendedGuidRangeSubResponseData
         {
             GuidComponent = ExGuid.ReadGuid(body),
-            IntegerRangeMin = Compact64bitInt.Deserialize(body).Value,
-            IntegerRangeMax = Compact64bitInt.Deserialize(body).Value,
+            IntegerRangeMin = Compact64bitInt.ReadValue(body),
+            IntegerRangeMax = Compact64bitInt.ReadValue(body),
         };
         if (body.Remaining != 0) throw new InvalidDataException("Allocation response has trailing bytes.");
         result.Validate();

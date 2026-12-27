@@ -444,6 +444,9 @@ Flow metadata includes connections, timestamps, sizes, hashes and completeness.
 Raw bodies retain content encoding but exclude HTTP chunk framing; extraction
 decodes them separately.
 
+While capture is running, the proxy batches manifest counter updates on its
+250 ms stop-request poll. It writes errors and the final manifest immediately.
+
 New runs use schema 2. WebSocket message metadata lives under
 `websockets/<flow_id>/<sequence>.json`, with payload bytes in
 `files/<flow_id>.websocket.<sequence>.body.bin`. Run counters include WebSocket

@@ -5,6 +5,30 @@ namespace CellBridge.FssHttp.Tests;
 public sealed partial class DistributedOfficeRealTimeSessionTests
 {
     [Fact]
+    public async Task Idle_scheduler_arms_no_timer_until_first_admission()
+    {
+        var clock = new CountingClock();
+        var broker = new FakeBackplane();
+        await using var store = new DistributedOfficeRealTimeSessionStore(new AllowAllAuthorizer(),
+            new FakeHubContext(new FakeClients()), broker, clock);
+        await store.StartAsync(default);
+        Assert.Equal(0, clock.TimerCount);
+        await Connect(store, Guid.NewGuid(), "first");
+        await WaitForAsync(() => clock.TimerCount == 1 && broker._readCalls > 0);
+    }
+
+    private sealed class CountingClock : TimeProvider
+    {
+        private int _timerCount;
+        internal int TimerCount => Volatile.Read(ref _timerCount);
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Interlocked.Increment(ref _timerCount);
+            return base.CreateTimer(callback, state, dueTime, period);
+        }
+    }
+
+    [Fact]
     public async Task Room_wake_hint_dispatches_from_the_log_without_waiting_for_fallback_poll()
     {
         var broker = new FakeBackplane();

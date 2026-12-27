@@ -1,9 +1,12 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text.Json;
 using CellBridge.AspNetCore;
 using CellBridge.Authentication;
 using CellBridge.Storage.Abstractions;
+using CellBridge.Storage.InMemory;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace CellBridge.WebDemo.Tests;
 
@@ -11,6 +14,48 @@ public sealed class BrowserDownloadAndSaveMemoryTests
 {
     private const string Owner = "download-memory-owner";
     private static readonly CellBridgeActor OwnerActor = new(new(Owner, Owner, Owner), CanCreate: true);
+
+    [Fact]
+    public async Task StaleDownloadsSkipPackageReadsAndRecheckAccessForReaders()
+    {
+        var store = new InMemoryContentStore();
+        var repository = new MetadataReadRepository(new InMemoryDocumentRepository(store));
+        var service = new CellBridgeDocumentService(new(repository, store));
+        await using var fixture = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        using var reader = await fixture.SignInAsync("reader", canCreate: false);
+        var bytes = OfficeDocumentTemplates.CreateWordDocument();
+        var document = (await service.CreateAsync("/shared/Report.docx", bytes, OwnerActor))!;
+        var path = $"/api/word/{document.ResourceId:D}";
+        await Grant(DocumentAccess.Read);
+        var reads = repository.MetadataReads;
+        var view = await reader.GetFromJsonAsync<JsonElement>(path);
+        Assert.False(view.GetProperty("canWrite").GetBoolean());
+        Assert.Equal(reads + 2, repository.MetadataReads);
+        var version = Field(view, "version");
+
+        foreach (var route in new[] { path, path + "/versions/1" })
+        {
+            var before = repository.PackageReads;
+            using var stale = await reader.GetAsync(route + "/download?version=stale");
+            Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+            Assert.Equal(before, repository.PackageReads);
+            var current = await reader.GetByteArrayAsync(route + "/download?version=" + version);
+            Assert.Equal(bytes, current);
+            Assert.Equal(before + 1, repository.PackageReads);
+        }
+
+        repository.AfterNextRead(() => Grant(DocumentAccess.None));
+        using var denied = await reader.GetAsync(path + "/download?version=stale");
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+
+        async Task Grant(DocumentAccess access)
+        {
+            var current = await service.GetDocumentMetadataAsync(document.ResourceId, OwnerActor);
+            Assert.Equal(DocumentSharingUpdateStatus.Applied, await service.SetRecipientGrantAsync(
+                current.ResourceId, current.LifecycleGeneration, current.AuthorityGeneration, OwnerActor,
+                new("reader", "reader", "Reader"), access));
+        }
+    }
 
     [Theory]
     [InlineData("word", "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")]
@@ -106,6 +151,20 @@ public sealed class BrowserDownloadAndSaveMemoryTests
         Assert.True(JsonElement.DeepEquals(
             JsonSerializer.SerializeToElement(authored),
             JsonSerializer.SerializeToElement(projected)));
+    }
+
+    [Fact]
+    public void AuthoringProjectionCachesCalculationsUnderTheCommittedWorkbookHash()
+    {
+        using var template = new MemoryStream(OfficeDocumentTemplates.CreateExcelWorkbook(), writable: false);
+        using var original = BrowserWorkbook.Apply(template, [new("Sheet1", "A1", "=1+2", Formula: true)]);
+        using var candidate = BrowserWorkbook.AuthorForSave(original, new("freezePanes", "Sheet1", "B2"), int.MaxValue);
+        using var cache = new BrowserFormula.CalculationCache();
+
+        BrowserWorkbook.Read(candidate, cache: cache);
+
+        var key = Convert.ToHexString(SHA256.HashData(candidate.ToArray()));
+        Assert.NotNull(cache.Find(key));
     }
 
     private static async Task<byte[]> AssertDownloadAsync(HttpClient client, string url, string mediaType, string fileName)

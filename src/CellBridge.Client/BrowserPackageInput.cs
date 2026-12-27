@@ -5,6 +5,18 @@ internal static class BrowserPackageInput
     // The editor transfers its exact package array and must no longer write to it.
     internal static MemoryStream CreateOwnedStream(byte[] bytes) => RawOfficeZip.CreateEditorCandidate(bytes);
 
+    // Only for the editor's private authoring stream. Transfer ownership of the
+    // logical contents and close the writer before returning the read-only view.
+    internal static MemoryStream TakeAuthoringStream(MemoryStream source)
+    {
+        using (source)
+        {
+            return source.TryGetBuffer(out var buffer) && buffer.Offset == 0
+                ? RawOfficeZip.CreateEditorCandidate(buffer.Array!, buffer.Count)
+                : CreateOwnedStream(source.ToArray());
+        }
+    }
+
     // Like MemoryStream.ToArray, this returns the entire logical stream regardless of position.
     internal static ReadOnlyMemory<byte> GetCommitBytes(MemoryStream package) =>
         RawOfficeZip.GetEditorCommitBytes(package) ?? package.ToArray();

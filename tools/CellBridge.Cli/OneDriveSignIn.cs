@@ -9,16 +9,22 @@ internal static class OneDriveSignIn
     {
         ct.ThrowIfCancellationRequested();
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
-            throw new InvalidOperationException("OneDrive sign-in through Windows Web Account Manager requires Windows 10 version 2004 or later.");
+            throw new SignInException("OneDrive sign-in through Windows Web Account Manager requires Windows 10 version 2004 or later.");
 
         try
         {
-            return await RequestTicket.Value(ct);
+            var request = RequestTicket.Value;
+            try { return await request(ct); }
+            catch (InvalidOperationException error)
+            {
+                // The Windows broker maps platform errors to fixed, actionable messages.
+                throw new SignInException(error.Message);
+            }
         }
-        catch (Exception error) when (error is FileNotFoundException or FileLoadException or BadImageFormatException or
-            TypeLoadException or MissingMethodException)
+        catch (Exception error) when (error is not SignInException)
         {
-            throw new InvalidOperationException("The Windows Web Account Manager component could not be loaded.");
+            ct.ThrowIfCancellationRequested();
+            throw new SignInException("The Windows Web Account Manager component could not be loaded. Check the CLI installation.");
         }
     }
 
@@ -32,7 +38,7 @@ internal static class OneDriveSignIn
         }
         catch (InvalidOperationException)
         {
-            throw new InvalidOperationException("The Windows Web Account Manager component could not be loaded.");
+            throw new SignInException("The Windows Web Account Manager component could not be loaded.");
         }
 
         var assembly = context.LoadFromAssemblyPath(path);

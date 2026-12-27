@@ -10,16 +10,23 @@ internal static class XmlDisplayText
     // decode this form; OData metadata consumers see its literal display text.
     internal static string Encode(string text)
     {
-        var output = new StringBuilder();
+        StringBuilder? output = null;
+        var start = 0;
         for (var i = 0; i < text.Length; i++)
         {
             var c = text[i];
-            if (c == '_' && i + 6 < text.Length && text[i + 1] == 'x' && text[i + 6] == '_' &&
-                text.AsSpan(i + 2, 4).ToString().All(Uri.IsHexDigit)) output.Append("_x005F_");
-            else if (c is '\t' or '\n' or '\r' || c >= 0x20 && c is not '\ufffe' and not '\uffff' && !char.IsSurrogate(c)) output.Append(c);
-            else if (char.IsHighSurrogate(c) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1])) { output.Append(c); output.Append(text[++i]); }
-            else output.Append("_x").Append(((int)c).ToString("X4", CultureInfo.InvariantCulture)).Append('_');
+            var escapePrefix = c == '_' && i + 6 < text.Length && text[i + 1] == 'x' && text[i + 6] == '_' &&
+                text.AsSpan(i + 2, 4).IndexOfAnyExcept("0123456789abcdefABCDEF") < 0;
+            if (!escapePrefix)
+            {
+                if (c is '\t' or '\n' or '\r' || c >= 0x20 && c is not '\ufffe' and not '\uffff' && !char.IsSurrogate(c)) continue;
+                if (char.IsHighSurrogate(c) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1])) { i++; continue; }
+            }
+            output ??= new StringBuilder(text.Length);
+            output.Append(text, start, i - start);
+            output.Append(CultureInfo.InvariantCulture, $"_x{(int)c:X4}_");
+            start = i + 1;
         }
-        return output.ToString();
+        return output is null ? text : output.Append(text, start, text.Length - start).ToString();
     }
 }

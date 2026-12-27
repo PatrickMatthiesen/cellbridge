@@ -33,12 +33,14 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the StringItem structure.
         /// </summary>
         /// <param name="s">A stream containing StringItem structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Count = new CompactUnsigned64bitInteger();
             this.Count = this.Count.TryParse(s);
-            this.Content = ReadString(System.Text.Encoding.Unicode, "", (int)Count.GetUint(Count));
+            ulong units = Count.GetUint(Count);
+            if (units > int.MaxValue / 2)
+                throw new InvalidDataException("String Item length exceeds the inspector limit.");
+            this.Content = System.Text.Encoding.Unicode.GetString(ReadBytes((int)units * 2));
         }
     }
 }

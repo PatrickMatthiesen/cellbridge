@@ -5,7 +5,7 @@ using Microsoft.EntityFrameworkCore;
 namespace CellBridge.Storage.Shared;
 
 // Shared physical verification. Callers own their EF context, connection and error
-// translation; object queries retain the provider's existing mapping/seek policy.
+// translation; queries retain the provider's existing mapping/seek policy.
 internal static class DocumentContentBatchReader
 {
     internal static ContentHandle[] ValidateHandles(IReadOnlyCollection<ContentHandle> handles, long maximum, CancellationToken ct)
@@ -33,8 +33,9 @@ internal static class DocumentContentBatchReader
                 throw new StorageCorruptionException("Referenced content is missing or has invalid metadata.");
     }
 
-    internal static async Task<IReadOnlyDictionary<string, byte[]>> ReadAsync<TContext>(TContext db,
-        Func<IReadOnlyList<string>, IQueryable<ObjectRow>> objects, IReadOnlyList<ContentHandle> handles, CancellationToken ct) where TContext : DbContext
+    internal static async Task<IReadOnlyDictionary<string, byte[]>> ReadAsync(
+        Func<IReadOnlyList<string>, IQueryable<ObjectRow>> objects, Func<string[], IQueryable<ChunkRow>> chunks,
+        IReadOnlyList<ContentHandle> handles, CancellationToken ct)
     {
         var payloads = new Dictionary<string, byte[]>(handles.Count, StringComparer.Ordinal);
         foreach (var batch in handles.Chunk(64))
@@ -43,10 +44,10 @@ internal static class DocumentContentBatchReader
             await ValidateMetadataAsync(objects, batch, ct);
             var progress = batch.ToDictionary(handle => handle.Key, handle => new Progress(GC.AllocateUninitializedArray<byte>((int)handle.Length)), StringComparer.Ordinal);
             var keys = batch.Select(handle => handle.Key).ToArray();
-            var chunks = db.Set<ChunkRow>().AsNoTracking().Where(row => keys.Contains(row.ObjectKey))
+            var rows = chunks(keys)
                 .OrderBy(row => row.ObjectKey).ThenBy(row => row.Ordinal)
                 .Select(row => new { row.ObjectKey, row.Ordinal, row.Bytes }).AsAsyncEnumerable();
-            await foreach (var chunk in chunks.WithCancellation(ct))
+            await foreach (var chunk in rows.WithCancellation(ct))
             {
                 if (!progress.TryGetValue(chunk.ObjectKey, out var target) || chunk.Ordinal != target.Ordinal++ || chunk.Bytes.Length is 0 or > 65536)
                     throw new StorageCorruptionException("Invalid content chunk sequence.");

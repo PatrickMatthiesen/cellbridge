@@ -1,6 +1,7 @@
 using System.Net;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.Tests;
+using Microsoft.Extensions.DependencyInjection;
 using static CellBridge.Mcp.AspNetCore.Tests.McpWorkbookTests;
 
 namespace CellBridge.Mcp.AspNetCore.Tests;
@@ -43,8 +44,150 @@ public sealed class McpLifecycleTests
     private sealed class AdjustableClock(DateTimeOffset initial) : TimeProvider
     {
         private long _offset;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref _offset);
         public override DateTimeOffset GetUtcNow() => initial.AddTicks(Interlocked.Read(ref _offset));
         public void Advance(TimeSpan elapsed) => Interlocked.Add(ref _offset, elapsed.Ticks);
+    }
+
+    [Fact]
+    public async Task RepeatedReadsCheckAccessWithoutRefreshingParticipationUntilDue()
+    {
+        var clock = new AdjustableClock(DateTimeOffset.UtcNow);
+        LifecycleRepository? repository = null;
+        await using var host = await McpTestHost.StartAsync(clock: clock, wrapRepository: inner => repository = new(inner));
+        var document = await host.CreateWorkbookAsync();
+        await host.SetPeerAccessAsync(document.ResourceId, DocumentAccess.Read);
+        using var http = host.CreateHttp("peer");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+        var workbookHandle = Handle(await OpenAsync(mcp, new { resourceId = document.ResourceId }));
+        var finds = repository!.Finds;
+        await SuccessAsync(mcp, "list_sheets", new { workbookHandle });
+        await SuccessAsync(mcp, "list_sheets", new { workbookHandle });
+        Assert.Equal(finds + 2, repository.Finds);
+        Assert.Equal(0, repository.Refreshes);
+
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await SuccessAsync(mcp, "list_sheets", new { workbookHandle });
+        await SuccessAsync(mcp, "list_sheets", new { workbookHandle });
+        Assert.Equal(1, repository.Refreshes);
+
+        await host.SetPeerAccessAsync(document.ResourceId, DocumentAccess.None);
+        await ErrorAsync(mcp, "list_sheets", new { workbookHandle });
+        await AssertReleasedAsync(host, document.ResourceId);
+    }
+
+    [Fact]
+    public async Task WritesRejoinAfterLosingTheirLockEvenWithinTheReadRenewalInterval()
+    {
+        await using var host = await McpTestHost.StartAsync(clock: new AdjustableClock(DateTimeOffset.UtcNow));
+        var document = await host.CreateWorkbookAsync();
+        var id = document.ResourceId;
+        await host.SetPeerAccessAsync(id, DocumentAccess.Read | DocumentAccess.Write);
+        using var http = host.CreateHttp("peer");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+        var workbookHandle = await OpenWriterAsync(mcp, id);
+        await host.SetPeerAccessAsync(id, DocumentAccess.Read);
+        Assert.Empty((await host.ReadControlAsync(id)).Coordination.SchemaOwners);
+        var revision = Revision(await SuccessAsync(mcp, "list_sheets", new { workbookHandle }));
+        await ErrorAsync(mcp, "set_cells", SetNumberArguments(workbookHandle, 1, "A2", "11", revision));
+
+        await host.SetPeerAccessAsync(id, DocumentAccess.Read | DocumentAccess.Write);
+        AssertWriteStatus(await SetNumberAsync(mcp, workbookHandle, 1, "A2", "11", revision), "Success");
+        Assert.Equal(McpTestHost.Peer.Identity.Subject,
+            Assert.Single((await host.ReadControlAsync(id)).Coordination.SchemaOwners).OwnerSubject);
+    }
+
+    [Fact]
+    public void BudgetMustCoverAtLeastOneDocument()
+    {
+        var services = new ServiceCollection();
+        var error = Assert.Throws<ArgumentOutOfRangeException>(() =>
+            services.AddCellBridgeMcp(options => options.MaxTotalSessionBytes = 13 * options.MaxWorkbookBytes - 1));
+        Assert.Equal(nameof(CellBridgeMcpOptions.MaxTotalSessionBytes), error.ParamName);
+    }
+
+    [Fact]
+    public async Task TransportCloseReleasesEachActiveHandleAndItsBudgetAsSoonAsIdle()
+    {
+        LifecycleRepository? repository = null;
+        await using var host = await McpTestHost.StartAsync(configure: options =>
+        {
+            options.MaxWorkbookBytes = 1024 * 1024;
+            options.MaxTotalSessionBytes = 2 * 13 * options.MaxWorkbookBytes;
+        }, configureProtocol: options => options.MaxQueuedRequestsPerSubject = 0,
+            wrapRepository: inner => repository = new(inner));
+        var first = await host.CreateWorkbookAsync();
+        var second = await host.CreateWorkbookAsync("/shared/second.xlsx");
+        var third = await host.CreateWorkbookAsync("/shared/third.xlsx");
+        await host.SetPeerAccessAsync(third.ResourceId, DocumentAccess.Read);
+        using var owner = host.CreateHttp("owner");
+        using var peer = host.CreateHttp("peer");
+        var opening = new McpHttpSession(owner);
+        var other = new McpHttpSession(owner);
+        var waiting = new McpHttpSession(peer);
+        await opening.InitializeAsync();
+        await other.InitializeAsync();
+        await waiting.InitializeAsync();
+
+        var slow = await OpenWriterAsync(opening, first.ResourceId);
+        var fast = await OpenWriterAsync(opening, second.ResourceId);
+        var (slowRead, resumeSlow) = await PauseReadAsync(slow);
+        var (fastRead, resumeFast) = await PauseReadAsync(fast);
+        var ending = opening.EndAsync();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            // Wait for DELETE to invalidate both handles before allowing either read to finish.
+            string error;
+            while ((error = await ErrorAsync(other, "list_sheets", new { workbookHandle = slow })).Contains("busy"))
+                await Task.Delay(TimeSpan.FromMilliseconds(20), deadline.Token);
+            Assert.Contains("Workbook unavailable", error);
+            Assert.Contains("memory budget", await ErrorAsync(waiting, "open_workbook", new { resourceId = third.ResourceId }));
+            Assert.Single((await host.ReadControlAsync(second.ResourceId)).Coordination.SchemaOwners);
+
+            resumeFast.SetResult();
+            await fastRead;
+            await WaitForReleaseAsync(second.ResourceId);
+            await ErrorAsync(other, "list_sheets", new { workbookHandle = fast });
+            await OpenAsync(waiting, new { resourceId = third.ResourceId });
+            Assert.False(slowRead.IsCompleted);
+            Assert.Single((await host.ReadControlAsync(first.ResourceId)).Coordination.SchemaOwners);
+            Assert.Equal(1, repository!.CoauthorExits);
+        }
+        finally
+        {
+            resumeFast.TrySetResult();
+            resumeSlow.TrySetResult();
+            await Task.WhenAll(slowRead, fastRead, ending);
+        }
+
+        await WaitForReleaseAsync(first.ResourceId);
+        await ErrorAsync(other, "list_sheets", new { workbookHandle = slow });
+        Assert.Equal(2, repository.CoauthorExits);
+
+        async Task<(Task Read, TaskCompletionSource Resume)> PauseReadAsync(string workbookHandle)
+        {
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            repository!.PauseNextFind = async token =>
+            {
+                entered.SetResult();
+                await resume.Task.WaitAsync(TimeSpan.FromSeconds(15), token);
+            };
+            var read = SuccessAsync(other, "list_sheets", new { workbookHandle });
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            return (read, resume);
+        }
+
+        async Task WaitForReleaseAsync(Guid id)
+        {
+            while ((await host.ReadControlAsync(id)).Editors.Length != 0)
+                await Task.Delay(TimeSpan.FromMilliseconds(20), deadline.Token);
+            await AssertReleasedAsync(host, id);
+        }
     }
 
     [Fact]
@@ -271,9 +414,13 @@ public sealed class McpLifecycleTests
         public volatile bool FailRelease;
         public Guid? FailReleaseForResource;
         public int TransientReleaseFailures;
+        public int Finds;
+        public int Refreshes;
+        public int CoauthorExits;
 
         public override async ValueTask<DocumentHead?> FindAsync(DocumentIdentity identity, CancellationToken ct = default)
         {
+            Interlocked.Increment(ref Finds);
             if (Interlocked.Exchange(ref PauseNextFind, null) is { } pause)
                 await pause(ct);
             return await base.FindAsync(identity, ct);
@@ -282,6 +429,12 @@ public sealed class McpLifecycleTests
         public override ValueTask<ControlResult> ExecuteControlAsync(DocumentControlCommand command,
             CancellationToken ct = default)
         {
+            if (command is DocumentControlCommand.Office exit &&
+                exit.Request.SubRequestDataAttributes.GetValueOrDefault("CoauthRequestType") == "ExitCoauthoring")
+                Interlocked.Increment(ref CoauthorExits);
+            if (command is DocumentControlCommand.Office refresh &&
+                refresh.Request.SubRequestDataAttributes.GetValueOrDefault("EditorsTableRequestType") == "RefreshEditingSession")
+                Interlocked.Increment(ref Refreshes);
             if (command is DocumentControlCommand.Office office &&
                 (office.Request.SubRequestDataAttributes.GetValueOrDefault("CoauthRequestType") == "ExitCoauthoring" ||
                  office.Request.SubRequestDataAttributes.GetValueOrDefault("EditorsTableRequestType") == "LeaveEditingSession") &&

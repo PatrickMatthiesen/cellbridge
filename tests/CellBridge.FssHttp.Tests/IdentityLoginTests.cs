@@ -8,17 +8,62 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Timeouts;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace CellBridge.FssHttp.Tests;
 
 public sealed class IdentityLoginTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LoginPostMetadataAndNamedPolicyApplyToBothStages(bool configurePolicy)
+    {
+        var policy = configurePolicy ? "packaged-login" : null;
+        var timeout = configurePolicy ? TimeSpan.FromSeconds(12) : (TimeSpan?)null;
+        await using var f = await Fixture.Start(rateLimitPolicy: policy, requestTimeout: timeout);
+        var endpoints = f.Services.GetRequiredService<EndpointDataSource>().Endpoints.OfType<RouteEndpoint>().ToArray();
+        foreach (var route in new[] { f.Login, f.Mfa })
+        {
+            var path = route["/mount".Length..];
+            var post = Assert.Single(endpoints, e => e.RoutePattern.RawText == path &&
+                e.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Contains("POST"));
+            Assert.Equal(timeout ?? TimeSpan.FromSeconds(30), post.Metadata.GetMetadata<RequestTimeoutPolicy>()!.Timeout);
+            Assert.Equal(policy, post.Metadata.GetMetadata<EnableRateLimitingAttribute>()?.PolicyName);
+
+            var get = Assert.Single(endpoints, e => e.RoutePattern.RawText == path &&
+                e.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Contains("GET"));
+            Assert.Null(get.Metadata.GetMetadata<RequestTimeoutPolicy>());
+            Assert.Null(get.Metadata.GetMetadata<EnableRateLimitingAttribute>());
+        }
+
+        await f.EnableMfa();
+        var html = await f.BeginMfa(false);
+        if (configurePolicy)
+        {
+            using var primary = await f.Get(f.Login);
+            Assert.Equal(HttpStatusCode.OK, primary.StatusCode);
+            using var limitedPrimary = await f.Post(f.Login, new());
+            using var limitedMfa = await f.Post(f.Mfa, Fields(html, ("cancel", "1")));
+            Assert.Equal(HttpStatusCode.TooManyRequests, limitedPrimary.StatusCode);
+            Assert.Equal(HttpStatusCode.TooManyRequests, limitedMfa.StatusCode);
+        }
+        else
+        {
+            using var completed = await f.Post(f.Mfa, Fields(html, ("code", await f.Code()), ("method", "authenticator")));
+            Assert.Equal("/mount/library", completed.Headers.Location!.ToString());
+        }
+    }
+
     [Fact]
     public async Task BrowserIdentityLoginAlonePreservesMappingHostValidationAndRevocation()
     {
@@ -401,15 +446,25 @@ public sealed class IdentityLoginTests
     [Fact]
     public async Task MfaPostChecksCsrfAndBoundsBeforeCheckingCodes()
     {
-        await using var f = await Fixture.Start();
+        using var logs = new LoginRejectionLogs();
+        await using var f = await Fixture.Start(logs: logs);
         await f.EnableMfa();
         var html = await f.BeginMfa(false);
         using var csrf = await f.Post(f.Mfa, new() { ["code"] = await f.Code(), ["method"] = "authenticator" });
         Assert.Equal(HttpStatusCode.BadRequest, csrf.StatusCode);
         using var oversized = await f.Post(f.Mfa, Fields(html, ("code", new string('x', 5000)), ("method", "authenticator")));
         Assert.Equal(HttpStatusCode.BadRequest, oversized.StatusCode);
+        using var invalidMethod = await f.Post(f.Mfa, Fields(html, ("code", await f.Code()), ("method", "private-method")));
+        Assert.Equal(HttpStatusCode.BadRequest, invalidMethod.StatusCode);
+        using var oversizedCode = await f.Post(f.Mfa, Fields(html, ("code", new string('x', 257)), ("method", "authenticator")));
+        Assert.Equal(HttpStatusCode.BadRequest, oversizedCode.StatusCode);
         using var success = await f.Post(f.Mfa, Fields(html, ("code", await f.Code()), ("method", "authenticator")));
         Assert.Equal("/mount/library", success.Headers.Location!.ToString());
+        logs.AssertRejections(
+            ("TwoFactor", "AntiforgeryValidationFailed"),
+            ("TwoFactor", "InvalidForm"),
+            ("TwoFactor", "InvalidTwoFactorMethod"),
+            ("TwoFactor", "TwoFactorCodeTooLong"));
     }
 
     [Fact]
@@ -579,6 +634,7 @@ public sealed class IdentityLoginTests
 
     private sealed class Fixture(WebApplication app) : IAsyncDisposable
     {
+        internal IServiceProvider Services => app.Services;
         internal const string Password = "Test-password-identity-2026!";
         internal readonly string Login = "/mount/auth/login", Office = "/mount/_cellbridge/auth/login",
             Mfa = "/mount/_cellbridge/auth/two-factor", Completion = "/mount/_cellbridge/auth/complete";
@@ -663,10 +719,23 @@ public sealed class IdentityLoginTests
         internal static async Task<Fixture> Start(bool explicitSubject = false, string? twoFactorPath = null,
             bool? customRenderer = null, string? userIdClaim = null, string? configuration = null,
             bool? persistOfficeSession = null, TimeSpan? cookieLifetime = null, TimeSpan? signInLifetime = null,
-            bool? signInPersistence = null, bool forms = true)
+            bool? signInPersistence = null, bool forms = true, string? rateLimitPolicy = null,
+            TimeSpan? requestTimeout = null, LoginRejectionLogs? logs = null)
         {
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
+            if (logs is not null) builder.Logging.AddProvider(logs);
+            if (rateLimitPolicy is not null)
+                builder.Services.AddRateLimiter(limits =>
+                {
+                    limits.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+                    limits.AddFixedWindowLimiter(rateLimitPolicy, policy =>
+                    {
+                        policy.PermitLimit = 1;
+                        policy.Window = TimeSpan.FromMinutes(1);
+                        policy.QueueLimit = 0;
+                    });
+                });
             builder.Services.AddSingleton<TestClock>();
             builder.Services.AddSingleton<TimeProvider>(sp => sp.GetRequiredService<TestClock>());
             builder.Services.AddSingleton<Gate>();
@@ -717,6 +786,8 @@ public sealed class IdentityLoginTests
             builder.Services.AddCellBridgeIdentityLogin<IdentityUser>(o =>
             {
                 o.IdentityAuthority = "test:accounts";
+                o.RateLimitPolicy = rateLimitPolicy;
+                if (requestTimeout.HasValue) o.RequestTimeout = requestTimeout.Value;
                 if (persistOfficeSession.HasValue) o.PersistOfficeSession = persistOfficeSession.Value;
                 o.IsRequestAllowed = c => c.RequestServices.GetRequiredService<Gate>().Allowed;
                 if (twoFactorPath is not null) o.TwoFactorPath = new(twoFactorPath);
@@ -729,6 +800,7 @@ public sealed class IdentityLoginTests
             });
             var app = builder.Build();
             app.UsePathBase("/mount"); app.UseRouting(); app.UseAuthentication(); app.UseAuthorization();
+            if (rateLimitPolicy is not null) app.UseRateLimiter();
             app.MapCellBridge();
             app.MapGet("/who", (ClaimsPrincipal principal) =>
                 CellBridgeActor.FromPrincipal(principal)!.Identity.Subject + " host:claim=" + principal.FindFirst("host:claim")?.Value +

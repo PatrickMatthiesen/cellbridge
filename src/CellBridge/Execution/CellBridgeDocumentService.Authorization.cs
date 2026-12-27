@@ -37,9 +37,10 @@ public sealed partial class CellBridgeDocumentService
                 return NormalizeAccess(_access.Evaluate(actor, state.Authorization));
             return EvaluateBoundAccess(snapshot, actor.Identity.Subject, state);
         }
-        catch (Exception)
+        catch (Exception error)
         {
             // Authorization unavailability/undefined decisions must never fall back to grants.
+            LogAuthorizationFailure(state.ResourceId, nameof(SubjectAccess), error);
             return DocumentAccess.None;
         }
     }

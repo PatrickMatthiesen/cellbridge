@@ -88,14 +88,21 @@ public sealed partial class CellBridgeDocumentService
                     result.FreshUntilUtc, start, _authorizationTime.GetUtcNow());
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-            catch (Exception) { return false; }
+            catch (Exception error)
+            {
+                LogAuthorizationFailure(resourceId, action.ToString(), error);
+                return false;
+            }
         }
     }
 
-    internal async ValueTask<DocumentHead?> RevalidateReadStateAsync(DocumentHead observed, CancellationToken cancellationToken)
-    {
-        return await provider.Documents.FindAsync(new DocumentIdentity.Resource(observed.ResourceId), cancellationToken);
-    }
+    // The caller has just selected a head for this operation. Stored grants
+    // require no further I/O between selection and the access check.
+    internal ValueTask<DocumentHead?> RevalidateAfterAuthorizationAsync(DocumentHead observed, CancellationToken cancellationToken) =>
+        UsesStoredGrants ? ValueTask.FromResult<DocumentHead?>(observed) : RevalidateReadStateAsync(observed, cancellationToken);
+
+    internal ValueTask<DocumentHead?> RevalidateReadStateAsync(DocumentHead observed, CancellationToken cancellationToken) =>
+        provider.Documents.FindAsync(new DocumentIdentity.Resource(observed.ResourceId), cancellationToken);
 
     /// <summary>Evaluates a fresh operation-time decision. Synchronous Access remains fail-closed for external actors.</summary>
     public async ValueTask<DocumentAccess> GetAccessAsync(CellBridgeActor actor, DocumentHead state,
@@ -167,7 +174,11 @@ public sealed partial class CellBridgeDocumentService
                 decision.FreshUntilUtc, start, _authorizationTime.GetUtcNow());
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-        catch (Exception) { allowed = false; }
+        catch (Exception error)
+        {
+            LogAuthorizationFailure(resourceId, nameof(DocumentAction.Create), error);
+            allowed = false;
+        }
         if (!allowed)
             throw new UnauthorizedAccessException("Document creation denied.");
         return await CreateOwnedAsync(escapedPath, bytes, DocumentSecurity.Create(actor.Identity), cancellationToken, resourceId, binding);

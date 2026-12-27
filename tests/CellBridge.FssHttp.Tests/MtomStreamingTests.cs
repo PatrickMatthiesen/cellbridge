@@ -7,6 +7,43 @@ namespace CellBridge.FssHttp.Tests;
 public sealed class MtomStreamingTests
 {
     [Theory]
+    [InlineData(CellStorageRequest.Soap11Namespace, "a<&>\"'b")]
+    [InlineData(CellStorageRequest.Soap12Namespace, "plain ASCII")]
+    [InlineData(CellStorageRequest.Soap12Namespace, "a\r\nb\tc")]
+    [InlineData(CellStorageRequest.Soap11Namespace, "ü😀")]
+    public void GeneratedEnvelopesMatchNormalizedWireBytes(string soapNamespace, string value)
+    {
+        var response = new CellStorageResponse
+        {
+            SoapNamespace = soapNamespace, WebUrl = value, VersionErrorMessage = value,
+            Responses = { new() { ErrorCode = "Failure", ErrorMessage = value, SubResponses =
+            {
+                new() { SubResponseDataAttributes = { ["Lock_Type-1"] = value }, SubResponseDataBase64 = [1] },
+                new() { SubResponseDataBase64 = [] },
+                new() { EmitEmptySubResponseData = true },
+            } } },
+        };
+        var message = response.PrepareMtomMessage();
+        var parts = MtomMessageParser.ParseViews(message.ToArray(), message.ContentType);
+        var xml = Encoding.UTF8.GetString(parts[0].ContentMemory.Span);
+        Assert.Equal(MtomEnvelopeXml.Normalize(xml), xml);
+        Assert.Equal(value.Replace("\r\n", " ").Replace('\t', ' '),
+            (string?)XDocument.Parse(xml).Descendants().Attributes("Lock_Type-1").Single());
+    }
+
+    [Theory]
+    [InlineData("bad name", "ok")]
+    [InlineData("missing:prefix", "ok")]
+    [InlineData("Name", "bad\u0001value")]
+    [InlineData("xmlns", "http://www.w3.org/2000/xmlns/")]
+    public void InvalidAttributesStillFailBeforeWriting(string name, string value)
+    {
+        var response = new CellStorageResponse { Responses = { new() { SubResponses =
+            { new() { SubResponseDataAttributes = { [name] = value } } } } } };
+        Assert.Throws<System.Xml.XmlException>(() => response.PrepareMtomMessage());
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void MalformedRawXmlFailsDuringPreparation(bool nestedResponse)

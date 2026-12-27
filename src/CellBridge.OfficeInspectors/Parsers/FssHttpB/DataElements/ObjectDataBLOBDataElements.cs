@@ -39,9 +39,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ObjectDataBLOBDataElements structure.
         /// </summary>
         /// <param name="s">A stream containing ObjectDataBLOBDataElements structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.DataElementStart = new StreamObjectHeader().TryParse(s);
             int metadataLength = HeaderLength(this.DataElementStart, StreamObjectTypeHeaderStart.DataElement, 1);
             long metadataStart = s.Position;

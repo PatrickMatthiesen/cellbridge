@@ -1,6 +1,8 @@
+using System.Collections.Immutable;
 using System.Data.Common;
 using System.Text.Json;
 using CellBridge.AspNetCore;
+using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using CellBridge.TestFixtures;
@@ -129,6 +131,143 @@ public static class CoherentPartitionMappingScenario
         {
             Committed++;
             return Task.CompletedTask;
+        }
+    }
+}
+
+public static class PartitionSerialRangeScenario
+{
+    public static async Task RunAsync(StorageProvider provider, Func<IInterceptor[], IDocumentRepository> observed)
+    {
+        var actor = new SubjectIdentity("serial-ranges:owner", "serial-owner", "Serial range owner");
+        var id = Guid.NewGuid();
+        var seed = await IndexedDocumentPublicationBuilder.CreateAsync(id, "/serial-ranges.docx", MinimalDocx.Create(),
+            DocumentSecurity.Create(actor), provider.Content, provider.Limits);
+        var file = seed.Partitions.Single(part => part.After.Kind == 0);
+        var metadata = seed.Partitions.Single(part => part.After.Kind == 1);
+        var editors = seed.Partitions.Single(part => part.After.Kind == 2);
+        var serialNamespace = Guid.NewGuid();
+        var otherNamespace = Guid.NewGuid();
+        var blob = StorageManifestBuilder.BuildObjectDataBlobDataElement(new(1, id), new(serialNamespace, 37), [0xA5]);
+        using var blobInput = new MemoryStream(blob.Data!);
+        var payload = await provider.Content.WriteAsync(blobInput);
+        const ulong signedBoundary = long.MaxValue;
+        var zero = Element(9, serialNamespace, 0);
+        var otherZero = Element(11, otherNamespace, 0);
+        var lower = Element(7, serialNamespace, signedBoundary);
+        var upper = Element(5, serialNamespace, signedBoundary + 1);
+        var upperTie = Element(4, serialNamespace, signedBoundary + 1);
+        var beforeMax = Element(3, serialNamespace, ulong.MaxValue - 1);
+        var max = Element(2, serialNamespace, ulong.MaxValue);
+        var replacement = Element(8, serialNamespace, ulong.MaxValue);
+        var gap = Element(1, serialNamespace, 37);
+        var explicitOnly = Element(12, serialNamespace, 40);
+        var other = Element(6, otherNamespace, signedBoundary);
+        metadata = WithElements(metadata, [upper, zero, max, other, gap, beforeMax, lower, upperTie, otherZero, explicitOnly]);
+        editors = WithElements(editors, [Element(10, serialNamespace, ulong.MaxValue)]);
+        Assert.True((await provider.Documents.CreateAsync(seed with
+        {
+            Partitions = [file, metadata, editors],
+            InitialRevision = seed.InitialRevision with { Partitions = [file.After, metadata.After] }
+        })).Created);
+
+        var control = Assert.IsType<DocumentControlRead>(await provider.Documents.ReadControlAsync(id));
+        var head = control.Head;
+        var next = metadata.After with { PublicationSequence = metadata.After.PublicationSequence + 1 };
+        var scope = metadata.EffectiveChanges.Scope;
+        var edit = new PreparedPartitionPublication(metadata.After, next, [replacement], [max.Id], [], [], [],
+            IndexedDocumentGraph.Difference(scope, metadata.After.PublicationSequence, next.PublicationSequence, [], []));
+        var admission = new DocumentActorAdmission(actor, id, head.LifecycleGeneration, null, head.Security.AccessFor(actor.Subject))
+            { AuthorityGeneration = head.AuthorityGeneration, StateVersion = head.StateVersion };
+        var fence = new DocumentPublicationFence(head.LifecycleGeneration, head.AuthorityGeneration,
+            control.Coordination.Generation, head.StateVersion, head.ContentVersion, []);
+        var receipt = new DocumentOperationReceipt(new(head.LifecycleGeneration, SaveOperationFamily.Protocol, 1, "replace-serial"),
+            "replace-serial", actor.Subject, head.ContentVersion, head.LatestRevisionNumber, null, null);
+        Assert.Equal(PublicationStatus.Accepted, (await provider.Documents.PublishAsync(new(id, admission, fence, receipt, [edit]))).Status);
+
+        var ranges = ImmutableArray.Create(
+            new GraphSerialRange(serialNamespace, ulong.MaxValue, ulong.MaxValue),
+            new GraphSerialRange(otherNamespace, signedBoundary, signedBoundary),
+            new GraphSerialRange(serialNamespace, signedBoundary, signedBoundary + 1),
+            new GraphSerialRange(serialNamespace, signedBoundary + 1, ulong.MaxValue - 1),
+            new GraphSerialRange(serialNamespace, ulong.MaxValue, ulong.MaxValue),
+            new GraphSerialRange(serialNamespace, 0, 0),
+            new GraphSerialRange(otherNamespace, 0, 0),
+            new GraphSerialRange(serialNamespace, 38, 36));
+        var commands = new SerialProjectionCommands();
+        var repository = observed([commands]);
+        var request = new PartitionReadRequest(1) { ElementIds = [explicitOnly.Id, zero.Id, explicitOnly.Id] };
+        var expected = new[] { explicitOnly, zero, replacement, other, lower, upperTie, upper, beforeMax, otherZero };
+        var separate = (await ReadAsync(request)).Elements.ToList();
+        foreach (var range in ranges)
+            separate.AddRange((await ReadAsync(new(1) { SerialRanges = [range] })).Elements);
+        Assert.Equal(ranges.Length + 1, commands.Items.Count);
+        Assert.Equal(expected.Select(Canonical), separate.DistinctBy(element => element.Id).Select(Canonical));
+
+        var absent = new GraphSerialRange(Guid.NewGuid(), 0, ulong.MaxValue);
+        var batch = request with
+        {
+            SerialRanges = ranges.InsertRange(2, Enumerable.Repeat(absent, 2200)),
+            ElementIds = request.ElementIds.AddRange(Enumerable.Range(1, 2200).Select(value => new ExtendedId((uint)value, absent.Namespace))),
+        };
+        commands.Items.Clear();
+        var current = await ReadAsync(batch);
+        Assert.Equal(next.PublicationSequence, current.Partition.PublicationSequence);
+        Assert.Equal(expected.Select(Canonical), current.Elements.Select(Canonical));
+        Assert.Single(commands.Items);
+        Assert.InRange(commands.Items[0].Parameters, 1, 8);
+        Assert.True(commands.Items[0].InTransaction);
+
+        commands.Items.Clear();
+        var rangesOnly = await ReadAsync(batch with { ElementIds = [] });
+        Assert.Equal(new[] { replacement, other, lower, upperTie, upper, beforeMax, zero, otherZero }.Select(Canonical),
+            rangesOnly.Elements.Select(Canonical));
+        Assert.Single(commands.Items);
+
+        commands.Items.Clear();
+        var historical = await ReadAsync(batch with { RevisionNumber = seed.InitialRevision.RevisionNumber });
+        expected[2] = max;
+        Assert.Equal(metadata.After.PublicationSequence, historical.Partition.PublicationSequence);
+        Assert.Equal(current.Current.StateVersion, historical.Current.StateVersion);
+        Assert.Equal(expected.Select(Canonical), historical.Elements.Select(Canonical));
+        Assert.Single(commands.Items);
+
+        commands.Items.Clear();
+        var catalog = await ReadAsync(batch with { IncludeCatalog = true });
+        Assert.Equal(catalog.Partition.ElementCount, catalog.Elements.Length);
+        Assert.Contains(catalog.Elements, element => element.Id == gap.Id);
+        Assert.Single(commands.Items);
+
+        commands.Items.Clear();
+        var singleton = await ReadAsync(new(1) { ElementIds = [zero.Id] });
+        Assert.Equal(Canonical(zero), Canonical(Assert.Single(singleton.Elements)));
+        Assert.Single(commands.Items);
+
+        commands.Items.Clear();
+        Assert.Empty((await ReadAsync(new(1))).Elements);
+        Assert.Empty(commands.Items);
+
+        GraphElementState Element(uint value, Guid ns, ulong serial) =>
+            new(new(value, id), (uint)blob.DataElementType, new(ns, serial), payload) { MappingSerials = [] };
+        async Task<PartitionRead> ReadAsync(PartitionReadRequest selection) =>
+            Assert.IsType<PartitionRead>(await repository.ReadPartitionAsync(id, selection));
+        static string Canonical(GraphElementState element) => JsonSerializer.Serialize(element);
+        static PreparedPartitionPublication WithElements(PreparedPartitionPublication part, ImmutableArray<GraphElementState> added) =>
+            part with { AddedElements = added, After = part.After with
+                { ElementCount = added.Length, ElementBytes = added.Sum(element => element.Payload.Length) } };
+    }
+
+    private sealed class SerialProjectionCommands : DbCommandInterceptor
+    {
+        internal List<(int Parameters, bool InTransaction)> Items { get; } = [];
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("repository_elements", StringComparison.OrdinalIgnoreCase) &&
+                command.CommandText.Contains("repository_visibility", StringComparison.OrdinalIgnoreCase))
+                Items.Add((command.Parameters.Count, command.Transaction is not null));
+            return ValueTask.FromResult(result);
         }
     }
 }

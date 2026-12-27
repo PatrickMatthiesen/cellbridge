@@ -6,24 +6,6 @@ namespace CellBridge.Client.Word;
 
 internal static partial class WordEditingPackage
 {
-    private static MemoryStream ValidatePictureReplacement(MemoryStream output, WordObjectEdit edit,
-        HashSet<(int Source, int Paragraph)> displayed)
-    {
-        try
-        {
-            if (!WithProjectionDocument(output, document => document.KeepsPicturesVisible(edit, displayed),
-                    LayoutMode.ObjectEdit, projectSavedPackage: true))
-                throw new InvalidDataException("This replacement exceeds the browser's Word picture display limits.");
-            output.Position = 0;
-            return output;
-        }
-        catch
-        {
-            output.Dispose();
-            throw;
-        }
-    }
-
     private sealed partial class Document
     {
         private MemoryStream ReplacePicture(WordObjectEdit edit, PictureEditTarget target, string data)
@@ -56,18 +38,16 @@ internal static partial class WordEditingPackage
                 new HashSet<string>(StringComparer.OrdinalIgnoreCase) { path }, _limits, _budget), _packageError);
         }
 
-        internal bool KeepsPicturesVisible(WordObjectEdit edit, HashSet<(int Source, int Paragraph)> displayed)
+        internal static bool KeepsPicturesVisible(WordBlockLayout[] layouts, WordObjectEdit edit,
+            HashSet<(int Source, int Paragraph)> displayed)
         {
-            var locations = ProjectPictureLocations(out var layouts);
             var layout = layouts[edit.Source];
             var selected = edit.TableParagraph is { } ordinal ? FindTableParagraph(layout.Table, ordinal)?.Picture : layout.Picture;
-            return selected is { CanEdit: true } && displayed.IsSubsetOf(locations);
+            return selected is { CanEdit: true } && displayed.IsSubsetOf(PictureLocations(layouts));
         }
 
-        private HashSet<(int Source, int Paragraph)> ProjectPictureLocations(out WordBlockLayout[] layouts)
+        private static HashSet<(int Source, int Paragraph)> PictureLocations(WordBlockLayout[] layouts)
         {
-            layouts = new WordBlockLayout[_blocks.Length];
-            Project(layouts: layouts);
             var locations = new HashSet<(int, int)>();
             for (var source = 0; source < layouts.Length; source++)
             {

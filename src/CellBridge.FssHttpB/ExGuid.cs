@@ -1,13 +1,15 @@
+using System.Numerics;
+
 namespace CellBridge.FssHttpB;
 
 /// <summary>
 /// An Extended GUID: a variable-length encoded (index value, GUID) pair.
 /// [MS-FSSHTTPB] section 2.2.1.4.
-/// The number of leading zero bits determines the encoded width of the index value:
-/// 3 leading zeros = 5-bit value, 6 = 10-bit, 7 = 17-bit, 8 = 32-bit.
+/// The prefix width determines the encoded width of the index value:
+/// 3 bits = 5-bit value, 6 = 10-bit, 7 = 17-bit, 8 = 32-bit.
 /// A null GUID (Guid.Empty) is encoded as a single zero byte.
 /// </summary>
-public sealed class ExGuid
+public sealed class ExGuid : IEquatable<ExGuid>
 {
     /// <summary>Creates an ExGuid with the given index value and GUID.</summary>
     public ExGuid(uint value, Guid guid)
@@ -69,50 +71,34 @@ public sealed class ExGuid
     /// <summary>Deserializes an ExGuid from the reader.</summary>
     public static ExGuid Deserialize(BinaryReaderEx reader)
     {
-        var bits = new BitReader(reader);
+        uint first = reader.ReadByte();
+        if (first == 0) return Null;
 
-        int leadingZeros = 0;
-        while (leadingZeros < 8 && bits.ReadBit() == 0)
+        int leadingZeros = BitOperations.TrailingZeroCount(first);
+        uint value = leadingZeros switch
         {
-            leadingZeros++;
-        }
-
-        switch (leadingZeros)
-        {
-            case 8:
-                // Null encoding: 8 zero bits.
-                return Null;
-            case 2:
-                // Type value 8 (3 bits): 5-bit index value.
-                return new ExGuid(bits.ReadBits(5), ReadGuid(reader));
-            case 5:
-                // Type value 32 (6 bits): 10-bit index value.
-                return new ExGuid(bits.ReadBits(10), ReadGuid(reader));
-            case 6:
-                // Type value 64 (7 bits): 17-bit index value.
-                return new ExGuid(bits.ReadBits(17), ReadGuid(reader));
-            case 7:
-                // Type value 128 (8 bits): 32-bit index value.
-                return new ExGuid(bits.ReadBits(32), ReadGuid(reader));
-            default:
-                throw new InvalidDataException(
-                    $"Invalid ExGuid type encoding: {leadingZeros} leading zero bits.");
-        }
+            2 => first >> 3,
+            5 => (first >> 6) | ((uint)reader.ReadByte() << 2),
+            6 => (first >> 7) | ((uint)reader.ReadUInt16() << 1),
+            7 => reader.ReadUInt32(),
+            _ => throw new InvalidDataException(
+                $"Invalid ExGuid type encoding: {leadingZeros} leading zero bits."),
+        };
+        return new ExGuid(value, ReadGuid(reader));
     }
 
     /// <summary>Writes a GUID in the MS-FSSHTTPB wire order (mixed-endian).</summary>
     internal static void WriteGuid(BinaryWriterEx writer, Guid guid) => writer.WriteGuid(guid);
 
     /// <summary>Reads a GUID in the MS-FSSHTTPB wire order.</summary>
-    internal static Guid ReadGuid(BinaryReaderEx reader)
-    {
-        byte[] bytes = reader.ReadBytes(16);
-        return new Guid(bytes);
-    }
+    internal static Guid ReadGuid(BinaryReaderEx reader) => new(reader.ReadMemory(16).Span);
 
     /// <inheritdoc />
-    public override bool Equals(object? obj) =>
-        obj is ExGuid other && other.Value == Value && other.Guid == Guid;
+    public override bool Equals(object? obj) => Equals(obj as ExGuid);
+
+    /// <inheritdoc />
+    public bool Equals(ExGuid? other) =>
+        other is not null && other.Value == Value && other.Guid == Guid;
 
     /// <inheritdoc />
     public override int GetHashCode() => HashCode.Combine(Value, Guid);

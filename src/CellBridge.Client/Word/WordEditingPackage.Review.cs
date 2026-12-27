@@ -26,14 +26,14 @@ internal static partial class WordEditingPackage
     private const int MaxTrackedChanges = 50_000;
     private const int MaxTrackedText = 8 * 1024 * 1024;
 
-    internal static WordTrackedChange[] ListTrackedChanges(byte[] bytes) =>
-        WithDocument(bytes, ReviewLimits, MaxReviewBlocks, ReviewPackageError,
+    internal static WordTrackedChange[] ListTrackedChanges(RawOfficeZip.Snapshot snapshot) =>
+        WithDocument(snapshot.Bytes, ReviewLimits, MaxReviewBlocks, ReviewPackageError,
             static document => document.ReadRevisions(MaxTrackedChanges, MaxTrackedText,
-                "The document exceeds the Word review limits."));
+                "The document exceeds the Word review limits."), snapshot: snapshot);
 
-    internal static byte[]? TryReview(byte[] bytes, int source, string id, WordReviewDecision decision) =>
-        WithDocument(bytes, ReviewLimits, MaxReviewBlocks, ReviewPackageError,
-            document => document.TryReview(source, id, decision));
+    internal static byte[]? TryReview(RawOfficeZip.Snapshot snapshot, int source, string id, WordReviewDecision decision) =>
+        WithDocument(snapshot.Bytes, ReviewLimits, MaxReviewBlocks, ReviewPackageError,
+            document => document.TryReview(source, id, decision), snapshot: snapshot);
 
     private sealed partial class Document
     {

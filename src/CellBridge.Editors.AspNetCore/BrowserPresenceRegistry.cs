@@ -17,6 +17,7 @@ internal sealed class BrowserPresenceRegistry : IDisposable
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromSeconds(5);
 
     private readonly Dictionary<Room, Dictionary<Tab, Entry>> _rooms = [];
+    private readonly Dictionary<(string Scope, Tab Tab), Connection> _live = [];
     private readonly byte[] _scopeKey = RandomNumberGenerator.GetBytes(32);
     // The public collaborator ID and the actor's subscription scope have separate keys.
     private readonly byte[] _personKey = RandomNumberGenerator.GetBytes(32);
@@ -164,15 +165,33 @@ internal sealed class BrowserPresenceRegistry : IDisposable
 
     internal void EndHandshake() => Interlocked.Decrement(ref _pendingHandshakes);
 
-    internal Connection? Attach(Room room, Tab tab)
+    internal Connection? Attach(Room room, Tab tab, string scope)
     {
         lock (_rooms)
         {
-            if (!TryGetTab(room, tab, out var tabs, out var entry) || entry.ExpiresAt <= UtcNow ||
+            if (!TryGetTab(room, tab, out _, out var entry) || entry.ExpiresAt <= UtcNow ||
                 entry.Connection is not null) return null;
-            entry.Connection = new(room, tab);
-            Notify(tabs, forceSnapshot: true);
+            entry.Connection = new(room, tab, scope);
+            _live.Add((scope, tab), entry.Connection);
             return entry.Connection;
+        }
+    }
+
+    internal bool TryRenew(string mount, Guid id, CellBridgeActor actor, string scope, Guid tabId, DateTimeOffset? authExpiry)
+    {
+        var tab = new Tab(actor.Identity.Subject, tabId);
+        lock (_rooms)
+        {
+            var now = UtcNow;
+            if (!_live.TryGetValue((scope, tab), out var connection) ||
+                connection.Room.Mount != mount || connection.Room.ResourceId != id ||
+                !TryGetTab(connection.Room, tab, out _, out var entry) || entry.ExpiresAt <= now || authExpiry <= now ||
+                entry.Participant.Actor.Identity != actor.Identity || entry.Participant.Actor.CanCreate != actor.CanCreate)
+                return false;
+
+            var expiresAt = now + Lifetime;
+            entry.ExpiresAt = authExpiry is { } expiry && expiry < expiresAt ? expiry : expiresAt;
+            return true;
         }
     }
 
@@ -212,8 +231,8 @@ internal sealed class BrowserPresenceRegistry : IDisposable
 
             entry.Connection = null;
             entry.Position = null;
-            connection.Stop();
-            Notify(tabs, forceSnapshot: true);
+            Stop(connection);
+            Notify(tabs, exceptSubject: connection.Tab.Subject);
         }
     }
 
@@ -282,16 +301,22 @@ internal sealed class BrowserPresenceRegistry : IDisposable
     {
         if (!tabs.Remove(tab, out var entry)) return;
         _tabCount--;
-        entry.Connection?.Stop();
+        if (entry.Connection is { } connection) Stop(connection);
         Notify(tabs);
     }
 
-    private static void Notify(Dictionary<Tab, Entry> tabs, bool forceSnapshot = false, string? exceptSubject = null)
+    private void Stop(Connection connection)
+    {
+        _live.Remove((connection.Scope, connection.Tab));
+        connection.Stop();
+    }
+
+    private static void Notify(Dictionary<Tab, Entry> tabs, string? exceptSubject = null)
     {
         foreach (var entry in tabs.Values)
         {
             if (entry.Participant.Tab.Subject != exceptSubject)
-                entry.Connection?.Signal(forceSnapshot);
+                entry.Connection?.Signal();
         }
     }
 
@@ -313,7 +338,7 @@ internal sealed class BrowserPresenceRegistry : IDisposable
         internal Connection? Connection { get; set; }
     }
 
-    internal sealed class Connection(Room room, Tab tab)
+    internal sealed class Connection(Room room, Tab tab, string scope)
     {
         private readonly Channel<byte> _changes = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
         {
@@ -322,22 +347,17 @@ internal sealed class BrowserPresenceRegistry : IDisposable
         });
         private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Position? _pendingPosition;
-        private int _snapshotRequested;
 
+        internal string Scope { get; } = scope;
         internal Room Room { get; } = room;
         internal Tab Tab { get; } = tab;
         internal bool HasPublishedPosition { get; set; }
         internal Task Closed => _closed.Task;
         internal void Stop() => _closed.TrySetResult();
-        internal void Signal(bool forceSnapshot = false)
-        {
-            if (forceSnapshot) Interlocked.Exchange(ref _snapshotRequested, 1);
-            _changes.Writer.TryWrite(0);
-        }
+        internal void Signal() => _changes.Writer.TryWrite(0);
 
         internal ValueTask<byte> WaitForChangeAsync(CancellationToken ct) => _changes.Reader.ReadAsync(ct);
         internal Position? TakePosition() => Interlocked.Exchange(ref _pendingPosition, null);
-        internal bool TakeSnapshotRequest() => Interlocked.Exchange(ref _snapshotRequested, 0) != 0;
 
         internal void Receive(Position position)
         {

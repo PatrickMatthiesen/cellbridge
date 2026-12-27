@@ -1,12 +1,15 @@
 """WebSocket evidence integrity tests using mitmproxy's pinned public model."""
+import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
-from mitmproxy import http, websocket
+from mitmproxy import ctx, http, websocket
 from mitmproxy.flow import Error
 from wsproto.frame_protocol import Opcode
 
 from test_capture_addon import env, make_flow
+import capture_addon
 from capture_addon import CaptureAddon
 from inspect_capture import inspect_run, validate_run
 
@@ -83,6 +86,106 @@ def test_interleaved_connections_and_empty_messages(tmp_path):
     end(addon, a)
     addon.done()
     assert validate_run(tmp_path) == (2, [])
+
+
+def test_running_manifest_batches_bursts_and_skips_idle_polls(tmp_path, monkeypatch):
+    manifest_path = tmp_path / "manifest.json"
+    writes = []
+    atomic_json = capture_addon._atomic_json
+
+    def count_writes(path, value):
+        atomic_json(path, value)
+        if path == manifest_path:
+            writes.append(value["status"])
+
+    monkeypatch.setattr(capture_addon, "_atomic_json", count_writes)
+    addon = CaptureAddon(env(tmp_path))
+    flow = start(addon)
+    for _ in range(8):
+        message(addon, flow)
+    end(addon, flow)
+    assert writes == ["running"]
+    assert len(list((tmp_path / "websockets").glob("*/*.json"))) == 8
+    assert len(list((tmp_path / "files").glob("*.websocket.*.body.bin"))) == 8
+
+    polls = []
+    shutdown = []
+
+    async def advance_poll(interval):
+        polls.append(interval)
+        assert writes == ["running", "running"]
+        manifest = json.loads(manifest_path.read_text())
+        assert manifest["flow_count"] == 1
+        assert manifest["pending_count"] == 0
+        assert manifest["websocket_observed_messages"] == 8
+        assert manifest["captured_body_bytes"] == 40
+        if len(polls) == 2:
+            (tmp_path / "stop.request").touch()
+
+    monkeypatch.setattr(asyncio, "sleep", advance_poll)
+    monkeypatch.setattr(ctx, "master", SimpleNamespace(shutdown=lambda: shutdown.append(True)),
+                        raising=False)
+    asyncio.run(addon._watch_stop())
+    assert polls == [0.25, 0.25]
+    assert shutdown == [True]
+    addon.done()
+    assert writes == ["running", "running", "complete"]
+    assert validate_run(tmp_path) == (1, [])
+
+
+def test_manifest_counters_cover_overlapping_pending_states_and_message_limits(tmp_path):
+    class IndexedExchanges(dict):
+        def values(self):
+            pytest.fail("manifest accounting scanned all exchanges")
+
+    addon = CaptureAddon(env(tmp_path, CAPTURE_MAX_WEBSOCKET_MESSAGES="1"))
+    addon.exchanges = IndexedExchanges()
+    manifest_path = tmp_path / "manifest.json"
+    flow = make_flow(method="GET")
+    addon.requestheaders(flow)
+    flow.websocket = websocket.WebSocketData()
+    addon.websocket_start(flow)
+    addon._write_manifest("running")
+    assert json.loads(manifest_path.read_text())["pending_count"] == 1
+
+    addon.request(flow)
+    flow.response = http.Response.make(101, headers={"Upgrade": "websocket"})
+    addon.responseheaders(flow)
+    addon.response(flow)
+    other = start(addon)
+    message(addon, flow)
+    message(addon, other)  # The limit applies across all WebSockets.
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["status"] == "running"
+    assert manifest["errors"] == ["max_websocket_messages_reached"]
+    assert manifest["flow_count"] == manifest["pending_count"] == manifest["websocket_count"] == 2
+    assert manifest["websocket_message_count"] == manifest["websocket_dropped_messages"] == 1
+    assert manifest["websocket_observed_messages"] == 2
+
+    end(addon, other)
+    assert json.loads(manifest_path.read_text())["pending_count"] == 1
+    end(addon, flow)
+    addon.done()
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["status"] == "incomplete"
+    assert manifest["pending_count"] == 0
+    assert manifest["websocket_observed_messages"] == 2
+    assert manifest["websocket_dropped_messages"] == 1
+
+
+def test_missing_websocket_start_is_incomplete_without_pending_records(tmp_path):
+    addon = CaptureAddon(env(tmp_path))
+    flow = make_flow(method="GET")
+    addon.requestheaders(flow)
+    addon.request(flow)
+    flow.response = http.Response.make(101, headers={"Upgrade": "websocket"})
+    addon.responseheaders(flow)
+    flow.websocket = websocket.WebSocketData()
+    addon.response(flow)
+    addon.done()
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["status"] == "incomplete"
+    assert manifest["pending_count"] == manifest["websocket_count"] == 0
 
 
 @pytest.mark.parametrize("limits, expected", [

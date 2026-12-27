@@ -138,6 +138,9 @@ namespace CellBridge.Lists.SqlServer.Migrations
                     b.HasKey("WorkspaceId", "ListId", "RecordId")
                         .HasName("create_receipts_pkey");
 
+                    b.HasIndex("WorkspaceId", "ExpiresUtc")
+                        .HasDatabaseName("create_receipts_by_expiry");
+
                     b.ToTable("create_receipts", "cellbridge_lists");
                 });
 
@@ -400,6 +403,13 @@ namespace CellBridge.Lists.SqlServer.Migrations
                         .HasColumnType("bigint")
                         .HasColumnName("number");
 
+                    b.Property<byte[]>("RecordIdKey")
+                        .IsRequired()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasColumnType("binary(16)")
+                        .HasColumnName("record_id_key")
+                        .HasComputedColumnSql("ISNULL(CONVERT(binary(16), REPLACE(CONVERT(char(36), [record_id]), '-', ''), 2), 0x)", false);
+
                     b.Property<long>("Revision")
                         .IsConcurrencyToken()
                         .HasColumnType("bigint")
@@ -420,6 +430,9 @@ namespace CellBridge.Lists.SqlServer.Migrations
 
                     b.HasAlternateKey("WorkspaceId", "ListId", "Number")
                         .HasName("records_workspace_id_list_id_number_key");
+
+                    b.HasIndex("WorkspaceId", "ListId", "RecordIdKey")
+                        .HasDatabaseName("records_by_uuid");
 
                     b.ToTable("records", "cellbridge_lists", t =>
                         {

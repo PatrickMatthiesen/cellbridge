@@ -42,13 +42,13 @@ public sealed class CachedListAuthorizationProvider : IListBatchAuthorizationPro
         ArgumentNullException.ThrowIfNull(request);
         if (!StringComparer.Ordinal.Equals(request.PolicyDomain, PolicyDomain))
             return ValueTask.FromResult(new ListAuthorizationDecision(false));
-        return _decisions.AuthorizeAsync(Key(request, request.ListId?.ToString("D") ?? "workspace"),
+        return _decisions.AuthorizeAsync(DecisionKey(request),
             async token =>
             {
                 var decision = await _provider.AuthorizeAsync(request, token).ConfigureAwait(false);
                 return decision is null
                     ? new(new(false, default, default), false)
-                    : new(decision, decision.Allowed, decision.EvaluatedAtUtc, decision.FreshUntilUtc);
+                    : CacheDecision(decision);
             }, ct);
     }
 
@@ -56,9 +56,37 @@ public sealed class CachedListAuthorizationProvider : IListBatchAuthorizationPro
         IReadOnlyList<ListAuthorizationRequest> requests, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(requests);
-        var result = new List<ListAuthorizationDecision>(requests.Count);
-        foreach (var request in requests) result.Add(await AuthorizeAsync(request, ct));
-        return result;
+        if (_provider is not IListBatchAuthorizationProvider batch)
+        {
+            var result = new List<ListAuthorizationDecision>(requests.Count);
+            foreach (var request in requests) result.Add(await AuthorizeAsync(request, ct).ConfigureAwait(false));
+            return result;
+        }
+
+        var snapshot = requests.ToArray();
+        var keys = new AuthorizationCacheKey?[snapshot.Length];
+        for (var index = 0; index < snapshot.Length; index++)
+        {
+            var request = snapshot[index];
+            ArgumentNullException.ThrowIfNull(request);
+            if (StringComparer.Ordinal.Equals(request.PolicyDomain, PolicyDomain))
+                keys[index] = DecisionKey(request);
+        }
+
+        return await _decisions.AuthorizeBatchAsync(keys, async (indices, token) =>
+        {
+            var misses = new ListAuthorizationRequest[indices.Count];
+            for (var index = 0; index < misses.Length; index++) misses[index] = snapshot[indices[index]];
+
+            var decisions = await batch.AuthorizeBatchAsync(misses, token).ConfigureAwait(false);
+            if (decisions is null || decisions.Count != misses.Length)
+                throw ListAuthorizationValidation.Unavailable();
+
+            var result = new AuthorizationCacheDecision<ListAuthorizationDecision>[misses.Length];
+            for (var index = 0; index < result.Length; index++)
+                result[index] = CacheDecision(decisions[index] ?? throw ListAuthorizationValidation.Unavailable());
+            return result;
+        }, ct).ConfigureAwait(false);
     }
 
     public ValueTask<ListQueryAuthorizationDecision> AuthorizeQueryAsync(ListAuthorizationRequest request,
@@ -102,6 +130,12 @@ public sealed class CachedListAuthorizationProvider : IListBatchAuthorizationPro
         // The query cache is bounded, so clearing it does not create invalidation metadata.
         _queries.InvalidateAll();
     }
+
+    private AuthorizationCacheKey DecisionKey(ListAuthorizationRequest request) =>
+        Key(request, request.ListId?.ToString("D") ?? "workspace");
+
+    private static AuthorizationCacheDecision<ListAuthorizationDecision> CacheDecision(ListAuthorizationDecision decision) =>
+        new(decision, decision.Allowed, decision.EvaluatedAtUtc, decision.FreshUntilUtc);
 
     private AuthorizationCacheKey Key(ListAuthorizationRequest request, string resource) => new(
         PolicyDomain, request.Subject, request.TenantId, request.WorkspaceId.ToString("D"),

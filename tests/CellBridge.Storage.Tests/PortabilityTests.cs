@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -235,6 +236,57 @@ public sealed class PortabilityTests
             { var json = JsonNode.Parse(data)!; json["ArchiveId"] = id; data = Encoding.UTF8.GetBytes(json.ToJsonString()); }
             using var target = output.CreateEntry(entry.FullName).Open(); target.Write(data);
         }
+    }
+
+    [Fact]
+    public async Task ExportStreamsManifestAtTheExactByteLimitAndRejectsOversizeBeforeCompletion()
+    {
+        using var files = new TemporaryFiles();
+        var source = Memory();
+        var context = Context with
+        {
+            ExternalDestinations = Enumerable.Range(0, 2048)
+                .Select(i => new RecoveryExternalContext(Guid.NewGuid(), $"remote-æ-{i}", "ledger")).ToImmutableArray(),
+        };
+        var snapshot = await source.Documents.CaptureRecoveryAsync();
+        var manifest = new PortableManifest(PortableManifest.CurrentVersion, Guid.NewGuid(), context, snapshot, []);
+        var length = JsonSerializer.SerializeToUtf8Bytes(manifest).LongLength;
+        var limits = new PortableRecoveryLimits { MaxManifestBytes = length, MaxExpandedBytes = length };
+        foreach (var limit in new[] { 1024, length - 1 })
+        {
+            var bounded = new PortableArchive(recoveryLimits: limits with { MaxManifestBytes = limit });
+            var error = await Assert.ThrowsAsync<StorageQuotaExceededException>(() =>
+                bounded.ExportAsync(source, files.Path("oversize.zip"), context).AsTask());
+            Assert.Equal("recovery manifest bytes", error.Budget);
+            Assert.Equal(limit, error.Limit);
+            Assert.True(error.Used > limit);
+            if (limit == 1024) Assert.True(error.Used < length);
+            Assert.Empty(Directory.GetFiles(files.Path("")));
+        }
+
+        var smallExpanded = new PortableArchive(recoveryLimits: limits with { MaxExpandedBytes = length - 1 });
+        var expandedError = await Assert.ThrowsAsync<StorageQuotaExceededException>(() =>
+            smallExpanded.ExportAsync(source, files.Path("expanded.zip"), context).AsTask());
+        Assert.Equal("recovery expanded bytes", expandedError.Budget);
+        Assert.Empty(Directory.GetFiles(files.Path("")));
+
+        var archive = new PortableArchive(recoveryLimits: limits);
+        var path = files.Path("exact.zip");
+        var info = await archive.ExportAsync(source, path, context);
+        using (var zip = ZipFile.OpenRead(path))
+        {
+            var entry = Assert.Single(zip.Entries);
+            Assert.Equal("manifest.json", entry.FullName);
+            Assert.Equal(length, entry.Length);
+            await using var stream = entry.Open();
+            var bytes = new byte[entry.Length];
+            await stream.ReadExactlyAsync(bytes);
+            Assert.Equal(JsonSerializer.SerializeToUtf8Bytes(manifest with { ArchiveId = info.ArchiveId }), bytes);
+        }
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(path))), info.Sha256);
+        Assert.Equal(info, await archive.ValidateAsync(path, context));
+        var receipt = await archive.ImportAsync(Memory(), path, context);
+        Assert.Equal(info.Sha256, receipt.Fingerprint);
     }
 
     [Fact]

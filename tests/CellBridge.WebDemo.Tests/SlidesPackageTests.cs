@@ -1,3 +1,5 @@
+using System.IO.Compression;
+using System.Xml.Linq;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Validation;
@@ -8,6 +10,9 @@ namespace CellBridge.WebDemo.Tests;
 
 public sealed class SlidesPackageTests
 {
+    private const string PresentationRelationships = "ppt/_rels/presentation.xml.rels";
+    private const string Manifest = "[Content_Types].xml";
+
     [Fact]
     public void EditsOneParagraphAndPreservesFieldsAndPictureRelationships()
     {
@@ -19,7 +24,7 @@ public sealed class SlidesPackageTests
         var picture = Assert.Single(slide.Shapes, shape => shape.Id == 8);
         Assert.Empty(picture.Paragraphs);
         Assert.Equal(0, picture.Drawing?.Image);
-        Assert.Equal($"data:image/png;base64,{SlidesTestDeck.PixelBase64}", Assert.Single(deck.Images!));
+        Assert.Equal(Convert.FromBase64String(SlidesTestDeck.PixelBase64), Assert.Single(deck.Pictures!).Bytes);
         Assert.Collection(shape.Paragraphs,
             paragraph =>
             {
@@ -41,6 +46,106 @@ public sealed class SlidesPackageTests
         AssertValid(document);
         var editedSlide = Assert.Single(SlidesTestDeck.OrderedSlides(document));
         SlidesTestDeck.AssertOriginalSlide(editedSlide, "Updated title");
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void ReadsEscapedPresentationPropertiesAndRespectsTheirProtection(bool strict, bool locked)
+    {
+        const string transitional = "http://schemas.openxmlformats.org/";
+        const string strictPrefix = "http://purl.oclc.org/ooxml/";
+        using var source = new MemoryStream();
+        source.Write(SlidesTestDeck.CreateWithContent());
+        using (var zip = new ZipArchive(source, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            if (strict)
+            {
+                var xmlParts = zip.Entries.Where(entry => entry.FullName.EndsWith(".xml", StringComparison.Ordinal) ||
+                    entry.FullName.EndsWith(".rels", StringComparison.Ordinal)).Select(entry => entry.FullName).ToArray();
+                foreach (var path in xmlParts)
+                {
+                    string xml;
+                    using (var reader = new StreamReader(zip.GetEntry(path)!.Open()))
+                        xml = reader.ReadToEnd();
+                    var converted = xml.Replace(transitional + "presentationml/2006/", strictPrefix + "presentationml/")
+                        .Replace(transitional + "drawingml/2006/", strictPrefix + "drawingml/")
+                        .Replace(transitional + "officeDocument/2006/relationships", strictPrefix + "officeDocument/relationships");
+                    if (converted != xml)
+                        WritePart(zip, path, converted);
+                }
+            }
+
+            var relations = ReadPart(zip, PresentationRelationships);
+            relations.Root!.Elements().Single(element => ((string)element.Attribute("Type")!).EndsWith("/presProps", StringComparison.Ordinal))
+                .SetAttributeValue("Target", "../settings/show%20properties.xml");
+            WritePart(zip, PresentationRelationships, relations.ToString());
+            var manifest = ReadPart(zip, Manifest);
+            manifest.Root!.Elements().Single(element => (string?)element.Attribute("PartName") == "/ppt/presProps.xml")
+                .SetAttributeValue("PartName", "/settings/show%20properties.xml");
+            WritePart(zip, Manifest, manifest.ToString());
+            zip.GetEntry("ppt/presProps.xml")!.Delete();
+            var ns = strict ? strictPrefix + "presentationml/main" : transitional + "presentationml/2006/main";
+            var restriction = locked ? "<p:modifyVerifier/>" : "";
+            WritePart(zip, "settings/show%20properties.xml", $"""
+                <p:presentationPr xmlns:p="{ns}">{restriction}</p:presentationPr>
+                """);
+        }
+
+        source.Position = 0;
+        var deck = BrowserSlides.Read(source);
+        Assert.Equal(locked, deck.ReadOnly);
+        var slide = Assert.Single(deck.Slides);
+        var title = Assert.Single(slide.Shapes, shape => shape.Id == SlidesTestDeck.TextShapeId);
+        Assert.Equal("Original title", title.Paragraphs[0].Text);
+        source.Position = 0;
+        BrowserSlideChange change = new(0, title.Id, 0, "Updated title");
+        if (locked)
+            Assert.Throws<InvalidDataException>(() => BrowserSlides.Apply(source, [change]));
+        else
+        {
+            using var saved = BrowserSlides.Apply(source, [change]);
+            var reopened = Assert.Single(BrowserSlides.Read(saved).Slides);
+            Assert.Equal("Updated title", Assert.Single(reopened.Shapes, shape => shape.Id == title.Id).Paragraphs[0].Text);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RejectsWrongSlideRelationshipIdOrContentType(bool wrongId)
+    {
+        using var source = new MemoryStream();
+        source.Write(SlidesTestDeck.CreateWithContent());
+        using (var zip = new ZipArchive(source, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            var path = wrongId ? PresentationRelationships : Manifest;
+            var xml = ReadPart(zip, path);
+            if (wrongId)
+                xml.Root!.Elements().Single(element => ((string)element.Attribute("Type")!).EndsWith("/slide", StringComparison.Ordinal))
+                    .SetAttributeValue("Id", "missingFromSlideList");
+            else
+                xml.Root!.Elements().Single(element => (string?)element.Attribute("PartName") == "/ppt/slides/slide1.xml")
+                    .SetAttributeValue("ContentType", "application/xml");
+            WritePart(zip, path, xml.ToString());
+        }
+
+        source.Position = 0;
+        Assert.Throws<InvalidDataException>(() => BrowserSlides.Read(source));
+    }
+
+    private static XDocument ReadPart(ZipArchive zip, string path)
+    {
+        using var stream = zip.GetEntry(path)!.Open();
+        return XDocument.Load(stream);
+    }
+
+    private static void WritePart(ZipArchive zip, string path, string xml)
+    {
+        zip.GetEntry(path)?.Delete();
+        using var writer = new StreamWriter(zip.CreateEntry(path).Open());
+        writer.Write(xml);
     }
 
     [Fact]

@@ -36,11 +36,14 @@ internal sealed record BrowserSlideChartPoint([property: JsonRequired] uint Slid
 internal static partial class BrowserSlides
 {
     internal static MemoryStream Author(Stream input, BrowserSlideEdit edit) =>
-        WithPackage(input, deck => deck.Author(edit));
+        WithPackage(input, deck => deck.Author(edit, validateProjection: true));
+
+    internal static MemoryStream AuthorForSave(Stream input, BrowserSlideEdit edit) =>
+        WithPackage(input, deck => deck.Author(edit, validateProjection: false));
 
     private sealed partial class Deck
     {
-        internal MemoryStream Author(BrowserSlideEdit edit)
+        internal MemoryStream Author(BrowserSlideEdit edit, bool validateProjection)
         {
             if (_locked)
                 throw new InvalidDataException("Open this protected or signed presentation in PowerPoint to edit it.");
@@ -119,7 +122,8 @@ internal static partial class BrowserSlides
 
             if (_changes.Count == 0 && _removedSlideParts.Count == 0 && _addedObjectMedia is null)
                 return _zip.UnchangedForEditor();
-            ReadSlides(fingerprint: null);
+            if (validateProjection)
+                ReadSlides(fingerprint: null);
             return _zip.RewriteForEditor(_changes, _removedSlideParts, Limits, _budget, _addedObjectMedia,
                 additionalParts: _addedChartWorkbooks);
         }

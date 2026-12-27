@@ -60,7 +60,7 @@ export async function openWorkbookWithResponder(t, initial, respond, { initialSt
     let online = true;
     Object.defineProperty(window.navigator, 'onLine', { get: () => online });
     window.TextEncoder = TextEncoder;
-    window.ResizeObserver = class { observe() {} };
+    window.ResizeObserver = class { observe() {} disconnect() {} };
     Object.assign(window, { setTimeout, clearTimeout, setInterval, clearInterval });
     window.fetch = async (url, { method, headers, body, signal }) => {
         const path = new URL(url, window.location.href).pathname;

@@ -14,6 +14,9 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '11.0.101'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
       - run: dotnet tool install --global Aspire.Cli --version 17.1.0-preview.1.26579.2
       - name: Run all BenchmarkDotNet cases
         run: >-
@@ -37,6 +40,9 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '11.0.101'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
       - run: dotnet tool install --global Aspire.Cli --version 17.1.0-preview.1.26579.2
       - name: Run Lists HTTP load
         run: >-

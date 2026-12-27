@@ -33,12 +33,11 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the StringItem structure.
         /// </summary>
         /// <param name="s">A stream containing StringItem structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Length = new CompactUnsigned64bitInteger();
             this.Length = this.Length.TryParse(s);
-            this.Content = ReadBytes((int)Length.GetUint(Length));
+            this.Content = ReadBytes(Length.GetUint(Length));
         }
     }
 }

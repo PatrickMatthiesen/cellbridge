@@ -29,26 +29,19 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
     // Initialization only. Ordinary operations never open the legacy snapshot tables.
     internal async Task BackfillAsync(TContext db, IContentStore? content, CancellationToken ct)
     {
+        var (spool, pending) = await ReadLegacySnapshotsAsync(db, ct);
+        if (spool is null) return;
+        await using var snapshots = spool;
         var reader = new RepositoryContentReader<TContext>(db, content, limits.MaxObjectBytes, database);
-        var pointers = await db.Set<DocumentRow>().AsNoTracking().OrderBy(row => row.ResourceId).ToArrayAsync(ct);
-        var pending = new List<(DocumentRow Pointer, long Lifecycle)>();
-        foreach (var pointer in pointers)
-        {
-            if (await db.Set<RepositoryHeadRow>().AnyAsync(row => row.ResourceId == pointer.ResourceId, ct)) continue;
-            var json = await db.Set<StateRow>().AsNoTracking().Where(row => row.ResourceId == pointer.ResourceId && row.StateVersion == pointer.StateVersion)
-                .Select(row => row.StateJson).SingleOrDefaultAsync(ct) ?? throw new StorageCorruptionException("A legacy current snapshot is missing.");
-            using var metadata = JsonDocument.Parse(json);
-            var lifecycle = metadata.RootElement.TryGetProperty("LifecycleGeneration", out var value) ? value.GetInt64() : 1;
-            pending.Add((pointer, lifecycle));
-        }
         // Hold one document's graph/history at a time. The small first pass orders
         // recreated path owners after their retired ancestors.
         foreach (var item in pending.OrderBy(value => value.Lifecycle))
         {
             var pointer = item.Pointer;
-            var json = await db.Set<StateRow>().AsNoTracking().Where(row => row.ResourceId == pointer.ResourceId && row.StateVersion == pointer.StateVersion)
-                .Select(row => row.StateJson).SingleAsync(ct);
-            var state = DocumentStateJson.Deserialize(json, strict: true, limits);
+            var bytes = GC.AllocateUninitializedArray<byte>(item.Length);
+            snapshots.Position = item.Offset;
+            await snapshots.ReadExactlyAsync(bytes, ct);
+            var state = DocumentStateJson.Deserialize(DocumentEncoding.Decode(bytes), strict: true, limits);
             if (state.ResourceId != pointer.ResourceId || state.StateVersion != pointer.StateVersion || state.PathKey != pointer.PathKey || state.IsDeleted != pointer.IsDeleted)
                 throw new StorageCorruptionException("A legacy snapshot disagrees with its authoritative pointer.");
             var bundle = await LegacyDocumentProjection.PrepareAsync(state, reader, limits, ct);
@@ -114,6 +107,47 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             db.ChangeTracker.Clear();
         }
     }
+
+    private static async Task<(FileStream? Spool, List<LegacySnapshot> Pending)> ReadLegacySnapshotsAsync(TContext db, CancellationToken ct)
+    {
+        var heads = db.Set<RepositoryHeadRow>();
+        var rows = from pointer in db.Set<DocumentRow>().AsNoTracking()
+                   where !heads.Any(head => head.ResourceId == pointer.ResourceId)
+                   join state in db.Set<StateRow>().AsNoTracking()
+                       on new { pointer.ResourceId, pointer.StateVersion } equals new { state.ResourceId, state.StateVersion } into states
+                   from state in states.DefaultIfEmpty()
+                   orderby pointer.ResourceId
+                   select new { Pointer = pointer, Json = state!.StateJson };
+
+        // Keep only offsets and ordering metadata in memory, and close the database
+        // reader before writing the normalized rows on the same connection.
+        FileStream? spool = null;
+        var pending = new List<LegacySnapshot>();
+        try
+        {
+            await foreach (var row in rows.AsAsyncEnumerable().WithCancellation(ct))
+            {
+                if (pending.Count != 0 && pending[^1].Pointer.ResourceId == row.Pointer.ResourceId)
+                    throw new InvalidOperationException("Sequence contains more than one element.");
+                var json = row.Json ?? throw new StorageCorruptionException("A legacy current snapshot is missing.");
+                var bytes = DocumentEncoding.Encode(json);
+                using var metadata = JsonDocument.Parse(bytes);
+                var lifecycle = metadata.RootElement.TryGetProperty("LifecycleGeneration", out var value) ? value.GetInt64() : 1;
+                spool ??= ConfidentialFileSystem.CreateFile(Path.Combine(Path.GetTempPath(), "cellbridge-migration-" + Guid.NewGuid().ToString("N")),
+                    options: FileOptions.Asynchronous | FileOptions.DeleteOnClose);
+                pending.Add(new(row.Pointer, lifecycle, spool.Position, bytes.Length));
+                await spool.WriteAsync(bytes, ct);
+            }
+            return (spool, pending);
+        }
+        catch
+        {
+            if (spool is not null) await spool.DisposeAsync();
+            throw;
+        }
+    }
+
+    private sealed record LegacySnapshot(DocumentRow Pointer, long Lifecycle, long Offset, int Length);
 }
 
 internal sealed class RepositoryContentReader<TContext>(TContext db, IContentStore? external, long maximum,
@@ -133,7 +167,11 @@ internal sealed class RepositoryContentReader<TContext>(TContext db, IContentSto
             if (external is null)
             {
                 await db.Database.OpenConnectionAsync(cancellationToken);
-                try { return await DocumentContentBatchReader.ReadAsync(db, keys => database.ObjectsAtKeys(db, keys), unique, cancellationToken); }
+                try
+                {
+                    return await DocumentContentBatchReader.ReadAsync(keys => database.ObjectsAtKeys(db, keys),
+                        keys => database.ChunksAtKeys(db, keys), unique, cancellationToken);
+                }
                 finally { await db.Database.CloseConnectionAsync(); }
             }
             var result = new Dictionary<string, byte[]>(unique.Length, StringComparer.Ordinal);

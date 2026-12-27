@@ -6,27 +6,73 @@ namespace CellBridge.Client.Word;
 /// <summary>Reads and edits direct body paragraphs in a Word .docx package.</summary>
 public sealed class WordDocument
 {
-    private byte[] _bytes;
+    internal RawOfficeZip.Snapshot Snapshot { get; private set; }
+    private WordTrackedChange[]? _trackedChanges;
+    private readonly long _treeCacheBytes;
+    private long _reviewCacheBytes = long.MaxValue;
     private WordParagraphs _paragraphs;
+    private WordPackage.PartNames _parts;
+    private WordDocumentSummary? _summary;
 
-    private WordDocument(byte[] bytes, WordParagraphs paragraphs)
+    private WordDocument(RawOfficeZip.Snapshot snapshot, WordPackage document)
     {
-        _bytes = bytes;
-        _paragraphs = paragraphs;
+        Snapshot = snapshot;
+        _parts = document.Parts;
+        _paragraphs = new WordParagraphs(document);
+        // Include the model, summary, small collections and part name strings.
+        _treeCacheBytes = document.TreeCacheBytes + 4096L + 2L * (_parts.Document.Length +
+            (_parts.Styles?.Length ?? 0) + (_parts.Comments?.Length ?? 0));
     }
 
     public static WordDocument Open(byte[] package)
     {
         ArgumentNullException.ThrowIfNull(package);
-        var bytes = package.ToArray();
-        using var document = new WordPackage(bytes);
-        return new(bytes, new WordParagraphs(document));
+        WordPackage.CheckSize(package);
+        return OpenSnapshot(new(package.ToArray()));
     }
 
-    public byte[] ToArray() => _bytes.ToArray();
+    internal static WordDocument OpenSnapshot(RawOfficeZip.Snapshot snapshot)
+    {
+        using var document = new WordPackage(snapshot);
+        return new(snapshot, document);
+    }
 
-    public WordDocumentSummary GetSummary() => new(_paragraphs.Elements.Length,
-        Enumerable.Range(0, _paragraphs.Elements.Length).Count(index => _paragraphs.HeadingLevel(index) is not null));
+    // Called only on freshly opened session models, before publishing them to readers.
+    internal bool TryCache(long available)
+    {
+        _reviewCacheBytes = available - _treeCacheBytes;
+        return _reviewCacheBytes >= 0;
+    }
+
+    internal IReadOnlyList<WordTrackedChange> ListTrackedChanges()
+    {
+        lock (Snapshot)
+        {
+            if (_trackedChanges is not null)
+                return _trackedChanges.ToArray();
+            var changes = WordEditingPackage.ListTrackedChanges(Snapshot);
+            // Reserve record, array slot and string headers plus each UTF-16 payload.
+            var remaining = _reviewCacheBytes - 32;
+            foreach (var change in changes)
+                remaining -= 256L + 2L * (change.Id.Length + change.Kind.Length + change.Text.Length +
+                    change.Author.Length + (change.Date?.Length ?? 0));
+            if (remaining < 0)
+                return changes;
+            _trackedChanges = changes;
+            return changes.ToArray();
+        }
+    }
+
+    public byte[] ToArray() => Snapshot.Bytes.ToArray();
+
+    public WordDocumentSummary GetSummary()
+    {
+        if (Volatile.Read(ref _summary) is { } cached)
+            return cached;
+        var summary = new WordDocumentSummary(_paragraphs.Elements.Length,
+            Enumerable.Range(0, _paragraphs.Elements.Length).Count(index => _paragraphs.HeadingLevel(index) is not null));
+        return Interlocked.CompareExchange(ref _summary, summary, null) ?? summary;
+    }
 
     public IReadOnlyList<WordParagraph> ReadParagraphs(int startIndex = 0, int maxParagraphs = 1000)
     {
@@ -91,21 +137,23 @@ public sealed class WordDocument
         var batch = edits.ToArray();
         if (batch.Length == 0)
             return;
-        using var latest = new WordPackage(_bytes);
+        using var latest = new WordPackage(Snapshot, _parts);
         var conflicts = Apply(_paragraphs, latest, batch);
         if (conflicts.Count != 0)
             throw new InvalidOperationException(conflicts[0].Message);
         var bytes = latest.Save();
         var paragraphs = new WordParagraphs(latest);
-        _bytes = bytes;
+        Snapshot = new(bytes);
+        _trackedChanges = null;
+        _summary = null;
+        _parts = latest.Parts;
         _paragraphs = paragraphs;
     }
 
-    internal static WordMergeResult Merge(byte[] original, byte[] latest, IReadOnlyList<WordEdit> edits)
+    internal static WordMergeResult Merge(WordDocument original, WordDocument latest, IReadOnlyList<WordEdit> edits)
     {
-        using var current = new WordPackage(latest);
-        using var basis = ReferenceEquals(original, latest) ? null : new WordPackage(original);
-        var conflicts = Apply(new WordParagraphs(basis ?? current), current, edits);
+        using var current = new WordPackage(latest.Snapshot, latest._parts);
+        var conflicts = Apply(original._paragraphs, current, edits);
         return conflicts.Count == 0 ? new(current.Save(), []) : new(null, conflicts);
     }
 

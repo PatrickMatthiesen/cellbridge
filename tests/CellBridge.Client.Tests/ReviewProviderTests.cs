@@ -143,16 +143,25 @@ public sealed class ReviewProviderTests
         var version = "initial";
         WordTrackedChange[] revisions = [NativeChange with { Id = "insert:7" }, NativeChange];
         int posts = 0;
+        int gets = 0;
         using var client = new NativeWordReviewClient(Origin, "/demo", "/editors", new Respond(async (request, ct) =>
         {
             Assert.Equal(new Uri(Origin, reviewPath), request.RequestUri);
             if (request.Method == HttpMethod.Get)
+            {
+                gets++;
                 return Snapshot(version, true, revisions);
+            }
 
             Assert.Equal(HttpMethod.Post, request.Method);
             posts++;
             Assert.Equal("test-csrf", Assert.Single(request.Headers.GetValues("X-CellBridge-CSRF")));
             var body = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);
+            if (posts == 1)
+            {
+                Assert.Equal("initial", body.GetProperty("version").GetString());
+                return new(HttpStatusCode.Conflict);
+            }
             Assert.Equal("peer", body.GetProperty("version").GetString());
             Assert.Equal(NativeChange.Source, body.GetProperty("source").GetInt32());
             Assert.Equal(NativeChange.Id, body.GetProperty("id").GetString());
@@ -171,8 +180,9 @@ public sealed class ReviewProviderTests
 
         var stale = await review.DecideAsync(original.Version!, NativeChange.Source, NativeChange.Id, decision);
         Assert.Equal(WordReviewStatus.Conflict, stale.Status);
-        Assert.Equal("peer", stale.Version);
-        Assert.Equal(0, posts);
+        Assert.Null(stale.Version);
+        Assert.Equal(1, gets);
+        Assert.Equal(1, posts);
 
         var refreshed = await review.ListAsync();
         Assert.Equal(WordReviewStatus.Success, refreshed.Status);
@@ -182,8 +192,10 @@ public sealed class ReviewProviderTests
         var saved = await review.DecideAsync(refreshed.Version!, remaining.Source, remaining.Id, decision);
         Assert.Equal(WordReviewStatus.Success, saved.Status);
         Assert.Equal("saved", saved.Version);
+        Assert.Equal(2, gets);
         Assert.Empty((await review.ListAsync()).Revisions!);
-        Assert.Equal(1, posts);
+        Assert.Equal(3, gets);
+        Assert.Equal(2, posts);
     }
 
     [Theory]

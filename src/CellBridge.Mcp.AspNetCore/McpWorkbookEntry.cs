@@ -37,6 +37,7 @@ internal sealed class McpWorkbookEntry(
     public McpWorkbookTransport Transport { get; } = transport;
     public SemaphoreSlim Gate { get; } = new(1, 1);
     public volatile bool Closing;
+    public long ParticipationTimestamp { get; set; }
     public bool Closed { get; set; }
     public bool Removed { get; set; }
     public DateTimeOffset RetryReleaseAt { get; set; }
@@ -58,24 +59,24 @@ internal sealed class McpWorkbookEntry(
         _ => Presentation!.HasPendingCommit,
     };
 
-    public void Initialize(long maxPackageBytes, int maxReadCells)
+    public void Initialize(CellBridgeMcpOptions options)
     {
         switch (Format)
         {
             case McpDocumentFormat.Excel:
                 Workbook = new ExcelWorkbookSession(Document!, new ExcelWorkbookLimits
                 {
-                    MaxPackageBytes = maxPackageBytes,
-                    MaxSessionBytes = maxPackageBytes * 8,
-                    MaxCellsPerOperation = Math.Max(10_000, maxReadCells),
+                    MaxPackageBytes = options.PackageBytes,
+                    MaxSessionBytes = options.RevisionBytes,
+                    MaxCellsPerOperation = Math.Max(10_000, options.MaxReadCells),
                     TrackSyncChanges = true,
                 });
                 break;
             case McpDocumentFormat.Word:
-                Word = new WordDocumentSession(Document!, maxPackageBytes * 8);
+                Word = new WordDocumentSession(Document!, options.RevisionBytes);
                 break;
             case McpDocumentFormat.PowerPoint:
-                Presentation = new PowerPointPresentationSession(Document!, maxPackageBytes * 8);
+                Presentation = new PowerPointPresentationSession(Document!, options.RevisionBytes);
                 break;
         }
     }

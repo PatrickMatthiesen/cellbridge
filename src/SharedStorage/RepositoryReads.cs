@@ -102,12 +102,20 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
         }, cancellationToken);
     }
     public ValueTask<IReadOnlyList<DocumentHead>> ListAsync(int offset, int limit, CancellationToken cancellationToken = default)
+        => ListAsync(null, offset, limit, cancellationToken);
+
+    public ValueTask<IReadOnlyList<DocumentHead>> ListAfterAsync(DocumentCatalogKey? after, int limit, CancellationToken cancellationToken = default)
+        => ListAsync(after, 0, limit, cancellationToken);
+
+    private ValueTask<IReadOnlyList<DocumentHead>> ListAsync(DocumentCatalogKey? after, int offset, int limit, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
         return ReadAsync<IReadOnlyList<DocumentHead>>(async db =>
-            (await db.Set<RepositoryHeadRow>().AsNoTracking().Where(row => !row.IsDeleted)
-                .OrderBy(row => row.PathKey).Skip(offset).Take(limit).ToArrayAsync(cancellationToken)).Select(Head).ToArray(), cancellationToken);
+        {
+            var page = await database.ReadCatalogAsync(db, after, offset, limit, cancellationToken);
+            return page.Select(Head).ToArray();
+        }, cancellationToken);
     }
     private static Task<RepositoryPartitionRow[]> PartitionRowsAsync(TContext db, DocumentHead head, CancellationToken ct) =>
         db.Set<RepositoryPartitionRow>().AsNoTracking().Where(row => row.ResourceId == head.ResourceId && row.Lifecycle == head.LifecycleGeneration)
@@ -266,35 +274,51 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
             sequence = root.Sequence;
             partition = historical;
         }
-        var visible = from element in db.Set<RepositoryElementRow>().AsNoTracking()
-            join membership in db.Set<RepositoryVisibilityRow>().AsNoTracking()
-            on new { element.ResourceId, element.Lifecycle, element.Partition, element.ElementKey }
-            equals new { membership.ResourceId, membership.Lifecycle, membership.Partition, membership.ElementKey }
-            where element.ResourceId == head.ResourceId && element.Lifecycle == head.LifecycleGeneration && element.Partition == partition.Kind &&
-                membership.StartSequence <= sequence && (membership.EndSequence == null || membership.EndSequence > sequence)
-            select element;
-        var selected = new Dictionary<string, GraphElementState>(StringComparer.Ordinal);
+        IAsyncEnumerable<string>? projection = null;
         if (request.IncludeCatalog)
-            foreach (var json in await visible.OrderBy(row => row.ElementKey).Select(row => row.Json).ToArrayAsync(ct))
-            { var element = Decode<GraphElementState>(json); selected[ElementKey(element.Id)] = element; }
-        else
         {
-            if (!request.ElementIds.IsDefaultOrEmpty)
-            {
-                var keys = request.ElementIds.Select(ElementKey).ToArray();
-                foreach (var json in await visible.Where(row => keys.Contains(row.ElementKey)).Select(row => row.Json).ToArrayAsync(ct))
-                { var element = Decode<GraphElementState>(json); selected[ElementKey(element.Id)] = element; }
-            }
-            foreach (var range in request.SerialRanges)
-                foreach (var json in await visible.Where(row => row.SerialGuid == range.Namespace && row.SerialValue >= (decimal)range.First &&
-                    row.SerialValue <= (decimal)range.Last).Select(row => row.Json).ToArrayAsync(ct))
-                { var element = Decode<GraphElementState>(json); selected[ElementKey(element.Id)] = element; }
+            var elements = RepositoryPartitionElements.InScope(db, scope);
+            projection = RepositoryPartitionElements.VisibleAt(db, elements, sequence)
+                .OrderBy(row => row.ElementKey).Select(row => row.Json).AsAsyncEnumerable();
         }
+        else if (!request.SerialRanges.IsDefaultOrEmpty || !request.ElementIds.IsDefaultOrEmpty)
+            projection = SelectElements(db, scope, sequence, request);
+        var selected = new Dictionary<string, GraphElementState>(StringComparer.Ordinal);
+        if (projection is not null)
+            await foreach (var json in projection.WithCancellation(ct))
+            {
+                var element = Decode<GraphElementState>(json);
+                selected[ElementKey(element.Id)] = element;
+            }
         var bindings = request.IncludeBindings ? await BindingsAsync(db, scope, sequence, ct, knownCurrentSequence) : [];
         var mappings = request.IncludeMappings && partition.StorageIndex is not null
             ? await MappingsAsync(db, scope, sequence, ct, knownCurrentSequence)
             : [];
         return new(head, partition, selected.Values.ToImmutableArray(), bindings) { Mappings = mappings };
+    }
+    private IAsyncEnumerable<string> SelectElements(TContext db, IndexedGraphScope scope, long sequence, PartitionReadRequest request)
+    {
+        var ids = request.ElementIds.IsDefaultOrEmpty ? [] : request.ElementIds;
+        var ranges = request.SerialRanges.IsDefaultOrEmpty ? [] : request.SerialRanges;
+        if (ids.Length == 1 && ranges.IsEmpty)
+        {
+            var key = ElementKey(ids[0]);
+            var elements = RepositoryPartitionElements.InScope(db, scope).Where(row => row.ElementKey == key);
+            return RepositoryPartitionElements.VisibleAt(db, elements, sequence).Select(row => row.Json).AsAsyncEnumerable();
+        }
+        if (ids.IsEmpty && ranges.Length == 1)
+        {
+            var range = ranges[0];
+            var elements = RepositoryPartitionElements.InScope(db, scope).Where(row => row.SerialGuid == range.Namespace &&
+                row.SerialValue >= (decimal)range.First && row.SerialValue <= (decimal)range.Last);
+            return RepositoryPartitionElements.VisibleAt(db, elements, sequence).OrderBy(row => row.SerialValue)
+                .ThenBy(row => row.ElementKey).Select(row => row.Json).AsAsyncEnumerable();
+        }
+        var selectors = ids.Select((id, ordinal) => new RepositoryPartitionElementSelector
+            { ElementKey = ElementKey(id), Ordinal = ordinal - ids.Length }).Concat(
+            ranges.Select((range, ordinal) => new RepositoryPartitionElementSelector
+                { Namespace = range.Namespace, First = range.First, Last = range.Last, Ordinal = ordinal })).ToArray();
+        return database.ReadSelectedPartitionElementsAsync(db, scope, sequence, selectors);
     }
     public ValueTask<PartitionRead?> ReadPartitionAsync(Guid id, PartitionReadRequest request, CancellationToken cancellationToken = default) =>
         ReadAsync(async db => await HeadAsync(db, id, cancellationToken) is { } head && (!head.IsDeleted || request.RevisionNumber is not null)
@@ -345,12 +369,18 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
             row.Partition == scope.TargetPartition && row.Sequence > checkpointSequence && row.Sequence <= sequence).OrderBy(row => row.Sequence).ToArrayAsync(ct);
         if (headers.Length > checkpointPolicy.MaxReplayChanges || headers.Sum(row => row.EncodedBytes) > checkpointPolicy.MaxReplayBytes)
             throw new StorageCorruptionException("Historical binding replay exceeds its checkpoint bound.");
-        var tail = new List<IndexedBindingDelta>();
+        var tail = new List<IndexedBindingDelta>(headers.Length);
+        if (headers.Length == 0) return IndexedDocumentGraph.Replay(checkpoint, tail, sequence, checkpointPolicy);
+        var changes = await db.Set<RepositoryBindingChangeRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId &&
+            row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition &&
+            row.Sequence > checkpointSequence && row.Sequence <= sequence)
+            .Select(row => new { row.Sequence, row.Json }).ToArrayAsync(ct);
+        var bySequence = changes.ToLookup(row => row.Sequence, row => row.Json);
+        if (changes.Length != headers.Sum(header => (long)header.ChangeCount))
+            throw new StorageCorruptionException("Historical binding changes disagree with their headers.");
         foreach (var header in headers)
         {
-            var changes = await db.Set<RepositoryBindingChangeRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId && row.Lifecycle == scope.LifecycleGeneration &&
-                row.Partition == scope.TargetPartition && row.Sequence == header.Sequence).Select(row => row.Json).ToArrayAsync(ct);
-            var ordered = changes.Select(Decode<IndexedBindingChange>).OrderBy(change => change.Key.Cell.LongId.Guid).ThenBy(change => change.Key.Cell.LongId.Value)
+            var ordered = bySequence[header.Sequence].Select(Decode<IndexedBindingChange>).OrderBy(change => change.Key.Cell.LongId.Guid).ThenBy(change => change.Key.Cell.LongId.Value)
                 .ThenBy(change => change.Key.Cell.ShortId.Guid).ThenBy(change => change.Key.Cell.ShortId.Value).ThenBy(change => change.Key.ObjectId.Guid)
                 .ThenBy(change => change.Key.ObjectId.Value).ThenBy(change => change.Key.ObjectPartitionId).ToImmutableArray();
             if (ordered.Length != header.ChangeCount) throw new StorageCorruptionException("A historical binding delta is incomplete.");

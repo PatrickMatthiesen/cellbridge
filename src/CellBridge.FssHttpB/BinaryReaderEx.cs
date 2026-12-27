@@ -39,6 +39,13 @@ public sealed class BinaryReaderEx
 
     public int Length => _end;
     public int Remaining => _end - _position;
+    internal ReadOnlySpan<byte> RemainingSpan => _buffer.Span.Slice(_position, Remaining);
+
+    internal byte PeekByte()
+    {
+        Ensure(1);
+        return _buffer.Span[_position];
+    }
 
     /// <summary>Gets or sets the reader position within the buffer.</summary>
     public int Position

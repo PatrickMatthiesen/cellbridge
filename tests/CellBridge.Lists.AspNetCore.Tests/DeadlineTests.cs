@@ -13,7 +13,11 @@ public sealed partial class HttpTests
     [InlineData(-1)]
     [InlineData(3601)]
     public void Request_deadline_requires_finite_positive_configuration(int seconds)
-        => Assert.Throws<ArgumentOutOfRangeException>(() => new ServiceCollection().AddCellBridgeLists(o => o.RequestTimeout = TimeSpan.FromSeconds(seconds)));
+        => Assert.Throws<ArgumentOutOfRangeException>("RequestTimeout", () => new ServiceCollection().AddCellBridgeLists(o =>
+        {
+            o.ActorResolver = _ => null;
+            o.RequestTimeout = TimeSpan.FromSeconds(seconds);
+        }));
 
     [Fact]
     public async Task Parallel_requests_for_same_actor_and_workspace_are_not_rejected_by_library()
@@ -88,9 +92,11 @@ public sealed partial class HttpTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Deadline_aborts_response_write_before_or_after_headers(bool started)
+    [InlineData(false, "/odata/$metadata")]
+    [InlineData(true, "/odata/$metadata")]
+    [InlineData(true, "/export.csv")]
+    [InlineData(true, "/export.xlsx")]
+    public async Task Deadline_aborts_response_write_before_or_after_headers(bool started, string route)
     {
         using var responseBody = new HeldStream(read: false);
         var headersAtAbort = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -105,9 +111,8 @@ public sealed partial class HttpTests
                     context.RequestAborted.Register(() => headersAtAbort.TrySetResult(context.Response.HasStarted));
                 }
             });
-        using var request = new HttpRequestMessage(HttpMethod.Get, host.Path + "/odata/$metadata");
+        using var request = new HttpRequestMessage(HttpMethod.Get, host.Path + route);
         request.Headers.Add("X-Slow-Response", started ? "started" : "not-started");
-        // JSON/text result serialization exercises the real adapter response execution.
         var response = host.Client.SendAsync(request);
         await responseBody.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await AssertAborted(response);

@@ -36,9 +36,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ExtendedGUID17BitUintValue structure.
         /// </summary>
         /// <param name="s">A stream containing ExtendedGUID17BitUintValue structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             int temp = Read3Bytes();
             int index = 0;
             this.Type = GetBits(temp, index, 7);

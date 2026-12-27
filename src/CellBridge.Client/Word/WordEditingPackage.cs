@@ -82,14 +82,14 @@ internal static partial class WordEditingPackage
 
     private static T WithDocument<T>(byte[] bytes, OfficePackageLimits limits, int maxBlocks, string packageError,
         Func<Document, T> action, int inputBufferCapacity = 0, LayoutMode layout = LayoutMode.None,
-        RawOfficeZip.EditorInput? editorInput = null)
+        RawOfficeZip.EditorInput? editorInput = null, RawOfficeZip.Snapshot? snapshot = null)
     {
-        if (bytes.LongLength > limits.MaxPackageBytes)
+        if ((editorInput?.Length ?? bytes.Length) > limits.MaxPackageBytes)
             throw new InvalidDataException(packageError);
         var budget = new PackageMemoryBudget(limits.MaxSessionBytes);
         budget.Charge(bytes.LongLength + inputBufferCapacity);
         using var zip = PackageOperation(() => editorInput is null
-            ? new RawOfficeZip(bytes, limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries)
+            ? (snapshot ?? new RawOfficeZip.Snapshot(bytes)).Open(limits, budget)
             : new RawOfficeZip(editorInput, limits, budget), packageError);
         var document = PackageOperation(() => new Document(bytes, zip, budget, limits, maxBlocks, packageError, layout), packageError);
         return action(document);
@@ -182,7 +182,7 @@ internal static partial class WordEditingPackage
             _packageError = packageError;
             _types = ReadXml(ContentTypesPath, ContentTypes + "Types");
             _rootRelationships = ReadXml(RootRelationshipsPath, Relationships + "Relationships");
-            using var stream = new MemoryStream(bytes, writable: false);
+            using var stream = new MemoryStream(bytes, 0, zip.PackageBytes, writable: false);
             using var package = WordprocessingDocument.Open(stream, false, new OpenSettings
             {
                 MaxCharactersInPart = limits.MaxPartBytes,

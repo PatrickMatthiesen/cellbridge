@@ -54,9 +54,9 @@ internal sealed partial class EfListEngine
                 ListValidation.ValidateValues(context.ReceiptDefinition, request.Values, _limits);
                 return new CreateRecordResult(request.Id, receipt.Revision, receipt.Number, true);
             }
-            if (context.Receipt is { } expired)
+            if (context.Receipt is not null)
             {
-                await DeleteExpiredReceiptAsync(db, workspaceId, listId, request.Id, expired, ct);
+                await DeleteExpiredReceiptAsync(db, workspaceId, listId, request.Id, ct);
                 return new CreateRecordResult(request.Id, 0, 0);
             }
 
@@ -96,6 +96,7 @@ internal sealed partial class EfListEngine
         CancellationToken ct = default) => ReadAsync(actor, workspaceId, async (db, connection, transaction, member, authorization) =>
     {
         await RequireAccessAsync(db, workspaceId, listId, actor.Subject, ListAccess.Read, ct, authorization);
+        await _locks.ListSharedAsync(db, workspaceId, listId, ct);
         var record = await ReadRecordAsync(db, connection, transaction, workspaceId, listId, recordId, false, ct) ?? throw NotFound();
         var definition = await GetDefinitionAsync(db, connection, transaction, workspaceId, listId, false, ct);
         ListValidation.ValidateValues(definition, record.Values, _limits);
@@ -189,6 +190,7 @@ internal sealed partial class EfListEngine
         {
             await AuthorizeMemberAsync(db, workspaceId, actor.Subject, ct, authorization);
             await RequireAccessAsync(db, workspaceId, listId, actor.Subject, ListAccess.Read, ct, authorization);
+            await _locks.ListSharedAsync(db, workspaceId, listId, ct);
             var source = await GetDefinitionAsync(db, connection, transaction, workspaceId, listId, false, ct);
             var field = source.Fields.SingleOrDefault(x => x.Id == fieldId && x.Type == ListFieldType.Reference)
                 ?? throw Validation("The reference field does not exist.");
@@ -196,6 +198,7 @@ internal sealed partial class EfListEngine
             if (sourceRecord.Values[fieldId.ToString("D")] is not JsonValue referenceValue) throw NotFound();
             var targetRecordId = Guid.Parse(referenceValue.GetValue<string>());
             await RequireAccessAsync(db, workspaceId, field.ReferenceListId!.Value, actor.Subject, ListAccess.Read, ct, authorization);
+            await _locks.ListSharedAsync(db, workspaceId, field.ReferenceListId.Value, ct);
             var targetDefinition = await GetDefinitionAsync(db, connection, transaction, workspaceId, field.ReferenceListId.Value, false, ct);
             var target = await ReadRecordAsync(db, connection, transaction, workspaceId, targetDefinition.Id, targetRecordId, false, ct) ?? throw NotFound();
             JsonNode? label = null;
@@ -251,9 +254,9 @@ internal sealed partial class EfListEngine
             select new ListDefinitionProjection
             {
                 SecurityAuditCount = workspace.SecurityAuditCount,
-                IsMember = authorization != null || db.Memberships.Any(row =>
+                IsMember = ContextAccessPrechecked || authorization != null || db.Memberships.Any(row =>
                     row.WorkspaceId == workspaceId && row.Subject == subject),
-                Access = authorization != null
+                Access = ContextAccessPrechecked || authorization != null
                     ? (int)requiredAccess
                     : db.ListGrants.Where(row => row.WorkspaceId == workspaceId &&
                             row.ListId == listId && row.Subject == subject)
@@ -293,9 +296,9 @@ internal sealed partial class EfListEngine
             select new CreateContextProjection
             {
                 SecurityAuditCount = workspace.SecurityAuditCount,
-                IsMember = authorization != null || db.Memberships.Any(row =>
+                IsMember = ContextAccessPrechecked || authorization != null || db.Memberships.Any(row =>
                     row.WorkspaceId == workspaceId && row.Subject == subject),
-                Access = authorization != null
+                Access = ContextAccessPrechecked || authorization != null
                     ? (int)requiredAccess
                     : db.ListGrants.Where(row => row.WorkspaceId == workspaceId &&
                             row.ListId == listId && row.Subject == subject)
@@ -341,9 +344,9 @@ internal sealed partial class EfListEngine
             select new MutationContextProjection
             {
                 SecurityAuditCount = workspace.SecurityAuditCount,
-                IsMember = authorization != null || db.Memberships.Any(row =>
+                IsMember = ContextAccessPrechecked || authorization != null || db.Memberships.Any(row =>
                     row.WorkspaceId == workspaceId && row.Subject == subject),
-                Access = authorization != null
+                Access = ContextAccessPrechecked || authorization != null
                     ? (int)requiredAccess
                     : db.ListGrants.Where(row => row.WorkspaceId == workspaceId &&
                             row.ListId == listId && row.Subject == subject)
@@ -385,10 +388,10 @@ internal sealed partial class EfListEngine
                 join schema in db.ListSchemas.AsNoTracking()
                     on new { list.WorkspaceId, list.ListId, list.SchemaVersion }
                     equals new { schema.WorkspaceId, schema.ListId, schema.SchemaVersion }
-                join grant in db.ListGrants.AsNoTracking()
+                join grant in GrantsFor(db, subject).AsNoTracking()
                     on new { list.WorkspaceId, list.ListId } equals new { grant.WorkspaceId, grant.ListId }
                 where list.WorkspaceId == workspaceId && targetIds.Contains(list.ListId) &&
-                      grant.Subject == subject && (grant.Access & (int)ListAccess.Read) != 0
+                      (grant.Access & (int)ListAccess.Read) != 0
                 select new { list.ListId, schema.Definition }).ToDictionaryAsync(row => row.ListId,
                 row => row.Definition, ct)
             : await (from list in db.Lists.AsNoTracking()
@@ -424,7 +427,7 @@ internal sealed partial class EfListEngine
         IReadOnlyList<ReferenceAssignment> references, Guid[] auditFields, ListDefinition definition,
         OperationAuthorization? authorization, CancellationToken ct)
     {
-        var receiptBytes = Encoding.UTF8.GetByteCount(digest) + Encoding.UTF8.GetByteCount(actor) + 192L;
+        var receiptBytes = ReceiptBytes(actor, digest);
         var auditBytes = AuditStorageBytes(actor, "record.create", auditFields.Length);
         var (valueBytes, claimed) = await ClaimIdentityAsync(db, workspaceId,
             listId, request.Id, valuesJson, ct);
@@ -445,8 +448,12 @@ internal sealed partial class EfListEngine
             {
                 Workspace = workspaceRow,
                 Counter = counterRow,
+                FirstExpiry = db.CreateReceipts.Where(row => row.WorkspaceId == workspaceId)
+                    .OrderBy(row => row.ExpiresUtc).Select(row => (DateTimeOffset?)row.ExpiresUtc).FirstOrDefault(),
                 Now = ListDbContext.ClockTimestamp()
             }).SingleAsync(ct);
+        var workspace = state.Workspace;
+        RequireAuditCapacity(workspace);
         var counter = state.Counter;
         if (_limits.MaxRecordsPerList is { } maxRecords && counter.IdentityCount >= maxRecords)
             throw Limit("The record identity limit has been reached.");
@@ -454,8 +461,9 @@ internal sealed partial class EfListEngine
         counter.IdentityCount = checked(counter.IdentityCount + 1);
         counter.NextNumber = checked(counter.NextNumber + 1);
 
-        var workspace = state.Workspace;
         var storageDelta = checked(valueBytes + receiptBytes + 128 + auditBytes);
+        if (state.FirstExpiry <= state.Now)
+            await PruneExpiredReceiptsAsync(db, workspace, state.Now, storageDelta, ct);
         workspace.StoredBytes = checked(workspace.StoredBytes + storageDelta);
         workspace.AuditCount = checked(workspace.AuditCount + 1);
         CheckPreparedPublication(workspace);
@@ -534,6 +542,8 @@ internal sealed partial class EfListEngine
         OperationAuthorization? authorization, CancellationToken ct)
     {
         var auditFields = changes.Select(x => x.FieldId).ToArray();
+        // SQL Server has always published patch field IDs in UUID order.
+        if (RequiresPublicationReadback) Array.Sort(auditFields);
         var auditBytes = AuditStorageBytes(actor, "record.update", auditFields.Length);
         var revision = checked(current.Revision + 1);
         var valueBytes = await CanonicalJsonBytesAsync(db, valuesJson, ct);
@@ -547,7 +557,10 @@ internal sealed partial class EfListEngine
                 Now = ListDbContext.ClockTimestamp()
             }).SingleOrDefaultAsync(ct) ?? throw NotFound();
         var workspace = state.Workspace;
+        RequireAuditCapacity(workspace);
         var storageDelta = checked(valueBytes - previousBytes + auditBytes);
+        if (_limits.MaxWorkspaceBytes is { } maximum && workspace.StoredBytes + storageDelta > maximum)
+            await PruneExpiredReceiptsAsync(db, workspace, state.Now, storageDelta, ct);
         var nextBytes = checked(workspace.StoredBytes + storageDelta);
         db.Records.Attach(record);
         workspace.StoredBytes = nextBytes;
@@ -607,9 +620,11 @@ internal sealed partial class EfListEngine
                 Now = ListDbContext.ClockTimestamp()
             }).SingleOrDefaultAsync(ct) ?? throw NotFound();
         var workspace = state.Workspace;
+        RequireAuditCapacity(workspace);
+        if (_limits.MaxWorkspaceBytes is { } maximum && workspace.StoredBytes - previousBytes + auditBytes > maximum)
+            await PruneExpiredReceiptsAsync(db, workspace, state.Now, auditBytes - previousBytes, ct);
         var nextBytes = Math.Max(0, checked(workspace.StoredBytes - previousBytes + auditBytes));
-        if (_limits.MaxWorkspaceBytes is { } maxBytes && nextBytes > maxBytes ||
-            _limits.MaxAuditEvents is { } maxAudits && workspace.AuditCount >= maxAudits)
+        if (_limits.MaxWorkspaceBytes is { } maxBytes && nextBytes > maxBytes)
             throw Limit("The workspace storage or audit limit has been reached.");
         db.Records.Attach(record);
         workspace.StoredBytes = nextBytes;
@@ -624,16 +639,44 @@ internal sealed partial class EfListEngine
         await SaveRequiredAsync(db, ct);
     }
 
-    private async Task DeleteExpiredReceiptAsync(ListDbContext db, Guid workspaceId,
-        Guid listId, Guid recordId, Receipt receipt, CancellationToken ct)
+    private void RequireAuditCapacity(WorkspaceRow workspace)
     {
-        var bytes = Encoding.UTF8.GetByteCount(receipt.Digest) + Encoding.UTF8.GetByteCount(receipt.Actor) + 192L;
+        if (_limits.MaxAuditEvents is { } maximum && workspace.AuditCount >= maximum)
+            throw Limit("The workspace storage or audit limit has been reached.");
+    }
+
+    private static long ReceiptBytes(string actor, string digest) =>
+        Encoding.UTF8.GetByteCount(digest) + Encoding.UTF8.GetByteCount(actor) + 192L;
+
+    // The caller holds the workspace accounting lock. A normal create removes at
+    // most one batch. Only read further batches if needed to fit the byte quota.
+    private async Task PruneExpiredReceiptsAsync(ListDbContext db, WorkspaceRow workspace,
+        DateTimeOffset now, long delta, CancellationToken ct)
+    {
+        const int batchSize = 64;
+        while (true)
+        {
+            var expired = await db.CreateReceipts.Where(row => row.WorkspaceId == workspace.WorkspaceId &&
+                row.ExpiresUtc <= now).OrderBy(row => row.ExpiresUtc).Take(batchSize).ToListAsync(ct);
+            if (expired.Count == 0) return;
+            db.CreateReceipts.RemoveRange(expired);
+            workspace.StoredBytes = Math.Max(0, checked(workspace.StoredBytes -
+                expired.Sum(row => ReceiptBytes(row.Actor, row.RequestDigest))));
+            if (expired.Count < batchSize || _limits.MaxWorkspaceBytes is not { } maximum ||
+                workspace.StoredBytes + delta <= maximum) return;
+            await SaveRequiredAsync(db, ct);
+        }
+    }
+
+    private async Task DeleteExpiredReceiptAsync(ListDbContext db, Guid workspaceId,
+        Guid listId, Guid recordId, CancellationToken ct)
+    {
+        // Another create may have collected this receipt since the initial read.
+        var workspace = await _locks.LockedQuota(db, workspaceId).SingleAsync(ct);
         var row = await db.CreateReceipts.SingleOrDefaultAsync(value => value.WorkspaceId == workspaceId &&
-            value.ListId == listId && value.RecordId == recordId, ct);
+            value.ListId == listId && value.RecordId == recordId && value.ExpiresUtc <= ListDbContext.ClockTimestamp(), ct);
         if (row is null) return;
-        await _locks.QuotaAsync(db, workspaceId, ct);
-        var workspace = await db.Workspaces.SingleAsync(value => value.WorkspaceId == workspaceId, ct);
-        workspace.StoredBytes = Math.Max(0, checked(workspace.StoredBytes - bytes));
+        workspace.StoredBytes = Math.Max(0, checked(workspace.StoredBytes - ReceiptBytes(row.Actor, row.RequestDigest)));
         db.CreateReceipts.Remove(row);
         await SaveRequiredAsync(db, ct);
     }

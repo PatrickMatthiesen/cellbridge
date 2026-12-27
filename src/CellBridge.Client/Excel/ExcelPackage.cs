@@ -30,7 +30,7 @@ internal sealed class ExcelPackage : IDisposable
     private readonly bool _requireStandardWorkbook;
     private readonly XElement _sheetList;
     private readonly XElement _relationships;
-    private readonly byte[]? _editorBytes;
+    private readonly RawOfficeZip.EditorInput? _editorInput;
     private Lazy<SpreadsheetDocument>? _typedDocument;
     private Dictionary<string, (uint SheetId, XElement Table, CellRange Range)>? _tablesByName;
     private Dictionary<XElement, HashSet<string>>? _tableColumnNames;
@@ -50,20 +50,26 @@ internal sealed class ExcelPackage : IDisposable
     internal ExcelPackage(RawOfficeZip.EditorInput input, ExcelWorkbookLimits limits, PackageMemoryBudget budget)
         : this(input.Bytes, limits, budget, requireStandardWorkbook: true, input)
     {
-        _editorBytes = input.Bytes;
+        _editorInput = input;
+    }
+
+    internal ExcelPackage(RawOfficeZip.Snapshot snapshot, ExcelWorkbookLimits limits, PackageMemoryBudget budget,
+        bool requireStandardWorkbook = false)
+        : this(snapshot.Bytes, limits, budget, requireStandardWorkbook, null, snapshot)
+    {
     }
 
     private ExcelPackage(byte[] bytes, ExcelWorkbookLimits limits, PackageMemoryBudget budget,
-        bool requireStandardWorkbook, RawOfficeZip.EditorInput? editorInput)
+        bool requireStandardWorkbook, RawOfficeZip.EditorInput? editorInput, RawOfficeZip.Snapshot? snapshot = null)
     {
         _limits = limits;
         _budget = budget;
         _requireStandardWorkbook = requireStandardWorkbook;
-        if (bytes.LongLength > limits.MaxPackageBytes)
+        if ((editorInput?.Length ?? bytes.Length) > limits.MaxPackageBytes)
             throw new InvalidDataException("The workbook exceeds the package size limit.");
 
         _zip = editorInput is null
-            ? new RawOfficeZip(bytes, limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries)
+            ? (snapshot ?? new RawOfficeZip.Snapshot(bytes)).Open(limits.PackageLimits, budget)
             : new RawOfficeZip(editorInput, limits.PackageLimits, budget);
         try
         {
@@ -320,10 +326,10 @@ internal sealed class ExcelPackage : IDisposable
     {
         if (_typedDocument is null)
         {
-            if (_editorBytes is not { } bytes)
+            if (_editorInput is not { } input)
                 return null;
             _typedDocument = new(() => SpreadsheetDocument.Open(
-                new MemoryStream(bytes, writable: false), false, new OpenSettings
+                new MemoryStream(input.Bytes, 0, input.Length, writable: false), false, new OpenSettings
                 {
                     MaxCharactersInPart = _limits.MaxPartBytes,
                     MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013)
@@ -862,10 +868,10 @@ internal sealed class ExcelPackage : IDisposable
 
     internal MemoryStream CopyForAuthoring()
     {
-        var bytes = _editorBytes ?? throw new InvalidOperationException("Workbook authoring requires editor input.");
-        Charge(bytes.LongLength);
-        var copy = new MemoryStream(bytes.Length);
-        copy.Write(bytes);
+        var input = _editorInput ?? throw new InvalidOperationException("Workbook authoring requires editor input.");
+        Charge(input.Length);
+        var copy = new MemoryStream(input.Length);
+        copy.Write(input.Content);
         copy.Position = 0;
         return copy;
     }

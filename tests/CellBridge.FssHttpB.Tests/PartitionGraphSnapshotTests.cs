@@ -248,6 +248,35 @@ public sealed class PartitionGraphSnapshotTests
             mismatched.DataElementExtendedGuid, implyNullExpected: false));
     }
 
+    [Theory]
+    [InlineData(StreamObjectTypeHeaderStart.StorageIndexCellMapping)]
+    [InlineData(StreamObjectTypeHeaderStart.StorageIndexRevisionMapping)]
+    public void PutChangesMatchesReorderedKeysAndRejectsMismatchesAndDuplicates(StreamObjectTypeHeaderStart type)
+    {
+        Guid guid = Guid.NewGuid();
+        var mappings = Enumerable.Range(1, 256).Select(i =>
+        {
+            var key = new ExGuid((uint)i, guid);
+            var cell = type == StreamObjectTypeHeaderStart.StorageIndexCellMapping
+                ? new CellId(new(uint.MaxValue, guid), key) : null;
+            return new StorageIndexMapping(type, cell is null ? key : null, cell,
+                new((uint)i + 1024, guid), new(guid, (ulong)i));
+        }).ToArray();
+
+        DataElement Index(uint id, IEnumerable<StorageIndexMapping> entries) =>
+            new(DataElementType.StorageIndexDataElementData, new(id, guid), SerialNumber.Null)
+                { Data = StorageIndexPatch.Serialize(entries) };
+
+        var current = Index(1, mappings);
+        var proposed = Index(2, mappings.Select(m => m with { Target = ExGuid.Null }));
+        bool Matches(DataElement expected) => PartitionGraphSnapshot.MatchesPutChanges(
+            current, [proposed, expected], proposed.DataElementExtendedGuid, expected.DataElementExtendedGuid, true);
+
+        Assert.True(Matches(Index(3, mappings.Reverse().Select(m => m with { Serial = SerialNumber.Null }))));
+        Assert.False(Matches(Index(3, [..mappings[..^1], mappings[^1] with { Target = ExGuid.Null }])));
+        Assert.Throws<InvalidDataException>(() => Matches(Index(3, [..mappings, mappings[0]])));
+    }
+
     private static StorageManifestBuilder.StableIdentity CreateIdentity()
     {
         var guid = Guid.Parse("15c7b2a2-822a-4a04-8bb0-46c7de4bc901");

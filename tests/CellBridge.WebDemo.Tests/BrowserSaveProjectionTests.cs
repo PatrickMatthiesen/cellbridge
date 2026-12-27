@@ -66,6 +66,70 @@ public sealed class BrowserSaveProjectionTests
         Assert.True(JsonElement.DeepEquals(saved.GetProperty("imageDigest"), cold.GetProperty("imageDigest")));
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("=1+2")]
+    public async Task WorkbookCellSaveProjectsTheExactCandidateAndScope(string value)
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        var head = Assert.IsType<DocumentHead>(await fixture.Service.CreateAsync("/shared/Grid.xlsx", original, Actor));
+        using var source = new MemoryStream(original);
+        using var scope = new BrowserMergeScope(head.Package, ".xlsx");
+        using var cache = new BrowserFormula.CalculationCache();
+        var (candidate, read) = BrowserWorkbook.PrepareCellSave(source,
+            [new("Sheet1", "A1", value, Formula: value.Length > 0)], scope, cache);
+        using var output = candidate;
+        if (value.Length == 0)
+        {
+            Assert.NotNull(read);
+            Assert.Equal(original, output.ToArray());
+        }
+        var projected = read is null ? BrowserWorkbook.Read(output, scope) : read(scope);
+        using var reopened = new MemoryStream(output.ToArray());
+        using var coldScope = new BrowserMergeScope(head.Package, ".xlsx");
+        var cold = BrowserWorkbook.Read(reopened, coldScope);
+        Assert.Equal(coldScope.Finish(), scope.Finish());
+        Assert.True(JsonElement.DeepEquals(JsonSerializer.SerializeToElement(cold), JsonSerializer.SerializeToElement(projected)));
+    }
+
+    [Theory]
+    [InlineData("word", "docx", "Choose a current Word table that can be edited.")]
+    [InlineData("slides", "pptx", "Keep at least one slide in the presentation.")]
+    [InlineData("workbooks", "xlsx", "Send each cell address once per save.")]
+    public async Task CommonEditErrorsReturnFixedInstructionsWithoutCommitting(string section, string extension, string message)
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        using var owner = await fixture.SignInAsync(Owner);
+        var (id, _) = await BrowserEditorFixture.CreateDocumentAsync(owner, $"Invalid.{extension}", extension);
+        var path = $"/api/{section}/{id:D}";
+        var initial = await owner.GetFromJsonAsync<JsonElement>(path);
+        var version = Version(initial);
+        var cell = new { sheet = "Sheet1", address = "A1", value = "Private value" };
+        object edit = section switch
+        {
+            "word" => new { version, tableEdit = new { kind = "delete", source = 100 } },
+            "slides" => new { version, edit = new { kind = "slideDelete", slide = 0 } },
+            _ => new { version, changes = new[] { cell, cell } }
+        };
+        using var response = await PostAsync(owner, path, initial, edit);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Equal(message, (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
+        Assert.Equal(version, Version(await owner.GetFromJsonAsync<JsonElement>(path)));
+    }
+
+    [Fact]
+    public async Task PackageFailuresDoNotExposeParserDetails()
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        using var owner = await fixture.SignInAsync(Owner);
+        var head = Assert.IsType<DocumentHead>(await fixture.Service.CreateAsync("/shared/Broken.docx", [], Actor));
+        using var response = await owner.GetAsync($"/api/word/{head.ResourceId:D}");
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Equal("The browser cannot process this document or edit. Open it in Word to continue.",
+            (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
+    }
+
     [Fact]
     public async Task SlidesTextSaveValidatesTheResultingDeckBeforeCommit()
     {

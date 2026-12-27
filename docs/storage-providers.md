@@ -22,10 +22,22 @@ actual storage. Live Office editing against SQL Server remains unverified.
 
 Initialize the database with setup credentials and all hosts stopped. Constructors,
 registration, health checks and requests do not create or migrate schemas.
+Use the provider's migrator or call `InitializeAsync` on a
+`PostgreSqlStateStore` or `SqlServerStateStore` constructed with setup credentials.
+Use a separate instance with restricted runtime credentials in the host.
 
 The setup tool accepts `PostgreSql` and `SqlServer` for `Storage:Provider` or
 `Lists:Provider`. It defaults to PostgreSQL when the relevant setting is absent.
 It rejects empty or unknown values before selecting a database.
+Use `CellBridge.Storage.Setup --help` or `CellBridge.Lists.Setup --help`
+to check the accepted options without connecting to a database.
+
+`CellBridge.Lists.Setup` and `CellBridge.Storage.Setup --initialize-lists`
+use `Lists:Provider` and prefer `ConnectionStrings:lists-admin` over
+`ConnectionStrings:lists`. Supply setup credentials and a separate
+`Lists:RuntimeRole`. Set `Lists:RuntimePassword` for provisioning and
+the runtime health check. For a PostgreSQL role already provisioned by
+an operator, the standalone Lists tool also accepts just the role name.
 
 For PostgreSQL:
 
@@ -115,8 +127,10 @@ REVOKE DELETE ON OBJECT::cellbridge_documents.repository_revisions FROM [runtime
 Use a non-retrying EF execution strategy. `EnableRetryOnFailure` is rejected
 because CellBridge owns transactions and resolves uncertain outcomes through
 receipts. Supplied options retain connection settings, timeouts, logging and
-interceptors; providers normalize migration and tracking settings on a copy.
-Each operation owns its context. Do not share one context across concurrent
+interceptors. Providers normalize migration and tracking settings on a copy.
+Each operation owns its context. SQL Server and PostgreSQL pool runtime
+contexts when configured with connection strings. Custom interceptors must
+support reuse and concurrent operations. Do not share one context across concurrent
 operations, and dispose content read streams. Database chunks and their repository
 must use the same database and schema configuration.
 
@@ -127,6 +141,12 @@ must use the same database and schema configuration.
 `StorageProvider.Packages` reads verified derived packages. Every repository must
 provide the typed read, publication, control, lifecycle, delivery and complete
 recovery operations. There is no optional aggregate callback path.
+
+For catalog paging, implement `ListAfterAsync` in the same `PathKey`, then
+`ResourceId` order as `ListAsync`. A null key starts at the first live document.
+Otherwise return up to `limit` live heads strictly after the supplied key, even
+if the document at that key has since moved or been deleted. Use the same
+collation and ID ordering for the comparison and the sort.
 
 Pass consistent `StorageLimits` to the repository, content object's size limit,
 provider and initializer. Pass the actual content reader to the repository when
@@ -186,7 +206,7 @@ removes its persisted data. See [account setup](authentication.md#first-setup).
 
 Outside Aspire, run `tools/CellBridge.Storage.Setup` with the setup connection
 string before starting the host. PostgreSQL initialization accepts supported
-schemas 3 through 10. SQL Server's current document schema is 5. Initializers
+schemas 3 through 11. SQL Server's current document schema is 6. Initializers
 preserve document data, old recovery snapshots, physical objects and consumer
 business tables. Unknown schemas or migration histories fail without resetting
 the database.
@@ -240,6 +260,13 @@ Body staging does not eliminate parsing allocations. Eight requests at the
 objects. Request concurrency is not a process memory limit, and direct service
 calls do not use HTTP admission limits. Set sizes and concurrency for the host's
 available memory.
+
+Document GET and HEAD requests share admission limits. For both current and
+historical packages, HEAD and a matching conditional GET can return metadata
+without reconstructing the file. Clients can send the ETag in `If-None-Match`
+to check for changes. A GET with one satisfiable byte range returns `206`.
+The server still reconstructs and verifies the whole package before sending
+the selected bytes. It ignores multipart ranges and sends the full file.
 
 Document GETs retain their admission permit until the reconstructed package
 stream closes. A slow transfer therefore occupies its slot until completion,
@@ -296,6 +323,11 @@ authorship/modification fields. Changed file publications advance the file versi
 and enqueue delivery when a destination is bound. A whole-file unchanged retry
 can record its receipt without adding an application revision.
 
+The whole-file save path validates the uploaded ZIP and its expanded size on
+a private staging file. It then resolves the file graph and verifies the path,
+length and SHA-256 digest against that input before publication. Protocol saves
+and restores validate the ZIP reconstructed from the graph.
+
 Supported operations commit independently. A later failing operation does not
 undo an earlier accepted save. Unsupported partial upload modes remain explicit
 errors; hints do not enable partial-upload support. Session, permission and lease
@@ -310,10 +342,15 @@ disabled. A storage failure never switches the host to volatile storage.
 ## Filesystem writes and retention
 
 Physical writes accept non-seekable streams, enforce the object limit and publish
-complete immutable objects under their SHA-256 keys. Filesystem writes flush a
-temporary file before rename. Linux synchronizes directories and newly created
-parent entries; Windows uses write-through flushes and `MOVEFILE_WRITE_THROUGH`.
-Reads verify length and SHA-256. Filesystem reads verify before returning a stream;
+complete immutable objects under their SHA-256 keys. The filesystem store hashes
+the input while writing a private temporary file in the content directory. It
+flushes the file to disk before renaming it. With PostgreSQL, the store commits
+the object reservation before publishing the file. Linux synchronizes directories
+and newly created parent entries. Windows uses `MOVEFILE_WRITE_THROUGH` for the
+rename. If the key already exists, the store verifies the existing file before
+reusing it.
+
+Reads verify length and SHA-256. Filesystem reads verify before returning a stream.
 PostgreSQL verifies chunks while streaming. Dispose every returned stream.
 
 Application revisions, immutable protocol records, operation receipts and pending
@@ -416,10 +453,15 @@ process, retain matching content and never replace missing objects by reseeding.
 4. Run explicit initialization. PostgreSQL schema 8 and SQL Server schema 3 remove
    the old global quota tables. PostgreSQL schema 9 and SQL Server schema 4 create
    normalized records and backfill current controls and retained application
-   revisions from validated legacy data. Filesystem upgrades require the matching
-   content reader/root. PostgreSQL schema 10 and SQL Server schema 5 add charged
-   staging reservations to document content ownership. Existing data and consumer
-   tables are preserved.
+   revisions from validated legacy data. The backfill stores pending snapshot
+   JSON in a private temporary file to process one document at a time in
+   lifecycle order. Allow space for those snapshots in the migration process's
+   temporary directory. The file is deleted on close. Filesystem upgrades require
+   the matching content reader/root. PostgreSQL schema 10 and SQL Server schema 5 add charged
+   staging reservations to document content ownership. PostgreSQL schema 11 and
+   SQL Server schema 6 index live catalog paths for paging. Documents with long
+   paths keep their full names and sort by the complete path key and resource ID.
+   These migrations preserve existing data and consumer tables.
 5. Start one host and verify health, identities, permissions, downloads and a
    save/reopen cycle before enabling other writers or delivery workers.
 

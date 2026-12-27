@@ -20,7 +20,11 @@ internal sealed partial class DocumentContent<TContext> : IContentBatchReader wh
         {
             await using var context = CreateContext();
             await context.Database.OpenConnectionAsync(cancellationToken);
-            try { return await DocumentContentBatchReader.ReadAsync(context, keys => database.ObjectsAtKeys(context, keys), unique, cancellationToken); }
+            try
+            {
+                return await DocumentContentBatchReader.ReadAsync(keys => database.ObjectsAtKeys(context, keys),
+                    keys => database.ChunksAtKeys(context, keys), unique, cancellationToken);
+            }
             finally { await context.Database.CloseConnectionAsync(); }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }

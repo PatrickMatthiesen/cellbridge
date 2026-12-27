@@ -35,9 +35,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the StorageIndexCellMappingValues structure.
         /// </summary>
         /// <param name="s">A stream containing StorageIndexCellMappingValues structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.StorageIndexCellMapping = new bit16StreamObjectHeaderStart();
             this.StorageIndexCellMapping.Parse(s);
             this.CellID = new CellID();

@@ -4,6 +4,27 @@ namespace CellBridge.FssHttpB.Tests;
 
 public sealed class BinaryKnowledgeBuilderTests
 {
+    [Theory]
+    [InlineData(32763)]
+    [InlineData(32764)]
+    [InlineData(32765)]
+    public void LargeVersionTokenPreservesFramingAndOwnsItsBytes(int tokenLength)
+    {
+        Guid guid = Guid.NewGuid();
+        byte[] token = new byte[tokenLength];
+        token[^1] = 0x7F;
+        var knowledge = BinaryKnowledgeBuilder.FromRanges([(guid, 0, ulong.MaxValue)],
+            new(uint.MaxValue, guid), ulong.MaxValue, token);
+        Array.Clear(token);
+
+        var reader = new BinaryReaderEx(knowledge);
+        var parsed = ClientKnowledge.Deserialize(reader);
+        Assert.Equal(0, reader.Remaining);
+        Assert.Equal(new SerialRange(guid, 0, ulong.MaxValue), Assert.Single(parsed.Ranges));
+        Assert.True(parsed.HasUnsupportedSpecialization);
+        Assert.Equal(0x7F, knowledge[^4]); // Last byte before SpecializedKnowledge and Knowledge ends.
+    }
+
     [Fact]
     public void FromElements_UsesSerialRangesAndWaterline()
     {

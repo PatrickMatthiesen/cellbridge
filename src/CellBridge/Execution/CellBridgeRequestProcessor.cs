@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Text;
+using System.Xml;
 using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
@@ -93,7 +94,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
 
                 // Every subrequest, including lock release, targets the resolved file.
                 var fileActor = await service.AuthorizeActorAsync(actor, initial!, DocumentAccess.Read, cancellationToken, fresh: true);
-                var currentIdentity = await service.RevalidateReadStateAsync(initial!, cancellationToken);
+                var currentIdentity = await service.RevalidateAfterAuthorizationAsync(initial!, cancellationToken);
                 var canRead = currentIdentity is not null && service.Access(fileActor, currentIdentity).HasFlag(DocumentAccess.Read);
                 if (currentIdentity is not null) doc = currentIdentity;
                 fileResponse.Url = canRead ? DocumentRequestResolver.CanonicalUrl(doc, publicBase) : fileRequest.Url;
@@ -103,6 +104,11 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                 // MS-FSSHTTP 2.2.3.5 reserves Response.ErrorCode for its listed
                 // request-level conditions and unhandled subrequest exceptions.
 
+                // Only an isolated Cell or control operation can supply both the
+                // initial selection and the final identity. A batch can rename the
+                // file or cross a separate publication or authorization boundary.
+                var singleOperation = service.UsesStoredGrants && request.Requests.Count == 1 && fileRequest.SubRequests.Count == 1;
+                DocumentHead? executedHead = null;
                 foreach (var subRequest in fileRequest.SubRequests)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -137,7 +143,8 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                         else if (subRequest.Type == SubRequestType.Cell)
                         {
                             var cell = await HandleCellSubRequest(service, doc.ResourceId, subRequest, subResponse, log,
-                                operationActor, accepted, expectedPackage, cancellationToken);
+                                operationActor, accepted, expectedPackage, cancellationToken, singleOperation ? doc : null);
+                            executedHead = cell?.State;
                             hasAcceptedSave |= cell?.HasAcceptedSave ?? false;
                             if (cell?.IsCancelled == true)
                             {
@@ -153,6 +160,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                             // A status request in this batch must not acknowledge a newer browser save.
                             var result = await service.ExecuteControlAsync(doc.ResourceId, subRequest, operationActor,
                                 cancellationToken, (doc.LifecycleGeneration, doc.LatestRevisionNumber));
+                            executedHead = result.Current.Head;
                             if (result.Response is { } controlResponse) subResponse = controlResponse;
                             else if (result.ErrorCode is { } error)
                             {
@@ -187,8 +195,9 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                     cancellationToken.ThrowIfCancellationRequested();
                 }
 
-                if (await service.Provider.Documents.FindAsync(new DocumentIdentity.Resource(doc.ResourceId), cancellationToken) is { } latest &&
-                    service.Access(fileActor, latest).HasFlag(DocumentAccess.Read))
+                var latest = singleOperation && executedHead is not null ? executedHead
+                    : await service.Provider.Documents.FindAsync(new DocumentIdentity.Resource(doc.ResourceId), cancellationToken);
+                if (latest is not null && (!canRead || latest.Path != doc.Path) && service.Access(fileActor, latest).HasFlag(DocumentAccess.Read))
                     fileResponse.Url = DocumentRequestResolver.CanonicalUrl(latest, publicBase);
             }
 
@@ -265,10 +274,9 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
             return "InvalidRequestDependencyType";
         if (!Enum.IsDefined(request.Type)) return "InvalidSubRequest";
 
-        bool hasData = request.SubRequestDataXml is not null || request.SubRequestDataBinaryMemory is not null ||
+        bool hasData = request.HasSubRequestDataElement || request.SubRequestDataBinaryMemory is not null ||
             request.SubRequestDataAttributes.Count != 0;
-        if (request.Type is SubRequestType.WhoAmI or SubRequestType.ServerTime or SubRequestType.GetDocMetaInfo or
-            SubRequestType.GetVersions or SubRequestType.LockStatus)
+        if (!CellStorageRequestParser.AllowsSubRequestData(request.Type))
             return hasData ? "InvalidArgument" : null;
         if (request.Type != SubRequestType.Cell && !hasData) return "InvalidArgument";
         if (request.Type == SubRequestType.Cell && hasData &&
@@ -291,7 +299,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
         FssHttpSubRequest subRequest,
         FssHttpSubResponse subResponse,
         ILogger log, CellBridgeActor actor, ImmutableArray<AcceptedSave>.Builder accepted,
-        DocumentPackage? expectedPackage, CancellationToken cancellationToken)
+        DocumentPackage? expectedPackage, CancellationToken cancellationToken, DocumentHead? resolved)
     {
 
         if (!TryResolvePartition(subRequest, out var partitionKind))
@@ -304,7 +312,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
             return null;
         }
 
-        bool hasPayload = subRequest.SubRequestDataBinaryMemory is not null || subRequest.SubRequestDataXml is not null ||
+        bool hasPayload = subRequest.SubRequestDataBinaryMemory is not null || subRequest.HasSubRequestDataElement ||
             subRequest.SubRequestDataAttributes.ContainsKey("IncludeHref");
         if (!hasPayload)
         {
@@ -319,32 +327,19 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
             subResponse.HResult = "2147942487";
             return null;
         }
-
-
-        // Try to decode the FSSHTTPB request payload if one was provided.
         FsshttpbCellRequest? fsshttpbRequest = null;
-        if (subRequest.SubRequestDataAttributes.TryGetValue("IncludeHref", out var href) &&
-            href.StartsWith("cid:", StringComparison.OrdinalIgnoreCase))
+        if (subRequest.SubRequestDataBinaryMemory is { } binary)
         {
-            // MTOM part reference; the raw binary would arrive as a MIME part.
-            // For non-MTOM requests the payload is inline base64 in SubRequestData.
-        }
-
-        if (subRequest.SubRequestDataBinaryMemory is not null)
-        {
-            if (subRequest.SubRequestDataBinaryMemory.Value.Length != declaredSize)
+            if (binary.Length != declaredSize)
             {
                 subResponse.ErrorCode = "InvalidArgument";
                 subResponse.HResult = "2147942487";
                 return null;
             }
-            fsshttpbRequest = TryDecodeFsshttpbBinary(subRequest.SubRequestDataBinaryMemory.Value, log);
+            fsshttpbRequest = TryDecodeFsshttpbBinary(binary, log);
         }
 
-        if (fsshttpbRequest is null && subRequest.SubRequestDataXml is not null)
-        {
-            fsshttpbRequest = TryDecodeFsshttpbPayload(subRequest.SubRequestDataXml, declaredSize, log);
-        }
+        fsshttpbRequest ??= TryDecodeInlineFsshttpbPayload(subRequest, declaredSize, log);
 
         if (fsshttpbRequest is null)
         {
@@ -359,8 +354,10 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
             subResponse.SubResponseDataBase64 = invalid.ToByteArray(FsshttpbSerializationProfile.SharePoint13_11);
             return null;
         }
+        // DataElement.Deserialize detached each payload from the caller's SOAP/MTOM
+        // bytes. The decoded graph stays private to this operation, including retries.
         var execution = await service.ExecuteAsync(resourceId, partitionKind, fsshttpbRequest,
-            subRequest.SubRequestDataAttributes, actor, expectedPackage, cancellationToken);
+            subRequest.SubRequestDataAttributes, actor, expectedPackage, cancellationToken, resolved, ownsPackage: true);
         accepted.AddRange(execution.AcceptedSaves);
         if (execution.IsCancelled)
         {
@@ -592,18 +589,14 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
     static bool TryGetEditorMetadataValue(FssHttpSubRequest subRequest, out byte[] value)
     {
         value = Array.Empty<byte>();
-        string? text = null;
-        if (subRequest.SubRequestDataXml is not null)
+        string? text;
+        try
         {
-            try
-            {
-                var element = System.Xml.Linq.XElement.Parse(subRequest.SubRequestDataXml);
-                text = element.Value;
-            }
-            catch (System.Xml.XmlException)
-            {
-                return false;
-            }
+            text = subRequest.ReadSubRequestDataText();
+        }
+        catch (XmlException)
+        {
+            return false;
         }
 
         // Value is represented as base64 text by the SOAP schema. Accepting the
@@ -614,47 +607,41 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
             text = valueAttribute;
         }
 
-        if (text is null)
-        {
+        Span<byte> decoded = stackalloc byte[1024];
+        if (text is null || !Convert.TryFromBase64Chars(text.AsSpan().Trim(), decoded, out int length))
             return false;
-        }
-
-        try
-        {
-            value = Convert.FromBase64String(text.Trim());
-        }
-        catch (FormatException)
-        {
-            return false;
-        }
-
-        return value.Length <= 1024;
+        value = decoded[..length].ToArray();
+        return true;
     }
 
     /// <summary>
-    /// Attempts to decode a base64 FSSHTTPB payload from the SubRequestData XML.
+    /// Attempts to decode the base64 FSSHTTPB payload from SubRequestData text.
     /// Returns null when no payload is present or it cannot be decoded.
     /// </summary>
-    static FsshttpbCellRequest? TryDecodeFsshttpbPayload(string subRequestDataXml, long declaredSize, ILogger log)
+    static FsshttpbCellRequest? TryDecodeInlineFsshttpbPayload(FssHttpSubRequest subRequest, long declaredSize, ILogger log)
     {
+        string? text;
         try
         {
-            var doc = System.Xml.Linq.XDocument.Parse(subRequestDataXml);
-            string? text = doc.Root?.Value;
-            if (string.IsNullOrWhiteSpace(text))
-            {
-                return null;
-            }
-
-            byte[] bytes = Convert.FromBase64String(text.Trim());
-            if (bytes.LongLength != declaredSize) return null;
-            return TryDecodeFsshttpbBinary(bytes, log);
+            text = subRequest.ReadSubRequestDataText();
         }
-        catch (Exception ex) when (ex is FormatException or InvalidDataException or EndOfStreamException or System.Xml.XmlException)
+        catch (XmlException ex)
         {
             log.LogWarning(ex, "Inline FSSHTTPB payload decode failed");
             return null;
         }
+
+        ReadOnlySpan<char> encoded = text.AsSpan().Trim();
+        // A declared size can be arbitrarily large. Bound the allocation by the actual text.
+        if (declaredSize > encoded.Length / 4 * 3)
+            return null;
+        byte[] bytes = new byte[(int)declaredSize];
+        if (!Convert.TryFromBase64Chars(encoded, bytes, out int length))
+        {
+            log.LogWarning("Inline FSSHTTPB payload is invalid or exceeds BinaryDataSize");
+            return null;
+        }
+        return length == bytes.Length ? TryDecodeFsshttpbBinary(bytes, log) : null;
     }
 
     static FsshttpbCellRequest? TryDecodeFsshttpbBinary(ReadOnlyMemory<byte> payload, ILogger log)

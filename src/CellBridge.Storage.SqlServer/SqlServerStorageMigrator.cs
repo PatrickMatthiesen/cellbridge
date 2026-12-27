@@ -28,8 +28,11 @@ public sealed class SqlServerStorageMigrator
         await SqlServerDocumentDatabase.CheckDurabilityAsync(db, cancellationToken);
         await SqlServerDocumentDatabase.LockAsync(db, SqlServerDocumentDatabase.MigrationGate, cancellationToken);
         await SqlServerDocumentDatabase.LockAsync(db, "CellBridge.Documents.Migrations", cancellationToken);
-        var known = db.Database.GetMigrations().ToHashSet(StringComparer.Ordinal);
-        if ((await db.Database.GetAppliedMigrationsAsync(cancellationToken)).Any(id => !known.Contains(id)))
+        // Each document migration advances the schema version by one.
+        var applied = (await db.Database.GetAppliedMigrationsAsync(cancellationToken)).ToArray();
+        if (!applied.SequenceEqual(db.Database.GetMigrations().Take(applied.Length), StringComparer.Ordinal) ||
+            applied.Length > 0 && !(await db.SchemaVersions.AsNoTracking().Select(row => row.Version)
+                .ToArrayAsync(cancellationToken)).SequenceEqual([applied.Length]))
             throw new StorageUnavailableException("Unsupported document migration history; persisted data was not changed.");
         await db.Database.MigrateAsync(cancellationToken);
         await new RelationalDocumentRepository<SqlServerDocumentDbContext>(new SqlServerRepositoryDatabase(options), limits)

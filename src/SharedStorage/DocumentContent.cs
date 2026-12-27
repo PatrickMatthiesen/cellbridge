@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 using CellBridge.Storage.Abstractions;
 using Microsoft.EntityFrameworkCore;
@@ -10,6 +11,7 @@ internal sealed partial class DocumentContent<TContext> : IContentStore where TC
 {
     private const int ChunkSize = 65536;
     private const int ChunksPerBatch = 16;
+    private const int MemorySpoolLimit = 4 * ChunkSize;
     private readonly IDocumentDatabase<TContext> database;
     private readonly long _maxObjectBytes;
     // Bound chunk staging while allowing independent document transactions to
@@ -51,55 +53,105 @@ internal sealed partial class DocumentContent<TContext> : IContentStore where TC
 
     private async ValueTask<ContentHandle> WriteCoreAsync(Stream source, CancellationToken cancellationToken)
     {
-        var temporary = Path.Combine(Path.GetTempPath(), "cellbridge-" + Guid.NewGuid().ToString("N"));
-        await using var spool = ConfidentialFileSystem.CreateFile(temporary, FileAccess.ReadWrite,
-            FileOptions.Asynchronous | FileOptions.DeleteOnClose);
+        long? sourcePosition = source.CanSeek ? source.Position : null;
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        long length = 0;
-        var buffer = new byte[ChunkSize];
-        int read;
-        while ((read = await source.ReadAsync(buffer, cancellationToken)) != 0)
+        var buffer = ArrayPool<byte>.Shared.Rent(ChunkSize);
+        var snapshotLimit = (int)Math.Min(MemorySpoolLimit, _maxObjectBytes);
+        byte[]? snapshot = null;
+        FileStream? spool = null;
+        try
         {
-            length = checked(length + read);
-            StorageLimits.Check("object bytes", length, _maxObjectBytes);
-            hash.AppendData(buffer.AsSpan(0, read));
-            await spool.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-        }
-        var digest = Convert.ToHexStringLower(hash.GetHashAndReset());
-        var handle = new ContentHandle(digest, length, digest);
-        await using var context = CreateContext();
-        await using var databaseTransaction = await context.Database.BeginTransactionAsync(cancellationToken);
-        await database.ConfigureAsync(context, cancellationToken);
-        await database.CheckConfigurationAsync(context, cancellationToken);
-        var inserted = false;
-        if (!await TryVerifyExistingContentAsync(context, handle, cancellationToken))
-        {
-            await database.Locks.ContentAsync(context, digest, cancellationToken);
-            inserted = await database.InsertObjectAsync(context, handle, cancellationToken);
-            if (!inserted) await VerifyExistingContentAsync(context, handle, cancellationToken);
-        }
-        if (inserted)
-        {
-            spool.Position = 0;
-            var ordinal = 0;
-            var pending = new List<ChunkRow>(ChunksPerBatch);
-            while ((read = await spool.ReadAsync(buffer, cancellationToken)) != 0)
+            long length = 0;
+            int read;
+            while ((read = await source.ReadAsync(buffer.AsMemory(0, ChunkSize), cancellationToken)) != 0)
             {
-                pending.Add(new ChunkRow
+                cancellationToken.ThrowIfCancellationRequested();
+                var previousLength = length;
+                length = checked(length + read);
+                StorageLimits.Check("object bytes", length, _maxObjectBytes);
+                hash.AppendData(buffer.AsSpan(0, read));
+                if (sourcePosition is not null) continue;
+
+                if (spool is null)
                 {
-                    ObjectKey = digest,
-                    Ordinal = ordinal++,
-                    Bytes = buffer.AsSpan(0, read).ToArray(),
-                });
-                if (pending.Count == ChunksPerBatch)
-                    await SaveChunkBatchAsync(context, pending, cancellationToken);
+                    snapshot ??= ArrayPool<byte>.Shared.Rent(snapshotLimit);
+                    if (length <= snapshotLimit)
+                    {
+                        buffer.AsSpan(0, read).CopyTo(snapshot.AsSpan((int)previousLength));
+                        continue;
+                    }
+                    var temporary = Path.Combine(Path.GetTempPath(), "cellbridge-" + Guid.NewGuid().ToString("N"));
+                    spool = ConfidentialFileSystem.CreateFile(temporary, options: FileOptions.Asynchronous | FileOptions.DeleteOnClose);
+                    await spool.WriteAsync(snapshot.AsMemory(0, (int)previousLength), cancellationToken);
+                    ArrayPool<byte>.Shared.Return(snapshot, clearArray: true);
+                    snapshot = null;
+                }
+                await spool.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
             }
-            if (pending.Count != 0) await SaveChunkBatchAsync(context, pending, cancellationToken);
-            await context.SaveChangesAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var digest = Convert.ToHexStringLower(hash.GetHashAndReset());
+            var handle = new ContentHandle(digest, length, digest);
+            await using var context = CreateContext();
+            await using var databaseTransaction = await context.Database.BeginTransactionAsync(cancellationToken);
+            await database.ConfigureAsync(context, cancellationToken);
+            await database.CheckConfigurationAsync(context, cancellationToken);
+            var inserted = false;
+            if (!await TryVerifyExistingContentAsync(context, handle, cancellationToken))
+            {
+                await database.Locks.ContentAsync(context, digest, cancellationToken);
+                inserted = await database.InsertObjectAsync(context, handle, cancellationToken);
+                if (!inserted) await VerifyExistingContentAsync(context, handle, cancellationToken);
+            }
+            if (inserted)
+            {
+                using var memory = sourcePosition is null && spool is null
+                    ? new MemoryStream(snapshot ?? [], 0, (int)length, writable: false)
+                    : null;
+                var replay = (Stream?)spool ?? memory ?? source;
+                replay.Position = sourcePosition ?? 0;
+                await StageChunksAsync(context, replay, handle, buffer, sourcePosition is null ? null : hash, cancellationToken);
+                await context.SaveChangesAsync(cancellationToken);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            await databaseTransaction.CommitAsync(CancellationToken.None);
+            return handle;
         }
-        cancellationToken.ThrowIfCancellationRequested();
-        await databaseTransaction.CommitAsync(CancellationToken.None);
-        return handle;
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+            if (snapshot is not null) ArrayPool<byte>.Shared.Return(snapshot, clearArray: true);
+            if (spool is not null) await spool.DisposeAsync();
+        }
+    }
+
+    private async Task StageChunksAsync(TContext context, Stream replay, ContentHandle handle, byte[] buffer,
+        IncrementalHash? verification, CancellationToken cancellationToken)
+    {
+        const string changed = "The source stream changed while writing content.";
+        var ordinal = 0;
+        var pending = new List<ChunkRow>(ChunksPerBatch);
+        for (long remaining = handle.Length; remaining > 0;)
+        {
+            var size = (int)Math.Min(remaining, ChunkSize);
+            var read = await replay.ReadAtLeastAsync(buffer.AsMemory(0, size), size,
+                throwOnEndOfStream: false, cancellationToken);
+            if (read != size) throw new IOException(changed);
+            var bytes = buffer.AsSpan(0, size).ToArray();
+            verification?.AppendData(bytes);
+            pending.Add(new ChunkRow { ObjectKey = handle.Key, Ordinal = ordinal++, Bytes = bytes });
+            remaining -= size;
+            if (pending.Count == ChunksPerBatch)
+                await SaveChunkBatchAsync(context, pending, cancellationToken);
+        }
+
+        // A seekable caller's stream can change between the hashing and staging passes.
+        // Verify the exact staged bytes and EOF before the transaction can commit.
+        if (verification is not null &&
+            (await replay.ReadAsync(buffer.AsMemory(0, 1), cancellationToken) != 0 ||
+             Convert.ToHexStringLower(verification.GetHashAndReset()) != handle.Sha256))
+            throw new IOException(changed);
+        if (pending.Count != 0) await SaveChunkBatchAsync(context, pending, cancellationToken);
     }
 
     private async Task VerifyExistingContentAsync(TContext context, ContentHandle handle, CancellationToken cancellationToken)

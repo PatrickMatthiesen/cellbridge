@@ -59,9 +59,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the Zip64EndOfCentralDirectoryRecord structure.
         /// </summary>
         /// <param name="s">A stream containing Zip64EndOfCentralDirectoryRecord structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Zip64EndOfCentralDirSignature = ReadINT32();
             this.SizeOfZip64EndOfCentralDirectoryRecord = ReadINT64();
             this.VersionMadeBy = ReadINT16();
@@ -72,10 +71,14 @@ namespace CellBridge.OfficeInspectors.Parsers
             this.TotalNumberOfEntriesInTheCentralDirectory = ReadINT64();
             this.SizeOfTheCentralDirectory = ReadINT64();
             this.OffsetOfStartOfCentralDirectoryWithRespectToTheStartingDiskNumber = ReadINT64();
-            long length = this.SizeOfZip64EndOfCentralDirectoryRecord - 12 - 40;
+            // The size excludes the signature and the size field itself.
+            const int fixedLength = 44;
+            if (this.SizeOfZip64EndOfCentralDirectoryRecord < fixedLength)
+                throw new InvalidDataException("ZIP64 end record is shorter than its fixed fields.");
+            long length = this.SizeOfZip64EndOfCentralDirectoryRecord - fixedLength;
             if (length > 0)
             {
-                this.Zip64ExtensibleDataSector = ReadBytes((int)length);
+                this.Zip64ExtensibleDataSector = ReadBytes((ulong)length);
             }
         }
     }

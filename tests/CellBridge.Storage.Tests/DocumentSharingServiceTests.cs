@@ -33,9 +33,8 @@ public sealed class DocumentSharingServiceTests
         Assert.Equal(modifier, readGranted.Security.ModifiedBy);
         var visible = (await service.GetSharingAsync(head.ResourceId, head.LifecycleGeneration, owner))!;
         Assert.Equal(DocumentAccess.Read, visible.Grants[recipient.Subject]);
-        using var admission = new ProtocolRequestAdmission(new CellBridgeOptions());
-        var rtc = new OfficeRealTimeAccess(service,
-            new EphemeralDataProtectionProvider(NullLoggerFactory.Instance), TimeProvider.System, admission);
+        using var rtc = new OfficeRealTimeAccess(service,
+            new EphemeralDataProtectionProvider(NullLoggerFactory.Instance), TimeProvider.System, new CellBridgeOptions());
         var sharedProperties = await rtc.GetPropertiesAsync(head.ResourceId, owner, "https://office.example", default);
         Assert.Equal("Shared", sharedProperties["SharedStatus"]);
 

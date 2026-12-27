@@ -238,17 +238,25 @@ public sealed class DataElementLengthTests
 
         var writer = new BinaryWriterEx();
         response.Serialize(writer, profile);
-        Assert.Equal(writer.ToArray(), response.ToByteArray(profile));
+        byte[] expected = writer.ToArray();
+        byte[] wire = response.ToByteArray(profile);
+        Assert.Equal(expected, wire);
         Assert.Equal(2, data.SerializeCalls);
+        var retainedWriter = Assert.IsType<BinaryWriterEx>(data.Writer);
+        Assert.Equal(expected, retainedWriter.ToArray());
+        retainedWriter.WriteByte(0xFF);
+        Assert.Equal(expected, wire);
     }
 
     private sealed class LengthDependentSubResponseData : ISubResponseData
     {
         public int SerializeCalls { get; private set; }
+        public BinaryWriterEx? Writer { get; private set; }
 
         public void Serialize(BinaryWriterEx writer)
         {
             SerializeCalls++;
+            Writer = writer;
             writer.WriteInt32(writer.Length);
         }
     }

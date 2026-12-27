@@ -33,9 +33,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the CellIDFilter structure.
         /// </summary>
         /// <param name="s">A stream containing CellIDFilter structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.QueryChangesFilterCellID = new bit32StreamObjectHeaderStart();
             this.QueryChangesFilterCellID.Parse(s);
             this.CellID = new CellID();

@@ -43,7 +43,7 @@ public sealed class SlidesPictureEditingTests
         Assert.True(edited.Drawing!.CanEditPicture);
         Assert.Equal(Crop, edited.Drawing.Crop);
         Assert.Equal(alt, edited.Drawing.AltText);
-        Assert.Equal("data:image/jpeg;base64," + Jpeg, Assert.Single(deck.Images!));
+        Assert.Equal(Convert.FromBase64String(Jpeg), Assert.Single(deck.Pictures!).Bytes);
 
         using (var document = OpenValidated(replaced))
         {
@@ -112,7 +112,7 @@ public sealed class SlidesPictureEditingTests
         }
 
         using var sameSize = Edit(source, new("replaceImage", 0, PictureId, Data: SlidesTestDeck.PixelBase64));
-        Assert.Equal(2, Read(sameSize).Images!.Length);
+        Assert.Equal(2, Read(sameSize).Pictures!.Length);
         foreach (var command in new BrowserSlideEdit[] {
             new("replaceImage", 0, PictureId, Data: Jpeg), new("insertImage", 0, Data: SlidesTestDeck.PixelBase64) })
             Assert.Contains("8 MiB", Assert.Throws<InvalidDataException>(() => Edit(source, command)).Message);

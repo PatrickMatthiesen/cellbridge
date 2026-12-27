@@ -8,21 +8,21 @@ namespace CellBridge.Editors.AspNetCore;
 
 internal static partial class BrowserWorkbook
 {
-    private static string? StartCalculation(WorkbookCalculator calculator, string packageKey, List<FormulaCell>? edits,
-        bool reuse, bool previewMatches = true)
+    private static string? StartCalculation(CalculationCache? cache, WorkbookCalculator calculator, string packageKey,
+        List<FormulaCell>? edits, bool reuse, bool previewMatches = true)
     {
-        if (calculator.HasInvalidPreviewFormulas || edits is { Count: > 4_096 })
+        if (cache is null || calculator.HasInvalidPreviewFormulas || edits is { Count: > 4_096 })
             return null;
 
         if (edits is not { Count: > 0 })
         {
-            calculator.TrackCalculations(reuse ? CalculationCache.Find(packageKey) : null);
+            calculator.TrackCalculations(reuse ? cache.Find(packageKey) : null);
             return packageKey;
         }
 
         if (!previewMatches)
         {
-            calculator.TrackCalculations(reuse ? CalculationCache.Find(packageKey)?.Invalidate(edits) : null);
+            calculator.TrackCalculations(reuse ? cache.Find(packageKey)?.Invalidate(edits) : null);
             return null;
         }
 
@@ -41,22 +41,24 @@ internal static partial class BrowserWorkbook
             hash.AppendData(MemoryMarshal.AsBytes(value.RawValue.AsSpan()));
         }
         var key = packageKey + Convert.ToHexString(hash.GetHashAndReset());
-        var seed = reuse ? CalculationCache.Find(key) ?? CalculationCache.Find(packageKey)?.Invalidate(edits) : null;
+        var seed = reuse ? cache.Find(key) ?? cache.Find(packageKey)?.Invalidate(edits) : null;
         calculator.TrackCalculations(seed);
         return key;
     }
 
-    private static MemoryStream SaveCalculation(ExcelPackage workbook, WorkbookCalculator calculator)
+    private static MemoryStream SaveCalculation(CalculationCache? cache, ExcelPackage workbook,
+        WorkbookCalculator calculator, out string? key)
     {
+        key = null;
         var output = workbook.SaveForEditor();
         // Transfer validated cell calculations to the exact output without retaining the package.
-        if (calculator.Snapshot() is { } snapshot)
+        if (cache is not null && calculator.Snapshot() is { } snapshot)
         {
             var position = output.Position;
             output.Position = 0;
-            var key = Convert.ToHexString(SHA256.HashData(output));
+            key = Convert.ToHexString(SHA256.HashData(output));
             output.Position = position;
-            CalculationCache.Store(key, snapshot);
+            cache.Store(key, snapshot);
         }
         return output;
     }

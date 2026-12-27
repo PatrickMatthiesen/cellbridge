@@ -113,7 +113,7 @@ static class Scenarios
                     if (string.IsNullOrWhiteSpace(session.UserLogin) || !logins.Add(session.UserLogin))
                         throw new ArgumentException($"Scenario account {index} must have a distinct server login.");
                     var limits = new ExcelWorkbookLimits { MaxCommitAttempts = Math.Max(4, count * 2) };
-                    Sessions.Add(new(connection, session, new ExcelWorkbookSession(session, limits), session.GetSnapshot().Revision));
+                    Sessions.Add(new(connection, session, new ExcelWorkbookSession(session, limits), session.Revision));
                 }
                 catch
                 {

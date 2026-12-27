@@ -110,6 +110,8 @@ public sealed class PostgreSqlListDbContext(DbContextOptions<PostgreSqlListDbCon
         modelBuilder.Entity<AuditEventRow>().Property(x => x.Security).HasDefaultValue(false);
         modelBuilder.Entity<RecordRow>().HasAlternateKey(x => new { x.WorkspaceId, x.ListId, x.Number })
             .HasName("records_workspace_id_list_id_number_key");
+        modelBuilder.Entity<CreateReceiptRow>().HasIndex(x => new { x.WorkspaceId, x.ExpiresUtc })
+            .HasDatabaseName("create_receipts_by_expiry");
         modelBuilder.Entity<RecordReferenceRow>().HasIndex(x => new { x.WorkspaceId, x.TargetListId, x.TargetRecordId })
             .HasDatabaseName("record_references_by_target");
 

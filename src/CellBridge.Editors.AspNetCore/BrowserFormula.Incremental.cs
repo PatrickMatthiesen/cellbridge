@@ -2,7 +2,6 @@ using System.Collections.Frozen;
 using System.Collections.Immutable;
 using CellBridge.Client.Excel;
 using Microsoft.Extensions.Caching.Memory;
-using Microsoft.Extensions.Primitives;
 
 namespace CellBridge.Editors.AspNetCore;
 
@@ -14,34 +13,44 @@ internal static partial class BrowserFormula
 
     internal sealed class RetryColdCalculation : Exception;
 
-    internal static class CalculationCache
+    internal sealed class CalculationCache : IDisposable
     {
-        private static readonly MemoryCache Cache = new(new MemoryCacheOptions { SizeLimit = 24 * 1024 * 1024 });
-        private static readonly object WriteLock = new();
+        private readonly MemoryCache _cache = new(new MemoryCacheOptions { SizeLimit = 24 * 1024 * 1024 });
+        private readonly object _gate = new();
+        private bool _disposed;
 
-        internal static CalculationSnapshot? Find(string key) =>
-            Cache.TryGetValue(key, out CalculationSnapshot? snapshot) ? snapshot : null;
+        internal CalculationSnapshot? Find(string key)
+        {
+            lock (_gate)
+                return !_disposed && _cache.TryGetValue(key, out CalculationSnapshot? snapshot) ? snapshot : null;
+        }
 
-        internal static void Store(string? key, CalculationSnapshot? snapshot)
+        internal void Store(string? key, CalculationSnapshot? snapshot)
         {
             if (key is null || snapshot is not { Entries.Count: > 0 })
                 return;
 
-            lock (WriteLock)
+            lock (_gate)
             {
-                if (Find(key) is { } existing && existing.Entries.Count >= snapshot.Entries.Count)
+                if (_disposed || (_cache.TryGetValue(key, out CalculationSnapshot? existing) &&
+                    existing!.Entries.Count >= snapshot.Entries.Count))
                     return;
-                var lifetime = TimeSpan.FromMinutes(2);
-                var expiration = new CancellationTokenSource(lifetime);
-                var options = new MemoryCacheEntryOptions
+                _cache.Set(key, snapshot, new MemoryCacheEntryOptions
                 {
-                    AbsoluteExpirationRelativeToNow = lifetime,
+                    AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(2),
                     Size = snapshot.Size
-                };
-                options.AddExpirationToken(new CancellationChangeToken(expiration.Token));
-                options.RegisterPostEvictionCallback(static (_, _, _, state) => ((CancellationTokenSource)state!).Dispose(),
-                    expiration);
-                Cache.Set(key, snapshot, options);
+                });
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _cache.Clear();
+                _cache.Dispose();
             }
         }
     }

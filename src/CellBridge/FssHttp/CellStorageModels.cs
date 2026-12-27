@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Xml.Linq;
 using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
 
@@ -144,6 +145,15 @@ public sealed class FssHttpSubRequest
     /// <summary>The complete SubRequestData element as XML, if supplied.</summary>
     public string? SubRequestDataXml { get; set; }
 
+    internal ParsedSubRequestData? ParsedData { get; set; }
+    internal bool HasSubRequestDataElement => SubRequestDataXml is not null || ParsedData is not null;
+
+    internal string? ReadSubRequestDataText() =>
+        SubRequestDataXml is { } xml ? XElement.Parse(xml).Value : ParsedData?.Text;
+
+    internal IReadOnlyList<string>? ReadPropertyIds() =>
+        SubRequestDataXml is { } xml ? ParsedSubRequestData.ReadPropertyIds(XElement.Parse(xml)) : ParsedData?.PropertyIds;
+
     private ReadOnlyMemory<byte>? _binary;
     private byte[]? _binaryArray;
     internal bool? IsCellUpload { get; set; }
@@ -161,6 +171,44 @@ public sealed class FssHttpSubRequest
 
     /// <summary>SubRequestData attributes (e.g. CoauthID, ExclusiveLockID, BinaryDataSize).</summary>
     public Dictionary<string, string> SubRequestDataAttributes { get; } = new(StringComparer.Ordinal);
+}
+
+// Internal execution requests retain only the inputs used by the operations.
+internal sealed class ParsedSubRequestData(string? text = null, IReadOnlyList<string>? propertyIds = null)
+{
+    private static readonly ParsedSubRequestData Empty = new();
+
+    public string? Text { get; } = text;
+    public IReadOnlyList<string>? PropertyIds { get; } = propertyIds;
+
+    internal static ParsedSubRequestData FromElement(FssHttpSubRequest request, XElement element) =>
+        request.Type switch
+        {
+            SubRequestType.Cell when element.Value is { Length: > 0 } inline => new(text: inline),
+            SubRequestType.EditorsTable when request.SubRequestDataAttributes.GetValueOrDefault("EditorsTableRequestType") ==
+                "UpdateEditorMetadata" => new(text: element.Value),
+            SubRequestType.Properties when request.SubRequestDataAttributes.GetValueOrDefault("Properties") ==
+                "PropertyGet" => ReadPropertyIds(element) is { } ids ? new(propertyIds: ids) : Empty,
+            _ => Empty,
+        };
+
+    internal static IReadOnlyList<string>? ReadPropertyIds(XElement input)
+    {
+        var containers = input.Elements().Where(e => e.Name.LocalName == "PropertyIds");
+        using var matches = containers.GetEnumerator();
+        if (!matches.MoveNext()) return null;
+        var container = matches.Current;
+        if (matches.MoveNext()) return null;
+
+        var ids = new List<string>();
+        foreach (var element in container.Elements())
+        {
+            if (ids.Count == 256 || element.Name.LocalName != "PropertyId" || element.Attribute("id") is not { } id)
+                return null;
+            ids.Add(id.Value);
+        }
+        return ids;
+    }
 }
 
 /// <summary>
@@ -206,6 +254,7 @@ public sealed class CellStorageResponse
     private string SerializeSoapEnvelope(List<ReadOnlyMemory<byte>>? binaryParts)
     {
         var sb = new StringBuilder();
+        var normalize = SoapNamespace is not (CellStorageRequest.Soap11Namespace or CellStorageRequest.Soap12Namespace);
         if (binaryParts is null)
             sb.Append("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
         sb.Append("<soap:Envelope xmlns:soap=\"").Append(XmlEscape(SoapNamespace)).Append("\" ");
@@ -218,7 +267,7 @@ public sealed class CellStorageResponse
         if (Fault is not null)
         {
             sb.Append(Fault.Xml).Append("</soap:Body></soap:Envelope>");
-            return sb.ToString();
+            return binaryParts is null ? sb.ToString() : MtomEnvelopeXml.Normalize(sb.ToString());
         }
         sb.Append("<ResponseVersion xmlns=\"").Append(CellStorageRequest.Namespace)
             .Append("\" Version=\"").Append(Version)
@@ -299,6 +348,7 @@ public sealed class CellStorageResponse
                 sb.Append(">");
                 if (subResponse.SubResponseXml is not null)
                 {
+                    normalize = true;
                     sb.Append(subResponse.SubResponseXml);
                 }
                 else if (subResponse.SubResponseDataXml is not null ||
@@ -309,12 +359,17 @@ public sealed class CellStorageResponse
                     sb.Append("<SubResponseData");
                     foreach (var attr in subResponse.SubResponseDataAttributes)
                     {
+                        if (binaryParts is not null && !normalize)
+                            normalize = !IsSimpleAttributeName(attr.Key);
                         sb.Append(' ').Append(attr.Key).Append("=\"")
                           .Append(XmlEscape(attr.Value)).Append('"');
                     }
 
                     if (subResponse.SubResponseDataXml is not null)
+                    {
+                        normalize = true;
                         sb.Append('>').Append(subResponse.SubResponseDataXml).Append("</SubResponseData>");
+                    }
                     else if (subResponse.SubResponseDataBase64 is { } binary)
                     {
                         sb.Append('>');
@@ -342,8 +397,17 @@ public sealed class CellStorageResponse
         sb.Append("</ResponseCollection>");
         sb.Append("</soap:Body>");
         sb.Append("</soap:Envelope>");
-        return sb.ToString();
+        var xml = sb.ToString();
+        // Generated markup with escaped printable ASCII attributes is already in wire form.
+        // Let the XML reader validate fragments, namespace declarations and unusual characters,
+        // including whitespace that XML normalizes inside attributes.
+        return binaryParts is not null && (normalize || xml.AsSpan().ContainsAnyExceptInRange(' ', '~'))
+            ? MtomEnvelopeXml.Normalize(xml) : xml;
     }
+
+    private static bool IsSimpleAttributeName(string name) =>
+        name.Length != 0 && char.IsAsciiLetter(name[0]) && name != "xmlns" &&
+        name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.');
 
     /// <summary>Creates an MTOM response matching Word's multipart request.</summary>
     public (string ContentType, byte[] Body) ToMtomMessage()
@@ -360,9 +424,7 @@ public sealed class CellStorageResponse
     public MtomResponseMessage PrepareMtomMessage()
     {
         var binaryParts = new List<ReadOnlyMemory<byte>>();
-        // Validate raw XML fragments before any output. Binary payloads have
-        // already become XOP references, so this parses only the small envelope.
-        var xml = MtomEnvelopeXml.Normalize(SerializeSoapEnvelope(binaryParts));
+        var xml = SerializeSoapEnvelope(binaryParts);
         return MtomResponseMessage.Create(xml, SoapNamespace, binaryParts);
     }
 

@@ -33,13 +33,11 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the FragmentKnowledge structure.
         /// </summary>
         /// <param name="s">A stream containing FragmentKnowledge structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.VersionTokenKnowledgeStart = new bit32StreamObjectHeaderStart();
             this.VersionTokenKnowledgeStart.Parse(s);
-            this.TokenData = new byte[this.VersionTokenKnowledgeStart.Length];
-            this.TokenData = ReadBytes(this.VersionTokenKnowledgeStart.Length);
+            this.TokenData = ReadBytes(this.VersionTokenKnowledgeStart.GetDataLength());
         }
     }
 }

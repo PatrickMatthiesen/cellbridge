@@ -56,60 +56,50 @@ public static class BinaryKnowledgeBuilder
         ArgumentNullException.ThrowIfNull(ranges);
         ArgumentNullException.ThrowIfNull(cellStorageId);
 
-        var knowledge = new BinaryWriterEx();
-        new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.Knowledge, 0).Serialize(knowledge);
+        var writer = new BinaryWriterEx();
+        StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.Knowledge, 0);
 
-        var cell = new BinaryWriterEx();
-        ExGuid.WriteGuid(cell, CellKnowledgeGuid);
-        new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.CellKnowledge, 0).Serialize(cell);
+        StartSpecialized(writer, CellKnowledgeGuid);
+        StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.CellKnowledge, 0);
         foreach (var range in ranges)
         {
             if (range.From > range.To) throw new InvalidDataException("Invalid cell knowledge range.");
-            var payload = new BinaryWriterEx();
-            ExGuid.WriteGuid(payload, range.Guid);
-            new Compact64bitInt(range.From).Serialize(payload);
-            new Compact64bitInt(range.To).Serialize(payload);
-            var bytes = payload.ToArray();
-            new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.CellKnowledgeRange, bytes.Length).Serialize(cell);
-            cell.WriteBytes(bytes);
+            int length = 16 + Compact64bitInt.GetSerializedLength(range.From) + Compact64bitInt.GetSerializedLength(range.To);
+            StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.CellKnowledgeRange, length);
+            writer.WriteGuid(range.Guid);
+            Compact64bitInt.Write(writer, range.From);
+            Compact64bitInt.Write(writer, range.To);
         }
-        new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.CellKnowledge).Serialize(cell);
-        WriteSpecialized(knowledge, cell.ToArray());
+        StreamObjectHeaderEnd.WriteEnd8Bit(writer, StreamObjectTypeHeaderEnd.CellKnowledge);
+        StreamObjectHeaderEnd.WriteEnd16Bit(writer, StreamObjectTypeHeaderEnd.SpecializedKnowledge);
 
-        var waterlineData = new BinaryWriterEx();
-        ExGuid.WriteGuid(waterlineData, WaterlineKnowledgeGuid);
-        new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.WaterlineKnowledge, 0).Serialize(waterlineData);
-        var entry = new BinaryWriterEx();
-        cellStorageId.Serialize(entry);
-        new Compact64bitInt(waterline).Serialize(entry);
-        new Compact64bitInt(0).Serialize(entry);
-        var entryBytes = entry.ToArray();
-        new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.WaterlineKnowledgeEntry, entryBytes.Length).Serialize(waterlineData);
-        waterlineData.WriteBytes(entryBytes);
-        new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.WaterlineKnowledge).Serialize(waterlineData);
-        WriteSpecialized(knowledge, waterlineData.ToArray());
+        StartSpecialized(writer, WaterlineKnowledgeGuid);
+        StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.WaterlineKnowledge, 0);
+        int entryLength = cellStorageId.GetSerializedLength() + Compact64bitInt.GetSerializedLength(waterline) + 1;
+        StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.WaterlineKnowledgeEntry, entryLength);
+        cellStorageId.Serialize(writer);
+        Compact64bitInt.Write(writer, waterline);
+        Compact64bitInt.Write(writer, 0); // Reserved
+        StreamObjectHeaderEnd.WriteEnd8Bit(writer, StreamObjectTypeHeaderEnd.WaterlineKnowledge);
+        StreamObjectHeaderEnd.WriteEnd16Bit(writer, StreamObjectTypeHeaderEnd.SpecializedKnowledge);
 
         if (versionToken is { Length: > 0 })
         {
-            var token = new BinaryWriterEx();
-            ExGuid.WriteGuid(token, VersionTokenKnowledgeGuid);
-            var tokenData = new BinaryWriterEx();
-            new BinaryItem(versionToken).Serialize(tokenData);
-            var tokenBytes = tokenData.ToArray();
-            new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.VersionTokenKnowledge, tokenBytes.Length)
-                .Serialize(token);
-            token.WriteBytes(tokenBytes);
-            WriteSpecialized(knowledge, token.ToArray());
+            StartSpecialized(writer, VersionTokenKnowledgeGuid);
+            int length = checked(Compact64bitInt.GetSerializedLength((ulong)versionToken.Length) + versionToken.Length);
+            StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.VersionTokenKnowledge, length);
+            Compact64bitInt.Write(writer, (ulong)versionToken.Length);
+            writer.WriteBytes(versionToken);
+            StreamObjectHeaderEnd.WriteEnd16Bit(writer, StreamObjectTypeHeaderEnd.SpecializedKnowledge);
         }
 
-        new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.Knowledge).Serialize(knowledge);
-        return knowledge.ToArray();
+        StreamObjectHeaderEnd.WriteEnd8Bit(writer, StreamObjectTypeHeaderEnd.Knowledge);
+        return writer.ToArray();
     }
 
-    private static void WriteSpecialized(BinaryWriterEx writer, byte[] payload)
+    private static void StartSpecialized(BinaryWriterEx writer, Guid guid)
     {
-        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.SpecializedKnowledge, 16).Serialize(writer);
-        writer.WriteBytes(payload);
-        new StreamObjectHeaderEnd16Bit(StreamObjectTypeHeaderEnd.SpecializedKnowledge).Serialize(writer);
+        StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.SpecializedKnowledge, 16);
+        writer.WriteGuid(guid);
     }
 }

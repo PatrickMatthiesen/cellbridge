@@ -179,11 +179,14 @@ internal static partial class BrowserWorkbookTables
         BrowserWorkbook.RejectValidationOverlap(validations, range);
     }
 
+    [GeneratedRegex(@"_x[0-9a-f]{4}_", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex EncodedHeaderCharacter();
+
     private static bool RenameHeader(WorkbookPart book, WorksheetPart sheet, TableEntry target, SheetCells cells,
         TableColumn[] columns, int index, string? name)
     {
         if (name is not { Length: > 0 and <= 255 } || name.Any(char.IsControl) ||
-            Regex.IsMatch(name, @"_x[0-9a-f]{4}_", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) ||
+            EncodedHeaderCharacter().IsMatch(name) ||
             columns.Where((_, column) => column != index).Any(column =>
                 string.Equals(name, column.Name?.Value, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("Enter a unique table header of 1 to 255 characters.");
@@ -308,8 +311,11 @@ internal static partial class BrowserWorkbookTables
 
     private static string TableColumnReference(TableColumn column) => TableColumnReference(column.Name!.Value!);
 
+    [GeneratedRegex(@"[\[\]#@']")]
+    private static partial Regex StructuredReferenceEscape();
+
     private static string TableColumnReference(string name) => "[" +
-        Regex.Replace(name, @"[\[\]#@']", "'$0") + "]";
+        StructuredReferenceEscape().Replace(name, "'$0") + "]";
 
     private static void SetColumnFormula(WorksheetPart sheet, TableEntry target, SheetCells cells, TableColumn[] columns,
         int index, int lastDataRow, string? formula)

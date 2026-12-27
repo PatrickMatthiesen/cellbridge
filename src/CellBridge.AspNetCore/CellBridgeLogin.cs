@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace CellBridge.AspNetCore;
@@ -51,6 +52,10 @@ public class CellBridgeLoginOptions
     public PathString OfficeLoginPath { get; set; } = new("/_cellbridge/auth/login");
     /// <summary>Optional host request check, applied to both login methods before processing credentials or tokens.</summary>
     public Func<HttpContext, bool>? IsRequestAllowed { get; set; }
+    /// <summary>Timeout for credential and two-factor POSTs when the host uses request timeout middleware. Defaults to 30 seconds.</summary>
+    public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
+    /// <summary>Optional name of a host-registered rate limiter policy for credential and two-factor POSTs.</summary>
+    public string? RateLimitPolicy { get; set; }
     /// <summary>Browser destination when no safe return URL is supplied. Relative to the app's PathBase.</summary>
     public PathString DefaultReturnPath { get; set; } = new("/");
     public PathString CompletionPath { get; set; } = new("/_cellbridge/auth/complete");
@@ -121,12 +126,17 @@ public static class CellBridgeLogin
             throw new InvalidOperationException("Configure one packaged CellBridge login per host.");
         if (string.IsNullOrWhiteSpace(options.ApplicationName))
             throw new ArgumentException("ApplicationName must not be blank.", nameof(options));
+        if (options.RequestTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options.RequestTimeout), "RequestTimeout must be positive.");
+        if (options.RateLimitPolicy is { } policy)
+            ArgumentException.ThrowIfNullOrWhiteSpace(policy, nameof(options.RateLimitPolicy));
         CellBridgeOfficeFormsAuthentication.ValidatePath(options.DefaultReturnPath, nameof(options.DefaultReturnPath));
         CellBridgeOfficeFormsAuthentication.ValidatePath(options.OfficeLoginPath, nameof(options.OfficeLoginPath));
         ArgumentException.ThrowIfNullOrWhiteSpace(cookieScheme);
         CellBridgeOfficeFormsAuthentication.ValidatePath(options.CompletionPath, nameof(options.CompletionPath));
         services.AddSingleton(new LoginRegistration(options, identity, cookieScheme));
         services.AddAntiforgery();
+        services.AddRequestTimeouts();
         services.AddSingleton<IHostedService, AuthenticatorValidator>();
         return services;
     }
@@ -156,32 +166,33 @@ public static class CellBridgeLogin
         }
         app.MapGet(cookie.LoginPath.Value!, (HttpContext context, IAntiforgery antiforgery) => Page(context, antiforgery, false)).AllowAnonymous();
         if (forms is not null) app.MapGet(registration.Options.OfficeLoginPath.Value!, (HttpContext context, IAntiforgery antiforgery) => Page(context, antiforgery, true)).AllowAnonymous();
-        app.MapPost(cookie.LoginPath.Value!, async (HttpContext context, IAntiforgery antiforgery,
+        var post = app.MapPost(cookie.LoginPath.Value!, async (HttpContext context, IAntiforgery antiforgery,
             IServiceProvider services) =>
         {
+            const string stage = "Credentials";
             context.Response.Headers.CacheControl = "no-store";
             if (registration.Options.IsRequestAllowed?.Invoke(context) == false) return Results.NotFound();
-            var form = await ReadForm(context, antiforgery);
+            var form = await ReadForm(context, antiforgery, stage);
             if (form is null) return Results.BadRequest();
             var username = form["login"].ToString();
             var password = form["password"].ToString();
             var isOffice = form[PresentationField] == "office" ||
                 form[cookie.ReturnUrlParameter] == (context.Request.PathBase + registration.CompletionPath).ToUriComponent();
             var returnUrl = ReturnUrl(context, registration, cookie, isOffice, form[cookie.ReturnUrlParameter]);
-            if (isOffice && forms is null) return Results.BadRequest();
+            if (isOffice && forms is null) return RejectPost(context, stage, "OfficeFormsDisabled");
             var persistSession = false;
             if (!string.IsNullOrEmpty(form[StateField]))
             {
                 var state = CellBridgePrimaryLoginState.Read(context, registration, form[StateField].ToString(),
                     form[services.GetRequiredService<IOptions<AntiforgeryOptions>>().Value.FormFieldName].ToString());
-                if (state is null) return Results.BadRequest();
+                if (state is null) return RejectPost(context, stage, "InvalidPrimaryState");
                 isOffice = state.IsOffice; returnUrl = state.ReturnUrl;
-                if (isOffice && forms is null) return Results.BadRequest();
+                if (isOffice && forms is null) return RejectPost(context, stage, "OfficeFormsDisabled");
                 persistSession = isOffice && registration.Options.PersistOfficeSession;
             }
             else if (registration.Options.RenderPage is null ||
                 (isOffice ? registration.Options.RenderOfficePage : registration.Options.RenderBrowserPage) is not null)
-                return Results.BadRequest();
+                return RejectPost(context, stage, "MissingPrimaryState");
             if (registration.Identity)
                 return await services.GetRequiredService<ICellBridgeIdentityLoginHandler>()
                     .PasswordAsync(context, username, password, returnUrl, isOffice, persistSession);
@@ -193,7 +204,14 @@ public static class CellBridgeLogin
             await context.SignInAsync(registration.CookieScheme, principal, new AuthenticationProperties { IsPersistent = persistSession });
             return Results.LocalRedirect(returnUrl);
         }).AllowAnonymous();
+        ConfigurePost(post, registration.Options);
         if (registration.Identity) app.ServiceProvider.GetRequiredService<IdentityLoginRegistration>().MapEndpoints(app);
+    }
+
+    internal static void ConfigurePost(RouteHandlerBuilder post, CellBridgeLoginOptions options)
+    {
+        post.WithRequestTimeout(options.RequestTimeout);
+        if (options.RateLimitPolicy is { } policy) post.RequireRateLimiting(policy);
     }
 
     internal const string PresentationField = "_cellbridgePresentation";
@@ -229,20 +247,40 @@ public static class CellBridgeLogin
         return path == mount || path.StartsWith(mount + "/", StringComparison.Ordinal) ? value : fallback;
     }
 
-    internal static async Task<IFormCollection?> ReadForm(HttpContext context, IAntiforgery antiforgery)
+    internal static async Task<IFormCollection?> ReadForm(HttpContext context, IAntiforgery antiforgery, string stage)
     {
+        string reason;
         if (!context.Request.HasFormContentType ||
-            context.Request.ContentType?.StartsWith("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase) is not true ||
-            context.Request.ContentLength > 16384) return null;
-        try
+            context.Request.ContentType?.StartsWith("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase) is not true)
+            reason = "UnsupportedFormContentType";
+        else if (context.Request.ContentLength > 16384)
+            reason = "FormTooLarge";
+        else
         {
-            var form = await context.Request.ReadFormAsync(new FormOptions
-                { ValueCountLimit = 16, KeyLengthLimit = 256, ValueLengthLimit = 4096 }, context.RequestAborted);
-            await antiforgery.ValidateRequestAsync(context);
-            return form;
+            try
+            {
+                var form = await context.Request.ReadFormAsync(new FormOptions
+                    { ValueCountLimit = 16, KeyLengthLimit = 256, ValueLengthLimit = 4096 }, context.RequestAborted);
+                await antiforgery.ValidateRequestAsync(context);
+                return form;
+            }
+            catch (AntiforgeryValidationException) { reason = "AntiforgeryValidationFailed"; }
+            catch (InvalidDataException) { reason = "InvalidForm"; }
         }
-        catch (AntiforgeryValidationException) { return null; }
-        catch (InvalidDataException) { return null; }
+        LogRejectedPost(context, stage, reason);
+        return null;
+    }
+
+    internal static IResult RejectPost(HttpContext context, string stage, string reason)
+    {
+        LogRejectedPost(context, stage, reason);
+        return Results.BadRequest();
+    }
+
+    private static void LogRejectedPost(HttpContext context, string stage, string reason)
+    {
+        context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(CellBridgeLogin))
+            .LogInformation("CellBridge login POST rejected at {Stage}: {Reason}.", stage, reason);
     }
 
     internal static string LocalReturnUrl(string? value, string fallback) => !string.IsNullOrWhiteSpace(value) &&

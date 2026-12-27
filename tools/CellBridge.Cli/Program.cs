@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
-using System.Text.Json;
 using CellBridge.Client;
 using CellBridge.Client.Excel;
 
@@ -20,18 +19,14 @@ catch (OperationCanceledException) when (stop.IsCancellationRequested)
 {
     return 130;
 }
-catch (Exception error) when (error is ArgumentException or FormatException or InvalidOperationException or
-    UnauthorizedAccessException or InvalidDataException or IOException or HttpRequestException or JsonException)
+catch (Exception error) when (CliErrors.IsExpected(error))
 {
-    Console.Error.WriteLine(error.Message);
-    return 1;
+    Console.Error.WriteLine(CliErrors.Describe(error));
+    return error is CliUsageException ? 2 : 1;
 }
 
 static async Task<int> RunAsync(string[] args, CancellationToken ct)
 {
-    if (args is ["--backend", "native" or "office", "word", "revisions", ..])
-        return await ReviewCommands.RunAsync(args[1], args[4..], ct);
-
     string? backend = null;
     if (args is ["--backend", "native" or "office", ..])
     {
@@ -46,18 +41,44 @@ static async Task<int> RunAsync(string[] args, CancellationToken ct)
 
     if (args.Length == 0 || args is ["--help" or "-h"])
     {
-        PrintUsage();
+        PrintUsage(args.Length == 0 ? Console.Error : Console.Out);
         return args.Length == 0 ? 2 : 0;
     }
 
     if (args is ["word", "revisions", ..])
-    {
-        Console.Error.WriteLine("Word revisions requires --backend office or --backend native.");
-        return 2;
-    }
+        return await ReviewCommands.RunAsync(backend, args[2..], ct);
 
     if (args is ["excel" or "powerpoint", "execute", ..])
         return await DocumentCommands.RunAsync(backend, args[0], args[2..], ct);
+
+    if (args is ["execute", "--help" or "-h"])
+    {
+        DocumentCommands.PrintUsage("excel");
+        DocumentCommands.PrintUsage("powerpoint");
+        return 0;
+    }
+    if (args is ["excel" or "word" or "powerpoint" or "interactive" or "save" or "simulate" or "diagnostics", "--help" or "-h"]
+        or ["diagnostics", "watch", "--help" or "-h"])
+    {
+        PrintCommandHelp(args[0]);
+        return 0;
+    }
+    if (args[0] is not ("word" or "powerpoint" or "interactive" or "save" or "simulate" or "diagnostics"))
+    {
+        Console.Error.WriteLine(args[0] switch
+        {
+            "excel" => "Use excel execute. See cellbridge excel --help.",
+            "execute" => "Choose excel execute or powerpoint execute. See cellbridge execute --help.",
+            _ when args[0].StartsWith('-') => "Unknown option. See cellbridge --help.",
+            _ => "Unknown command. See cellbridge --help.",
+        });
+        return 2;
+    }
+    if (args[0] == "diagnostics" && args is not [_, "watch", ..])
+    {
+        Console.Error.WriteLine("Use diagnostics watch. See cellbridge diagnostics --help.");
+        return 2;
+    }
 
     if (backend == "native")
     {
@@ -66,11 +87,13 @@ static async Task<int> RunAsync(string[] args, CancellationToken ct)
     }
 
     int documentIndex = args is ["diagnostics", "watch", ..] ? 2 : 1;
+    if (args.Length > documentIndex && args[documentIndex].StartsWith('-'))
+        throw new CliUsageException($"Unexpected option before the document URL. See cellbridge {args[0]} --help.");
     if (args.Length <= documentIndex || !Uri.TryCreate(args[documentIndex], UriKind.Absolute, out var document) ||
         document.Scheme is not ("http" or "https") || document.UserInfo.Length != 0 ||
         document.Query.Length != 0 || document.Fragment.Length != 0)
     {
-        Console.Error.WriteLine("Supply an absolute HTTP(S) document URL without credentials, a query or a fragment.");
+        Console.Error.WriteLine("Supply an absolute HTTPS document URL without credentials, a query or a fragment. HTTP is allowed on loopback only.");
         return 2;
     }
 
@@ -88,6 +111,8 @@ static async Task<int> RunAsync(string[] args, CancellationToken ct)
             await Scenarios.CoauthorAsync(origin, mount, document, count, ParseSheet(scenarioSheet), ct);
             return 0;
         case ["simulate", _, "conflict", _, _] or ["simulate", _, "conflict", _, _, "--local-wins" or "--remote-wins"]:
+            if (args[4].StartsWith('-'))
+                throw new CliUsageException("Supply a cell address before any conflict options.");
             var policy = args.Length == 5 ? ExcelConflictPolicy.FailWithConflict :
                 args[5] == "--local-wins" ? ExcelConflictPolicy.LocalWins : ExcelConflictPolicy.RemoteWins;
             await Scenarios.ConflictAsync(origin, mount, document, ParseSheet(args[3]), args[4], policy, ct);
@@ -104,27 +129,59 @@ static async Task<int> RunAsync(string[] args, CancellationToken ct)
                 await EmulatorCommands.InteractiveAsync(connection.Transport, document, ct);
             return 0;
         case ["save", _, _, _, _] or ["save", _, _, _, _, "--wam"]:
+            if (args[3].StartsWith('-') || args[4].StartsWith("--", StringComparison.Ordinal))
+                throw new CliUsageException("Supply a cell address and JSON value before any save options.");
+            var sheet = ParseSheet(args[2]);
+            var value = EmulatorCommands.ParseValue(args[4]);
             using (var connection = await EmulatorConnection.ConnectAsync(origin, mount, ct, wam: args.Length == 6))
-                return await EmulatorCommands.SaveAsync(connection.Transport, document, ParseSheet(args[2]), args[3],
-                    EmulatorCommands.ParseValue(args[4]), ct);
+                return await EmulatorCommands.SaveAsync(connection.Transport, document, sheet, args[3], value, ct);
         default:
-            PrintUsage();
+            Console.Error.WriteLine($"Invalid arguments or repeated option. See cellbridge {args[0]} --help.");
             return 2;
     }
 }
 
 static uint ParseSheet(string value) =>
     uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out uint sheet) && sheet > 0
-        ? sheet : throw new ArgumentException("Supply a numeric sheet ID. The interactive sheets command lists IDs.");
+        ? sheet : throw new CliUsageException("Supply a numeric sheet ID. The interactive sheets command lists IDs.");
 
-static void PrintUsage() => Console.WriteLine("""
-    cellbridge [--backend office] diagnostics watch <document-url> [--editor] [--wam]
-    cellbridge [--backend office] interactive <document-url> [--wam]
-    cellbridge [--backend office] save <document-url> <sheet-id> <cell> <json-value> [--wam]
-    cellbridge [--backend office] simulate <document-url> coauthor <accounts> <sheet-id>
-    cellbridge [--backend office] simulate <document-url> conflict <sheet-id> <cell> [--local-wins|--remote-wins]
-    cellbridge [--backend office] word <document-url> [--editor] [--account <number> | --wam] [--script <file|->]
-    cellbridge [--backend office] powerpoint <document-url> [--editor] [--account <number> | --wam] [--script <file|->]
+static void PrintCommandHelp(string command)
+{
+    if (command == "excel")
+    {
+        DocumentCommands.PrintUsage(command);
+        return;
+    }
+    Console.WriteLine(CommandUsage(command));
+    if (command is "word" or "powerpoint")
+    {
+        OfficeCommands.PrintHelp(command);
+        if (command == "word") Console.WriteLine(ReviewCommands.Usage);
+        else DocumentCommands.PrintUsage(command);
+    }
+    if (command == "interactive") EmulatorCommands.PrintHelp();
+}
+
+static string CommandUsage(string command) => command switch
+{
+    "diagnostics" => "cellbridge [--backend office] diagnostics watch <document-url> [--editor] [--wam]",
+    "interactive" => "cellbridge [--backend office] interactive <document-url> [--wam]",
+    "save" => "cellbridge [--backend office] save <document-url> <sheet-id> <cell> <json-value> [--wam]",
+    "simulate" => """
+        cellbridge [--backend office] simulate <document-url> coauthor <accounts> <sheet-id>
+        cellbridge [--backend office] simulate <document-url> conflict <sheet-id> <cell> [--local-wins|--remote-wins]
+        """,
+    "word" or "powerpoint" => $"cellbridge [--backend office] {command} <document-url> [--editor] [--account <number> | --wam] [--script <file|->]",
+    _ => throw new ArgumentOutOfRangeException(nameof(command)),
+};
+
+static void PrintUsage(TextWriter output) => output.WriteLine($"""
+    {CommandUsage("diagnostics")}
+    {CommandUsage("interactive")}
+    {CommandUsage("save")}
+    {CommandUsage("simulate")}
+    {CommandUsage("word")}
+    {CommandUsage("powerpoint")}
     cellbridge --backend native|office word revisions list|accept|reject <document-url-or-guid>
         [--version V --source N --id ID] [--server URL] [--wam] [--json]
     cellbridge --backend native|office excel|powerpoint execute <document-guid-or-url>
@@ -133,6 +190,7 @@ static void PrintUsage() => Console.WriteLine("""
     Native Word review requires --server and accepts --prefix <path>.
     Excel and PowerPoint execute read one JSON command from stdin. Run execute --help for examples.
 
+    Use HTTPS for remote servers. HTTP is allowed on loopback only.
     Set CELLBRIDGE_BEARER_TOKEN or CELLBRIDGE_LOGIN and CELLBRIDGE_PASSWORD.
     Set CELLBRIDGE_PASSWORD_STDIN=1 to read one password line instead.
     Scenarios and --account use numbered credentials such as CELLBRIDGE_LOGIN_1 and CELLBRIDGE_PASSWORD_1.
@@ -213,12 +271,19 @@ sealed class EmulatorConnection : IDisposable
         {
             throw new ArgumentException("Choose either a bearer token or WebDemo login credentials.");
         }
+        else if (string.IsNullOrWhiteSpace(login) && (password is not null || readPassword))
+            throw new ArgumentException($"Set CELLBRIDGE_LOGIN{suffix} to use a WebDemo password.");
+        else if (account is null && password is not null && readPassword)
+            throw new ArgumentException("Choose CELLBRIDGE_PASSWORD or CELLBRIDGE_PASSWORD_STDIN.");
 
-        var http = new HttpClient(new OriginHandler(origin, new HttpClientHandler
+        if (!string.IsNullOrEmpty(bearer) && bearer.Any(char.IsControl))
+            throw new ArgumentException("CELLBRIDGE_BEARER_TOKEN must not contain control characters.");
+        var http = new HttpClient(new OriginHandler(origin, new SocketsHttpHandler
         {
             CookieContainer = new CookieContainer(),
             AllowAutoRedirect = false,
-            UseDefaultCredentials = useDefaultCredentials,
+            Credentials = useDefaultCredentials ? CredentialCache.DefaultCredentials : null,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
         }));
         try
         {
@@ -244,7 +309,7 @@ sealed class EmulatorConnection : IDisposable
             {
                 if (password is null && account is null && readPassword)
                     password = await Console.In.ReadLineAsync(ct);
-                if (password is null)
+                if (string.IsNullOrEmpty(password))
                     throw new ArgumentException($"Set CELLBRIDGE_PASSWORD{suffix} to sign in to WebDemo.");
                 await WebDemoLogin.SignInAsync(http, origin, login, password, ct, applicationPathBase: mount);
             }

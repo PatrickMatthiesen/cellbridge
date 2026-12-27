@@ -10,7 +10,11 @@ internal static class CellStorageRequestSerializer
 
     public static string Serialize(CellStorageRequest request, List<ReadOnlyMemory<byte>>? parts,
         string? soapNamespace = null,
-        Func<ReadOnlyMemory<byte>, bool>? attachBinary = null)
+        Func<ReadOnlyMemory<byte>, bool>? attachBinary = null) =>
+        BuildEnvelope(request, parts, soapNamespace, attachBinary).ToString(SaveOptions.DisableFormatting);
+
+    internal static XElement BuildEnvelope(CellStorageRequest request, List<ReadOnlyMemory<byte>>? parts,
+        string? soapNamespace = null, Func<ReadOnlyMemory<byte>, bool>? attachBinary = null)
     {
         soapNamespace ??= request.SoapNamespace;
         if (soapNamespace is not (CellStorageRequest.Soap11Namespace or CellStorageRequest.Soap12Namespace))
@@ -73,7 +77,7 @@ internal static class CellStorageRequestSerializer
                 collection));
         if (parts?.Count > 0)
             envelope.SetAttributeValue(XNamespace.Xmlns + "xop", IncludeName.NamespaceName);
-        return envelope.ToString(SaveOptions.DisableFormatting);
+        return envelope;
     }
 
     private static XElement? SerializeData(FssHttpSubRequest sub, List<ReadOnlyMemory<byte>>? parts,

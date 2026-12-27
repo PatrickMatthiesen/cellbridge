@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Xml.Linq;
 
@@ -32,12 +33,12 @@ internal sealed partial class PowerPointPackage : IDisposable
     private sealed record Shape(uint Id, XElement Element, XElement Properties);
     internal sealed record TextTarget(string SlideIdentity, string? Identity, string? Text, string? Markup);
 
-    internal PowerPointPackage(byte[] bytes) : this(bytes, new PackageMemoryBudget(Limits.MaxSessionBytes))
+    internal PowerPointPackage(RawOfficeZip.Snapshot snapshot) : this(snapshot, new PackageMemoryBudget(Limits.MaxSessionBytes))
     {
     }
 
-    private PowerPointPackage(byte[] bytes, PackageMemoryBudget budget)
-        : this(OpenZip(bytes, budget), budget, Limits.MaxXmlDepth, ownsZip: true)
+    private PowerPointPackage(RawOfficeZip.Snapshot snapshot, PackageMemoryBudget budget)
+        : this(OpenZip(snapshot, budget), budget, Limits.MaxXmlDepth, ownsZip: true)
     {
     }
 
@@ -70,10 +71,10 @@ internal sealed partial class PowerPointPackage : IDisposable
         }
     }
 
-    private static RawOfficeZip OpenZip(byte[] bytes, PackageMemoryBudget budget)
+    private static RawOfficeZip OpenZip(RawOfficeZip.Snapshot snapshot, PackageMemoryBudget budget)
     {
-        CheckSize(bytes);
-        return new RawOfficeZip(bytes, Limits.MaxExpandedBytes, budget);
+        CheckSize(snapshot.Bytes);
+        return snapshot.Open(Limits, budget);
     }
 
     internal string PresentationPart { get; }
@@ -107,7 +108,7 @@ internal sealed partial class PowerPointPackage : IDisposable
         element.Name.LocalName is "modifyVerifier" or "writeProtection" or "presentationProtection");
 
     internal IReadOnlyList<PowerPointSlide> ListSlides() =>
-        Array.AsReadOnly(_slides.Values.Select(ReadSlide).ToArray());
+        _slides.Values.Select(ReadSlide).ToImmutableList();
 
     internal PowerPointSlide ReadSlide(uint id) => ReadSlide(GetSlide(id));
 
@@ -115,8 +116,8 @@ internal sealed partial class PowerPointPackage : IDisposable
     {
         var shapes = ReadShapes(ShapeTree(slide.Part, "sld"))
             .Select(shape => new PowerPointShape(shape.Id, Required(shape.Properties, "name"),
-                ReadText(shape.Element.Element(P + "txBody")))).ToArray();
-        return new PowerPointSlide(slide.Id, Array.AsReadOnly(shapes), NotesTarget(slide.Id).Text)
+                ReadText(shape.Element.Element(P + "txBody")))).ToImmutableList();
+        return new PowerPointSlide(slide.Id, shapes, NotesTarget(slide.Id).Text)
         {
             Position = slide.Position,
         };

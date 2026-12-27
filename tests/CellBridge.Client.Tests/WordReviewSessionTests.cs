@@ -36,6 +36,10 @@ public sealed class WordReviewSessionTests
             item => Assert.Equal(new("insert:7", 2, "insert", "new", "Author", "2026-12-01T10:00:00Z", 5, 3, true), item),
             item => Assert.Equal(new("delete:8", 2, "delete", " draft", "Author", null, 8, 0, true), item));
 
+        var copy = Assert.IsAssignableFrom<IList<WordTrackedChange>>(session.ListTrackedChanges());
+        copy[0] = changes[1];
+        Assert.Equal(changes, session.ListTrackedChanges());
+
         var wrongSource = await session.ReviewAsync(1, changes[0].Id, WordReviewDecision.Accept, baseRevision);
         Assert.Equal(OfficeWriteStatus.Conflict, wrongSource.Status);
         var unknownBase = await session.ReviewAsync(2, changes[0].Id, WordReviewDecision.Accept, "unretained");
@@ -210,7 +214,7 @@ public sealed class WordReviewSessionTests
         Assert.Equal(head.ContentVersion, (await host.ReadControlAsync(head.ResourceId)).Head.ContentVersion);
     }
 
-    private static byte[] CreatePackage(bool protectedDocument = false, bool signed = false)
+    internal static byte[] CreatePackage(bool protectedDocument = false, bool signed = false)
     {
         using var stream = new MemoryStream();
         using (var document = WordprocessingDocument.Create(stream, WordprocessingDocumentType.Document))

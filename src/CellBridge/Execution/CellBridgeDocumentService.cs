@@ -3,6 +3,7 @@ using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
+using Microsoft.Extensions.Logging;
 
 namespace CellBridge.AspNetCore;
 
@@ -24,13 +25,20 @@ public sealed record CellExecution(FsshttpbResponse Response, DocumentHead State
 /// <summary>Executes protocol operations through bounded reads and typed document publications.</summary>
 public sealed partial class CellBridgeDocumentService(StorageProvider provider, ICellBridgeAccessEvaluator? accessEvaluator = null,
     ICellBridgeAuthorizationPolicy? authorizationPolicy = null, ProtocolHashingOptions? hashing = null,
-    IDocumentAuthorizationProvider? documentAuthorizationProvider = null, TimeProvider? authorizationTimeProvider = null)
+    IDocumentAuthorizationProvider? documentAuthorizationProvider = null, TimeProvider? authorizationTimeProvider = null,
+    ILogger<CellBridgeDocumentService>? logger = null)
 {
     private readonly ICellBridgeAccessEvaluator? _access = accessEvaluator;
     private readonly ICellBridgeAuthorizationPolicy _policy = authorizationPolicy ?? new StoredGrantAuthorizationPolicy();
     private readonly IDocumentAuthorizationProvider? _externalAuthorization = ValidateExternalProvider(documentAuthorizationProvider, authorizationPolicy, accessEvaluator);
     private readonly TimeProvider _authorizationTime = authorizationTimeProvider ?? TimeProvider.System;
     public StorageProvider Provider => provider;
+
+    internal bool UsesStoredGrants => _externalAuthorization is null && _access is null && _policy is StoredGrantAuthorizationPolicy;
+
+    private void LogAuthorizationFailure(Guid resourceId, string operation, Exception error) =>
+        logger?.LogWarning("Document authorization failed during {Operation} for resource {ResourceId} ({ErrorType}). Access denied.",
+            operation, resourceId, error.GetType().Name);
 
     public DocumentAccess Access(CellBridgeActor actor, DocumentHead state)
     {
@@ -50,7 +58,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
         var state = await LookupAsync(request, cancellationToken);
         if (state is null) return null;
         actor = await AuthorizeActorAsync(actor, state, DocumentAccess.Read, cancellationToken);
-        state = await RevalidateReadStateAsync(state, cancellationToken);
+        state = await RevalidateAfterAuthorizationAsync(state, cancellationToken);
         if (state is not null) Demand(actor, state, DocumentAccess.Read);
         return state;
     }
@@ -111,17 +119,18 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
     public ValueTask<CellExecution> ExecuteAsync(Guid id, DocumentPartitionKind kind,
         FsshttpbCellRequest request, IReadOnlyDictionary<string, string> attributes,
         CellBridgeActor actor, CancellationToken cancellationToken = default) =>
-        ExecuteAsync(id, kind, request, attributes, actor, null, cancellationToken);
+        ExecuteAsync(id, kind, request, attributes, actor, null, cancellationToken, resolved: null, ownsPackage: false);
 
     internal async ValueTask<CellExecution> ExecuteAsync(Guid id, DocumentPartitionKind kind,
         FsshttpbCellRequest request, IReadOnlyDictionary<string, string> attributes,
-        CellBridgeActor actor, DocumentPackage? expectedPackage, CancellationToken cancellationToken)
+        CellBridgeActor actor, DocumentPackage? expectedPackage, CancellationToken cancellationToken,
+        DocumentHead? resolved, bool ownsPackage)
     {
         ArgumentNullException.ThrowIfNull(actor);
         var response = new FsshttpbResponse();
         var accepted = ImmutableArray.CreateBuilder<AcceptedSave>();
         bool hasAcceptedSave = false;
-        var state = await CurrentAsync(id, cancellationToken);
+        var state = resolved ?? await CurrentAsync(id, cancellationToken);
         var operationActor = actor;
         if (request.TryGetValidationError(out var validationCode, out var validationMessage))
         {
@@ -138,12 +147,14 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
             // Each operation has its own publication boundary. Queries keep
             // their own knowledge/constraints and share a union of immutable payloads.
             var queries = new QueryChangesResponseAssembler(response, provider.Limits.MaxGraphBytes, request.HashOptions, hashing);
-            foreach (var operation in request.SubRequests)
+            for (int i = 0; i < request.SubRequests.Count; i++)
             {
+                var operation = request.SubRequests[i];
                 cancellationToken.ThrowIfCancellationRequested();
-                // Standalone QueryAccess rechecks the head after authorization.
-                // Saves and batches need fresh authority even for the first operation.
-                if (request.SubRequests.Count != 1 || operation.RequestType != RequestTypes.QueryAccess)
+                // Every operation after the first has a new authorization boundary.
+                // Capture save authority after request validation, including a lease
+                // that may have been reacquired since the outer request lookup.
+                if (i != 0 || operation.RequestType == RequestTypes.PutChanges)
                     state = await CurrentAsync(id, cancellationToken);
                 operationActor = await AuthorizeActorAsync(actor, state,
                     operation.RequestType == RequestTypes.QueryAccess ? DocumentAccess.None :
@@ -151,7 +162,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                         ? DocumentAccess.Write : DocumentAccess.Read, cancellationToken, fresh: true);
                 if (!CellPartitionSelector.TryResolveTarget(operation, kind, out var selectedKind))
                 {
-                    state = await CurrentAsync(id, cancellationToken);
+                    if (!UsesStoredGrants) state = await CurrentAsync(id, cancellationToken);
                     var accessForTarget = Access(operationActor, state);
                     var requiredForTarget = operation.RequestType is RequestTypes.PutChanges or RequestTypes.AllocateExtendedGuidRange
                         ? DocumentAccess.Write : DocumentAccess.Read;
@@ -165,7 +176,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                     CellExecution saved;
                     try
                     {
-                        saved = await SaveAsync(state, selectedKind, operation, request.DataElementPackage, attributes,
+                        saved = await SaveAsync(state, selectedKind, operation, request.DataElementPackage, ownsPackage, attributes,
                             operationActor, queries.CanAppend,
                             selectedKind == DocumentPartitionKind.FileContents ? expectedPackage : null, cancellationToken);
                     }
@@ -191,7 +202,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                         { AcceptedSaves = accepted.ToImmutable(), ResponseActor = operationActor };
                     continue;
                 }
-                state = await CurrentAsync(id, cancellationToken);
+                if (!UsesStoredGrants) state = await CurrentAsync(id, cancellationToken);
                 var access = Access(operationActor, state);
                 var requiredAccess = operation.RequestType == RequestTypes.AllocateExtendedGuidRange
                     ? DocumentAccess.Write : DocumentAccess.Read;
@@ -263,9 +274,11 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
         RequestId = requestId, RequestType = requestType, Status = true,
         Error = new ResponseError(ErrorType.Cell, (ulong)error, message),
     };
-    private void Demand(CellBridgeActor actor, DocumentHead head, DocumentAccess required)
+    private DocumentAccess Demand(CellBridgeActor actor, DocumentHead head, DocumentAccess required)
     {
-        if (!Access(actor, head).HasFlag(required)) throw new UnauthorizedAccessException("Document access denied.");
+        var access = Access(actor, head);
+        if (!access.HasFlag(required)) throw new UnauthorizedAccessException("Document access denied.");
+        return access;
     }
     private static FileStream OpenSaveStagingStream()
     {
@@ -274,7 +287,6 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
             Mode = FileMode.CreateNew,
             Access = FileAccess.ReadWrite,
             Share = FileShare.None,
-            BufferSize = 65536,
             Options = FileOptions.Asynchronous | FileOptions.DeleteOnClose,
         };
         if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;

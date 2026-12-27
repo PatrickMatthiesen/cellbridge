@@ -41,12 +41,12 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the PropertySet structure.
         /// </summary>
         /// <param name="s">A stream containing PropertySet structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.CProperties = ReadUshort();
-            this.RgPrids = new PropertyID[this.CProperties];
-            this.RgData = new object[this.CProperties];
+            if (this.CProperties > (s.Length - s.Position) / sizeof(uint))
+                throw new InvalidDataException("Property ID count exceeds the remaining payload.");
+            this.RgPrids = [];
             List<PropertyID> tempPropertyIDList = new List<PropertyID>();
             if (this.CProperties>0)
             {

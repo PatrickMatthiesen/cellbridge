@@ -10,6 +10,7 @@ internal sealed class ClassicSignalRChannel : ICellBridgeRealTimeChannel
 {
     private const string Hub = "RealtimeChannelHub";
     private const int MaximumFrameBytes = 1024 * 1024;
+    private const int MaximumRetainedFrameBytes = 64 * 1024;
     private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(2);
 
     private readonly ClientWebSocket _socket;
@@ -35,7 +36,8 @@ internal sealed class ClassicSignalRChannel : ICellBridgeRealTimeChannel
         _receive = ReceiveAsync();
     }
 
-    internal static async Task<ICellBridgeRealTimeChannel?> TryConnectAsync(HttpClient client, Uri origin,
+    internal static async Task<ICellBridgeRealTimeChannel?> TryConnectAsync(HttpCellBridgeTransport transport,
+        HttpClient client, Uri origin,
         RealTimeConnectionTarget target, CancellationToken cancellationToken)
     {
         var endpoint = target.Endpoint;
@@ -52,7 +54,7 @@ internal sealed class ClassicSignalRChannel : ICellBridgeRealTimeChannel
         var ct = timeout.Token;
         try
         {
-            using var invoker = new HttpMessageInvoker(new SameOriginHandler(client));
+            using var invoker = new HttpMessageInvoker(new SameOriginHandler(transport));
             var negotiate = Route(endpoint, basePath, "negotiate",
                 ("clientProtocol", "1.4"), ("connectionData", """[{"name":"RealtimeChannelHub"}]"""),
                 ("qs", target.DocumentAccessToken), ("ClientId", target.ClientId));
@@ -179,9 +181,9 @@ internal sealed class ClassicSignalRChannel : ICellBridgeRealTimeChannel
                 frame.Write(buffer, 0, part.Count);
                 if (!part.EndOfMessage)
                     continue;
-                using var json = JsonDocument.Parse(frame.GetBuffer().AsMemory(0, (int)frame.Length));
-                frame.SetLength(0);
-                Dispatch(json.RootElement);
+                using (var json = JsonDocument.Parse(frame.GetBuffer().AsMemory(0, (int)frame.Length)))
+                    Dispatch(json.RootElement);
+                ResetFrameBuffer(frame);
             }
         }
         catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
@@ -201,6 +203,13 @@ internal sealed class ClassicSignalRChannel : ICellBridgeRealTimeChannel
                 pending.TrySetException(closed);
             _notifications.Writer.TryComplete(failure is null ? null : closed);
         }
+    }
+
+    internal static void ResetFrameBuffer(MemoryStream frame)
+    {
+        frame.SetLength(0);
+        if (frame.Capacity > MaximumRetainedFrameBytes)
+            frame.Capacity = 0;
     }
 
     private void Dispatch(JsonElement frame)
@@ -287,13 +296,13 @@ internal sealed class ClassicSignalRChannel : ICellBridgeRealTimeChannel
 
     // Use the caller's handler for TLS and proxy settings. Check the final URI before
     // accepting negotiation data or opening a socket that can receive renewed tickets.
-    private sealed class SameOriginHandler(HttpClient client) : HttpMessageHandler
+    private sealed class SameOriginHandler(HttpCellBridgeTransport transport) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
             var origin = request.RequestUri!;
-            var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            var response = await transport.SendAuthorizedAsync(request, cancellationToken)
                 .ConfigureAwait(false);
             var finalUri = response.RequestMessage?.RequestUri ?? request.RequestUri;
             if (finalUri is not null && IsSameOrigin(origin, finalUri))

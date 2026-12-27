@@ -53,6 +53,18 @@ internal static partial class BrowserDocumentEndpoints
         var (subject, authExpiry) = BrowserCoauthor.GetRequestIdentity(context, actor);
         if (authExpiry <= presence.UtcNow) throw new UnauthorizedAccessException();
 
+        // Authenticate the browser and renew its lease, but leave the document read
+        // and access check to the attached socket. An expired tab must join again.
+        if (command.Renew)
+        {
+            if (command.Leave || command.Version is not null || command.Location.ValueKind != JsonValueKind.Undefined ||
+                command.TabId is not { } tabId || tabId == Guid.Empty)
+                return Results.BadRequest();
+
+            return presence.TryRenew(mount, id, actor, command.PresenceScope!, tabId, authExpiry)
+                ? Results.NoContent() : Results.Conflict();
+        }
+
         DocumentHead head;
         DocumentAccess access;
         Func<CellBridgeActor, DocumentAccess>? snapshotAccess;
@@ -60,10 +72,7 @@ internal static partial class BrowserDocumentEndpoints
         {
             (head, snapshotAccess) = await documents.ReadBrowserPresenceAsync(id, actor, ct);
             actor = FencePresenceActor(actor, head);
-            access = snapshotAccess is null
-                ? await RequireAccessAsync(documents, actor, head, DocumentAccess.Read, ct)
-                : snapshotAccess(actor);
-            if (!access.HasFlag(DocumentAccess.Read)) throw new UnauthorizedAccessException();
+            access = await PresenceAccessAsync(documents, actor, head, snapshotAccess, ct);
         }
         catch (Exception exception) when (PresenceAccessDenied(exception))
         {
@@ -89,6 +98,15 @@ internal static partial class BrowserDocumentEndpoints
             collaborators,
             live = registered && presence.IsRegistered(room, new(subject, command.TabId)),
         }, PresenceJson);
+    }
+
+    private static async ValueTask<DocumentAccess> PresenceAccessAsync(CellBridgeDocumentService documents,
+        CellBridgeActor actor, DocumentHead head, Func<CellBridgeActor, DocumentAccess>? snapshotAccess, CancellationToken ct)
+    {
+        if (snapshotAccess is null) return await RequireAccessAsync(documents, actor, head, DocumentAccess.Read, ct);
+        var access = snapshotAccess(actor);
+        if (!access.HasFlag(DocumentAccess.Read)) throw new UnauthorizedAccessException();
+        return access;
     }
 
     private static async Task<BrowserPresenceRegistry.Collaborator[]> ReadCollaboratorsAsync(
@@ -142,5 +160,5 @@ internal static partial class BrowserDocumentEndpoints
     private static bool ValidPresenceVersion(string? version) =>
         version is { Length: > 0 and <= 128 } && !string.IsNullOrWhiteSpace(version);
 
-    private sealed record PresenceRequest(string? PresenceScope, Guid? TabId, bool Leave, string? Version, JsonElement Location);
+    private sealed record PresenceRequest(string? PresenceScope, Guid? TabId, bool Leave, string? Version, JsonElement Location, bool Renew);
 }

@@ -44,9 +44,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the PropertyID structure.
         /// </summary>
         /// <param name="s">A stream containing JCID structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             int index = 0;
             uint temp = ReadUint();
             this.Id= (uint)GetBits(temp, index, 26);

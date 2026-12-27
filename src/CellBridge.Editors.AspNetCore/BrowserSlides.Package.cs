@@ -6,7 +6,7 @@ namespace CellBridge.Editors.AspNetCore;
 
 internal static partial class BrowserSlides
 {
-    private const string ContentTypesPath = "[Content_Types].xml";
+    private const string ContentTypesPath = OfficePackageView.ContentTypesPath;
     private const string RootRelationshipsPath = "_rels/.rels";
     private const string PowerPointContentType = "application/vnd.openxmlformats-officedocument.presentationml.";
     private const string Transitional = "http://schemas.openxmlformats.org/";
@@ -48,10 +48,11 @@ internal static partial class BrowserSlides
         private XElement? _blankSlide;
         private int _nextSlideNumber = 1;
 
-        internal Deck(PresentationPart main, RawOfficeZip zip, PackageMemoryBudget budget)
+        internal Deck(PresentationPart main, RawOfficeZip zip, PackageMemoryBudget budget, XDocument manifest)
         {
             _zip = zip;
             _budget = budget;
+            _documents.Add(ContentTypesPath, manifest);
             _types = Root(ContentTypesPath, ContentTypes + "Types");
             var rootRelationships = Root(RootRelationshipsPath, Relationships + "Relationships");
             _presentationPath = PartPath(main);

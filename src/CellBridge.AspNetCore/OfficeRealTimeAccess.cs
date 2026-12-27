@@ -14,10 +14,16 @@ using Microsoft.Extensions.Options;
 namespace CellBridge.AspNetCore;
 
 internal sealed class OfficeRealTimeAccess(CellBridgeDocumentService documents,
-    IDataProtectionProvider protection, TimeProvider time, ProtocolRequestAdmission requests,
+    IDataProtectionProvider protection, TimeProvider time, CellBridgeOptions options,
     ILogger<OfficeRealTimeAccess>? logger = null)
-    : IOfficeRealTimePropertiesProvider, IOfficeRealTimeAuthorizer
+    : IOfficeRealTimePropertiesProvider, IOfficeRealTimeAuthorizer, IDisposable
 {
+    // One permit covers one coherent control read. Long-running SOAP requests
+    // and downloads must not consume the capacity needed for RTC rechecks.
+    internal ProtocolRequestAdmission Admission { get; } = new(options);
+    internal static string SubjectKey(string subject) => "subject:" + subject;
+    public void Dispose() => Admission.Dispose();
+
     private static readonly string[] Names =
         ["RealtimeTypingEndpointUrl", "DocumentAccessToken", "DocumentAccessTokenTtl", "SharedStatus"];
     private static readonly TimeSpan TokenLifetime = TimeSpan.FromMinutes(20);
@@ -112,7 +118,7 @@ internal sealed class OfficeRealTimeAccess(CellBridgeDocumentService documents,
         bool requireOwnedClient, CancellationToken cancellationToken)
     {
         if (ticket.ExpiresUtc <= time.GetUtcNow()) return false;
-        var admitted = await requests.AcquireAsync(ticket.Actor.Identity.Subject, cancellationToken);
+        var admitted = await Admission.AcquireAsync(SubjectKey(ticket.Actor.Identity.Subject), cancellationToken);
         using var lease = admitted.Lease;
         if (lease is null) throw new OfficeRealTimeBusyException();
         try
@@ -131,7 +137,11 @@ internal sealed class OfficeRealTimeAccess(CellBridgeDocumentService documents,
         var first = checks[0].Ticket;
         if (checks.Any(check => check.Ticket.ResourceId != first.ResourceId ||
             check.Ticket.LifecycleGeneration != first.LifecycleGeneration)) return new bool[checks.Count];
-        var admitted = await requests.AcquireAsync(first.Actor.Identity.Subject, cancellationToken);
+        // Shared work belongs to the room, independent of membership order.
+        string key = checks.All(check => check.Ticket.Actor.Identity.Subject == first.Actor.Identity.Subject)
+            ? SubjectKey(first.Actor.Identity.Subject)
+            : $"room:{first.ResourceId:N}:{first.LifecycleGeneration}";
+        var admitted = await Admission.AcquireAsync(key, cancellationToken);
         using var lease = admitted.Lease;
         if (lease is null) throw new OfficeRealTimeBusyException();
         try

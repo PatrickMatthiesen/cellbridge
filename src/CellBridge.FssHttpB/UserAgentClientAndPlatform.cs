@@ -30,7 +30,7 @@ public sealed record UserAgentClientAndPlatform(string Client, string Platform)
 
     private static string ReadString(BinaryReaderEx reader)
     {
-        ulong count = Compact64bitInt.Deserialize(reader).Value;
+        ulong count = Compact64bitInt.ReadValue(reader);
         if (count > (ulong)reader.Remaining)
             throw new InvalidDataException("User agent string exceeds its object boundary.");
         try { return Utf8.GetString(reader.ReadMemory((int)count).Span); }

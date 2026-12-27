@@ -98,6 +98,49 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
 
         Assert.Equal(recipientCount == 2 ? new[] { 3 } : new[] { 5, 2 }, batches);
         Assert.Equal(recipientCount, clients.Calls.Count);
+        Assert.Equal(1, broker.Observations);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Waiting_for_authorization_or_transport_refreshes_membership_before_the_next_group(bool waitForAuthorization)
+    {
+        var broker = new FakeBackplane();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task PauseOnce() => entered.TrySetResult() ? resume.Task : Task.CompletedTask;
+        var clients = new FakeClients { BeforeSend = waitForAuthorization ? null : PauseOnce };
+        var authorizer = new AllowAllAuthorizer
+        {
+            Batch = async checks =>
+            {
+                if (waitForAuthorization) await PauseOnce();
+                return checks.Select(_ => true).ToArray();
+            }
+        };
+        await using var store = new DistributedOfficeRealTimeSessionStore(authorizer, new FakeHubContext(clients), broker);
+        var sender = await Connect(store, Guid.NewGuid(), "writer");
+        for (int i = 0; i < 4; i++) await Connect(store, sender.Ticket.ResourceId, "reader-" + i);
+        var replaced = await Connect(store, sender.Ticket.ResourceId, "replaced");
+        await broker.MutateAsync(sender.Member, broker.Epoch, "batch", "presence", ClientKey(sender.Ticket.ClientId), "presenceUpdated", "{}", default);
+
+        var dispatch = PollRoom(store, sender.Ticket.ResourceId);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await broker.RemoveAsync(replaced.Member, null, "replacement", default);
+            await broker.ConnectAsync(replaced.Member with
+            {
+                HostId = Guid.NewGuid(), ConnectionId = Guid.NewGuid().ToString("N"), Incarnation = Guid.NewGuid()
+            }, default);
+        }
+        finally { resume.TrySetResult(); }
+        await dispatch;
+        Assert.True(replaced.Context.Aborted);
+        Assert.DoesNotContain(clients.Calls, call => call.ConnectionId == replaced.Context.ConnectionId);
+        Assert.Equal(4, clients.Calls.Count);
+        Assert.Equal(2, broker.Observations);
     }
 
     [Fact]

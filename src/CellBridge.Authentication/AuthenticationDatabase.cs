@@ -74,9 +74,24 @@ internal sealed class DatabaseKeyRepository(
     public IReadOnlyCollection<XElement> GetAllElements()
     {
         using var context = factory.CreateDbContext();
+        var elements = context.Keys.AsNoTracking().OrderBy(key => key.Id).Select(key => key.Xml)
+            .AsEnumerable().Select(xml => XElement.Parse(xml, LoadOptions.PreserveWhitespace)).ToArray();
+        foreach (var element in elements)
+        {
+            if (AuthenticationKeyProtector.NeedsProtection(element))
+                return ReprotectLegacyElements(context);
+            AuthenticationKeyProtector.RejectPlaintextMasterKey(element);
+        }
+        return elements;
+    }
+
+    private XElement[] ReprotectLegacyElements(AuthenticationDatabase context)
+    {
+        // A peer may already have converted these keys since the initial read.
         using var transaction = context.Database.BeginTransaction();
         var rows = context.Keys
             .FromSqlRaw("SELECT * FROM cellbridge_auth_keys ORDER BY \"Id\" FOR UPDATE")
+            .AsTracking()
             .ToArray();
         var elements = new XElement[rows.Length];
         for (int i = 0; i < rows.Length; i++)
@@ -92,6 +107,7 @@ internal sealed class DatabaseKeyRepository(
         transaction.Commit();
         return elements;
     }
+
     public void StoreElement(XElement element, string friendlyName)
     {
         using var context = factory.CreateDbContext();

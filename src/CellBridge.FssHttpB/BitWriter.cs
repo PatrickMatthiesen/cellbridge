@@ -47,22 +47,25 @@ public sealed class BitWriter
             throw new ArgumentOutOfRangeException(nameof(count), "Bit count must be between 0 and 32.");
         }
 
-        for (int i = 0; i < count; i++)
+        // The pending bits occupy at most seven bits. Widen before shifting
+        // so a full 32-bit value also fits when the writer is unaligned.
+        ulong mask = (1UL << count) - 1;
+        ulong buffer = _buffer | ((value & mask) << _bitsAccumulated);
+        int totalBits = _bitsAccumulated + count;
+        int byteCount = totalBits / 8;
+        if (byteCount > 0)
         {
-            if ((value & (1u << i)) != 0)
+            Span<byte> bytes = _writer.GetSpan(byteCount);
+            for (int i = 0; i < byteCount; i++)
             {
-                _buffer |= 1u << _bitsAccumulated;
+                bytes[i] = (byte)buffer;
+                buffer >>= 8;
             }
-
-            _bitsAccumulated++;
-
-            if (_bitsAccumulated == 8)
-            {
-                _writer.WriteByte((byte)_buffer);
-                _buffer = 0;
-                _bitsAccumulated = 0;
-            }
+            _writer.Advance(byteCount);
         }
+
+        _buffer = (uint)buffer;
+        _bitsAccumulated = totalBits % 8;
     }
 
     /// <summary>

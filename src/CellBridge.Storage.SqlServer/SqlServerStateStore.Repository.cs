@@ -16,6 +16,8 @@ public sealed partial class SqlServerStateStore : IDocumentRepository, IIndexedS
         repository.FindAsync(identity, ct);
     ValueTask<IReadOnlyList<DocumentHead>> IDocumentRepository.ListAsync(int offset, int limit, CancellationToken ct) =>
         repository.ListAsync(offset, limit, ct);
+    ValueTask<IReadOnlyList<DocumentHead>> IDocumentRepository.ListAfterAsync(DocumentCatalogKey? after, int limit, CancellationToken ct) =>
+        repository.ListAfterAsync(after, limit, ct);
     ValueTask<DocumentControlRead?> IDocumentRepository.ReadControlAsync(Guid id, CancellationToken ct) =>
         repository.ReadControlAsync(id, ct);
     ValueTask<DocumentRevisionPage?> IDocumentRepository.ReadRevisionsAsync(Guid id, int offset, int limit, ulong? beforeRevision, CancellationToken ct) =>

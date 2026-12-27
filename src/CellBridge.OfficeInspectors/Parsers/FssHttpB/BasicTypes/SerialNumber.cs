@@ -32,10 +32,10 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// <param name="s">A stream containing SerialNumber structure.</param>
         public SerialNumber TryParse(Stream s)
         {
-            base.Parse(s);
+            using var input = BeginParse(s);
             byte temp = ReadByte();
             s.Position -= 1;
-            SerialNumber serialNumber = new SerialNumber();
+            SerialNumber serialNumber;
             if (temp == 0x0)
             {
                 serialNumber = new SerialNumberNullValue();
@@ -45,6 +45,10 @@ namespace CellBridge.OfficeInspectors.Parsers
             {
                 serialNumber = new SerialNumber64BitUintValue();
                 serialNumber.Parse(s);
+            }
+            else
+            {
+                throw new InvalidDataException("Invalid serial number discriminator.");
             }
             return serialNumber;
         }

@@ -1,16 +1,24 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using CellBridge.AspNetCore;
 using CellBridge.Authentication;
+using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.WebDemo.Pages;
 
 public sealed class IndexModel(
     DocumentWorkspace workspace,
     AuthenticationOrigin origin,
+    IDataProtectionProvider protection,
     ILogger<IndexModel> logger) : PageModel
 {
+    private const int PageSize = 24;
+    [BindProperty(SupportsGet = true)] public string? Search { get; set; }
+    [BindProperty(SupportsGet = true)] public string? Cursor { get; set; }
+    public string? NextCursor { get; private set; }
     public IReadOnlyList<DocumentCard> Documents { get; private set; } = [];
     public bool IsUnavailable { get; private set; }
     public string? ErrorMessage { get; private set; }
@@ -34,24 +42,25 @@ public sealed class IndexModel(
             try
             {
                 var result = await workspace.CreateAsync(NewName.Trim(), NewType, actor, cancellationToken);
-                CreateError = result.Error;
+                if (result.Document is { } created)
+                {
+                    // A new name may sort beyond the first page of a large library.
+                    CreatedMessage = "Document created. Open it in Office or edit it in your browser.";
+                    return RedirectToPage(new { document = created.ResourceId });
+                }
+                CreateError = result.Error ?? "The document could not be created.";
             }
-            catch (CellBridge.Storage.Abstractions.StorageUnavailableException exception)
+            catch (StorageUnavailableException exception)
             {
                 logger.LogWarning(exception, "Unable to create a document.");
                 CreateError = "The document store is unavailable. Refresh the library before retrying to check whether the file was created.";
             }
         }
-        if (CreateError is not null)
-        {
-            await OnGetAsync(cancellationToken);
-            return Page();
-        }
-        CreatedMessage = "Document created. Use its Open button to launch Office.";
-        return RedirectToPage();
+        await OnGetAsync(cancellationToken);
+        return Page();
     }
 
-    public async Task OnGetAsync(CancellationToken cancellationToken)
+    public async Task OnGetAsync(CancellationToken cancellationToken, Guid? document = null)
     {
         Response.Headers.CacheControl = "no-store";
         var actor = CellBridgeActor.FromPrincipal(User);
@@ -61,31 +70,54 @@ public sealed class IndexModel(
             ErrorMessage = "Your sign-in does not identify a document user.";
             return;
         }
-        var documents = new List<DocumentListing>();
-        int offset = 0;
-        try
+        Search = Search?.Trim();
+        var protector = protection.CreateProtector("CellBridge.WebDemo.Library.v2", actor.Identity.Subject, Search ?? "")
+            .ToTimeLimitedDataProtector();
+        DocumentCatalogKey? after = null;
+        if (Cursor is not null)
         {
-            while (true)
+            try
             {
-                var page = await workspace.ReadAsync(actor, offset, 1000, cancellationToken);
-                documents.AddRange(page.Documents);
-                if (page.NextOffset is not { } next) break;
-                offset = next;
+                var key = protector.Unprotect(Cursor);
+                after = new(key[32..], Guid.ParseExact(key.AsSpan(0, 32), "N"));
+            }
+            catch (CryptographicException)
+            {
+                Response.StatusCode = StatusCodes.Status400BadRequest;
+                IsUnavailable = true;
+                ErrorMessage = "This page link is invalid or expired. Start again from the first page.";
+                return;
             }
         }
-        catch (CellBridge.Storage.Abstractions.StorageUnavailableException exception)
+        try
+        {
+            var publicBaseUri = new Uri(origin.Value + "/");
+            if (Request.Query.ContainsKey(nameof(document)))
+            {
+                var file = document is { } id ? await workspace.FindAsync(id, actor, cancellationToken) : null;
+                if (file is null)
+                {
+                    Response.StatusCode = StatusCodes.Status404NotFound;
+                    IsUnavailable = true;
+                    ErrorMessage = "This file is unavailable or you do not have permission to view it.";
+                    return;
+                }
+                Search = file.Name;
+                Documents = [ToCard(file, publicBaseUri)];
+                return;
+            }
+            var page = await workspace.ReadWindowAsync(actor, after, PageSize, Search, cancellationToken);
+            Documents = page.Documents.Select(document => ToCard(document, publicBaseUri)).ToArray();
+            // Fixed-width ID followed by the raw path avoids escaping Unicode into a long query string.
+            if (page.NextKey is { } next)
+                NextCursor = protector.Protect($"{next.ResourceId:N}{next.PathKey}", TimeSpan.FromHours(1));
+        }
+        catch (StorageUnavailableException exception)
         {
             logger.LogWarning(exception, "The document library is unavailable.");
             IsUnavailable = true;
             ErrorMessage = "The document library is unavailable. Try again.";
-            return;
         }
-        var publicBaseUri = new Uri(origin.Value + "/");
-
-        Documents = documents
-            .Select(document => ToCard(document, publicBaseUri))
-            .OrderBy(document => document.Name, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
     }
 
     private static DocumentCard ToCard(DocumentListing document, Uri publicBaseUri)

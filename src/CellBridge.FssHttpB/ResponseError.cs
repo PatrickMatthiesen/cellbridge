@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace CellBridge.FssHttpB;
 
 /// <summary>
@@ -34,9 +36,6 @@ public sealed class ResponseError
     /// <summary>Serializes the response error to the writer.</summary>
     public void Serialize(BinaryWriterEx writer)
     {
-        // Serialize the payload first to learn its length.
-        var payloadWriter = new BinaryWriterEx();
-
         (Guid errorTypeGuid, StreamObjectTypeHeaderStart typeHeader) = Type switch
         {
             ErrorType.Cell => (CellErrorGuid, StreamObjectTypeHeaderStart.CellError),
@@ -49,32 +48,25 @@ public sealed class ResponseError
         if (ErrorCode > uint.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(ErrorCode), "Error codes must fit in a 32-bit wire value.");
 
+        string? message = ErrorMessage;
+        int messageBytes = message is null ? 0 : Encoding.Unicode.GetByteCount(message);
+        int stringLength = message is null ? 0
+            : checked(Compact64bitInt.GetSerializedLength((ulong)message.Length) + messageBytes);
+
         // ResponseError's declared length covers only its fixed GUID. The
         // typed error and optional supplemental info follow as child objects.
-        var header = new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.ResponseError, 16);
-        header.Serialize(payloadWriter);
-        payloadWriter.WriteBytes(errorTypeGuid.ToByteArray());
+        StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.ResponseError, 16);
+        writer.WriteGuid(errorTypeGuid);
+        StreamObjectHeaderStart.WriteStart32Bit(writer, typeHeader, sizeof(uint));
+        writer.WriteUInt32((uint)ErrorCode);
 
-        var errorHeader = new StreamObjectHeaderStart32Bit(typeHeader, 4);
-        errorHeader.Serialize(payloadWriter);
-        payloadWriter.WriteUInt32((uint)ErrorCode);
-
-        if (ErrorMessage is not null)
+        if (message is not null)
         {
-            var stringWriter = new BinaryWriterEx();
-            new StringItem(ErrorMessage).Serialize(stringWriter);
-            byte[] stringBytes = stringWriter.ToArray();
-
-            var stringHeader = new StreamObjectHeaderStart32Bit(
-                StreamObjectTypeHeaderStart.ErrorStringSupplementalInfo, stringBytes.Length);
-            stringHeader.Serialize(payloadWriter);
-            payloadWriter.WriteBytes(stringBytes);
+            StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.ErrorStringSupplementalInfo, stringLength);
+            StringItem.Write(writer, message, messageBytes);
         }
 
-        writer.WriteBytes(payloadWriter.ToArray());
-
-        var end = new StreamObjectHeaderEnd16Bit(StreamObjectTypeHeaderEnd.Error);
-        end.Serialize(writer);
+        StreamObjectHeaderEnd.WriteEnd16Bit(writer, StreamObjectTypeHeaderEnd.Error);
     }
 
     /// <summary>Deserializes a response error from the reader.</summary>
@@ -89,7 +81,7 @@ public sealed class ResponseError
         if (start.Length != 16)
             throw new InvalidDataException($"ResponseError must have a 16-byte fixed payload, got {start.Length}.");
 
-        Guid errorTypeGuid = new Guid(reader.ReadBytes(16));
+        Guid errorTypeGuid = ExGuid.ReadGuid(reader);
         ErrorType type = errorTypeGuid switch
         {
             var guid when guid == CellErrorGuid => ErrorType.Cell,
@@ -114,7 +106,7 @@ public sealed class ResponseError
         ulong errorCode = reader.ReadUInt32();
 
         string? errorMessage = null;
-        if (reader.Remaining > 0 && !IsHeaderEnd(reader))
+        if (reader.Remaining > 0 && !StreamObjectHeaderEnd.IsNext(reader))
         {
             var stringHeader = StreamObjectHeaderStart.Parse(reader);
             if (stringHeader.Type == StreamObjectTypeHeaderStart.ErrorStringSupplementalInfo)
@@ -133,14 +125,6 @@ public sealed class ResponseError
         }
 
         return new ResponseError(type, errorCode, errorMessage);
-    }
-
-    private static bool IsHeaderEnd(BinaryReaderEx reader)
-    {
-        int position = reader.Position;
-        int discriminator = reader.ReadByte() & 0x03;
-        reader.Position = position;
-        return discriminator is 1 or 3;
     }
 }
 

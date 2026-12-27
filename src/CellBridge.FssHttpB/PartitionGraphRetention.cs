@@ -39,26 +39,26 @@ public sealed partial class PartitionGraphSnapshot
                 var index = ParseStorageIndex(RequireElement(_elements, root,
                     DataElementType.StorageIndexDataElementData, "protected index"));
                 var pending = new Queue<ExGuid>();
-                var revisions = index.RevisionMappings.ToDictionary(x => x.Revision, x => x.Mapping.Guid);
-                foreach (var mapping in index.RevisionMappings)
-                    if (!ParseRevisionManifest(RequireElement(_elements, mapping.Mapping.Guid,
-                        DataElementType.RevisionManifestDataElementData, "mapped revision")).Revision.Equals(mapping.Revision))
+                var revisions = index.RevisionMappings;
+                foreach (var (revisionId, target) in revisions)
+                    if (!ParseRevisionManifest(RequireElement(_elements, target,
+                        DataElementType.RevisionManifestDataElementData, "mapped revision")).Revision.Equals(revisionId))
                         throw new InvalidDataException("Revision mapping does not match its target revision.");
                 var revisionObjects = new Dictionary<ExGuid, (ExGuid Base, IReadOnlyList<ObjectGroupObject> Objects)>();
                 pending.Enqueue(root);
                 if (index.ManifestMapping is not null)
                 {
-                    _ = RequireElement(_elements, index.ManifestMapping.Guid,
+                    _ = RequireElement(_elements, index.ManifestMapping,
                         DataElementType.StorageManifestDataElementData, "mapped storage manifest");
-                    pending.Enqueue(index.ManifestMapping.Guid);
+                    pending.Enqueue(index.ManifestMapping);
                 }
-                foreach (var cell in index.CellMappings)
+                foreach (var cell in index.CellMappings.Values)
                 {
-                    _ = RequireElement(_elements, cell.Mapping.Guid,
+                    _ = RequireElement(_elements, cell,
                         DataElementType.CellManifestDataElementData, "mapped cell manifest");
-                    pending.Enqueue(cell.Mapping.Guid);
+                    pending.Enqueue(cell);
                 }
-                foreach (var revision in index.RevisionMappings) pending.Enqueue(revision.Mapping.Guid);
+                foreach (var revision in revisions.Values) pending.Enqueue(revision);
                 // Track per index, as the same cell/revision may be resolved through different mappings.
                 var visited = new HashSet<ExGuid>();
                 while (pending.TryDequeue(out var id))
@@ -81,9 +81,9 @@ public sealed partial class PartitionGraphSnapshot
                                 var body = new BinaryReaderEx(ReadBody(reader, header, "manifest root"));
                                 _ = ExGuid.Deserialize(body);
                                 var cell = CellId.Deserialize(body);
-                                var mapping = index.CellMappings.SingleOrDefault(x => x.CellId.Equals(cell));
+                                var mapping = index.CellMappings.GetValueOrDefault(cell);
                                 if (mapping is null) issues.Add($"Unresolved root cell {cell}.");
-                                else pending.Enqueue(mapping.Mapping.Guid);
+                                else pending.Enqueue(mapping);
                             }
                             break;
                         case DataElementType.CellManifestDataElementData:
@@ -114,9 +114,9 @@ public sealed partial class PartitionGraphSnapshot
                             {
                                 foreach (var cell in item.CellReferences)
                                 {
-                                    var mapping = index.CellMappings.SingleOrDefault(x => x.CellId.Equals(cell));
+                                    var mapping = index.CellMappings.GetValueOrDefault(cell);
                                     if (mapping is null) issues.Add($"Unresolved object cell {cell}.");
-                                    else pending.Enqueue(mapping.Mapping.Guid);
+                                    else pending.Enqueue(mapping);
                                 }
                             }
                             break;

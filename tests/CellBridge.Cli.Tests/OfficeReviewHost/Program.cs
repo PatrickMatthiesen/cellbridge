@@ -2,9 +2,11 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Security.Claims;
 using System.Text;
+using CellBridge;
 using CellBridge.AspNetCore;
 using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
+using CellBridge.Storage;
 using CellBridge.Storage.InMemory;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
@@ -21,6 +23,7 @@ var principal = new ClaimsPrincipal(new ClaimsIdentity(
 var content = new InMemoryContentStore();
 var documents = new InMemoryDocumentRepository(content);
 var events = new ConcurrentQueue<string>();
+int editorQueries = 0;
 var builder = WebApplication.CreateSlimBuilder();
 builder.Configuration.Sources.Clear();
 builder.Logging.ClearProviders();
@@ -39,6 +42,11 @@ app.Use(async (context, next) =>
     }
 
     var operation = await ReadOperationAsync(context);
+    if (operation == "QueryEditors")
+    {
+        Interlocked.Increment(ref editorQueries);
+        operation = null;
+    }
     bool putChanges = operation == "PutChanges";
     if (!putChanges && (events.IsEmpty || (operation is null && scenario == "success")))
     {
@@ -76,8 +84,11 @@ app.Use(async (context, next) =>
 app.UseAuthorization();
 app.MapCellBridge();
 
-var seeded = await app.Services.GetRequiredService<CellBridgeDocumentService>()
-    .CreateAsync(documentPath, CreatePackage(), owner) ?? throw new InvalidOperationException("Could not seed the review document.");
+var service = app.Services.GetRequiredService<CellBridgeDocumentService>();
+var seeded = await service.CreateAsync(documentPath, CreatePackage(), owner) ?? throw new InvalidOperationException("Could not seed the review document.");
+await service.CreateAsync("/shared/editors.xlsx", OfficeDocumentTemplates.CreateExcelWorkbook(), owner);
+await service.CreateAsync("/shared/editors.pptx", OfficeDocumentTemplates.CreatePowerPointPresentation(), owner);
+app.MapGet("/editor-queries", () => Volatile.Read(ref editorQueries));
 app.MapGet("/evidence", async () =>
 {
     var control = await documents.ReadControlAsync(seeded.ResourceId)
@@ -115,6 +126,9 @@ static async Task<string?> ReadOperationAsync(HttpContext context)
         if (item.Type != SubRequestType.Cell)
             continue;
 
+        if (Guid.TryParse(attributes.GetValueOrDefault("PartitionID"), out var partition) &&
+            partition == StoredDocument.EditorsTablePartitionId)
+            return "QueryEditors";
         var binary = item.SubRequestDataBinary;
         if (attributes.TryGetValue("IncludeHref", out var href))
             binary = parts.Single(part => part.ContentId == Uri.UnescapeDataString(href[4..])).Content;

@@ -11,9 +11,34 @@ internal static partial class WordEditingPackage
 {
     internal static MemoryStream EditObject(Stream input, WordObjectEdit edit)
     {
+        var (output, read) = PrepareObjectEdit(input, edit);
+        if (read is null) return output;
+        try
+        {
+            read(null);
+            output.Position = 0;
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
+    }
+
+    internal static (MemoryStream Package, Func<Action<string?>?, WordEditingView>? Read) PrepareObjectEdit(
+        Stream input, WordObjectEdit edit)
+    {
         HashSet<(int Source, int Paragraph)>? pictures = null;
         var output = WithProjectionDocument(input, document => document.EditObject(edit, out pictures), LayoutMode.ObjectEdit);
-        return pictures is null ? output : ValidatePictureReplacement(output, edit, pictures);
+        if (pictures is null) return (output, null);
+        return (output, appendStructure =>
+        {
+            var view = ReadView(output, appendStructure);
+            if (!Document.KeepsPicturesVisible(view.Layout.Blocks, edit, pictures))
+                throw new InvalidDataException("This replacement exceeds the browser's Word picture display limits.");
+            return view;
+        });
     }
 
     private sealed partial class Document
@@ -94,7 +119,9 @@ internal static partial class WordEditingPackage
                 }
                 if (edit.Data is { } data)
                 {
-                    pictures = ProjectPictureLocations(out _);
+                    var layouts = new WordBlockLayout[_blocks.Length];
+                    Project(layouts: layouts);
+                    pictures = PictureLocations(layouts);
                     return ReplacePicture(edit, pictureTarget, data);
                 }
                 if (!EditPicture(pictureTarget, edit))

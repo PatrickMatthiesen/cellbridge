@@ -24,7 +24,7 @@ internal sealed record OfficeRealTimeBackplaneSnapshot(string Epoch, long Waterm
 internal enum OfficeRealTimeBackplaneStatus { Ok, Busy, Reset, Denied, Missing }
 
 internal sealed record OfficeRealTimeBackplaneConnectResult(OfficeRealTimeBackplaneStatus Status,
-    OfficeRealTimeBackplaneSnapshot? Snapshot);
+    string? Epoch, long Watermark);
 
 internal sealed record OfficeRealTimeBackplaneSnapshotResult(OfficeRealTimeBackplaneStatus Status,
     OfficeRealTimeBackplaneSnapshot? Snapshot);

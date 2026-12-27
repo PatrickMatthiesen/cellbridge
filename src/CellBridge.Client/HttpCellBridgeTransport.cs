@@ -10,7 +10,8 @@ using CellBridge.FssHttpB;
 namespace CellBridge.Client;
 
 /// <summary>Executes SOAP and MTOM requests through a caller-owned HTTP client.</summary>
-/// <remarks>Configure authentication on the HTTP client. Disable automatic redirects on its handler
+/// <remarks>Configure authentication on the HTTP client or provide a fresh bearer token for each
+/// SOAP, negotiation and WebSocket upgrade request. Disable automatic redirects on the handler
 /// to keep authenticated requests and real-time tickets on the configured origin.</remarks>
 public sealed class HttpCellBridgeTransport : ICellBridgeClientTransport
 {
@@ -20,18 +21,22 @@ public sealed class HttpCellBridgeTransport : ICellBridgeClientTransport
 
     private readonly HttpClient _client;
     private readonly Uri _origin;
+    private readonly Func<CancellationToken, ValueTask<string>>? _bearerTokenProvider;
     private readonly Uri? _initialEndpoint;
     private readonly ConcurrentDictionary<Uri, Uri>? _sharePointEndpoints;
     private readonly string _sharePointServicePath = ServicePath;
     private readonly long _maxResponseBytes;
-    private volatile bool _supportsConditionalReview;
+    private enum ConditionalReview { Unsupported, Supported, RetryOnly }
+    private volatile ConditionalReview _conditionalReview;
 
     /// <summary>Whether the current CellBridge endpoint advertised conditional review writes.</summary>
-    public bool SupportsConditionalReview => _supportsConditionalReview;
+    public bool SupportsConditionalReview => _conditionalReview == ConditionalReview.Supported;
+
+    internal bool CanRetryConditionalReview => _conditionalReview == ConditionalReview.RetryOnly;
 
     public HttpCellBridgeTransport(HttpClient client, Uri publicOrigin, string applicationPathBase = "",
-        long maxResponseBytes = DefaultMaxResponseBytes)
-        : this(client, publicOrigin, maxResponseBytes)
+        long maxResponseBytes = DefaultMaxResponseBytes, Func<CancellationToken, ValueTask<string>>? bearerTokenProvider = null)
+        : this(client, publicOrigin, maxResponseBytes, bearerTokenProvider)
     {
         _initialEndpoint = new Uri(_origin, EncodeMount(applicationPathBase) + ServicePath);
     }
@@ -41,11 +46,14 @@ public sealed class HttpCellBridgeTransport : ICellBridgeClientTransport
     /// <param name="publicOrigin">The origin of all document and service URLs.</param>
     /// <param name="initialEndpoint">An optional full service URI to use before SharePoint returns its canonical web URL.</param>
     /// <param name="maxResponseBytes">The maximum buffered response size.</param>
+    /// <param name="bearerTokenProvider">Optional provider of the raw access token for each HTTP request.</param>
     public static HttpCellBridgeTransport ForSharePoint(HttpClient client, Uri publicOrigin, Uri? initialEndpoint = null,
-        long maxResponseBytes = DefaultMaxResponseBytes) => new(client, publicOrigin, maxResponseBytes, initialEndpoint);
+        long maxResponseBytes = DefaultMaxResponseBytes, Func<CancellationToken, ValueTask<string>>? bearerTokenProvider = null) =>
+        new(client, publicOrigin, maxResponseBytes, bearerTokenProvider, initialEndpoint);
 
-    private HttpCellBridgeTransport(HttpClient client, Uri publicOrigin, long maxResponseBytes, Uri? initialEndpoint)
-        : this(client, publicOrigin, maxResponseBytes)
+    private HttpCellBridgeTransport(HttpClient client, Uri publicOrigin, long maxResponseBytes,
+        Func<CancellationToken, ValueTask<string>>? bearerTokenProvider, Uri? initialEndpoint)
+        : this(client, publicOrigin, maxResponseBytes, bearerTokenProvider)
     {
         if (initialEndpoint is not null && !IsSameOriginUrl(initialEndpoint))
             throw new ArgumentException("The initial SharePoint service URI must be absolute, on the document origin, " +
@@ -58,20 +66,55 @@ public sealed class HttpCellBridgeTransport : ICellBridgeClientTransport
         _sharePointEndpoints = new();
     }
 
-    private HttpCellBridgeTransport(HttpClient client, Uri publicOrigin, long maxResponseBytes)
+    private HttpCellBridgeTransport(HttpClient client, Uri publicOrigin, long maxResponseBytes,
+        Func<CancellationToken, ValueTask<string>>? bearerTokenProvider)
     {
         ArgumentNullException.ThrowIfNull(client);
-        ArgumentNullException.ThrowIfNull(publicOrigin);
+        ValidateOrigin(publicOrigin);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxResponseBytes);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(maxResponseBytes, Array.MaxLength);
-        if (!publicOrigin.IsAbsoluteUri || publicOrigin.Scheme is not ("http" or "https") ||
-            publicOrigin.AbsolutePath != "/" || publicOrigin.UserInfo.Length != 0 ||
-            publicOrigin.Query.Length != 0 || publicOrigin.Fragment.Length != 0)
-            throw new ArgumentException("An HTTP(S) origin without credentials, path, query or fragment is required.", nameof(publicOrigin));
-
         _client = client;
+        _bearerTokenProvider = bearerTokenProvider;
         _origin = publicOrigin;
         _maxResponseBytes = maxResponseBytes;
+    }
+
+    internal static void ValidateOrigin(Uri origin)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        if (origin.IsAbsoluteUri && origin.IsWellFormedOriginalString() &&
+            (origin.Scheme == "https" || origin.Scheme == "http" && (origin.IdnHost == "localhost" ||
+                IPAddress.TryParse(origin.IdnHost, out var address) && IPAddress.IsLoopback(address))) &&
+            origin.UserInfo.Length == 0 && origin.Query.Length == 0 && origin.Fragment.Length == 0)
+        {
+            int slash = origin.OriginalString.IndexOf('/', origin.Scheme.Length + 3);
+            if (slash < 0 || slash == origin.OriginalString.Length - 1)
+                return;
+        }
+        throw new ArgumentException("Supply an HTTPS origin without a path, credentials, query or fragment. HTTP is allowed on loopback only.", nameof(origin));
+    }
+
+    internal static async Task<HttpResponseMessage> SendBoundedAsync(HttpClient client, HttpRequestMessage request,
+        int maxResponseBytes, CancellationToken cancellationToken, Uri? allowedRedirect = null)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(client.Timeout);
+        var uri = request.RequestUri;
+        var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token)
+            .ConfigureAwait(false);
+        try
+        {
+            if (response.RequestMessage?.RequestUri is { } final && final != uri && final != allowedRedirect)
+                throw new HttpRequestException("The server redirected the request. Disable automatic redirects.");
+            if (response.IsSuccessStatusCode)
+                await response.Content.LoadIntoBufferAsync(maxResponseBytes, deadline.Token).ConfigureAwait(false);
+            return response;
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
     }
 
     internal static string EncodeMount(string applicationPathBase)
@@ -85,8 +128,11 @@ public sealed class HttpCellBridgeTransport : ICellBridgeClientTransport
         return string.Join('/', segments.Select(Uri.EscapeDataString));
     }
 
-    public async Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request,
-        CancellationToken cancellationToken = default)
+    public Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request,
+        CancellationToken cancellationToken = default) => ExecuteAsync(request, cancellationToken, null);
+
+    internal async Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request,
+        CancellationToken cancellationToken, Action? onDispatch)
     {
         ArgumentNullException.ThrowIfNull(request);
         var documents = _sharePointEndpoints is null ? null : GetSharePointDocuments(request);
@@ -112,34 +158,41 @@ public sealed class HttpCellBridgeTransport : ICellBridgeClientTransport
         var ct = deadline.Token;
         try
         {
-            using var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct)
-                .ConfigureAwait(false);
-            _supportsConditionalReview = documents is null && response.IsSuccessStatusCode &&
-                response.RequestMessage?.RequestUri == message.RequestUri &&
-                response.Headers.TryGetValues("X-CellBridge-Review", out var capabilities) &&
-                capabilities.SequenceEqual(["conditional-v1"]);
-            if (documents is not null)
-            {
-                if (response.RequestMessage?.RequestUri is { } finalUri && !IsSameOriginUrl(finalUri))
-                    throw new HttpRequestException("The SharePoint request was redirected outside its configured origin.");
-                if ((int)response.StatusCode is >= 300 and < 400)
-                    throw new HttpRequestException("The SharePoint service returned an HTTP redirect.", null, response.StatusCode);
-            }
-            if (response.StatusCode == HttpStatusCode.RequestEntityTooLarge)
-                response.EnsureSuccessStatusCode();
+            using var response = await SendAuthorizedAsync(message, ct, onDispatch).ConfigureAwait(false);
+            // The handler can mutate the request URI when following a redirect. Compare
+            // with the original endpoint before trusting or retaining its capability.
+            var target = response.RequestMessage?.RequestUri;
+            bool denied = response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden;
+            bool transient = response.StatusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests ||
+                (int)response.StatusCode >= 500;
+            if (documents is null && target == endpoint &&
+                response.IsSuccessStatusCode && response.Headers.TryGetValues("X-CellBridge-Review", out var capabilities) &&
+                capabilities.SequenceEqual(["conditional-v1"]))
+                _conditionalReview = ConditionalReview.Supported;
+            else if ((denied || transient) && _conditionalReview != ConditionalReview.Unsupported &&
+                (target ?? message.RequestUri) == endpoint)
+                _conditionalReview = ConditionalReview.RetryOnly;
+            else
+                _conditionalReview = ConditionalReview.Unsupported;
+            if (response.RequestMessage?.RequestUri is { } finalUri && !IsSameOriginUrl(finalUri))
+                throw new HttpRequestException("The Office request was redirected outside its configured origin.");
+            if ((int)response.StatusCode is >= 300 and < 400)
+                throw new HttpRequestException("The Office service returned an HTTP redirect. Check the service origin and sign-in.", null, response.StatusCode);
+            // A CellBridge authorization rejection precedes dispatch, even with an XML error body.
+            if (response.StatusCode == HttpStatusCode.RequestEntityTooLarge || documents is null && denied)
+                EnsureSuccess(response);
             var contentType = response.Content.Headers.ContentType;
             if (contentType?.MediaType?.ToLowerInvariant() is not ("text/xml" or "application/soap+xml" or "multipart/related"))
             {
-                response.EnsureSuccessStatusCode();
-                throw new InvalidDataException("The server did not return a SOAP or MTOM response.");
+                EnsureSuccess(response);
+                throw new InvalidDataException("The server did not return SOAP or MTOM. Check the service path and sign-in.");
             }
 
-            await response.Content.LoadIntoBufferAsync(_maxResponseBytes, ct).ConfigureAwait(false);
-            var bytes = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+            var bytes = await ReadBodyAsync(response.Content, ct).ConfigureAwait(false);
             var parsed = CellStorageResponseParser.Parse(bytes, contentType.ToString(), request);
             if (parsed.Fault is null)
             {
-                response.EnsureSuccessStatusCode();
+                EnsureSuccess(response);
                 if (documents is not null && parsed.VersionErrorCode is null or "Success")
                     UpdateSharePointEndpoints(request, documents, parsed);
             }
@@ -149,6 +202,72 @@ public sealed class HttpCellBridgeTransport : ICellBridgeClientTransport
         {
             throw new HttpRequestException("The CellBridge request timed out.", error);
         }
+    }
+
+    private async Task<byte[]> ReadBodyAsync(HttpContent content, CancellationToken cancellationToken)
+    {
+        if (content.Headers.ContentLength is not { } length)
+        {
+            await content.LoadIntoBufferAsync(_maxResponseBytes, cancellationToken).ConfigureAwait(false);
+            return await content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        }
+        if (length > _maxResponseBytes)
+            throw new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded,
+                $"The Office response exceeds the configured limit of {_maxResponseBytes} bytes.");
+
+        // SOAP and MTOM responses normally supply a length. Write directly into the parser's
+        // buffer. The fixed-capacity stream also rejects a body longer than advertised.
+        var bytes = new byte[(int)length];
+        using var buffer = new MemoryStream(bytes, writable: true);
+        try
+        {
+            await content.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+        }
+        catch (NotSupportedException)
+        {
+            throw new HttpRequestException("The Office response exceeded its declared length.");
+        }
+        if (buffer.Position != length)
+            throw new HttpRequestException("The Office response ended before its declared length.");
+        return bytes;
+    }
+
+    private static void EnsureSuccess(HttpResponseMessage response)
+    {
+        if (response.IsSuccessStatusCode)
+            return;
+        var hint = response.StatusCode switch
+        {
+            HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => " Check sign-in and document permissions.",
+            HttpStatusCode.NotFound => " Check the service path.",
+            HttpStatusCode.RequestEntityTooLarge => " The request exceeds the server limit.",
+            _ => "",
+        };
+        throw new HttpRequestException($"The Office service returned HTTP {(int)response.StatusCode}.{hint}", null, response.StatusCode);
+    }
+
+    internal async Task<HttpResponseMessage> SendAuthorizedAsync(HttpRequestMessage request, CancellationToken cancellationToken,
+        Action? onDispatch = null)
+    {
+        if (_bearerTokenProvider is not null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string token;
+            try
+            {
+                token = await _bearerTokenProvider(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                throw new HttpRequestException("Could not obtain an Office bearer token. Check the token provider.");
+            }
+            if (string.IsNullOrEmpty(token) || token.Any(c => c is <= ' ' or > '~'))
+                throw new HttpRequestException("The Office bearer token provider returned an invalid token.");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        onDispatch?.Invoke();
+        return await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
     }
 
     private Uri[] GetSharePointDocuments(CellStorageRequest request)
@@ -248,7 +367,7 @@ public sealed class HttpCellBridgeTransport : ICellBridgeClientTransport
 
     public Task<ICellBridgeRealTimeChannel?> TryConnectRealTimeAsync(RealTimeConnectionTarget target,
         CancellationToken cancellationToken = default) =>
-        ClassicSignalRChannel.TryConnectAsync(_client, _origin, target, cancellationToken);
+        ClassicSignalRChannel.TryConnectAsync(this, _client, _origin, target, cancellationToken);
 
     private sealed class MtomContent : HttpContent
     {

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -10,8 +11,8 @@ internal static partial class BrowserDocumentEndpoints
 {
     private static readonly TimeSpan PresenceHandshakeTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan PresenceIoTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan PresenceRecheckInterval = TimeSpan.FromSeconds(1);
-    private static readonly TimeSpan PresenceIdleInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan PresenceRecheckInterval = TimeSpan.FromSeconds(4);
+    private static readonly byte[] PresenceHeartbeat = """{"heartbeat":true}"""u8.ToArray();
     private static readonly TimeSpan PresenceBroadcastInterval = TimeSpan.FromMilliseconds(200);
     private static readonly TimeSpan PresenceInputInterval = TimeSpan.FromMilliseconds(50);
 
@@ -85,7 +86,7 @@ internal static partial class BrowserDocumentEndpoints
             actor = FencePresenceActor(actor, head);
             await RequireAccessAsync(documents, actor, head, DocumentAccess.Read, deadline.Token);
             if (authExpiry <= presence.UtcNow || deadline.IsCancellationRequested) return;
-            connection = presence.Attach(room, new(subject, handshake.TabId));
+            connection = presence.Attach(room, new(subject, handshake.TabId), handshake.PresenceScope!);
         }
         catch (Exception exception) when (PresenceAccessDenied(exception))
         {
@@ -196,11 +197,15 @@ internal static partial class BrowserDocumentEndpoints
         BrowserPresenceRegistry presence, BrowserPresenceRegistry.Connection connection, CellBridgeActor actor,
         DateTimeOffset? authExpiry, DocumentFormat format, CancellationToken ct)
     {
-        byte[]? previous = null;
+        DocumentPackage? package = null;
+        string version = "";
+        bool previousWrite = false;
+        BrowserPresenceRegistry.Collaborator[]? previous = null;
+        var lastSent = Stopwatch.GetTimestamp();
+        var heartbeatDue = false;
         while (authExpiry is not { } expiry || expiry > presence.UtcNow)
         {
             if (!presence.IsAttached(connection)) return;
-            bool alone;
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 deadline.CancelAfter(PresenceIoTimeout);
@@ -209,30 +214,47 @@ internal static partial class BrowserDocumentEndpoints
                 if (head.LifecycleGeneration != connection.Room.Generation || CheckFormat(head, format) is not null)
                     return;
 
-                var version = Version(head.Package);
+                var access = await PresenceAccessAsync(documents, actor, head, snapshotAccess, token);
+                var canWrite = access.HasFlag(DocumentAccess.Write);
+                // Keep only this connection's last immutable descriptor and authorized projection.
+                var changed = package != head.Package;
+                if (changed)
+                {
+                    package = head.Package;
+                    version = Version(package);
+                }
                 if (authExpiry <= presence.UtcNow || !presence.IsAttached(connection)) return;
                 if (connection.TakePosition() is { } position)
                     presence.UpdatePosition(connection, position, version);
 
                 var collaborators = await ReadCollaboratorsAsync(documents, head, presence, connection.Room,
                     connection.Tab.Subject, version, snapshotAccess, token);
-                alone = collaborators.Length == 0;
                 if (authExpiry <= presence.UtcNow || !presence.IsAttached(connection)) return;
-                var snapshot = JsonSerializer.SerializeToUtf8Bytes(new { version, collaborators }, PresenceJson);
-                if (connection.TakeSnapshotRequest() || previous is null || !snapshot.AsSpan().SequenceEqual(previous))
+                if (changed || previousWrite != canWrite || previous is null || !collaborators.AsSpan().SequenceEqual(previous))
                 {
+                    var snapshot = JsonSerializer.SerializeToUtf8Bytes(new { version, canWrite, collaborators }, PresenceJson);
                     await socket.SendAsync(snapshot.AsMemory(), WebSocketMessageType.Text, true, token);
-                    previous = snapshot;
+                    previous = collaborators;
+                    previousWrite = canWrite;
+                    lastSent = Stopwatch.GetTimestamp();
+                }
+                else if (heartbeatDue || Stopwatch.GetElapsedTime(lastSent) >= PresenceRecheckInterval)
+                {
+                    await socket.SendAsync(PresenceHeartbeat.AsMemory(), WebSocketMessageType.Text, true, token);
+                    lastSent = Stopwatch.GetTimestamp();
                 }
             }
 
             // A single pending signal and input slot per tab bound work when several peers move at once.
             await Task.Delay(PresenceBroadcastInterval, ct);
+            // Incoming positions must not postpone a heartbeat indefinitely.
+            heartbeatDue = false;
+            var remaining = PresenceRecheckInterval - Stopwatch.GetElapsedTime(lastSent);
+            if (remaining <= TimeSpan.Zero) continue;
             using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            // A join wakes the publisher immediately, even when nobody else was here.
-            idle.CancelAfter(alone ? PresenceIdleInterval : PresenceRecheckInterval);
+            idle.CancelAfter(remaining);
             try { await connection.WaitForChangeAsync(idle.Token); }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { heartbeatDue = true; }
         }
     }
 

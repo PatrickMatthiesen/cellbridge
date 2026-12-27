@@ -11,53 +11,47 @@ namespace CellBridge.OfficeInspectors.Parsers
 {
     public abstract class BaseStructure
     {
-        /// <summary>
-        /// The stream to parse
-        /// </summary>
+        // A node borrows its input only while decoding. Restore the previous input
+        // on every exit, including failures and nested parsing on the same node.
         private Stream stream;
+        internal InspectionContext Context => InspectionContext.For(stream);
 
-        internal InspectionContext Context { get; private set; }
+        private protected readonly ref struct ParseScope(BaseStructure owner, Stream previous)
+        {
+            public void Dispose() => owner.stream = previous;
+        }
 
-        /// <summary>
-        /// Parse stream to specific message
-        /// </summary>
-        /// <param name="s">Stream to parse</param>
-        public virtual void Parse(Stream s)
+        private protected ParseScope BeginParse(Stream s)
         {
             ArgumentNullException.ThrowIfNull(s);
             if (!s.CanRead || !s.CanSeek)
                 throw new ArgumentException("Inspection requires a readable, seekable stream.", nameof(s));
+            var scope = new ParseScope(this, stream);
             stream = s;
-            Context = InspectionContext.For(s);
+            return scope;
         }
 
-        /// <summary>
-        /// Parse the ObjectData structure for ONESTORE message.
-        /// </summary>
-        /// <param name="s">A stream containing ObjectData structure.</param>
-        /// <param name="partitionId">A compact unsigned 64-bit integer that specifies the object partition Id of the object.</param>
-        public virtual void Parse(Stream s, ulong partitionId)
+        public void Parse(Stream s)
         {
-            ArgumentNullException.ThrowIfNull(s);
-            if (!s.CanRead || !s.CanSeek)
-                throw new ArgumentException("Inspection requires a readable, seekable stream.", nameof(s));
-            stream = s;
-            Context = InspectionContext.For(s);
+            using var input = BeginParse(s);
+            ParseCore(s);
         }
 
-        /// <summary>
-        /// Parse the Data structure for ONESTORE message.
-        /// </summary>
-        /// <param name="s">A stream containing Data structure for ONESTORE message.</param>
-        /// <param name="is2ndParse">A bool value that specifies is 2nd Parse  Data structure for ONESTORE message.</param>
-        public virtual void Parse(Stream s, bool is2ndParse)
+        public void Parse(Stream s, ulong partitionId)
         {
-            ArgumentNullException.ThrowIfNull(s);
-            if (!s.CanRead || !s.CanSeek)
-                throw new ArgumentException("Inspection requires a readable, seekable stream.", nameof(s));
-            stream = s;
-            Context = InspectionContext.For(s);
+            using var input = BeginParse(s);
+            ParseCore(s, partitionId);
         }
+
+        public void Parse(Stream s, bool is2ndParse)
+        {
+            using var input = BeginParse(s);
+            ParseCore(s, is2ndParse);
+        }
+
+        protected virtual void ParseCore(Stream s) => throw new NotSupportedException();
+        protected virtual void ParseCore(Stream s, ulong partitionId) => throw new NotSupportedException();
+        protected virtual void ParseCore(Stream s, bool is2ndParse) => throw new NotSupportedException();
 
         /// <summary>
         /// Override the ToString method to return empty.
@@ -68,118 +62,26 @@ namespace CellBridge.OfficeInspectors.Parsers
             return "";
         }
 
-        /// <summary>
-        /// Read  bits value from byte
-        /// </summary>
-        /// <param name="b">The byte.</param>
-        /// <param name="index">The bit index to read</param>
-        /// <param name="length">The bit length to read</param>
-        /// <returns>bits value</returns>
-        public byte GetBits(byte b, int index, int length)
+        public byte GetBits(byte b, int index, int length) =>
+            (byte)ExtractBits(b, index, length, 8);
+
+        public ushort GetBits(short b, int index, int length) =>
+            (ushort)ExtractBits(unchecked((ushort)b), index, length, 16);
+
+        public uint GetBits(int b, int index, int length) =>
+            (uint)ExtractBits(unchecked((uint)b), index, length, 32);
+
+        public ulong GetBits(long b, int index, int length) =>
+            ExtractBits(unchecked((ulong)b), index, length, 64);
+
+        private static ulong ExtractBits(ulong value, int index, int length, int width)
         {
-            int Bit = 0;
-            int tempBit = 0;
-            if ((index >= 8) || (length > 8))
-            {
-                throw new Exception("The range for index or length should be 0~7.");
-            }
-
-            for (int i = length - 1; i >= 0; i--)
-            {
-                tempBit = ((b & (1 << (index + i))) > 0) ? 1 : 0;
-                Bit = (Bit << 1) | tempBit;
-            }
-            return (byte)Bit;
-        }
-
-        /// <summary>
-        /// Read bits value from byte
-        /// </summary>
-        /// <param name="b">The short value used to get bit.</param>
-        /// <param name="index">The bit index to read</param>
-        /// <param name="length">The bit length to read</param>
-        /// <returns>bits value</returns>
-        public ushort GetBits(short b, int index, int length)
-        {
-            byte[] retBytes = new byte[16];
-            if ((index >= 16) || (length > 16))
-            {
-                throw new Exception("The range for index or length should be 0~15.");
-            }
-
-            for (int i = 0; i < length; i++)
-            {
-                int tempBit = ((b & (1 << (index + i))) > 0) ? 1 : 0;
-                retBytes[i] = (byte)tempBit;
-            }
-            return checked((ushort)ConvertFromBytes(retBytes, 16));
-        }
-
-        /// <summary>
-        /// Read bits value from byte
-        /// </summary>
-        /// <param name="b">The int value used to get bit.</param>
-        /// <param name="index">The bit index to read</param>
-        /// <param name="length">The bit length to read</param>
-        /// <returns>bits value</returns>
-        public uint GetBits(int b, int index, int length)
-        {
-            byte[] retBytes = new byte[32];
-            if ((index >= 32) || (length > 32))
-            {
-                throw new Exception("The range for index or length should be 0~32.");
-            }
-
-            for (int i = 0; i < length; i++)
-            {
-                int tempBit = ((b & (1 << (index + i))) > 0) ? 1 : 0;
-                retBytes[i] = (byte)tempBit;
-            }
-            return checked((uint)ConvertFromBytes(retBytes, 32));
-        }
-
-        /// <summary>
-        /// Read bits value from byte
-        /// </summary>
-        /// <param name="b">The long value used to get bit.</param>
-        /// <param name="index">The bit index to read</param>
-        /// <param name="length">The bit length to read</param>
-        /// <returns>bits value</returns>
-        public ulong GetBits(long b, int index, int length)
-        {
-            byte[] retBytes = new byte[64];
-            if ((index >= 64) || (length > 64))
-            {
-                throw new Exception("The range for index or length should be 0~63.");
-            }
-
-            for (int i = 0; i < length; i++)
-            {
-                int tempBit = ((b & (1 << (index + i))) > 0) ? 1 : 0;
-                retBytes[i] = (byte)tempBit;
-            }
-
-            return checked((ulong)ConvertFromBytes(retBytes, 64));
-        }
-
-        /// <summary>
-        /// Returns a value built from the specified number of bytes from the given buffer
-        /// </summary>
-        /// <param name="buffer">Specify the data in byte array format</param>
-        /// <param name="bytesToConvert">Specify the number of bytes to use</param>
-        /// <returns>Return the value built from the given bytes</returns>
-        private static ulong ConvertFromBytes(byte[] buffer, int bytesToConvert)
-        {
-            ulong ret = 0;
-            int bitCount = 0;
-            for (int i = 0; i < bytesToConvert; i++)
-            {
-                ret |= (ulong)buffer[i] << bitCount;
-
-                bitCount += 1;
-            }
-
-            return ret;
+            if ((uint)index >= width)
+                throw new ArgumentOutOfRangeException(nameof(index));
+            if ((uint)length > width - index)
+                throw new ArgumentOutOfRangeException(nameof(length));
+            // C# masks the shift count, so shifting a ulong by 64 would shift by zero.
+            return length == 64 ? value : (value >> index) & ((1UL << length) - 1);
         }
 
         /// <summary>
@@ -258,8 +160,11 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// <returns>A GUID value</returns>
         protected Guid ReadGuid()
         {
-            Guid guid = new Guid(ReadBytes(16));
-            return guid;
+            if (stream.Length - stream.Position < 16)
+                throw new InvalidDataException("GUID exceeds the remaining inspector payload.");
+            Span<byte> bytes = stackalloc byte[16];
+            stream.ReadExactly(bytes);
+            return new Guid(bytes);
         }
 
         /// <summary>
@@ -329,19 +234,7 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Read an five bytes value as ulong from stream
         /// </summary>
         /// <returns>An long value</returns>
-        protected long Read5Bytes()
-        {
-            long value;
-            int b1, b2, b3, b4, b5;
-            b1 = ReadByte();
-            b2 = ReadByte();
-            b3 = ReadByte();
-            b4 = ReadByte();
-            b5 = ReadByte();
-
-            value = (b5 << 32) | (b4 << 24) | (b3 << 16) | (b2 << 8) | b1;
-            return (long)value;
-        }
+        protected long Read5Bytes() => ReadUint() | ((long)ReadByte() << 32);
 
         /// <summary>
         /// Read an six bytes value as ulong from stream
@@ -359,13 +252,7 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Read an seven bytes value as ulong from stream
         /// </summary>
         /// <returns>An Long value</returns>
-        protected long Read7Bytes()
-        {
-            long b1 = (int)this.Read3Bytes();
-            long b2 = (int)this.ReadINT32();
-
-            return b2 << 32 | b1;
-        }
+        protected long Read7Bytes() => ReadUint() | ((long)Read3Bytes() << 32);
 
         /// <summary>
         /// Read string value from stream according to string terminator and Encoding method
@@ -377,6 +264,10 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// <returns>A string value</returns>
         protected string ReadString(Encoding encoding, string terminator = "\0", int stringlength = 0, bool reducedUnicode = false)
         {
+            if (stringlength < 0)
+                throw new InvalidDataException("Negative inspector string length.");
+            if (stringlength == 0 && terminator.Length == 0)
+                return string.Empty;
             string result = null;
             StringBuilder value = new StringBuilder();
             if (stringlength == 0)
@@ -441,9 +332,16 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// </summary>
         /// <param name="length">The byte length to read</param>
         /// <returns>Bytes value</returns>
+        protected byte[] ReadBytes(ulong length)
+        {
+            if (length > int.MaxValue)
+                throw new InvalidDataException("Byte length exceeds the inspector limit.");
+            return ReadBytes((int)length);
+        }
+
         protected byte[] ReadBytes(int length)
         {
-            if (length < 0 || length > stream.Length - stream.Position)
+            if ((uint)length > Array.MaxLength || length > stream.Length - stream.Position)
                 throw new InvalidDataException("Byte length exceeds the remaining inspector payload.");
             byte[] bytes = new byte[length];
             stream.ReadExactly(bytes);
@@ -457,21 +355,19 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// <returns>A char value</returns>
         protected char ReadChar(Encoding encoding)
         {
-            int length = encoding.GetMaxByteCount(1);
-            byte[] bytes = new byte[length];
-            int count = stream.Read(bytes, 0, length);
-            if (count == -1)
+            // Decode incrementally so short reads and truncated multibyte
+            // characters cannot consume bytes belonging to the next field.
+            var decoder = encoding.GetDecoder();
+            Span<byte> next = stackalloc byte[1];
+            Span<char> chars = stackalloc char[2];
+            while (true)
             {
-                throw new EndOfStreamException("Incomplete inspector payload.");
+                next[0] = ReadByte();
+                int count = decoder.GetChars(next, chars, flush: false);
+                if (count == 1) return chars[0];
+                if (count > 1)
+                    throw new InvalidDataException("Expected a single UTF-16 code unit.");
             }
-            char[] chars = encoding.GetChars(bytes, 0, count);
-
-            length = encoding.GetByteCount(chars, 0, 1);
-            if (length < count)
-            {
-                stream.Seek(length - count, SeekOrigin.Current);
-            }
-            return chars[0];
         }
 
         /// <summary>
@@ -492,6 +388,7 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// <returns>the next four bytes of stream</returns>
         protected byte[] NextFourBytes()
         {
+            if (stream.Length - stream.Position < 4) return [];
             byte[] fourBytes = this.ReadBytes(4);
             stream.Position -= 4;
 
@@ -633,55 +530,17 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// <returns></returns>
         public long ReadCompactUnsigned64bitIntegerValue(int byteOffset)
         {
-            stream.Position = stream.Position + byteOffset;
-            byte lsb = ReadByte();
-            stream.Position -= (byteOffset + 1);
-            if (lsb == 0x0)
-                return lsb;
-
-            if (lsb == 0x80)
-                return GetBigEnidan(8);
-
-            if ((lsb & 0x01) == 0x1)
-                return (lsb >> 1 & 0x7F);
-
-            if ((lsb & 0x03) == 0x2)
+            long position = stream.Position;
+            try
             {
-                long rawValue = GetBigEnidan(2);
-                return ((rawValue >> 2) & 0x3FFF);
+                stream.Position = checked(position + byteOffset);
+                var value = new CompactUnsigned64bitInteger().TryParse(stream);
+                return unchecked((long)value.GetUint(value));
             }
-
-            if ((lsb & 0x07) == 0x4)
+            finally
             {
-                long rawValue = GetBigEnidan(3);
-                return (rawValue >> 3 & 0x1FFFFF);
+                stream.Position = position;
             }
-
-            if ((lsb & 0x0F) == 0x8)
-            {
-                long rawValue = GetBigEnidan(4);
-                return (rawValue >> 4 & 0xFFFFFFF);
-            }
-
-            if ((lsb & 0x1F) == 0x10)
-            {
-                long rawValue = GetBigEnidan(5);
-                return (rawValue >> 5 & 0x7FFFFFFFF);
-            }
-
-            if ((lsb & 0x3F) == 0x20)
-            {
-                long rawValue = GetBigEnidan(6);
-                return (rawValue >> 6 & 0x3FFFFFFFFFF);
-            }
-
-            if ((lsb & 0x7F) == 0x40)
-            {
-                long rawValue = GetBigEnidan(7);
-                return (rawValue >> 7 & 0x1FFFFFFFFFFFF);
-            }
-
-            return 0;
         }
 
         /// <summary>

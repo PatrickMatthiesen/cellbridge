@@ -1,15 +1,92 @@
+using CellBridge.Storage.Abstractions;
 using System.Data;
+using System.Runtime.CompilerServices;
+using System.Xml.Linq;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace CellBridge.Storage.SqlServer;
 
-internal sealed class SqlServerRepositoryDatabase(DbContextOptions<SqlServerDocumentDbContext> options) : IRepositoryDatabase<SqlServerDocumentDbContext>
+internal sealed class SqlServerRepositoryDatabase(DbContextOptions<SqlServerDocumentDbContext> options) :
+    IRepositoryDatabase<SqlServerDocumentDbContext>, IRepositoryControlSnapshotDatabase<SqlServerDocumentDbContext>
 {
-    public SqlServerDocumentDbContext CreateContext() => new(options);
+    private readonly PooledDbContextFactory<SqlServerDocumentDbContext>? factory = SqlServerDocumentDatabase.CreateRuntimeFactory(options);
+    public SqlServerDocumentDbContext CreateContext() => factory?.CreateDbContext() ?? new(options);
     public IsolationLevel ReadIsolation => IsolationLevel.Snapshot;
     public IQueryable<ObjectRow> ObjectsAtKeys(SqlServerDocumentDbContext db, IReadOnlyList<string> keys) =>
         SqlServerDocumentDatabase.QueryObjectsAtKeys(db, keys);
+    public IQueryable<ChunkRow> ChunksAtKeys(SqlServerDocumentDbContext db, string[] keys) =>
+        SqlServerDocumentDatabase.QueryChunksAtKeys(db, keys);
+    public IAsyncEnumerable<string> ReadSelectedPartitionElementsAsync(SqlServerDocumentDbContext db, IndexedGraphScope scope,
+        long sequence, RepositoryPartitionElementSelector[] selectors) => ReadSelectedPartitionElementsCoreAsync(db, scope, sequence, selectors);
+
+    private static async IAsyncEnumerable<string> ReadSelectedPartitionElementsCoreAsync(SqlServerDocumentDbContext db,
+        IndexedGraphScope scope, long sequence, RepositoryPartitionElementSelector[] selectors, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        // Shred the XML once in the same command. XML supports compatibility
+        // level 120, and materializing selectors keeps the joins from re-parsing it.
+        var elementTable = TableName(typeof(RepositoryElementRow));
+        var visibilityTable = TableName(typeof(RepositoryVisibilityRow));
+        var sql = $$"""
+            DECLARE @requested TABLE ([Ordinal] int PRIMARY KEY, [ElementKey] varchar(64) NULL,
+                [Namespace] uniqueidentifier NULL, [First] decimal(20,0) NULL, [Last] decimal(20,0) NULL);
+            DECLARE @selectors xml = CAST({0} AS xml);
+            INSERT INTO @requested ([Ordinal], [ElementKey], [Namespace], [First], [Last])
+            SELECT s.[Node].value('(@Ordinal)[1]', 'int'), s.[Node].value('(@Key)[1]', 'varchar(64)'),
+                   s.[Node].value('(@Namespace)[1]', 'uniqueidentifier'),
+                   s.[Node].value('(@First)[1]', 'decimal(20,0)'), s.[Node].value('(@Last)[1]', 'decimal(20,0)')
+            FROM @selectors.nodes('/Selectors/Selector') AS s([Node]);
+
+            WITH matches AS (
+                SELECT [ElementKey], [Ordinal] FROM @requested WHERE [ElementKey] IS NOT NULL
+                UNION ALL
+                SELECT e.[ElementKey], r.[Ordinal]
+                FROM @requested AS r
+                JOIN {{elementTable}} AS e
+                    ON e.[SerialGuid] = r.[Namespace] AND e.[SerialValue] BETWEEN r.[First] AND r.[Last]
+                WHERE e.[ResourceId] = {1} AND e.[Lifecycle] = {2} AND e.[Partition] = {3}
+            ), first_matches AS (
+                SELECT [ElementKey], MIN([Ordinal]) AS [Ordinal] FROM matches GROUP BY [ElementKey]
+            )
+            SELECT e.[Json]
+            FROM first_matches AS m
+            JOIN {{elementTable}} AS e ON e.[ElementKey] = m.[ElementKey]
+            JOIN {{visibilityTable}} AS v ON v.[ResourceId] = e.[ResourceId] AND v.[Lifecycle] = e.[Lifecycle]
+                AND v.[Partition] = e.[Partition] AND v.[ElementKey] = e.[ElementKey]
+            WHERE e.[ResourceId] = {1} AND e.[Lifecycle] = {2} AND e.[Partition] = {3}
+                AND v.[StartSequence] <= {4} AND (v.[EndSequence] IS NULL OR v.[EndSequence] > {4})
+            ORDER BY m.[Ordinal], e.[SerialValue], e.[ElementKey]
+            """;
+        var rows = db.Database.SqlQueryRaw<EncodedPartitionElement>(sql, EncodeSelectorsXml(selectors),
+            scope.ResourceId, scope.LifecycleGeneration, scope.TargetPartition, sequence);
+        await foreach (var row in rows.AsAsyncEnumerable().WithCancellation(ct))
+            yield return DocumentEncoding.Decode(row.Json);
+
+        string TableName(Type rowType)
+        {
+            var entity = db.Model.FindEntityType(rowType)!;
+            return db.GetService<ISqlGenerationHelper>().DelimitIdentifier(entity.GetTableName()!, entity.GetSchema())
+                .Replace("{", "{{", StringComparison.Ordinal).Replace("}", "}}", StringComparison.Ordinal);
+        }
+    }
+
+    private static string EncodeSelectorsXml(IEnumerable<RepositoryPartitionElementSelector> selectors) =>
+        new XElement("Selectors", selectors.Select(selector => new XElement("Selector",
+            new XAttribute("Ordinal", selector.Ordinal),
+            selector.ElementKey is { } key ? [new XAttribute("Key", key)] : new[]
+            {
+                new XAttribute("Namespace", selector.Namespace!.Value),
+                new XAttribute("First", selector.First!.Value),
+                new XAttribute("Last", selector.Last!.Value),
+            }))).ToString(SaveOptions.DisableFormatting);
+
+    private sealed class EncodedPartitionElement
+    {
+        public required byte[] Json { get; set; }
+    }
+
     public Task ConfigureAsync(SqlServerDocumentDbContext db, CancellationToken ct) => SqlServerDocumentDatabase.ConfigureTransactionAsync(db, ct);
     public async Task CheckHealthAsync(SqlServerDocumentDbContext db, CancellationToken ct)
     {
@@ -17,6 +94,33 @@ internal sealed class SqlServerRepositoryDatabase(DbContextOptions<SqlServerDocu
         if (await db.Database.SqlQueryRaw<int>("SELECT CAST(snapshot_isolation_state AS int) AS Value FROM sys.databases WHERE database_id=DB_ID()").SingleAsync(ct) != 1)
             throw new CellBridge.Storage.Abstractions.StorageUnavailableException("CellBridge document reads require ALLOW_SNAPSHOT_ISOLATION ON. Run explicit initialization with hosts stopped.");
     }
+    public Task<RepositoryHeadRow[]> ReadCatalogAsync(SqlServerDocumentDbContext db, DocumentCatalogKey? after, int offset, int limit, CancellationToken ct)
+    {
+        // Truncate under the column collation, even when the database default
+        // handles surrogate pairs differently. WITH TIES retains the entire last
+        // prefix for the full BIN2 and uniqueidentifier comparison.
+        const string seek = """
+            AND PathPrefix >= CONVERT(nvarchar(384), @path COLLATE Latin1_General_100_BIN2)
+            AND (PathKey > @path OR (PathKey = @path AND ResourceId > @id))
+            """;
+        var sql = $"""
+            SELECT * FROM (
+                SELECT TOP (@count) WITH TIES * FROM cellbridge_documents.repository_heads
+                WHERE IsDeleted = 0 {(after is null ? "" : seek)}
+                ORDER BY PathPrefix
+            ) candidates
+            ORDER BY PathKey, ResourceId OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY
+            """;
+        List<object> parameters = [new SqlParameter("count", (long)offset + limit),
+            new SqlParameter("limit", limit), new SqlParameter("offset", offset)];
+        if (after is not null)
+        {
+            parameters.Add(new SqlParameter("path", SqlDbType.NVarChar, -1) { Value = after.PathKey });
+            parameters.Add(new SqlParameter("id", after.ResourceId));
+        }
+        return db.Set<RepositoryHeadRow>().FromSqlRaw(sql, parameters.ToArray()).AsNoTracking().ToArrayAsync(ct);
+    }
+
     public Task<RepositoryControlRow[]> ReadControlRowsAsync(SqlServerDocumentDbContext db, Guid id, long lifecycle,
         bool includePartitions, bool includeClock, CancellationToken ct)
     {
@@ -42,6 +146,68 @@ internal sealed class SqlServerRepositoryDatabase(DbContextOptions<SqlServerDocu
             new SqlParameter("lifecycle", lifecycle)).TagWith("CellBridge coherent control batch")
             .OrderBy(row => row.Kind).ThenBy(row => row.ClientId).ThenBy(row => row.Partition).ToArrayAsync(ct);
     }
+    public async Task<RepositoryControlSnapshot?> ReadControlSnapshotAsync(SqlServerDocumentDbContext db, Guid id, CancellationToken ct)
+    {
+        // The clock row also carries the head. Keep binary JSON intact and avoid
+        // repeating the head payload for every partition and editor.
+        const string sql = """
+            SELECT c.Kind, c.EncodedJson, c.ClientId, c.[Partition], c.Sequence, c.UtcNow,
+                   CASE WHEN c.Kind=0 THEN h.PathKey END AS PathKey,
+                   CASE WHEN c.Kind=0 THEN h.PathHash END AS PathHash,
+                   h.ResourceId, h.Lifecycle, h.StateVersion, h.IsDeleted, h.PendingDeliveries, h.DeliveryBlocked
+            FROM cellbridge_documents.repository_heads h
+            CROSS APPLY (
+                SELECT 0 AS Kind, h.[Json] AS EncodedJson, CAST(NULL AS uniqueidentifier) AS ClientId,
+                       CAST(NULL AS int) AS [Partition], CAST(NULL AS bigint) AS Sequence, SYSUTCDATETIME() AS UtcNow
+                UNION ALL
+                SELECT 1, [Json], NULL, NULL, NULL, NULL
+                FROM cellbridge_documents.repository_coordination WHERE ResourceId=h.ResourceId
+                UNION ALL
+                SELECT 2, [Json], ClientId, NULL, NULL, NULL
+                FROM cellbridge_documents.repository_editors WHERE ResourceId=h.ResourceId
+                UNION ALL
+                SELECT 3, [Json], NULL, [Partition], Sequence, NULL
+                FROM cellbridge_documents.repository_partitions WHERE ResourceId=h.ResourceId AND Lifecycle=h.Lifecycle
+            ) c
+            WHERE h.ResourceId=@id
+            """;
+        var records = await db.Database.SqlQueryRaw<ControlRecord>(sql, new SqlParameter("id", id))
+            .TagWith("CellBridge coherent control snapshot")
+            .OrderBy(row => row.Kind).ThenBy(row => row.ClientId).ThenBy(row => row.Partition).ToArrayAsync(ct);
+        if (records.Length == 0) return null;
+        var first = records[0];
+        var head = new RepositoryHeadRow
+        {
+            ResourceId = first.ResourceId, PathKey = first.PathKey!, PathHash = first.PathHash!,
+            Lifecycle = first.Lifecycle, StateVersion = first.StateVersion, IsDeleted = first.IsDeleted,
+            PendingDeliveries = first.PendingDeliveries, DeliveryBlocked = first.DeliveryBlocked,
+            Json = DocumentEncoding.Decode(first.EncodedJson),
+        };
+        return new(head, records.Select(row => new RepositoryControlRow
+        {
+            Kind = row.Kind, EncodedJson = row.Kind == 0 ? null : row.EncodedJson,
+            ClientId = row.ClientId, Partition = row.Partition, Sequence = row.Sequence, UtcNow = row.UtcNow,
+        }).ToArray());
+    }
+
+    private sealed class ControlRecord
+    {
+        public int Kind { get; set; }
+        public required byte[] EncodedJson { get; set; }
+        public Guid? ClientId { get; set; }
+        public int? Partition { get; set; }
+        public long? Sequence { get; set; }
+        public DateTime? UtcNow { get; set; }
+        public string? PathKey { get; set; }
+        public string? PathHash { get; set; }
+        public Guid ResourceId { get; set; }
+        public long Lifecycle { get; set; }
+        public long StateVersion { get; set; }
+        public bool IsDeleted { get; set; }
+        public int PendingDeliveries { get; set; }
+        public bool DeliveryBlocked { get; set; }
+    }
+
     public Task<DateTime> ClockAsync(SqlServerDocumentDbContext db, CancellationToken ct) => ClockCoreAsync(db, ct);
     private static async Task<DateTime> ClockCoreAsync(SqlServerDocumentDbContext db, CancellationToken ct) => DateTime.SpecifyKind(
         await db.Database.SqlQueryRaw<DateTime>("SELECT SYSUTCDATETIME() AS Value").SingleAsync(ct), DateTimeKind.Utc);

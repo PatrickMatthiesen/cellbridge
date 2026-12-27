@@ -11,6 +11,45 @@ namespace CellBridge.Lists.PostgreSql.Tests;
 public sealed class WriteRoundTripRegressionTests(ListDatabaseFixture database)
 {
     [PostgreSqlFact]
+    public async Task FreshCreateCollectsExpiredReceiptsAcrossListsBeforeEnforcingQuota()
+    {
+        var workspace = await database.NewWorkspaceAsync("receipt cleanup");
+        var actor = database.AdminActor;
+        var field = new ListField(Guid.NewGuid(), "Text", ListFieldType.Text);
+        var first = await database.Engine.CreateListAsync(actor, workspace, new(Guid.NewGuid(), "First", [field]));
+        var second = await database.Engine.CreateListAsync(actor, workspace, new(Guid.NewGuid(), "Second", [field]));
+        var request = new CreateRecordRequest(Guid.NewGuid(), 1, Values(field, "value"));
+        var before = await ReadStateAsync(workspace, first.Id);
+        await database.Engine.CreateRecordAsync(actor, workspace, first.Id, request);
+        var after = await ReadStateAsync(workspace, first.Id);
+        var charge = after.Bytes - before.Bytes;
+        var reclaimed = 192 + Encoding.UTF8.GetByteCount(actor.Subject) +
+            Encoding.UTF8.GetByteCount(ListValidation.CreateDigest(request));
+        await using (var expire = database.AdminSource!.CreateCommand("""
+            UPDATE cellbridge_lists.create_receipts SET expires_utc=clock_timestamp()
+            WHERE workspace_id=$1 AND list_id=$2
+            """))
+        {
+            expire.Parameters.AddWithValue(workspace);
+            expire.Parameters.AddWithValue(first.Id);
+            Assert.Equal(1, await expire.ExecuteNonQueryAsync());
+        }
+
+        var budget = after.Bytes + charge - reclaimed;
+        var engine = new PostgreSqlListEngine(database.RuntimeSource!, new ListLimits { MaxWorkspaceBytes = budget });
+        var fresh = request with { Id = Guid.NewGuid() };
+        await engine.CreateRecordAsync(actor, workspace, second.Id, fresh);
+        var state = await ReadStateAsync(workspace, first.Id);
+        Assert.Equal(budget, state.Bytes);
+        Assert.Equal(0, state.Receipts);
+        Assert.Equal(1, state.Tombstones);
+        Assert.True((await engine.CreateRecordAsync(actor, workspace, second.Id, fresh)).Replayed);
+        var error = await Assert.ThrowsAsync<ListException>(() => engine.CreateRecordAsync(actor, workspace, first.Id, request));
+        Assert.Equal(ListFailure.Conflict, error.Failure);
+        Assert.Equal(state, await ReadStateAsync(workspace, first.Id));
+    }
+
+    [PostgreSqlFact]
     public async Task CanonicalOversizeFailsBeforeContendedIdentityAndLeavesItReusable()
     {
         var workspace = await database.NewWorkspaceAsync("canonical-create-identity");

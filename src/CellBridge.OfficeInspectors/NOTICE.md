@@ -15,6 +15,11 @@ FSSHTTPD node/ZIP and OneStore property grammars used by the FSSHTTP inspector.
 WinForms rendering and hex-view helpers were removed. Parser state belongs to
 each input stream. No Fiddler assemblies or external checkout are required.
 
+The port runs the imported parsing methods as `ParseCore` overrides. The public
+`Parse` entry points release their stream references on success and failure.
+Parsed objects keep their decoded fields, including explicit binary data, without
+keeping the source stream or its backing buffer alive.
+
 The port handles both 16-bit and 32-bit data-element framing. Additional
 QueryAccess results retain their payload and child objects as opaque extensions;
 full byte consumption does not establish their semantics. Reads require complete

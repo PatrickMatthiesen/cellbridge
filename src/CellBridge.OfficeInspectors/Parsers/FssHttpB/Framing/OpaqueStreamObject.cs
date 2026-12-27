@@ -7,12 +7,12 @@ public sealed class OpaqueStreamObject : BaseStructure
     public byte[] Payload { get; private set; } = [];
     public List<OpaqueStreamObject> Children { get; } = [];
 
-    public override void Parse(Stream stream) => Parse(stream, 0);
+    protected override void ParseCore(Stream stream) => Parse(stream, 0);
 
     private void Parse(Stream stream, int depth)
     {
         if (depth >= 64) throw new InvalidDataException("Extension nesting limit exceeded.");
-        base.Parse(stream);
+        using var input = BeginParse(stream);
         var header = new StreamObjectHeader().TryParse(stream);
         int compound;
         int length;

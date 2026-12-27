@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Xml;
 using System.Xml.Linq;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
@@ -11,7 +12,7 @@ internal sealed class WordPackage : IDisposable
     internal static readonly XNamespace Mc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
     private static readonly XNamespace Relationships = "http://schemas.openxmlformats.org/package/2006/relationships";
     private static readonly XNamespace ContentTypes = "http://schemas.openxmlformats.org/package/2006/content-types";
-    private const string ContentTypesPart = "[Content_Types].xml";
+    private const string ContentTypesPart = OfficePackageView.ContentTypesPath;
     private const string Transitional = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     private const string Strict = "http://purl.oclc.org/ooxml/wordprocessingml/main";
     private static readonly OfficePackageLimits ZipLimits = new();
@@ -28,24 +29,24 @@ internal sealed class WordPackage : IDisposable
     private HashSet<int>? _commentIds;
     private int _nextCommentId;
 
-    internal WordPackage(byte[] bytes)
+    internal static void CheckSize(byte[] bytes)
     {
         if (bytes.LongLength > ZipLimits.MaxPackageBytes)
             throw new InvalidDataException("The Word document exceeds the package size limit.");
+    }
+
+    internal sealed record PartNames(string Document, string? Styles, string? Comments);
+    internal PartNames Parts => new(_documentPart, _stylesPart, _commentsPart);
+
+    internal WordPackage(RawOfficeZip.Snapshot snapshot, PartNames? parts = null)
+    {
+        var bytes = snapshot.Bytes;
+        CheckSize(bytes);
         _budget.Charge(bytes.LongLength);
-        _zip = new RawOfficeZip(bytes, ZipLimits.MaxExpandedBytes, _budget);
+        _zip = snapshot.Open(ZipLimits, _budget);
         try
         {
-            using var stream = new MemoryStream(bytes, writable: false);
-            using var package = WordprocessingDocument.Open(stream, false, new OpenSettings
-            {
-                MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013),
-            });
-            if (package.DocumentType != WordprocessingDocumentType.Document || package.MainDocumentPart is not { } main)
-                throw new InvalidDataException("Expected a .docx document with a main Word part.");
-            _documentPart = PartName(main);
-            _stylesPart = main.StyleDefinitionsPart is { } styles ? PartName(styles) : null;
-            _commentsPart = main.WordprocessingCommentsPart is { } comments ? PartName(comments) : null;
+            (_documentPart, _stylesPart, _commentsPart) = parts ?? FindParts(_zip, _budget);
             _document = _zip.ReadXml(_documentPart, _budget);
             W = _document.Root?.Name.Namespace ?? XNamespace.None;
             if ((W.NamespaceName is not Transitional and not Strict) || _document.Root?.Name != W + "document")
@@ -54,17 +55,39 @@ internal sealed class WordPackage : IDisposable
             _paragraphIds = _document.Descendants(W + "p").Select(StableId).OfType<string>()
                 .ToHashSet(StringComparer.Ordinal);
         }
-        catch (OpenXmlPackageException exception)
-        {
-            _zip.Dispose();
-            throw new InvalidDataException("The Word package is invalid.", exception);
-        }
         catch
         {
             _zip.Dispose();
             throw;
         }
     }
+
+    private static PartNames FindParts(RawOfficeZip zip, PackageMemoryBudget budget)
+    {
+        try
+        {
+            using var view = OfficePackageView.Open(zip, budget);
+            using var package = WordprocessingDocument.Open(view, new OpenSettings
+            {
+                MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013),
+            });
+            if (package.DocumentType != WordprocessingDocumentType.Document || package.MainDocumentPart is not { } main)
+                throw new InvalidDataException("Expected a .docx document with a main Word part.");
+            return new(PartName(main), main.StyleDefinitionsPart is { } styles ? PartName(styles) : null,
+                main.WordprocessingCommentsPart is { } comments ? PartName(comments) : null);
+        }
+        catch (Exception exception) when (exception is not InvalidDataException &&
+            exception is OpenXmlPackageException or XmlException or IOException or ArgumentException or FormatException or InvalidOperationException)
+        {
+            throw new InvalidDataException("The Word package is invalid.", exception);
+        }
+    }
+
+    // Only the main document and style trees survive disposal. Charge 256 bytes per
+    // minimal four-byte element, allowing for LINQ to XML nodes, names, UTF-16 values,
+    // paragraph arrays, normalized IDs and style/paragraph dictionary entries.
+    internal long TreeCacheBytes => 64 * (_zip.PartLength(_documentPart) +
+        (_stylesPart is null ? 0 : _zip.PartLength(_stylesPart)));
 
     internal XElement Body { get; }
     internal XNamespace W { get; }

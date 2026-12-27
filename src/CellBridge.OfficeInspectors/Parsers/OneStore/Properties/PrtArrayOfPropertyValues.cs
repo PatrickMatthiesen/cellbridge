@@ -41,16 +41,16 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// This method is used to deserialize the prtArrayOfPropertyValues from the specified byte array and start index.
         /// </summary>
         /// <param name="s">A stream containing PrtArrayOfPropertyValues structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.CProperties = ReadUint();
             if (this.CProperties> 0)
             {
                 this.Prid = new PropertyID();
                 this.Prid.Parse(s);
+                if (this.CProperties > (s.Length - s.Position) / sizeof(ushort))
+                    throw new InvalidDataException("Property set count exceeds the remaining payload.");
                 this.Data = new PropertySet[this.CProperties];
-                List<PropertySet> tempDataList = new List<PropertySet>();
                 for (int i = 0; i < this.CProperties; i++)
                 {
                     this.Data[i] = new PropertySet();

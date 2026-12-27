@@ -188,6 +188,12 @@ public sealed class RealTimeRenewalTests
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
         await using var app = builder.Build();
+        var authorization = new List<string>();
+        app.Use((context, next) =>
+        {
+            authorization.Add(context.Request.Headers.Authorization.ToString());
+            return next(context);
+        });
         app.UseWebSockets();
         app.MapGet("/signalr/negotiate", () => Results.Text(
             """{"TryWebSockets":true,"ProtocolVersion":"1.4","ConnectionToken":"connection"}""", "application/json"));
@@ -209,10 +215,13 @@ public sealed class RealTimeRenewalTests
         await app.StartAsync(timeout.Token);
         var origin = new Uri(app.Urls.Single());
         using var http = new HttpClient();
-        var transport = new HttpCellBridgeTransport(http, origin);
+        int tokens = 0;
+        var transport = new HttpCellBridgeTransport(http, origin,
+            bearerTokenProvider: _ => ValueTask.FromResult($"rtc-{++tokens}"));
         var target = new RealTimeConnectionTarget(origin, "ticket", null, Guid.NewGuid().ToString("B"));
         var channel = Assert.IsAssignableFrom<ICellBridgeRealTimeChannel>(await transport.TryConnectRealTimeAsync(target, timeout.Token));
 
+        Assert.Equal(["Bearer rtc-1", "Bearer rtc-2"], authorization);
         var disposal = channel.DisposeAsync().AsTask();
         try
         {
@@ -262,6 +271,90 @@ public sealed class RealTimeRenewalTests
         await using var channel = await transport.TryConnectRealTimeAsync(target, timeout.Token);
         Assert.Null(channel);
         await accepted.Task.WaitAsync(timeout.Token);
+    }
+
+    [Theory]
+    [InlineData(64 * 1024)]
+    [InlineData(1024 * 1024)]
+    public void ReceiveFrameBufferDropsLargeBackingArrays(int capacity)
+    {
+        using var frame = new MemoryStream(capacity);
+        frame.SetLength(capacity);
+        frame.Position = capacity;
+        var buffer = frame.GetBuffer();
+
+        ClassicSignalRChannel.ResetFrameBuffer(frame);
+
+        Assert.Equal(0, frame.Length);
+        Assert.Equal(0, frame.Position);
+        if (capacity == 64 * 1024)
+            Assert.Same(buffer, frame.GetBuffer());
+        else
+            Assert.Equal(0, frame.Capacity);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FragmentedSignalRMessagesHonorTheFrameLimit(bool exceedsLimit)
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        await using var app = builder.Build();
+        app.UseWebSockets();
+        app.MapGet("/signalr/negotiate", () => Results.Text(
+            """{"TryWebSockets":true,"ProtocolVersion":"1.4","ConnectionToken":"connection"}""", "application/json"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var releasePeer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.MapGet("/signalr/connect", async (HttpContext context) =>
+        {
+            using var socket = await context.WebSockets.AcceptWebSocketAsync();
+            await socket.SendAsync("""{"S":1}"""u8.ToArray().AsMemory(), WebSocketMessageType.Text, true, timeout.Token);
+            var frame = new byte[1024 * 1024 + (exceedsLimit ? 1 : 0)];
+            Array.Fill(frame, (byte)' ');
+            """{"M":["large"]}"""u8.CopyTo(frame);
+            await socket.SendAsync(frame.AsMemory(0, 512 * 1024), WebSocketMessageType.Text, false, timeout.Token);
+            await socket.SendAsync(frame.AsMemory(512 * 1024), WebSocketMessageType.Text, true, timeout.Token);
+            if (exceedsLimit)
+            {
+                await releasePeer.Task.WaitAsync(timeout.Token);
+                return;
+            }
+
+            await socket.SendAsync("""{"M":["next"]}"""u8.ToArray().AsMemory(), WebSocketMessageType.Text, true, timeout.Token);
+            var close = await socket.ReceiveAsync(new byte[1024].AsMemory(), timeout.Token);
+            if (close.MessageType == WebSocketMessageType.Close)
+                await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, timeout.Token);
+        });
+
+        await app.StartAsync(timeout.Token);
+        var origin = new Uri(app.Urls.Single());
+        using var http = new HttpClient(new HttpClientHandler { UseProxy = false });
+        var transport = new HttpCellBridgeTransport(http, origin);
+        var target = new RealTimeConnectionTarget(origin, "ticket", null, Guid.NewGuid().ToString("B"));
+        try
+        {
+            await using var channel = Assert.IsAssignableFrom<ICellBridgeRealTimeChannel>(
+                await transport.TryConnectRealTimeAsync(target, timeout.Token));
+            await using var notifications = channel.ReadNotificationsAsync(timeout.Token).GetAsyncEnumerator();
+            if (exceedsLimit)
+            {
+                var error = await Assert.ThrowsAsync<IOException>(() => notifications.MoveNextAsync().AsTask());
+                Assert.IsType<InvalidDataException>(error.InnerException);
+            }
+            else
+            {
+                Assert.True(await notifications.MoveNextAsync());
+                Assert.Equal("\"large\"", notifications.Current);
+                Assert.True(await notifications.MoveNextAsync());
+                Assert.Equal("\"next\"", notifications.Current);
+            }
+        }
+        finally
+        {
+            releasePeer.TrySetResult();
+        }
     }
 
     private static WebApplicationBuilder CreateBuilder()

@@ -31,7 +31,7 @@ public sealed class WordPictureInsertTests
         Assert.Equal("First", Assert.Single(view.Paragraphs[0].Runs).Text);
         Assert.Equal("Second", Assert.Single(view.Paragraphs[2].Runs).Text);
         var picture = Assert.IsType<WordPictureLayout>(view.Layout.Blocks[1].Picture);
-        Assert.Equal(new WordPictureLayout($"data:{contentType};base64,{data}", 120.5, 65.25, Picture.Alt, "left", true,
+        Assert.Equal(new WordPictureLayout(new BrowserImage(Convert.FromBase64String(data), contentType), 120.5, 65.25, Picture.Alt, "left", true,
             "Picture 1", true), picture);
 
         output.Position = 0;
@@ -167,7 +167,7 @@ public sealed class WordPictureInsertTests
     {
         using var input = CreatePackage();
         var error = Assert.Throws<InvalidDataException>(() => WordEditingPackage.InsertPicture(input, Picture with { Data = data }));
-        Assert.Equal("Use base64 PNG or JPEG picture data within the browser's image limits.", error.Message);
+        Assert.Equal(BrowserImage.UploadError, error.Message);
     }
 
     [Fact]

@@ -20,6 +20,33 @@ internal sealed partial class EfListEngine
     // Private encoding may change across releases; default keys are ephemeral per engine.
     private const string ContinuationPurpose = "CellBridge.Lists.Page.v3";
 
+    private static void ValidateActor(ListActor actor)
+    {
+        ArgumentNullException.ThrowIfNull(actor);
+        try { ListAuthorizationValidation.ValidateActor(actor); }
+        catch (ArgumentException) { throw new ListException(ListFailure.Forbidden, "The actor is missing or invalid."); }
+    }
+
+    private static IQueryable<MembershipRow> MembershipsFor(ListDbContext db, string subject)
+    {
+        var query = db.Memberships.Where(row => row.Subject == subject);
+#if CELLBRIDGE_SQLSERVER
+        var key = SHA256.HashData(Encoding.Unicode.GetBytes(subject));
+        query = query.Where(row => EF.Property<byte[]>(row, "SubjectKey") == key);
+#endif
+        return query;
+    }
+
+    private static IQueryable<ListGrantRow> GrantsFor(ListDbContext db, string subject)
+    {
+        var query = db.ListGrants.Where(row => row.Subject == subject);
+#if CELLBRIDGE_SQLSERVER
+        var key = SHA256.HashData(Encoding.Unicode.GetBytes(subject));
+        query = query.Where(row => EF.Property<byte[]>(row, "SubjectKey") == key);
+#endif
+        return query;
+    }
+
     private async Task<OperationAuthorization?> AuthorizeOperationAsync(ListActor actor, Guid workspaceId,
         IReadOnlyList<(Guid? ListId, ListAuthorizationAction Action)> requirements, CancellationToken ct)
     {

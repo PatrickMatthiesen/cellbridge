@@ -8,7 +8,8 @@ internal sealed record BrowserWorkbookDimension(string Sheet, bool Row, int Inde
 
 internal static partial class BrowserWorkbook
 {
-    internal static MemoryStream Apply(Stream input, BrowserChange[]? changes, BrowserWorkbookDimension[] dimensions) =>
+    internal static MemoryStream Apply(Stream input, BrowserChange[]? changes, BrowserWorkbookDimension[] dimensions,
+        BrowserFormula.CalculationCache? cache = null) =>
         WithWorkbook(input, (workbook, packageKey, reuse) =>
         {
             if (workbook.BlocksPlainEdits())
@@ -20,12 +21,13 @@ internal static partial class BrowserWorkbook
             if (changes is { Length: > 0 })
             {
                 changed = ApplyChanges(workbook, calculator, changes, persist: true, out var valuesChanged, edits);
-                StartCalculation(calculator, packageKey, edits, reuse, previewMatches: changes.All(static change => change.Format is null));
+                StartCalculation(cache, calculator, packageKey, edits, reuse,
+                    previewMatches: changes.All(static change => change.Format is null));
                 if (valuesChanged)
                     BrowserWorkbookCharts.RefreshCaches(workbook, calculator);
             }
             else
-                StartCalculation(calculator, packageKey, edits: null, reuse);
+                StartCalculation(cache, calculator, packageKey, edits: null, reuse);
 
             var sheets = workbook.VisibleWorksheets(MaxSheets).ToDictionary(sheet => sheet.Name, StringComparer.Ordinal);
             foreach (var group in dimensions.GroupBy(dimension => dimension.Sheet, StringComparer.Ordinal))
@@ -43,8 +45,8 @@ internal static partial class BrowserWorkbook
                 workbook.MarkSheetChanged(sheet.SheetId);
                 changed = true;
             }
-            return changed ? SaveCalculation(workbook, calculator) : workbook.UnchangedForEditor();
-        });
+            return changed ? SaveCalculation(cache, workbook, calculator, out _) : workbook.UnchangedForEditor();
+        }, trackCalculation: cache is not null);
 }
 
 internal static partial class BrowserWorkbookStructure

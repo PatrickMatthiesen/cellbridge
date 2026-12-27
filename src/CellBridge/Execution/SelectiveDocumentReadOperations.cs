@@ -22,8 +22,7 @@ public sealed partial class CellBridgeDocumentService
         Guid resourceId, CellBridgeActor actor, CancellationToken cancellationToken)
     {
         var observed = await CurrentAsync(resourceId, cancellationToken);
-        if (_externalAuthorization is not null || _access is not null || _policy is not StoredGrantAuthorizationPolicy ||
-            observed.NextEditorExpiryUtc is not null)
+        if (!UsesStoredGrants || observed.NextEditorExpiryUtc is not null)
             return (await ReadAuthorizedMetadataAsync(observed, actor, cancellationToken), null);
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -31,11 +30,12 @@ public sealed partial class CellBridgeDocumentService
         return (observed, participant => Access(participant, observed));
     }
 
-    private async ValueTask<DocumentHead> ReadAuthorizedMetadataAsync(DocumentHead observed, CellBridgeActor actor,
+    internal async ValueTask<DocumentHead> ReadAuthorizedMetadataAsync(DocumentHead observed, CellBridgeActor actor,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         actor = await AuthorizeActorAsync(actor, observed, DocumentAccess.Read, cancellationToken, fresh: actor.Authorization is null);
-        var current = await RevalidateReadStateAsync(observed, cancellationToken) ?? throw MissingDocument();
+        var current = await RevalidateAfterAuthorizationAsync(observed, cancellationToken) ?? throw MissingDocument();
         Demand(actor, current, DocumentAccess.Read);
         return await RefreshPresenceAsync(current, actor, cancellationToken);
     }
@@ -46,7 +46,7 @@ public sealed partial class CellBridgeDocumentService
         var observed = await provider.Documents.FindAsync(new DocumentIdentity.Path(pathKey), cancellationToken);
         if (observed is null) return null;
         actor = await AuthorizeActorAsync(actor, observed, DocumentAccess.Read, cancellationToken, fresh: actor.Authorization is null);
-        var current = await RevalidateReadStateAsync(observed, cancellationToken);
+        var current = await RevalidateAfterAuthorizationAsync(observed, cancellationToken);
         if (current is null) return null;
         Demand(actor, current, DocumentAccess.Read);
         return await RefreshPresenceAsync(current, actor, cancellationToken);
@@ -105,7 +105,14 @@ public sealed partial class CellBridgeDocumentService
 
     /// <summary>Returns headers and verified canonical bytes from one immutable selection.</summary>
     public async ValueTask<DocumentDownload> OpenDocumentAsync(DocumentIdentity identity, ulong? revisionNumber, CellBridgeActor actor,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        (await OpenDocumentIfAsync(identity, revisionNumber, actor, static (_, _, _) => true, cancellationToken)).Download!;
+
+    // Conditional HTTP reads must evaluate validators and open bytes from the same
+    // selection. Even a skipped open must pass the final access and lifecycle check.
+    internal async ValueTask<(DocumentDownload? Download, DocumentAccess Access)> OpenDocumentIfAsync(
+        DocumentIdentity identity, ulong? revisionNumber,
+        CellBridgeActor actor, Func<DocumentHead, DocumentPackage, DateTime, bool> shouldOpen, CancellationToken cancellationToken)
     {
         var head = await provider.Documents.FindAsync(identity, cancellationToken) ?? throw MissingDocument();
         actor = await AuthorizeActorAsync(actor, head, DocumentAccess.Read, cancellationToken, fresh: actor.Authorization is null);
@@ -128,15 +135,22 @@ public sealed partial class CellBridgeDocumentService
             if (package.RevisionNumber != head.LatestRevisionNumber)
                 throw new StorageCorruptionException("The current package disagrees with the latest revision number.");
         }
-        var stream = await provider.OpenSelectedPackageAsync(head, package, cancellationToken);
+        var stream = shouldOpen(head, package, modifiedUtc)
+            ? await provider.OpenSelectedPackageAsync(head, package, cancellationToken) : null;
         try
         {
             var current = await CurrentAsync(head.ResourceId, cancellationToken);
-            Demand(actor, current, DocumentAccess.Read);
+            var access = Demand(actor, current, DocumentAccess.Read);
             if (current.LifecycleGeneration != package.LifecycleGeneration) throw new UnauthorizedAccessException("The document lifecycle changed.");
-            return new(head, package, stream, modifiedUtc);
+            // Return access from the final check, while the bytes and metadata stay
+            // paired with the original immutable selection.
+            return (stream is null ? null : new DocumentDownload(head, package, stream, modifiedUtc), access);
         }
-        catch { await stream.DisposeAsync(); throw; }
+        catch
+        {
+            if (stream is not null) await stream.DisposeAsync();
+            throw;
+        }
     }
 
     private static void ValidateRevision(DocumentHead current, DocumentRevisionRecord revision, ulong? selection = null)

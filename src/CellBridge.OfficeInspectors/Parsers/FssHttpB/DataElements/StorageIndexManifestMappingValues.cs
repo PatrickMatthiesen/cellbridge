@@ -34,9 +34,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the StorageIndexManifestMappingValues structure.
         /// </summary>
         /// <param name="s">A stream containing StorageIndexManifestMappingValues structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.StorageIndexManifestMapping = new bit16StreamObjectHeaderStart();
             this.StorageIndexManifestMapping.Parse(s);
             this.ManifestMappingExtendedGUID = new ExtendedGUID();

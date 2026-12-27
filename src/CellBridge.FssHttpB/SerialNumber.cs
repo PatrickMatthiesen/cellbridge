@@ -7,7 +7,7 @@ namespace CellBridge.FssHttpB;
 /// [MS-FSSHTTPB] section 2.2.1.6.
 /// Encoded as: 0x00 (null) or 0x80 followed by a 16-byte GUID and a 64-bit value.
 /// </summary>
-public sealed class SerialNumber
+public sealed class SerialNumber : IEquatable<SerialNumber>
 {
     /// <summary>Creates a serial number with the given GUID and value.</summary>
     public SerialNumber(Guid guid, ulong value)
@@ -66,8 +66,11 @@ public sealed class SerialNumber
     }
 
     /// <inheritdoc />
-    public override bool Equals(object? obj) =>
-        obj is SerialNumber other && other.Guid == Guid && other.Value == Value;
+    public override bool Equals(object? obj) => Equals(obj as SerialNumber);
+
+    /// <inheritdoc />
+    public bool Equals(SerialNumber? other) =>
+        other is not null && other.Guid == Guid && other.Value == Value;
 
     /// <inheritdoc />
     public override int GetHashCode() => HashCode.Combine(Guid, Value);

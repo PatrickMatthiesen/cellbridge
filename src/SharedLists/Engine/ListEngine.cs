@@ -74,9 +74,9 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
                     join schema in db.ListSchemas.AsNoTracking()
                         on new { list.WorkspaceId, list.ListId, list.SchemaVersion }
                         equals new { schema.WorkspaceId, schema.ListId, schema.SchemaVersion }
-                    join grant in db.ListGrants.AsNoTracking()
+                    join grant in GrantsFor(db, actor.Subject).AsNoTracking()
                         on new { list.WorkspaceId, list.ListId } equals new { grant.WorkspaceId, grant.ListId }
-                    where list.WorkspaceId == workspaceId && grant.Subject == actor.Subject && grant.Access != 0 &&
+                    where list.WorkspaceId == workspaceId && grant.Access != 0 &&
                           (!after.HasValue || ListDbContext.UuidKey(list.ListId).CompareTo(ListDbContext.UuidKey(after.Value)) > 0)
                     orderby ListDbContext.UuidKey(list.ListId)
                     select new { list.ListId, schema.Definition })
@@ -495,9 +495,9 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
                 authorization.Decisions.Any(x => x.First.Action == ListAuthorizationAction.CreateList && x.Second.Allowed),
                 false);
         }
-        var membership = await (from member in db.Memberships.AsNoTracking()
+        var membership = await (from member in MembershipsFor(db, subject).AsNoTracking()
             join workspace in db.Workspaces.AsNoTracking() on member.WorkspaceId equals workspace.WorkspaceId
-            where member.WorkspaceId == workspaceId && member.Subject == subject && workspace.AuthorizationMode == "builtin"
+            where member.WorkspaceId == workspaceId && workspace.AuthorizationMode == "builtin"
             select new { member.CanCreateLists, member.CanManageGrants, workspace.SecurityAuditCount })
             .SingleOrDefaultAsync(ct);
         if (membership is null) throw Forbidden();
@@ -515,8 +515,8 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
             if (!authorization.Allows(listId, required)) throw NotFound();
             return;
         }
-        var access = await db.ListGrants.AsNoTracking()
-            .Where(row => row.WorkspaceId == workspaceId && row.ListId == listId && row.Subject == subject)
+        var access = await GrantsFor(db, subject).AsNoTracking()
+            .Where(row => row.WorkspaceId == workspaceId && row.ListId == listId)
             .Select(row => (int?)row.Access).SingleOrDefaultAsync(ct);
         if (access is null || ((ListAccess)access.Value & required) != required) throw NotFound();
     }
@@ -570,10 +570,10 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
                 join schema in db.ListSchemas.AsNoTracking()
                     on new { list.WorkspaceId, list.ListId, list.SchemaVersion }
                     equals new { schema.WorkspaceId, schema.ListId, schema.SchemaVersion }
-                join grant in db.ListGrants.AsNoTracking()
+                join grant in GrantsFor(db, subject).AsNoTracking()
                     on new { list.WorkspaceId, list.ListId } equals new { grant.WorkspaceId, grant.ListId }
                 where list.WorkspaceId == workspaceId && targetIds.Contains(list.ListId) &&
-                      grant.Subject == subject && (grant.Access & (int)ListAccess.Read) != 0
+                      (grant.Access & (int)ListAccess.Read) != 0
                 select new { list.ListId, schema.Definition }).ToDictionaryAsync(row => row.ListId,
                 row => row.Definition, ct)
             : await (from list in db.Lists.AsNoTracking()

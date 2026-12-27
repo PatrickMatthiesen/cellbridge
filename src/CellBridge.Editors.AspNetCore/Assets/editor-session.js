@@ -5,6 +5,7 @@ import { createPresence } from './editor-presence.js';
 
     const autosaveDelay = 1500;
     const heartbeatInterval = 5000;
+    const leaseInterval = 10000;
     const presenceTimeout = 10000;
     const maxPresenceBackoff = 60000;
     const reopenMessage = 'This editing session changed on the server. Review and copy any local changes before reopening the file.';
@@ -101,9 +102,13 @@ import { createPresence } from './editor-presence.js';
         if (!url || !window.crypto?.randomUUID) return;
 
         const tabId = window.crypto.randomUUID();
-        const view = createPresence({ url, presenceScope, tabId, snapshot, presence, wake });
+        const view = createPresence({ url, presenceScope, tabId, snapshot, presence, live, fallback });
+        const listeners = new AbortController();
+        const options = { signal: listeners.signal };
         let timer;
         let pollController;
+        let renewing;
+        let loading;
         let leaveRequest;
         let joined = false;
         let pageAway = false;
@@ -119,21 +124,32 @@ import { createPresence } from './editor-presence.js';
             return !stopped && !pageAway && document.visibilityState !== 'hidden' && online();
         }
 
-        function send(csrfToken, signal, leave = false) {
+        function send(csrfToken, signal, { leave, renew } = {}) {
             return fetch(url.href, {
                 method: 'POST', credentials: 'same-origin', mode: 'same-origin',
-                cache: 'no-store', redirect: 'manual', signal, keepalive: leave,
+                cache: 'no-store', redirect: 'manual', signal, keepalive: Boolean(leave),
                 headers: {
                     Accept: 'application/json', 'Content-Type': 'application/json', 'X-CellBridge-CSRF': csrfToken,
                 },
-                body: JSON.stringify(leave ? { presenceScope, tabId, leave: true }
+                body: JSON.stringify(leave || renew ? { presenceScope, tabId, leave, renew }
                     : { presenceScope, tabId, ...view.location() }),
             });
         }
 
-        function pause() {
+        function cancelSchedule() {
             window.clearTimeout(timer);
+            renewing?.abort();
+            renewing = undefined;
+        }
+
+        function cancel() {
+            cancelSchedule();
             pollController?.abort();
+            pollController = loading = undefined;
+        }
+
+        function pause() {
+            cancel();
             view.pause();
         }
 
@@ -141,7 +157,7 @@ import { createPresence } from './editor-presence.js';
             stopped = true;
             writable(message);
             pause();
-            view.stop();
+            listeners.abort();
             showSyncStatus(message);
         }
 
@@ -163,7 +179,7 @@ import { createPresence } from './editor-presence.js';
             const controller = new AbortController();
             const timeout = window.setTimeout(() => controller.abort(), presenceTimeout);
             try {
-                leaveRequest = send(data.csrfToken, controller.signal, true);
+                leaveRequest = send(data.csrfToken, controller.signal, { leave: true });
                 const response = await leaveRequest;
                 controller.signal.throwIfAborted();
                 const failure = presenceFailure(presenceStatus(response));
@@ -177,18 +193,56 @@ import { createPresence } from './editor-presence.js';
             }
         }
 
-        function wake() {
-            if (!active() || pollController || leaveRequest) return;
-            window.clearTimeout(timer);
-            void poll();
+        // Keep the 20-second tab lease tied to current sign-in and CSRF credentials.
+        // This exchange does not fetch document metadata or drive synchronization.
+        async function renew() {
+            if (!active() || !view.connected) return;
+            const data = current();
+            if (!data) return;
+            const controller = renewing = new AbortController();
+            const timeout = window.setTimeout(() => controller.abort(), heartbeatInterval);
+            try {
+                const response = await send(data.csrfToken, controller.signal, { renew: true });
+                controller.signal.throwIfAborted();
+                const status = presenceStatus(response);
+                // A missing lease can rejoin. A full HTTP check distinguishes
+                // an expired tab from a changed document generation.
+                const failure = status === 409 ? '' : presenceFailure(status);
+                if (status === 204) timer = window.setTimeout(renew, leaseInterval);
+                else if (failure) stop(failure);
+                else view.failed();
+            } catch {
+                if (controller === renewing) view.failed();
+            } finally {
+                window.clearTimeout(timeout);
+                if (controller === renewing) renewing = undefined;
+            }
         }
 
-        async function poll() {
+        function fallback() {
+            cancel();
+            if (active()) timer = window.setTimeout(wake, 0);
+        }
+
+        function live(peer) {
+            if (!active() || (loading?.version === peer.version && loading.canWrite === peer.canWrite)) return;
+            // A newer version or permission must invalidate a slower content load.
+            pollController?.abort();
+            void synchronize(peer);
+        }
+
+        function wake() {
+            if (!active() || pollController || leaveRequest || view.connected) return;
+            window.clearTimeout(timer);
+            void synchronize();
+        }
+
+        async function synchronize(update) {
             const initial = current();
             if (!initial) return;
             const { csrfToken, version: initialVersion } = initial;
             const start = capture();
-            const sequence = view.sequence;
+            loading = update;
             const controller = new AbortController();
             const { signal } = controller;
             pollController = controller;
@@ -200,19 +254,21 @@ import { createPresence } from './editor-presence.js';
 
             try {
                 joined = true;
-                const response = await send(csrfToken, signal);
-                signal.throwIfAborted();
-                const status = presenceStatus(response);
-                if (!response.ok || status === 401) throw Object.assign(new Error('Presence request failed.'), { status });
-                const peer = await response.json();
-                signal.throwIfAborted();
-                if (typeof peer?.version !== 'string' || !peer.version || typeof peer.canWrite !== 'boolean'
-                    || !Array.isArray(peer.collaborators)) throw new Error('Invalid presence response.');
+                let peer = update;
+                if (!peer) {
+                    const response = await send(csrfToken, signal);
+                    signal.throwIfAborted();
+                    const status = presenceStatus(response);
+                    if (!response.ok || status === 401) throw Object.assign(new Error('Presence request failed.'), { status });
+                    peer = await response.json();
+                    signal.throwIfAborted();
+                    if (typeof peer?.version !== 'string' || !peer.version || typeof peer.canWrite !== 'boolean'
+                        || !Array.isArray(peer.collaborators)) throw new Error('Invalid presence response.');
+                }
 
                 const local = current();
                 if (!local) return;
                 const localVersion = local.version;
-                view.heartbeat(peer, sequence);
                 const previousGrant = canWrite;
                 if (previousGrant !== undefined && previousGrant !== peer.canWrite) grantPending = true;
                 canWrite = peer.canWrite;
@@ -257,20 +313,25 @@ import { createPresence } from './editor-presence.js';
                 }
                 showSyncStatus(pending);
                 delay = heartbeatInterval;
+                if (!update) view.heartbeat(peer);
             } catch (error) {
-                if (signal.aborted && !timedOut) return;
+                if (controller !== pollController || signal.aborted && !timedOut) return;
                 const failure = presenceFailure(error?.status);
                 if (failure) stop(failure);
                 else {
                     delay = Math.min(delay * 2, maxPresenceBackoff);
+                    cancelSchedule();
                     view.pause();
                     showSyncStatus(pending || 'Shared updates are temporarily unavailable. Reconnecting…');
                 }
             } finally {
                 window.clearTimeout(timeout);
-                pollController = undefined;
-                if (active() && !leaveRequest) {
-                    timer = window.setTimeout(wake, signal.aborted && !timedOut ? 0 : delay);
+                if (controller === pollController) {
+                    pollController = loading = undefined;
+                    if (active() && !leaveRequest) {
+                        if (!view.connected) timer = window.setTimeout(wake, delay);
+                        else if (!update) timer = window.setTimeout(renew, leaseInterval);
+                    }
                 }
             }
         }
@@ -278,16 +339,16 @@ import { createPresence } from './editor-presence.js';
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'hidden') void leave();
             else wake();
-        });
+        }, options);
         window.addEventListener('pagehide', () => {
             pageAway = true;
             void leave();
-        });
+        }, options);
         window.addEventListener('pageshow', () => {
             if (!pageAway) return;
             pageAway = false;
             wake();
-        });
+        }, options);
         function disconnected() {
             if (stopped) return;
             reconnecting = true;
@@ -296,11 +357,11 @@ import { createPresence } from './editor-presence.js';
             showSyncStatus(offlineMessage);
         }
 
-        window.addEventListener('offline', disconnected);
+        window.addEventListener('offline', disconnected, options);
         window.addEventListener('online', () => {
             if (reconnecting && !stopped) showSyncStatus(reconnectingMessage);
             wake();
-        });
+        }, options);
         if (online()) wake();
         else disconnected();
         return {
@@ -539,7 +600,7 @@ import { createPresence } from './editor-presence.js';
             link.href = url;
             link.download = 'cellbridge-local-edits.txt';
             link.click();
-            window.setTimeout(() => URL.revokeObjectURL(url), 0);
+            window.setTimeout(() => URL.revokeObjectURL(url), 30000);
         });
         return (visible, modal, sessionChanged) => {
             actions.hidden = !visible;
@@ -883,7 +944,7 @@ import { createPresence } from './editor-presence.js';
         function collaborate(options) {
             if (collaboration) return;
             collaboration = startCollaboration(options,
-                () => ({ revision, safe: !dirty() && !inFlight && !flushing && !composing && !recoveryMessage }),
+                () => ({ revision, safe: !draftDirty && !dirty() && !inFlight && !flushing && !composing && !recoveryMessage }),
                 (message, { resumeAutomatic = false, requireManualSave = false } = {}) => {
                     writeBlock = message;
                     if (requireManualSave) saveHold = { required: true };
@@ -929,7 +990,7 @@ import { createPresence } from './editor-presence.js';
             } }));
         }
         return {
-            changed, flush, post, collaborate, setRecoveryNeeded, setDraftDirty, resumeAutomatic,
+            changed, flush, post, collaborate, setRecoveryNeeded, setDraftDirty, resumeAutomatic, reportFileAction,
             get draftDirty() { return draftDirty; },
             isSaveUnavailable: error => error instanceof SaveUnavailableError,
             get saveBlock() { return saveBlock(); },

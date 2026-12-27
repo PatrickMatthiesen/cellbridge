@@ -9,6 +9,25 @@ namespace CellBridge.Mcp.AspNetCore;
 
 internal static class McpTransportAuthorization
 {
+    internal static async Task ValidateConfigurationAsync(IServiceProvider services, CellBridgeMcpOptions options)
+    {
+        var schemes = services.GetRequiredService<IAuthenticationSchemeProvider>();
+        if (await schemes.GetSchemeAsync(options.BearerScheme) is null)
+            throw new InvalidOperationException($"The MCP bearer scheme '{options.BearerScheme}' is not registered.");
+        if (options.AuthorizationPolicy is { } name)
+            await GetPolicyAsync(services.GetRequiredService<IAuthorizationPolicyProvider>(), name, options.BearerScheme);
+    }
+
+    private static async Task<AuthorizationPolicy> GetPolicyAsync(IAuthorizationPolicyProvider provider,
+        string name, string bearerScheme)
+    {
+        var policy = await provider.GetPolicyAsync(name)
+            ?? throw new InvalidOperationException($"The MCP authorization policy '{name}' is not registered.");
+        if (policy.AuthenticationSchemes.Any(scheme => scheme != bearerScheme))
+            throw new InvalidOperationException($"The MCP authorization policy '{name}' must use the selected bearer scheme '{bearerScheme}'.");
+        return policy;
+    }
+
     public static async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext invocation,
         EndpointFilterDelegate next)
     {
@@ -38,10 +57,7 @@ internal static class McpTransportAuthorization
         var options = context.RequestServices.GetRequiredService<CellBridgeMcpOptions>();
         if (options.AuthorizationPolicy is { } policyName)
         {
-            var policy = await policyProvider.GetPolicyAsync(policyName)
-                ?? throw new InvalidOperationException($"The MCP authorization policy '{policyName}' is not registered.");
-            if (policy.AuthenticationSchemes.Any(scheme => scheme != options.BearerScheme))
-                throw new InvalidOperationException("The MCP authorization policy must use the selected bearer scheme.");
+            var policy = await GetPolicyAsync(policyProvider, policyName, options.BearerScheme);
             var authorization = await authorizationService.AuthorizeAsync(principal, context, policy.Requirements);
             if (!authorization.Succeeded)
                 return Results.Forbid(authenticationSchemes: [McpBearerAuthentication.SchemeName]);

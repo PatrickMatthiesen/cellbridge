@@ -40,9 +40,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the IntermediateNodeObjectData structure.
         /// </summary>
         /// <param name="s">A stream containing IntermediateNodeObjectData structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.IntermediateNodeStart = new bit16StreamObjectHeaderStart();
             this.IntermediateNodeStart.Parse(s);
             this.SignatureHeader = new bit16StreamObjectHeaderStart();

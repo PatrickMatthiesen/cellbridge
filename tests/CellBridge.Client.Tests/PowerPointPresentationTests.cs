@@ -23,6 +23,29 @@ public sealed class PowerPointPresentationTests
     private const string Theme = "ppt/theme/theme1.xml";
 
     [Fact]
+    public void ReusesSlideViewsUntilASuccessfulEdit()
+    {
+        var presentation = PowerPointPresentation.Open(Deck());
+        var initial = presentation.ListSlides();
+        var slide = Assert.Single(initial);
+        Assert.Same(initial, presentation.ListSlides());
+        Assert.Same(slide, presentation.ReadSlide(slide.Id));
+        Assert.Throws<KeyNotFoundException>(() => presentation.SetShapeText(256, 100, "Missing"));
+        Assert.Same(initial, presentation.ListSlides());
+
+        presentation.SetShapeText(256, 2, "Updated");
+        Assert.Equal("Updated", presentation.ReadSlide(256).Shapes[0].Text);
+        Assert.Equal("Original title", slide.Shapes[0].Text);
+        presentation.SetSlideNotes(256, "Notes");
+        Assert.Equal("Notes", Assert.Single(presentation.ListSlides()).Notes);
+        var added = presentation.AddSlide(256);
+        Assert.Equal(2, presentation.ListSlides().Count);
+        presentation.DeleteSlide(added);
+        Assert.Throws<KeyNotFoundException>(() => presentation.ReadSlide(added));
+        Assert.Single(presentation.ListSlides());
+    }
+
+    [Fact]
     public void DocumentCommandsPreserveUnchangedPackagePartsAndReportNoOp()
     {
         var original = Deck();

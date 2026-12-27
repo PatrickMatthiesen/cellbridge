@@ -14,8 +14,10 @@ public class Compact64bitIntTests
     [InlineData(0x1FFFFFUL, 3)]
     [InlineData(0x200000UL, 4)]
     [InlineData(0xFFFFFFFUL, 4)]
+    [InlineData(0x10000000UL, 5)]
     [InlineData(0x100000000UL, 5)]
     [InlineData(0x7FFFFFFFFUL, 5)]
+    [InlineData(0x800000000UL, 6)]
     [InlineData(0x8000000000UL, 6)]
     [InlineData(0x3FFFFFFFFFFUL, 6)]
     [InlineData(0x40000000000UL, 7)]
@@ -34,6 +36,8 @@ public class Compact64bitIntTests
         var decoded = Compact64bitInt.Deserialize(reader);
         Assert.Equal(value, decoded.Value);
         Assert.Equal(bytes.Length, reader.Position);
+        for (int count = 0; count < bytes.Length; count++)
+            Assert.Throws<EndOfStreamException>(() => Compact64bitInt.Deserialize(new(bytes, 0, count)));
     }
 }
 
@@ -73,6 +77,18 @@ public class ExGuidTests
         var decoded = ExGuid.Deserialize(new BinaryReaderEx(bytes));
         Assert.Equal(value, decoded.Value);
         Assert.Equal(guid, decoded.Guid);
+        for (int count = 0; count < bytes.Length; count++)
+            Assert.Throws<EndOfStreamException>(() => ExGuid.Deserialize(new(bytes, 0, count)));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(8)]
+    [InlineData(16)]
+    public void InvalidPrefixFailsBeforeReadingGuid(byte prefix)
+    {
+        Assert.Throws<InvalidDataException>(() => ExGuid.Deserialize(new([prefix])));
     }
 
     [Fact]
@@ -150,21 +166,55 @@ public class StreamObjectHeaderTests
         Assert.Equal(4, decoded.HeaderSize);
     }
 
-    [Fact]
-    public void Header32Bit_LargeLength_UsesCompactInt()
+    [Theory]
+    [InlineData(32766, 4)]
+    [InlineData(32767, 7)]
+    [InlineData(32768, 7)]
+    [InlineData(40000, 7)]
+    [InlineData(0x200000, 8)]
+    [InlineData(int.MaxValue, 9)]
+    public void Header32Bit_ReserializesDecodedLength(int length, int size)
     {
-        const int length = 40000;
         var header = new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.DataElement, length);
+        Assert.Equal(length, header.Length);
         var writer = new BinaryWriterEx();
         header.Serialize(writer);
         byte[] bytes = writer.ToArray();
+        Assert.Equal(size, bytes.Length);
+        Assert.Equal(Math.Min(length, 32767), (int)(new BinaryReaderEx(bytes).ReadUInt32() >> 17));
 
-        // 4-byte header + 3-byte compact large length (40000 needs 42 bits... actually 3 bytes).
-        Assert.Equal(7, bytes.Length);
-
-        var decoded = StreamObjectHeaderStart.Parse(new BinaryReaderEx(bytes));
+        var reader = new BinaryReaderEx(bytes);
+        var decoded = Assert.IsType<StreamObjectHeaderStart32Bit>(StreamObjectHeaderStart.Parse(reader));
         Assert.Equal(length, decoded.Length);
-        Assert.Equal(7, decoded.HeaderSize);
+        Assert.Equal(size, decoded.HeaderSize);
+        Assert.Equal(0, reader.Remaining);
+
+        var roundTrip = new BinaryWriterEx();
+        decoded.Serialize(roundTrip);
+        Assert.Equal(bytes, roundTrip.ToArray());
+
+        for (int count = 0; count < size; count++)
+        {
+            var truncated = new BinaryReaderEx(bytes, 0, count);
+            Assert.Null(StreamObjectHeaderStart.Read(truncated, required: false));
+            Assert.Equal(0, truncated.Position);
+            Assert.Throws<EndOfStreamException>(() => StreamObjectHeaderStart.Parse(truncated));
+        }
+    }
+
+    [Fact]
+    public void Header32Bit_PreservesAnExplicitSentinelForAShortLength()
+    {
+        var writer = new BinaryWriterEx();
+        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.DataElement, 32767)
+            { LargeLength = new(7) }.Serialize(writer);
+        var header = new StreamObjectHeaderStart32Bit();
+        header.Deserialize(new(writer.ToArray()));
+        Assert.Equal(7, header.Length);
+        Assert.Equal(5, header.HeaderSize);
+        var copy = new BinaryWriterEx();
+        header.Serialize(copy);
+        Assert.Equal(writer.ToArray(), copy.ToArray());
     }
 
     [Fact]

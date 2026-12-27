@@ -9,6 +9,11 @@ namespace CellBridge.Lists.PostgreSql;
 
 internal sealed partial class EfListEngine
 {
+    private static Expression NumericComparison(Expression left, Expression right) => Expression.Condition(
+        Expression.OrElse(Expression.Equal(left, Expression.Constant(null, left.Type)), Expression.Equal(right, Expression.Constant(null, right.Type))),
+        Expression.Constant(null, typeof(int?)), Expression.Condition(Expression.Equal(left,right), Expression.Constant((int?)0, typeof(int?)),
+            Expression.Condition(Expression.LessThan(left,right), Expression.Constant((int?)-1, typeof(int?)), Expression.Constant((int?)1, typeof(int?)))));
+
     private static IQueryable<RecordRow> ApplyFilter(IQueryable<RecordRow> records, ListField field, RecordFilter filter)
     {
         var row = Expression.Parameter(typeof(RecordRow), "row");
@@ -17,6 +22,11 @@ internal sealed partial class EfListEngine
         {
             predicate = FieldIsNull(field, row);
             if (filter.Operator == FilterOperator.NotEqual) predicate = Expression.Not(predicate);
+        }
+        else if (filter.Operator is FilterOperator.Equal or FilterOperator.NotEqual &&
+                 FilterEquality(field, filter, row) is { } equality)
+        {
+            predicate = filter.Operator == FilterOperator.Equal ? equality : Expression.Not(equality);
         }
         else
         {

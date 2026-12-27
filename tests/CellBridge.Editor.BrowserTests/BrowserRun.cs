@@ -125,8 +125,12 @@ internal static partial class BrowserRun
     private static async Task RunScenarioAsync(IPage page, Uri library, Scenario scenario, string evidenceDirectory,
         PageFailures failures)
     {
-        var card = page.Locator($"article[data-file-name='{scenario.FileName}']");
-        await page.GotoAsync(library.AbsoluteUri);
+        var card = page.GetByRole(AriaRole.Article).Filter(new()
+        {
+            Has = page.GetByRole(AriaRole.Heading, new() { Name = scenario.FileName, Exact = true })
+        });
+        var listing = new Uri(library, "?search=" + Uri.EscapeDataString(scenario.FileName));
+        await page.GotoAsync(scenario.CreateFixture is null ? library.AbsoluteUri : listing.AbsoluteUri);
         if (scenario.CreateFixture is null)
         {
             await page.Locator("summary").Filter(new() { HasText = "New document" }).ClickAsync();
@@ -177,7 +181,7 @@ internal static partial class BrowserRun
         await page.ScreenshotAsync(new() { Path = prefix + "-narrow.png", Animations = ScreenshotAnimations.Disabled });
 
         await page.SetViewportSizeAsync(Desktop.Width, Desktop.Height);
-        await page.GotoAsync(library.AbsoluteUri);
+        await page.GotoAsync(listing.AbsoluteUri);
         var link = card.GetByRole(AriaRole.Link, new() { Name = "Download", Exact = true });
         var href = await link.GetAttributeAsync("href")
             ?? throw new InvalidOperationException($"The library download link for {scenario.FileName} has no URL.");

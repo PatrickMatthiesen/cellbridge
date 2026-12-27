@@ -37,9 +37,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ZIPFileStructure structure.
         /// </summary>
         /// <param name="s">A stream containing ZIPFileStructure structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             long startStreamPosition = s.Position;
             List<LocalFileHeader> headers = new List<LocalFileHeader>();
             while (Utilities.IsZIPFileHeaderMatch(NextFourBytes(), Utilities.LocalFileHeader))

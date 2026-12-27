@@ -595,6 +595,8 @@ internal static partial class BrowserFormula
 
         internal bool HasSteps => CanTake(1);
 
+        internal int AvailableSteps => Math.Max(0, _remaining);
+
         internal bool CanTake(int units) => _remaining >= units;
 
         internal bool Take(int units)
@@ -1016,33 +1018,19 @@ internal static partial class BrowserFormula
             if (FindRange(_sheet, arguments[1]) is not { } target)
                 return null;
             var cells = target.Cells;
+            var keys = new WorkbookRange(target.Sheet,
+                new CellRange(cells.Start, new CellAddress(cells.End.Row, cells.Start.Column)));
             var usesPattern = key.Type == ExcelCellType.String && key.RawValue!.AsSpan().IndexOfAny('*', '?', '~') >= 0;
-            for (var row = cells.Start.Row; row <= cells.End.Row; row++)
-            {
-                if (Resolve(new FormulaCell(target.Sheet, new CellAddress(row, cells.Start.Column)), depth) is not { } candidate)
-                    return null;
-                if (candidate.Type != key.Type)
-                    continue;
-
-                var matches = key.Type switch
-                {
-                    ExcelCellType.String when usesPattern => MatchesPattern(key.RawValue!, candidate.RawValue!, depth),
-                    ExcelCellType.String => MatchesText(key.RawValue!, candidate.RawValue!, depth),
-                    ExcelCellType.Boolean => IsTrue(key.RawValue) == IsTrue(candidate.RawValue),
-                    ExcelCellType.Number => key.Number == candidate.Number,
-                    _ => key.RawValue == candidate.RawValue
-                };
-                if (!matches)
-                    continue;
-
-                if (column < 1)
-                    return ValueError;
-                if (column > cells.End.Column - cells.Start.Column + 1)
-                    return ReferenceError;
-                result = Resolve(new FormulaCell(target.Sheet, new CellAddress(row, cells.Start.Column + (int)column - 1)), depth);
-                return result?.Type == ExcelCellType.Blank ? new CalculationValue(LookupBlank) : result;
-            }
-            return NotAvailableError;
+            if (FindLookupOffset(keys, key, usesPattern, reverse: false, depth) is not { } offset)
+                return null;
+            if (offset < 0)
+                return NotAvailableError;
+            if (column < 1)
+                return ValueError;
+            if (column > ColumnCount(cells))
+                return ReferenceError;
+            result = ResolveOffset(target, offset, (int)column - 1, depth);
+            return result?.Type == ExcelCellType.Blank ? new CalculationValue(LookupBlank) : result;
         }
 
         private bool MatchesText(string key, string text, int depth)
@@ -1191,6 +1179,21 @@ internal static partial class BrowserFormula
             for (var row = cells.Start.Row; row <= cells.End.Row; row++)
                 for (var column = cells.Start.Column; column <= cells.End.Column; column++)
                     yield return Resolve(new FormulaCell(target.Sheet, new CellAddress(row, column)), depth, trackCell: false);
+        }
+
+        private void ChargeSkippedCells(int depth, long units)
+        {
+            if (units <= 0)
+                return;
+            if (depth > MaxEvaluationDepth)
+                Step(depth);
+
+            var affordable = (int)Math.Min(units, Math.Min(_remaining, _budget.AvailableSteps));
+            if (affordable > 0)
+                Step(depth, affordable);
+            // Charge the affordable part before the next cell reaches either limit.
+            if (units > affordable)
+                Step(depth);
         }
 
         private void Step(int depth, int units = 1, bool track = true)

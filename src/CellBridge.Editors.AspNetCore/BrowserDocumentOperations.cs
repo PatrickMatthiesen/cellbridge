@@ -66,7 +66,8 @@ internal static partial class BrowserDocumentEndpoints
                 return Error(StatusCodes.Status400BadRequest, $"Send the current {format.Kind} version with the operation.");
 
             return await WithOpenDocumentAsync(context, id, actor, documents, format,
-                isWrite ? expectedVersion : null, operations: true, async (opened, access) =>
+                isWrite ? expectedVersion : null, isWrite ? DocumentAccess.Read | DocumentAccess.Write : DocumentAccess.Read,
+                operations: true, async (opened, access) =>
                 {
                     var version = isWrite ? expectedVersion! : Version(opened.Package);
                     var (result, updatedPackage) = execute(opened.Content, command, version,

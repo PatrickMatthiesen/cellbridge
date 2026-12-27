@@ -67,8 +67,7 @@ try
 
     await CheckPage(lists, candidateLimit: 1); // Includes an empty denied page and a continuation.
 
-    // New decorator so setup cannot warm the measured keys. An undecorated batch provider
-    // executes one SQL query per batch; the decorator currently splits cold misses into point calls.
+    // Use a new decorator so setup cannot warm the measured keys.
     IListAuthorizationProvider measured = cacheEnabled
         ? new CachedListAuthorizationProvider(authority, new() { Capacity = 64, DecisionTtl = TimeSpan.FromSeconds(10) })
         : authority;
@@ -99,7 +98,7 @@ try
         listStore = "PostgreSQL, restricted runtime role", subjects = 2, workspaces = 2, lists = 3,
         checks = "create/read/update, mixed allow/deny paging, subject/workspace/tenant separation, revocation",
         metrics, totalProviderCalls = authority.PointCalls + authority.BatchCalls, totalAuthoritySqlCalls = authority.SqlCalls,
-        caveat = "Small sequential consumer scenario, not a throughput or remote-latency benchmark. Cold cached batch misses use point queries."
+        caveat = "Small sequential consumer scenario, not a throughput or remote-latency benchmark."
     }, new JsonSerializerOptions { WriteIndented = true }));
 }
 finally

@@ -112,6 +112,8 @@ public sealed partial class InMemoryDocumentRepository
             {
                 var entry = await PrepareImportAsync(document, cancellationToken);
                 if (!entries.TryAdd(entry.Head.ResourceId, entry)) throw new StorageCorruptionException("Duplicate recovery resource identity.");
+                if (!entry.Head.IsDeleted && !entry.OwnedPaths.Contains(entry.Head.PathKey))
+                    throw new StorageCorruptionException("A live recovery document must claim its current path.");
                 foreach (var path in entry.OwnedPaths)
                     if (!paths.TryAdd(path, entry.Head.ResourceId)) throw new RecoveryConflictException("Recovery documents claim the same path.");
             }
@@ -122,12 +124,15 @@ public sealed partial class InMemoryDocumentRepository
             {
                 foreach (var (id, entry) in entries) _documents[id] = entry;
                 foreach (var (path, id) in paths) _paths[path] = id;
+                // Normal operations are excluded during import. Insert in order to avoid shifting the list.
+                foreach (var entry in entries.Values.Where(e => !e.Head.IsDeleted).OrderBy(e => e.Head.PathKey, StringComparer.Ordinal))
+                    _catalog.Add(entry.Head.PathKey, entry);
                 foreach (var prior in snapshot.Receipts) _recoveryReceipts.Add(prior.OperationId, prior);
                 _recoveryReceipts.Add(receipt.OperationId, receipt);
             }
             catch
             {
-                _documents.Clear(); _paths.Clear(); _recoveryReceipts.Clear();
+                _documents.Clear(); _paths.Clear(); _catalog.Clear(); _recoveryReceipts.Clear();
                 throw;
             }
             finally { Volatile.Write(ref _runtimeState, 0); }

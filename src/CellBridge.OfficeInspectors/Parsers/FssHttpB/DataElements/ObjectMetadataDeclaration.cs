@@ -34,9 +34,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ObjectMetadataDeclaration structure.
         /// </summary>
         /// <param name="s">A stream containing ObjectMetadataDeclaration structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.ObjectGroupMetadataDeclarations = new bit32StreamObjectHeaderStart();
             this.ObjectGroupMetadataDeclarations.Parse(s);
             List<ObjectMetadata> ObjectMetadataList = new List<ObjectMetadata>();

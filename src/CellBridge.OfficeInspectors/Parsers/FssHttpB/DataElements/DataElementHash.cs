@@ -34,9 +34,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the DataElementHash structure.
         /// </summary>
         /// <param name="s">A stream containing DataElementHash structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.DataElementHashDeclaration = new StreamObjectHeader();
             this.DataElementHashDeclaration = this.DataElementHashDeclaration.TryParse(s);
             this.DataElementHashScheme = new CompactUnsigned64bitInteger();

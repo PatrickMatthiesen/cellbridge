@@ -22,7 +22,7 @@ internal sealed class DocumentMaintenance<TContext>(IDocumentDatabase<TContext> 
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
             await database.ConfigureAsync(db, cancellationToken);
             await database.CheckConfigurationAsync(db, cancellationToken);
-            await repository.ValidateOfflineInventoryAsync(db, cancellationToken);
+            var normalizedIds = await repository.ValidateOfflineInventoryAsync(db, cancellationToken);
             var pointers = await db.Set<DocumentRow>().AsNoTracking().ToDictionaryAsync(row => row.ResourceId, cancellationToken);
             var current = new HashSet<Guid>();
             var references = new Dictionary<string, ContentHandle>(StringComparer.Ordinal);
@@ -53,7 +53,6 @@ internal sealed class DocumentMaintenance<TContext>(IDocumentDatabase<TContext> 
                 throw new StorageCorruptionException("A current snapshot is missing from the maintenance inventory.");
             // Normalized documents own canonical graph references independently
             // of the retained legacy recovery snapshots.
-            var normalizedIds = await db.Set<RepositoryHeadRow>().AsNoTracking().Select(row => row.ResourceId).ToArrayAsync(cancellationToken);
             var normalizedOwners = normalizedIds.ToHashSet();
             var descriptors = new Dictionary<string, ContentHandle>(references, StringComparer.Ordinal);
             await foreach (var row in db.Set<RepositoryReferenceRow>().AsNoTracking().AsAsyncEnumerable().WithCancellation(cancellationToken))
@@ -87,11 +86,16 @@ internal sealed class DocumentMaintenance<TContext>(IDocumentDatabase<TContext> 
             if (apply)
             {
                 await repository.DiscardPendingReferencesAsync(db, cancellationToken);
-                foreach (var orphan in orphans)
+                foreach (var keys in orphans.Select(orphan => orphan.Key).Chunk(256))
                 {
-                    deleteFile?.Invoke(orphan.Key);
-                    await db.Set<ChunkRow>().Where(row => row.ObjectKey == orphan.Key).ExecuteDeleteAsync(cancellationToken);
-                    await db.Set<ObjectRow>().Where(row => row.ObjectKey == orphan.Key).ExecuteDeleteAsync(cancellationToken);
+                    if (deleteFile is not null)
+                        foreach (var key in keys)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            deleteFile(key);
+                        }
+                    await db.Set<ChunkRow>().Where(row => keys.Contains(row.ObjectKey)).ExecuteDeleteAsync(cancellationToken);
+                    await db.Set<ObjectRow>().Where(row => keys.Contains(row.ObjectKey)).ExecuteDeleteAsync(cancellationToken);
                 }
                 await db.SaveChangesAsync(cancellationToken);
             }

@@ -289,6 +289,11 @@ FakesAssemblies/
 .ntvs_analysis.dat
 node_modules/
 
+# Editor outputs generated from tools/word-editor and Assets/entries.
+/src/CellBridge.Editors.AspNetCore/Assets/bundles/
+/src/CellBridge.Editors.AspNetCore/Assets/word-engine.js
+/src/CellBridge.Editors.AspNetCore/Assets/word-engine.LICENSE.txt
+
 # Visual Studio 6 build log
 *.plg
 

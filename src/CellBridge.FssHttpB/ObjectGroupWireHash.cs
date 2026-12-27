@@ -52,21 +52,13 @@ public static class ObjectGroupWireHash
     {
         var start = StreamObjectHeaderStart.Parse(reader);
         if (start.Type != type || start.Compound != 1 || start.Length != 0) throw new InvalidDataException("Invalid group header.");
-        while (!IsEnd(reader))
+        while (!StreamObjectHeaderEnd.IsNext(reader))
         {
             var child = StreamObjectHeaderStart.Parse(reader);
             if (child.Compound != 0) throw new InvalidDataException("Unexpected compound group child.");
             reader.Skip(child.Length);
         }
         if (StreamObjectHeaderEnd.Parse(reader).Type != endType) throw new InvalidDataException("Invalid group end.");
-    }
-
-    private static bool IsEnd(BinaryReaderEx reader)
-    {
-        int position = reader.Position;
-        int kind = reader.ReadByte() & 3;
-        reader.Position = position;
-        return kind is 1 or 3;
     }
 
     private sealed class ObjectOrder : IComparer<ObjectGroupObject>
@@ -96,11 +88,13 @@ public sealed record DataElementWireHash(ulong Schema, byte[] ContentInformation
     public void Serialize(BinaryWriterEx writer)
     {
         if (Schema != 1) throw new InvalidDataException("Data-element hashing schema must be 1.");
-        var body = new BinaryWriterEx();
-        new Compact64bitInt(Schema).Serialize(body);
-        new BinaryItem(ContentInformation).Serialize(body);
-        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.DataElementHash, body.Length).Serialize(writer);
-        writer.WriteBytes(body.ToArray());
+        ReadOnlySpan<byte> content = ContentInformation;
+        int bodyLength = checked(Compact64bitInt.GetSerializedLength(Schema)
+            + Compact64bitInt.GetSerializedLength((ulong)content.Length) + content.Length);
+        StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.DataElementHash, bodyLength);
+        Compact64bitInt.Write(writer, Schema);
+        Compact64bitInt.Write(writer, (ulong)content.Length);
+        writer.WriteBytes(content);
     }
 
     public static DataElementWireHash Deserialize(BinaryReaderEx reader)
@@ -109,7 +103,7 @@ public sealed record DataElementWireHash(ulong Schema, byte[] ContentInformation
         if (header.Type != StreamObjectTypeHeaderStart.DataElementHash || header.Compound != 0)
             throw new InvalidDataException("Invalid data-element hash header.");
         var body = new BinaryReaderEx(reader.ReadMemory(header.Length));
-        var schema = Compact64bitInt.Deserialize(body).Value;
+        var schema = Compact64bitInt.ReadValue(body);
         var content = BinaryItem.Deserialize(body).Content;
         if (schema != 1 || body.Remaining != 0) throw new InvalidDataException("Invalid data-element hash schema or length.");
         return new(schema, content);
@@ -121,14 +115,15 @@ public sealed record ObjectGroupExcludedData(IReadOnlyList<ExGuid> ObjectReferen
 {
     public void Serialize(BinaryWriterEx writer)
     {
+        // Stage the variable references so each list is enumerated only once.
         var body = new BinaryWriterEx();
-        new Compact64bitInt((ulong)ObjectReferences.Count).Serialize(body);
+        Compact64bitInt.Write(body, (ulong)ObjectReferences.Count);
         foreach (var reference in ObjectReferences) reference.Serialize(body);
-        new Compact64bitInt((ulong)CellReferences.Count).Serialize(body);
+        Compact64bitInt.Write(body, (ulong)CellReferences.Count);
         foreach (var cell in CellReferences) cell.Serialize(body);
-        new Compact64bitInt(DataSize).Serialize(body);
-        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.ObjectGroupObjectExcludedData, body.Length).Serialize(writer);
-        writer.WriteBytes(body.ToArray());
+        Compact64bitInt.Write(body, DataSize);
+        StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.ObjectGroupObjectExcludedData, body.Length);
+        body.CopyTo(writer);
     }
 
     public static ObjectGroupExcludedData Deserialize(BinaryReaderEx reader)
@@ -137,15 +132,15 @@ public sealed record ObjectGroupExcludedData(IReadOnlyList<ExGuid> ObjectReferen
         if (header.Type != StreamObjectTypeHeaderStart.ObjectGroupObjectExcludedData || header.Compound != 0)
             throw new InvalidDataException("Invalid excluded-data header.");
         var body = new BinaryReaderEx(reader.ReadMemory(header.Length));
-        var count = Compact64bitInt.Deserialize(body).Value;
+        var count = Compact64bitInt.ReadValue(body);
         if (count > 100_000 || count > (ulong)body.Remaining) throw new InvalidDataException("Excluded object reference limit exceeded.");
         var refs = new List<ExGuid>();
         for (ulong i = 0; i < count; i++) refs.Add(ExGuid.Deserialize(body));
-        count = Compact64bitInt.Deserialize(body).Value;
+        count = Compact64bitInt.ReadValue(body);
         if (count > 100_000 || count > (ulong)body.Remaining / 2) throw new InvalidDataException("Excluded cell reference limit exceeded.");
         var cells = new List<CellId>();
         for (ulong i = 0; i < count; i++) cells.Add(CellId.Deserialize(body));
-        var size = Compact64bitInt.Deserialize(body).Value;
+        var size = Compact64bitInt.ReadValue(body);
         if (body.Remaining != 0) throw new InvalidDataException("Invalid excluded-data length.");
         return new(refs.AsReadOnly(), cells.AsReadOnly(), size);
     }

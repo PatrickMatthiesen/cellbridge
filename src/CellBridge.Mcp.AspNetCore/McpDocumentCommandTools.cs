@@ -7,6 +7,7 @@ using CellBridge.Client.PowerPoint;
 using CellBridge.Storage.Abstractions;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
+using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
 namespace CellBridge.Mcp.AspNetCore;
@@ -15,7 +16,6 @@ namespace CellBridge.Mcp.AspNetCore;
 internal sealed class McpDocumentCommandTools(McpWorkbookRegistry registry, McpRequestIdentity identity,
     ILogger<McpDocumentCommandTools> logger)
 {
-    private const int MaxCommandBytes = 256 * 1024;
     private const string UnavailableVersion = "The version is unavailable for this handle. Read the document to get a version.";
 
     internal static JsonSerializerOptions SerializerOptions { get; } = new(JsonSerializerDefaults.Web)
@@ -27,9 +27,9 @@ internal sealed class McpDocumentCommandTools(McpWorkbookRegistry registry, McpR
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
     };
 
-    [McpServerTool(Name = "execute_excel_command", Destructive = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+    [McpServerTool(Name = "execute_excel_command", Destructive = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true, OutputSchemaType = typeof(ExcelDocumentResult))]
     [Description("Run a typed Excel command on an open workbook. Writes require a version from this tool and a unique operationId. SetCells applies all sheet edits atomically.")]
-    public Task<ExcelDocumentResult> ExecuteExcelCommand(string workbookHandle, ExcelDocumentCommand command,
+    public Task<CallToolResult> ExecuteExcelCommand(string workbookHandle, ExcelDocumentCommand command,
         [Description("Required for writes. Retry with the same operationId and command on this handle.")] string? operationId = null,
         CancellationToken cancellationToken = default)
     {
@@ -41,7 +41,7 @@ internal sealed class McpDocumentCommandTools(McpWorkbookRegistry registry, McpR
         };
         return UseAsync(McpDocumentFormat.Excel, workbookHandle, access, async (entry, token) =>
         {
-            CheckCommand(command, command.Version, access, operationId);
+            var mutation = CheckCommand(command, command.Version, access, operationId);
             var workbook = entry.Workbook!;
 
             async Task<ExcelDocumentResult> Execute(CancellationToken commandToken)
@@ -60,9 +60,8 @@ internal sealed class McpDocumentCommandTools(McpWorkbookRegistry registry, McpR
                     ? McpWorkbookEntry.PendingWriteMessage : result.Message,
             };
 
-            if (access == DocumentAccess.Write)
+            if (mutation is not null)
             {
-                var mutation = McpWorkbookTools.Fingerprint(new { tool = "execute_excel_command", command });
                 return await entry.WriteCommandAsync(operationId!, mutation, Execute,
                     async retryToken => Present(await workbook.RetryPendingOperationAsync(retryToken)),
                     () => new ExcelDocumentResult(ExcelDocumentStatus.OutcomeUnknown, McpWorkbookEntry.PendingWriteMessage), token);
@@ -76,9 +75,9 @@ internal sealed class McpDocumentCommandTools(McpWorkbookRegistry registry, McpR
         }, cancellationToken);
     }
 
-    [McpServerTool(Name = "execute_powerpoint_command", Destructive = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+    [McpServerTool(Name = "execute_powerpoint_command", Destructive = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true, OutputSchemaType = typeof(McpPowerPointCommandResult))]
     [Description("Run a typed PowerPoint command on an open presentation. ListSlides returns slide IDs and zero-based positions. ReadSlide returns shapes and notes. Writes require a version from this tool and a unique operationId.")]
-    public Task<McpPowerPointCommandResult> ExecutePowerPointCommand(string presentationHandle, PowerPointDocumentCommand command,
+    public Task<CallToolResult> ExecutePowerPointCommand(string presentationHandle, PowerPointDocumentCommand command,
         [Description("Required for writes. Retry with the same operationId and command on this handle.")] string? operationId = null,
         [Description("Zero-based start position for ListSlides.")] int? startIndex = null,
         [Description("Maximum slides to return for ListSlides.")] int? maxSlides = null,
@@ -93,7 +92,7 @@ internal sealed class McpDocumentCommandTools(McpWorkbookRegistry registry, McpR
         };
         return UseAsync(McpDocumentFormat.PowerPoint, presentationHandle, access, async (entry, token) =>
         {
-            CheckCommand(command, command.Version, access, operationId);
+            var mutation = CheckCommand(command, command.Version, access, operationId);
             if (command.Operation is PowerPointDocumentOperation.SetShapeText or PowerPointDocumentOperation.SetSlideNotes)
                 McpOfficeTools.CheckText(command.Text);
             if ((startIndex is not null || maxSlides is not null) && command.Operation != PowerPointDocumentOperation.ListSlides)
@@ -126,9 +125,8 @@ internal sealed class McpDocumentCommandTools(McpWorkbookRegistry registry, McpR
                     page, result.Slide, result.AddedSlideId, nextIndex);
             }
 
-            if (access == DocumentAccess.Write)
+            if (mutation is not null)
             {
-                var mutation = McpWorkbookTools.Fingerprint(new { tool = "execute_powerpoint_command", command });
                 return await entry.WriteCommandAsync(operationId!, mutation, Execute,
                     async retryToken => Present(await presentation.RetryPendingOperationAsync(retryToken)),
                     () => new McpPowerPointCommandResult(PowerPointDocumentStatus.OutcomeUnknown, McpWorkbookEntry.PendingWriteMessage), token);
@@ -142,13 +140,13 @@ internal sealed class McpDocumentCommandTools(McpWorkbookRegistry registry, McpR
         }, cancellationToken);
     }
 
-    private Task<T> UseAsync<T>(McpDocumentFormat format, string handle, DocumentAccess access,
+    private Task<CallToolResult> UseAsync<T>(McpDocumentFormat format, string handle, DocumentAccess access,
         Func<McpWorkbookEntry, CancellationToken, Task<T>> use, CancellationToken cancellationToken) =>
         McpOfficeTools.RunAsync(format, () => registry.UseAsync(identity, handle, format, access,
-            async (entry, token) => McpOfficeTools.CheckResponse(await use(entry, token), SerializerOptions),
+            async (entry, token) => McpJson.Response(await use(entry, token), SerializerOptions),
             cancellationToken), logger);
 
-    private static void CheckCommand<T>(T command, string? version, DocumentAccess access, string? operationId)
+    private static string? CheckCommand<T>(T command, string? version, DocumentAccess access, string? operationId)
     {
         if (access == DocumentAccess.Write)
         {
@@ -163,8 +161,10 @@ internal sealed class McpDocumentCommandTools(McpWorkbookRegistry registry, McpR
 
         if (version is { Length: not 64 })
             throw new McpException(UnavailableVersion);
-        McpOfficeTools.CheckJsonSize(command, SerializerOptions, MaxCommandBytes,
-            "The Office command is too large. Supply less document content.");
+        if (access == DocumentAccess.Write)
+            return McpJson.Fingerprint(command, SerializerOptions);
+        McpJson.CheckCommandSize(command, SerializerOptions);
+        return null;
     }
 
     private static bool TryResolveVersion(McpWorkbookEntry entry, string? token, out string? version)

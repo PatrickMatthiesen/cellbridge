@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+using System.Buffers.Text;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -29,6 +29,7 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     private long _wakeHintsReceived;
     private long _wakeHintBytesReceived;
     private int _subscriptionHealthy = 1;
+    private readonly byte[] _wakePrefix;
     private readonly RedisChannel _wakePattern;
     private int _healthy = 1;
     private int _disposed;
@@ -57,7 +58,9 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         _logger = logger;
         _connection.ConnectionFailed += OnConnectionFailed;
         _connection.ConnectionRestored += OnConnectionRestored;
-        _wakePattern = RedisChannel.Pattern(_prefix + "room:*:meta:wake");
+        var roomPrefix = _prefix + "room:";
+        _wakePrefix = Encoding.ASCII.GetBytes(roomPrefix);
+        _wakePattern = RedisChannel.Pattern(roomPrefix + "*:meta:wake");
         try { _connection.GetSubscriber().Subscribe(_wakePattern, OnWakeHint); }
         catch { _connection.Dispose(); throw; }
     }
@@ -74,22 +77,35 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     private void OnWakeHint(RedisChannel channel, RedisValue value)
     {
         if (Volatile.Read(ref _disposed) != 0 || value != "1") return;
-        string text = channel.ToString();
-        string prefix = _prefix + "room:";
-        const string suffix = ":meta:wake";
-        if (!text.StartsWith(prefix, StringComparison.Ordinal) || !text.EndsWith(suffix, StringComparison.Ordinal)) return;
-        string identity = text[prefix.Length..^suffix.Length];
-        int separator = identity.IndexOf(':');
-        if (separator != 32 || !Guid.TryParseExact(identity[..separator], "N", out var resource) ||
-            !long.TryParse(identity[(separator + 1)..], System.Globalization.NumberStyles.None,
-                System.Globalization.CultureInfo.InvariantCulture, out long generation) || generation < 1) return;
-        var room = new OfficeRealTimeRoomKey(resource, generation);
-        if (text != RoomKey(room) + suffix) return;
+        ReadOnlySpan<byte> name = (byte[]?)channel;
+        if (!TryParseWakeRoom(name, _wakePrefix, out var room)) return;
         Interlocked.Increment(ref _wakeHintsReceived);
-        Interlocked.Add(ref _wakeHintBytesReceived, Encoding.UTF8.GetByteCount(text) + 1);
+        Interlocked.Add(ref _wakeHintBytesReceived, name.Length + 1L);
         // This callback only signals bounded local scheduling state. The log,
         // membership observation and authorization still decide delivery.
         RoomChanged?.Invoke(room);
+    }
+
+    internal static bool TryParseWakeRoom(ReadOnlySpan<byte> name, ReadOnlySpan<byte> prefix,
+        out OfficeRealTimeRoomKey room)
+    {
+        room = default;
+        const int guidLength = 32;
+        var suffix = ":meta:wake"u8;
+        var length = name.Length - prefix.Length - suffix.Length;
+        if (length <= guidLength + 1 || !name.StartsWith(prefix) || !name.EndsWith(suffix)) return false;
+
+        // Match RoomKey's lowercase N GUID and positive decimal generation exactly.
+        var identity = name.Slice(prefix.Length, length);
+        var id = identity[..guidLength];
+        var number = identity[(guidLength + 1)..];
+        if (identity[guidLength] != ':' || id.ContainsAnyInRange((byte)'A', (byte)'F') ||
+            !Utf8Parser.TryParse(id, out Guid resource, out _, 'N') ||
+            number[0] is < (byte)'1' or > (byte)'9' ||
+            !Utf8Parser.TryParse(number, out long generation, out var consumed) || consumed != number.Length)
+            return false;
+        room = new(resource, generation);
+        return true;
     }
 
     public async Task<OfficeRealTimeBackplaneConnectResult> ConnectAsync(OfficeRealTimeBackplaneMember member,
@@ -97,11 +113,10 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     {
         ArgumentNullException.ThrowIfNull(member);
         if (member.Incarnation == Guid.Empty || member.Ticket.ResourceId != member.Room.ResourceId ||
-            member.Ticket.LifecycleGeneration != member.Room.LifecycleGeneration) return new(OfficeRealTimeBackplaneStatus.Denied, null);
+            member.Ticket.LifecycleGeneration != member.Room.LifecycleGeneration) return new(OfficeRealTimeBackplaneStatus.Denied, null, 0);
         var roomKeys = RoomKeys(member.Room);
-        string subject = SubjectKey(member.Ticket.Actor.Identity.Subject);
         member = Enrich(member);
-        RedisResult result = await EvalAsync(ConnectScript, [.. roomKeys, subject],
+        RedisResult result = await EvalAsync(ConnectScript, [.. roomKeys, member.SubjectIndexKey],
             [Serialize(member), Guid.NewGuid().ToString("N"), MaxRoomMembers, MaxSubjectMembers,
                 MaxPrune, RoomTtlMs, 10_000, MaxEvents, MaxEventBytes, EligibleEventAgeMs], cancellationToken).ConfigureAwait(false);
         return ParseConnect(result);
@@ -160,13 +175,13 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         if (kind is not ("presence" or "notification") || string.IsNullOrEmpty(eventId) || eventId.Length > 64 ||
             payloadJson.Length > 80 * 1024 || Encoding.UTF8.GetByteCount(payloadJson) > 80 * 1024)
             return new(OfficeRealTimeBackplaneStatus.Denied, epoch, 0, 0);
-        string eventTemplate = JsonSerializer.Serialize(new
+        byte[] eventTemplate = JsonSerializer.SerializeToUtf8Bytes(new
         {
             eventId, epoch, createdUtc = DateTimeOffset.UtcNow, redisTimeMilliseconds = 0L, sequence = 0L,
             kind, clientKey, method, payloadJson,
         }, Json);
         RedisResult result = await EvalAsync(MutateScript, RoomKeys(member.Room),
-            [epoch, member.Incarnation.ToString("D").ToLowerInvariant(), member.ConnectionId, eventId, kind, clientKey,
+            [epoch, member.Incarnation.ToString("D"), member.ConnectionId, eventId, kind, clientKey,
                 eventTemplate, MaxPrune, MaxEvents, MaxEventBytes,
                 EligibleEventAgeMs, RoomTtlMs], cancellationToken).ConfigureAwait(false);
         return ParseMutation(result);
@@ -175,25 +190,34 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     public async Task<OfficeRealTimeBackplaneHeartbeatResult> HeartbeatAsync(
         IReadOnlyList<OfficeRealTimeBackplaneMember> members, CancellationToken cancellationToken)
     {
-        if (members.Count is < 1 or > MaxRoomMembers || members.Select(m => m.Room).Distinct().Count() != 1)
+        if (members.Count is < 1 or > MaxRoomMembers)
             return new(OfficeRealTimeBackplaneStatus.Denied, new HashSet<Guid>(), 0);
-        RedisResult result = await EvalAsync(HeartbeatScript, RoomKeys(members[0].Room),
-            [JsonSerializer.Serialize(members.Select(m => m.Incarnation.ToString("D").ToLowerInvariant()).ToArray(), Json),
-                10_000, RoomTtlMs], cancellationToken).ConfigureAwait(false);
+        var room = members[0].Room;
+        var args = new RedisValue[2 + 2 * members.Count];
+        args[0] = 10_000;
+        args[1] = RoomTtlMs;
+        for (int i = 0; i < members.Count; i++)
+        {
+            if (members[i].Room != room)
+                return new(OfficeRealTimeBackplaneStatus.Denied, new HashSet<Guid>(), 0);
+            args[2 + 2 * i] = members[i].ConnectionId;
+            args[3 + 2 * i] = members[i].Incarnation.ToString("D");
+        }
+        RedisResult result = await EvalAsync(HeartbeatScript, RoomKeys(room), args, cancellationToken).ConfigureAwait(false);
         return ParseHeartbeat(result);
     }
 
     public async Task<OfficeRealTimeBackplaneRemoveResult> RemoveAsync(OfficeRealTimeBackplaneMember member,
         string? presenceClientKey, string eventId, CancellationToken cancellationToken)
     {
-        string eventTemplate = JsonSerializer.Serialize(new
+        byte[] eventTemplate = JsonSerializer.SerializeToUtf8Bytes(new
         {
             eventId, epoch = "", createdUtc = DateTimeOffset.UtcNow, redisTimeMilliseconds = 0L, sequence = 0L,
             kind = "departure", clientKey = presenceClientKey ?? "",
             method = "presenceUpdated", payloadJson = "{}",
         }, Json);
         RedisResult result = await EvalAsync(RemoveScript, RoomKeys(member.Room),
-            [member.Incarnation.ToString("D").ToLowerInvariant(), member.ConnectionId, presenceClientKey ?? "", eventId,
+            [member.Incarnation.ToString("D"), member.ConnectionId, presenceClientKey ?? "", eventId,
                 eventTemplate, MaxPrune, MaxEvents, MaxEventBytes, EligibleEventAgeMs, RoomTtlMs], cancellationToken).ConfigureAwait(false);
         return ParseRemove(result);
     }
@@ -208,7 +232,7 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         return ValueTask.CompletedTask;
     }
 
-    private async Task<RedisResult> EvalAsync(string script, RedisKey[] keys, object[] args,
+    private async Task<RedisResult> EvalAsync(string script, RedisKey[] keys, RedisValue[] values,
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -216,19 +240,15 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         Task<RedisResult>? pending = null;
         try
         {
-            var values = new RedisValue[args.Length];
-            for (int i = 0; i < args.Length; i++) values[i] = args[i] switch
-            {
-                string text => text,
-                int number => number,
-                long number => number,
-                _ => JsonSerializer.Serialize(args[i], Json),
-            };
             Interlocked.Increment(ref _scriptEvaluationCount);
-            long argumentBytes = Encoding.UTF8.GetByteCount(script);
-            foreach (RedisKey key in keys) argumentBytes += Encoding.UTF8.GetByteCount(key.ToString());
-            foreach (RedisValue value in values) argumentBytes += value.IsNull ? 0 : Encoding.UTF8.GetByteCount(value.ToString());
+            // Logical input size, independent of the client's script cache.
+            // Scripts and generated keys contain only ASCII.
+            long argumentBytes = script.Length;
+            foreach (RedisKey key in keys) argumentBytes += ((string)key)!.Length;
+            foreach (RedisValue value in values) argumentBytes += value.GetByteCount();
             Interlocked.Add(ref _scriptArgumentBytes, argumentBytes);
+            // The string overload uses StackExchange.Redis's per-server script
+            // cache and NOSCRIPT fallback. Never retry an ambiguous mutation.
             pending = _database.ScriptEvaluateAsync(script, keys, values, CommandFlags.DemandMaster);
             RedisResult result = await pending.WaitAsync(cancellationToken).ConfigureAwait(false);
             if (_connection.IsConnected) Volatile.Write(ref _healthy, 1);
@@ -281,30 +301,32 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     private string SubjectKey(string subject) => $"{_prefix}subject:{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(subject)))}";
     private OfficeRealTimeBackplaneMember Enrich(OfficeRealTimeBackplaneMember member) => member with
     {
-        ClientKey = member.Ticket.ClientId.ToString("B").ToLowerInvariant(),
+        ClientKey = member.Ticket.ClientId.ToString("B"),
         SubjectIndexKey = SubjectKey(member.Ticket.Actor.Identity.Subject),
         SubjectIndexMember = IndexMember(member),
     };
     private static string IndexMember(OfficeRealTimeBackplaneMember member) =>
         $"{member.Room.ResourceId:N}:{member.Room.LifecycleGeneration}:{member.ConnectionId}:{member.Incarnation:N}";
-    private static string Serialize<T>(T value) => JsonSerializer.Serialize(value, Json);
+    private static byte[] Serialize<T>(T value) => JsonSerializer.SerializeToUtf8Bytes(value, Json);
 
     private static OfficeRealTimeBackplaneConnectResult ParseConnect(RedisResult result)
     {
         var array = (RedisResult[])result!;
         var status = ParseStatus(array[0].ToString());
-        return new(status, status == OfficeRealTimeBackplaneStatus.Ok ? ParseSnapshotJson(array[1].ToString()) : null);
+        return status == OfficeRealTimeBackplaneStatus.Ok
+            ? new(status, NullIfEmpty(array[1].ToString()), (long)array[2])
+            : new(status, null, 0);
     }
 
     private static OfficeRealTimeBackplaneSnapshotResult ParseSnapshot(RedisResult result)
     {
         var array = (RedisResult[])result!;
         var status = ParseStatus(array[0].ToString());
-        return new(status, status == OfficeRealTimeBackplaneStatus.Ok ? ParseSnapshotJson(array[1].ToString()) : null);
+        return new(status, status == OfficeRealTimeBackplaneStatus.Ok ? ParseSnapshotJson(array[1]) : null);
     }
 
-    private static OfficeRealTimeBackplaneSnapshot ParseSnapshotJson(string json) =>
-        JsonSerializer.Deserialize<OfficeRealTimeBackplaneSnapshot>(json, Json)!;
+    private static OfficeRealTimeBackplaneSnapshot ParseSnapshotJson(RedisResult json) =>
+        JsonSerializer.Deserialize<OfficeRealTimeBackplaneSnapshot>((byte[])json!, Json)!;
 
     private static OfficeRealTimeBackplaneEventsResult ParseEvents(RedisResult result)
     {
@@ -312,19 +334,21 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         var status = ParseStatus(array[0].ToString());
         return new(status, NullIfEmpty(array[1].ToString()), Number(array[2]), Number(array[3]),
             status == OfficeRealTimeBackplaneStatus.Ok
-                ? ParseEncodedEvents(array[4].ToString()) : [],
+                ? ParseEncodedEvents((RedisResult[])array[4]!) : [],
             array[5].ToString() == "1", array[6].ToString() == "1");
     }
 
-    private static OfficeRealTimeBackplaneEvent[] ParseEncodedEvents(string json)
+    private static OfficeRealTimeBackplaneEvent[] ParseEncodedEvents(RedisResult[] records)
     {
-        // ReadEventsScript concatenates the stored records without re-encoding.
-        // GetRawText preserves each record's spelling and escaping, so this
-        // count matches Lua's #raw and the room log's byte accounting.
-        using var document = JsonDocument.Parse(json);
-        return document.RootElement.EnumerateArray().Select(element =>
-            element.Deserialize<OfficeRealTimeBackplaneEvent>(Json)!
-                with { EncodedBytes = Encoding.UTF8.GetByteCount(element.GetRawText()) }).ToArray();
+        // Each Redis bulk string is the exact stored UTF-8 event, including escapes.
+        var events = new OfficeRealTimeBackplaneEvent[records.Length];
+        for (int i = 0; i < records.Length; i++)
+        {
+            var raw = (byte[])records[i]!;
+            events[i] = JsonSerializer.Deserialize<OfficeRealTimeBackplaneEvent>(raw, Json)!
+                with { EncodedBytes = raw.Length };
+        }
+        return events;
     }
 
     private static OfficeRealTimeBackplaneMembersResult ParseMembers(RedisResult result)
@@ -333,7 +357,7 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         var status = ParseStatus(array[0].ToString());
         return new(status, NullIfEmpty(array[1].ToString()),
             status == OfficeRealTimeBackplaneStatus.Ok
-                ? JsonSerializer.Deserialize<OfficeRealTimeBackplaneMember[]>(array[2].ToString(), Json) ?? [] : [], Number(array[3]));
+                ? JsonSerializer.Deserialize<OfficeRealTimeBackplaneMember[]>((byte[])array[2]!, Json) ?? [] : [], Number(array[3]));
     }
 
     private static OfficeRealTimeBackplaneMutationResult ParseMutation(RedisResult result)
@@ -346,7 +370,7 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     {
         var array = (RedisResult[])result!;
         return new(ParseStatus(array[0].ToString()),
-            (JsonSerializer.Deserialize<string[]>(array[1].ToString(), Json) ?? []).Select(Guid.Parse).ToHashSet(), Number(array[2]));
+            ((string[])array[1]!).Select(Guid.Parse).ToHashSet(), Number(array[2]));
     }
 
     private static OfficeRealTimeBackplaneRemoveResult ParseRemove(RedisResult result)
@@ -385,7 +409,6 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
           redis.call('HSET',meta,'bytes',bytes)
           local raw=redis.call('LINDEX',events,0)
           if raw and now-tonumber(cjson.decode(raw).redisTimeMilliseconds or 0)>eligible then return false end
-          e.sequence=seq; e.epoch=redis.call('HGET',meta,'epoch'); e.redisTimeMilliseconds=now; encoded=cjson.encode(e)
           if redis.call('LLEN',events)>=maxCount or bytes+#encoded>maxBytes then return false end
           if #encoded>81920 or bytes+#encoded>maxBytes then return false end
           redis.call('HSET',meta,'seq',seq); redis.call('RPUSH',events,encoded); redis.call('HINCRBY',meta,'bytes',#encoded); redis.call('PUBLISH',meta..':wake','1'); return seq
@@ -426,11 +449,8 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         candidate.leaseExpiresUnixMilliseconds=now+lease; local memberJson=cjson.encode(candidate)
         redis.call('HSET',members,candidate.connectionId,memberJson); redis.call('ZADD',expiry,now+lease,candidate.connectionId)
         redis.call('ZADD',subject,now+lease,candidate.subjectIndexMember); redis.call('PEXPIRE',subject,lease+60000); touch(ttl)
-        local ms=redis.call('HVALS',members); local ps=redis.call('HGETALL',presence); local outp={}; local outm={}
-        for i=1,#ps,2 do local p=cjson.decode(ps[i+1]); p.clientKey=ps[i]; table.insert(outp,cjson.encode(p)) end
-        for _,v in ipairs(ms) do table.insert(outm,v) end
-        local snapshot='{"epoch":'..cjson.encode(epoch)..',"watermark":'..(redis.call('HGET',meta,'seq') or '0')..',"redisTimeMilliseconds":'..now..',"members":['..table.concat(outm,',')..'],"presence":['..table.concat(outp,',')..']}'
-        return {'ok',snapshot}
+        -- Include departures appended during pruning or replacement in the admission watermark.
+        return {'ok',epoch,redis.call('HGET',meta,'seq') or '0'}
         """;
     private const string SnapshotScript = """
         local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]; local presence=KEYS[4]; local events=KEYS[5]
@@ -449,34 +469,37 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         end; redis.call('ZREM',expiry,conn) end
         for i=1,5 do redis.call('PEXPIRE',KEYS[i],ttl) end
         if #dead>limit then return {'busy'} end
-        local ms=redis.call('HVALS',members); local ps=redis.call('HGETALL',presence); local outm={}; local outp={}
-        for _,v in ipairs(ms) do table.insert(outm,cjson.decode(v)) end
-        for i=1,#ps,2 do local p=cjson.decode(ps[i+1]); p.clientKey=ps[i]; table.insert(outp,p) end
-        local memberJson={}; local presenceJson={}
-        for _,m in ipairs(outm) do table.insert(memberJson,cjson.encode(m)) end
-        for _,p in ipairs(outp) do table.insert(presenceJson,cjson.encode(p)) end
-        local snapshot='{"epoch":'..cjson.encode(epoch)..',"watermark":'..(redis.call('HGET',meta,'seq') or '0')..',"redisTimeMilliseconds":'..now..',"members":['..table.concat(memberJson,',')..'],"presence":['..table.concat(presenceJson,',')..']}'
+        local ms=redis.call('HVALS',members); local ps=redis.call('HVALS',presence)
+        local snapshot='{"epoch":'..cjson.encode(epoch)..',"watermark":'..(redis.call('HGET',meta,'seq') or '0')..',"redisTimeMilliseconds":'..now..',"members":['..table.concat(ms,',')..'],"presence":['..table.concat(ps,',')..']}'
         return {'ok',snapshot}
         """;
     private const string ReadEventsScript = """
         local meta=KEYS[1]; local events=KEYS[5]; local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
-        local epoch=redis.call('HGET',meta,'epoch'); if not epoch then return {'missing','','0',tostring(now),'[]','0','0'} end
-        if epoch~=ARGV[1] then return {'reset',epoch,redis.call('HGET',meta,'seq') or '0',tostring(now),'[]','1','0'} end
+        local epoch=redis.call('HGET',meta,'epoch'); if not epoch then return {'missing','','0',tostring(now),{},'0','0'} end
+        if epoch~=ARGV[1] then return {'reset',epoch,redis.call('HGET',meta,'seq') or '0',tostring(now),{},'1','0'} end
         local limit=tonumber(ARGV[5]); local age=tonumber(ARGV[8]); local pruned=0; local bytes=tonumber(redis.call('HGET',meta,'bytes') or '0')
-        while pruned<limit do local raw=redis.call('LINDEX',events,0); if not raw then break end; local e=cjson.decode(raw); if now-tonumber(e.redisTimeMilliseconds or 0)<=age then break end; redis.call('LPOP',events); bytes=bytes-#raw; pruned=pruned+1 end
-        redis.call('HSET',meta,'bytes',bytes); for i=1,5 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[9])) end
-        local head=redis.call('LINDEX',events,0); if head and now-tonumber(cjson.decode(head).redisTimeMilliseconds or 0)>age then return {'busy',epoch,redis.call('HGET',meta,'seq') or '0',tostring(now),'[]','0','1'} end
-        local watermark=tonumber(redis.call('HGET',meta,'seq') or '0'); local first=head and tonumber(cjson.decode(head).sequence) or 0
-        if not head and tonumber(ARGV[2])<watermark then return {'ok',epoch,tostring(watermark),tostring(now),'[]','1','0'} end
-        if tonumber(ARGV[2])>watermark then return {'ok',epoch,tostring(watermark),tostring(now),'[]','1','0'} end
-        if first>tonumber(ARGV[2])+1 then return {'ok',epoch,tostring(watermark),tostring(now),'[]','1','0'} end
+        local head=nil
+        while true do
+          local raw=redis.call('LINDEX',events,0)
+          if not raw then break end
+          head=cjson.decode(raw)
+          if now-tonumber(head.redisTimeMilliseconds or 0)<=age or pruned==limit then break end
+          redis.call('LPOP',events); bytes=bytes-#raw; pruned=pruned+1; head=nil
+        end
+        if pruned>0 then redis.call('HSET',meta,'bytes',bytes) end
+        for i=1,5 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[9])) end
+        if head and now-tonumber(head.redisTimeMilliseconds or 0)>age then return {'busy',epoch,redis.call('HGET',meta,'seq') or '0',tostring(now),{},'0','1'} end
+        local watermark=tonumber(redis.call('HGET',meta,'seq') or '0'); local first=head and tonumber(head.sequence) or 0
+        if not head and tonumber(ARGV[2])<watermark then return {'ok',epoch,tostring(watermark),tostring(now),{},'1','0'} end
+        if tonumber(ARGV[2])>watermark then return {'ok',epoch,tostring(watermark),tostring(now),{},'1','0'} end
+        if first>tonumber(ARGV[2])+1 then return {'ok',epoch,tostring(watermark),tostring(now),{},'1','0'} end
         local out={}; local total=0
         if tonumber(ARGV[2])<watermark then
           local offset=math.max(0,tonumber(ARGV[2])+1-first)
           local batch=redis.call('LRANGE',events,offset,offset+tonumber(ARGV[3])-1)
           for _,raw in ipairs(batch) do if total+#raw>tonumber(ARGV[4]) then break end; table.insert(out,raw); total=total+#raw end
         end
-        return {'ok',epoch,tostring(watermark),tostring(now),'['..table.concat(out,',')..']','0','0'}
+        return {'ok',epoch,tostring(watermark),tostring(now),out,'0','0'}
         """;
     private const string ObserveMembersScript = """
         local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]; local presence=KEYS[4]; local events=KEYS[5]
@@ -494,9 +517,7 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         end; redis.call('ZREM',expiry,conn) end
         if #dead>tonumber(ARGV[1]) then return {'busy',epoch,'[]',tostring(now)} end
         for i=1,5 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[2])) end
-        local out={}; for _,raw in ipairs(redis.call('HVALS',members)) do table.insert(out,cjson.decode(raw)) end
-        local encoded={}; for _,m in ipairs(out) do table.insert(encoded,cjson.encode(m)) end
-        return {'ok',epoch,'['..table.concat(encoded,',')..']',tostring(now)}
+        return {'ok',epoch,'['..table.concat(redis.call('HVALS',members),',')..']',tostring(now)}
         """;
     private const string MutateScript = """
         local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]; local presence=KEYS[4]; local events=KEYS[5]
@@ -515,15 +536,24 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         return {'ok',epoch,tostring(seq),tostring(now)}
         """;
     private const string HeartbeatScript = """
-        local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]; local subjectJson=ARGV[1]; local wanted=cjson.decode(subjectJson)
-        local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000); local epoch=redis.call('HGET',meta,'epoch'); if not epoch then return {'missing','[]',tostring(now)} end
-        local all=redis.call('HVALS',members); local current={}; local requested={}; for _,inc in ipairs(wanted) do requested[inc]=true end; local lease=tonumber(ARGV[2])
-        local function stringArray(values) local encoded={}; for _,value in ipairs(values) do table.insert(encoded,cjson.encode(value)) end; return '['..table.concat(encoded,',')..']' end
-        for _,raw in ipairs(all) do local m=cjson.decode(raw); local inc=m.incarnation; if requested[inc] and tonumber(m.leaseExpiresUnixMilliseconds or 0)>now then m.leaseExpiresUnixMilliseconds=now+lease; redis.call('HSET',members,m.connectionId,cjson.encode(m)); redis.call('ZADD',expiry,now+lease,m.connectionId); redis.call('ZADD',m.subjectIndexKey,now+lease,m.subjectIndexMember); redis.call('PEXPIRE',m.subjectIndexKey,lease+60000); table.insert(current,inc) end end
-        local encoded={}; for _,inc in ipairs(current) do table.insert(encoded,cjson.encode(inc)) end; local currentJson='['..table.concat(encoded,',')..']'
-        if #current~=#wanted then return {'ok',currentJson,tostring(now)} end
-        for i=1,5 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[3])) end
-        return {'ok',currentJson,tostring(now)}
+        local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]
+        local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
+        if not redis.call('HGET',meta,'epoch') then return {'missing',{},tostring(now)} end
+        local current={}; local lease=tonumber(ARGV[1])
+        for i=3,#ARGV,2 do
+          local raw=redis.call('HGET',members,ARGV[i])
+          if raw then
+            local m=cjson.decode(raw)
+            if m.incarnation==ARGV[i+1] and tonumber(m.leaseExpiresUnixMilliseconds or 0)>now then
+              m.leaseExpiresUnixMilliseconds=now+lease
+              redis.call('HSET',members,m.connectionId,cjson.encode(m)); redis.call('ZADD',expiry,now+lease,m.connectionId)
+              redis.call('ZADD',m.subjectIndexKey,now+lease,m.subjectIndexMember); redis.call('PEXPIRE',m.subjectIndexKey,lease+60000)
+              table.insert(current,m.incarnation)
+            end
+          end
+        end
+        if #current*2==#ARGV-2 then for i=1,5 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[2])) end end
+        return {'ok',current,tostring(now)}
         """;
     private const string RenewTicketScript = """
         local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]

@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.FileSystem;
 using Microsoft.EntityFrameworkCore;
@@ -8,12 +7,11 @@ using Npgsql;
 namespace CellBridge.Storage.PostgreSql;
 
 /// <summary>Registers immutable filesystem objects in PostgreSQL before publication.</summary>
-public sealed class PostgreSqlFileSystemContentStore : IContentStore
+public sealed class PostgreSqlFileSystemContentStore : IContentStore, IContentVerificationSource
 {
     private readonly DbContextOptions<CellBridgeDbContext> _options;
     private readonly PooledDbContextFactory<CellBridgeDbContext>? _contextFactory;
     private readonly FileSystemContentStore _files;
-    private readonly long _maxObjectBytes;
     private readonly SemaphoreSlim _writers = new(4);
     public bool Durable => true;
     public bool Shared => _files.Shared;
@@ -27,69 +25,53 @@ public sealed class PostgreSqlFileSystemContentStore : IContentStore
     {
         _options = PostgreSqlDatabase.NormalizeOptions(options);
         _contextFactory = PostgreSqlDatabase.CreateRuntimeFactory(_options);
-        _maxObjectBytes = maxObjectBytes;
         _files = new(root, maxObjectBytes, shared);
     }
 
     public async ValueTask<ContentHandle> WriteAsync(Stream input, CancellationToken cancellationToken = default)
     {
         await _writers.WaitAsync(cancellationToken);
+        try { return await _files.WriteAsync(input, ReserveAsync, cancellationToken); }
+        finally { _writers.Release(); }
+    }
+
+    private async Task ReserveAsync(ContentHandle handle, CancellationToken cancellationToken)
+    {
         try
         {
-            var temporary = Path.Combine(Path.GetTempPath(), "cellbridge-reservation-" + Guid.NewGuid().ToString("N"));
-            await using var spool = ConfidentialFileSystem.CreateFile(temporary, FileAccess.ReadWrite,
-                FileOptions.Asynchronous | FileOptions.DeleteOnClose);
-            var buffer = new byte[65536];
-            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            long length = 0;
-            int read;
-            while ((read = await input.ReadAsync(buffer, cancellationToken)) != 0)
+            await using var context = CreateContext();
+            await using var databaseTransaction = await context.Database.BeginTransactionAsync(cancellationToken);
+            await PostgreSqlStateStore.ConfigureTransactionAsync(context, cancellationToken);
+            var (connection, transaction) = PostgreSqlDatabase.GetTransaction(context);
+            int inserted;
+            // The reservation must be conflict-tolerant across hosts.
+            await using (var insert = new NpgsqlCommand(
+                "INSERT INTO cellbridge_objects VALUES ($1,$2,$1) ON CONFLICT DO NOTHING", connection, transaction))
             {
-                length = checked(length + read);
-                StorageLimits.Check("object bytes", length, _maxObjectBytes);
-                hash.AppendData(buffer.AsSpan(0, read));
-                await spool.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                insert.Parameters.AddWithValue(handle.Key);
+                insert.Parameters.AddWithValue(handle.Length);
+                inserted = await insert.ExecuteNonQueryAsync(cancellationToken);
             }
-            var digest = Convert.ToHexStringLower(hash.GetHashAndReset());
-            var reserved = new ContentHandle(digest, length, digest);
-            await using (var context = CreateContext())
-            await using (var databaseTransaction = await context.Database.BeginTransactionAsync(cancellationToken))
+            if (inserted == 0)
             {
-                await PostgreSqlStateStore.ConfigureTransactionAsync(context, cancellationToken);
-                var (connection, transaction) = PostgreSqlDatabase.GetTransaction(context);
-                int inserted;
-                // The reservation must be conflict-tolerant across hosts.
-                await using (var insert = new NpgsqlCommand(
-                    "INSERT INTO cellbridge_objects VALUES ($1,$2,$1) ON CONFLICT DO NOTHING", connection, transaction))
-                {
-                    insert.Parameters.AddWithValue(digest);
-                    insert.Parameters.AddWithValue(length);
-                    inserted = await insert.ExecuteNonQueryAsync(cancellationToken);
-                }
-                if (inserted == 0)
-                {
-                    var metadata = await context.Objects.AsNoTracking().SingleOrDefaultAsync(
-                        row => row.ObjectKey == digest, cancellationToken);
-                    if (metadata is null || metadata.Length != length || metadata.Sha256 != digest)
-                        throw new StorageCorruptionException("Invalid reserved filesystem object metadata.");
-                }
-                await context.SaveChangesAsync(cancellationToken);
-                await databaseTransaction.CommitAsync(CancellationToken.None);
+                var metadata = await context.Objects.AsNoTracking().SingleOrDefaultAsync(
+                    row => row.ObjectKey == handle.Key, cancellationToken);
+                if (metadata is null || metadata.Length != handle.Length || metadata.Sha256 != handle.Sha256)
+                    throw new StorageCorruptionException("Invalid reserved filesystem object metadata.");
             }
-            spool.Position = 0;
-            var published = await _files.WriteAsync(spool, cancellationToken);
-            if (published != reserved)
-                throw new StorageCorruptionException("Filesystem content disagrees with its reservation.");
-            return published;
+            await context.SaveChangesAsync(cancellationToken);
+            await databaseTransaction.CommitAsync(CancellationToken.None);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex) when (PostgreSqlDatabase.IsDatabaseException(ex))
         { throw new StorageUnavailableException("Content reservation failed or its outcome is unknown.", ex); }
-        finally { _writers.Release(); }
     }
 
     public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default) =>
         _files.OpenReadAsync(handle, cancellationToken);
+
+    ValueTask<Stream> IContentVerificationSource.OpenReadForVerificationAsync(ContentHandle handle, CancellationToken cancellationToken) =>
+        ((IContentVerificationSource)_files).OpenReadForVerificationAsync(handle, cancellationToken);
 
     private CellBridgeDbContext CreateContext() =>
         _contextFactory?.CreateDbContext() ?? new CellBridgeDbContext(_options);

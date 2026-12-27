@@ -4,6 +4,8 @@ using CellBridge.Lists.SqlServer;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using System.Data;
 using System.Data.Common;
 
@@ -55,6 +57,53 @@ public sealed class SqlServerListsPersistenceTests(SqlServerFixture fixture)
         }
         Assert.Equal(0, await SqlServerContentTests.ScalarAsync<int>(database,
             "SELECT COUNT(*) FROM sys.schemas WHERE name='cellbridge_documents'"));
+    }
+
+    [Fact]
+    public async Task ReceiptExpiryMigrationIndexesExistingRecordsWithoutChangingWorkspaceData()
+    {
+        database = await fixture.CreateDatabaseAsync();
+        var options = Options();
+        await using (var original = new SqlServerListDbContext(options))
+            await original.GetService<IMigrator>().MigrateAsync("20261024194624_InitialListsStorage");
+        await SqlServerListSetup.RegisterWorkspaceAsync(options, first, "Retained", "subject ");
+        await using (var original = await SqlServerListWorkspaceTransaction.OpenAsync(options, first))
+        {
+            await original.Context.Database.ExecuteSqlAsync($"""
+                INSERT cellbridge_lists.lists(workspace_id,list_id,name,schema_version)
+                    VALUES ({first},{list},N'Existing',1);
+                INSERT cellbridge_lists.list_schemas(workspace_id,list_id,schema_version,definition)
+                    VALUES ({first},{list},1,{json});
+                INSERT cellbridge_lists.records(workspace_id,list_id,record_id,schema_version,revision,number,
+                    values_json,created_utc,modified_utc,created_by,modified_by)
+                    VALUES ({first},{list},{record},1,3,7,{json},SYSUTCDATETIME(),SYSUTCDATETIME(),N'actor',N'actor');
+                """);
+            await original.CommitAsync();
+        }
+        await new SqlServerListMigrator(options).MigrateAsync();
+        await using var scope = await SqlServerListWorkspaceTransaction.OpenAsync(options, first);
+        Assert.Equal("Retained", (await scope.Context.Workspaces.SingleAsync()).Name);
+        Assert.Equal("subject ", (await scope.Context.Memberships.SingleAsync()).Subject);
+        var row = await scope.Context.Records.SingleAsync();
+        Assert.Equal((record, 3L, 7L, json), (row.RecordId, row.Revision, row.Number, row.ValuesJson));
+        Assert.Equal(record, scope.Context.Entry(row).Property<Guid>(SqlServerListDbContext.RecordIdKey).CurrentValue);
+        Assert.Equal("workspace_id,list_id,record_id_key", await scope.Context.Database.SqlQueryRaw<string>("""
+            SELECT STRING_AGG(COL_NAME(c.object_id,c.column_id), ',') WITHIN GROUP (ORDER BY c.key_ordinal) AS Value
+            FROM sys.indexes i JOIN sys.index_columns c ON i.object_id=c.object_id AND i.index_id=c.index_id
+            WHERE i.object_id=OBJECT_ID('cellbridge_lists.records') AND i.name='records_by_uuid'
+              AND i.is_disabled=0 AND c.key_ordinal>0
+            """).SingleAsync());
+        Assert.Equal(1, await scope.Context.Database.SqlQueryRaw<int>("""
+            SELECT COUNT(*) AS Value FROM sys.computed_columns
+            WHERE object_id=OBJECT_ID('cellbridge_lists.records') AND name='record_id_key'
+              AND TYPE_NAME(system_type_id)='binary' AND max_length=16 AND is_persisted=0 AND is_nullable=0
+              AND COLUMNPROPERTY(object_id,name,'IsDeterministic')=1
+            """).SingleAsync());
+        Assert.Equal(1, await scope.Context.Database.SqlQueryRaw<int>("""
+            SELECT COUNT(*) AS Value FROM sys.indexes
+            WHERE object_id=OBJECT_ID('cellbridge_lists.create_receipts')
+              AND name='create_receipts_by_expiry'
+            """).SingleAsync());
     }
 
     [Theory]

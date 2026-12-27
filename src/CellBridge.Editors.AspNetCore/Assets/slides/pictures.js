@@ -1,3 +1,4 @@
+import { pictureUploadError, pictureUploadLimit } from '../editor-images.js';
 import { byId, canvas, objects, pictureAlt, stage } from './dom.js';
 import { pictureCommand, pictureDraftDirty } from './drafts.js';
 import { layoutPicture, renderPicture } from './drawing.js';
@@ -242,9 +243,9 @@ export function createPictures({ runEdit, selectObject, selectSlide, updateContr
         if (replacement && (replacement.frame !== selection.frame || !pictureCurrent(replacement) || drafts.picture)) return;
         const reason = objectCommandBlocked();
         if (reason) return showError(reason, false);
-        if (file.size === 0 || file.size >= 1.4 * 1024 * 1024 ||
+        if (file.size === 0 || file.size > pictureUploadLimit ||
             !(file.type ? /^(image\/png|image\/jpeg)$/.test(file.type) : /\.(png|jpe?g)$/i.test(file.name))) {
-            showError('Choose a PNG or JPEG picture under 1.4 MiB.', false);
+            showError(pictureUploadError, false);
             return;
         }
         interaction.choosingImage = true;

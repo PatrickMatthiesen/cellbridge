@@ -50,7 +50,7 @@ public sealed class DeleteModel(CellBridgeDocumentService service) : PageModel
         if (result == DocumentDeletionStatus.NotFound || !await LoadAsync(resourceId, cancellationToken))
             return NotFound();
 
-        ErrorMessage = "The document changed or still has an active editor or lock. Close it in Office, refresh this page, and try again.";
+        ErrorMessage = "The document changed or still has an active editor or lock. Close it in Office, confirm the deletion again and retry.";
         Response.StatusCode = StatusCodes.Status409Conflict;
         return Page();
     }
@@ -64,6 +64,9 @@ public sealed class DeleteModel(CellBridgeDocumentService service) : PageModel
         catch (UnauthorizedAccessException) { return false; }
         catch (KeyNotFoundException) { return false; }
         if (document.Security.Owner != actor.Identity.Subject) return false;
+        // Razor inputs prefer posted values over the refreshed concurrency fields.
+        ModelState.Clear();
+        Confirmed = false;
         FileName = Path.GetFileName(document.Path);
         LifecycleGeneration = document.LifecycleGeneration;
         StateVersion = document.StateVersion;

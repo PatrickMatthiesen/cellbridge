@@ -48,6 +48,13 @@ public sealed record ObjectGroupObject(
     public ExGuid ObjectGuid => Declaration.ObjectGuid;
 }
 
+// The content borrows the element buffer. Public parsers detach it before returning.
+internal readonly record struct ObjectGroupObjectView(
+    ObjectGroupObjectDeclaration Declaration,
+    IReadOnlyList<ExGuid> ObjectReferences,
+    IReadOnlyList<CellId> CellReferences,
+    ReadOnlyMemory<byte> Content);
+
 /// <summary>One parsed ObjectGroupDataElementData payload.</summary>
 public sealed class ObjectGroupDataElement
 {
@@ -83,6 +90,24 @@ public sealed class ObjectGroupDataElement
 
     private static ObjectGroupDataElement Parse(DataElement element, bool interpretFileNodes, ObjectGroupParsingBudget? budget = null)
     {
+        var objects = ParseObjects(element, interpretFileNodes, budget, Detach, out var frequencies);
+        return new ObjectGroupDataElement(element.DataElementExtendedGuid, element.SerialNumber, objects, frequencies);
+
+        static ObjectGroupObject Detach(ObjectGroupObjectView obj, bool interpretFileNodes)
+        {
+            var content = obj.Content.ToArray();
+            var (kind, node) = interpretFileNodes ? ParseNode(content) : (ObjectGroupPayloadKind.Raw, null);
+            return new(obj.Declaration, obj.ObjectReferences, obj.CellReferences, content, kind, node);
+        }
+    }
+
+    internal static IReadOnlyList<ObjectGroupObjectView> ParseOpaqueViews(DataElement element, bool detachContent = false) =>
+        ParseObjects<ObjectGroupObjectView>(element, false, new(100_000, 1_000_000),
+            detachContent ? static (obj, _) => obj with { Content = obj.Content.ToArray() } : static (obj, _) => obj, out _);
+
+    private static List<T> ParseObjects<T>(DataElement element, bool interpretFileNodes, ObjectGroupParsingBudget? budget,
+        Func<ObjectGroupObjectView, bool, T> create, out IReadOnlyList<ulong> frequencies)
+    {
         ArgumentNullException.ThrowIfNull(element);
         if (element.DataElementType != DataElementType.ObjectGroupDataElementData)
             throw new ArgumentException("The data element is not an object group.", nameof(element));
@@ -90,7 +115,7 @@ public sealed class ObjectGroupDataElement
             throw new InvalidDataException("The object group has no payload.");
 
         var reader = new BinaryReaderEx(element.Data);
-        RequireStart(reader, StreamObjectTypeHeaderStart.ObjectGroupDeclarations, strict: !interpretFileNodes);
+        RequireStart(StreamObjectHeaderStart.Parse(reader), StreamObjectTypeHeaderStart.ObjectGroupDeclarations, strict: !interpretFileNodes);
 
         var declarations = new List<ObjectGroupObjectDeclaration>();
         while (IsStart(reader))
@@ -115,10 +140,10 @@ public sealed class ObjectGroupDataElement
             var blobGuid = blobDeclaration ? ExGuid.Deserialize(bodyReader) : null;
             var declaration = new ObjectGroupObjectDeclaration(
                 objectGuid,
-                Compact64bitInt.Deserialize(bodyReader).Value,
-                blobDeclaration ? 0 : Compact64bitInt.Deserialize(bodyReader).Value,
-                Compact64bitInt.Deserialize(bodyReader).Value,
-                Compact64bitInt.Deserialize(bodyReader).Value) { BlobReference = blobGuid };
+                Compact64bitInt.ReadValue(bodyReader),
+                blobDeclaration ? 0 : Compact64bitInt.ReadValue(bodyReader),
+                Compact64bitInt.ReadValue(bodyReader),
+                Compact64bitInt.ReadValue(bodyReader)) { BlobReference = blobGuid };
             RequireEmpty(bodyReader, "object declaration");
             declarations.Add(declaration);
         }
@@ -126,12 +151,16 @@ public sealed class ObjectGroupDataElement
         RequireEnd(reader, StreamObjectTypeHeaderEnd.ObjectGroupDeclarations);
 
         // MS-FSSHTTPB 2.2.1.12.6.3.1 defines a change-frequency integer, with no references.
-        IReadOnlyList<ulong> frequencies = [];
-        if (IsStart(reader) && PeekStartType(reader) == StreamObjectTypeHeaderStart.ObjectGroupMetadataDeclarations)
-            frequencies = ReadMetadataDeclarations(reader);
+        frequencies = [];
+        var container = StreamObjectHeaderStart.Parse(reader);
+        if (container.Type == StreamObjectTypeHeaderStart.ObjectGroupMetadataDeclarations)
+        {
+            frequencies = ReadMetadataDeclarations(reader, container);
+            container = StreamObjectHeaderStart.Parse(reader);
+        }
 
-        RequireStart(reader, StreamObjectTypeHeaderStart.ObjectGroupData, strict: !interpretFileNodes);
-        var objects = new List<ObjectGroupObject>(declarations.Count);
+        RequireStart(container, StreamObjectTypeHeaderStart.ObjectGroupData, strict: !interpretFileNodes);
+        var objects = new List<T>(declarations.Count);
         while (IsStart(reader))
         {
             var header = StreamObjectHeaderStart.Parse(reader);
@@ -156,32 +185,25 @@ public sealed class ObjectGroupDataElement
             if (declaration.ObjectReferencesCount != (ulong)objectReferences.Count ||
                 declaration.CellReferencesCount != (ulong)cellReferences.Count)
                 throw new InvalidDataException("Object reference counts do not match the declaration.");
-            byte[] content;
+            ReadOnlyMemory<byte> content;
             if (blobData)
             {
                 budget?.References(1);
                 var reference = ExGuid.Deserialize(bodyReader);
                 if (reference.IsNull || !reference.Equals(declaration.BlobReference))
                     throw new InvalidDataException("Object BLOB reference does not match its declaration.");
-                content = [];
+                content = default;
             }
             else
             {
-                var dataSize = Compact64bitInt.Deserialize(bodyReader).Value;
+                var dataSize = Compact64bitInt.ReadValue(bodyReader);
                 if (dataSize > int.MaxValue)
                     throw new InvalidDataException($"Object data size {dataSize} exceeds the supported buffer size.");
-                content = bodyReader.ReadBytes((int)dataSize);
+                content = dataSize == 0 ? default : bodyReader.ReadMemory((int)dataSize);
             }
             RequireEmpty(bodyReader, "object data");
 
-            var (payloadKind, node) = interpretFileNodes ? ParseNode(content) : (ObjectGroupPayloadKind.Raw, null);
-            objects.Add(new ObjectGroupObject(
-                declarations[objects.Count],
-                objectReferences,
-                cellReferences,
-                content,
-                payloadKind,
-                node));
+            objects.Add(create(new(declaration, objectReferences, cellReferences, content), interpretFileNodes));
         }
 
         RequireEnd(reader, StreamObjectTypeHeaderEnd.ObjectGroupData);
@@ -189,12 +211,11 @@ public sealed class ObjectGroupDataElement
         if (objects.Count != declarations.Count)
             throw new InvalidDataException($"Object group declares {declarations.Count} objects but contains {objects.Count} data records.");
 
-        return new ObjectGroupDataElement(element.DataElementExtendedGuid, element.SerialNumber, objects, frequencies);
+        return objects;
     }
 
-    private static IReadOnlyList<ulong> ReadMetadataDeclarations(BinaryReaderEx reader)
+    private static IReadOnlyList<ulong> ReadMetadataDeclarations(BinaryReaderEx reader, StreamObjectHeaderStart start)
     {
-        var start = StreamObjectHeaderStart.Parse(reader);
         if (start.Type != StreamObjectTypeHeaderStart.ObjectGroupMetadataDeclarations || start.Compound != 1 || start.Length != 0)
             throw new InvalidDataException("Invalid object metadata declarations header.");
         var frequencies = new List<ulong>();
@@ -205,7 +226,7 @@ public sealed class ObjectGroupDataElement
                 throw new InvalidDataException($"Unexpected {header.Type} in object-group metadata declarations.");
             if (frequencies.Count >= 100_000) throw new InvalidDataException("Object metadata count limit exceeded.");
             var body = new BinaryReaderEx(reader.ReadMemory(header.Length));
-            frequencies.Add(Compact64bitInt.Deserialize(body).Value);
+            frequencies.Add(Compact64bitInt.ReadValue(body));
             RequireEmpty(body, "object metadata");
         }
         RequireEnd(reader, StreamObjectTypeHeaderEnd.ObjectGroupMetadataDeclarations);
@@ -214,7 +235,7 @@ public sealed class ObjectGroupDataElement
 
     private static IReadOnlyList<ExGuid> ReadExtendedGuids(BinaryReaderEx reader, string field, ObjectGroupParsingBudget? budget)
     {
-        var count = Compact64bitInt.Deserialize(reader).Value;
+        var count = Compact64bitInt.ReadValue(reader);
         if (count > 100_000 || count > (ulong)reader.Remaining)
             throw new InvalidDataException($"{field} count {count} exceeds the supported buffer size.");
         budget?.References((int)count);
@@ -226,7 +247,7 @@ public sealed class ObjectGroupDataElement
 
     private static IReadOnlyList<CellId> ReadCellIds(BinaryReaderEx reader, ObjectGroupParsingBudget? budget)
     {
-        var count = Compact64bitInt.Deserialize(reader).Value;
+        var count = Compact64bitInt.ReadValue(reader);
         if (count > 100_000 || count > (ulong)reader.Remaining)
             throw new InvalidDataException($"Cell reference count {count} exceeds the supported buffer size.");
         budget?.References((int)count);
@@ -236,36 +257,24 @@ public sealed class ObjectGroupDataElement
         return result;
     }
 
-    internal static (ObjectGroupPayloadKind Kind, ObjectGroupNode? Node) ParseNode(byte[] content)
+    internal static (ObjectGroupPayloadKind Kind, ObjectGroupNode? Node) ParseNode(byte[] content) =>
+        ParseNode(content.AsMemory());
+
+    internal static (ObjectGroupPayloadKind Kind, ObjectGroupNode? Node) ParseNode(ReadOnlyMemory<byte> content)
     {
-        if (content.Length == 0)
-            return (ObjectGroupPayloadKind.Raw, null);
-
-        var reader = new BinaryReaderEx(content);
-        StreamObjectHeaderStart start;
-        try
-        {
-            start = StreamObjectHeaderStart.Parse(reader);
-        }
-        catch (InvalidDataException)
-        {
-            return (ObjectGroupPayloadKind.Raw, null);
-        }
-        catch (EndOfStreamException)
-        {
-            return (ObjectGroupPayloadKind.Raw, null);
-        }
-
+        var start = StreamObjectHeaderStart.Decode(content.Span, required: false);
         if (start.Type is not (StreamObjectTypeHeaderStart.IntermediateNodeObject or StreamObjectTypeHeaderStart.LeafNodeObject))
             return (ObjectGroupPayloadKind.Raw, null);
 
+        var reader = new BinaryReaderEx(content);
+        reader.Skip(start.Size);
         // Older SharePoint node streams use a zero-length compound start and
         // terminate the node with its end header. Newer streams put the
         // nested body length in the start header. Keep the outer reader for
         // the legacy form so its nested records remain visible.
         var boundedBody = start.Length > 0;
         var bodyReader = boundedBody
-            ? new BinaryReaderEx(ReadBody(reader, start, "FSSHTTPD node"))
+            ? new BinaryReaderEx(ReadBody(reader, start.Length, "FSSHTTPD node"))
             : reader;
         var signatureHeader = StreamObjectHeaderStart.Parse(bodyReader);
         if (signatureHeader.Type != StreamObjectTypeHeaderStart.SignatureObject)
@@ -307,15 +316,17 @@ public sealed class ObjectGroupDataElement
     }
 
     private static ReadOnlyMemory<byte> ReadBody(BinaryReaderEx reader, StreamObjectHeaderStart header, string description)
+        => ReadBody(reader, header.Length, description);
+
+    private static ReadOnlyMemory<byte> ReadBody(BinaryReaderEx reader, int length, string description)
     {
-        if (header.Length < 0 || header.Length > reader.Remaining)
-            throw new InvalidDataException($"{description} header length {header.Length} exceeds the remaining payload.");
-        return reader.ReadMemory(header.Length);
+        if (length < 0 || length > reader.Remaining)
+            throw new InvalidDataException($"{description} header length {length} exceeds the remaining payload.");
+        return reader.ReadMemory(length);
     }
 
-    private static void RequireStart(BinaryReaderEx reader, StreamObjectTypeHeaderStart expected, bool strict = false)
+    private static void RequireStart(StreamObjectHeaderStart header, StreamObjectTypeHeaderStart expected, bool strict)
     {
-        var header = StreamObjectHeaderStart.Parse(reader);
         if (header.Type != expected)
             throw new InvalidDataException($"Expected {expected}, got {header.Type}.");
         if (strict && (header.Compound != 1 || header.Length != 0))
@@ -335,23 +346,7 @@ public sealed class ObjectGroupDataElement
             throw new InvalidDataException($"{description} has {reader.Remaining} trailing bytes.");
     }
 
-    private static bool IsStart(BinaryReaderEx reader) => reader.Remaining > 0 && (PeekDiscriminator(reader) is 0 or 2);
-
-    private static StreamObjectTypeHeaderStart PeekStartType(BinaryReaderEx reader)
-    {
-        var position = reader.Position;
-        var header = StreamObjectHeaderStart.Parse(reader);
-        reader.Position = position;
-        return header.Type;
-    }
-
-    private static int PeekDiscriminator(BinaryReaderEx reader)
-    {
-        var position = reader.Position;
-        var value = reader.ReadByte() & 3;
-        reader.Position = position;
-        return value;
-    }
+    private static bool IsStart(BinaryReaderEx reader) => reader.Remaining > 0 && !StreamObjectHeaderEnd.IsNext(reader);
 }
 
 internal sealed class ObjectGroupParsingBudget(int objects, int references)
@@ -423,14 +418,7 @@ public sealed class ObjectGroupGraph
     public byte[] Materialize(ExGuid rootObjectGuid, long maxBytes = int.MaxValue)
     {
         var plan = PlanMaterialization(rootObjectGuid, Math.Min(maxBytes, Array.MaxLength));
-        var output = GC.AllocateUninitializedArray<byte>((int)plan.Length);
-        int position = 0;
-        foreach (var chunk in plan.Chunks)
-        {
-            chunk.CopyTo(output, position);
-            position += chunk.Length;
-        }
-        return output;
+        return plan.ToArray();
     }
 
     internal bool ContentEquals(ExGuid rootObjectGuid, ReadOnlySpan<byte> expected, long maxBytes)
@@ -439,7 +427,7 @@ public sealed class ObjectGroupGraph
         if (plan.Length != expected.Length) return false;
         foreach (var chunk in plan.Chunks)
         {
-            if (!expected.StartsWith(chunk)) return false;
+            if (!expected.StartsWith(chunk.Span)) return false;
             expected = expected[chunk.Length..];
         }
         return true;
@@ -450,7 +438,7 @@ public sealed class ObjectGroupGraph
         var plan = PlanMaterialization(rootObjectGuid, Math.Min(maxBytes, Array.MaxLength));
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         foreach (var chunk in plan.Chunks)
-            hash.AppendData(chunk);
+            hash.AppendData(chunk.Span);
         return (plan.Length, Convert.ToHexStringLower(hash.GetHashAndReset()));
     }
 
@@ -464,7 +452,7 @@ public sealed class ObjectGroupGraph
     {
         RequireWritable(destination);
         var plan = PlanMaterialization(rootObjectGuid, maxBytes);
-        foreach (var chunk in plan.Chunks) destination.Write(chunk);
+        foreach (var chunk in plan.Chunks) destination.Write(chunk.Span);
         return plan.Length;
     }
 
@@ -478,24 +466,33 @@ public sealed class ObjectGroupGraph
     {
         RequireWritable(destination);
         var plan = PlanMaterialization(rootObjectGuid, maxBytes, cancellationToken);
-        foreach (var chunk in plan.Chunks)
-            await destination.WriteAsync(chunk, cancellationToken);
-        return plan.Length;
+        return await plan.WriteToAsync(destination, cancellationToken);
     }
 
-    private static void RequireWritable(Stream destination)
+    internal static void RequireWritable(Stream destination)
     {
         ArgumentNullException.ThrowIfNull(destination);
         if (!destination.CanWrite)
             throw new ArgumentException("The destination stream must be writable.", nameof(destination));
     }
 
+    internal readonly record struct FileObject(IReadOnlyList<ExGuid> ObjectReferences,
+        ReadOnlyMemory<byte> Content, ObjectGroupNode? Node);
+
+    internal FileObject Lookup(ExGuid id) => _objects.TryGetValue(id, out var obj)
+        ? new(obj.ObjectReferences, obj.Content, obj.Node)
+        : throw new InvalidDataException($"Object reference {id} is unresolved.");
+
     private MaterializationPlan PlanMaterialization(ExGuid rootObjectGuid, long maxBytes,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        PlanMaterialization(rootObjectGuid, maxBytes, cancellationToken, Lookup);
+
+    internal static MaterializationPlan PlanMaterialization(ExGuid rootObjectGuid, long maxBytes,
+        CancellationToken cancellationToken, Func<ExGuid, FileObject> lookup)
     {
         ArgumentNullException.ThrowIfNull(rootObjectGuid);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytes);
-        var chunks = new List<byte[]>();
+        var chunks = new List<ReadOnlyMemory<byte>>();
         var active = new HashSet<ExGuid>();
         long length = 0;
         int visits = 0;
@@ -509,8 +506,7 @@ public sealed class ObjectGroupGraph
             // zero-byte leaves that never reach the byte budget.
             if (++visits > 1_000_000)
                 throw new InvalidDataException("Object graph traversal limit exceeded.");
-            if (!_objects.TryGetValue(objectGuid, out var obj))
-                throw new InvalidDataException($"Object reference {objectGuid} is unresolved.");
+            var obj = lookup(objectGuid);
             if (!active.Add(objectGuid))
                 throw new InvalidDataException($"Object graph contains a cycle at {objectGuid}.");
             if (active.Count > 256) throw new InvalidDataException("Object graph nesting limit exceeded.");
@@ -520,10 +516,10 @@ public sealed class ObjectGroupGraph
             var before = length;
             if (obj.ObjectReferences.Count == 0)
             {
-                if (obj.Content.LongLength > maxBytes - length)
+                if (obj.Content.Length > maxBytes - length)
                     throw new GraphMaterializationLimitException(maxBytes);
                 if (obj.Content.Length != 0) chunks.Add(obj.Content);
-                length += obj.Content.LongLength;
+                length += obj.Content.Length;
             }
             else
             {
@@ -538,7 +534,27 @@ public sealed class ObjectGroupGraph
         }
     }
 
-    private sealed record MaterializationPlan(long Length, IReadOnlyList<byte[]> Chunks);
+    internal sealed record MaterializationPlan(long Length, IReadOnlyList<ReadOnlyMemory<byte>> Chunks)
+    {
+        internal byte[] ToArray()
+        {
+            var output = GC.AllocateUninitializedArray<byte>((int)Length);
+            int position = 0;
+            foreach (var chunk in Chunks)
+            {
+                chunk.Span.CopyTo(output.AsSpan(position));
+                position += chunk.Length;
+            }
+            return output;
+        }
+
+        internal async ValueTask<long> WriteToAsync(Stream destination, CancellationToken cancellationToken)
+        {
+            foreach (var chunk in Chunks)
+                await destination.WriteAsync(chunk, cancellationToken);
+            return Length;
+        }
+    }
 }
 
 public sealed class GraphMaterializationLimitException(long limit)

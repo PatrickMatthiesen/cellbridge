@@ -1,21 +1,20 @@
 import { createRoster } from './editor-cursors.js';
 
-// Only the signed-in, CSRF-checked HTTP heartbeat can join or renew a tab.
-// The socket carries transient coordinates. It never grants access or installs content.
-export function createPresence({ url, presenceScope, tabId, snapshot, presence, wake }) {
+// Only a signed-in, CSRF-checked HTTP request can join or renew a tab.
+// Each live snapshot or heartbeat follows a fresh document access check.
+export function createPresence({ url, presenceScope, tabId, snapshot, presence, live, fallback }) {
     const roster = createRoster(presence, () => snapshot()?.version);
     let socket;
-    let handshake;
-    let ready = false;
-    let sequence = 0;
+    let watchdog;
+    let latest;
+    let lastSync;
     let retryAfter = 0;
     let backoff = 5000;
     let lastSent;
     let sendTimer;
     let frame;
-    let refreshRequested;
     let stopObserving;
-    const listeners = new AbortController();
+    let listeners;
 
     function location() {
         const revision = snapshot();
@@ -32,7 +31,7 @@ export function createPresence({ url, presenceScope, tabId, snapshot, presence, 
 
     function publish() {
         sendTimer = undefined;
-        if (!ready || roster.empty || socket.readyState !== WebSocket.OPEN) return;
+        if (!latest || roster.empty || socket.readyState !== WebSocket.OPEN) return;
         const position = location();
         if (!position.version) return;
         const message = JSON.stringify(position);
@@ -42,13 +41,15 @@ export function createPresence({ url, presenceScope, tabId, snapshot, presence, 
             sendTimer = window.setTimeout(publish, 150);
             return;
         }
-        socket.send(message);
-        lastSent = message;
+        try {
+            socket.send(message);
+            lastSent = message;
+        } catch { failed(); }
     }
 
     function changed() {
         if (roster.empty) return;
-        if (ready && !sendTimer) sendTimer = window.setTimeout(publish, 80);
+        if (latest && !sendTimer) sendTimer = window.setTimeout(publish, 80);
         if (!frame) {
             frame = window.requestAnimationFrame(() => {
                 frame = undefined;
@@ -57,16 +58,39 @@ export function createPresence({ url, presenceScope, tabId, snapshot, presence, 
         }
     }
 
+    function show(peer) {
+        roster.show(peer);
+        if (roster.empty) {
+            listeners?.abort();
+            stopObserving?.();
+            window.clearTimeout(sendTimer);
+            if (frame) window.cancelAnimationFrame(frame);
+            listeners = stopObserving = sendTimer = frame = lastSent = undefined;
+        } else if (presence && !listeners) {
+            listeners = new AbortController();
+            const options = { capture: true, passive: true, signal: listeners.signal };
+            for (const type of ['selectionchange', 'pointerup', 'keyup', 'input', 'focusin', 'scroll']) {
+                document.addEventListener(type, changed, options);
+            }
+            window.addEventListener('resize', changed, options);
+            window.visualViewport?.addEventListener('resize', changed, options);
+            stopObserving = presence.observe?.(changed);
+        }
+    }
+
     function disconnect(retry) {
-        window.clearTimeout(handshake);
-        window.clearTimeout(sendTimer);
-        sendTimer = lastSent = undefined;
-        ready = false;
+        window.clearTimeout(watchdog);
         const old = socket;
-        socket = undefined;
+        socket = latest = undefined;
         old?.close();
         retryAfter = retry ? Date.now() + backoff : 0;
         backoff = retry ? Math.min(60000, backoff * 2) : 5000;
+    }
+
+    function failed() {
+        disconnect(true);
+        show({ collaborators: [] });
+        fallback();
     }
 
     function connect() {
@@ -81,72 +105,53 @@ export function createPresence({ url, presenceScope, tabId, snapshot, presence, 
             return;
         }
         const current = socket;
-        handshake = window.setTimeout(() => disconnect(true), 8000);
+        watchdog = window.setTimeout(failed, 5000);
         current.onopen = () => {
-            if (current === socket) current.send(JSON.stringify({ presenceScope, tabId }));
+            if (current !== socket) return;
+            try { current.send(JSON.stringify({ presenceScope, tabId })); } catch { failed(); }
         };
-        current.onclose = () => {
-            if (current === socket) disconnect(true);
+        current.onerror = current.onclose = () => {
+            if (current === socket) failed();
         };
         current.onmessage = event => {
             if (current !== socket) return;
             let update;
-            try { update = JSON.parse(event.data); } catch { disconnect(true); return; }
-            if (!update?.version || typeof update.version !== 'string' || !Array.isArray(update.collaborators)) {
-                disconnect(true);
+            try { update = JSON.parse(event.data); } catch { failed(); return; }
+            const pulse = update?.heartbeat === true && latest && Object.keys(update).length === 1;
+            if (!pulse && (!update?.version || typeof update.version !== 'string'
+                || typeof update.canWrite !== 'boolean' || !Array.isArray(update.collaborators))) {
+                failed();
                 return;
             }
-            if (!ready) {
-                window.clearTimeout(handshake);
-                ready = true;
-                backoff = 5000;
+            window.clearTimeout(watchdog);
+            watchdog = window.setTimeout(failed, 8000);
+            backoff = 5000;
+            const changedState = !pulse && (latest?.version !== update.version || latest.canWrite !== update.canWrite);
+            if (!pulse) {
+                latest = update;
+                show(update);
             }
-            sequence++;
-            const alone = roster.empty;
-            roster.show(update);
-            if (roster.empty) lastSent = undefined;
-            else if (alone || !lastSent) publish();
-            if (update.version !== snapshot()?.version && update.version !== refreshRequested) {
-                // Ask the normal save-aware path to check the revision, once per change.
-                refreshRequested = update.version;
-                wake();
+            // Retry deferred loads even when cursor traffic replaces idle heartbeats.
+            if (pulse || changedState || Date.now() - lastSync >= 4000) {
+                lastSync = Date.now();
+                live(latest);
             }
+            if (!roster.empty && !lastSent && !sendTimer) publish();
         };
     }
 
-    if (presence) {
-        const options = { capture: true, passive: true, signal: listeners.signal };
-        for (const type of ['selectionchange', 'pointerup', 'keyup', 'input', 'focusin', 'scroll']) {
-            document.addEventListener(type, changed, options);
-        }
-        window.addEventListener('resize', changed, options);
-        window.visualViewport?.addEventListener('resize', changed, options);
-        stopObserving = presence.observe?.(changed);
-    }
-
     return {
-        get sequence() { return sequence; },
-        location: () => ready && !roster.empty ? {} : location(),
-        heartbeat(peer, sentAt) {
-            // A live update can arrive while a heartbeat is in flight.
-            if (!ready || sequence === sentAt) {
-                roster.show(peer);
-                if (roster.empty) lastSent = undefined;
-            }
+        get connected() { return Boolean(socket); },
+        location,
+        heartbeat(peer) {
+            show(peer);
             if (peer.live) connect();
-            else if (socket) disconnect(false);
-            changed();
         },
         changed,
-        stop() {
-            listeners.abort();
-            stopObserving?.();
-        },
+        failed,
         pause() {
             disconnect(false);
-            roster.show({ collaborators: [] });
-            if (frame) window.cancelAnimationFrame(frame);
-            frame = refreshRequested = undefined;
+            show({ collaborators: [] });
         },
     };
 }

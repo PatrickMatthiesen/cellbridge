@@ -1,4 +1,6 @@
+using CellBridge.Storage.Abstractions;
 using System.Data;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -13,6 +15,36 @@ internal sealed class PostgreSqlRepositoryDatabase(DbContextOptions<CellBridgeDb
     public IsolationLevel ReadIsolation => IsolationLevel.RepeatableRead;
     public IQueryable<ObjectRow> ObjectsAtKeys(CellBridgeDbContext db, IReadOnlyList<string> keys) =>
         PostgreSqlDocumentDatabase.QueryObjectsAtKeys(db, keys);
+    public IAsyncEnumerable<string> ReadSelectedPartitionElementsAsync(CellBridgeDbContext db, IndexedGraphScope scope, long sequence,
+        RepositoryPartitionElementSelector[] selectors)
+    {
+        var elements = RepositoryPartitionElements.InScope(db, scope);
+        var visible = RepositoryPartitionElements.VisibleAt(db, elements, sequence);
+        // A single parameter carries the selectors. Match the database serial
+        // precision so all ulong bounds stay exact.
+        var requested = db.Database.SqlQuery<RepositoryPartitionElementSelector>($"""
+            SELECT "ElementKey", "Namespace", "First", "Last", "Ordinal"
+            FROM jsonb_to_recordset(CAST({JsonSerializer.Serialize(selectors)} AS jsonb))
+                AS r("ElementKey" text, "Namespace" uuid, "First" numeric(20,0), "Last" numeric(20,0), "Ordinal" integer)
+            """);
+        var byId = from selector in requested
+                   join element in elements on selector.ElementKey equals element.ElementKey
+                   select new { element.ElementKey, selector.Ordinal };
+        var byRange = from selector in requested
+                      join element in elements on selector.Namespace equals (Guid?)element.SerialGuid
+                      where element.SerialValue >= selector.First && element.SerialValue <= selector.Last
+                      select new { element.ElementKey, selector.Ordinal };
+        var matches = selectors[0].Ordinal >= 0 ? byRange : selectors[^1].Ordinal < 0 ? byId : byId.Concat(byRange);
+        // Select the earliest match for each key before fetching element metadata.
+        var firstMatches = matches.GroupBy(row => row.ElementKey)
+            .Select(group => new { ElementKey = group.Key, Ordinal = group.Min(row => row.Ordinal) });
+        var projection = from element in visible
+                         join match in firstMatches on element.ElementKey equals match.ElementKey
+                         orderby match.Ordinal, element.SerialValue, element.ElementKey
+                         select element.Json;
+        return projection.AsAsyncEnumerable();
+    }
+
     public Task ConfigureAsync(CellBridgeDbContext db, CancellationToken ct) =>
         db.Database.ExecuteSqlRawAsync("SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'", ct);
     public async Task CheckHealthAsync(CellBridgeDbContext db, CancellationToken ct)
@@ -21,6 +53,33 @@ internal sealed class PostgreSqlRepositoryDatabase(DbContextOptions<CellBridgeDb
         var (connection, transaction) = PostgreSqlDatabase.GetTransaction(db);
         await PostgreSqlStateMigration.ValidateRecoverySchemaAsync(connection, transaction, ct);
     }
+    public Task<RepositoryHeadRow[]> ReadCatalogAsync(CellBridgeDbContext db, DocumentCatalogKey? after, int offset, int limit, CancellationToken ct)
+    {
+        // Keep the entire boundary prefix. Paths in that group can sort in any order
+        // by their remaining characters, regardless of the index's ResourceId order.
+        const string seek = """
+            AND left("PathKey", 384) COLLATE "C" >= left(@path, 384) COLLATE "C"
+            AND ("PathKey", "ResourceId") > (@path, @id)
+            """;
+        var sql = $"""
+            SELECT * FROM (
+                SELECT * FROM cellbridge_repository_heads
+                WHERE NOT "IsDeleted" {(after is null ? "" : seek)}
+                ORDER BY left("PathKey", 384) COLLATE "C"
+                FETCH FIRST (@count) ROWS WITH TIES
+            ) candidates
+            ORDER BY "PathKey", "ResourceId" LIMIT @limit OFFSET @offset
+            """;
+        List<object> parameters = [new NpgsqlParameter("count", (long)offset + limit),
+            new NpgsqlParameter("limit", limit), new NpgsqlParameter("offset", offset)];
+        if (after is not null)
+        {
+            parameters.Add(new NpgsqlParameter("path", after.PathKey));
+            parameters.Add(new NpgsqlParameter("id", after.ResourceId));
+        }
+        return db.Set<RepositoryHeadRow>().FromSqlRaw(sql, parameters.ToArray()).AsNoTracking().ToArrayAsync(ct);
+    }
+
     public Task<RepositoryControlRow[]> ReadControlRowsAsync(CellBridgeDbContext db, Guid id, long lifecycle,
         bool includePartitions, bool includeClock, CancellationToken ct)
     {

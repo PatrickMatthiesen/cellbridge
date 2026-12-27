@@ -13,6 +13,16 @@ namespace CellBridge.Storage.Tests;
 public sealed class PostgreSqlReadScopeTests
 {
     [PostgreSqlFact]
+    public Task RecoveryCaptureBatchesOrderedDocumentsInOneTransaction() =>
+        BudgetAndQueryTests.WithDatabase(new(), async source =>
+        {
+            var content = new PostgreSqlContentStore(source);
+            await CellBridge.Tests.ImmutableIndexedReadScenario.RunRecoveryCaptureAsync(new(new PostgreSqlStateStore(source), content),
+                interceptors => new PostgreSqlStateStore(new DbContextOptionsBuilder<CellBridgeDbContext>().UseNpgsql(source)
+                    .AddInterceptors(interceptors).Options), Comparer<Guid>.Default);
+        });
+
+    [PostgreSqlFact]
     public Task ResourceLookupReadsOneCoherentHeadWithoutAnExplicitTransaction() =>
         BudgetAndQueryTests.WithDatabase(new(), async source =>
         {

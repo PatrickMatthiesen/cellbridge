@@ -1,12 +1,14 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
 using System.Xml.Linq;
 using DocumentFormat.OpenXml.Packaging;
 
 namespace CellBridge.Client.Word;
 
-internal sealed record WordPictureLayout(string DataUrl, double Width, double Height, string Alt, string Align,
+internal sealed record WordPictureLayout([property: JsonIgnore] BrowserImage? Image, double Width, double Height, string Alt, string Align,
     bool CanEdit = false, string Name = "", bool CanDelete = false)
 {
+    public string DataUrl { get; init; } = "";
     public string Alignment => Align;
     public bool CanEditName => CanEdit;
     public bool CanEditAlignment => CanEdit;
@@ -41,7 +43,7 @@ internal static partial class WordEditingPackage
             PictureEditTarget? EditTarget);
         private sealed record PictureEditTarget(XElement Run, XElement Extent, XElement? ShapeExtent, XElement Properties,
             XElement PictureProperties, XAttribute Embed, bool CanDelete);
-        private sealed record PictureData(string? DataUrl, int Pixels, int JsonBytes);
+        private sealed record PictureData(BrowserImage? Image, int Pixels, int JsonBytes);
 
         private void IndexPictures(MainDocumentPart main, bool includeDataUrls)
         {
@@ -75,7 +77,7 @@ internal static partial class WordEditingPackage
                         loaded.Add(path, data);
                     }
 
-                    // Account for every occurrence, even when the data URL is shared in memory.
+                    // Account for every occurrence, even when the image is shared in memory.
                     if (data is null || data.Pixels > remainingPixels)
                         continue;
                     var altLength = picture.EditTarget is null ? picture.Alt.Length : MaxPictureAltLength;
@@ -86,7 +88,7 @@ internal static partial class WordEditingPackage
 
                     remainingResponse -= responseBytes;
                     remainingPixels -= data.Pixels;
-                    _pictureLayouts.Add(paragraph, (new WordPictureLayout(data.DataUrl ?? "", picture.Width, picture.Height,
+                    _pictureLayouts.Add(paragraph, (new WordPictureLayout(data.Image, picture.Width, picture.Height,
                         picture.Alt, picture.Align, picture.EditTarget is not null, picture.Name,
                         picture.EditTarget?.CanDelete == true), picture.EditTarget));
                     if (_pictureLayouts.Count == MaxPictureCount)
@@ -270,7 +272,7 @@ internal static partial class WordEditingPackage
             try
             {
                 // RawOfficeZip already checked the expanded ZIP entry length for this part.
-                _budget.Charge(length + base64Length * 4 + 128);
+                _budget.Charge(length + 512);
                 using var stream = part.GetStream(FileMode.Open, FileAccess.Read);
                 bytes = new byte[(int)length];
                 stream.ReadExactly(bytes);
@@ -285,11 +287,11 @@ internal static partial class WordEditingPackage
             var size = contentType == "image/png" ? BrowserImage.ReadPngSize(bytes) : BrowserImage.ReadJpegSize(bytes);
             if (size is not { } dimensions)
                 return null;
-            var prefixLength = BrowserImage.DataUrlPrefixLength(contentType);
-            var dataUrl = includeDataUrl ? BrowserImage.ToDataUrl(bytes, contentType) : null;
-            // The browser endpoint's JSON encoder can escape '+' as six ASCII bytes.
-            var escaped = dataUrl is null ? CountBase64PlusSigns(bytes) : dataUrl.AsSpan(prefixLength).Count('+');
-            return new PictureData(dataUrl, dimensions.Width * dimensions.Height, prefixLength + base64Length + escaped * 5);
+            // Preserve the same display budget for imported documents, object edits and replacements.
+            // Count the equivalent inline JSON size without encoding or allocating a base64 string.
+            var inlineSize = "data:;base64,".Length + contentType.Length + base64Length + CountBase64PlusSigns(bytes) * 5;
+            return new PictureData(includeDataUrl ? new BrowserImage(bytes, contentType) : null,
+                dimensions.Width * dimensions.Height, inlineSize);
         }
 
         private static int CountBase64PlusSigns(ReadOnlySpan<byte> bytes)

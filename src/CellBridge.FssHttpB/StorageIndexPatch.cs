@@ -48,15 +48,16 @@ public static class StorageIndexPatch
         var writer = new BinaryWriterEx();
         foreach (var mapping in mappings)
         {
-            var body = new BinaryWriterEx();
-            mapping.Cell?.Serialize(body);
-            mapping.Revision?.Serialize(body);
-            mapping.Target.Serialize(body);
-            mapping.Serial.Serialize(body);
+            int length = (mapping.Cell?.GetSerializedLength() ?? 0)
+                + (mapping.Revision?.GetSerializedLength() ?? 0)
+                + mapping.Target.GetSerializedLength() + mapping.Serial.GetSerializedLength();
             // MS-FSSHTTPB 2.2.1.12.2 specifies 16-bit headers for all three
             // storage-index mapping types, regardless of the outer profile.
-            new StreamObjectHeaderStart16Bit(mapping.Type, body.Length).Serialize(writer);
-            writer.WriteBytes(body.ToArray());
+            StreamObjectHeaderStart.WriteStart16Bit(writer, mapping.Type, length);
+            mapping.Cell?.Serialize(writer);
+            mapping.Revision?.Serialize(writer);
+            mapping.Target.Serialize(writer);
+            mapping.Serial.Serialize(writer);
         }
         return writer.ToArray();
     }

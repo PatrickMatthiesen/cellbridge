@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Collections.Immutable;
+using System.Xml;
 using System.Xml.Linq;
 using CellBridge.FssHttp;
 using CellBridge.Storage;
@@ -115,8 +116,7 @@ internal static class OuterDocumentOperations
         FssHttpSubResponse response, CellBridgeActor actor, string publicBase,
         IOfficeRealTimePropertiesProvider? realTimeProperties, CancellationToken cancellationToken)
     {
-        var props = XElement.Parse(MetadataVersioningResponseBuilder.BuildGetDocMetaInfo(state).SubResponseDataXml!).Elements()
-            .ToDictionary(e => (string)e.Attribute("Key")!, e => (string)e.Attribute("Value")!, StringComparer.Ordinal);
+        var props = MetadataVersioningResponseBuilder.GetDocumentProperties(state);
         XElement result;
         switch (request.SubRequestDataAttributes.GetValueOrDefault("Properties"))
         {
@@ -126,23 +126,17 @@ internal static class OuterDocumentOperations
                 result = new("PropertyIds", props.Keys.Select(id => new XElement("PropertyId", new XAttribute("id", id))));
                 break;
             case "PropertyGet":
-                if (request.SubRequestDataXml is null) { response.ErrorCode = "InvalidArgument"; return; }
-                XElement input;
-                try { input = XElement.Parse(request.SubRequestDataXml); }
-                catch (System.Xml.XmlException) { response.ErrorCode = "InvalidArgument"; return; }
-                var containers = input.Elements().Where(e => e.Name.LocalName == "PropertyIds").ToArray();
-                if (containers.Length != 1) { response.ErrorCode = "InvalidArgument"; return; }
-                var container = containers[0];
-                var ids = container.Elements().ToArray();
-                if (ids.Length > 256 || ids.Any(e => e.Name.LocalName != "PropertyId" || e.Attribute("id") is null))
-                { response.ErrorCode = "InvalidArgument"; return; }
-                if (realTimeProperties is not null && ids.Any(e => realTimeProperties.PropertyNames.Contains((string)e.Attribute("id")!, StringComparer.Ordinal)))
+                IReadOnlyList<string>? ids;
+                try { ids = request.ReadPropertyIds(); }
+                catch (XmlException) { response.ErrorCode = "InvalidArgument"; return; }
+                if (ids is null) { response.ErrorCode = "InvalidArgument"; return; }
+                if (realTimeProperties is not null && ids.Any(id => realTimeProperties.PropertyNames.Contains(id, StringComparer.Ordinal)))
                 {
                     var extra = await realTimeProperties.GetPropertiesAsync(state.ResourceId, actor, publicBase, cancellationToken);
                     foreach (var pair in extra)
                         if (realTimeProperties.PropertyNames.Contains(pair.Key, StringComparer.Ordinal)) props.TryAdd(pair.Key, pair.Value);
                 }
-                result = new("PropertyValues", ids.Select(e => (string)e.Attribute("id")!).Where(props.ContainsKey)
+                result = new("PropertyValues", ids.Where(props.ContainsKey)
                     .Select(id => new XElement("PropertyValue", new XAttribute("id", id), new XAttribute("value", props[id]))));
                 break;
             default:

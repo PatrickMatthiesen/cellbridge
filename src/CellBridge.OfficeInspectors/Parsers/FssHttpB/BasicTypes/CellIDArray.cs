@@ -33,15 +33,16 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the CellIDArray structure.
         /// </summary>
         /// <param name="s">A stream containing CellIDArray structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Count = new CompactUnsigned64bitInteger();
             this.Count = this.Count.TryParse(s);
             List<CellID> tempContent = new List<CellID>();
             if (this.Count.GetUint(Count) > 0)
             {
                 ulong tempCount = this.Count.GetUint(Count);
+                if (tempCount > (ulong)(s.Length - s.Position) / 2)
+                    throw new InvalidDataException("CellID count exceeds the remaining payload.");
                 do
                 {
                     CellID tempGuid = new CellID();

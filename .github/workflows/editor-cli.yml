@@ -10,32 +10,28 @@ permissions:
 
 jobs:
   editor:
-    name: Editor JavaScript
+    name: Editor assets and JavaScript
     runs-on: ubuntu-latest
-    container: node:24-bookworm
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run editor tests
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - name: Build and serve embedded assets from a clean checkout
+        run: dotnet test tests/CellBridge.WebDemo.Tests -c Release --filter FullyQualifiedName~StandaloneEditorTests
+      - name: Verify the generated assets and run editor tests
         working-directory: tools/word-editor
         run: |
-          npm ci
+          npm run check -- --outdir ../../src/CellBridge.Editors.AspNetCore/obj/Release/net11.0/editor-assets
           npm test
       - name: Run workbook summary tests
         run: node --test tests/CellBridge.WebDemo.Tests/workbook-summary.test.mjs
-      - name: Verify the committed editor bundles and license notice
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          assets=src/CellBridge.Editors.AspNetCore/Assets
-          npm --prefix tools/word-editor run build
-          changes=$(git status --porcelain --untracked-files=all -- "$assets/bundles" "$assets/word-engine.js" "$assets/word-engine.LICENSE.txt")
-          if [ -n "$changes" ]; then
-            echo "Rebuild and commit the editor assets with npm --prefix tools/word-editor run build"
-            echo "$changes"
-            exit 1
-          fi
 
   cli:
     name: Installed CLI (${{ matrix.os }})
@@ -64,9 +60,24 @@ jobs:
           $package = @(Get-ChildItem -LiteralPath $packages -Filter 'CellBridge.Cli.*.nupkg')
           if ($package.Count -ne 1) { throw 'Expected exactly one CLI package.' }
           python tests/CellBridge.Cli.Tests/smoke.py $package[0].FullName
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: runner.os == 'Linux'
+        with:
+          node-version: '24'
       - name: Verify native and Office operations with the installed CLI
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          # The smoke test builds its host with only loopback network access.
           dotnet restore tests/CellBridge.Cli.Tests/NativeOpsSmokeHost/NativeOpsSmokeHost.csproj
+          dotnet msbuild src/CellBridge.Editors.AspNetCore -target:RestoreEditorNpmPackages
           python tests/CellBridge.Cli.Tests/native_ops_smoke.py --dotnet "$(command -v dotnet)" "$RUNNER_TEMP"/cellbridge-cli-packages/CellBridge.Cli.*.nupkg
+      - name: Check CLI and operator commands
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for tool in Cli Admin Lists.Setup Storage.Setup Storage.Portability; do
+            dotnet build "tools/CellBridge.$tool"
+          done
+          dotnet build tests/CellBridge.Cli.Tests/OfficeReviewHost
+          python tests/CellBridge.Cli.Tests/tool_commands.py

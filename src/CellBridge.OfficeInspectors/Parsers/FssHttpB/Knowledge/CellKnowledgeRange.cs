@@ -35,9 +35,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the CellKnowledgeRange structure.
         /// </summary>
         /// <param name="s">A stream containing CellKnowledgeRange structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.cellKnowledgeRange = new bit16StreamObjectHeaderStart();
             this.cellKnowledgeRange.Parse(s);
             this.GUID = ReadGuid();

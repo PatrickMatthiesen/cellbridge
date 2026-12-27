@@ -12,6 +12,28 @@ namespace CellBridge.Lists.PostgreSql.Tests;
 public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
 {
     [PostgreSqlFact]
+    public async Task OrdinalEqualityUsesExactTextWithoutBuildingUtf16SortKeys()
+    {
+        var (list, records) = await TypedRecordsAsync();
+        var field = list.Fields.Single(field => field.Type == ListFieldType.Text);
+        var observer = new QueryCommandInterceptor();
+        var engine = new PostgreSqlListEngine(new DbContextOptionsBuilder<PostgreSqlListDbContext>()
+            .UseNpgsql(database.RuntimeSource!).AddInterceptors(observer).Options);
+        foreach (var op in new[] { FilterOperator.Equal, FilterOperator.NotEqual })
+        {
+            var value = records[3].Values[field.Id.ToString("D")]!.DeepClone();
+            await AssertPagesAsync(list, records, new([new(field.Id, op, value)], Limit: 2), engine);
+        }
+        var queries = observer.Commands.Where(command => Table(command, "records")).ToArray();
+        Assert.NotEmpty(queries);
+        Assert.All(queries, command =>
+        {
+            Assert.Contains("COLLATE", command.Text);
+            Assert.DoesNotContain("utf16_", command.Text);
+        });
+    }
+
+    [PostgreSqlFact]
     public async Task ConsumerRelationalNullsCannotChangeFiltersOrPagination()
     {
         var (definition, records) = await TypedRecordsAsync();
@@ -153,7 +175,7 @@ public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
             command.Text.Contains("jsonb_extract_path_text", StringComparison.OrdinalIgnoreCase));
         interceptor.Clear();
         await engine.QueryAsync(database.AdminActor, workspace, definition.Id,
-            new(Filters: [new(integer.Id, FilterOperator.GreaterOrEqual, JsonValue.Create(42L))]));
+            new(Filters: [new(integer.Id, FilterOperator.GreaterOrEqual, JsonNode.Parse("42"))]));
         var second = Assert.Single(interceptor.Commands, command =>
             command.Text.Contains("jsonb_extract_path_text", StringComparison.OrdinalIgnoreCase));
 
@@ -162,6 +184,32 @@ public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
         Assert.Contains(42L, second.ParameterValues);
         Assert.DoesNotContain(" >= 41", first.Text, StringComparison.Ordinal);
         Assert.DoesNotContain(" >= 42", second.Text, StringComparison.Ordinal);
+    }
+
+    [PostgreSqlFact]
+    public async Task NativeAndParsedFilterLiteralsMatchStoredValues()
+    {
+        var (definition, records) = await TypedRecordsAsync();
+        var cases = new (ListFieldType Type, JsonNode Value, int RecordIndex)[]
+        {
+            (ListFieldType.Integer, JsonValue.Create((ulong)long.MaxValue)!, 6),
+            (ListFieldType.Decimal, JsonValue.Create(1e-12d)!, 5),
+            (ListFieldType.Decimal, JsonValue.Create(9999999999999999999999999999m)!, 6),
+            (ListFieldType.Text, JsonValue.Create("a😀")!, 3),
+            (ListFieldType.Date, JsonValue.Create(new DateOnly(2024, 2, 29))!, 4)
+        };
+        foreach (var (type, literal, recordIndex) in cases)
+        {
+            var field = definition.Fields.Single(field => field.Type == type);
+            foreach (var value in new[] { literal, JsonNode.Parse(literal.ToJsonString()) })
+            {
+                var query = new ListQuery(Filters: [new(field.Id, FilterOperator.Equal, value)]);
+                var page = await database.Engine.QueryAsync(database.AdminActor, definition.WorkspaceId, definition.Id, query);
+                Assert.Equal(records[recordIndex].Id, Assert.Single(page.Records).Id);
+                Assert.Equal(records[recordIndex].Id,
+                    Assert.Single(ListQueryEvaluator.Query(definition, records, query, new ListLimits()).Records).Id);
+            }
+        }
     }
 
     [PostgreSqlFact]

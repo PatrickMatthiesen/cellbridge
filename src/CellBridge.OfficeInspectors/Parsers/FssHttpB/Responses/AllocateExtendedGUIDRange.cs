@@ -35,9 +35,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the AllocateExtendedGUIDRange structure.
         /// </summary>
         /// <param name="s">A stream containing AllocateExtendedGUIDRange structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.AllocateExtendedGUIDRangeResponse = new bit32StreamObjectHeaderStart();
             this.AllocateExtendedGUIDRangeResponse.Parse(s);
             this.GUIDComponent = ReadGuid();

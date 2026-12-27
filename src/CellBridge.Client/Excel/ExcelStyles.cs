@@ -6,7 +6,7 @@ using static CellBridge.Client.Excel.ExcelPackage;
 
 namespace CellBridge.Client.Excel;
 
-internal sealed class ExcelStyles(XElement? root, Func<string> themeSignature)
+internal sealed partial class ExcelStyles(XElement? root, Func<string> themeSignature)
 {
     private readonly XElement[] _cells = Items(root, "cellXfs");
     private readonly XElement[] _bases = Items(root, "cellStyleXfs");
@@ -17,6 +17,7 @@ internal sealed class ExcelStyles(XElement? root, Func<string> themeSignature)
         format => (uint?)format.Attribute("numFmtId") ?? 0, format => Required(format, "formatCode"));
     private readonly XElement? _colors = root?.Element(S + "colors");
     private readonly Dictionary<uint, string> _signatures = [];
+    private Dictionary<uint, bool>? _dateFormats;
 
     private static XElement[] Items(XElement? root, string collection) => root?.Element(S + collection)?.Elements().ToArray() ?? [];
 
@@ -55,13 +56,20 @@ internal sealed class ExcelStyles(XElement? root, Func<string> themeSignature)
     internal bool IsDate(uint index)
     {
         var id = NumberFormatId(index);
+        if (_dateFormats is not null && _dateFormats.TryGetValue(id, out var cached))
+            return cached;
         if (_formats.TryGetValue(id, out var format))
         {
-            var tokens = Regex.Replace(format, "\"[^\"]*\"|\\\\.|_.|\\*.|\\[(?![hms]+\\])[^\\]]*\\]", "", RegexOptions.IgnoreCase);
-            return tokens.IndexOfAny(['d', 'D', 'y', 'Y', 'm', 'M', 'h', 'H', 's', 'S']) >= 0;
+            var tokens = NonDateFormatLiterals().Replace(format, "");
+            var isDate = tokens.IndexOfAny(['d', 'D', 'y', 'Y', 'm', 'M', 'h', 'H', 's', 'S']) >= 0;
+            (_dateFormats ??= []).Add(id, isDate);
+            return isDate;
         }
         return id is >= 14 and <= 22 or >= 27 and <= 36 or >= 45 and <= 47 or >= 50 and <= 58;
     }
+
+    [GeneratedRegex("\"[^\"]*\"|\\\\.|_.|\\*.|\\[(?![hms]+\\])[^\\]]*\\]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NonDateFormatLiterals();
 
     internal string Signature(uint index)
     {

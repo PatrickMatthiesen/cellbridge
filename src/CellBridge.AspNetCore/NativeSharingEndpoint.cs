@@ -50,17 +50,29 @@ public static class NativeSharingEndpoint
             return Results.StatusCode(admitted.RejectionStatus);
         }
 
-        context.RequestAborted = deadline.Token;
+        try
+        {
+            return await ReadSharingInformationAsync(context, service, actor, deadline.Token);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !originalToken.IsCancellationRequested)
+        {
+            return Results.StatusCode(StatusCodes.Status408RequestTimeout);
+        }
+    }
+
+    private static async Task<IResult> ReadSharingInformationAsync(HttpContext context,
+        CellBridgeDocumentService service, CellBridgeActor actor, CancellationToken cancellationToken)
+    {
         context.Response.Headers.CacheControl = "private, no-store";
         if (!SameOriginIfSupplied(context)) return Results.BadRequest();
-        if (!await HasEmptyBodyAsync(context.Request, context.RequestAborted)) return Results.BadRequest();
+        if (!await HasEmptyBodyAsync(context.Request, cancellationToken)) return Results.BadRequest();
         if (!TryGetDocumentPath(context, out var documentPath)) return Results.BadRequest();
 
         DocumentHead? metadata;
         try
         {
             metadata = await service.FindDocumentMetadataByPathKeyAsync(StorageIds.PathKey(documentPath), actor,
-                context.RequestAborted);
+                cancellationToken);
         }
         catch (UnauthorizedAccessException)
         {
@@ -72,7 +84,7 @@ public static class NativeSharingEndpoint
         try
         {
             sharing = await service.GetSharingAsync(metadata.ResourceId, metadata.LifecycleGeneration, actor,
-                context.RequestAborted);
+                cancellationToken);
         }
         catch (UnauthorizedAccessException)
         {
@@ -86,7 +98,7 @@ public static class NativeSharingEndpoint
         if (sharing is null) return Results.NotFound();
 
         var recipients = await ResolveRecipientsAsync(context.RequestServices, sharing, actor.Identity,
-            context.RequestAborted);
+            cancellationToken);
         if (recipients is null) return Results.StatusCode(StatusCodes.Status501NotImplemented);
 
         var publicOrigin = CellBridgePublicOrigin.Resolve(context);

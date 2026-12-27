@@ -120,67 +120,55 @@ public static class FsshttpdNodeSerializer
     public static byte[] SerializeLeaf(ReadOnlySpan<byte> content, ReadOnlySpan<byte> signature) =>
         SerializeNode(StreamObjectTypeHeaderStart.LeafNodeObject,
             StreamObjectTypeHeaderEnd.IntermediateNodeEnd,
-            signature.ToArray(), (ulong)content.Length);
+            signature, (ulong)content.Length);
 
     /// <summary>Creates an intermediate/root node for the represented stream.</summary>
     public static byte[] SerializeIntermediate(ulong representedSize, ReadOnlySpan<byte> signature) =>
         SerializeNode(StreamObjectTypeHeaderStart.IntermediateNodeObject,
             StreamObjectTypeHeaderEnd.RootNodeEnd,
-            signature.ToArray(), representedSize);
+            signature, representedSize);
 
     private static byte[] SerializeNode(
         StreamObjectTypeHeaderStart startType,
         StreamObjectTypeHeaderEnd endType,
-        byte[] signature,
+        ReadOnlySpan<byte> signature,
         ulong representedSize)
     {
-        var body = new BinaryWriterEx();
+        int signatureLength = checked(Compact64bitInt.GetSerializedLength((ulong)signature.Length) + signature.Length);
+        int bodyLength = checked(StreamObjectHeaderStart.Get32BitHeaderSize(signatureLength) + signatureLength
+            + StreamObjectHeaderStart.Get32BitHeaderSize(sizeof(ulong)) + sizeof(ulong));
+        var output = new BinaryWriterEx(checked(StreamObjectHeaderStart.Get32BitHeaderSize(bodyLength)
+            + bodyLength + sizeof(ushort)));
 
-        var signaturePayload = new BinaryWriterEx();
-        new BinaryItem(signature).Serialize(signaturePayload);
-        new StreamObjectHeaderStart32Bit(
-            StreamObjectTypeHeaderStart.SignatureObject,
-            signaturePayload.Length).Serialize(body);
-        body.WriteBytes(signaturePayload.ToArray());
-
-        var sizePayload = new BinaryWriterEx();
-        sizePayload.WriteUInt64(representedSize);
-        new StreamObjectHeaderStart32Bit(
-            StreamObjectTypeHeaderStart.DataSizeObject,
-            sizePayload.Length).Serialize(body);
-        body.WriteBytes(sizePayload.ToArray());
-
-        var output = new BinaryWriterEx();
-        new StreamObjectHeaderStart32Bit(startType, body.Length).Serialize(output);
-        output.WriteBytes(body.ToArray());
-        new StreamObjectHeaderEnd16Bit(endType).Serialize(output);
-        return output.ToArray();
+        StreamObjectHeaderStart.WriteStart32Bit(output, startType, bodyLength);
+        StreamObjectHeaderStart.WriteStart32Bit(output, StreamObjectTypeHeaderStart.SignatureObject, signatureLength);
+        Compact64bitInt.Write(output, (ulong)signature.Length);
+        output.WriteBytes(signature);
+        StreamObjectHeaderStart.WriteStart32Bit(output, StreamObjectTypeHeaderStart.DataSizeObject, sizeof(ulong));
+        output.WriteUInt64(representedSize);
+        StreamObjectHeaderEnd.WriteEnd16Bit(output, endType);
+        return output.MoveToArray();
     }
 
     private static byte[] SerializeLegacyNode(
         StreamObjectTypeHeaderStart startType,
         StreamObjectTypeHeaderEnd endType,
-        byte[] signature,
+        ReadOnlySpan<byte> signature,
         ulong representedSize)
     {
-        var output = new BinaryWriterEx();
-        new StreamObjectHeaderStart16Bit(startType, 0).Serialize(output);
+        int signatureLength = checked(Compact64bitInt.GetSerializedLength((ulong)signature.Length) + signature.Length);
+        // Validate the short signature header before allocating the output.
+        var signatureHeader = new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.SignatureObject, signatureLength);
+        var output = new BinaryWriterEx(3 * sizeof(ushort) + signatureLength + sizeof(ulong) + sizeof(byte));
+        StreamObjectHeaderStart.WriteStart16Bit(output, startType, 0);
 
-        var signaturePayload = new BinaryWriterEx();
-        new BinaryItem(signature).Serialize(signaturePayload);
-        new StreamObjectHeaderStart16Bit(
-            StreamObjectTypeHeaderStart.SignatureObject,
-            signaturePayload.Length).Serialize(output);
-        output.WriteBytes(signaturePayload.ToArray());
-
-        var sizePayload = new BinaryWriterEx();
-        sizePayload.WriteUInt64(representedSize);
-        new StreamObjectHeaderStart16Bit(
-            StreamObjectTypeHeaderStart.DataSizeObject,
-            sizePayload.Length).Serialize(output);
-        output.WriteBytes(sizePayload.ToArray());
-        new StreamObjectHeaderEnd8Bit(endType).Serialize(output);
-        return output.ToArray();
+        signatureHeader.Serialize(output);
+        Compact64bitInt.Write(output, (ulong)signature.Length);
+        output.WriteBytes(signature);
+        StreamObjectHeaderStart.WriteStart16Bit(output, StreamObjectTypeHeaderStart.DataSizeObject, sizeof(ulong));
+        output.WriteUInt64(representedSize);
+        StreamObjectHeaderEnd.WriteEnd8Bit(output, endType);
+        return output.MoveToArray();
     }
 
     private static byte[] LegacySignature(ReadOnlySpan<byte> content)

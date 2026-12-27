@@ -33,9 +33,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ObjectMetadata structure.
         /// </summary>
         /// <param name="s">A stream containing ObjectMetadata structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.ObjectGroupMetadata = new bit32StreamObjectHeaderStart();
             this.ObjectGroupMetadata.Parse(s);
             this.ObjectChangeFrequency = new CompactUnsigned64bitInteger();

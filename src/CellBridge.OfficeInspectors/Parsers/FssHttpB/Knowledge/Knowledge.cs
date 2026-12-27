@@ -34,9 +34,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the Knowledge structure.
         /// </summary>
         /// <param name="s">A stream containing Knowledge structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.KnowledgeStart = new bit16StreamObjectHeaderStart();
             this.KnowledgeStart.Parse(s);
 

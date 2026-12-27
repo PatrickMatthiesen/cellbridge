@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Numerics;
 
 namespace CellBridge.FssHttpB;
 
@@ -73,33 +74,44 @@ public sealed class Compact64bitInt
     /// <summary>
     /// Deserializes a compact integer from the reader.
     /// </summary>
-    public static Compact64bitInt Deserialize(BinaryReaderEx reader)
-    {
-        var bits = new BitReader(reader);
+    public static Compact64bitInt Deserialize(BinaryReaderEx reader) => new(ReadValue(reader));
 
-        // Count leading zeros; the terminating 1 bit completes the type prefix.
-        int leadingZeros = 0;
-        while (leadingZeros < 8 && bits.ReadBit() == 0)
+    internal static ulong ReadValue(BinaryReaderEx reader)
+    {
+        if (!TryDecode(reader.RemainingSpan, out ulong value, out int size))
+            throw new EndOfStreamException($"Truncated compact integer at position {reader.Position}.");
+        reader.Skip(size);
+        return value;
+    }
+
+    internal static bool TryDecode(ReadOnlySpan<byte> bytes, out ulong value, out int size)
+    {
+        value = 0;
+        size = 0;
+        if (bytes.IsEmpty) return false;
+
+        byte first = bytes[0];
+        if (first == 0 || (first & 1) != 0)
         {
-            leadingZeros++;
+            value = (uint)first >> 1;
+            size = 1;
+            return true;
         }
 
-        // leadingZeros == 8 means the whole byte was zeros: value 0.
-        // Otherwise leadingZeros == k means type value 2^k and 7*(k+1) value bits follow.
-        ulong value = leadingZeros switch
+        int width = BitOperations.TrailingZeroCount((uint)first) + 1;
+        size = width == 8 ? 9 : width;
+        if (bytes.Length < size) return false;
+        if (width == 8)
         {
-            8 => 0,
-            0 => bits.ReadBits(7),
-            1 => bits.ReadBits(14),
-            2 => bits.ReadBits(21),
-            3 => bits.ReadBits(28),
-            4 => bits.ReadBits64(35),
-            5 => bits.ReadBits64(42),
-            6 => bits.ReadBits64(49),
-            _ => bits.ReadBits64(64),
-        };
+            value = BinaryPrimitives.ReadUInt64LittleEndian(bytes[1..]);
+            return true;
+        }
 
-        return new Compact64bitInt(value);
+        ulong packed = first;
+        for (int i = 1; i < width; i++)
+            packed |= (ulong)bytes[i] << (8 * i);
+        value = packed >> width;
+        return true;
     }
 
     /// <inheritdoc />

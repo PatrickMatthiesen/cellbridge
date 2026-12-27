@@ -2,7 +2,7 @@ namespace CellBridge.AspNetCore;
 
 public sealed class CellBridgeOptions
 {
-    /// <summary>Enables Office RTC transport. Set false to disable RTC discovery and endpoints.</summary>
+    /// <summary>Enables Office RTC transport. Defaults to false with ordinary external authorization and true otherwise.</summary>
     /// <remarks>Requires stored grants or an immutable versioned policy, without an ordinary async provider or legacy access evaluator.</remarks>
     public bool EnableOfficeRealTime { get; set; } = true;
 
@@ -20,7 +20,7 @@ public sealed class CellBridgeOptions
     /// <summary>Wire-hash configuration, independent of stored-content integrity.</summary>
     public CellBridge.FssHttpB.ProtocolHashingOptions Hashing { get; set; } = CellBridge.FssHttpB.ProtocolHashingOptions.Default;
     public long MaxRequestBytes { get; set; } = 128L * 1024 * 1024;
-    /// <summary>Maximum active protocol POSTs and document GETs per process, through response delivery.</summary>
+    /// <summary>Maximum active protocol POSTs and document GET, HEAD and PROPFIND requests per process, through response delivery.</summary>
     public int MaxConcurrentRequests { get; set; } = 8;
     /// <summary>Maximum admitted requests for one authenticated subject within this process.</summary>
     public int MaxConcurrentRequestsPerSubject { get; set; } = 2;
@@ -45,5 +45,42 @@ public sealed class CellBridgeOptions
     {
         get;
         set => field = string.IsNullOrWhiteSpace(value) ? null : value;
+    }
+
+    /// <summary>Checks host limits and configuration before registering CellBridge services.</summary>
+    public void Validate(bool multipleInstances = false)
+    {
+        ArgumentNullException.ThrowIfNull(Hashing);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxRequestBytes);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxRequestBytes, (long)Array.MaxLength);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxConcurrentRequests);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxConcurrentRequestsPerSubject);
+        ArgumentOutOfRangeException.ThrowIfNegative(MaxQueuedRequests);
+        ArgumentOutOfRangeException.ThrowIfNegative(MaxQueuedRequestsPerSubject);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxCaptureBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxMtomParts);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxMtomHeaderBytes);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(RequestTimeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(RequestTimeout, TimeSpan.FromHours(1));
+        ValidatePublicOrigin(PublicOrigin);
+        if (DocumentLibraryId == Guid.Empty)
+            throw new ArgumentException("Supply a stable, nonempty catalog GUID.", nameof(DocumentLibraryId));
+        if (EnableOfficeRealTime && multipleInstances)
+        {
+            if (string.IsNullOrWhiteSpace(OfficeRealTimeRedisConnectionString))
+                throw new ArgumentException("Multi-host Office RTC requires a Redis primary connection.", nameof(OfficeRealTimeRedisConnectionString));
+            if (string.IsNullOrWhiteSpace(OfficeRealTimeRedisNamespace) || OfficeRealTimeRedisNamespace.Length > 256)
+                throw new ArgumentException("Multi-host Office RTC requires an application/library namespace of at most 256 characters.", nameof(OfficeRealTimeRedisNamespace));
+        }
+    }
+
+    internal static void ValidatePublicOrigin(string? value)
+    {
+        if (value is null) return;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
+            !uri.IsWellFormedOriginalString() || uri.UserInfo.Length != 0 || uri.Query.Length != 0 ||
+            uri.Fragment.Length != 0 || uri.AbsolutePath != "/" ||
+            value.AsSpan("https://".Length).TrimEnd('/').Contains('/'))
+            throw new ArgumentException("Supply an HTTPS origin without a path or credentials.", nameof(PublicOrigin));
     }
 }

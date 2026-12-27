@@ -68,6 +68,10 @@ def build_manifest(output, version, source_commit, source_dirty):
                 raise RuntimeError(f"Incorrect version or license in {path.name}.")
             if metadata.findtext(".//{*}readme") != "README.md" or "README.md" not in package.namelist():
                 raise RuntimeError(f"Missing package readme in {path.name}.")
+            if package_id == "CellBridge.Editors.AspNetCore":
+                notice = "word-engine.LICENSE.txt"
+                if notice not in package.namelist() or not package.read(notice).strip():
+                    raise RuntimeError(f"Missing Word engine license notice in {path.name}.")
             repository = metadata.find(".//{*}repository")
             if repository is None or repository.get("url") != "https://github.com/PatrickMatthiesen/cellbridge":
                 raise RuntimeError(f"Missing repository metadata in {path.name}.")

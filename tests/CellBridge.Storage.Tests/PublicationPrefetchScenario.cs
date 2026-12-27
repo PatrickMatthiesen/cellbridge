@@ -6,6 +6,7 @@ using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using CellBridge.TestFixtures;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Xunit;
 
@@ -19,7 +20,7 @@ public static class PublicationPrefetchScenario
     public static async Task RunAsync(StorageProvider normal, Func<IInterceptor[], StorageProvider> withInterceptors)
     {
         var commands = new Commands();
-        var provider = withInterceptors([commands]);
+        var provider = withInterceptors([commands, new CheckTracking()]);
         var service = new CellBridgeDocumentService(normal);
         var head = (await service.CreateAsync("/prefetch-" + Guid.NewGuid().ToString("N") + ".docx", MinimalDocx.Create("prefetch initial"), Owner))!;
         var request = LargeMetadata(300);
@@ -98,6 +99,25 @@ public static class PublicationPrefetchScenario
             Assert.Equal(7, commands.Observed.Count);
             await NormalizedProviderScenarios.CheckSnapshotAsync(normal.Documents, head.ResourceId);
         }
+
+        // The last pre-save snapshot now requires replaying multiple historical deltas.
+        var historical = beforeSnapshot.Current.Partitions.Single(partition => partition.Kind == 0);
+        var scope = new IndexedGraphScope(head.ResourceId, head.LifecycleGeneration, 0);
+        var visible = beforeSnapshot.Visibility.Where(row => row.Scope == scope && row.EndSequence is null)
+            .Select(row => row.Element).ToHashSet();
+        var ids = visible.Concat(Enumerable.Range(0, 257).Select(_ => new ExtendedId(1, Guid.NewGuid()))).ToArray();
+        commands.Clear();
+        var found = await provider.Documents.ReadVisibleElementIdsAsync(scope, historical.PublicationSequence, [.. ids, .. ids]);
+        Assert.Equal(visible.Count, found.Length);
+        Assert.True(visible.SetEquals(found));
+        Assert.Equal((ids.Length + 255) / 256, commands.VisibilityReads);
+        var read = (await provider.Documents.ReadPartitionAsync(head.ResourceId,
+            new(0) { StorageIndex = historical.StorageIndex, IncludeBindings = true }))!;
+        Assert.Equal(historical.PublicationSequence, read.Partition.PublicationSequence);
+        Assert.Equal(1, commands.BindingChangeReads);
+        Assert.Equal(beforeSnapshot.CurrentBindings.Where(binding => binding.Key.Scope == scope)
+            .Select(binding => JsonSerializer.Serialize(binding)).Order(StringComparer.Ordinal),
+            read.Bindings.Select(binding => JsonSerializer.Serialize(binding)).Order(StringComparer.Ordinal));
     }
 
     private static async Task<PreparedDocumentPublication> PrepareAsync(StorageProvider provider, DocumentHead head, int kind,
@@ -125,6 +145,7 @@ public static class PublicationPrefetchScenario
 
     private static void AssertCounts(PreparedDocumentPublication publication, Commands commands, NormalizedDocumentSnapshot before)
     {
+        Assert.Equal(publication.Partitions.Sum(part => (part.MappingChanges.Length + 255) / 256), commands.MappingReads);
         var expected = new Dictionary<string, int>(StringComparer.Ordinal);
         void Add(string key, int count, int batchSize = 256) => expected[key] = expected.GetValueOrDefault(key) + (count + batchSize - 1) / batchSize;
         foreach (var part in publication.Partitions)
@@ -206,12 +227,30 @@ public static class PublicationPrefetchScenario
             { RequestId = 1, Data = new PutChangesSubRequestData { StorageIndex = index, HasAdditionalFlags = true, AdditionalFlagsBits = 1 } } } };
     }
 
+    private sealed class CheckTracking : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            foreach (var entry in eventData.Context!.ChangeTracker.Entries())
+                if (entry.Metadata.ClrType.Name is "RepositoryElementRow" or "RepositoryGraphRow" or "RepositoryMappingClaimRow")
+                    Assert.Equal(EntityState.Added, entry.State);
+            return ValueTask.FromResult(result);
+        }
+    }
+
     private sealed class Commands : DbCommandInterceptor
     {
         internal List<(string Category, int Parameters)> Observed { get; } = [];
         internal List<(string Category, int Count)> Reads { get; } = [];
         internal CancellationTokenSource? CancelAtReferences;
-        internal void Clear() { Observed.Clear(); Reads.Clear(); }
+        internal int MappingReads, VisibilityReads, BindingChangeReads;
+        internal void Clear()
+        {
+            Observed.Clear();
+            Reads.Clear();
+            MappingReads = VisibilityReads = BindingChangeReads = 0;
+        }
         public override InterceptionResult DataReaderDisposing(DbCommand command, DataReaderDisposingEventData eventData, InterceptionResult result)
         {
             const string prefix = "-- CellBridge publication prefetch: ";
@@ -223,10 +262,20 @@ public static class PublicationPrefetchScenario
             InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
         {
             const string prefix = "-- CellBridge publication prefetch: ";
+            if (command.CommandText.StartsWith("-- CellBridge mapping changes", StringComparison.Ordinal))
+            {
+                Assert.Contains("LEFT JOIN", command.CommandText, StringComparison.Ordinal);
+                Assert.Contains("repository_mapping_intervals", command.CommandText, StringComparison.Ordinal);
+                MappingReads++;
+            }
+            if (command.CommandText.Contains("repository_visibility", StringComparison.Ordinal)) VisibilityReads++;
+            if (command.CommandText.Contains("repository_binding_changes", StringComparison.Ordinal)) BindingChangeReads++;
             if (command.CommandText.StartsWith(prefix, StringComparison.Ordinal))
             {
                 Assert.NotNull(command.Transaction);
                 var category = command.CommandText[prefix.Length..].Split('\n')[0].Trim();
+                if (category is "elements" or "visibility" or "bindings" or "references")
+                    Assert.DoesNotContain(" OR ", command.CommandText, StringComparison.OrdinalIgnoreCase);
                 Observed.Add((category, command.Parameters.Count));
                 if (category == "references" && CancelAtReferences is { } cancellation)
                 { cancellation.Cancel(); cancellationToken.ThrowIfCancellationRequested(); }

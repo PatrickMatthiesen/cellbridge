@@ -16,6 +16,40 @@ public static class NormalizedProviderScenarios
     private static readonly CellBridgeActor Owner = new(new("normalized:owner", "owner", "Owner"), CanCreate: true);
     private static readonly ImmutableDictionary<string, string> NoLocks = ImmutableDictionary<string, string>.Empty;
     private static void Require(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }
+    public static async Task CatalogContinuationAsync(StorageProvider provider)
+    {
+        var service = new CellBridgeDocumentService(provider);
+        var other = new CellBridgeActor(new("normalized:other", "other", "Other"), CanCreate: true);
+        var shared = (await service.CreateAsync("/shared/C/Budget.docx", [1], other))!;
+        var last = (await service.CreateAsync("/shared/東京/Budget.docx", [1], Owner))!;
+        var anchor = (await service.CreateAsync("/shared/b/Budget.docx", [1], Owner))!;
+        var first = (await service.CreateAsync("/shared/A/Budget.docx", [1], Owner))!;
+        await service.SetRecipientGrantAsync(shared.ResourceId, shared.LifecycleGeneration,
+            shared.AuthorityGeneration, other, Owner.Identity, DocumentAccess.Read);
+
+        var page = await AuthorizedDocumentCatalog.ReadWindowAsync(service, Owner, null, 2, "budget");
+        Assert.Equal([first.ResourceId, anchor.ResourceId], page.Documents.Select(row => row.ResourceId));
+        Assert.Equal(new DocumentCatalogKey(anchor.PathKey, anchor.ResourceId), page.NextKey);
+        Assert.Equal(shared.ResourceId, Assert.Single(await provider.Documents.ListAfterAsync(page.NextKey, 1)).ResourceId);
+        Assert.Equal(anchor.ResourceId, Assert.Single(await provider.Documents.ListAfterAsync(new(anchor.PathKey, Guid.Empty), 1)).ResourceId);
+
+        await service.CreateAsync("/shared/AA/Budget.docx", [1], Owner);
+        var resumed = await AuthorizedDocumentCatalog.ReadWindowAsync(service, Owner, page.NextKey, 2, "budget");
+        Assert.Equal([shared.ResourceId, last.ResourceId], resumed.Documents.Select(row => row.ResourceId));
+        foreach (var head in new[] { first, anchor })
+            Assert.Equal(DocumentDeletionStatus.Deleted, await service.DeleteDocumentAsync(
+                head.ResourceId, head.LifecycleGeneration, head.StateVersion, Owner));
+        resumed = await AuthorizedDocumentCatalog.ReadWindowAsync(service, Owner, page.NextKey, 2, "budget");
+        Assert.Equal([shared.ResourceId, last.ResourceId], resumed.Documents.Select(row => row.ResourceId));
+
+        var current = (await service.GetSharingAsync(shared.ResourceId, shared.LifecycleGeneration, other))!;
+        await service.SetRecipientGrantAsync(shared.ResourceId, shared.LifecycleGeneration,
+            current.AuthorityGeneration, other, Owner.Identity, DocumentAccess.None);
+        resumed = await AuthorizedDocumentCatalog.ReadWindowAsync(service, Owner, page.NextKey, 2, "budget");
+        Assert.Equal(last.ResourceId, Assert.Single(resumed.Documents).ResourceId);
+        Assert.Null(resumed.NextKey);
+    }
+
     public static async Task<NormalizedDocumentSnapshot> CreateSaveMetadataRestoreAsync(StorageProvider provider)
     {
         var service = new CellBridgeDocumentService(provider);

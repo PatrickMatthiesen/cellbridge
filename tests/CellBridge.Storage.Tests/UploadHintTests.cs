@@ -107,7 +107,9 @@ public sealed class UploadHintTests
         var inner = testProvider.Provider.Documents;
         var content = testProvider.Provider.Content;
         var state = (await new CellBridgeDocumentService(new(inner, content)).CreateAsync("/revoked-batch-" + Guid.NewGuid().ToString("N") + ".docx", MinimalDocx.Create(), TestActor.Value))!;
-        var revoking = new BeforeReadStateStore(inner, 5, async () =>
+        // The first query reads the head on entry and rechecks it after loading
+        // the selected payload. Revoke at the next operation's admission.
+        var revoking = new BeforeReadStateStore(inner, 3, async () =>
         {
             var current = (await inner.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!;
             Assert.True((await inner.ExecuteControlAsync(new DocumentControlCommand.SetPermissions(state.ResourceId,

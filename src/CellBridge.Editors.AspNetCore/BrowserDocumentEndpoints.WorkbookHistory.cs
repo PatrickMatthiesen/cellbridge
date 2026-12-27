@@ -11,17 +11,24 @@ namespace CellBridge.Editors.AspNetCore;
 
 internal static partial class BrowserDocumentEndpoints
 {
-    private static void MapWorkbook(RouteGroupBuilder routes, string pattern, DocumentFormat format, Guid mount) =>
+    private static void MapWorkbook(RouteGroupBuilder routes, string pattern, DocumentFormat format, Guid mount,
+        BrowserFormula.CalculationCache calculations) =>
         MapDocument<WorkbookSaveRequest, BrowserSheet[]>(routes, pattern, format with
         {
             InvalidEditMessage = "Send a workbook version with cell changes or dimensions, one workbook edit, or one restore proof."
-        }, mount, BrowserWorkbook.Read, ValidWorkbookSave, (stream, edit, actor) => (ApplyWorkbook(stream, edit, actor), null),
+        }, mount, (stream, scope) => BrowserWorkbook.Read(stream, scope, calculations), ValidWorkbookSave,
+            (stream, edit, _, scope) => ApplyWorkbook(stream, edit, scope, calculations),
             WorkbookResponse);
 
-    private static MemoryStream ApplyWorkbook(Stream stream, WorkbookSaveRequest edit, CellBridgeActor _) =>
-        edit.Edit is { } authoring ? BrowserWorkbook.AuthorForSave(stream, authoring, MaxPackageBytes) :
-        edit.Dimensions is { Length: > 0 } dimensions ? BrowserWorkbook.Apply(stream, edit.Changes, dimensions) :
-        BrowserWorkbook.Apply(stream, edit.Changes!);
+    private static (MemoryStream Package, Func<BrowserMergeScope?, BrowserSheet[]>? Read) ApplyWorkbook(
+        Stream stream, WorkbookSaveRequest edit, BrowserMergeScope? scope, BrowserFormula.CalculationCache calculations)
+    {
+        if (edit.Edit is { } authoring)
+            return (BrowserWorkbook.AuthorForSave(stream, authoring, MaxPackageBytes), null);
+        if (edit.Dimensions is { Length: > 0 } dimensions)
+            return (BrowserWorkbook.Apply(stream, edit.Changes, dimensions, calculations), null);
+        return BrowserWorkbook.PrepareCellSave(stream, edit.Changes!, scope, calculations);
+    }
 
     private static async Task<(MemoryStream? Restored, SaveHistory? History, IResult? Error)> PrepareHistoryAsync(
         HttpContext context, CellBridgeDocumentService documents, CellBridgeActor actor, DocumentFormat format,

@@ -132,6 +132,9 @@ namespace CellBridge.Lists.PostgreSql.Migrations
                     b.HasKey("WorkspaceId", "ListId", "RecordId")
                         .HasName("create_receipts_pkey");
 
+                    b.HasIndex("WorkspaceId", "ExpiresUtc")
+                        .HasDatabaseName("create_receipts_by_expiry");
+
                     b.ToTable("create_receipts", "cellbridge_lists");
                 });
 

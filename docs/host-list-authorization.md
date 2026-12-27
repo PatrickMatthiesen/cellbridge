@@ -115,9 +115,9 @@ metadata. Its invalidation methods cover a subject, workspace, or list. Invalida
 retries it before admission, subject to `MaximumInvalidationRetries`.
 
 The decorator caches legitimate denies too, so a new grant can wait for expiry or invalidation. Its point-decision
-and query-decision caches each have the configured capacity. Cold batch misses currently use individual provider
-checks; the undecorated batch-provider path preserves the host's bulk call. Measure that tradeoff when selecting
-caching for a remote authority.
+and query-decision caches each have the configured capacity. When the authority implements
+`IListBatchAuthorizationProvider`, the decorator sends distinct uncached requests in one batch and returns
+decisions in the original order. Other authorities receive individual checks.
 
 Process-local invalidation does not coordinate separate hosts. Use a short TTL or call invalidation in every process
 after a permission change. Invalidation is optional and does not replace the TTL. A decision already admitted to an

@@ -36,17 +36,10 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the PrtFourBytesOfLengthFollowedByData structure.
         /// </summary>
         /// <param name="s">A stream containing PrtFourBytesOfLengthFollowedByData structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
-            int index = 0;
             this.cb = ReadUint();
-            index += 4;
-            this.Data = new byte[this.cb];
-            for (int i = 0; i < this.cb; i++)
-            {
-                this.Data[i] = ReadByte();
-            }
+            this.Data = ReadBytes(this.cb);
         }
     }
 }

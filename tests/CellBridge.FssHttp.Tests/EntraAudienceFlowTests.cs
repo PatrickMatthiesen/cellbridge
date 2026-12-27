@@ -19,6 +19,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
@@ -31,6 +32,7 @@ public sealed class EntraAudienceFlowTests
 {
     private const string Origin = "https://office.example.test";
     private const string IssuerTemplate = "https://login.microsoftonline.com/{tenantid}/v2.0";
+    private const string ProviderFailureDetail = "provider-secret-<script>";
     private static readonly Guid HomeTenant = Guid.Parse("6a51fd7e-2f82-4591-94b6-5dd6a388232f");
     private static readonly Guid OtherTenant = Guid.Parse("b94b5fd0-a56e-436b-94c7-c76a273eae40");
     private static readonly Guid PersonalTenant = Guid.Parse("9188040d-6c67-4c5b-b112-36a304b66dad");
@@ -114,6 +116,36 @@ public sealed class EntraAudienceFlowTests
         using var response = await fixture.CompleteBrowserAsync(attempt, problem == "state" ? "invalid-state" : null);
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
         Assert.False(HasSessionCookie(response));
+    }
+
+    [Theory]
+    [InlineData("", "/auth/login")]
+    [InlineData("/workspace&review", "/workspace&amp;review/auth/login")]
+    public async Task BrowserRemoteFailureRendersLocalLoginLinkAndLogsOnlySafeCategory(string pathBase, string loginHref)
+    {
+        await using var fixture = await Fixture.StartAsync(pathBase);
+        var attempt = await fixture.BeginBrowserAsync(HomeTenant, "token-endpoint-error");
+        using var response = await fixture.CompleteBrowserAsync(attempt);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.Equal("text/html", response.Content.Headers.ContentType?.MediaType);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+        Assert.False(HasSessionCookie(response));
+        var html = await response.Content.ReadAsStringAsync();
+        Assert.Contains("<html lang=\"en\">", html);
+        Assert.Contains("<h1>Microsoft sign-in failed</h1>", html);
+        Assert.Contains($"<a href=\"{loginHref}\">Return to CellBridge sign-in</a>", html);
+        Assert.DoesNotContain("provider-secret", html);
+
+        var log = Assert.Single(fixture.Logs.Entries, entry => entry.Category == typeof(BrowserEntraAuthentication).FullName);
+        Assert.Equal(LogLevel.Warning, log.Level);
+        Assert.Contains(new KeyValuePair<string, object?>("FailureCategory", "protocol-error"), log.Properties);
+        Assert.Null(log.Exception);
+        Assert.All(fixture.Logs.Entries, entry =>
+        {
+            Assert.DoesNotContain("provider-secret", entry.Message);
+            Assert.DoesNotContain("provider-secret", entry.Exception?.ToString() ?? "");
+        });
     }
 
     [Fact]
@@ -216,24 +248,29 @@ public sealed class EntraAudienceFlowTests
     {
         private readonly WebApplication _app;
         private readonly RSA _key;
+        private readonly string _pathBase;
         public MutablePolicy Policy { get; }
         public MappingState Mapping { get; }
         public CookieHandler Cookies { get; }
         public HttpClient Client { get; }
         public TokenBackchannel Backchannel { get; }
+        public EntraTestLogs Logs { get; }
 
-        private Fixture(WebApplication app, RSA key, MutablePolicy policy, MappingState mapping, TokenBackchannel backchannel)
+        private Fixture(WebApplication app, RSA key, MutablePolicy policy, MappingState mapping,
+            TokenBackchannel backchannel, EntraTestLogs logs, string pathBase)
         {
             _app = app;
             _key = key;
+            _pathBase = pathBase;
             Policy = policy;
             Mapping = mapping;
             Backchannel = backchannel;
+            Logs = logs;
             Cookies = new CookieHandler(app.GetTestServer().CreateHandler());
             Client = new HttpClient(Cookies) { BaseAddress = new Uri(Origin) };
         }
 
-        public static async Task<Fixture> StartAsync()
+        public static async Task<Fixture> StartAsync(string pathBase = "")
         {
             var key = RSA.Create(2048);
             var metadata = new OpenIdConnectConfiguration
@@ -264,9 +301,11 @@ public sealed class EntraAudienceFlowTests
             }
             var policy = new MutablePolicy();
             var mapping = new MappingState();
-            var backchannel = new TokenBackchannel();
+            var backchannel = new TokenBackchannel(pathBase);
+            var logs = new EntraTestLogs();
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
+            builder.Logging.AddFilter<EntraTestLogs>(null, LogLevel.Trace).AddProvider(logs);
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["Authentication:Entra:Enabled"] = "true",
@@ -307,6 +346,8 @@ public sealed class EntraAudienceFlowTests
                 options.Backchannel = new HttpClient(backchannel);
             });
             var app = builder.Build();
+            if (pathBase.Length != 0) app.UsePathBase(pathBase);
+            app.UseRouting();
             app.UseAuthentication();
             app.UseAuthorization();
             app.MapCellBridge();
@@ -314,7 +355,7 @@ public sealed class EntraAudienceFlowTests
                 new[] { BrowserEntraAuthentication.OidcScheme }));
             app.MapGet("/complete", () => Results.Ok());
             await app.StartAsync();
-            var result = new Fixture(app, key, policy, mapping, backchannel);
+            var result = new Fixture(app, key, policy, mapping, backchannel, logs, pathBase);
             backchannel.IssueToken = attempt => result.Token(attempt.Tenant, attempt.Problem,
                 nonce: attempt.Problem == "wrong-nonce" ? "another-nonce" : attempt.Query["nonce"].ToString());
             return result;
@@ -357,7 +398,7 @@ public sealed class EntraAudienceFlowTests
 
         public async Task<BrowserAttempt> BeginBrowserAsync(Guid tenant, string problem = "")
         {
-            using var response = await Client.GetAsync("/login");
+            using var response = await Client.GetAsync(_pathBase + "/login");
             Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
             var location = Assert.IsType<Uri>(response.Headers.Location);
             var query = QueryHelpers.ParseQuery(location.Query);
@@ -368,7 +409,7 @@ public sealed class EntraAudienceFlowTests
         }
 
         public async Task<HttpResponseMessage> CompleteBrowserAsync(BrowserAttempt attempt, string? state = null) =>
-            await Client.GetAsync(QueryHelpers.AddQueryString("/signin-oidc", new Dictionary<string, string?>
+            await Client.GetAsync(QueryHelpers.AddQueryString(_pathBase + "/signin-oidc", new Dictionary<string, string?>
             {
                 ["code"] = attempt.Code,
                 ["state"] = state ?? attempt.Query["state"].ToString(),
@@ -384,7 +425,7 @@ public sealed class EntraAudienceFlowTests
 
     private static string Issuer(Guid tenant) => $"https://login.microsoftonline.com/{tenant:D}/v2.0";
 
-    private sealed class TokenBackchannel : HttpMessageHandler
+    private sealed class TokenBackchannel(string pathBase) : HttpMessageHandler
     {
         public Dictionary<string, BrowserAttempt> Attempts { get; } = new();
         public Func<BrowserAttempt, string> IssueToken { get; set; } = null!;
@@ -400,12 +441,17 @@ public sealed class EntraAudienceFlowTests
             var form = QueryHelpers.ParseQuery(await request.Content!.ReadAsStringAsync(cancellationToken));
             Assert.Equal("authorization_code", form["grant_type"].ToString());
             Assert.Equal(ClientId.ToString("D"), form["client_id"].ToString());
-            Assert.Equal(Origin + "/signin-oidc", form["redirect_uri"].ToString());
+            Assert.Equal(Origin + pathBase + "/signin-oidc", form["redirect_uri"].ToString());
             LastCodeVerifier = form["code_verifier"].ToString();
             Assert.False(string.IsNullOrEmpty(LastCodeVerifier));
             LastTokenEndpoint = request.RequestUri.AbsoluteUri;
             TokenRequests++;
             var attempt = Attempts[form["code"].ToString()];
+            if (attempt.Problem == "token-endpoint-error")
+                return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = JsonContent.Create(new { error = "invalid_grant", error_description = ProviderFailureDetail }),
+                };
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = JsonContent.Create(new

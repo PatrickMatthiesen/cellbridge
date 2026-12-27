@@ -28,13 +28,36 @@ public static class DocumentCreation
     public static DocumentCreationResult TryCreate(DocumentStore store, string? name, string? type)
     {
         ArgumentNullException.ThrowIfNull(store);
+        var template = Prepare(name, type, out var error);
+        if (template is null) return DocumentCreationResult.Invalid(error!);
+        if (!store.TryAdd(template.EscapedPath, template.Content, out var document))
+            return DocumentCreationResult.AlreadyExists(template.Name);
 
+        lock (document)
+        {
+            return new DocumentCreationResult(true, false, null,
+                new DocumentListing(document.Url, template.Name, DocumentLibrary.ContentType(template.Name),
+                    document.ContentLength, document.ContentVersion,
+                    document.LastModifiedUtc, document.Sessions.Count));
+        }
+    }
+
+    internal sealed record BlankDocument(string Name, byte[] Content)
+    {
+        public string EscapedPath { get; } = "/shared/" + Uri.EscapeDataString(Name);
+    }
+
+    internal static BlankDocument? Prepare(string? name, string? type, out string? error)
+    {
         if (string.IsNullOrWhiteSpace(type) || !SupportedTypes.Contains(type.Trim().TrimStart('.')))
-            return DocumentCreationResult.Invalid("Type must be one of: docx, xlsx, pptx.");
+        {
+            error = "Type must be one of: docx, xlsx, pptx.";
+            return null;
+        }
 
         var extension = type.Trim().TrimStart('.').ToLowerInvariant();
-        if (!TryNormalizeName(name, extension, out var fileName, out var error))
-            return DocumentCreationResult.Invalid(error!);
+        if (!TryNormalizeName(name, extension, out var fileName, out error))
+            return null;
 
         var content = extension switch
         {
@@ -44,20 +67,7 @@ public static class DocumentCreation
             _ => throw new InvalidOperationException("Unsupported document type."),
         };
 
-        // Store URL-special characters escaped. DocumentStore normalizes the
-        // key back to the display name, while HTTP callers still get a safe
-        // URL for names containing spaces, %, #, or &.
-        var url = "/shared/" + Uri.EscapeDataString(fileName);
-        if (!store.TryAdd(url, content, out var document))
-            return DocumentCreationResult.AlreadyExists(fileName);
-
-        lock (document)
-        {
-            return new DocumentCreationResult(true, false, null,
-                new DocumentListing(document.Url, fileName, DocumentLibrary.ContentType(fileName),
-                    document.ContentLength, document.ContentVersion,
-                    document.LastModifiedUtc, document.Sessions.Count));
-        }
+        return new BlankDocument(fileName, content);
     }
 
     private static bool TryNormalizeName(string? requested, string extension,

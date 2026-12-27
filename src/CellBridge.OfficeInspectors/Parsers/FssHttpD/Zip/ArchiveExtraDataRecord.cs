@@ -34,9 +34,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ArchiveExtraDataRecord structure.
         /// </summary>
         /// <param name="s">A stream containing ArchiveExtraDataRecord structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.ArchiveExtraDataSignature = ReadINT32();
             this.ExtraFieldLength = ReadINT32();
             if (this.ExtraFieldLength > 0)

@@ -25,6 +25,7 @@ const serifFonts = /^(?:cambria|georgia|times new roman|garamond|book antiqua|pa
 const monospaceFonts = /^(?:consolas|courier new|lucida console)$/i;
 
 const fontFamilies = new Map();
+let lastFont;
 
 function cellTextWidth(cell) {
     if (!cellTextContext) return () => 0;
@@ -37,8 +38,16 @@ function cellTextWidth(cell) {
 }
 
 export function measureFont(italic, weight, size, family) {
-    cellTextContext.font = [italic, weight, size, family].join(' ');
-    return text => cellTextContext.measureText(text).width;
+    const font = `${italic} ${weight} ${size} ${family}`;
+    if (font !== lastFont) {
+        cellTextContext.font = font;
+        lastFont = font;
+    }
+    return measureTextWidth;
+}
+
+function measureTextWidth(text) {
+    return cellTextContext.measureText(text).width;
 }
 
 export function renderedCell({ row, column }) {

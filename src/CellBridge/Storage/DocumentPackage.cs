@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using CellBridge.FssHttpB;
 
 namespace CellBridge.Storage.Abstractions;
@@ -32,33 +31,39 @@ public interface IDocumentPackageReader
 }
 
 /// <summary>Produces a verified seekable scratch stream. Closing it removes the temporary package.</summary>
-public sealed class GraphDocumentPackageReader(
-    Func<DocumentPackage, CancellationToken, ValueTask<IReadOnlyList<IndexedObjectBinding>>> readBindings,
-    Func<IndexedGraphScope, ExtendedId, CancellationToken, ValueTask<DataElement>> readElement,
-    long maxDocumentBytes) : IDocumentPackageReader
+public sealed class GraphDocumentPackageReader : IDocumentPackageReader
 {
+    private readonly Func<DocumentPackage, CancellationToken, ValueTask<ResolvedFileGraph>> loadFile;
+    private readonly long maxDocumentBytes;
+
+    public GraphDocumentPackageReader(
+        Func<DocumentPackage, CancellationToken, ValueTask<IReadOnlyList<IndexedObjectBinding>>> readBindings,
+        Func<IndexedGraphScope, ExtendedId, CancellationToken, ValueTask<DataElement>> readElement,
+        long maxDocumentBytes)
+        : this(async (package, ct) => await IndexedDocumentGraph.LoadFileAsync(package.Root,
+            await readBindings(package, ct), readElement, ct), maxDocumentBytes) { }
+
+    internal GraphDocumentPackageReader(Func<DocumentPackage, CancellationToken, ValueTask<ResolvedFileGraph>> loadFile,
+        long maxDocumentBytes)
+    {
+        this.loadFile = loadFile;
+        this.maxDocumentBytes = maxDocumentBytes;
+    }
+
     internal static string ScratchFilePrefix { get; } = $"cellbridge-package-{Environment.ProcessId}-";
 
     public async ValueTask<Stream> OpenReadAsync(DocumentPackage package, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         package.ValidateDescriptor(maxDocumentBytes);
-        var options = new FileStreamOptions
-        {
-            Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None,
-            Options = FileOptions.Asynchronous | FileOptions.DeleteOnClose, BufferSize = 65536,
-        };
-        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        var stream = new FileStream(Path.Combine(Path.GetTempPath(), ScratchFilePrefix + Guid.NewGuid().ToString("N")), options);
+        var stream = ConfidentialFileSystem.CreateFile(Path.Combine(Path.GetTempPath(), ScratchFilePrefix + Guid.NewGuid().ToString("N")),
+            options: FileOptions.Asynchronous | FileOptions.DeleteOnClose, bufferSize: 4096);
         try
         {
-            var bindings = await readBindings(package, cancellationToken);
-            var file = await IndexedDocumentGraph.LoadFileAsync(package.Root, bindings, readElement, cancellationToken);
-            await file.MaterializeToAsync(stream, maxDocumentBytes, cancellationToken);
-            stream.Position = 0;
-            var hash = Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, cancellationToken));
-            if (stream.Length != package.Length || hash != package.Sha256)
+            var file = await loadFile(package, cancellationToken);
+            var (length, hash) = await IndexedDocumentGraph.WritePackageAsync(file, stream, maxDocumentBytes, cancellationToken);
+            if (length != package.Length || hash != package.Sha256)
                 throw new StorageCorruptionException("Derived package disagrees with its recorded length or digest.");
-            stream.Position = 0;
             return stream;
         }
         catch

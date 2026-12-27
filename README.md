@@ -2,7 +2,7 @@
 
 <p><img src="src/CellBridge.WebDemo/wwwroot/images/cellbridge-logo.png" alt="CellBridge logo" width="420" height="112" /></p>
 
-[![Build and tests](https://github.com/PatrickMatthiesen/cellbridge/actions/workflows/capture-kit.yml/badge.svg?branch=main)](https://github.com/PatrickMatthiesen/cellbridge/actions/workflows/capture-kit.yml)
+[![Build and tests](https://github.com/PatrickMatthiesen/cellbridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/PatrickMatthiesen/cellbridge/actions/workflows/ci.yml)
 [![.NET 11](https://img.shields.io/badge/.NET-11-512BD4?logo=dotnet&logoColor=white)](src/CellBridge/CellBridge.csproj)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -44,7 +44,7 @@ provide their own customer lifecycle and user interface.
 | PowerPoint editing | Save and reopen presentations, including complex Copilot-generated slides. |
 | Document library | Create blank Office files, import existing documents and download saved files. |
 | Accounts and permissions | Local and optional [Microsoft Entra sign-in](docs/authentication.md), document ownership, read-only/editing access and revocation. |
-| Persistent storage | PostgreSQL document state with PostgreSQL or filesystem file content. |
+| Persistent storage | PostgreSQL with database or filesystem content, or SQL Server with database content. |
 | Revision history | Native Word, Excel and PowerPoint version listing, historical open and restore tested on Microsoft 365 16.0.20527. Authorized SOAP and reusable APIs use the same history. Hosts can opt in to [retaining recent revisions](docs/revision-history.md#retention-and-upgrades). |
 | Incremental transfers | Reuse stored file parts and send parts the client does not already have. |
 | Coauthoring | Two Windows desktops exchanged saved Word, Excel and PowerPoint changes under distinct accounts with AutoSave. Independent downloads retained both editors' changes. See [client coverage](docs/interoperability.md#client-coverage). |
@@ -66,7 +66,8 @@ The development application `src/CellBridge.WebDemo` hosts the protocol endpoint
 and a Razor Pages library at `/library`. It creates blank documents and uses
 the sample Identity accounts.
 
-Install the .NET 11 SDK pinned in `global.json`, Docker and Python 3.12 or newer.
+Install the .NET 11 SDK pinned in `global.json`, Node.js 24 with npm, Docker
+and Python 3.12 or newer.
 Use an Aspire CLI compatible with the preview packages pinned in
 `src/CellBridge.AppHost/CellBridge.AppHost.csproj`.
 Desktop editing requires Office on Windows.
@@ -145,8 +146,10 @@ Office real-time notifications are available, the browser editor tells
 connected desktop clients that a new revision is available. If an open
 desktop file still shows the old content, use **Save** to sync changes.
 
-A visible editor checks for saved changes about every five seconds and refreshes
-automatically when idle. Keystrokes stay in your tab until a save or autosave.
+A visible editor checks for saved changes over its live connection and refreshes
+automatically when idle. During quiet periods the host checks about every four
+seconds. If the connection drops, the editor falls back to HTTP checks about
+every five seconds. Keystrokes stay in your tab until a save or autosave.
 If you have an unsaved draft or a save in progress, the editor keeps your work
 on the page and shows that an update is pending.
 
@@ -586,10 +589,10 @@ The editors accept files up to 16 MiB. Word and Slides accept PNG and JPEG
 uploads up to 1.4 MiB each. Word accepts up to 2 MiB per save.
 Excel accepts up to 1,000 cell changes within 256 KiB. Slides accepts up to
 1,000 paragraph changes within 2 MiB. Complex files have further limits.
-The editor package embeds the minified editor scripts, styles and Word engine.
-After changing their sources, run `npm ci` and `npm run build` in
-`tools/word-editor`. Commit the rebuilt assets with the source changes.
-Run `npm test` there to check editing and saving.
+The editor package embeds the minified scripts, styles, Word engine and license
+notice. Applications using the NuGet package need no Node.js installation.
+When editing the sources, run `npm test` in `tools/word-editor` after the
+first build to check editing and saving.
 The [Chromium authoring tests](docs/automated-testing.md#chromium-editor-authoring-tests)
 start a disposable WebDemo site, edit all three formats and validate
 the downloads. You can also use the site for
@@ -635,7 +638,7 @@ Custom HTML is optional. These helpers handle sign-in and CSRF. Enable the Offic
 forms challenge/completion flow separately with
 `AddCellBridgeOfficeFormsAuthentication` for the selected cookie. OAuth-to-forms
 fallback requires another explicit opt-in and defaults to disabled. See
-[login integration](docs/package-integration.md#use-the-built-in-login-page).
+[login integration](docs/package-integration.md#use-the-built-in-login-pages).
 
 Native Office Entra authentication is included in `CellBridge.AspNetCore`.
 Enable it through the `AddCellBridge` hosting callback with `Authentication`,
@@ -662,6 +665,10 @@ resource IDs and save receipts. To publish saves to an external file store or
 share locks with WOPI, follow [external host reliability](docs/external-host-reliability.md).
 
 ## Build and test
+
+Building the editors or WebDemo from source requires Node.js 24 with npm.
+The .NET build installs the locked editor dependencies on first use and
+generates the browser assets. Git ignores the generated files.
 
 ```sh
 dotnet build CellBridge.slnx

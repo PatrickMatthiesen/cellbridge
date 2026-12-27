@@ -2,6 +2,12 @@ using System.Security.Cryptography;
 
 namespace CellBridge.Storage.Abstractions;
 
+internal interface IContentVerificationSource
+{
+    // The caller must verify the exact length and hash before using the bytes.
+    ValueTask<Stream> OpenReadForVerificationAsync(ContentHandle handle, CancellationToken cancellationToken);
+}
+
 /// <summary>Reads an immutable content handle without trusting the provider's stream length.</summary>
 public static class ContentStoreReader
 {
@@ -57,8 +63,10 @@ public static class ContentStoreReader
         if (handle.Length < 0 || handle.Length > Array.MaxLength)
             throw new StorageCorruptionException("Referenced content length cannot be represented by a byte array.");
         StorageLimits.Check("content read bytes", handle.Length, maxBytes);
+        await using var source = store is IContentVerificationSource verificationSource
+            ? await verificationSource.OpenReadForVerificationAsync(handle, cancellationToken)
+            : await store.OpenReadAsync(handle, cancellationToken);
         var bytes = GC.AllocateUninitializedArray<byte>((int)handle.Length);
-        await using var source = await store.OpenReadAsync(handle, cancellationToken);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         int position = 0;
         while (position < bytes.Length)

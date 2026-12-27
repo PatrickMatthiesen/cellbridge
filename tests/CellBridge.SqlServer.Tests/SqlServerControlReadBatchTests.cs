@@ -9,6 +9,6 @@ public sealed class SqlServerControlReadBatchTests(SqlServerFixture fixture)
     public async Task CoherentBatchPreservesControlRowsReusesPartitionsAndGuardedClock()
     {
         var database = await SqlServerDocuments.CreateAsync(fixture);
-        await ControlReadBatchScenario.RunAsync(database.Provider(), interceptors => database.Provider(interceptors).Documents);
+        await ControlReadBatchScenario.RunAsync(database.Provider(), interceptors => database.Provider(interceptors).Documents, combinedControlSnapshot: true);
     }
 }

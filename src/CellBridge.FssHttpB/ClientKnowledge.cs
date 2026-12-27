@@ -69,18 +69,27 @@ public sealed class ClientKnowledge
     /// Larger valid exchanges require a full response, including when a client
     /// echoes knowledge advertised by an admitted graph with many serial ranges.
     /// </summary>
-    public static ClientKnowledge Deserialize(BinaryReaderEx reader) =>
-        DeserializeCore(reader, 10_000, allowFullResponseFallback: true);
+    public static ClientKnowledge Deserialize(BinaryReaderEx reader)
+    {
+        int start = reader.Position;
+        return Deserialize(reader, StreamObjectHeaderStart.Parse(reader), start);
+    }
 
     /// <summary>Validates knowledge with an explicit strict entry limit.</summary>
-    public static ClientKnowledge Deserialize(BinaryReaderEx reader, int maxEntries) =>
-        DeserializeCore(reader, maxEntries, allowFullResponseFallback: false);
-
-    private static ClientKnowledge DeserializeCore(BinaryReaderEx reader, int maxEntries, bool allowFullResponseFallback)
+    public static ClientKnowledge Deserialize(BinaryReaderEx reader, int maxEntries)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEntries);
         int start = reader.Position;
-        RequireStart(reader, StreamObjectTypeHeaderStart.Knowledge, 0);
+        return DeserializeCore(reader, StreamObjectHeaderStart.Parse(reader), start, maxEntries, allowFullResponseFallback: false);
+    }
+
+    internal static ClientKnowledge Deserialize(BinaryReaderEx reader, StreamObjectHeaderStart header, int start) =>
+        DeserializeCore(reader, header, start, 10_000, allowFullResponseFallback: true);
+
+    private static ClientKnowledge DeserializeCore(BinaryReaderEx reader, StreamObjectHeaderStart knowledge, int start,
+        int maxEntries, bool allowFullResponseFallback)
+    {
+        RequireStart(knowledge, StreamObjectTypeHeaderStart.Knowledge, 0);
         var ranges = new List<SerialRange>();
         bool unsupported = false;
         bool rangeLimitExceeded = false;
@@ -93,9 +102,9 @@ public sealed class ClientKnowledge
             ranges.Clear();
         }
         var specialized = new HashSet<Guid>();
-        while (!AtEnd(reader))
+        while (!StreamObjectHeaderEnd.IsNext(reader))
         {
-            RequireStart(reader, StreamObjectTypeHeaderStart.SpecializedKnowledge, 16);
+            RequireStart(StreamObjectHeaderStart.Parse(reader), StreamObjectTypeHeaderStart.SpecializedKnowledge, 16);
             var guid = ExGuid.ReadGuid(reader);
             // Range fallback must not remove the bound on duplicate-detection state.
             if (specialized.Count >= maxEntries) throw new InvalidDataException("Knowledge specialization limit exceeded.");
@@ -105,15 +114,15 @@ public sealed class ClientKnowledge
             {
                 if (header.Type != StreamObjectTypeHeaderStart.CellKnowledge || header.Length != 0)
                     throw new InvalidDataException("Invalid cell knowledge header.");
-                while (!AtEnd(reader))
+                while (!StreamObjectHeaderEnd.IsNext(reader))
                 {
                     CountEntry();
                     var entry = StreamObjectHeaderStart.Parse(reader);
                     var body = new BinaryReaderEx(reader.ReadMemory(entry.Length));
                     SerialRange range;
                     if (entry.Type == StreamObjectTypeHeaderStart.CellKnowledgeRange)
-                        range = new(ExGuid.ReadGuid(body), Compact64bitInt.Deserialize(body).Value,
-                            Compact64bitInt.Deserialize(body).Value);
+                        range = new(ExGuid.ReadGuid(body), Compact64bitInt.ReadValue(body),
+                            Compact64bitInt.ReadValue(body));
                     else if (entry.Type == StreamObjectTypeHeaderStart.CellKnowledgeEntry)
                     {
                         var serial = SerialNumber.Deserialize(body);
@@ -130,7 +139,7 @@ public sealed class ClientKnowledge
             {
                 if (header.Type != StreamObjectTypeHeaderStart.WaterlineKnowledge || header.Length != 0)
                     throw new InvalidDataException("Invalid waterline knowledge header.");
-                while (!AtEnd(reader))
+                while (!StreamObjectHeaderEnd.IsNext(reader))
                 {
                     CountEntry();
                     var entry = StreamObjectHeaderStart.Parse(reader);
@@ -138,8 +147,8 @@ public sealed class ClientKnowledge
                         throw new InvalidDataException("Invalid waterline entry.");
                     var body = new BinaryReaderEx(reader.ReadMemory(entry.Length));
                     _ = ExGuid.Deserialize(body);
-                    _ = Compact64bitInt.Deserialize(body);
-                    _ = Compact64bitInt.Deserialize(body); // Reserved field must be ignored.
+                    _ = Compact64bitInt.ReadValue(body);
+                    _ = Compact64bitInt.ReadValue(body); // Reserved field must be ignored.
                     if (body.Remaining != 0) throw new InvalidDataException("Trailing waterline entry data.");
                 }
                 RequireEnd(reader, StreamObjectTypeHeaderEnd.WaterlineKnowledge);
@@ -163,21 +172,12 @@ public sealed class ClientKnowledge
         countEntry();
         reader.Skip(header.Length);
         if (header.Compound == 0) return;
-        while (!AtEnd(reader)) Skip(reader, StreamObjectHeaderStart.Parse(reader), depth + 1, countEntry);
+        while (!StreamObjectHeaderEnd.IsNext(reader)) Skip(reader, StreamObjectHeaderStart.Parse(reader), depth + 1, countEntry);
         RequireEnd(reader, (StreamObjectTypeHeaderEnd)(int)header.Type);
     }
 
-    private static bool AtEnd(BinaryReaderEx reader)
+    private static void RequireStart(StreamObjectHeaderStart header, StreamObjectTypeHeaderStart type, int length)
     {
-        int position = reader.Position;
-        int kind = reader.ReadByte() & 3;
-        reader.Position = position;
-        return kind is 1 or 3;
-    }
-
-    private static void RequireStart(BinaryReaderEx reader, StreamObjectTypeHeaderStart type, int length)
-    {
-        var header = StreamObjectHeaderStart.Parse(reader);
         if (header.Type != type || header.Length != length) throw new InvalidDataException($"Invalid {type} knowledge header.");
     }
 

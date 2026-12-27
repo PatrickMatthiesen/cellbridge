@@ -71,7 +71,9 @@ public sealed class FilePartitionSaveTests
         Assert.Equal(document.Content, document.Graph.Materialize());
         using var workbook = DocumentFormat.OpenXml.Packaging.SpreadsheetDocument.Open(new MemoryStream(document.Content), false);
         Assert.Empty(new DocumentFormat.OpenXml.Validation.OpenXmlValidator().Validate(workbook));
-        Assert.Contains("asdf", workbook.WorkbookPart!.SharedStringTablePart!.SharedStringTable.InnerText);
+        var strings = workbook.WorkbookPart?.SharedStringTablePart?.SharedStringTable;
+        Assert.NotNull(strings);
+        Assert.Contains("asdf", strings.InnerText);
         var retry = await context.ExecuteAsync(document, request);
         AssertSucceeded(retry);
         Assert.True(Assert.Single(retry.AcceptedSaves).IsReplay);

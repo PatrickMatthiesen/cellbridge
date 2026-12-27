@@ -20,7 +20,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         Dictionary<ClaimWriteKey, RepositoryMappingClaimRow?> Claims);
 
     private static async Task<Dictionary<TKey, TRow?>> PrefetchAsync<TRow, TKey>(TContext db,
-        IQueryable<TRow> scoped, IEnumerable<TKey> requested, Func<TKey, Expression<Func<TRow, bool>>> predicate,
+        IQueryable<TRow> scoped, IEnumerable<TKey> requested, Func<TKey[], Expression<Func<TRow, bool>>> predicate,
         Func<TRow, TKey> keyOf, Func<TRow, bool> inScope, string category, CancellationToken ct, bool includeTracked = true)
         where TRow : class where TKey : notnull
     {
@@ -29,7 +29,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         foreach (var batch in keys.Chunk(PublicationReadBatchSize))
         {
             ct.ThrowIfCancellationRequested();
-            var rows = await scoped.Where(AnyKey(batch.Select(predicate).ToArray()))
+            var rows = await scoped.Where(predicate(batch))
                 .TagWith("CellBridge publication prefetch: " + category).ToArrayAsync(ct);
             foreach (var row in rows)
             {
@@ -47,8 +47,14 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         return result;
     }
 
-    private static Expression<Func<TRow, bool>> AnyKey<TRow>(Expression<Func<TRow, bool>>[] predicates)
+    // Keep composite keys exact. Independent IN lists would fetch unrelated pairs.
+    // Repeating the final key bounds the number of EF expression shapes to nine
+    // for batches of 1..256, with at most 768 key parameters on SQL Server.
+    private static Expression<Func<TRow, bool>> CompositeKeys<TRow, TKey>(TKey[] keys,
+        Func<TKey, Expression<Func<TRow, bool>>> predicate)
     {
+        var size = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)keys.Length);
+        var predicates = Enumerable.Range(0, size).Select(i => predicate(keys[Math.Min(i, keys.Length - 1)]));
         var parameter = Expression.Parameter(typeof(TRow), "row");
         var bodies = predicates.Select(predicate => new ReplaceParameter(predicate.Parameters[0], parameter).Visit(predicate.Body)!).ToArray();
         return Expression.Lambda<Func<TRow, bool>>(Join(0, bodies.Length), parameter);
@@ -61,6 +67,10 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         protected override Expression VisitParameter(ParameterExpression node) => node == original ? replacement : base.VisitParameter(node);
     }
 
+    private static Expression<Func<RepositoryMappingClaimRow, bool>> ClaimKeys(ClaimWriteKey[] keys) =>
+        CompositeKeys<RepositoryMappingClaimRow, ClaimWriteKey>(keys,
+            key => row => row.SerialGuid == key.Guid && row.SerialValue == key.Value);
+
     private static async Task<PartitionWriteRows> PrefetchPartitionAsync(TContext db, IndexedGraphScope scope,
         PreparedPartitionPublication publication, CancellationToken ct)
     {
@@ -68,37 +78,39 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             .Concat(publication.RetiredElements.Select(ElementKey))
             .Concat(publication.MappingChanges.Where(change => change.Value is { Target: var target } && target != new ExtendedId(0, Guid.Empty))
                 .Select(change => ElementKey(change.Value!.Target)));
-        var elements = await PrefetchAsync(db, db.Set<RepositoryElementRow>().Where(row => row.ResourceId == scope.ResourceId &&
+        var elements = await PrefetchAsync(db, db.Set<RepositoryElementRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId &&
             row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition), elementKeys,
-            key => row => row.ElementKey == key, row => row.ElementKey,
+            keys => row => keys.Contains(row.ElementKey), row => row.ElementKey,
             row => row.ResourceId == scope.ResourceId && row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition,
             "elements", ct);
         var visibility = await PrefetchAsync(db, db.Set<RepositoryVisibilityRow>().Where(row => row.ResourceId == scope.ResourceId &&
             row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition && row.EndSequence == null),
             publication.AddedElements.Select(element => ElementKey(element.Id)).Concat(publication.RetiredElements.Select(ElementKey)),
-            key => row => row.ElementKey == key, row => row.ElementKey,
+            keys => row => keys.Contains(row.ElementKey), row => row.ElementKey,
             row => row.ResourceId == scope.ResourceId && row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition && row.EndSequence == null,
             "visibility", ct);
         var graphKeys = publication.Revisions.Select(value => new GraphWriteKey("revision", ElementKey(value.ElementId), ""))
             .Concat(publication.Objects.Select(value => new GraphWriteKey("object", ElementKey(value.GroupElement), value.Ordinal.ToString("D10"))))
             .Concat(publication.Cells.Select(value => new GraphWriteKey("cell", ElementKey(value.ElementId), "")))
             .Concat(publication.StorageManifests.Select(value => new GraphWriteKey("manifest", ElementKey(value.ElementId), "")));
-        var graph = await PrefetchAsync(db, db.Set<RepositoryGraphRow>().Where(row => row.ResourceId == scope.ResourceId &&
+        var graph = await PrefetchAsync(db, db.Set<RepositoryGraphRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId &&
             row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition), graphKeys,
-            key => row => row.Kind == key.Kind && row.OwnerKey == key.Owner && row.RecordKey == key.Record,
+            keys => CompositeKeys<RepositoryGraphRow, GraphWriteKey>(keys,
+                key => row => row.Kind == key.Kind && row.OwnerKey == key.Owner && row.RecordKey == key.Record),
             row => new GraphWriteKey(row.Kind, row.OwnerKey, row.RecordKey),
             row => row.ResourceId == scope.ResourceId && row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition,
             "graph", ct);
         var bindings = await PrefetchAsync(db, db.Set<RepositoryBindingRow>().Where(row => row.ResourceId == scope.ResourceId &&
             row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition),
-            publication.EffectiveChanges.Changes.Select(change => RecordKey(change.Key)), key => row => row.BindingKey == key, row => row.BindingKey,
+            publication.EffectiveChanges.Changes.Select(change => RecordKey(change.Key)), keys => row => keys.Contains(row.BindingKey), row => row.BindingKey,
             row => row.ResourceId == scope.ResourceId && row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition,
             "bindings", ct);
-        var claims = await PrefetchAsync(db, db.Set<RepositoryMappingClaimRow>().Where(row => row.ResourceId == scope.ResourceId &&
+        var claims = await PrefetchAsync(db, db.Set<RepositoryMappingClaimRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId &&
             row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition),
             publication.Mappings.Where(value => value.Serial.Guid != Guid.Empty || value.Serial.Value != 0)
                 .Select(value => new ClaimWriteKey(value.Serial.Guid, value.Serial.Value)),
-            key => row => row.SerialGuid == key.Guid && row.SerialValue == key.Value, row => new ClaimWriteKey(row.SerialGuid, row.SerialValue),
+            ClaimKeys,
+            row => new ClaimWriteKey(row.SerialGuid, row.SerialValue),
             row => row.ResourceId == scope.ResourceId && row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition,
             "claims", ct);
         return new(elements, visibility, graph, bindings, claims);

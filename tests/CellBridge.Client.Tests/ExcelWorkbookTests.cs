@@ -16,6 +16,33 @@ public sealed class ExcelWorkbookTests
     private static readonly XNamespace S = Main;
 
     [Fact]
+    public void GridCellsStartsAtTheFirstStoredCoordinateInsideSparseBounds()
+    {
+        var bytes = Workbook("""
+            <row r="1"><c r="A1"/></row>
+            <row r="80000" customFormat="1" s="1"><c r="A80000"/><c r="Z80000"/><c s="0"/><c r="AC80000"/></row>
+            <row r="90000"><c r="AA90000"/></row>
+            <row r="1048576"><c r="XFD1048576"/></row>
+            """);
+        var limits = new ExcelWorkbookLimits();
+        using var package = new ExcelPackage(bytes, limits, new PackageMemoryBudget(limits.MaxSessionBytes));
+        var sheet = package.Sheet(4);
+        var bounds = CellRange.Parse("Y79000:AA90000");
+        var cells = sheet.GridCells(bounds).ToArray();
+
+        Assert.Equal(["Z80000", "AA80000", "AA90000"], cells.Select(cell => cell.Reference));
+        Assert.Equal([1u, 0u, 0u], cells.Select(cell => cell.Style));
+        Assert.Equal(sheet.Addresses(bounds), cells.Select(cell => cell.Address));
+        Assert.Equal(sheet.Addresses(bounds).Reverse(), sheet.AddressesInReverse(bounds));
+        Assert.Empty(sheet.AddressesInReverse(CellRange.Parse("B80000:Y80000")));
+        Assert.Empty(sheet.AddressesInReverse(CellRange.Parse("A80001:XFD89999")));
+        Assert.Equal(sheet.Addresses().Reverse(), sheet.AddressesInReverse(CellRange.Parse("A1:XFD1048576")));
+        Assert.Empty(sheet.GridCells(CellRange.Parse("B80000:Y80000")));
+        Assert.Empty(sheet.GridCells(CellRange.Parse("A80001:XFD89999")));
+        Assert.Equal("XFD1048576", Assert.Single(sheet.GridCells(CellRange.Parse("XFD1048576"))).Reference);
+    }
+
+    [Fact]
     public void EditsDoNotPublishExcelsPreviousRuntimeRevisionPointer()
     {
         XNamespace revision = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision";
@@ -118,6 +145,35 @@ public sealed class ExcelWorkbookTests
         var after = ZipRecord(edited, chainPart);
         Assert.Equal(before.HeaderAndPayload, after.HeaderAndPayload);
         Assert.Equal(before.CentralDirectoryExceptOffset, after.CentralDirectoryExceptOffset);
+    }
+
+    [Theory]
+    [InlineData("[Red]0.00 \"days\"", false)]
+    [InlineData(@"0.0\d_m*y", false)]
+    [InlineData("[HH]:00", true)]
+    [InlineData("yyyy-mm-dd", true)]
+    public void ReusesCustomDateClassificationAcrossStylesWithinOneWorkbook(string format, bool date)
+    {
+        static ExcelStyles Styles(string code) => new(new XElement(S + "styleSheet",
+            new XElement(S + "numFmts", new XElement(S + "numFmt",
+                new XAttribute("numFmtId", 164), new XAttribute("formatCode", code))),
+            new XElement(S + "cellXfs", new XElement(S + "xf", new XAttribute("numFmtId", 164)),
+                new XElement(S + "xf", new XAttribute("numFmtId", 164)),
+                new XElement(S + "xf", new XAttribute("numFmtId", 14)))), () => "");
+
+        var styles = Styles(format);
+        Assert.Equal(date, styles.IsDate(0));
+        Assert.Equal(date, styles.IsDate(1));
+        Assert.True(styles.IsDate(2));
+        Assert.Equal(!date, Styles(date ? "0.00" : "dd").IsDate(0));
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        int dateCount = 0;
+        for (uint i = 0; i < 2048; i++)
+            if (styles.IsDate(i % 2)) dateCount++;
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(date ? 2048 : 0, dateCount);
+        Assert.True(allocated < 16384, $"Repeated style lookups allocated {allocated} bytes.");
     }
 
     [Fact]

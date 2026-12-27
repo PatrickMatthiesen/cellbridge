@@ -3,7 +3,7 @@ using Microsoft.EntityFrameworkCore;
 namespace CellBridge.Lists.SqlServer;
 
 /// <summary>
-/// Stores Lists in SQL Server. Mutations run one at a time within each workspace.
+/// Stores Lists in SQL Server. Record mutations coordinate by list and record identity.
 /// </summary>
 /// <remarks>
 /// Run SqlServerListMigrator and SqlServerListSetup with setup credentials,
@@ -55,16 +55,10 @@ public sealed class SqlServerListEngine : IListEngine, IPagedListEngine
         CancellationToken ct = default) => _engine.QueryAsync(actor, workspaceId, listId, query, ct);
     public Task SetMembershipAsync(ListActor actor, Guid workspaceId, string subject, bool member,
         bool canCreateLists, bool canManageGrants, CancellationToken ct = default)
-    {
-        ListAuthorizationValidation.ValidateActor(new ListActor(subject));
-        return _engine.SetMembershipAsync(actor, workspaceId, subject, member, canCreateLists, canManageGrants, ct);
-    }
+        => _engine.SetMembershipAsync(actor, workspaceId, subject, member, canCreateLists, canManageGrants, ct);
     public Task SetListGrantAsync(ListActor actor, Guid workspaceId, Guid listId, string subject,
         ListAccess access, CancellationToken ct = default)
-    {
-        ListAuthorizationValidation.ValidateActor(new ListActor(subject));
-        return _engine.SetListGrantAsync(actor, workspaceId, listId, subject, access, ct);
-    }
+        => _engine.SetListGrantAsync(actor, workspaceId, listId, subject, access, ct);
     public Task<IReadOnlyList<AuditEvent>> GetAuditAsync(ListActor actor, Guid workspaceId, int limit = 100,
         CancellationToken ct = default) => _engine.GetAuditAsync(actor, workspaceId, limit, ct);
 }

@@ -219,10 +219,18 @@ internal sealed class AuthenticationKeyProtector
                 encrypted.EncryptedElement));
         }
         XElement result = document.Root!;
-        if (result.DescendantsAndSelf().Any(RequiresProtection) ||
-            result.DescendantsAndSelf().Any(e => e.Name.LocalName == "masterKey"))
+        if (NeedsProtection(result))
             throw new CryptographicException("Authentication key XML still contains unprotected secret material.");
+        RejectPlaintextMasterKey(result);
         return result;
+    }
+
+    internal static bool NeedsProtection(XElement element) => element.DescendantsAndSelf().Any(RequiresProtection);
+
+    internal static void RejectPlaintextMasterKey(XElement element)
+    {
+        if (element.DescendantsAndSelf().Any(e => e.Name.LocalName == "masterKey"))
+            throw new CryptographicException("Authentication key XML still contains unprotected secret material.");
     }
 
     private static bool RequiresProtection(XElement element) =>

@@ -10,9 +10,48 @@ using StackExchange.Redis;
 
 namespace CellBridge.Storage.Tests;
 
+public sealed class RedisWakeHintTests
+{
+    [Fact]
+    public void ParsesCanonicalChannelBytesWithoutPerHintAllocations()
+    {
+        var channel = RedisChannel.Literal("test:room:abcdefabcdefabcd0123456789abcdef:9223372036854775807:meta:wake");
+        var prefix = "test:room:"u8;
+        var expected = new OfficeRealTimeRoomKey(Guid.Parse("abcdefabcdefabcd0123456789abcdef"), long.MaxValue);
+        Assert.True(RedisOfficeRealTimeBackplane.TryParseWakeRoom((byte[]?)channel, prefix, out var actual));
+        Assert.Equal(expected, actual);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var accepted = 0;
+        for (var index = 0; index < 2048; index++)
+            if (RedisOfficeRealTimeBackplane.TryParseWakeRoom((byte[]?)channel, prefix, out var room) && room == expected)
+                accepted++;
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(2048, accepted);
+        Assert.InRange(allocated, 0, 1024);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("0")]
+    [InlineData("+1")]
+    [InlineData("01")]
+    [InlineData("-1")]
+    [InlineData("1 ")]
+    [InlineData("1\0")]
+    [InlineData("1:2")]
+    [InlineData("9223372036854775808")]
+    public void RejectsNoncanonicalOrOutOfRangeGenerations(string generation)
+    {
+        var channel = Encoding.UTF8.GetBytes($"test:room:abcdefabcdefabcd0123456789abcdef:{generation}:meta:wake");
+        Assert.False(RedisOfficeRealTimeBackplane.TryParseWakeRoom(channel, "test:room:"u8, out _));
+    }
+}
+
 // These test the trusted coordination adapter directly. They do not qualify
 // ticket issuance or document authorization; the Kestrel tests exercise those.
-public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackplaneTests.SharedBackendFixture backend)
+public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackplaneTests.SharedBackendFixture backend,
+    Xunit.Abstractions.ITestOutputHelper output)
     : IClassFixture<RedisOfficeRealTimeBackplaneTests.SharedBackendFixture>
 {
     public sealed class SharedBackendFixture : IAsyncLifetime
@@ -56,11 +95,53 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
     }
 
     [Fact]
+    public async Task Cached_mutation_survives_script_flush_without_duplicate_publication()
+    {
+        await using var f = await Fixture.Start(backend);
+        var member = Member(new(Guid.NewGuid(), 1), "writer");
+        string epoch = (await f.Broker.ConnectAsync(member, default)).Epoch!;
+        var server = f.Database.Multiplexer.GetServer(f.Database.Multiplexer.GetEndPoints()[0]);
+        async Task<long> EvalShaCalls()
+        {
+            var stats = (await server.InfoAsync("commandstats")).Single();
+            var value = stats.FirstOrDefault(pair => pair.Key == "cmdstat_evalsha").Value;
+            return value is null ? 0 : long.Parse(value.Split(',')[0].Split('=')[1]);
+        }
+        Task<OfficeRealTimeBackplaneMutationResult> Write(string id) =>
+            f.Broker.MutateAsync(member, epoch, id, "presence", ClientKey(member), "presenceUpdated", "{}", default);
+
+        Assert.Equal(1, (await Write("one")).Sequence);
+        var calls = await EvalShaCalls();
+        Assert.Equal(2, (await Write("two")).Sequence);
+        Assert.True(await EvalShaCalls() > calls);
+        await server.ScriptFlushAsync();
+        Assert.Equal(3, (await Write("three")).Sequence);
+        var events = await f.Broker.ReadEventsAsync(member.Room, epoch, 0, 32, 256 * 1024, default);
+        Assert.Equal(["one", "two", "three"], events.Events.Select(item => item.EventId));
+        Assert.Equal(0, f.Broker.Generation);
+    }
+
+    [Fact]
+    public async Task Heartbeat_refreshes_only_the_matching_connection_and_incarnation()
+    {
+        await using var f = await Fixture.Start(backend);
+        var member = Member(new(Guid.NewGuid(), 1), "writer");
+        var peer = Member(member.Room, "peer");
+        await f.Broker.ConnectAsync(member, default);
+        await f.Broker.ConnectAsync(peer, default);
+        var before = (await f.Broker.ObserveMembersAsync(member.Room, default)).Members.Single(x => x.Incarnation == peer.Incarnation);
+        var result = await f.Broker.HeartbeatAsync([member, peer with { ConnectionId = member.ConnectionId }], default);
+        Assert.Equal(member.Incarnation, Assert.Single(result.CurrentIncarnations));
+        var after = (await f.Broker.ObserveMembersAsync(member.Room, default)).Members.Single(x => x.Incarnation == peer.Incarnation);
+        Assert.Equal(before.LeaseExpiresUnixMilliseconds, after.LeaseExpiresUnixMilliseconds);
+    }
+
+    [Fact]
     public async Task Ticket_renewal_preserves_membership_presence_and_watermark_and_fences_stale_updates()
     {
         await using var f = await Fixture.Start(backend);
         var member = Member(new(Guid.NewGuid(), 1), "writer");
-        string epoch = (await f.Broker.ConnectAsync(member, default)).Snapshot!.Epoch;
+        string epoch = (await f.Broker.ConnectAsync(member, default)).Epoch!;
         Assert.Equal(OfficeRealTimeBackplaneStatus.Ok,
             (await f.Broker.MutateAsync(member, epoch, "before-renewal", "presence", ClientKey(member),
                 "presenceUpdated", "{}", default)).Status);
@@ -95,7 +176,7 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
     {
         await using var f = await Fixture.Start(backend);
         var member = Member(new(Guid.NewGuid(), 1), "writer");
-        string epoch = (await f.Broker.ConnectAsync(member, default)).Snapshot!.Epoch;
+        string epoch = (await f.Broker.ConnectAsync(member, default)).Epoch!;
         string[] payloads =
         [
             $$"""{"text":"{{new string('漢', 14_000)}}"}""",
@@ -123,6 +204,44 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
     }
 
     [Fact]
+    public async Task Joining_a_populated_room_returns_the_admission_watermark_without_transferring_presence()
+    {
+        await using var f = await Fixture.Start(backend);
+        var room = new OfficeRealTimeRoomKey(Guid.NewGuid(), 1);
+        var members = Enumerable.Range(0, 8).Select(i => Member(room, "member-" + i)).ToArray();
+        string payload = $$"""{"text":"{{new string('x', 48 * 1024)}}"}""";
+        foreach (var member in members)
+        {
+            var joined = await f.Broker.ConnectAsync(member, default);
+            Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, joined.Status);
+            var update = await f.Broker.MutateAsync(member, joined.Epoch!, member.ConnectionId, "presence",
+                ClientKey(member), "presenceUpdated", payload, default);
+            Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, update.Status);
+        }
+
+        var server = f.Database.Multiplexer.GetServer(f.Database.Multiplexer.GetEndPoints()[0]);
+        async Task<long> OutputBytes()
+        {
+            var stats = (await server.InfoAsync("stats")).Single();
+            return long.Parse(stats.Single(pair => pair.Key == "total_net_output_bytes").Value);
+        }
+
+        // The isolated Redis server also counts the INFO response and connection maintenance.
+        long before = await OutputBytes();
+        var admitted = await f.Broker.ConnectAsync(Member(room, "joining"), default);
+        long transferred = await OutputBytes() - before;
+        output.WriteLine($"Redis output during admission including INFO overhead: {transferred} bytes");
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, admitted.Status);
+        Assert.InRange(transferred, 1, 64 * 1024);
+        var snapshot = (await f.Broker.ReadSnapshotAsync(room, default)).Snapshot!;
+        Assert.Equal(snapshot.Epoch, admitted.Epoch);
+        Assert.Equal(members.Length, admitted.Watermark);
+        Assert.Equal(snapshot.Watermark, admitted.Watermark);
+        Assert.Equal(members.Length, snapshot.Presence.Count);
+        Assert.All(snapshot.Presence, entry => Assert.Equal(payload, entry.Payload));
+    }
+
+    [Fact]
     public async Task Room_admission_and_replacement_preserve_limits_and_fence_stale_cleanup()
     {
         await using var f = await Fixture.Start(backend);
@@ -133,13 +252,22 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
         Assert.Equal(OfficeRealTimeBackplaneStatus.Denied,
             (await f.Broker.ConnectAsync(Member(room, "overflow"), default)).Status);
         var original = members[0];
+        var epoch = (await f.Broker.ObserveMembersAsync(room, default)).Epoch!;
+        var presence = await f.Broker.MutateAsync(original, epoch, "presence", "presence", ClientKey(original),
+            "presenceUpdated", "{}", default);
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, presence.Status);
         var imposter = Member(room, "other") with { Ticket = original.Ticket with { Actor = new(new("other", "other", "other")) } };
         Assert.Equal(OfficeRealTimeBackplaneStatus.Denied, (await f.Broker.ConnectAsync(imposter, default)).Status);
         var replacement = original with { Incarnation = Guid.NewGuid(), ConnectionId = Guid.NewGuid().ToString("N"), HostId = Guid.NewGuid() };
         var admitted = await f.Broker.ConnectAsync(replacement, default);
         Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, admitted.Status);
-        Assert.Equal(32, admitted.Snapshot!.Members.Count);
-        Assert.DoesNotContain(admitted.Snapshot.Members, member => member.Incarnation == original.Incarnation);
+        Assert.Equal(epoch, admitted.Epoch);
+        Assert.Equal(presence.Sequence + 1, admitted.Watermark);
+        var snapshot = (await f.Broker.ReadSnapshotAsync(room, default)).Snapshot!;
+        Assert.Equal(admitted.Watermark, snapshot.Watermark);
+        Assert.Empty(snapshot.Presence);
+        Assert.Equal(32, snapshot.Members.Count);
+        Assert.DoesNotContain(snapshot.Members, member => member.Incarnation == original.Incarnation);
         Assert.Equal(OfficeRealTimeBackplaneStatus.Missing,
             (await f.Broker.RemoveAsync(original, ClientKey(original), "late-disconnect", default)).Status);
         var heartbeat = await f.Broker.HeartbeatAsync([original, replacement], default);
@@ -172,7 +300,7 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
         await using var f = await Fixture.Start(backend);
         var member = Member(new(Guid.NewGuid(), 1), "writer");
         var admitted = await f.Broker.ConnectAsync(member, default);
-        string epoch = admitted.Snapshot!.Epoch;
+        string epoch = admitted.Epoch!;
         for (int i = 1; i <= 300; i++)
         {
             var result = await f.Broker.MutateAsync(member, epoch, "event-" + i, "notification", ClientKey(member),
@@ -206,7 +334,7 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
     {
         await using var f = await Fixture.Start(backend);
         var member = Member(new(Guid.NewGuid(), 1), "writer");
-        string epoch = (await f.Broker.ConnectAsync(member, default)).Snapshot!.Epoch;
+        string epoch = (await f.Broker.ConnectAsync(member, default)).Epoch!;
         for (int i = 0; i < 40; i++)
             Assert.Equal(OfficeRealTimeBackplaneStatus.Ok,
                 (await f.Broker.MutateAsync(member, epoch, "presence-" + i, "presence", ClientKey(member), "presenceUpdated", "{}", default)).Status);
@@ -231,7 +359,7 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
     {
         await using var f = await Fixture.Start(backend);
         var member = Member(new(Guid.NewGuid(), 1), "writer");
-        string epoch = (await f.Broker.ConnectAsync(member, default)).Snapshot!.Epoch;
+        string epoch = (await f.Broker.ConnectAsync(member, default)).Epoch!;
         string payload = "{\"channel\":3,\"payload\":\"" + new string('x', 32 * 1024) + "\"}";
         for (int i = 0; i < 150; i++)
         {
@@ -254,7 +382,7 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
     {
         await using var f = await Fixture.Start(backend);
         var member = Member(new(Guid.NewGuid(), 1), "writer");
-        string epoch = (await f.Broker.ConnectAsync(member, default)).Snapshot!.Epoch;
+        string epoch = (await f.Broker.ConnectAsync(member, default)).Epoch!;
         await f.Database.KeyDeleteAsync(f.RoomPrefix(member.Room) + ":meta");
         Assert.Equal(OfficeRealTimeBackplaneStatus.Missing,
             (await f.Broker.HeartbeatAsync([member], default)).Status);
@@ -262,8 +390,11 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
         Assert.Equal(OfficeRealTimeBackplaneStatus.Reset, (await f.Broker.ConnectAsync(replacement, default)).Status);
         var fresh = await f.Broker.ConnectAsync(replacement, default);
         Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, fresh.Status);
-        Assert.NotEqual(epoch, fresh.Snapshot!.Epoch);
-        Assert.Equal(replacement.Incarnation, Assert.Single(fresh.Snapshot.Members).Incarnation);
+        Assert.NotEqual(epoch, fresh.Epoch);
+        Assert.Equal(0, fresh.Watermark);
+        var snapshot = (await f.Broker.ReadSnapshotAsync(member.Room, default)).Snapshot!;
+        Assert.Equal(fresh.Epoch, snapshot.Epoch);
+        Assert.Equal(replacement.Incarnation, Assert.Single(snapshot.Members).Incarnation);
     }
 
     [Fact]
@@ -280,7 +411,7 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
             arrived.TrySetResult();
         };
 
-        string epoch = (await f.Broker.ConnectAsync(member, default)).Snapshot!.Epoch;
+        string epoch = (await f.Broker.ConnectAsync(member, default)).Epoch!;
         Assert.Equal(OfficeRealTimeBackplaneStatus.Ok,
             (await f.Broker.MutateAsync(member, epoch, "wake-presence", "presence", ClientKey(member), "presenceUpdated", "{}", default)).Status);
         await arrived.Task.WaitAsync(TimeSpan.FromSeconds(3));
@@ -291,7 +422,7 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
         await EventuallyAsync(() => hints.Count == 2, TimeSpan.FromSeconds(3));
         Assert.All(hints, hint => Assert.Equal(room, hint));
         Assert.Equal(2, f.Broker.WakeHintsReceived);
-        Assert.True(f.Broker.WakeHintBytesReceived > 0);
+        Assert.Equal(2L * (Encoding.UTF8.GetByteCount(f.RoomPrefix(room) + ":meta:wake") + 1), f.Broker.WakeHintBytesReceived);
     }
 
     [Fact]
@@ -302,7 +433,7 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
         var member = Member(room, "writer");
         var arrived = new TaskCompletionSource<OfficeRealTimeRoomKey>(TaskCreationOptions.RunContinuationsAsynchronously);
         f.Broker.RoomChanged += changed => arrived.TrySetResult(changed);
-        string epoch = (await f.Broker.ConnectAsync(member, default)).Snapshot!.Epoch;
+        string epoch = (await f.Broker.ConnectAsync(member, default)).Epoch!;
         Assert.Equal(OfficeRealTimeBackplaneStatus.Ok,
             (await f.Broker.MutateAsync(member, epoch, "presence-before-expiry", "presence", ClientKey(member), "presenceUpdated", "{}", default)).Status);
         await arrived.Task.WaitAsync(TimeSpan.FromSeconds(3));
@@ -334,7 +465,7 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
         Assert.False(received.Task.IsCompleted);
         var actual = new OfficeRealTimeRoomKey(Guid.NewGuid(), 1);
         var member = Member(actual, "writer");
-        string epoch = (await f.Broker.ConnectAsync(member, default)).Snapshot!.Epoch;
+        string epoch = (await f.Broker.ConnectAsync(member, default)).Epoch!;
         await f.Broker.MutateAsync(member, epoch, "valid-wake", "notification", ClientKey(member), "updateNotification", "{}", default);
         Assert.Equal(actual, await received.Task.WaitAsync(TimeSpan.FromSeconds(3)));
     }

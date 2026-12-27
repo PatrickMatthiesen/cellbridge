@@ -24,10 +24,29 @@ public static class DocumentImports
                 skipped++;
                 continue;
             }
-            var bytes = await File.ReadAllBytesAsync(file, cancellationToken);
+            byte[] bytes;
+            await using (var stream = File.OpenRead(file))
+                bytes = await ReadDocumentAsync(stream, service.Provider.Limits.MaxDocumentBytes, cancellationToken);
             if (await service.ImportAsync(path, bytes, owner, importer, cancellationToken) is null) skipped++;
             else imported++;
         }
         return (imported, skipped);
+    }
+
+    internal static async Task<byte[]> ReadDocumentAsync(Stream stream, long maxDocumentBytes, CancellationToken ct)
+    {
+        var length = stream.Length;
+        var limit = Math.Min(maxDocumentBytes, Array.MaxLength);
+        StorageLimits.Check("document bytes", length, limit);
+        // Keep the allocation bounded by the checked length. Reject a changing file
+        // instead of importing a truncated snapshot or growing the buffer.
+        var bytes = new byte[(int)length];
+        await stream.ReadExactlyAsync(bytes, ct);
+        if (await stream.ReadAsync(new byte[1], ct) != 0)
+        {
+            StorageLimits.Check("document bytes", length + 1, limit);
+            throw new IOException("The document grew while being imported.");
+        }
+        return bytes;
     }
 }

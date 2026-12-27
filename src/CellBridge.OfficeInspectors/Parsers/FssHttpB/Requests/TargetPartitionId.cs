@@ -34,9 +34,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the TargetPartitionId structure.
         /// </summary>
         /// <param name="s">A stream containing TargetPartitionId structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.TargetPartitionIdStart = new bit32StreamObjectHeaderStart();
             this.TargetPartitionIdStart.Parse(s);
             this.PartitionIdGUID = ReadGuid();

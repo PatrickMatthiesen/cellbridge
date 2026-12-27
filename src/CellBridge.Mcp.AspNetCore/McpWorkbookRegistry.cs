@@ -1,6 +1,7 @@
 using CellBridge.AspNetCore;
 using CellBridge.Client;
 using CellBridge.Storage.Abstractions;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
@@ -11,10 +12,11 @@ namespace CellBridge.Mcp.AspNetCore;
 
 internal sealed class McpWorkbookRegistry(
     CellBridgeInProcessHost host, CellBridgeMcpOptions options, CellBridgeOptions protocolOptions,
-    TimeProvider clock, ILogger<McpWorkbookRegistry> logger)
+    McpTransportSessions sessions, IServiceScopeFactory scopes, TimeProvider clock, ILogger<McpWorkbookRegistry> logger)
     : BackgroundService
 {
     private const int HandleBytes = 32;
+    private static readonly TimeSpan ReadRenewalInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan ReleaseRetryDelay = TimeSpan.FromSeconds(1);
     private readonly object _gate = new();
     private readonly Dictionary<string, McpWorkbookEntry> _handles = new(StringComparer.Ordinal);
@@ -26,8 +28,19 @@ internal sealed class McpWorkbookRegistry(
 
     public int MaxOfficeReadItems => Math.Min(options.MaxReadCells, 1000);
 
-    public Task<bool> CanWriteAsync(McpWorkbookEntry entry, CancellationToken cancellationToken) =>
-        HasAccessAsync(entry, entry.Transport.Invocation!, DocumentAccess.Write, cancellationToken);
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        await using var scope = scopes.CreateAsyncScope();
+        await McpTransportAuthorization.ValidateConfigurationAsync(scope.ServiceProvider, options);
+        await base.StartAsync(cancellationToken);
+    }
+
+    public async Task<bool> CanWriteAsync(McpWorkbookEntry entry, CancellationToken cancellationToken)
+    {
+        var invocation = entry.Transport.Invocation!;
+        return invocation.CanWrite ??
+            await ResolveAccessAsync(entry, invocation, DocumentAccess.Write, cancellationToken) is not null;
+    }
 
     public async Task<McpOpenDocument> OpenAsync(McpRequestIdentity identity, DocumentIdentity target,
         McpDocumentFormat format, CancellationToken cancellationToken)
@@ -48,6 +61,9 @@ internal sealed class McpWorkbookRegistry(
             lock (_gate)
             {
                 ThrowIfStopping();
+                // A transport can end while the initial document lookup is still in flight.
+                if (!sessions.IsOwnedBy(key.SessionId, key.Subject))
+                    throw Unavailable(format);
                 opening = !_workbooks.TryGetValue(key, out entry!);
                 if (opening)
                 {
@@ -57,6 +73,9 @@ internal sealed class McpWorkbookRegistry(
                         throw new McpException(format == McpDocumentFormat.Excel
                             ? "The open workbook session limit was reached."
                             : "The open document session limit was reached.");
+                    // Reserve the entire per-document allowance before starting any package I/O.
+                    if (_handles.Count >= options.MaxTotalSessionBytes / options.SessionBytes)
+                        throw new McpException("The MCP document memory budget was reached. Close an open document and retry.");
                     entry = new McpWorkbookEntry(key, format, document.LifecycleGeneration,
                         invocation.ExpiresAt, options.IdleSessionTimeout, clock.GetUtcNow(),
                         Convert.ToHexString(RandomNumberGenerator.GetBytes(HandleBytes)),
@@ -68,7 +87,8 @@ internal sealed class McpWorkbookRegistry(
                 }
             }
 
-            if (!opening)
+            var waited = !opening && !entry.Gate.Wait(0);
+            if (waited)
                 await WaitForRequestAsync(entry, requestToken);
 
             try
@@ -89,32 +109,34 @@ internal sealed class McpWorkbookRegistry(
 
                 var token = requestToken;
                 // Authorization may have changed while this open waited for another operation.
-                if (!opening)
-                    await EnsureAccessAsync(entry, invocation, DocumentAccess.Read, token);
+                if (waited)
+                    document = await EnsureAccessAsync(entry, invocation, DocumentAccess.Read, token);
 
                 entry.ExpiresAt = invocation.ExpiresAt;
-                entry.Transport.Invocation = invocation.Bind(entry);
+                entry.Transport.Invocation = invocation.Bind(entry, document.CanWrite);
                 if (opening)
                 {
-                    var bytes = Math.Min(options.MaxWorkbookBytes, int.MaxValue);
+                    entry.ParticipationTimestamp = clock.GetTimestamp();
                     entry.Document = await CellBridgeDocumentSession.OpenAsync(entry.Transport, new Uri(document.CanonicalUrl),
                         new CellBridgeDocumentSessionOptions
                         {
                             Mode = CellBridgeDocumentSessionMode.LazyWriter,
                             AutomaticallyRenewParticipation = false,
                             LeaseTimeoutSeconds = _leaseTimeoutSeconds,
-                            MaxPackageBytes = checked((int)bytes),
-                            MaxGraphBytes = bytes * 4,
+                            MaxPackageBytes = checked((int)options.PackageBytes),
+                            MaxGraphBytes = options.GraphBytes,
                         }, token);
-                    entry.Initialize(bytes, options.MaxReadCells);
+                    entry.Initialize(options);
                 }
                 else
                 {
-                    await entry.Document!.RenewParticipationAsync(token);
+                    await RenewIfDueAsync(entry, DocumentAccess.Read, token);
                 }
 
                 var revision = format == McpDocumentFormat.Excel ? entry.Workbook!.GetValidatedRevision() : entry.Revision;
                 token.ThrowIfCancellationRequested();
+                if (entry.Closing)
+                    throw Unavailable(format);
                 entry.LastUsed = clock.GetUtcNow();
                 return new(entry.Handle, key.ResourceId, entry.TokenFor(revision));
             }
@@ -159,6 +181,8 @@ internal sealed class McpWorkbookRegistry(
             }
             if (entry.Key.SessionId != invocation.SessionId)
             {
+                if (!sessions.IsOwnedBy(entry.Key.SessionId, entry.Key.Subject))
+                    throw Unavailable(format);
                 logger.LogDebug("MCP {Format} handle for resource {ResourceId} accessed from a different MCP session.",
                     format, entry.Key.ResourceId);
             }
@@ -184,9 +208,9 @@ internal sealed class McpWorkbookRegistry(
             using var deadline = invocation.CreateDeadline();
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline?.Token ?? default);
             var token = lifetime.Token;
-            await EnsureAccessAsync(entry, invocation, access, token);
+            var document = await EnsureAccessAsync(entry, invocation, access, token);
             entry.ExpiresAt = invocation.ExpiresAt;
-            entry.Transport.Invocation = invocation.Bind(entry);
+            entry.Transport.Invocation = invocation.Bind(entry, document.CanWrite);
             if (closing)
             {
                 if (!await CloseEntryAsync(entry))
@@ -198,7 +222,7 @@ internal sealed class McpWorkbookRegistry(
                     });
             }
             else
-                await entry.Document!.RenewParticipationAsync(token);
+                await RenewIfDueAsync(entry, access, token);
 
             var result = await use(entry, token);
             token.ThrowIfCancellationRequested();
@@ -210,6 +234,30 @@ internal sealed class McpWorkbookRegistry(
             entry.Transport.Invocation = null;
             entry.Gate.Release();
         }
+    }
+
+    private async Task RenewIfDueAsync(McpWorkbookEntry entry, DocumentAccess access, CancellationToken token)
+    {
+        // Reads still require fresh authorization. Writes always refresh so a lost writer lock
+        // is detected and rejoined by the client before a new save.
+        var now = clock.GetTimestamp();
+        if (access == DocumentAccess.Read &&
+            clock.GetElapsedTime(entry.ParticipationTimestamp, now) < ReadRenewalInterval)
+            return;
+        await entry.Document!.RenewParticipationAsync(token);
+        entry.ParticipationTimestamp = now;
+    }
+
+    public async Task CloseSessionAsync(string sessionId)
+    {
+        McpWorkbookEntry[] entries;
+        lock (_gate)
+        {
+            entries = _handles.Values.Where(entry => entry.Key.SessionId == sessionId).ToArray();
+            foreach (var entry in entries)
+                entry.Closing = true;
+        }
+        await CloseEntriesWhenIdleAsync(entries);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -267,20 +315,20 @@ internal sealed class McpWorkbookRegistry(
         entry.WaitForRequestAsync(protocolOptions.MaxQueuedRequestsPerSubject, protocolOptions.RequestTimeout,
             cancellationToken);
 
-    private async Task EnsureAccessAsync(McpWorkbookEntry entry, McpWorkbookInvocation invocation,
+    private async Task<CellBridgeResolvedDocument> EnsureAccessAsync(McpWorkbookEntry entry, McpWorkbookInvocation invocation,
         DocumentAccess access, CancellationToken cancellationToken)
     {
-        if (await HasAccessAsync(entry, invocation, access, cancellationToken))
-            return;
+        if (await ResolveAccessAsync(entry, invocation, access, cancellationToken) is { } document)
+            return document;
 
         // Losing only write access does not invalidate a workbook the actor can still read.
         if (access == DocumentAccess.Read ||
-            !await HasAccessAsync(entry, invocation, DocumentAccess.Read, cancellationToken))
+            await ResolveAccessAsync(entry, invocation, DocumentAccess.Read, cancellationToken) is null)
             await CloseEntryAsync(entry);
         throw Unavailable(entry.Format);
     }
 
-    private async Task<bool> HasAccessAsync(McpWorkbookEntry entry, McpWorkbookInvocation invocation,
+    private async Task<CellBridgeResolvedDocument?> ResolveAccessAsync(McpWorkbookEntry entry, McpWorkbookInvocation invocation,
         DocumentAccess access, CancellationToken cancellationToken)
     {
         try
@@ -288,11 +336,11 @@ internal sealed class McpWorkbookRegistry(
             var target = new DocumentIdentity.Resource(entry.Key.ResourceId);
             var document = await host.ResolveDocumentAsync(target, invocation.Actor, invocation.PublicOrigin,
                 invocation.PathBase, access, cancellationToken);
-            return document?.LifecycleGeneration == entry.LifecycleGeneration;
+            return document?.LifecycleGeneration == entry.LifecycleGeneration ? document : null;
         }
         catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Forbidden)
         {
-            return false;
+            return null;
         }
     }
 
@@ -337,10 +385,20 @@ internal sealed class McpWorkbookRegistry(
     private async ValueTask CloseEntriesWhenIdleAsync(IEnumerable<McpWorkbookEntry> entries,
         CancellationToken cancellationToken = default)
     {
-        foreach (var entry in entries)
+        // One waiter per admitted handle. A busy handle must not occupy a release slot.
+        using var releases = new SemaphoreSlim(Math.Min(protocolOptions.MaxConcurrentRequestsPerSubject,
+            protocolOptions.MaxConcurrentRequests));
+        await Task.WhenAll(entries.Select(CloseWhenIdleAsync));
+
+        async Task CloseWhenIdleAsync(McpWorkbookEntry entry)
         {
             await entry.Gate.WaitAsync(cancellationToken);
-            try { await CloseEntryAsync(entry, cancellationToken); }
+            try
+            {
+                await releases.WaitAsync(cancellationToken);
+                try { await CloseEntryAsync(entry, cancellationToken); }
+                finally { releases.Release(); }
+            }
             finally { entry.Gate.Release(); }
         }
     }

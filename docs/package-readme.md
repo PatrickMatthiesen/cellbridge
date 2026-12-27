@@ -40,11 +40,27 @@ integration.
 The sample account database is not packaged.
 
 `CellBridge.Client` opens stateful document sessions over MS-FSSHTTP and
-MS-FSSHTTPB. Use `HttpCellBridgeTransport` with an authenticated `HttpClient`
-and the host's public origin. Use `InProcessCellBridgeTransport` with a
+MS-FSSHTTPB. Pass a caller-owned `HttpClient` with automatic redirects disabled
+and the host's public origin to `HttpCellBridgeTransport`. Use HTTPS except for
+loopback development. For bearer authentication, the constructor and
+`ForSharePoint` accept a `bearerTokenProvider` that returns a raw token for
+each request, including real-time negotiation and WebSocket upgrade.
+Use `InProcessCellBridgeTransport` with a
 `CellBridgeRequestProcessor` and a host-resolved actor. Reader sessions can
 sync document snapshots. Writer sessions can submit a package against the
-revision they read. `ExcelWorkbookSession` reads and edits `.xlsx` cells
+revision they read. Read `CellBridgeDocumentSession.Revision` for the local
+revision. Use `SyncRevisionAsync()` to pull changes and return the new revision
+without copying the package. `GetSnapshot()` and `SyncAsync()` return detached
+packages for callers that need the bytes.
+
+If a save response is lost, keep the same session and pending proposal.
+If a retry returns HTTP 401 or 403, restore the original user's access first.
+Use `RetryPendingOperationAsync()` for an Excel or PowerPoint operation or
+`RetryPendingCommitAsync()` for a pending package edit. A retry sends the
+original proposal. Submitting a new edit can duplicate a change that the
+server already accepted.
+
+`ExcelWorkbookSession` reads and edits `.xlsx` cells
 and reports conflicts when edits overlap. Automatic refresh in desktop Excel
 after a client save still needs desktop interoperability testing.
 
@@ -54,7 +70,10 @@ slides and edits shape text, speaker notes and the slide list in `.pptx` files.
 Both wrap a caller-owned `CellBridgeDocumentSession`, compare retained revisions
 and require the base revision for each edit. They rewrite affected Open XML
 package parts through the raw ZIP layer and report conflicts when changes
-overlap or a target cannot be matched safely.
+overlap or a target cannot be matched safely. Parsed Word and PowerPoint
+models share the session's retention budget with revision history and
+pending edits. If a model would exceed the remaining allowance, subsequent
+reads parse it again.
 
 `CellBridge.Editors.AspNetCore` is an optional browser editor package for an
 existing authenticated CellBridge app. The app supplies authentication,
@@ -97,8 +116,15 @@ and column counts, then choose **Insert**.
 Double-click a supported divider to fit the row or column to its contents.
 Use **File** > **Download a copy** to save and download the current file. Undo and
 Redo for structural edits use retained revisions in the current tab.
-Restoring an earlier state writes a new revision. Reloads and concurrent
-changes can end the tab's history.
+Restoring an earlier state writes a new revision. Word keeps up to eight
+local editor snapshots in each direction and drops older ones sooner for
+large documents. Reloads and concurrent changes can end the tab's history.
+
+Word and Slides accept PNG and JPEG uploads up to 1.4 MiB each. Saved
+pictures load through the document API's `/images/{digest}` route, including
+under `/versions/{revision}` in a historical preview. Keep the same authentication
+and path base on these routes. The host checks access even when the browser
+can reuse cached bytes.
 
 **File** > **Version history** lists the saved revisions retained by the document
 store, including saves made outside this tab. Choose a revision to open
@@ -107,8 +133,10 @@ can confirm **Restore this version** to add it as a new revision. If the
 current file changed, reload the history before deciding whether to restore.
 
 - **Word.** Choose **File** > **Export as HTML** to download the document
-  body as a web page. For PDF output, choose **Save as PDF via Print** and
-  select the PDF destination in your browser's print dialog.
+  body as a web page. Export embeds each picture and stops if a picture
+  fails to load or loading takes longer than 30 seconds. For PDF output,
+  choose **Save as PDF via Print** and select the PDF destination in your
+  browser's print dialog.
   In **Editing** mode, apply text highlighting from the palette or
   choose **No color**. Set paragraph line spacing to 1, 1.15, 1.5 or 2,
   or choose **Use style spacing**. Open **Paragraph settings** to adjust
@@ -230,9 +258,10 @@ browser presence.
 
 The browser sends numeric positions for Word body text and table cells,
 worksheet cells and ranges, and slide objects, table cells and text.
-Positions travel over a
-same-origin WebSocket at the editor API's `/presence/live` route. If a proxy
-blocks the upgrade, the regular `/presence` checks carry positions instead.
+Positions and saved-version notifications travel over a same-origin WebSocket
+at the editor API's `/presence/live` route. The host rechecks access about
+every four seconds while idle. Visible tabs use HTTP `/presence` checks
+while the socket is unavailable. A healthy socket suppresses duplicate polling.
 Neither path saves cursors to the document.
 
 Browser presence lives in each host process. The host tracks up to 2,048 tabs,
@@ -263,7 +292,7 @@ is a body block index that counts tables. A stale base requires a fresh read.
 
 Use `CellBridge.Client.Word.IWordReviewSession` to review the same document
 through either provider. For native access, sign in with
-`NativeWordReviewClient.SignInAsync` and call `ForDocument(resourceId)`.
+`NativeDocumentClient.SignInAsync` and call `ForWordReview(resourceId)`.
 For Office, pass a caller-owned `CellBridgeDocumentSession` to
 `new OfficeWordReviewSession(document)`. Open it in `LazyWriter` mode for
 decisions. Use `ListAsync` and pass the returned version, source and ID to

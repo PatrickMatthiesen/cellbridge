@@ -17,12 +17,12 @@ internal static class ExcelDocumentPackage
         if (BrowserPackageInput.TryRead(input, maxBytes, cancellationToken) is not { } package)
             return (Unsupported("The workbook exceeds the Excel package size limit.", version), null);
 
-        var (result, updated) = Execute(package.Bytes, command, version, canEdit, limits, limits.MaxCellsPerOperation,
+        var (result, updated) = Execute(new RawOfficeZip.Snapshot(package.Bytes), command, version, canEdit, limits, limits.MaxCellsPerOperation,
             cancellationToken, package.BufferCapacity);
         return (result, updated is null ? null : BrowserPackageInput.CreateOwnedStream(updated));
     }
 
-    internal static (ExcelDocumentResult Result, byte[]? UpdatedPackage) Execute(byte[] input,
+    internal static (ExcelDocumentResult Result, byte[]? UpdatedPackage) Execute(RawOfficeZip.Snapshot input,
         ExcelDocumentCommand command, string version, bool canEdit, ExcelWorkbookLimits limits, int maxReadCells,
         CancellationToken cancellationToken, int inputBufferCapacity = 0)
     {
@@ -33,7 +33,7 @@ internal static class ExcelDocumentPackage
         {
             cancellationToken.ThrowIfCancellationRequested();
             var budget = new PackageMemoryBudget(limits.MaxSessionBytes);
-            budget.Charge(input.LongLength + inputBufferCapacity);
+            budget.Charge(input.Bytes.LongLength + inputBufferCapacity);
             using var workbook = new ExcelPackage(input, limits, budget, requireStandardWorkbook: true);
             var sheets = workbook.Worksheets();
             canEdit = canEdit && !workbook.BlocksPlainEdits();

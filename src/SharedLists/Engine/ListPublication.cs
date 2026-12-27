@@ -24,10 +24,11 @@ internal sealed partial class EfListEngine
 
     private static void StagePublicationAudit(ListDbContext db, AuditEventRow audit)
     {
-        // Preserve PostgreSQL's batched save when no save interceptor can alter
-        // the publication. Intercepted publications validate before inserting
-        // their immutable audit event.
-        if (!RequiresPublicationReadback && db.GetService<IInterceptors>().Aggregate<ISaveChangesInterceptor>() is null)
+        // Batch ordinary record writes with the audit. Interceptors can change
+        // the stored values and hence the field IDs in the immutable audit.
+        var interceptors = db.GetService<IInterceptors>();
+        if (interceptors.Aggregate<ISaveChangesInterceptor>() is null &&
+            (!RequiresPublicationReadback || interceptors.Aggregate<IDbCommandInterceptor>() is null))
             db.AuditEvents.Add(audit);
     }
 
@@ -49,7 +50,7 @@ internal sealed partial class EfListEngine
         await ReloadPublicationAsync(db, ct, entities);
         ValidateMetadata();
         var changed = !StringComparer.Ordinal.Equals(record.ValuesJson, ListJson.RecordValues(expected.Values));
-        if (RequiresPublicationReadback || changed || db.Entry(audit).State == EntityState.Detached)
+        if (changed || db.Entry(audit).State == EntityState.Detached)
         {
             var values = ListJson.Object(record.ValuesJson);
             ListValidation.ValidateValues(definition, values, _limits);
@@ -69,9 +70,10 @@ internal sealed partial class EfListEngine
                 .Concat(changedReferenceFieldIds).ToHashSet();
             var referencesToReconcile = references.Where(reference =>
                 referenceFieldIdsToReconcile.Contains(reference.FieldId)).ToArray();
-            var existing = await db.RecordReferences.Where(row => row.WorkspaceId == record.WorkspaceId &&
-                row.SourceListId == record.ListId && row.SourceRecordId == record.RecordId &&
-                referenceFieldIdsToReconcile.Contains(row.FieldId)).ToListAsync(ct);
+            List<RecordReferenceRow> existing = referenceFieldIdsToReconcile.Count == 0 ? [] :
+                await db.RecordReferences.Where(row => row.WorkspaceId == record.WorkspaceId &&
+                    row.SourceListId == record.ListId && row.SourceRecordId == record.RecordId &&
+                    referenceFieldIdsToReconcile.Contains(row.FieldId)).ToListAsync(ct);
             var replacements = referencesToReconcile.ToDictionary(reference => reference.FieldId);
             foreach (var edge in existing)
             {

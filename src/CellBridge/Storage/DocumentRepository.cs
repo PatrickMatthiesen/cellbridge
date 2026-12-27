@@ -10,6 +10,9 @@ public abstract record DocumentIdentity
     public sealed record Path(string PathKey) : DocumentIdentity;
 }
 
+/// <summary>Exclusive catalog position in the repository's path and resource ID order.</summary>
+public sealed record DocumentCatalogKey(string PathKey, Guid ResourceId);
+
 /// <summary>Current scalar metadata. No collection grows with application history.</summary>
 public sealed record DocumentHead(Guid ResourceId, string Path, string PathKey,
     DateTime CreatedUtc, DateTime ModifiedUtc, uint ContentVersion, long StateVersion,
@@ -264,6 +267,8 @@ public interface IDocumentRepository : IIndexedSaveSource, IIndexedRepositoryRec
     bool Shared { get; }
     ValueTask<DocumentHead?> FindAsync(DocumentIdentity identity, CancellationToken cancellationToken = default);
     ValueTask<IReadOnlyList<DocumentHead>> ListAsync(int offset, int limit, CancellationToken cancellationToken = default);
+    /// <summary>Lists live heads in the same order as ListAsync, starting strictly after the key even if its document was deleted.</summary>
+    ValueTask<IReadOnlyList<DocumentHead>> ListAfterAsync(DocumentCatalogKey? after, int limit, CancellationToken cancellationToken = default);
     ValueTask<DocumentControlRead?> ReadControlAsync(Guid id, CancellationToken cancellationToken = default);
     /// <summary>Reads newest-first revisions. An exclusive upper bound filters revision numbers before offset and limit.</summary>
     ValueTask<DocumentRevisionPage?> ReadRevisionsAsync(Guid id, int offset, int limit, ulong? beforeRevision = null, CancellationToken cancellationToken = default);

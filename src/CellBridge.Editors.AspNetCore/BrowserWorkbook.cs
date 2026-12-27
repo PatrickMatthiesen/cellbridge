@@ -56,29 +56,33 @@ internal static partial class BrowserWorkbook
     private static readonly string[] RawTypes =
         Array.ConvertAll(Enum.GetNames<ExcelCellType>(), JsonNamingPolicy.CamelCase.ConvertName);
 
-    public static BrowserSheet[] Read(Stream input, BrowserMergeScope? scope = null) =>
-        WithWorkbook(input, (workbook, packageKey, reuse) =>
-        {
-            var calculator = new BrowserFormula.WorkbookCalculator(workbook, new());
-            StartCalculation(calculator, packageKey, edits: null, reuse);
-            var result = Project(workbook, calculator, scope);
-            BrowserFormula.CalculationCache.Store(packageKey, calculator.Snapshot());
-            return result;
-        }, projectSavedPackage: true);
+    public static BrowserSheet[] Read(Stream input, BrowserMergeScope? scope = null, BrowserFormula.CalculationCache? cache = null) =>
+        WithWorkbook(input, (workbook, packageKey, reuse) => Read(workbook, packageKey, reuse, scope, cache),
+            projectSavedPackage: true, trackCalculation: cache is not null);
+
+    private static BrowserSheet[] Read(ExcelPackage workbook, string packageKey, bool reuse, BrowserMergeScope? scope,
+        BrowserFormula.CalculationCache? cache)
+    {
+        var calculator = new BrowserFormula.WorkbookCalculator(workbook, new());
+        StartCalculation(cache, calculator, packageKey, edits: null, reuse);
+        var result = Project(workbook, calculator, scope);
+        cache?.Store(packageKey, calculator.Snapshot());
+        return result;
+    }
 
     internal static BrowserSheet[] Preview(Stream input, BrowserChange[] changes, bool calculatedOnly = false,
-        bool isolateInvalidFormulas = false) =>
+        bool isolateInvalidFormulas = false, BrowserFormula.CalculationCache? cache = null) =>
         WithWorkbook(input, (workbook, packageKey, reuse) =>
         {
             var calculator = new BrowserFormula.WorkbookCalculator(workbook, new());
             List<BrowserFormula.FormulaCell> edits = [];
             ApplyChanges(workbook, calculator, changes, persist: false, out var valuesChanged, edits, isolateInvalidFormulas);
-            var key = StartCalculation(calculator, packageKey, edits, reuse);
+            var key = StartCalculation(cache, calculator, packageKey, edits, reuse);
             var result = Project(workbook, calculator, scope: null, preview: true, valuesChanged: valuesChanged,
                 calculatedOnly: calculatedOnly);
-            BrowserFormula.CalculationCache.Store(key, calculator.Snapshot());
+            cache?.Store(key, calculator.Snapshot());
             return result;
-        });
+        }, trackCalculation: cache is not null);
 
     private static BrowserSheet[] Project(ExcelPackage workbook,
         BrowserFormula.WorkbookCalculator calculator, BrowserMergeScope? scope, bool preview = false,
@@ -328,18 +332,37 @@ internal static partial class BrowserWorkbook
         var type => RawTypes[(int)type]
     };
 
-    public static MemoryStream Apply(Stream input, BrowserChange[] changes) =>
-        WithWorkbook(input, (workbook, packageKey, reuse) =>
+    public static MemoryStream Apply(Stream input, BrowserChange[] changes, BrowserFormula.CalculationCache? cache = null) =>
+        PrepareCellSave(input, changes, scope: null, cache).Package;
+
+    internal static (MemoryStream Package, Func<BrowserMergeScope?, BrowserSheet[]>? Read) PrepareCellSave(
+        Stream input, BrowserChange[] changes, BrowserMergeScope? scope, BrowserFormula.CalculationCache? cache = null) =>
+        WithWorkbook<(MemoryStream, Func<BrowserMergeScope?, BrowserSheet[]>?)>(input, (workbook, packageKey, reuse) =>
         {
             var calculator = new BrowserFormula.WorkbookCalculator(workbook, new());
             List<BrowserFormula.FormulaCell> edits = [];
             if (!ApplyChanges(workbook, calculator, changes, persist: true, out var valuesChanged, edits))
-                return workbook.UnchangedForEditor();
-            StartCalculation(calculator, packageKey, edits, reuse, previewMatches: changes.All(static change => change.Format is null));
+            {
+                // A no-op returns the exact validated input array. Project it while its ZIP and parsed
+                // worksheets are still open. Style edits may have touched the in-memory style table.
+                if (scope is not null && changes.All(static change => change.Format is null))
+                {
+                    var sheets = Read(workbook, packageKey, reuse, scope, cache);
+                    return (workbook.UnchangedForEditor(), _ => sheets);
+                }
+                return (workbook.UnchangedForEditor(), null);
+            }
+
+            StartCalculation(cache, calculator, packageKey, edits, reuse,
+                previewMatches: changes.All(static change => change.Format is null));
             if (valuesChanged)
                 BrowserWorkbookCharts.RefreshCaches(workbook, calculator);
-            return SaveCalculation(workbook, calculator);
-        });
+            var output = SaveCalculation(cache, workbook, calculator, out var key);
+            // The owned output is read-only. Reuse its calculation key, but always parse and validate
+            // the serialized workbook before publishing edits.
+            return (output, key is null ? null : merge => WithWorkbook(output,
+                (saved, _, useCache) => Read(saved, key, useCache, merge, cache), projectSavedPackage: true, knownKey: key));
+        }, trackCalculation: cache is not null);
 
     private static bool ApplyChanges(ExcelPackage workbook, BrowserFormula.WorkbookCalculator calculator,
         BrowserChange[] changes, bool persist, out bool valuesChanged, List<BrowserFormula.FormulaCell> effectiveEdits,
@@ -347,11 +370,11 @@ internal static partial class BrowserWorkbook
     {
         valuesChanged = false;
         if (changes is null || changes.Length > MaxChanges)
-            throw new InvalidDataException("Send at most 1,000 cell changes per save.");
+            throw InputError("Send at most 1,000 cell changes per save.");
         if (changes.Length == 0)
             return false;
         if (workbook.BlocksPlainEdits())
-            throw new InvalidDataException("Open this protected, signed, or legacy shared workbook in Excel to edit it.");
+            throw InputError("Open this protected, signed, or legacy shared workbook in Excel to edit it.");
 
         var visible = calculator.VisibleWorksheets.ToDictionary(sheet => sheet.Name, StringComparer.Ordinal);
         var edits = new Dictionary<uint, Dictionary<CellAddress, (ExcelCellValue? Value, BrowserCellFormat? Format)>>();
@@ -361,7 +384,7 @@ internal static partial class BrowserWorkbook
         foreach (var change in changes)
         {
             if (change?.Sheet is null || !visible.TryGetValue(change.Sheet, out var sheet))
-                throw new InvalidDataException("Choose a visible worksheet before editing a cell.");
+                throw InputError("Choose a visible worksheet before editing a cell.");
 
             var address = ParseAddress(change.Address);
             var format = formats.Validate(change.Format);
@@ -372,22 +395,22 @@ internal static partial class BrowserWorkbook
             {
                 worksheet.PrepareSharedFormulaEditing(Grid, (member, formula) => calculator.CanAuthor(sheet.SheetId, member, formula));
                 if (!worksheet.IsPlainCellEditable(address, allowOrdinaryFormula, allowSharedFormula: true))
-                    throw new InvalidDataException($"Cell {address} requires Excel. Choose an editable cell.");
+                    throw InputError($"Cell {address} requires Excel. Choose an editable cell.");
             }
 
             if (change.LiteralType is not (null or "string" or "number") ||
                 change.LiteralType is not null && (change.Formula || change.FormatOnly))
-                throw new InvalidDataException($"Cell {address}: Use a literal type of string or number for a value edit.");
+                throw InputError($"Cell {address}: Use a literal type of string or number for a value edit.");
             var validation = worksheet.PlainValidation(address);
             var value = change.FormatOnly ? null : ParseValue(change.Value, change.Formula, change.LiteralType,
                 validation is { Choices: not null, LiteralList: false });
             if (value is not null && worksheet.Value(address) is { Type: ExcelCellType.Number, RawValue: { } original } &&
                 !ExcelPlainValidation.TryExcelNumber(original, out _, stored: true))
-                throw new InvalidDataException($"Cell {address}: Use Excel to replace this stored number.");
+                throw InputError($"Cell {address}: Use Excel to replace this stored number.");
             if (validation is not null)
             {
                 if (format is not null || value is null || !validation.Accepts(value))
-                    throw new InvalidDataException($"Cell {address}: {validation.Error ?? "Enter a value that satisfies the cell's validation."}");
+                    throw InputError($"Cell {address}: Enter a value that satisfies the cell's validation.");
                 if (validation.SourceSheet is { } sourceSheet && validation.SourceRange is { } sourceRange)
                     listSources.Add((sourceSheet, sourceRange));
             }
@@ -415,7 +438,7 @@ internal static partial class BrowserWorkbook
             if (!edits.TryGetValue(sheet.SheetId, out var sheetEdits))
                 edits.Add(sheet.SheetId, sheetEdits = []);
             if (!sheetEdits.TryAdd(address, (value, format)))
-                throw new InvalidDataException("Send each cell address once per save.");
+                throw InputError("Send each cell address once per save.");
             if (change.LiteralType == "number")
             {
                 if (!exactNumbers.TryGetValue(sheet.SheetId, out var addresses))
@@ -428,7 +451,7 @@ internal static partial class BrowserWorkbook
         foreach (var (sourceSheet, sourceRange) in listSources)
             if (edits.TryGetValue(sourceSheet, out var sourceEdits) &&
                 sourceEdits.Any(edit => edit.Value.Value is not null && sourceRange.Contains(edit.Key)))
-                throw new InvalidDataException("Save changes to the dropdown source separately before choosing a value.");
+                throw InputError("Save changes to the dropdown source separately before choosing a value.");
 
         var changed = false;
         foreach (var (sheetId, sheetEdits) in edits)
@@ -516,20 +539,20 @@ internal static partial class BrowserWorkbook
                 // Use the same error for every unsupported browser address.
             }
         }
-        throw new InvalidDataException($"Choose a cell in {Grid}.");
+        throw InputError($"Choose a cell in {Grid}.");
     }
 
     private static ExcelCellValue ParseValue(string? value, bool formula, string? literalType, bool textOnly)
     {
         if (value is null || value.Length > 32_767)
-            throw new InvalidDataException("Use text or a number up to 32,767 characters in each cell.");
+            throw InputError("Use text or a number up to 32,767 characters in each cell.");
         try
         {
             XmlConvert.VerifyXmlChars(value);
         }
         catch (XmlException)
         {
-            throw new InvalidDataException("Remove unsupported control characters from the edited cell.");
+            throw InputError("Remove unsupported control characters from the edited cell.");
         }
 
         if (formula)
@@ -538,7 +561,7 @@ internal static partial class BrowserWorkbook
         if (literalType == "number")
         {
             if (!ExcelPlainValidation.TryExcelNumber(value, out _, stored: true))
-                throw new InvalidDataException("Enter a stored number within Excel's numeric limits and up to 32 characters.");
+                throw InputError("Enter a stored number within Excel's numeric limits and up to 32 characters.");
             return new ExcelCellValue(ExcelCellType.Number, value);
         }
         if (literalType == "string")
@@ -553,13 +576,13 @@ internal static partial class BrowserWorkbook
         WithWorkbook(input, (workbook, _, _) => action(workbook), trackCalculation: false);
 
     private static T WithWorkbook<T>(Stream input, Func<ExcelPackage, string, bool, T> action,
-        bool projectSavedPackage = false, bool trackCalculation = true)
+        bool projectSavedPackage = false, bool trackCalculation = true, string? knownKey = null)
     {
         try
         {
             var package = RawOfficeZip.EditorInput.Read(input, Limits.MaxPackageBytes,
                 "The workbook exceeds the browser's file size limit.", projectSavedPackage);
-            var key = trackCalculation ? Convert.ToHexString(SHA256.HashData(package.Bytes)) : "";
+            var key = knownKey ?? (trackCalculation ? Convert.ToHexString(SHA256.HashData(package.Content)) : "");
             try
             {
                 return Run(reuse: trackCalculation);

@@ -15,6 +15,7 @@ internal sealed class CustomDocumentRepository(IContentStore content) : IDocumen
     public ValueTask<DocumentHead?> FindAsync(DocumentIdentity identity, CancellationToken ct = default)
     { Finds++; return Inner.FindAsync(identity, ct); }
     public ValueTask<IReadOnlyList<DocumentHead>> ListAsync(int offset, int limit, CancellationToken ct = default) => Inner.ListAsync(offset, limit, ct);
+    public ValueTask<IReadOnlyList<DocumentHead>> ListAfterAsync(DocumentCatalogKey? after, int limit, CancellationToken ct = default) => Inner.ListAfterAsync(after, limit, ct);
     public ValueTask<DocumentControlRead?> ReadControlAsync(Guid id, CancellationToken ct = default) => Inner.ReadControlAsync(id, ct);
     public ValueTask<DocumentRevisionPage?> ReadRevisionsAsync(Guid id, int offset, int limit, ulong? beforeRevision = null, CancellationToken ct = default) => Inner.ReadRevisionsAsync(id, offset, limit, beforeRevision, ct);
     public ValueTask<DocumentRevisionSelection?> ReadRevisionAsync(Guid id, ulong number, CancellationToken ct = default) => Inner.ReadRevisionAsync(id, number, ct);

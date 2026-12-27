@@ -36,9 +36,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the DiagnosticRequesOptionOutput structure.
         /// </summary>
         /// <param name="s">A stream containing DiagnosticRequesOptionOutput structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.diagnosticRequestOptionOutputHeader = new bit32StreamObjectHeaderStart();
             this.diagnosticRequestOptionOutputHeader.Parse(s);
             byte tempByte = ReadByte();

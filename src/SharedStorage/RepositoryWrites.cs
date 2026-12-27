@@ -91,7 +91,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             foreach (var stored in await database.ObjectsAtKeys(db, batch).TagWith("CellBridge publication prefetch: physical-content").ToArrayAsync(ct))
                 physical[stored.ObjectKey] = stored;
         var references = await PrefetchAsync(db, db.Set<RepositoryReferenceRow>().Where(row => row.ResourceId == id), keys,
-            key => row => row.ObjectKey == key, row => row.ObjectKey, row => row.ResourceId == id, "references", ct);
+            batch => row => batch.Contains(row.ObjectKey), row => row.ObjectKey, row => row.ResourceId == id, "references", ct);
         long addedBytes = 0;
         foreach (var handle in unique)
         {
@@ -147,8 +147,8 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                 var removable = await PlanRevisionPruningAsync(db, head, cancellationToken);
                 StorageLimits.Check("history revisions", head.Counters.Revisions + 1L - removable.Length, limits.MaxHistoryRevisions);
             }
-            var references = await PrefetchAsync(db, db.Set<RepositoryReferenceRow>().Where(value => value.ResourceId == head.ResourceId),
-                unique.Select(handle => handle.Key).ToArray(), key => value => value.ObjectKey == key,
+            var references = await PrefetchAsync(db, db.Set<RepositoryReferenceRow>().AsNoTracking().Where(value => value.ResourceId == head.ResourceId),
+                unique.Select(handle => handle.Key).ToArray(), batch => value => batch.Contains(value.ObjectKey),
                 value => value.ObjectKey, value => value.ResourceId == head.ResourceId, "staging-references", cancellationToken);
             long addedBytes = 0;
             foreach (var handle in unique)
@@ -178,17 +178,22 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
     internal async Task DiscardPendingReferencesAsync(TContext db, CancellationToken ct)
     {
         var pending = await db.Set<RepositoryReferenceRow>().Where(row => row.IsPending).ToArrayAsync(ct);
-        foreach (var owner in pending.GroupBy(row => row.ResourceId))
+        var owners = pending.ToLookup(row => row.ResourceId);
+        foreach (var ids in owners.Select(group => group.Key).Chunk(PublicationReadBatchSize))
         {
-            var row = await HeadRowAsync(db, owner.Key, ct)
-                ?? throw new StorageCorruptionException("A pending content reservation has no document owner.");
-            var head = Head(row);
-            long released = 0;
-            foreach (var reference in owner) released = checked(released + reference.Length + reference.AdmissionBytes);
-            var remaining = checked(head.Counters.StoredBytes - released);
-            if (remaining < 0) throw new StorageCorruptionException("Pending content reservations exceed their owner's stored-byte charge.");
-            SetHead(row, head with { Counters = head.Counters with { StoredBytes = remaining } },
-                limits.AllowExistingHistory(head.Counters.Revisions));
+            var heads = await db.Set<RepositoryHeadRow>().Where(row => ids.Contains(row.ResourceId)).ToArrayAsync(ct);
+            if (heads.Length != ids.Length)
+                throw new StorageCorruptionException("A pending content reservation has no document owner.");
+            foreach (var row in heads)
+            {
+                var head = Head(row);
+                long released = 0;
+                foreach (var reference in owners[row.ResourceId]) released = checked(released + reference.Length + reference.AdmissionBytes);
+                var remaining = checked(head.Counters.StoredBytes - released);
+                if (remaining < 0) throw new StorageCorruptionException("Pending content reservations exceed their owner's stored-byte charge.");
+                SetHead(row, head with { Counters = head.Counters with { StoredBytes = remaining } },
+                    limits.AllowExistingHistory(head.Counters.Revisions));
+            }
         }
         db.Set<RepositoryReferenceRow>().RemoveRange(pending);
     }

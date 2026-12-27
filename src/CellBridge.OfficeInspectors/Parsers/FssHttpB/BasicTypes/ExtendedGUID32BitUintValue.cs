@@ -34,9 +34,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ExtendedGUID32BitUintValue structure.
         /// </summary>
         /// <param name="s">A stream containing ExtendedGUID32BitUintValue structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Type = ReadByte();
             this.Value = ReadUint();
             this.GUID = ReadGuid();

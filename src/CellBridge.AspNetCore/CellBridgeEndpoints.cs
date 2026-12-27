@@ -17,6 +17,7 @@ public static class CellBridgeEndpoints
 {
     /// <summary>Registers ordinary operation-time external authority. Cross-operation caching is opt-in.</summary>
     /// <remarks>The singleton provider can use an IDbContextFactory or another async host service.
+    /// Office RTC defaults to disabled and cannot be enabled with this provider.
     /// Existing native/versioned bindings require explicit migration before this mode can use them.</remarks>
     public static IServiceCollection AddCellBridgeWithExternalAuthorization<TProvider>(this IServiceCollection services,
         StorageProvider provider, bool requireDurability = true, bool multipleInstances = false,
@@ -26,9 +27,10 @@ public static class CellBridgeEndpoints
             x.ServiceType == typeof(ICellBridgeAuthorizationPolicy) || x.ServiceType == typeof(IDocumentAuthorizationProvider))))
             throw new InvalidOperationException("Select one document authority in the first CellBridge registration.");
         CellBridgeHostingRegistration.RequireSingleton<TProvider>(services);
+        var options = ConfigureOptions(provider, requireDurability, multipleInstances, configure, external: true);
         services.TryAddSingleton<TProvider>();
         services.AddSingleton<IDocumentAuthorizationProvider>(sp => sp.GetRequiredService<TProvider>());
-        return services.AddCellBridge(provider, requireDurability, multipleInstances, configure, configureHosting);
+        return services.RegisterCellBridge(provider, multipleInstances, options, configureHosting);
     }
 
     /// <summary>Registers CellBridge with a shared singleton host document-permission policy.</summary>
@@ -39,40 +41,40 @@ public static class CellBridgeEndpoints
         Action<CellBridgeOptions>? configure = null, Action<CellBridgeHostingBuilder>? configureHosting = null) where TAuthorizationPolicy : class, ICellBridgeAuthorizationPolicy
     {
         if (services.Any(x => !x.IsKeyedService && (x.ServiceType == typeof(CellBridgeOptions) ||
-            x.ServiceType == typeof(ICellBridgeAuthorizationPolicy))))
+            x.ServiceType == typeof(ICellBridgeAuthorizationPolicy) || x.ServiceType == typeof(IDocumentAuthorizationProvider))))
             throw new InvalidOperationException("Select the custom policy with the first AddCellBridge registration; do not register a competing policy.");
         CellBridgeHostingRegistration.RequireSingleton<TAuthorizationPolicy>(services);
+        var options = ConfigureOptions(provider, requireDurability, multipleInstances, configure, external: false);
         services.TryAddSingleton<TAuthorizationPolicy>();
         services.AddSingleton<ICellBridgeAuthorizationPolicy>(sp => sp.GetRequiredService<TAuthorizationPolicy>());
-        return services.AddCellBridge(provider, requireDurability, multipleInstances, configure, configureHosting);
+        return services.RegisterCellBridge(provider, multipleInstances, options, configureHosting);
     }
 
     public static IServiceCollection AddCellBridge(this IServiceCollection services, StorageProvider provider,
         bool requireDurability = true, bool multipleInstances = false, Action<CellBridgeOptions>? configure = null,
         Action<CellBridgeHostingBuilder>? configureHosting = null)
     {
+        var external = services.Any(x => !x.IsKeyedService && x.ServiceType == typeof(IDocumentAuthorizationProvider));
+        var options = ConfigureOptions(provider, requireDurability, multipleInstances, configure, external);
+        return services.RegisterCellBridge(provider, multipleInstances, options, configureHosting);
+    }
+
+    private static CellBridgeOptions ConfigureOptions(StorageProvider provider, bool requireDurability,
+        bool multipleInstances, Action<CellBridgeOptions>? configure, bool external)
+    {
         provider.Require(requireDurability, multipleInstances);
-        var options = new CellBridgeOptions();
+        var options = new CellBridgeOptions { EnableOfficeRealTime = !external };
         configure?.Invoke(options);
-        if (options.EnableOfficeRealTime && multipleInstances &&
-            (string.IsNullOrWhiteSpace(options.OfficeRealTimeRedisConnectionString) ||
-             string.IsNullOrWhiteSpace(options.OfficeRealTimeRedisNamespace) || options.OfficeRealTimeRedisNamespace.Length > 256))
-            throw new ArgumentException("Multi-host Office RTC requires a Redis primary connection and an application/library namespace of at most 256 characters.", nameof(configure));
-        ArgumentNullException.ThrowIfNull(options.Hashing);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxRequestBytes);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxConcurrentRequests);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxConcurrentRequestsPerSubject);
-        ArgumentOutOfRangeException.ThrowIfNegative(options.MaxQueuedRequests);
-        ArgumentOutOfRangeException.ThrowIfNegative(options.MaxQueuedRequestsPerSubject);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxCaptureBytes);
-        if (options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout > TimeSpan.FromHours(1))
-            throw new ArgumentOutOfRangeException(nameof(options.RequestTimeout));
-        CellBridgePublicOrigin.Validate(options.PublicOrigin);
-        if (options.DocumentLibraryId == Guid.Empty)
-            throw new ArgumentException("DocumentLibraryId must be a stable, nonempty catalog GUID.", nameof(configure));
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxMtomParts);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxMtomHeaderBytes);
-        if (options.MaxRequestBytes > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(options.MaxRequestBytes));
+        if (external && options.EnableOfficeRealTime)
+            throw new ArgumentException("Office RTC requires stored grants or an immutable versioned policy. Disable RTC with ordinary external authorization.",
+                nameof(CellBridgeOptions.EnableOfficeRealTime));
+        options.Validate(multipleInstances);
+        return options;
+    }
+
+    private static IServiceCollection RegisterCellBridge(this IServiceCollection services, StorageProvider provider,
+        bool multipleInstances, CellBridgeOptions options, Action<CellBridgeHostingBuilder>? configureHosting)
+    {
         services.AddSingleton<ProtocolRequestAdmission>();
         services.AddSingleton<ProtocolCaptureStore>();
         services.AddSingleton(options);
@@ -140,49 +142,8 @@ public static class CellBridgeEndpoints
                     System.Globalization.CultureInfo.InvariantCulture, out var number)) return Results.NotFound();
                 var actor = CellBridgeActor.FromPrincipal(context.User);
                 if (actor is null) return Results.Unauthorized();
-                return HttpMethods.IsHead(context.Request.Method)
-                    ? await DownloadAsync()
-                    : await HandleAdmittedRequest(context, actor, DownloadAsync);
-
-                async Task<IResult> DownloadAsync()
-                {
-                    DocumentPackage package;
-                    DateTime modifiedUtc;
-                    Stream? content = null;
-                    try
-                    {
-                        if (HttpMethods.IsHead(context.Request.Method))
-                        {
-                            var revision = await service.GetRevisionSummaryAsync(resourceId, number, actor, context.RequestAborted);
-                            package = revision.Package;
-                            modifiedUtc = revision.CreatedUtc;
-                        }
-                        else
-                        {
-                            var download = await service.OpenDocumentAsync(new DocumentIdentity.Resource(resourceId), number, actor, context.RequestAborted);
-                            package = download.Package;
-                            modifiedUtc = download.ModifiedUtc;
-                            content = download.Content;
-                        }
-                    }
-                    catch (UnauthorizedAccessException) { return Results.NotFound(); }
-                    catch (KeyNotFoundException) { return Results.NotFound(); }
-                    try
-                    {
-                        if (package.LifecycleGeneration != generation) return Results.NotFound();
-                        context.Response.Headers.CacheControl = "private, no-store";
-                        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-                        context.Response.ContentType = "application/octet-stream";
-                        context.Response.Headers.ContentDisposition = "attachment";
-                        context.Response.Headers.ContentSecurityPolicy = "sandbox; default-src 'none'";
-                        context.Response.ContentLength = package.Length;
-                        context.Response.Headers.ETag = $"\"{resourceId:D}:{package.LifecycleGeneration}:{number}\"";
-                        context.Response.Headers.LastModified = modifiedUtc.ToString("R");
-                        if (content is not null) await content.CopyToAsync(context.Response.Body, context.RequestAborted);
-                    }
-                    finally { if (content is not null) await content.DisposeAsync(); }
-                    return Results.Empty;
-                }
+                return await HandleAdmittedRequest(context, actor, () => DocumentDelivery.SendAsync(context, service, actor,
+                    new DocumentIdentity.Resource(resourceId), number, generation));
             });
         routes.MapMethods("/_vti_bin/cellstorage.svc/{**suffix}", ["OPTIONS"], (HttpContext context) =>
             HttpDocumentPath.TryRequestPath(context, out _) ? Discovery(context, serviceEndpoint: true) : Results.BadRequest())
@@ -266,52 +227,8 @@ private static async Task<IResult> HandleSharedRequest(HttpContext context, Cell
     if (context.Request.Method.Equals("PROPFIND", StringComparison.OrdinalIgnoreCase))
         return await HandleAdmittedRequest(context, actor,
             () => OfficeDocumentDiscovery.PropFindAsync(context, service, path, actor));
-    return HttpMethods.IsHead(context.Request.Method)
-        ? await HandleSharedDownload(context, service, path, actor)
-        : await HandleAdmittedRequest(context, actor, () => HandleSharedDownload(context, service, path, actor));
-}
-
-private static async Task<IResult> HandleSharedDownload(HttpContext context, CellBridgeDocumentService service,
-    string path, CellBridgeActor actor)
-{
-    context.Response.Headers.CacheControl = "private, no-store";
-    DocumentHead state;
-    DocumentPackage package;
-    Stream? content = null;
-    try
-    {
-        if (HttpMethods.IsHead(context.Request.Method))
-        {
-            var metadata = await service.FindDocumentMetadataByPathKeyAsync(StorageIds.PathKey(path), actor, context.RequestAborted);
-            if (metadata is null) return Results.NotFound();
-            state = metadata;
-            package = metadata.Package;
-        }
-        else
-        {
-            var download = await service.OpenDocumentAsync(new DocumentIdentity.Path(StorageIds.PathKey(path)), null, actor, context.RequestAborted);
-            state = download.Current;
-            package = download.Package;
-            content = download.Content;
-        }
-    }
-    catch (UnauthorizedAccessException)
-    {
-        return context.RequestServices.GetRequiredService<CellBridgeOptions>().ConcealUnauthorizedDownloads
-            ? Results.NotFound() : Results.StatusCode(StatusCodes.Status403Forbidden);
-    }
-    catch (KeyNotFoundException) { return Results.NotFound(); }
-    try
-    {
-        context.Response.ContentLength = package.Length;
-        context.Response.Headers.ETag = state.Etag;
-        context.Response.Headers.LastModified = state.ModifiedUtc.ToString("R");
-        DocumentDelivery.Apply(context, state.Path);
-        if (content is not null) await content.CopyToAsync(context.Response.Body, context.RequestAborted);
-    }
-    finally { if (content is not null) await content.DisposeAsync(); }
-    return Results.Empty;
-
+    return await HandleAdmittedRequest(context, actor, () => DocumentDelivery.SendAsync(context, service, actor,
+        new DocumentIdentity.Path(StorageIds.PathKey(path))));
 }
 
 private static string PublicOrigin(HttpContext context) => CellBridgePublicOrigin.Resolve(context)
@@ -480,7 +397,7 @@ static async Task<IResult> HandleAdmittedCellStoragePost(HttpContext ctx, CellBr
     CellStorageRequest request;
     try
     {
-        request = CellStorageRequestParser.Parse(soapXml);
+        request = CellStorageRequestParser.ParseForExecution(soapXml);
     }
     catch (Exception ex)
     {

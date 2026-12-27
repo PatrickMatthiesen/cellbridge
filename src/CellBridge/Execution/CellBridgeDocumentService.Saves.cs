@@ -10,7 +10,7 @@ namespace CellBridge.AspNetCore;
 public sealed partial class CellBridgeDocumentService
 {
     private async ValueTask<CellExecution> SaveAsync(DocumentHead initial, DocumentPartitionKind kind,
-        FsshttpbCellSubRequest operation, DataElementPackage? package, IReadOnlyDictionary<string, string> attributes,
+        FsshttpbCellSubRequest operation, DataElementPackage? package, bool ownsPackage, IReadOnlyDictionary<string, string> attributes,
         CellBridgeActor actor, Func<DataElementPackage?, bool> canAppend, DocumentPackage? expectedPackage,
         CancellationToken cancellationToken)
     {
@@ -22,7 +22,7 @@ public sealed partial class CellBridgeDocumentService
             (put.Flags & ~0x79) != 0 || (put.AdditionalFlagsBits & 0x38) != 0 ||
             kind == DocumentPartitionKind.Metadata && CellSubRequestDataValidation.TryGetBoolean(attributes, "Coalesce", out var coalesce) && coalesce)
             return Wrap(Failure(operation.RequestId, CellErrorCode.RequestNotSupported, "Only file and application metadata uploads are supported."), initial);
-        // The caller retains its request buffers. Own them before computing the retry identity.
+        // Public execution retains caller-owned buffers. Snapshot them before computing the retry identity.
         IndexedPartitionSavePreparer.OwnedRequest owned;
         var requestId = operation.RequestId;
         SaveOperationIdentity identity;
@@ -31,11 +31,11 @@ public sealed partial class CellBridgeDocumentService
         SaveGraphReadRequest graphRequest;
         try
         {
-            owned = new(new(id, initial.LifecycleGeneration, (int)kind), requestId, put, package);
+            owned = new(new(id, initial.LifecycleGeneration, (int)kind), requestId, put, package, ownsPackage);
             (identity, digest) = owned.Identity;
             (keys, graphRequest) = owned.ReadGraphRequest();
         }
-        catch (Exception error) when (error is InvalidDataException or ArgumentException or OverflowException)
+        catch (Exception error) when (error is InvalidDataException or EndOfStreamException or ArgumentException or OverflowException)
         { return Wrap(Failure(requestId, CellErrorCode.InvalidObject, error.Message), initial); }
 
         CoordinationState? originalCoordination = null;

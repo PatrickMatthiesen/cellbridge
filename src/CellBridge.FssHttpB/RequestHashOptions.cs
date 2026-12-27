@@ -20,7 +20,7 @@ public sealed record RequestHashOptions(ulong Schema = 1, bool HashesInsteadOfDa
         if (header.Type != StreamObjectTypeHeaderStart.RequestHashOptions || header.HeaderSize != 4 || header.Compound != 0)
             throw new InvalidDataException("Invalid Request Hashing Options declaration.");
         var body = new BinaryReaderEx(reader.ReadMemory(header.Length));
-        var schema = Compact64bitInt.Deserialize(body).Value;
+        var schema = Compact64bitInt.ReadValue(body);
         var flags = body.ReadByte();
         if (schema != 1 || body.Remaining != 0)
             throw new InvalidDataException("Request hashing requires schema 1 and exactly one flag byte.");

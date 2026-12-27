@@ -1,10 +1,11 @@
+import asyncio
 import json
 import os
 import tempfile
 from types import SimpleNamespace
 
 import pytest
-from mitmproxy import connection, http
+from mitmproxy import connection, ctx, http
 from mitmproxy.flow import Error
 
 _default_output = tempfile.mkdtemp(prefix="office-capture-test-")
@@ -291,6 +292,10 @@ def test_connection_error_records_incomplete_flow(tmp_path):
     addon.requestheaders(flow)
     flow.error = Error("upstream unavailable")
     addon.error(flow)
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["status"] == "running"
+    assert manifest["flow_count"] == 1
+    assert manifest["pending_count"] == 0
     addon.done()
     entry = json.loads(next((tmp_path / "flows").glob("*.json")).read_text())
     assert entry["error"]["message"] == "upstream unavailable"
@@ -308,14 +313,16 @@ def test_tls_failure_records_only_safe_destination_metadata(tmp_path):
         error=None,
     )
     addon.tls_failed_client(data)
-    addon.done()
     manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["status"] == "running"
+    assert not manifest["recording_healthy"]
     assert manifest["transport_error_details"] == [
         {"error": "tls_failed_client", "host": "rtc.officeapps.test", "port": 443,
          "cause": "client_unknown_ca"}
     ]
     assert "secret" not in json.dumps(manifest)
     assert "private.example" not in json.dumps(manifest)
+    addon.done()
 
 
 @pytest.mark.parametrize("message", [
@@ -395,6 +402,38 @@ def test_pending_flow_is_flushed_on_shutdown(tmp_path):
     assert manifest["status"] == "incomplete"
 
 
+def test_running_poll_retries_failed_manifest_write(tmp_path, monkeypatch):
+    addon = CaptureAddon(env(tmp_path))
+    addon.requestheaders(make_flow())
+    manifest_path = tmp_path / "manifest.json"
+    atomic_json = capture_addon._atomic_json
+    fail_manifest = True
+    polls = []
+
+    def fail_first_write(path, value):
+        nonlocal fail_manifest
+        if path == manifest_path and fail_manifest:
+            fail_manifest = False
+            raise PermissionError("temporary write failure")
+        atomic_json(path, value)
+
+    async def advance_poll(_):
+        polls.append(json.loads(manifest_path.read_text()))
+        if len(polls) == 2:
+            (tmp_path / "stop.request").touch()
+
+    monkeypatch.setattr(capture_addon, "_atomic_json", fail_first_write)
+    monkeypatch.setattr(asyncio, "sleep", advance_poll)
+    monkeypatch.setattr(ctx, "master", SimpleNamespace(shutdown=lambda: None), raising=False)
+    asyncio.run(addon._watch_stop())
+    assert polls[0]["pending_count"] == 0
+    assert polls[1]["pending_count"] == 1
+    assert polls[1]["errors"] == ["PermissionError"]
+    assert polls[1]["recording_error_details"][0]["operation"] == "manifest_write"
+    addon.done()
+    assert json.loads(manifest_path.read_text())["status"] == "incomplete"
+
+
 def test_late_websocket_end_and_flow_error_cannot_resurrect_running_manifest(tmp_path):
     addon = CaptureAddon(env(tmp_path))
     flow = make_flow()
@@ -426,6 +465,23 @@ def test_late_websocket_end_and_flow_error_cannot_resurrect_running_manifest(tmp
     assert "websocket_abnormal_end" in after["errors"]
 
 
+def test_late_flow_error_downgrades_complete_manifest_immediately(tmp_path):
+    addon = CaptureAddon(env(tmp_path))
+    flow = make_flow()
+    addon.requestheaders(flow)
+    addon.request(flow)
+    flow.response = http.Response.make(200)
+    addon.responseheaders(flow)
+    addon.response(flow)
+    addon.done()
+    manifest_path = tmp_path / "manifest.json"
+    assert json.loads(manifest_path.read_text())["status"] == "complete"
+
+    flow.error = Error("late connection failure")
+    addon.error(flow)
+    assert json.loads(manifest_path.read_text())["status"] == "incomplete"
+
+
 def test_flow_cap_disables_capture_without_killing_allowed_traffic(tmp_path):
     addon = CaptureAddon(env(tmp_path, CAPTURE_MAX_FLOWS="1"))
     addon.requestheaders(make_flow())
@@ -439,10 +495,16 @@ def test_flow_cap_disables_capture_without_killing_allowed_traffic(tmp_path):
     assert addon.recording_healthy is False
 
 
-def test_existing_run_directory_is_not_overwritten(tmp_path):
-    CaptureAddon(env(tmp_path))
+@pytest.mark.parametrize("finalized", [False, True])
+def test_existing_run_directory_is_not_overwritten(tmp_path, finalized):
+    addon = CaptureAddon(env(tmp_path))
+    if finalized:
+        addon.done()
+    manifest_path = tmp_path / "manifest.json"
+    original = manifest_path.read_bytes()
     with pytest.raises(ValueError, match="new run directory"):
         CaptureAddon(env(tmp_path))
+    assert manifest_path.read_bytes() == original
 
 
 def test_write_failure_is_recorded_and_does_not_change_forwarded_bytes(tmp_path, monkeypatch):
@@ -459,6 +521,10 @@ def test_write_failure_is_recorded_and_does_not_change_forwarded_bytes(tmp_path,
     sink.file = BrokenWriter()
     chunk = b"unchanged"
     assert flow.request.stream(chunk) == chunk
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["status"] == "running"
+    assert not manifest["recording_healthy"]
+    assert manifest["recording_error_details"][0]["operation"] == "body"
     addon.request(flow)
     addon.done()
     assert addon.recording_healthy is False

@@ -26,6 +26,14 @@ public sealed partial class SqlServerDocumentDbContext(DbContextOptions<SqlServe
     {
         RepositoryModel.Configure(modelBuilder, false);
         modelBuilder.HasDefaultSchema(Schema);
+        modelBuilder.Entity<RepositoryHeadRow>(entity =>
+        {
+            entity.Property<string>("PathPrefix").IsRequired().HasColumnType("nvarchar(384)")
+                .UseCollation("Latin1_General_100_BIN2")
+                .HasComputedColumnSql("ISNULL(CONVERT(nvarchar(384), [PathKey]), N'') COLLATE Latin1_General_100_BIN2");
+            entity.HasIndex("PathPrefix", nameof(RepositoryHeadRow.ResourceId))
+                .HasDatabaseName("IX_repository_heads_catalog").HasFilter("[IsDeleted] = 0");
+        });
         modelBuilder.Entity<ObjectRow>(entity =>
         {
             entity.ToTable("objects", table => table.HasCheckConstraint("objects_length", "[Length] >= 0"));
@@ -105,7 +113,7 @@ public sealed partial class SqlServerDocumentDbContext(DbContextOptions<SqlServe
             entity.ToTable("schema_version", table => table.HasCheckConstraint("schema_singleton", "[Id] = 1"));
             entity.HasKey(row => row.Id);
             entity.Property(row => row.Id).ValueGeneratedNever();
-            entity.HasData(new DocumentSchema { Id = 1, Version = 5 });
+            entity.HasData(new DocumentSchema { Id = 1, Version = 6 });
         });
     }
 }

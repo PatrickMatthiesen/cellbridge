@@ -10,17 +10,20 @@ The CLI uses `IWordReviewSession` for listing, accepting and rejecting Word
 changes. Native connects to `/api/word/{id}/revisions`. Office uses the
 document URL. The two providers have separate version tokens. The browser
 and MCP call the same Word package code, with their own authorization and
-session handling. Existing Excel and PowerPoint CLI commands use Office.
+session handling. The CLI supports both backends for
+[`excel execute` and `powerpoint execute`](demo-library.md#execute-typed-excel-and-powerpoint-commands).
+Interactive Excel and PowerPoint sessions use Office.
 
 The preview changes the save path for `/api/word/{id}`, its revisions
 route, `/api/workbooks/{id}` and `/api/slides/{id}`. These endpoints use
 the in-process coauthor adapter. The server rejects stale writes. The browser
 can reconcile independent edits after a confirmed conflict. Visible browser
-editors poll the stored version about every five seconds and refresh when the
-editor is idle. The browser reports a pending update while a local draft or
-save is in progress. This polling reports saved versions only. Desktop Office
-cursor updates and automatic refresh remain separate work. The storage schema
-stays unchanged.
+editors receive saved-version changes over a WebSocket and refresh when idle.
+While connected, each tab renews its lease over HTTP every ten seconds without
+fetching the document. Without a WebSocket, the editor checks for changes over
+HTTP about every five seconds and backs off after failures. It reports a
+pending update while a local draft or save is in progress. Desktop Office
+cursor updates and automatic refresh remain separate work.
 
 Browser presence lists other authorized browser users by their display names.
 The browser can also share the current cursor or selection and jump to a peer
@@ -140,7 +143,9 @@ with the fresh version and antiforgery token. Keep review decisions bound to
 their original revision. Stop on overlapping edits or a second conflict.
 
 A confirmed conflict has no effect. A retained pending proposal can retry only
-the original bytes and identity in the same session. Loss of an acknowledgement
+the original bytes and identity in the same session. If the response was lost
+and a retry fails with HTTP 401 or 403, restore access for the original user
+and retry the pending proposal. Loss of an acknowledgement
 without such a proposal is OutcomeUnknown. Stop automatic saves, keep drafts,
 reopen and reconcile. A request ID alone never proves a commit. Do not retry
 unsafe HTTP requests. Cross-request replay remains unavailable until persistent

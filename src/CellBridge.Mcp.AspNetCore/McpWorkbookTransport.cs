@@ -90,7 +90,9 @@ internal sealed record McpWorkbookInvocation(
 {
     public bool IsExpired => ExpiresAt is { } expiry && expiry <= Clock.GetUtcNow();
 
-    public McpWorkbookInvocation Bind(McpWorkbookEntry entry)
+    public bool? CanWrite { get; private init; }
+
+    public McpWorkbookInvocation Bind(McpWorkbookEntry entry, bool? canWrite)
     {
         var access = DocumentAccess.Read | DocumentAccess.Write;
         if (Actor.AccessLimit is { } limit)
@@ -107,7 +109,7 @@ internal sealed record McpWorkbookInvocation(
                 LifecycleGeneration = entry.LifecycleGeneration,
             },
         };
-        return this with { Actor = actor };
+        return this with { Actor = actor, CanWrite = canWrite };
     }
 
     public void ThrowIfExpired()

@@ -25,11 +25,10 @@ internal static partial class BrowserDocumentEndpoints
                     var content = read(opened.Content, null);
                     var view = View(context, antiforgery, opened.Current.Path, opened.Package, actor,
                         canWrite: false, mergeScope: null, mount: null);
-                    return Task.FromResult(respond(view, content, null, default));
+                    return Task.FromResult(respond(view, content, ReadImageDigestHeader(context.Request), default));
                 })));
         versions.MapGet("/{revision}/download", (Guid id, string revision, HttpContext context, CellBridgeDocumentService documents) =>
-            RunAsync(context, id, format, actor => ReadVersionAsync(context, id, revision, actor, documents, format,
-                opened => Task.FromResult(DownloadPackage(context, format, mediaType, opened)))));
+            RunAsync(context, id, format, actor => DownloadPackageAsync(context, id, revision, actor, documents, format, mediaType)));
         versions.MapPost("/{revision}/restore", (Guid id, string revision, HttpContext context, CellBridgeDocumentService documents,
             IAntiforgery antiforgery) => RunAsync(context, id, format, actor =>
                 RestoreVersionAsync(context, id, revision, actor, documents, antiforgery, format, read)));

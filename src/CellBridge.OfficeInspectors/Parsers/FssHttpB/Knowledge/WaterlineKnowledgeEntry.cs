@@ -35,9 +35,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the WaterlineKnowledgeEntry structure.
         /// </summary>
         /// <param name="s">A stream containing WaterlineKnowledgeEntry structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.waterlineKnowledgeEntry = new bit16StreamObjectHeaderStart();
             this.waterlineKnowledgeEntry.Parse(s);
             this.CellStorageExtendedGUID = new ExtendedGUID();

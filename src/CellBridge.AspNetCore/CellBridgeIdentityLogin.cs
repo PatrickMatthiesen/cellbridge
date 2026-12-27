@@ -208,8 +208,9 @@ internal sealed class IdentityLoginHandler<TUser>(SignInManager<TUser> signIn, U
     {
         app.MapGet(options.TwoFactorPath.Value!, async (HttpContext context, IAntiforgery csrf, ICellBridgeIdentityLoginHandler backend) =>
             await ((IdentityLoginHandler<TUser>)backend).TwoFactorPage(context, csrf)).AllowAnonymous();
-        app.MapPost(options.TwoFactorPath.Value!, async (HttpContext context, IAntiforgery csrf, ICellBridgeIdentityLoginHandler backend) =>
+        var post = app.MapPost(options.TwoFactorPath.Value!, async (HttpContext context, IAntiforgery csrf, ICellBridgeIdentityLoginHandler backend) =>
             await ((IdentityLoginHandler<TUser>)backend).TwoFactorPost(context, csrf)).AllowAnonymous();
+        CellBridgeLogin.ConfigurePost(post, options);
     }
 
     private async Task<IResult> TwoFactorPage(HttpContext context, IAntiforgery csrf)
@@ -232,9 +233,10 @@ internal sealed class IdentityLoginHandler<TUser>(SignInManager<TUser> signIn, U
 
     private async Task<IResult> TwoFactorPost(HttpContext context, IAntiforgery csrf)
     {
+        const string stage = "TwoFactor";
         context.Response.Headers.CacheControl = "no-store";
         if (Options.IsRequestAllowed?.Invoke(context) == false) return Results.NotFound();
-        var form = await CellBridgeLogin.ReadForm(context, csrf);
+        var form = await CellBridgeLogin.ReadForm(context, csrf, stage);
         if (form is null) return Results.BadRequest();
         var pending = await ReadPending(context);
         if (pending is null || form[CellBridgeLogin.StateField] != pending.Value.Token)
@@ -250,7 +252,8 @@ internal sealed class IdentityLoginHandler<TUser>(SignInManager<TUser> signIn, U
         }
         var method = form[CellBridgeLogin.MethodField].ToString();
         var code = form[CellBridgeLogin.CodeField].ToString();
-        if (method is not ("authenticator" or "recovery") || code.Length > 256) return Results.BadRequest();
+        if (method is not ("authenticator" or "recovery")) return CellBridgeLogin.RejectPost(context, stage, "InvalidTwoFactorMethod");
+        if (code.Length > 256) return CellBridgeLogin.RejectPost(context, stage, "TwoFactorCodeTooLong");
         if (code.Length == 0) return Retry(context, method);
         // Recovery-code sign-in does not perform Identity's usual account/lockout precheck.
         if (!await signIn.CanSignInAsync(user) || users.SupportsUserLockout && await users.IsLockedOutAsync(user))

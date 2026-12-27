@@ -32,9 +32,9 @@ internal sealed partial class EfListEngine
             select new ListDefinitionProjection
             {
                 SecurityAuditCount = workspace.SecurityAuditCount,
-                IsMember = hostAuthorized || db.Memberships.Any(row =>
+                IsMember = ContextAccessPrechecked || hostAuthorized || db.Memberships.Any(row =>
                     row.WorkspaceId == workspaceId && row.Subject == subject),
-                Access = hostAuthorized
+                Access = ContextAccessPrechecked || hostAuthorized
                     ? requiredAccess
                     : db.ListGrants.Where(row => row.WorkspaceId == workspaceId &&
                             row.ListId == listId && row.Subject == subject)
@@ -61,9 +61,9 @@ internal sealed partial class EfListEngine
             select new CreateContextProjection
             {
                 SecurityAuditCount = workspace.SecurityAuditCount,
-                IsMember = hostAuthorized || db.Memberships.Any(row =>
+                IsMember = ContextAccessPrechecked || hostAuthorized || db.Memberships.Any(row =>
                     row.WorkspaceId == workspaceId && row.Subject == subject),
-                Access = hostAuthorized
+                Access = ContextAccessPrechecked || hostAuthorized
                     ? requiredAccess
                     : db.ListGrants.Where(row => row.WorkspaceId == workspaceId &&
                             row.ListId == listId && row.Subject == subject)
@@ -90,9 +90,9 @@ internal sealed partial class EfListEngine
             select new MutationContextProjection
             {
                 SecurityAuditCount = workspace.SecurityAuditCount,
-                IsMember = hostAuthorized || db.Memberships.Any(row =>
+                IsMember = ContextAccessPrechecked || hostAuthorized || db.Memberships.Any(row =>
                     row.WorkspaceId == workspaceId && row.Subject == subject),
-                Access = hostAuthorized
+                Access = ContextAccessPrechecked || hostAuthorized
                     ? requiredAccess
                     : db.ListGrants.Where(row => row.WorkspaceId == workspaceId &&
                             row.ListId == listId && row.Subject == subject)
@@ -105,6 +105,7 @@ internal sealed partial class EfListEngine
     {
         public WorkspaceRow Workspace { get; init; } = null!;
         public ListCounterRow Counter { get; init; } = null!;
+        public DateTimeOffset? FirstExpiry { get; init; }
         public DateTimeOffset Now { get; init; }
     }
 
@@ -117,6 +118,8 @@ internal sealed partial class EfListEngine
             {
                 Workspace = workspace,
                 Counter = counter,
+                FirstExpiry = db.CreateReceipts.Where(row => row.WorkspaceId == workspaceId)
+                    .OrderBy(row => row.ExpiresUtc).Select(row => (DateTimeOffset?)row.ExpiresUtc).FirstOrDefault(),
                 Now = ListDbContext.ClockTimestamp()
             }).Single());
 

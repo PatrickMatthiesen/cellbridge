@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Text;
 using System.Text.Json;
 using CellBridge.Client;
 using CellBridge.Client.Excel;
@@ -11,6 +12,123 @@ namespace CellBridge.Mcp.AspNetCore.Tests;
 
 public sealed class McpWorkbookTests
 {
+    [Fact]
+    public async Task OversizedRangeAndSyncAllowRecoveryAtTheReportedRevision()
+    {
+        await using var host = await McpTestHost.StartAsync();
+        var workbook = await host.CreateWorkbookAsync();
+        using var http = host.CreateHttp("owner");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+        var opened = await OpenAsync(mcp, new { resourceId = workbook.ResourceId });
+        var workbookHandle = Handle(opened);
+        const uint sheetId = 1;
+        var rawValue = new string('x', 32767);
+        var edits = Enumerable.Range(1, 8).Select(row =>
+            new { address = $"A{row}", value = new { type = "String", rawValue } }).ToArray();
+        var write = await SuccessAsync(mcp, "set_cells", new { workbookHandle, sheetId, edits, baseRevision = Revision(opened) });
+        AssertWriteStatus(write, "Success");
+        var error = await ErrorAsync(mcp, "read_range", new { workbookHandle, sheetId, a1Range = "A1:A8" });
+        Assert.Contains("response is too large", error);
+
+        var sync = await SuccessAsync(mcp, "sync_workbook", new { workbookHandle });
+        Assert.True(sync.GetProperty("truncated").GetBoolean());
+        Assert.InRange(Encoding.UTF8.GetByteCount(sync.GetRawText()), 1, 256 * 1024);
+        Assert.Equal(Revision(write), Revision(sync));
+        Assert.Equal(7, sync.GetProperty("changes").GetArrayLength());
+        var omitted = Assert.Single(sync.GetProperty("omittedChanges").EnumerateArray());
+        Assert.Equal(sheetId, omitted.GetProperty("sheetId").GetUInt32());
+        Assert.Equal("A8", omitted.GetProperty("address").GetString());
+        var read = await ReadAsync(mcp, workbookHandle, sheetId, "A8");
+        Assert.Equal(Revision(sync), Revision(read));
+        Assert.Equal(rawValue, CellValue(read, "A8"));
+
+        var next = await SetNumberAsync(mcp, workbookHandle, sheetId, "A8", "17", Revision(sync));
+        AssertWriteStatus(next, "Success");
+        var followUp = await SuccessAsync(mcp, "sync_workbook", new { workbookHandle });
+        Assert.False(followUp.GetProperty("truncated").GetBoolean());
+        var change = Assert.Single(followUp.GetProperty("changes").EnumerateArray());
+        Assert.Equal(rawValue, change.GetProperty("before").GetProperty("rawValue").GetString());
+        Assert.Equal("17", change.GetProperty("after").GetProperty("rawValue").GetString());
+    }
+
+    [Fact]
+    public async Task SingleOversizedChangeAndConflictsPreserveRevisionAndOutcome()
+    {
+        await using var host = await McpTestHost.StartAsync();
+        var workbook = await host.CreateWorkbookAsync();
+        using var http = host.CreateHttp("owner");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+        var opened = await OpenAsync(mcp, new { resourceId = workbook.ResourceId });
+        var workbookHandle = Handle(opened);
+        const uint sheetId = 1;
+        // Each line separator needs six bytes in escaped JSON. Either value fits alone.
+        var first = await SetStringAsync(new string('\u2028', 32767), Revision(opened));
+        AssertWriteStatus(first, "Success");
+        var baseline = await SuccessAsync(mcp, "sync_workbook", new { workbookHandle });
+        Assert.False(baseline.GetProperty("truncated").GetBoolean());
+        var current = new string('\u2029', 32767);
+        var second = await SetStringAsync(current, Revision(first));
+        AssertWriteStatus(second, "Success");
+        var sync = await SuccessAsync(mcp, "sync_workbook", new { workbookHandle });
+        Assert.True(sync.GetProperty("truncated").GetBoolean());
+        Assert.Empty(sync.GetProperty("changes").EnumerateArray());
+        Assert.Equal("A1", Assert.Single(sync.GetProperty("omittedChanges").EnumerateArray()).GetProperty("address").GetString());
+        Assert.Equal(Revision(second), Revision(sync));
+
+        var stale = Revision(first);
+        var set = await SetStringAsync("proposal", stale);
+        var clear = await SuccessAsync(mcp, "clear_range", new { workbookHandle, sheetId, a1Range = "A1", baseRevision = stale });
+        foreach (var conflict in new[] { set, clear })
+        {
+            AssertWriteStatus(conflict, "CellConflict");
+            Assert.Equal(Revision(second), Revision(conflict));
+            Assert.True(conflict.GetProperty("truncated").GetBoolean());
+            Assert.Empty(conflict.GetProperty("conflicts").EnumerateArray());
+            Assert.Contains("read_range", conflict.GetProperty("detail").GetString());
+            Assert.InRange(Encoding.UTF8.GetByteCount(conflict.GetRawText()), 1, 256 * 1024);
+        }
+        var read = await ReadAsync(mcp, workbookHandle, sheetId, "A1");
+        Assert.Equal(current, CellValue(read, "A1"));
+        Assert.Equal(Revision(second), Revision(read));
+
+        Task<JsonElement> SetStringAsync(string rawValue, string baseRevision) =>
+            SuccessAsync(mcp, "set_cells", new
+            {
+                workbookHandle, sheetId, baseRevision,
+                edits = new[] { new { address = "A1", value = new { type = "String", rawValue } } },
+            });
+    }
+
+    [Fact]
+    public async Task TypedCommandsRejectOversizedJsonBeforeExecutingAndKeepTheHandle()
+    {
+        await using var host = await McpTestHost.StartAsync();
+        var workbook = await host.CreateWorkbookAsync();
+        using var http = host.CreateHttp("owner");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+        var workbookHandle = Handle(await OpenAsync(mcp, new { resourceId = workbook.ResourceId }));
+        const string tool = "execute_excel_command";
+        var listed = await SuccessAsync(mcp, tool, new { workbookHandle, command = new { operation = "listSheets" } });
+        var version = Version(listed);
+        var oversized = new string('x', 256 * 1024);
+        Assert.Contains("command is too large", await ErrorAsync(mcp, tool, new
+        {
+            workbookHandle, command = new { operation = "readRange", sheetId = 1, range = oversized },
+        }));
+        Assert.Contains("command is too large", await ErrorAsync(mcp, tool, new
+        {
+            workbookHandle, operationId = "add", command = new { operation = "addSheet", version, sheetName = oversized },
+        }));
+        var result = await SuccessAsync(mcp, tool, new
+        {
+            workbookHandle, operationId = "add", command = new { operation = "addSheet", version, sheetName = "Valid" },
+        });
+        AssertWriteStatus(result, "success");
+    }
+
     [Fact]
     public async Task TypedExcelCommandsOpenAndEditARelocatedWorkbook()
     {
@@ -82,9 +200,10 @@ public sealed class McpWorkbookTests
     }
 
     [Fact]
-    public async Task OpenWorkbookRejectsAWordPackageWithAnExcelPath()
+    public async Task OpenWorkbookRejectsAWordPackageWithAnExcelPathAndReclaimsBudget()
     {
-        await using var host = await McpTestHost.StartAsync();
+        await using var host = await McpTestHost.StartAsync(configure: options =>
+            options.MaxTotalSessionBytes = 13 * options.MaxWorkbookBytes);
         var document = await host.CreateOfficeDocumentAsync(McpTestHost.WorkbookPath, OfficeDocumentTemplates.CreateWordDocument());
         using var http = host.CreateHttp("owner");
         var mcp = new McpHttpSession(http);
@@ -92,6 +211,8 @@ public sealed class McpWorkbookTests
 
         await ErrorAsync(mcp, "open_workbook", new { resourceId = document.ResourceId });
         await AssertReleasedAsync(host, document.ResourceId);
+        var valid = await host.CreateWorkbookAsync("/shared/valid.xlsx");
+        await OpenAsync(mcp, new { resourceId = valid.ResourceId });
     }
 
     [Fact]

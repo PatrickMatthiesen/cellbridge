@@ -31,9 +31,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the FourBytesOfData structure.
         /// </summary>
         /// <param name="s">A stream containing FourBytesOfData structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Data = new byte[4];
             this.Data = ReadBytes(4);
         }

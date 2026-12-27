@@ -33,15 +33,16 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ExtendedGUIDArray structure.
         /// </summary>
         /// <param name="s">A stream containing ExtendedGUIDArray structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Count = new CompactUnsigned64bitInteger();
             this.Count = this.Count.TryParse(s);
             List<ExtendedGUID> tempContent = new List<ExtendedGUID>();
             if (this.Count.GetUint(Count) > 0)
             {
                 ulong tempCount = this.Count.GetUint(Count);
+                if (tempCount > (ulong)(s.Length - s.Position))
+                    throw new InvalidDataException("ExtendedGUID count exceeds the remaining payload.");
                 ExtendedGUID tempGuid = new ExtendedGUID();
                 do
                 {

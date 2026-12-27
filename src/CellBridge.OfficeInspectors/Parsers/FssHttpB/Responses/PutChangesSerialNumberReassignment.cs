@@ -28,9 +28,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         public ExtendedGUID DataElementId;
         public SerialNumber SerialNumber;
 
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Header = new bit32StreamObjectHeaderStart();
             this.Header.Parse(s);
             if (this.Header.B != 0 ||

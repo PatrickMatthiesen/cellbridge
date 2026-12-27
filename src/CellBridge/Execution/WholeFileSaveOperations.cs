@@ -34,18 +34,8 @@ public sealed partial class CellBridgeDocumentService
             throw new DocumentOperationLockException(lockError);
 
         await using var staged = OpenSaveStagingStream();
-        var buffer = new byte[65536];
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        long length = 0;
-        int read;
-        while ((read = await content.ReadAsync(buffer, cancellationToken)) != 0)
-        {
-            length = checked(length + read);
-            StorageLimits.Check("document bytes", length, Math.Min(provider.Limits.MaxDocumentBytes, Array.MaxLength));
-            hash.AppendData(buffer, 0, read);
-            await staged.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-        }
-        var sha256 = Convert.ToHexStringLower(hash.GetHashAndReset());
+        var (length, sha256) = await DocumentStagingContent.CopyAndHashAsync(content, staged,
+            "document bytes", Math.Min(provider.Limits.MaxDocumentBytes, Array.MaxLength), cancellationToken);
         var lockDigest = hostLockToken is null ? "none" : Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(hostLockToken)));
         var digest = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
             string.Create(CultureInfo.InvariantCulture, $"{length}:{sha256}:{lockDigest}"))));
@@ -94,10 +84,11 @@ public sealed partial class CellBridgeDocumentService
             IndexedPreparedSave prepared;
             try
             {
-                prepared = await IndexedPartitionSavePreparer.PrepareAsync(preparation, operation, package,
-                    admission, ImmutableDictionary<string, string>.Empty, provider.Documents,
+                prepared = await IndexedPartitionSavePreparer.PrepareWholeFileAsync(preparation, operation, package,
+                    admission, provider.Documents,
                     stagingContent, provider.Limits,
-                    cancellationToken, new DocumentWriteContext(identity, digest, hostLockToken));
+                    cancellationToken, new DocumentWriteContext(identity, digest, hostLockToken),
+                    new(before.Head.Path, length, sha256));
             }
             catch (StagingAdmissionChangedException)
             {

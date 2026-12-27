@@ -41,9 +41,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the QueryChangesResponse structure.
         /// </summary>
         /// <param name="s">A stream containing QueryChangesResponse structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.queryChangesResponse = new bit32StreamObjectHeaderStart();
             this.queryChangesResponse.Parse(s);
             this.StorageIndexExtendedGUID = new ExtendedGUID();

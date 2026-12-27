@@ -1,11 +1,10 @@
-using System.Buffers;
 using System.Net;
 using System.Text;
-using System.Text.Json;
 using CellBridge.Client;
 using CellBridge.Storage.Abstractions;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
+using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
 namespace CellBridge.Mcp.AspNetCore;
@@ -15,7 +14,6 @@ internal sealed partial class McpOfficeTools(McpWorkbookRegistry registry, McpRe
     ILogger<McpOfficeTools> logger)
 {
     private const int MaxTextBytes = 64 * 1024;
-    private const int MaxResponseBytes = 256 * 1024;
 
     private Task<McpOpenDocument> OpenAsync(McpDocumentFormat format, Guid? resourceId, string? path,
         CancellationToken cancellationToken) => RunAsync(format, () =>
@@ -29,16 +27,16 @@ internal sealed partial class McpOfficeTools(McpWorkbookRegistry registry, McpRe
         CancellationToken cancellationToken) => RunAsync(format, () => registry.UseAsync(identity, handle, format,
             DocumentAccess.Read, (_, _) => Task.FromResult(new McpCloseWorkbookResult(true)), cancellationToken, closing: true));
 
-    private Task<T> ReadAsync<T>(McpDocumentFormat format, string handle, Func<McpWorkbookEntry, T> read,
+    private Task<CallToolResult> ReadAsync<T>(McpDocumentFormat format, string handle, Func<McpWorkbookEntry, T> read,
         CancellationToken cancellationToken) => ReadAsync(format, handle, (entry, _) => Task.FromResult(read(entry)),
             cancellationToken);
 
-    private Task<T> ReadAsync<T>(McpDocumentFormat format, string handle,
+    private Task<CallToolResult> ReadAsync<T>(McpDocumentFormat format, string handle,
         Func<McpWorkbookEntry, CancellationToken, Task<T>> read, CancellationToken cancellationToken) =>
         RunAsync(format, () => registry.UseAsync(identity, handle, format, DocumentAccess.Read,
-            async (entry, token) => CheckResponse(await read(entry, token)), cancellationToken));
+            async (entry, token) => McpJson.Response(await read(entry, token)), cancellationToken));
 
-    private Task<McpOfficeRevision> SyncAsync(McpDocumentFormat format, string handle,
+    private Task<CallToolResult> SyncAsync(McpDocumentFormat format, string handle,
         CancellationToken cancellationToken) => ReadAsync(format, handle, async (entry, token) =>
     {
         if (entry.HasPendingCommit)
@@ -49,17 +47,17 @@ internal sealed partial class McpOfficeTools(McpWorkbookRegistry registry, McpRe
         return new McpOfficeRevision(entry.TokenFor(revision));
     }, cancellationToken);
 
-    private Task<McpOfficeWriteResult> WriteAsync<TEdit>(McpDocumentFormat format, string handle, string baseRevision,
+    private Task<CallToolResult> WriteAsync<TEdit>(McpDocumentFormat format, string handle, string baseRevision,
         string tool, TEdit edit, Func<McpWorkbookEntry, string, CancellationToken, Task<OfficeWriteResult>> write,
         CancellationToken cancellationToken, string? operationId) =>
         RunAsync(format, () => registry.UseAsync(identity, handle, format, DocumentAccess.Write, async (entry, token) =>
         {
             if (string.IsNullOrWhiteSpace(baseRevision) || baseRevision.Length > 128)
                 throw new McpException("Supply the baseRevision returned by an Office tool for this handle.");
-            var mutation = McpWorkbookTools.Fingerprint(new { tool, baseRevision, edit });
+            var mutation = McpJson.Fingerprint(new { tool, baseRevision, edit });
             var result = await entry.WriteOfficeAsync(baseRevision, mutation, operationId,
                 (revision, writeToken) => write(entry, revision, writeToken), token);
-            return CheckResponse(result);
+            return McpJson.Response(result);
         }, cancellationToken));
 
     private Task<T> RunAsync<T>(McpDocumentFormat format, Func<Task<T>> run) => RunAsync(format, run, logger);
@@ -117,39 +115,6 @@ internal sealed partial class McpOfficeTools(McpWorkbookRegistry registry, McpRe
 
     private static int? NextIndex(int startIndex, int limit, int count) =>
         count > limit ? startIndex + limit : null;
-
-    private static T CheckResponse<T>(T result) => CheckResponse(result, JsonSerializerOptions.Web);
-
-    internal static T CheckResponse<T>(T result, JsonSerializerOptions serializerOptions)
-    {
-        // Bound the structured JSON before the transport encodes it into the tool response.
-        CheckJsonSize(result, serializerOptions, MaxResponseBytes,
-            "The Office tool response is too large. Request less document content.");
-        return result;
-    }
-
-    internal static void CheckJsonSize<T>(T value, JsonSerializerOptions serializerOptions, int maxBytes, string error)
-    {
-        using var writer = new Utf8JsonWriter(new BoundedBuffer(maxBytes, error));
-        JsonSerializer.Serialize(writer, value, serializerOptions);
-    }
-
-    private sealed class BoundedBuffer(int maxBytes, string error) : IBufferWriter<byte>
-    {
-        private readonly ArrayBufferWriter<byte> _buffer = new();
-
-        public void Advance(int count) => _buffer.Advance(count);
-
-        public Memory<byte> GetMemory(int sizeHint = 0)
-        {
-            var remaining = maxBytes - _buffer.WrittenCount;
-            if (Math.Max(sizeHint, 1) > remaining)
-                throw new McpException(error);
-            return _buffer.GetMemory(sizeHint)[..Math.Min(remaining, _buffer.FreeCapacity)];
-        }
-
-        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
-    }
 }
 
 internal sealed record McpOfficeRevision(string Revision);

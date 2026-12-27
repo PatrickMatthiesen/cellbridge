@@ -53,6 +53,142 @@ public sealed class OfficeRealTimeHubTests
     }
 
     [Fact]
+    public async Task Revoking_a_room_batches_departures_without_recursive_authorization()
+    {
+        Fixture f = new();
+        var sender = await f.Connect(Guid.NewGuid(), 1, "writer");
+        var peers = new List<Connected>();
+        for (int i = 0; i < 31; i++)
+        {
+            var peer = await f.Connect(sender.Ticket.ResourceId, 1, "peer-" + i);
+            peers.Add(peer);
+            Assert.True(await f.Store.UpdatePresenceAsync(peer.Ticket, peer.Context.ConnectionId, "{}", default));
+        }
+        f.Clients.Calls.Clear();
+        foreach (var peer in peers) f.Authorizer.DeniedSubjects.Add(peer.Ticket.Actor.Identity.Subject);
+        f.Authorizer.BatchSizes.Clear();
+
+        Assert.True(await f.Store.SendUpdateNotificationAsync(sender.Ticket, sender.Context.ConnectionId, 1, "", default));
+        Assert.All(peers, peer => Assert.True(peer.Context.Aborted));
+        var departure = Assert.Single(f.Clients.Calls);
+        Assert.Equal("presenceUpdated", departure.Method);
+        Assert.Equal(31, Assert.IsType<string[]>(departure.Arguments[1]).Distinct().Count());
+        Assert.Equal(9, f.Authorizer.BatchSizes.Count);
+        Assert.All(f.Authorizer.BatchSizes, size => Assert.InRange(size, 1, 5));
+    }
+
+    [Fact]
+    public async Task Local_sends_start_four_at_a_time_and_recheck_after_an_async_group()
+    {
+        Fixture f = new();
+        var sender = await f.Connect(Guid.NewGuid(), 1, "writer");
+        for (int i = 0; i < 4; i++) await f.Connect(sender.Ticket.ResourceId, 1, "peer-" + i);
+        var last = await f.Connect(sender.Ticket.ResourceId, 1, "last");
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int started = 0;
+        f.Clients.BeforeSend = (_, _, _, _) =>
+        {
+            Interlocked.Increment(ref started);
+            return release.Task;
+        };
+        var relay = f.Store.SendUpdateNotificationAsync(sender.Ticket, sender.Context.ConnectionId, 1, "", default);
+        try
+        {
+            Assert.Equal(4, Volatile.Read(ref started));
+            f.Authorizer.DeniedSubjects.Add("last");
+        }
+        finally { release.TrySetResult(); }
+        Assert.True(await relay);
+        Assert.True(last.Context.Aborted);
+        Assert.Equal(4, started);
+    }
+
+    [Fact]
+    public async Task Ignoring_send_cancellation_does_not_hold_the_room_after_timeout()
+    {
+        Fixture f = new();
+        var sender = await f.Connect(Guid.NewGuid(), 1, "writer");
+        var peer = await f.Connect(sender.Ticket.ResourceId, 1, "stalled");
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Clients.BeforeSend = (_, _, _, _) => release.Task;
+        try
+        {
+            Assert.True(await f.Store.SendUpdateNotificationAsync(sender.Ticket, sender.Context.ConnectionId,
+                1, "", default).WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.True(peer.Context.Aborted);
+            Assert.True(await f.Store.UpdatePresenceAsync(sender.Ticket, sender.Context.ConnectionId, "{}", default));
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task Timed_out_writes_keep_their_slots_until_the_transport_finishes()
+    {
+        Fixture f = new();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = 0;
+        f.Clients.BeforeSend = (_, _, _, _) =>
+        {
+            Interlocked.Increment(ref started);
+            return release.Task;
+        };
+        var relays = new List<Task<bool>>();
+        try
+        {
+            for (int room = 0; room < 4; room++)
+            {
+                var sender = await f.Connect(Guid.NewGuid(), 1, $"sender-{room}");
+                for (int i = 0; i < 4; i++) await f.Connect(sender.Ticket.ResourceId, 1, $"reader-{room}-{i}");
+                relays.Add(f.Store.SendUpdateNotificationAsync(sender.Ticket, sender.Context.ConnectionId, 1, "", default));
+            }
+            await Task.WhenAll(relays).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(16, Volatile.Read(ref started));
+            var other = await f.Connect(Guid.NewGuid(), 1, "other");
+            await f.Connect(other.Ticket.ResourceId, 1, "healthy");
+            var pending = f.Store.SendUpdateNotificationAsync(other.Ticket, other.Context.ConnectionId, 1, "", default);
+            Assert.False(pending.IsCompleted);
+            Assert.Equal(16, Volatile.Read(ref started));
+            release.TrySetResult();
+            Assert.True(await pending.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(17, Volatile.Read(ref started));
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task Canceling_the_sender_does_not_revoke_a_cooperative_recipient()
+    {
+        Fixture f = new();
+        var sender = await f.Connect(Guid.NewGuid(), 1, "writer");
+        var peer = await f.Connect(sender.Ticket.ResourceId, 1, "reader");
+        using var cancel = new CancellationTokenSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Clients.BeforeSend = (_, _, _, token) =>
+        {
+            started.TrySetResult();
+            return Task.Delay(Timeout.InfiniteTimeSpan, token);
+        };
+        var relay = f.Store.SendUpdateNotificationAsync(sender.Ticket, sender.Context.ConnectionId, 1, "", cancel.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => relay);
+        Assert.False(peer.Context.Aborted);
+    }
+
+    [Fact]
+    public async Task Idle_expiry_aborts_without_a_new_admission()
+    {
+        using var store = new OfficeRealTimeSessionStore(new FakeAuthorizer(), null!);
+        var aborted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ticket = new OfficeRealTimeTicket(Guid.NewGuid(), 1, new(new("idle", "idle", "idle")),
+            Guid.NewGuid(), DateTimeOffset.UtcNow.AddMilliseconds(500));
+        var connection = new OfficeRealTimeConnection("idle", default, (_, _, _) => Task.CompletedTask,
+            () => aborted.TrySetResult());
+        Assert.True(await store.ConnectAsync(ticket, connection, default));
+        await aborted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
     public async Task Empty_channel_one_signal_reaches_peers_and_retains_write_authorization()
     {
         Fixture f = new();
@@ -521,7 +657,7 @@ public sealed class OfficeRealTimeHubTests
         int requesterChecks = 0;
         f.Authorizer.BeforeAuthorization = async (ticket, owned, cancellationToken) =>
         {
-            if (ticket == requester.Ticket && owned && ++requesterChecks == 3)
+            if (ticket == requester.Ticket && owned && ++requesterChecks == 2)
             {
                 entered.TrySetResult();
                 await release.Task.WaitAsync(cancellationToken);
@@ -728,6 +864,7 @@ public sealed class OfficeRealTimeHubTests
 
     private sealed class FakeAuthorizer : IOfficeRealTimeAuthorizer
     {
+        internal List<int> BatchSizes { get; } = [];
         internal HashSet<string> DeniedSubjects { get; } = new(StringComparer.Ordinal);
         internal HashSet<string> DeniedWriteSubjects { get; } = new(StringComparer.Ordinal);
         internal Func<OfficeRealTimeTicket, bool, CancellationToken, Task>? BeforeAuthorization { get; set; }
@@ -741,6 +878,7 @@ public sealed class OfficeRealTimeHubTests
         public async ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
             CancellationToken cancellationToken)
         {
+            BatchSizes.Add(checks.Count);
             if (BeforeAuthorization is { } before)
                 foreach (var check in checks) await before(check.Ticket, check.RequireOwnedClient, cancellationToken);
             // Model one permission snapshot acquired after all asynchronous admission work.
@@ -788,7 +926,7 @@ public sealed class OfficeRealTimeHubTests
         public async Task SendCoreAsync(string method, object?[] args, CancellationToken cancellationToken = default)
         {
             if (clients.BeforeSend is { } before) await before(connectionId, method, args, cancellationToken);
-            clients.Calls.Add(new(connectionId, method, args));
+            lock (clients.Calls) clients.Calls.Add(new(connectionId, method, args));
         }
     }
 

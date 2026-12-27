@@ -111,17 +111,19 @@ function layout(t, texts) {
     };
 }
 
-test('wrapping above a fitting table skips row reads until the page boundary crosses it', t => {
+test('wrapping above a fitting table skips table and row reads until the page boundary crosses it', t => {
     const { view, table, reads, flush } = layout(t, Array(8).fill('cell'));
     flush();
     view.dispatch(view.state.tr.insertText('x', 11));
     flush();
-    assert.ok(reads.some(read => read.element === table.parentElement));
+    assert.ok(!reads.some(read => read.element === table.parentElement));
     assert.equal(reads.filter(read => read.element.tagName === 'TR').length, 0);
     assert.equal(table.rows.length, 8);
 
     view.dispatch(view.state.tr.insertText('0123456789', 12).setMeta('addToHistory', false));
     flush();
+    assert.ok(reads.some(read => read.element === table.parentElement));
+    assert.ok(reads.some(read => read.element.tagName === 'TR'));
     assert.ok(table.rows[7].classList.contains('word-table-gap'));
     assert.equal(table.rows[7].style.height, '20px');
     view.dispatch(view.state.tr.delete(12, 22));
