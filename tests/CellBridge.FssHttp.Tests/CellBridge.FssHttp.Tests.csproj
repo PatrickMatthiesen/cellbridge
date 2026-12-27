@@ -31,6 +31,10 @@
   </ItemGroup>
 
   <ItemGroup><Compile Include="../CellBridge.TestIdentity.cs" Link="TestIdentity.cs" /></ItemGroup>
+  <ItemGroup>
+    <Compile Include="../CellBridge.GraphFixture.cs" Link="GraphFixture.cs" />
+    <Compile Include="../CellBridge.OneNoteEditFixture.cs" Link="OneNoteEditFixture.cs" />
+  </ItemGroup>
   <ItemGroup><Compile Include="../CellBridge.Packages.Tests/HostingRegistrationTests.cs" Link="HostingRegistrationTests.cs" /></ItemGroup>
   <ItemGroup><PackageReference Include="Microsoft.AspNetCore.TestHost" Version="11.0.1" /></ItemGroup>
   <ItemGroup>
