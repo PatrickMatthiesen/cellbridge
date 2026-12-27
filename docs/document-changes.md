@@ -22,6 +22,13 @@ application name and use the same audience and request path base.
 
 ## Poll for changes
 
+With stored grants, a baseline or idle poll reads one current document head.
+A page of new revisions adds one bounded history read and one final head
+check. External authorization is evaluated afresh and can require additional
+reads. Polling does not renew or expire presence, read package content or
+write a separate notification log. WebDemo maps the endpoint. Embedded hosts
+choose whether to map it. See also [Lists changes](list-changes.md).
+
 Send `GET /api/documents/{resourceId}/changes` without a cursor to establish a
 baseline at the current saved revision. The response has an empty `changes` array
 and a cursor. Pass the cursor back unchanged as the `cursor` query parameter to

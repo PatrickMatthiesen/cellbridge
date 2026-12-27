@@ -22,7 +22,7 @@ public sealed class DocumentChangeFeedTests
         var baseline = await reader.ReadDocumentChangesAsync(head.ResourceId, Owner);
         Assert.Empty(baseline.Changes);
         Assert.False(baseline.HasMore);
-        Assert.Equal(2, repository.HeadReads);
+        Assert.Equal(1, repository.HeadReads);
         Assert.Empty(repository.HistoryQueries);
 
         for (var revision = 2; revision <= 205; revision++)
@@ -38,7 +38,7 @@ public sealed class DocumentChangeFeedTests
         Assert.True(third.HasMore);
         Assert.False(fourth.HasMore);
         Assert.Equal(new[] { (0, 50, 52UL), (0, 100, 152UL), (0, 50, 202UL), (0, 5, 207UL) }, repository.HistoryQueries);
-        Assert.Equal(10, repository.HeadReads);
+        Assert.Equal(9, repository.HeadReads);
         var changes = first.Changes.Concat(second.Changes).Concat(third.Changes).Concat(fourth.Changes).ToArray();
         Assert.Equal(Enumerable.Range(2, 205).Select(number => (ulong?)number), changes.Select(change => change.Revision));
         Assert.All(changes, change =>
@@ -95,7 +95,7 @@ public sealed class DocumentChangeFeedTests
         Assert.False(polled.HasMore);
         Assert.False(polled.ResetRequired);
         Assert.Empty(repository.HistoryQueries);
-        Assert.Equal(4, repository.HeadReads);
+        Assert.Equal(2, repository.HeadReads);
     }
 
     [Fact]

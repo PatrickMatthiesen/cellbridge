@@ -31,7 +31,7 @@ public static class DocumentChangesEndpoint
     private static async Task<IResult> ReadAsync(Guid resourceId, HttpContext context,
         CellBridgeDocumentService service, string audience)
     {
-        context.Response.Headers.CacheControl = "no-store";
+        context.Response.Headers.CacheControl = "private, no-store";
         var actor = CellBridgeActor.FromPrincipal(context.User);
         if (actor is null) return Results.Unauthorized();
 
@@ -51,6 +51,7 @@ public static class DocumentChangesEndpoint
 
             context.RequestAborted = deadline.Token;
             var query = context.Request.Query;
+            if (query.Keys.Any(key => key is not ("limit" or "cursor"))) return Results.BadRequest();
             var limit = CellBridgeDocumentService.DefaultDocumentChangeLimit;
             if (query.TryGetValue("limit", out var limits) && (limits.Count != 1 ||
                 !int.TryParse(limits[0], NumberStyles.None, CultureInfo.InvariantCulture, out limit) ||

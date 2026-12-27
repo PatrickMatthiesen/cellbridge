@@ -55,7 +55,10 @@ public sealed partial class CellBridgeDocumentService
             admitted = await AuthorizeActorAsync(actor, selected.Current, DocumentAccess.Read, cancellationToken, fresh: true);
         }
 
-        var current = await CurrentAsync(resourceId, cancellationToken);
+        // Stored grants and the checkpoint come from the same head. Only external
+        // authorization or an intervening history read can require another lookup.
+        var current = selected is null && UsesStoredGrants
+            ? observed : await CurrentAsync(resourceId, cancellationToken);
         Demand(admitted, current, DocumentAccess.Read);
         cancellationToken.ThrowIfCancellationRequested();
 
