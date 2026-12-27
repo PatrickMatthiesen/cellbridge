@@ -14,6 +14,8 @@ public sealed class OneNoteStandaloneWriterTests
     private const string CurrentText = "Text snapshot \u2603 \U0001F4DD";
     private const string SupersededText = "Superseded text";
     private const string UnrootedText = "Unrooted object";
+    private static readonly byte[] Png = Convert.FromBase64String(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgDVgFAAFdAQDDdYQ0AAAAAElFTkSuQmCC");
 
     [Fact]
     public void EmptySectionUsesItsOnlineFileAndRootIdentities()
@@ -94,11 +96,12 @@ public sealed class OneNoteStandaloneWriterTests
 
         var declaration = Object(Id(119), defaultGroup);
         var text = file.Chunk(declaration);
-        Assert.Equal(0x80000003u, U32(text));
+        Assert.Equal(0x80000004u, U32(text));
         Assert.Equal(Id(120), Resolve(U32(text, 4), GuidTable(defaultGroup)));
         Assert.Equal(0u, U32(text, 8));
         Assert.Equal(U32(text, 4), U32(text, 12));
-        Assert.Equal(CurrentText, Encoding.Unicode.GetString(text.AsSpan(30, (int)U32(text, 26))));
+        Assert.Equal(U32(text, 4), U32(text, 16));
+        Assert.Equal(CurrentText, Encoding.Unicode.GetString(text.AsSpan(38, (int)U32(text, 34))));
 
         var style = Object(Id(120), defaultGroup);
         Assert.Equal(0x0C4u, style.Id);
@@ -111,16 +114,134 @@ public sealed class OneNoteStandaloneWriterTests
         file.CheckTransaction();
     }
 
-    [Theory]
-    [InlineData(true, false, "file data objects")]
-    [InlineData(false, true, "CompactID range")]
-    public void RejectsUnsupportedRootedObjects(bool attachment, bool oversizedId, string description)
+    [Fact]
+    public void WritesImageAndAttachmentPayloadsInTheInlineFileDataStore()
     {
-        var online = SectionWithText(attachment, oversizedId);
-        Assert.Contains(description, Assert.Throws<NotSupportedException>(() => OneNoteStandaloneWriter.Write(online)).Message);
+        byte[] attachment = "Attachment text."u8.ToArray();
+        var online = SectionWithText(files:
+        [
+            new(0x00080039, FileId, ".png\0", WireBlob(Png)),
+            new(0x00080036, Ancestor, ".txt", WireBlob(attachment)),
+            new(0x00080039, FileId, ".png\0", WireBlob(Png)),
+        ]);
+        var file = new OfflineFile(OneNoteStandaloneWriter.Write(online));
+        var declarations = file.List(file.Space(Id(112)).First(n => n.Id == 0x0B0)).Where(n => n.Id == 0x072).ToArray();
+        Assert.Equal(3, declarations.Length);
+        Assert.Equal((0x00080039u, 1u, FileId, ".png\0"), ReadFileDeclaration(declarations[0]));
+        Assert.Equal((0x00080036u, 1u, Ancestor, ".txt"), ReadFileDeclaration(declarations[1]));
+        Assert.Equal(ReadFileDeclaration(declarations[0]), ReadFileDeclaration(declarations[2]));
+
+        var blobs = file.FileDataStore().ToDictionary(n => new Guid(n.Body.AsSpan(12, 16)));
+        Assert.Equal(2, blobs.Count);
+        CheckBlob(file, blobs[FileId], Png);
+        CheckBlob(file, blobs[Ancestor], attachment);
+        file.CheckTransaction();
     }
 
-    private static OneNoteOnlineStore SectionWithText(bool attachment = false, bool oversizedId = false)
+    [Fact]
+    public void CountsMoreThan255ObjectsThatReferenceOneFileDataObject()
+    {
+        var online = SectionWithText(files: [new(0x00080039, FileId, ".png", WireBlob(Png), References: 256)]);
+        var file = new OfflineFile(OneNoteStandaloneWriter.Write(online));
+        var group = file.List(file.Space(Id(112)).First(n => n.Id == 0x0B0));
+        Assert.Equal((0x00080039u, 256u, FileId, ".png"), ReadFileDeclaration(One(0x073, group)));
+        CheckBlob(file, Assert.Single(file.FileDataStore()), Png);
+        file.CheckTransaction();
+    }
+
+    [Fact]
+    public void RejectsConflictingPayloadsForTheSameFileDataGuid()
+    {
+        var online = SectionWithText(files:
+        [
+            new(0x00080039, FileId, ".png", WireBlob(Png)),
+            new(0x00080036, FileId, ".bin", WireBlob([1, 2, 3])),
+        ]);
+        Assert.Contains("conflicting payloads", Assert.Throws<InvalidDataException>(() => OneNoteStandaloneWriter.Write(online)).Message);
+    }
+
+    [Theory]
+    [InlineData(new byte[] { 0x07, 0xAA })] // Declares three bytes and supplies one.
+    [InlineData(new byte[] { 0x03, 0xAA, 0xBB })] // Declares one byte and supplies two.
+    [InlineData(new byte[] { 0x02 })] // The compact length itself is truncated.
+    public void RejectsMalformedFileDataLengths(byte[] blob)
+    {
+        var online = SectionWithText(files: [new(0x00080036, FileId, ".bin", blob)]);
+        Assert.Contains("BLOB length", Assert.Throws<InvalidDataException>(() => OneNoteStandaloneWriter.Write(online)).Message);
+    }
+
+    [Fact]
+    public void RejectsUnsupportedRootedCompactId()
+    {
+        var online = SectionWithText(oversizedId: true);
+        Assert.Contains("CompactID range", Assert.Throws<NotSupportedException>(() => OneNoteStandaloneWriter.Write(online)).Message);
+    }
+
+    [Fact]
+    public void RejectsPendingChildCellsBeforeExport()
+    {
+        var online = SectionWithText(pendingPage: true);
+        Assert.Single(online.PendingCells);
+        Assert.Contains("waiting for referenced child cells",
+            Assert.Throws<InvalidDataException>(() => OneNoteStandaloneWriter.Write(online)).Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SeedStabilizesTheExportAndDistinguishesFileVersions(bool toc)
+    {
+        var online = toc ? OneNoteOnlineStore.Read(OneNoteOnlineFactory.CreateTableOfContents("Index.onetoc2"))
+            : SectionWithText(files: [new(0x00080039, FileId, ".png", WireBlob(Png))]);
+        byte[] first = OneNoteStandaloneWriter.Write(online, FileId);
+        byte[] repeat = OneNoteStandaloneWriter.Write(OneNoteOnlineStore.Read(online.Graph), FileId);
+        byte[] otherSeed = OneNoteStandaloneWriter.Write(online, Ancestor);
+        Assert.Equal(first, repeat);
+        var file = new OfflineFile(first);
+        var other = new OfflineFile(otherSeed);
+        Assert.Equal(file.Guid(16), other.Guid(16));
+        Assert.NotEqual(file.Guid(212), other.Guid(212)); // File version.
+        Assert.NotEqual(file.Guid(236), other.Guid(236)); // Deny-read version.
+        Assert.NotEqual(file.Guid(212), file.Guid(236));
+    }
+
+    private static void CheckBlob(OfflineFile file, FileNode reference, byte[] expected)
+    {
+        byte[] chunk = file.Chunk(reference);
+        Assert.Equal(0ul, U64(reference.Body) % 8);
+        Assert.Equal(0, chunk.Length % 8);
+        Assert.Equal(new Guid("BDE316E7-2665-4511-A4C4-8D4D0B7A9EAC"), new Guid(chunk.AsSpan(0, 16)));
+        Assert.Equal((ulong)expected.Length, U64(chunk, 16));
+        Assert.Equal(0u, U32(chunk, 24));
+        Assert.Equal(0ul, U64(chunk, 28));
+        Assert.Equal(expected, chunk.AsSpan(36, expected.Length).ToArray());
+        Assert.All(chunk[(36 + expected.Length)..^16], b => Assert.Equal(0, b));
+        Assert.Equal(new Guid("71FBA722-0F79-4A0B-BB13-899256426B24"), new Guid(chunk.AsSpan(chunk.Length - 16)));
+    }
+
+    private static (uint Jcid, uint References, Guid Target, string Extension) ReadFileDeclaration(FileNode node)
+    {
+        var reader = new BinaryReaderEx(node.Body);
+        _ = reader.ReadUInt32(); // Compact object ID.
+        uint jcid = reader.ReadUInt32();
+        uint count = node.Id == 0x073 ? reader.ReadUInt32() : reader.ReadByte();
+        string target = Encoding.Unicode.GetString(reader.ReadMemory(checked((int)reader.ReadUInt32() * 2)).Span);
+        Assert.StartsWith("<ifndf>", target);
+        string extension = Encoding.Unicode.GetString(reader.ReadMemory(checked((int)reader.ReadUInt32() * 2)).Span);
+        Assert.Equal(0, reader.Remaining);
+        return (jcid, count, Guid.ParseExact(target[7..], "B"), extension);
+    }
+
+    private sealed record FileFixture(uint Jcid, Guid Id, string Extension, byte[] Blob, int References = 1);
+
+    private static byte[] WireBlob(byte[] content)
+    {
+        var writer = new BinaryWriterEx();
+        new BinaryItem(content).Serialize(writer);
+        return writer.ToArray();
+    }
+
+    private static OneNoteOnlineStore SectionWithText(FileFixture[]? files = null, bool oversizedId = false, bool pendingPage = false)
     {
         var graph = OneNoteOnlineFactory.CreateSection("Example.one", FileId, Ancestor);
         var store = OneNoteOnlineStore.Read(graph);
@@ -151,31 +272,51 @@ public sealed class OneNoteStandaloneWriterTests
             Jcid(version, 0x00020044), new(version, 1, Props([], [], [])),
             Jcid(pageNode, 0x0006000B), new(pageNode, 1, Props([0x111], [], [], (0x24001C20, Num(1))), [outline]),
             Jcid(outline, 0x0006000C), new(outline, 1, Props([0x111], [], [], (0x24001C20, Num(1))), [outlineElement]),
-            Jcid(outlineElement, 0x0006000D), new(outlineElement, 1, Props([0x111], [], [], (0x24001C1F, Num(1))), [text]),
+            Jcid(outlineElement, 0x0006000D),
             Jcid(text, 0x0006000E), new(text, 1, Props([], [], [], (0x1C001C22, Atom(SupersededText)))),
-            Jcid(style, attachment ? 0x00080036u : 0x0012004Du),
-            new(style, 1, attachment ? Props([], [], [], (0x1C00343E, [.. Num(16), .. FileId.ToByteArray()]),
-                (0x0800343D, []), (0x1C003424, Atom(".bin"))) : Props([], [], [], (0x88001C04, [])), []),
+            Jcid(style, 0x0012004D), new(style, 1, Props([], [], [], (0x88001C04, []))),
             Jcid(unrooted, 0x0006000E), new(unrooted, 1, Props([], [], [], (0x1C001C22, Atom(UnrootedText)))),
         ];
-        if (attachment)
+        var children = new List<ExGuid> { text };
+        int nextNode = 1;
+        foreach (var file in files ?? [])
         {
-            basePage.Add(new(style, 2, [], Blob: Id(140)));
-            elements.Add(Element(DataElementType.ObjectDataBLOBDataElementData, Id(140),
-                w => Record(w, ObjectDataBLOB, b => b.WriteBytes([1, 2, 3]))));
+            ExGuid container = FileIdAt(nextNode++), blob = FileIdAt(nextNode++);
+            basePage.Add(Jcid(container, file.Jcid));
+            basePage.Add(new(container, 1, Props([], [], [], (0x1C00343E, [.. Num(16), .. file.Id.ToByteArray()]),
+                (0x0800343D, []), (0x1C003424, Atom(file.Extension)))));
+            basePage.Add(new(container, 2, [], Blob: blob));
+            elements.Add(Element(DataElementType.ObjectDataBLOBDataElementData, blob,
+                w => Record(w, ObjectDataBLOB, b => b.WriteBytes(file.Blob))));
+            for (int i = 0; i < file.References; i++)
+            {
+                var owner = FileIdAt(nextNode++);
+                children.Add(owner);
+                bool image = file.Jcid == 0x00080039;
+                basePage.Add(Jcid(owner, image ? 0x00060011u : 0x00060035u));
+                basePage.Add(new(owner, 1, image ? Props([0x111], [], [], (0x20001C3F, [])) :
+                    Props([0x111], [], [], (0x20001D9B, []), (0x1C001D9C, Atom("attachment.txt")),
+                        (0x1C001C22, Atom("attachment.txt"))), [container]));
+            }
         }
+        basePage.Add(new(outlineElement, 1, Props(Enumerable.Range(1, children.Count).Select(i => ((uint)i << 8) | 1).ToArray(),
+            [], [], (0x24001C1F, Num((uint)children.Count))), children.ToArray()));
         Add(page, pageCellManifest, baseRevision, ExGuid.Null, [(1, manifest), (2, meta), (4, version)], basePage.ToArray());
         elements.RemoveAll(e => e.DataElementExtendedGuid.Equals(pageCellManifest));
         Add(page, pageCellManifest, currentRevision, baseRevision, [],
-            new Item(text, 1, Props([0xD501, 0, 0xD501], [], [], (0x1C001C22, Atom(CurrentText)),
-                (0x24003ABC, Num(3))), [style, ExGuid.Null, style]));
+            new Item(text, 1, Props([0xD501, 0, 0xD501, 0xD501], [], [], (0x1C001C22, Atom(CurrentText)),
+                (0x24003ABC, Num(3)), (0x24001E13, Num(1))), [style, ExGuid.Null, style, style]));
 
         Add(history, Id(205), Id(206), ExGuid.Null, [(1, Id(130)), (2, Id(131))],
             Jcid(Id(130), 0x0006003C), new(Id(130), 1, Props([], [], [], (0x24001C20, Num(0)))),
             Jcid(Id(131), 0x00020046), new(Id(131), 1, Props([], [], [])));
 
+        if (pendingPage) mappings.RemoveAll(m => page.Equals(m.Cell));
         index.Data = StorageIndexPatch.Serialize(mappings);
-        return OneNoteOnlineStore.Read(GenericPartitionGraphSnapshot.Create(elements, graph.StorageIndex));
+        return pendingPage ? OneNoteOnlineStore.Read(GenericPartitionGraphSnapshot.CreateOnline(elements, graph.StorageIndex),
+            OneNoteOnlineReadProfile.OneDrive) : OneNoteOnlineStore.Read(GenericPartitionGraphSnapshot.Create(elements, graph.StorageIndex));
+
+        static ExGuid FileIdAt(int i) => new(1, new Guid(i, 1, 3, 0, 1, 2, 3, 4, 5, 6, 7));
 
         void Add(CellId cell, ExGuid cellElement, ExGuid revision, ExGuid dependency,
             (uint Role, ExGuid Id)[] roots, params Item[] partitions)
@@ -253,6 +394,7 @@ public sealed class OneNoteStandaloneWriterTests
         public byte[] Chunk(FileNode node) => Slice(node.Body);
         public List<FileNode> List(FileNode node) => ReadList(node.Body, out _);
         public ExGuid RootSpace() => ExId(One(0x004, ReadList(bytes.AsSpan(172), out _)).Body);
+        public List<FileNode> FileDataStore() => List(One(0x090, ReadList(bytes.AsSpan(172), out _)));
 
         public List<FileNode> Space(ExGuid id)
         {

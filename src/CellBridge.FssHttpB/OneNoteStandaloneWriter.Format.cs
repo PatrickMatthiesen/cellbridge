@@ -1,24 +1,31 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
+using System.Text;
 
 namespace CellBridge.FssHttpB;
 
 public static partial class OneNoteStandaloneWriter
 {
-    private sealed class RevisionStoreOutput(bool isToc) : IDisposable
+    private sealed class RevisionStoreOutput(bool isToc, Guid versionSeed) : IDisposable
     {
         private const int HeaderSize = 1024, MaximumSize = 128 * 1024 * 1024;
         private const int FragmentOverhead = 36, FragmentNodeBytes = 4096 - FragmentOverhead - 4;
+        private const int FileDataHeaderSize = 36;
         private const uint OsidStreamNotPresent = 0x80000000, ExtendedStreamsPresent = 0x40000000;
         private static readonly Guid SectionFileType = new("7B5C52E4-D88C-4DA7-AEB1-5378D02996D3");
         private static readonly Guid TocFileType = new("43FF2FA1-EFD9-4C76-9EE2-10EA5722765F");
         private static readonly Guid RevisionStoreFormat = new("109ADD3F-911B-49F5-A5D0-1791EDC8AED8");
+        private static readonly Guid FileDataHeader = new("BDE316E7-2665-4511-A4C4-8D4D0B7A9EAC");
+        private static readonly Guid FileDataFooter = new("71FBA722-0F79-4A0B-BB13-899256426B24");
         private static readonly Chunk Nil = new(ulong.MaxValue, 0);
 
         private readonly MemoryStream _file = new() { Position = HeaderSize };
         private readonly Dictionary<ExGuid, ObjectSpace> _spaces = [];
         private readonly Dictionary<Guid, uint> _guidIndices = [];
+        private readonly Dictionary<Guid, (Chunk Location, int DataLength)> _fileData = [];
+        private readonly HashSet<(Guid Id, ReadOnlyMemory<byte> Content)> _verifiedFileData = [];
         private readonly List<uint> _nodeCounts = [];
+        private uint _idOrdinal;
 
         internal void AddRevision(CellId cell, Revision revision)
         {
@@ -58,18 +65,22 @@ public static partial class OneNoteStandaloneWriter
             foreach (var obj in revision.Objects)
             {
                 uint count = revision.ReferenceCounts[obj.Data.ObjectGuid];
-                var (chunk, hasOids, hasSpaces) = WritePropertySet(cell, obj.Data, table);
-                uint compactId = CompactId(obj.Data.ObjectGuid, table);
-                bool readOnly = (obj.Jcid & IsReadOnly) != 0;
-                byte[]? hash = readOnly ? MD5.HashData(Bytes(chunk)) : null; // Wire checksum, MS-ONESTORE 2.5.29–30.
-                if (space.Declarations.TryGetValue(obj.Data.ObjectGuid, out var previous))
+                Chunk chunk = default;
+                if (obj.File is { } file)
                 {
-                    if (previous.Jcid != obj.Jcid || (readOnly && !Bytes(previous.Chunk).SequenceEqual(Bytes(chunk))))
-                        throw new NotSupportedException("OneNote object declarations disagree across exported contexts.");
+                    declarations.Add(DeclareFileData(obj.Jcid, CompactId(obj.Data.ObjectGuid, table), count, file));
+                    WriteFileData(file);
                 }
-                else space.Declarations.Add(obj.Data.ObjectGuid, (obj.Jcid, chunk));
+                else
+                {
+                    var (location, hasOids, hasSpaces) = WritePropertySet(cell, obj.Data, table);
+                    chunk = location;
+                    // Wire checksum, MS-ONESTORE 2.5.29–30.
+                    byte[]? hash = (obj.Jcid & IsReadOnly) == 0 ? null : MD5.HashData(Bytes(chunk));
+                    declarations.Add(DeclareObject(obj.Jcid, CompactId(obj.Data.ObjectGuid, table), chunk, count, hasOids, hasSpaces, hash));
+                }
+                CheckDeclaration(space, obj, chunk);
 
-                declarations.Add(DeclareObject(obj.Jcid, compactId, chunk, count, hasOids, hasSpaces, hash));
                 BinaryPrimitives.WriteUInt32LittleEndian(countBytes, count);
                 if (!isToc) refCountCrc = UpdateCrc(refCountCrc, countBytes, isToc: false);
             }
@@ -83,7 +94,7 @@ public static partial class OneNoteStandaloneWriter
             {
                 // MS-ONESTORE 2.1.9 and 2.1.13. A group reference is followed by
                 // its reference count checksum, with no overrides for a base revision.
-                var group = new ExGuid(1, Guid.NewGuid());
+                var group = new ExGuid(1, NextId());
                 var nodes = new List<byte[]> { Node(0x0B4, w => WriteId(w, group)) };
                 AddGlobalIdTable(nodes, table);
                 nodes.AddRange(declarations);
@@ -115,6 +126,15 @@ public static partial class OneNoteStandaloneWriter
             var rootNodes = new List<byte[]> { SpaceReference(rootSpace), Node(0x004, w => WriteId(w, rootSpace)) };
             foreach (var id in _spaces.Keys)
                 if (!id.Equals(rootSpace)) rootNodes.Add(SpaceReference(id));
+            if (_fileData.Count != 0)
+            {
+                var dataList = WriteList(_fileData.Select(item => Node(0x094, w =>
+                {
+                    WriteChunkRef(w, item.Value.Location);
+                    WriteGuid(w, item.Key);
+                }, baseType: 1)).ToList());
+                rootNodes.Add(Node(0x090, w => WriteChunkRef(w, dataList), baseType: 2));
+            }
             var root = WriteList(rootNodes);
 
             // MS-ONESTORE 2.3.3. Commit every node list in a single transaction.
@@ -152,9 +172,9 @@ public static partial class OneNoteStandaloneWriter
             WriteChunkRef(writer, Nil); // No unallocated chunks.
             writer.Write((ulong)fileLength);
             writer.Write(0ul); // Free space.
-            WriteGuid(writer, Guid.NewGuid()); // New file version for this transaction.
+            WriteGuid(writer, NextId()); // New file version for this transaction.
             writer.Write(1ul); // File version generation.
-            WriteGuid(writer, Guid.NewGuid()); // Deny-read version.
+            WriteGuid(writer, NextId()); // Deny-read version.
             // The initially unwritten bytes through HeaderSize are zero, including reserved fields.
             return _file.ToArray();
 
@@ -167,6 +187,73 @@ public static partial class OneNoteStandaloneWriter
                 ]);
                 return Node(0x008, w => { WriteChunkRef(w, manifest); WriteId(w, id); }, baseType: 2);
             }
+        }
+
+        private void CheckDeclaration(ObjectSpace space, SnapshotObject obj, Chunk chunk)
+        {
+            if (space.Declarations.TryGetValue(obj.Data.ObjectGuid, out var previous))
+            {
+                if (previous.Jcid != obj.Jcid ||
+                    ((obj.Jcid & IsReadOnly) != 0 && !Bytes(previous.Chunk).SequenceEqual(Bytes(chunk))) ||
+                    (obj.File is { } file && (previous.File!.Id != file.Id ||
+                        !previous.File.Extension.Span.SequenceEqual(file.Extension.Span))))
+                    throw new NotSupportedException("OneNote object declarations disagree across exported contexts.");
+            }
+            else space.Declarations.Add(obj.Data.ObjectGuid, (obj.Jcid, chunk, obj.File));
+        }
+
+        private static byte[] DeclareFileData(uint jcid, uint id, uint count, FileData file)
+        {
+            byte[] target = Encoding.Unicode.GetBytes($"<ifndf>{file.Id:B}");
+            bool large = count > byte.MaxValue;
+            int fixedSize = 4 + 8 + (large ? 4 : 1) + 8 + target.Length;
+            if (file.Extension.Length > 0x1FFF - fixedSize)
+                throw new NotSupportedException("The OneNote file data extension exceeds the standalone FileNode size.");
+
+            // MS-ONESTORE 2.5.27/28 and 2.2.3. The declaration holds counted
+            // UTF-16 strings. The target GUID addresses an inline store object.
+            return Node(large ? 0x073u : 0x072u, w =>
+            {
+                w.Write(id);
+                w.Write(jcid);
+                if (large) w.Write(count);
+                else w.Write((byte)count);
+                w.Write((uint)target.Length / 2);
+                w.Write(target);
+                w.Write((uint)file.Extension.Length / 2);
+                w.Write(file.Extension.Span);
+            });
+        }
+
+        private void WriteFileData(FileData file)
+        {
+            // ReadOnlyMemory equality identifies the same immutable graph BLOB slice.
+            // Compare the bytes only once per distinct slice that claims this GUID.
+            if (!_verifiedFileData.Add((file.Id, file.Content))) return;
+            if (_fileData.TryGetValue(file.Id, out var existing))
+            {
+                if (!Bytes(existing.Location).Slice(FileDataHeaderSize, existing.DataLength).SequenceEqual(file.Content.Span))
+                    throw new InvalidDataException("OneNote file data GUID identifies conflicting payloads.");
+                return;
+            }
+
+            // MS-ONESTORE 2.6.13. The stored length excludes padding and the
+            // chunk ends on an 8-byte boundary.
+            int alignment = (int)(-_file.Position & 7);
+            long unpadded = FileDataHeaderSize + (long)file.Content.Length + 16;
+            int padding = (int)(-unpadded & 7);
+            var reservation = BeginChunk(alignment + unpadded + padding);
+            using var writer = new BinaryWriter(_file, Encoding.UTF8, leaveOpen: true);
+            for (int i = 0; i < alignment; i++) writer.Write((byte)0);
+            var chunk = new Chunk((ulong)_file.Position, reservation.Length - (uint)alignment);
+            WriteGuid(writer, FileDataHeader);
+            writer.Write((ulong)file.Content.Length);
+            writer.Write(0u);
+            writer.Write(0ul);
+            writer.Write(file.Content.Span);
+            for (int i = 0; i < padding; i++) writer.Write((byte)0);
+            WriteGuid(writer, FileDataFooter);
+            _fileData.Add(file.Id, (chunk, file.Content.Length));
         }
 
         private (Chunk Location, bool HasOids, bool HasSpaces) WritePropertySet(CellId cell, ObjectGroupObject obj,
@@ -287,7 +374,7 @@ public static partial class OneNoteStandaloneWriter
             int start = 0, length = 0;
             for (int i = 0; i < nodes.Count; i++)
             {
-                if (length + nodes[i].Length > FragmentNodeBytes)
+                if (length != 0 && length + nodes[i].Length > FragmentNodeBytes)
                 {
                     fragments.Add((start, i, length));
                     start = i;
@@ -324,6 +411,20 @@ public static partial class OneNoteStandaloneWriter
         }
 
         private ReadOnlySpan<byte> Bytes(Chunk chunk) => _file.GetBuffer().AsSpan((int)chunk.Offset, (int)chunk.Length);
+
+        private Guid NextId()
+        {
+            // RFC 9562 UUIDv5, using the seed as the namespace and a four-byte
+            // big-endian ordinal as the name. These are format identities.
+            Span<byte> name = stackalloc byte[20];
+            versionSeed.TryWriteBytes(name, bigEndian: true, out _);
+            BinaryPrimitives.WriteUInt32BigEndian(name[16..], ++_idOrdinal);
+            Span<byte> hash = stackalloc byte[20];
+            SHA1.HashData(name, hash);
+            hash[6] = (byte)((hash[6] & 0x0F) | 0x50);
+            hash[8] = (byte)((hash[8] & 0x3F) | 0x80);
+            return new Guid(hash[..16], bigEndian: true);
+        }
 
         private static byte[] Node(uint id, Action<BinaryWriter>? payload = null, uint baseType = 0)
         {
@@ -378,7 +479,7 @@ public static partial class OneNoteStandaloneWriter
         {
             internal readonly List<byte[]> Nodes = [];
             internal readonly HashSet<ExGuid> Revisions = [];
-            internal readonly Dictionary<ExGuid, (uint Jcid, Chunk Chunk)> Declarations = [];
+            internal readonly Dictionary<ExGuid, (uint Jcid, Chunk Chunk, FileData? File)> Declarations = [];
         }
     }
 }

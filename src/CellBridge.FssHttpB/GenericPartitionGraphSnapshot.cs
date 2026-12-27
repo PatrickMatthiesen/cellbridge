@@ -183,6 +183,7 @@ public sealed class GenericPartitionGraphSnapshot
     // Schema adapters may validate the graph-owned values, but must detach anything they expose.
     internal GenericGraphLimits Limits => _limits;
     internal IEnumerable<ObjectGroupObject> ReadCurrentObjects(CellId cell) => Cell(cell).Objects.Values;
+    internal ReadOnlyMemory<byte> ReadBlobContent(ExGuid id) => _blobs[id];
     internal ProtocolRevisionRecord ReadRevisionMetadata(ExGuid revision)
     {
         var info = _revisions[revision];
