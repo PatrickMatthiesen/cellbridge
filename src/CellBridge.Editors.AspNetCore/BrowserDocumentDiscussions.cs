@@ -309,7 +309,9 @@ internal static partial class BrowserDocumentEndpoints
                 continue;
             }
 
-            if (!sections.TryGetValue(Path.GetExtension(head.Path), out var section)) continue;
+            var extension = Path.GetExtension(head.Path);
+            if (extension.Equals(".xlsm", StringComparison.OrdinalIgnoreCase)) extension = ".xlsx";
+            if (!sections.TryGetValue(extension, out var section)) continue;
             var route = $"/{section}/{head.ResourceId:D}";
             var page = mount.Add(new PathString(route)).ToUriComponent();
             var api = mount.Add(new PathString($"/api{route}/discussions")).ToUriComponent();
