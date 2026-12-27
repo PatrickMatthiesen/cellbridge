@@ -41,14 +41,19 @@ internal sealed class RawOfficeZip : IDisposable
 
     internal sealed class EditorInput
     {
-        private EditorInput(byte[] bytes, int bufferCapacity, bool verifiedProjection)
+        private EditorInput(byte[] bytes, int length, int bufferCapacity, bool verifiedProjection)
         {
             Bytes = bytes;
+            Length = length;
             BufferCapacity = bufferCapacity;
             VerifiedProjection = verifiedProjection;
         }
 
+        // The budget charges the entire allocation. Only the logical package
+        // is available to ZIP readers, hashes and the commit.
         internal byte[] Bytes { get; }
+        internal int Length { get; }
+        internal ReadOnlySpan<byte> Content => Bytes.AsSpan(0, Length);
         internal int BufferCapacity { get; }
         internal bool VerifiedProjection { get; }
 
@@ -61,32 +66,34 @@ internal sealed class RawOfficeZip : IDisposable
                     throw new InvalidDataException(sizeError);
                 if (output.TakeProjectionBytes() is { } bytes)
                 {
-                    output.Position = bytes.Length;
-                    return new EditorInput(bytes, 0, output.Verified);
+                    output.Position = output.Length;
+                    return new EditorInput(bytes, (int)output.Length, 0, output.Verified);
                 }
             }
 
             // An editor can return this snapshot as a no-op, or copy its local ZIP records into a rewrite.
             var (snapshot, capacity) = BrowserPackageInput.Read(input, maxBytes, sizeError);
-            return new EditorInput(snapshot, capacity, verifiedProjection: false);
+            return new EditorInput(snapshot, snapshot.Length, capacity, verifiedProjection: false);
         }
     }
 
     // Ownership permits one projection of the exact bytes that will be
     // committed. Historical and Open XML packages still need ZIP validation.
-    internal static MemoryStream CreateEditorCandidate(byte[] bytes) => new EditorOutputStream(bytes, verified: false);
+    internal static MemoryStream CreateEditorCandidate(byte[] bytes, int? length = null) =>
+        new EditorOutputStream(bytes, verified: false, length);
 
     private sealed class EditorOutputStream : MemoryStream
     {
-        private readonly byte[] _bytes;
+        private readonly ReadOnlyMemory<byte> _bytes;
         private byte[]? _projectionBytes;
 
         internal bool Verified { get; }
 
-        internal EditorOutputStream(byte[] bytes, bool verified) : base(bytes, writable: false)
+        internal EditorOutputStream(byte[] bytes, bool verified, int? length = null)
+            : base(bytes, 0, length ?? bytes.Length, writable: false)
         {
             Verified = verified;
-            _bytes = bytes;
+            _bytes = bytes.AsMemory(0, length ?? bytes.Length);
             _projectionBytes = bytes;
         }
 
@@ -123,7 +130,7 @@ internal sealed class RawOfficeZip : IDisposable
     }
 
     internal RawOfficeZip(EditorInput input, OfficePackageLimits limits, PackageMemoryBudget budget)
-        : this(input.Bytes, input.Bytes.Length, limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries,
+        : this(input.Bytes, input.Length, limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries,
             validateExpanded: !input.VerifiedProjection)
     {
         _ownsValidatedEditorInput = !input.VerifiedProjection;
@@ -272,7 +279,7 @@ internal sealed class RawOfficeZip : IDisposable
     {
         RequireValidatedEditorInput();
         _ownsValidatedEditorInput = false;
-        return new EditorOutputStream(_bytes, verified: true);
+        return new EditorOutputStream(_bytes, verified: true, _packageLength);
     }
 
     private void RequireValidatedEditorInput()

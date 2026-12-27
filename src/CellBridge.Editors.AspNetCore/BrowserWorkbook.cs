@@ -582,7 +582,7 @@ internal static partial class BrowserWorkbook
         {
             var package = RawOfficeZip.EditorInput.Read(input, Limits.MaxPackageBytes,
                 "The workbook exceeds the browser's file size limit.", projectSavedPackage);
-            var key = knownKey ?? (trackCalculation ? Convert.ToHexString(SHA256.HashData(package.Bytes)) : "");
+            var key = knownKey ?? (trackCalculation ? Convert.ToHexString(SHA256.HashData(package.Content)) : "");
             try
             {
                 return Run(reuse: trackCalculation);

@@ -70,6 +70,38 @@ public sealed class RawOfficeZipTests
     }
 
     [Fact]
+    public void AuthoringTransfersOnlyTheLogicalZipWithoutCopyingSpareCapacity()
+    {
+        var archive = CreateCompressedArchive(1);
+        using var author = new MemoryStream(archive.Length + 100_000);
+        author.Write(archive);
+        var storage = author.GetBuffer();
+        storage.AsSpan(archive.Length).Fill(0x7f);
+
+        using var candidate = BrowserPackageInput.TakeAuthoringStream(author);
+        Assert.False(author.CanWrite);
+        Assert.False(candidate.CanWrite);
+        Assert.False(candidate.TryGetBuffer(out _));
+        Assert.Equal(0, candidate.Position);
+        Assert.Equal(archive, candidate.ToArray());
+        Assert.Throws<InvalidDataException>(() =>
+            RawOfficeZip.EditorInput.Read(candidate, archive.Length - 1, "Size limit", projectSavedPackage: true));
+        var projection = RawOfficeZip.EditorInput.Read(candidate, archive.Length, "Size limit", projectSavedPackage: true);
+        Assert.Same(storage, projection.Bytes);
+        Assert.False(projection.VerifiedProjection);
+        Assert.Equal(archive.Length, candidate.Position);
+        Assert.True(projection.Content.SequenceEqual(archive));
+        using var zip = new RawOfficeZip(projection, Limits, Budget());
+        Assert.Equal(archive.Length, zip.PackageBytes);
+        using var unchanged = zip.UnchangedForEditor();
+        Assert.Equal(archive, unchanged.ToArray());
+        var commit = BrowserPackageInput.GetCommitBytes(candidate);
+        Assert.True(MemoryMarshal.TryGetArray(commit, out var segment));
+        Assert.Same(storage, segment.Array);
+        Assert.True(commit.Span.SequenceEqual(archive));
+    }
+
+    [Fact]
     public void VerifiedProjectionCanOnlyUseTheWholeEditorStreamOnce()
     {
         var bytes = CreateCompressedArchive(1);

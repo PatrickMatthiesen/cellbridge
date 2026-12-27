@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text.Json;
 using CellBridge.AspNetCore;
 using CellBridge.Authentication;
@@ -150,6 +151,20 @@ public sealed class BrowserDownloadAndSaveMemoryTests
         Assert.True(JsonElement.DeepEquals(
             JsonSerializer.SerializeToElement(authored),
             JsonSerializer.SerializeToElement(projected)));
+    }
+
+    [Fact]
+    public void AuthoringProjectionCachesCalculationsUnderTheCommittedWorkbookHash()
+    {
+        using var template = new MemoryStream(OfficeDocumentTemplates.CreateExcelWorkbook(), writable: false);
+        using var original = BrowserWorkbook.Apply(template, [new("Sheet1", "A1", "=1+2", Formula: true)]);
+        using var candidate = BrowserWorkbook.AuthorForSave(original, new("freezePanes", "Sheet1", "B2"), int.MaxValue);
+        using var cache = new BrowserFormula.CalculationCache();
+
+        BrowserWorkbook.Read(candidate, cache: cache);
+
+        var key = Convert.ToHexString(SHA256.HashData(candidate.ToArray()));
+        Assert.NotNull(cache.Find(key));
     }
 
     private static async Task<byte[]> AssertDownloadAsync(HttpClient client, string url, string mediaType, string fileName)

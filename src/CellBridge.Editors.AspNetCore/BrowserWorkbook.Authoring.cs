@@ -35,7 +35,7 @@ internal static partial class BrowserWorkbook
         // Let the endpoint reject oversized edits without copying them first.
         // ZIP rewrites already provide a read-only, owned stream.
         if (!updated.CanWrite || updated.Length > maxBytes) return updated;
-        using (updated) return BrowserPackageInput.CreateOwnedStream(updated.ToArray());
+        return BrowserPackageInput.TakeAuthoringStream(updated);
     }
 
     internal static MemoryStream Author(Stream input, BrowserWorkbookEdit edit) =>

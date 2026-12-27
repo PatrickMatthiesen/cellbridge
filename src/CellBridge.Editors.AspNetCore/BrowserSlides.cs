@@ -117,7 +117,7 @@ internal static partial class BrowserSlides
         try
         {
             using var zip = new RawOfficeZip(inputPackage, Limits, budget);
-            using var stream = new MemoryStream(inputPackage.Bytes, writable: false);
+            using var stream = new MemoryStream(inputPackage.Bytes, 0, inputPackage.Length, writable: false);
             using var package = PresentationDocument.Open(stream, false, new OpenSettings
             {
                 MaxCharactersInPart = Limits.MaxPartBytes,
