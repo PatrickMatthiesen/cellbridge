@@ -24,10 +24,12 @@ public sealed class BrowserImageResponseTests
     private const string DigestHeader = "X-CellBridge-Image-Digest";
 
     [Theory]
-    [InlineData("word", "docx")]
-    [InlineData("slides", "pptx")]
-    [InlineData("workbooks", "xlsx")]
-    public async Task BrowserProjectionAndDeltaSaveLeaveMediaInStorage(string editor, string extension)
+    [InlineData("word", "docx", false)]
+    [InlineData("slides", "pptx", false)]
+    [InlineData("workbooks", "xlsx", false)]
+    [InlineData("slides", "pptx", true)]
+    [InlineData("workbooks", "xlsx", true)]
+    public async Task BrowserProjectionAndDeltaSaveLeaveMediaInStorage(string editor, string extension, bool operations)
     {
         var store = new RecordingStore();
         var service = new CellBridgeDocumentService(new(new InMemoryDocumentRepository(store), store));
@@ -37,12 +39,13 @@ public sealed class BrowserImageResponseTests
         var source = editor switch
         {
             "word" => WordPackage(false),
-            "slides" => SlidesPackage(),
+            "slides" => SlidesPackage(plainText: operations),
             _ => OfficeDocumentTemplates.CreateExcelWorkbook(),
         };
         var bytes = StoreMediaLast(source, editor == "workbooks");
         var original = Assert.IsType<DocumentHead>(await service.CreateAsync($"/shared/Lazy.{extension}", bytes, actor));
         var path = $"/api/{editor}/{original.ResourceId:D}";
+        if (operations) path += "/operations";
         await using var before = Assert.IsType<ChunkMapStream>(await service.Provider.Packages.OpenReadAsync(original.Package));
         var images = before.ZipIndex!.Entries.Where(e => e.FullName.EndsWith(".png", StringComparison.OrdinalIgnoreCase)).ToArray();
         Assert.NotEmpty(images);
@@ -52,7 +55,7 @@ public sealed class BrowserImageResponseTests
         var initial = await owner.GetFromJsonAsync<JsonElement>(path);
         Assert.DoesNotContain(store.Opened, media.Contains);
 
-        if (editor != "workbooks")
+        if (!operations && editor != "workbooks")
         {
             var url = ImageUrls(initial, editor == "word", false)[0]!;
             var expected = LargePng((byte)'a');
@@ -71,10 +74,9 @@ public sealed class BrowserImageResponseTests
 
         store.Opened.Clear();
         var change = new string(new Random(5).GetItems("abcde0123456789".ToCharArray(), 10240));
-        using var response = editor == "workbooks"
-            ? await SaveWorkbookAsync()
-            : await PostAsync(owner, path, initial, editor == "word", change);
+        using var response = await SaveAsync();
         var (saved, _) = await ReadAsync(response);
+        if (operations) Assert.Equal("success", saved.GetProperty("status").GetString());
         Assert.NotEqual(Version(initial), Version(saved));
         Assert.DoesNotContain(store.Opened, media.Contains);
         var current = await service.GetDocumentMetadataAsync(original.ResourceId, actor);
@@ -89,14 +91,35 @@ public sealed class BrowserImageResponseTests
         }
         Assert.DoesNotContain(store.Opened, media.Contains);
 
-        async Task<HttpResponseMessage> SaveWorkbookAsync()
+        async Task<HttpResponseMessage> SaveAsync()
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post, path)
+            var version = Version(initial);
+            if (!operations)
             {
-                Content = JsonContent.Create(new { version = Version(initial),
+                if (editor != "workbooks") return await PostAsync(owner, path, initial, editor == "word", change);
+                return await SendAsync(new { version,
                     changes = new[] { new { sheet = "Sheet1", address = "A1", value = change, formula = false },
-                        new { sheet = "Sheet1", address = "B1", value = "=1+1", formula = true } } })
-            };
+                        new { sheet = "Sheet1", address = "B1", value = "=1+1", formula = true } } });
+            }
+
+            using var listing = await SendAsync(new { operation = editor == "slides" ? "listSlides" : "listSheets" });
+            var (items, _) = await ReadAsync(listing);
+            Assert.Equal("success", items.GetProperty("status").GetString());
+            Assert.DoesNotContain(store.Opened, media.Contains);
+            if (editor == "slides")
+            {
+                var slideId = items.GetProperty("slides")[0].GetProperty("id").GetUInt32();
+                return await SendAsync(new { operation = "setShapeText", version, slideId,
+                    shapeId = SlidesTestDeck.TextShapeId, text = change });
+            }
+            var sheetId = items.GetProperty("sheets")[0].GetProperty("sheetId").GetUInt32();
+            var edits = new[] { new { address = "A1", value = new { type = "string", rawValue = change } } };
+            return await SendAsync(new { operation = "setCells", version, sheets = new[] { new { sheetId, edits } } });
+        }
+
+        async Task<HttpResponseMessage> SendAsync(object body)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(body) };
             request.Headers.Add(AuthenticationServices.AntiforgeryHeader, initial.GetProperty("csrfToken").GetString());
             return await owner.SendAsync(request);
         }
@@ -852,7 +875,7 @@ public sealed class BrowserImageResponseTests
         return (JsonSerializer.Deserialize<JsonElement>(bytes), bytes.Length);
     }
 
-    private static byte[] SlidesPackage(int? imageSize = null)
+    private static byte[] SlidesPackage(int? imageSize = null, bool plainText = false)
     {
         using var stream = new MemoryStream();
         stream.Write(SlidesTestDeck.CreateWithContent());
@@ -860,6 +883,8 @@ public sealed class BrowserImageResponseTests
         using (var document = PresentationDocument.Open(stream, isEditable: true))
         {
             var slide = Assert.Single(SlidesTestDeck.OrderedSlides(document));
+            if (plainText)
+                Assert.Single(slide.Slide!.Descendants<DocumentFormat.OpenXml.Drawing.Field>()).Parent!.Remove();
             using var png = new MemoryStream(LargePng((byte)'a', imageSize));
             Assert.Single(slide.ImageParts).FeedData(png);
         }

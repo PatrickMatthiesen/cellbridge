@@ -1,9 +1,12 @@
 using System.Xml;
+using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.Client.Excel;
 
 internal static class ExcelDocumentPackage
 {
+    private const string SizeError = "The workbook exceeds the Excel package size limit.";
+
     internal static (ExcelDocumentResult Result, MemoryStream? UpdatedPackage) Execute(Stream input,
         ExcelDocumentCommand command, string version, bool canEdit, ExcelWorkbookLimits? limits = null,
         CancellationToken cancellationToken = default)
@@ -14,8 +17,20 @@ internal static class ExcelDocumentPackage
         limits ??= new ExcelWorkbookLimits();
         limits.Validate();
         var maxBytes = Math.Min(limits.MaxPackageBytes, limits.MaxSessionBytes / 2);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (input is ChunkMapStream { ZipIndex: not null, CanSeek: true, Position: 0 } indexed)
+        {
+            if (indexed.Length > Math.Min(maxBytes, Array.MaxLength))
+                return (Unsupported(SizeError, version), null);
+
+            var editorInput = RawOfficeZip.EditorInput.Read(indexed, maxBytes, SizeError);
+            return ExecuteCore(budget => new ExcelPackage(editorInput, limits, budget),
+                static workbook => workbook.SaveForEditor(), command, version, canEdit, limits,
+                limits.MaxCellsPerOperation, cancellationToken);
+        }
+
         if (BrowserPackageInput.TryRead(input, maxBytes, cancellationToken) is not { } package)
-            return (Unsupported("The workbook exceeds the Excel package size limit.", version), null);
+            return (Unsupported(SizeError, version), null);
 
         var (result, updated) = Execute(new RawOfficeZip.Snapshot(package.Bytes), command, version, canEdit, limits, limits.MaxCellsPerOperation,
             cancellationToken, package.BufferCapacity);
@@ -29,14 +44,26 @@ internal static class ExcelDocumentPackage
         if (Reject(command, version, canEdit) is { } rejection)
             return (rejection, null);
 
+        return ExecuteCore(budget =>
+        {
+            budget.Charge(input.Bytes.LongLength + inputBufferCapacity);
+            return new ExcelPackage(input, limits, budget, requireStandardWorkbook: true);
+        }, static workbook => workbook.Save(), command, version, canEdit, limits, maxReadCells, cancellationToken);
+    }
+
+    private static (ExcelDocumentResult Result, TPackage? UpdatedPackage) ExecuteCore<TPackage>(
+        Func<PackageMemoryBudget, ExcelPackage> open, Func<ExcelPackage, TPackage> save,
+        ExcelDocumentCommand command, string version, bool canEdit, ExcelWorkbookLimits limits, int maxReadCells,
+        CancellationToken cancellationToken) where TPackage : class
+    {
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
             var budget = new PackageMemoryBudget(limits.MaxSessionBytes);
-            budget.Charge(input.Bytes.LongLength + inputBufferCapacity);
-            using var workbook = new ExcelPackage(input, limits, budget, requireStandardWorkbook: true);
+            using var workbook = open(budget);
             var sheets = workbook.Worksheets();
             canEdit = canEdit && !workbook.BlocksPlainEdits();
+            cancellationToken.ThrowIfCancellationRequested();
             if (command.IsWrite && !canEdit)
                 return (Unsupported("The workbook is protected, signed, or tracks revisions.", version), null);
 
@@ -49,20 +76,22 @@ internal static class ExcelDocumentPackage
                     var target = GetWorksheet(workbook, command.SheetId!.Value);
                     var cells = ExcelWorkbook.ReadRange(target, command.Range!,
                         Math.Min(maxReadCells, limits.MaxCellsPerOperation), budget, cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
                     return (result with { Cells = cells, CanEdit = canEdit && !target.IsProtected }, null);
                 case ExcelDocumentOperation.AddSheet:
                     var sheetId = workbook.AddSheet(command.SheetName!);
                     cancellationToken.ThrowIfCancellationRequested();
-                    return (result with { AddedSheetId = sheetId }, workbook.Save());
+                    return (result with { AddedSheetId = sheetId }, save(workbook));
                 case ExcelDocumentOperation.ClearRange:
                     var edits = CellRange.Parse(command.Range!).Enumerate(limits.MaxCellsPerOperation)
                         .Select(address => new ExcelCellEdit(address.ToString(), ExcelCellValue.Blank));
-                    return (result, Apply(workbook, [(command.SheetId!.Value, edits)], limits, budget, cancellationToken));
+                    return (result, Apply(workbook, [(command.SheetId!.Value, edits)], limits, budget, cancellationToken)
+                        ? save(workbook) : null);
                 case ExcelDocumentOperation.SetCells:
                     var groups = command.Sheets!.Select(group => group is null || group.Edits is not { Count: > 0 }
                         ? throw new ArgumentException("Each worksheet group must contain cell edits.")
                         : (group.SheetId, (IEnumerable<ExcelCellEdit>)group.Edits));
-                    return (result, Apply(workbook, groups, limits, budget, cancellationToken));
+                    return (result, Apply(workbook, groups, limits, budget, cancellationToken) ? save(workbook) : null);
                 default:
                     return (InvalidCommand(), null);
             }
@@ -82,7 +111,7 @@ internal static class ExcelDocumentPackage
         }
     }
 
-    private static byte[]? Apply(ExcelPackage workbook, IEnumerable<(uint SheetId, IEnumerable<ExcelCellEdit> Edits)> groups,
+    private static bool Apply(ExcelPackage workbook, IEnumerable<(uint SheetId, IEnumerable<ExcelCellEdit> Edits)> groups,
         ExcelWorkbookLimits limits, PackageMemoryBudget budget, CancellationToken cancellationToken)
     {
         var targets = new Dictionary<uint, (ExcelWorksheet Sheet, Dictionary<CellAddress, ExcelCellValue> Edits)>();
@@ -113,12 +142,13 @@ internal static class ExcelDocumentPackage
             cancellationToken.ThrowIfCancellationRequested();
             changed |= ExcelWorkbook.ApplyChangedCells(workbook, sheetId, target.Sheet, target.Edits);
         }
+        cancellationToken.ThrowIfCancellationRequested();
         if (!changed)
-            return null;
+            return false;
 
         workbook.RequestRecalculation();
         cancellationToken.ThrowIfCancellationRequested();
-        return workbook.Save();
+        return true;
     }
 
     private static ExcelWorksheet GetWorksheet(ExcelPackage workbook, uint sheetId)

@@ -314,13 +314,17 @@ size and CRC checks. Both reused and freshly verified expanded sizes count
 toward `MaxDocumentBytes`. These checks do not certify every Office XML part
 or establish desktop compatibility.
 
-The browser editors read XML from this stream. Word and PowerPoint can
+The browser editors and the Excel and PowerPoint operations endpoints read
+XML from this stream. Word and PowerPoint can
 project image URLs and dimensions from the verified index. An authorized
 `/images/{digest}` request fetches the selected image on demand. A matching
 `If-None-Match` can return 304 from the authorized projection. Rewrites
 combine replacement records and a rebuilt directory with existing file
-ranges. Complete retained leaves keep their group identities. Cuts through
-a leaf require reading and reframing the surviving bytes. Whole-file imports
+ranges. A save can reference a self-contained leaf group directly. If a
+retained group has other bindings or a separate BLOB, the save inherits
+the selected parent revision to preserve its effective object definitions.
+Repeated saves that retain such a group extend the revision chain. Cuts
+through a leaf require reading and reframing the surviving bytes. Whole-file imports
 isolate binary records and large ZIP entries to improve reuse. Excel SDK edits
 collect changed and deleted parts in a writable overlay. Standalone byte
 inputs and interleaved OPC pieces can require a contiguous package.
