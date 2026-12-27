@@ -175,7 +175,7 @@ public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
             command.Text.Contains("jsonb_extract_path_text", StringComparison.OrdinalIgnoreCase));
         interceptor.Clear();
         await engine.QueryAsync(database.AdminActor, workspace, definition.Id,
-            new(Filters: [new(integer.Id, FilterOperator.GreaterOrEqual, JsonValue.Create(42L))]));
+            new(Filters: [new(integer.Id, FilterOperator.GreaterOrEqual, JsonNode.Parse("42"))]));
         var second = Assert.Single(interceptor.Commands, command =>
             command.Text.Contains("jsonb_extract_path_text", StringComparison.OrdinalIgnoreCase));
 
@@ -184,6 +184,32 @@ public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
         Assert.Contains(42L, second.ParameterValues);
         Assert.DoesNotContain(" >= 41", first.Text, StringComparison.Ordinal);
         Assert.DoesNotContain(" >= 42", second.Text, StringComparison.Ordinal);
+    }
+
+    [PostgreSqlFact]
+    public async Task NativeAndParsedFilterLiteralsMatchStoredValues()
+    {
+        var (definition, records) = await TypedRecordsAsync();
+        var cases = new (ListFieldType Type, JsonNode Value, int RecordIndex)[]
+        {
+            (ListFieldType.Integer, JsonValue.Create((ulong)long.MaxValue)!, 6),
+            (ListFieldType.Decimal, JsonValue.Create(1e-12d)!, 5),
+            (ListFieldType.Decimal, JsonValue.Create(9999999999999999999999999999m)!, 6),
+            (ListFieldType.Text, JsonValue.Create("a😀")!, 3),
+            (ListFieldType.Date, JsonValue.Create(new DateOnly(2024, 2, 29))!, 4)
+        };
+        foreach (var (type, literal, recordIndex) in cases)
+        {
+            var field = definition.Fields.Single(field => field.Type == type);
+            foreach (var value in new[] { literal, JsonNode.Parse(literal.ToJsonString()) })
+            {
+                var query = new ListQuery(Filters: [new(field.Id, FilterOperator.Equal, value)]);
+                var page = await database.Engine.QueryAsync(database.AdminActor, definition.WorkspaceId, definition.Id, query);
+                Assert.Equal(records[recordIndex].Id, Assert.Single(page.Records).Id);
+                Assert.Equal(records[recordIndex].Id,
+                    Assert.Single(ListQueryEvaluator.Query(definition, records, query, new ListLimits()).Records).Id);
+            }
+        }
     }
 
     [PostgreSqlFact]

@@ -98,31 +98,6 @@ public static class ListQueryEvaluator
 
     private static object? Normalize(ListField field, JsonNode? node)
     {
-        if (node is null) return null;
-        // Parsed JSON and common CLR-backed JsonValues expose their scalar directly.
-        // Preserve the validator's conversion for other valid CLR numeric shapes.
-        if (node is JsonValue value)
-        {
-            switch (field.Type)
-            {
-                case ListFieldType.Integer:
-                    if (value.TryGetValue<long>(out var integer)) return integer;
-                    if (value.TryGetValue<int>(out var smallInteger)) return (long)smallInteger;
-                    break;
-                case ListFieldType.Decimal:
-                    if (value.TryGetValue<decimal>(out var number)) return number;
-                    if (value.TryGetValue<long>(out var longNumber)) return (decimal)longNumber;
-                    if (value.TryGetValue<int>(out var intNumber)) return (decimal)intNumber;
-                    break;
-                case ListFieldType.Boolean:
-                    if (value.TryGetValue<bool>(out var boolean)) return boolean;
-                    break;
-                default:
-                    if (value.TryGetValue<string>(out var text))
-                        return field.Type == ListFieldType.Timestamp ? DateTimeOffset.Parse(text, CultureInfo.InvariantCulture) : text;
-                    break;
-            }
-        }
         var scalar = ListValidation.Scalar(field, node);
         return field.Type == ListFieldType.Timestamp && scalar is string timestamp
             ? DateTimeOffset.Parse(timestamp, CultureInfo.InvariantCulture) : scalar;

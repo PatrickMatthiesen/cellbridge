@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json.Nodes;
 using CellBridge.Lists;
 
@@ -141,6 +142,51 @@ public class ValidationTests
         Reject(() => ListValidation.ValidateDefinition(Definition() with { Name = "bad\u0000name" }, new ListLimits()));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Record_limit_counts_exact_json_bytes_across_writer_buffers(bool parsed)
+    {
+        var fields = Enumerable.Range(1, 4)
+            .Select(index => new ListField(new Guid(index, 0, 0, new byte[8]), $"Field {index}", ListFieldType.Text, MaxLength: 4096))
+            .ToArray();
+        var definition = Definition() with { Fields = fields };
+        var text = string.Concat(Enumerable.Repeat("é😀<&\"\\\n", 300));
+        var values = new JsonObject();
+        foreach (var field in fields)
+            values[field.Id.ToString("D")] = text;
+        if (parsed) values = JsonNode.Parse(values.ToJsonString())!.AsObject();
+        var bytes = Encoding.UTF8.GetByteCount(values.ToJsonString());
+
+        ListValidation.ValidateValues(definition, values, new ListLimits { MaxRecordBytes = bytes });
+        Reject(() => ListValidation.ValidateValues(definition, values, new ListLimits { MaxRecordBytes = bytes - 1 }), ListFailure.Limit);
+    }
+
+    [Fact]
+    public void Native_number_validation_uses_the_json_number_spelling()
+    {
+        var integer = Definition(ListFieldType.Integer);
+        var limits = new ListLimits();
+        var values = new JsonObject();
+        var key = Field.ToString("D");
+        foreach (var value in new JsonNode?[] { (byte)42, (uint)42, (ulong)long.MaxValue, 42m, 42d })
+        {
+            values[key] = value;
+            ListValidation.ValidateValues(integer, values, limits);
+        }
+        foreach (var value in new JsonNode?[] { (ulong)long.MaxValue + 1, 42.0m, 1e18d })
+        {
+            values[key] = value;
+            Reject(() => ListValidation.ValidateValues(integer, values, limits));
+        }
+
+        var number = Definition(ListFieldType.Decimal);
+        values[key] = 0.1d;
+        ListValidation.ValidateValues(number, values, limits);
+        values[key] = 0.0000000000001d;
+        Reject(() => ListValidation.ValidateValues(number, values, limits));
+    }
+
     [Fact]
     public void Choice_ids_and_reference_targets_are_checked()
     {
@@ -167,6 +213,22 @@ public class ValidationTests
         Assert.NotEqual(ListValidation.CreateDigest(request), ListValidation.CreateDigest(request with { SchemaVersion = 2 }));
         Assert.NotEqual(ListValidation.CreateDigest(request), ListValidation.CreateDigest(request with { Id = Workspace }));
         Reject(() => ListValidation.CreateDigest(request with { Values = Values("1.00000000000000000000000000001") }));
+    }
+
+    [Fact]
+    public void Digest_matches_existing_receipts_for_mixed_native_and_parsed_scalars()
+    {
+        var values = new JsonObject
+        {
+            ["30000000-0000-0000-0000-000000000004"] = null,
+            ["30000000-0000-0000-0000-000000000003"] = long.MaxValue,
+            ["30000000-0000-0000-0000-000000000002"] = JsonNode.Parse("1e-12"),
+            [Field.ToString("D")] = "é😀 <&\"\\\n"
+        };
+        var request = new CreateRecordRequest(List, 1, values);
+        const string digest = "214713b7a53941ab82ea4ca74063e4774aaf6d364a6b6101915ccce241ec672c";
+        Assert.Equal(digest, ListValidation.CreateDigest(request));
+        Assert.Equal(digest, ListValidation.CreateDigest(request with { Values = JsonNode.Parse(values.ToJsonString())!.AsObject() }));
     }
 
     [Fact]

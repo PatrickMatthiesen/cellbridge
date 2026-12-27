@@ -1,4 +1,7 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using CellBridge.Lists;
 using static CellBridge.Lists.Tests.ValidationTests;
 
@@ -65,6 +68,57 @@ public class MergeAndQueryTests
         Assert.Empty(preview.SuggestedChanges);
         var result = ListQueryEvaluator.Query(definition, [Record(1, Values("1.00")), Record(2, Values("2"))], new(Filters: [new(Field, FilterOperator.Equal, JsonNode.Parse("1e0"))]), new ListLimits());
         Assert.Equal(1, Assert.Single(result.Records).Number);
+    }
+
+    [Fact]
+    public void Merge_and_query_compare_the_json_value_emitted_by_custom_converters()
+    {
+        var options = new JsonSerializerOptions
+        {
+            TypeInfoResolver = new DefaultJsonTypeInfoResolver(),
+            Converters = { new IncrementingNumberConverter() }
+        };
+        var typeInfo = (JsonTypeInfo<int>)options.GetTypeInfo(typeof(int));
+        var definition = Definition(ListFieldType.Integer);
+        var custom = JsonValue.Create(41, typeInfo);
+        var current = Record(1, Values("42"));
+        var other = Record(2, Values("41"));
+        var preview = ListMerge.Preview(definition, current, new(1, Values("42"), [new(Field, custom)]), new ListLimits());
+        Assert.False(Assert.Single(preview.Fields).Conflict);
+        Assert.Empty(preview.SuggestedChanges);
+
+        var result = ListQueryEvaluator.Query(definition, [current, other],
+            new(Filters: [new(Field, FilterOperator.Equal, custom)]), new ListLimits());
+        Assert.Equal(current.Id, Assert.Single(result.Records).Id);
+    }
+
+    [Fact]
+    public void Core_query_compares_native_numbers_using_their_json_precision()
+    {
+        var decimalRecords = new[] { Record(1, Values("0.1")), Record(2, Values("0.100000000001")) };
+        foreach (var value in new JsonNode?[] { 0.1m, 0.1d, 0.1f, JsonNode.Parse("1e-1") })
+        {
+            var result = ListQueryEvaluator.Query(Definition(ListFieldType.Decimal), decimalRecords,
+                new(Filters: [new(Field, FilterOperator.Equal, value)]), new ListLimits());
+            Assert.Equal(1, Assert.Single(result.Records).Number);
+        }
+
+        var integerRecords = new[] { Record(1, Values("9223372036854775807")), Record(2, Values("9223372036854775806")) };
+        foreach (var value in new JsonNode?[] { long.MaxValue, (ulong)long.MaxValue, (decimal)long.MaxValue })
+        {
+            var result = ListQueryEvaluator.Query(Definition(ListFieldType.Integer), integerRecords,
+                new(Filters: [new(Field, FilterOperator.Equal, value)]), new ListLimits());
+            Assert.Equal(1, Assert.Single(result.Records).Number);
+        }
+    }
+
+    private sealed class IncrementingNumberConverter : JsonConverter<int>
+    {
+        public override int Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+            reader.GetInt32() - 1;
+
+        public override void Write(Utf8JsonWriter writer, int value, JsonSerializerOptions options) =>
+            writer.WriteNumberValue(value + 1);
     }
 
     [Fact]

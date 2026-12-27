@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Text;
 using System.Globalization;
 using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
@@ -12,6 +14,20 @@ public static class ListValidation
 {
     public const int DecimalPrecision = 28;
     public const int DecimalScale = 12;
+
+    private static readonly Type StringValueType = JsonValue.Create("")!.GetType();
+    private static readonly Type BooleanValueType = JsonValue.Create(false)!.GetType();
+    private static readonly Type Int32ValueType = JsonValue.Create(0)!.GetType();
+    private static readonly Type Int64ValueType = JsonValue.Create(0L)!.GetType();
+    private static readonly Type DecimalValueType = JsonValue.Create(0m)!.GetType();
+    private static readonly HashSet<Type> NumericValueTypes =
+    [
+        JsonValue.Create((byte)0)!.GetType(), JsonValue.Create((sbyte)0)!.GetType(),
+        JsonValue.Create((short)0)!.GetType(), JsonValue.Create((ushort)0)!.GetType(),
+        Int32ValueType, JsonValue.Create(0U)!.GetType(),
+        Int64ValueType, JsonValue.Create(0UL)!.GetType(),
+        DecimalValueType, JsonValue.Create(0f)!.GetType(), JsonValue.Create(0d)!.GetType()
+    ];
 
     public static void ValidateDefinition(ListDefinition definition, ListLimits limits)
     {
@@ -84,7 +100,13 @@ public static class ListValidation
     public static void ValidateValues(ListDefinition definition, JsonObject values, ListLimits limits)
     {
         ArgumentNullException.ThrowIfNull(values);
-        Budget(Encoding.UTF8.GetByteCount(values.ToJsonString()) <= limits.MaxRecordBytes, "Record exceeds the configured byte limit.");
+        using (var buffer = new CountingBuffer())
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            values.WriteTo(writer);
+            writer.Flush();
+            Budget(writer.BytesCommitted <= limits.MaxRecordBytes, "Record exceeds the configured byte limit.");
+        }
         var fields = definition.Fields.ToDictionary(f => f.Id);
         foreach (var value in values)
         {
@@ -138,7 +160,7 @@ public static class ListValidation
     public static string CreateDigest(CreateRecordRequest request)
     {
         Require(request.Id != Guid.Empty && request.SchemaVersion > 0 && request.Values is not null, "Invalid create identity or schema version.");
-        using var buffer = new MemoryStream();
+        var buffer = new ArrayBufferWriter<byte>();
         using (var writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
@@ -148,7 +170,9 @@ public static class ListValidation
             WriteCanonical(writer, request.Values!);
             writer.WriteEndObject();
         }
-        return Convert.ToHexStringLower(SHA256.HashData(buffer.ToArray()));
+        Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+        SHA256.HashData(buffer.WrittenSpan, digest);
+        return Convert.ToHexStringLower(digest);
     }
 
     internal static void ValidateChanges(ListDefinition definition, IReadOnlyList<FieldChange> changes, ListLimits limits)
@@ -170,8 +194,39 @@ public static class ListValidation
     internal static object? Scalar(ListField field, JsonNode? value)
     {
         if (value is null) return null;
-        using var document = JsonDocument.Parse(value.ToJsonString());
-        var json = document.RootElement;
+        if (value is JsonValue scalar)
+        {
+            // A custom JsonValue can hold the same CLR type and use a converter that writes
+            // a different JSON value. Use direct CLR getters for built-in primitives only.
+            var valueType = scalar.GetType();
+            if (valueType == StringValueType &&
+                field.Type is not (ListFieldType.Integer or ListFieldType.Decimal or ListFieldType.Boolean))
+            {
+                var text = scalar.GetValue<string>();
+                if (IsWellFormedText(text)) return text;
+            }
+            if (valueType == BooleanValueType && field.Type == ListFieldType.Boolean)
+                return scalar.GetValue<bool>();
+            switch (field.Type)
+            {
+                case ListFieldType.Integer when valueType == Int32ValueType: return (long)scalar.GetValue<int>();
+                case ListFieldType.Integer when valueType == Int64ValueType: return scalar.GetValue<long>();
+                case ListFieldType.Decimal when valueType == Int32ValueType: return (decimal)scalar.GetValue<int>();
+                case ListFieldType.Decimal when valueType == Int64ValueType: return (decimal)scalar.GetValue<long>();
+                case ListFieldType.Decimal when valueType == DecimalValueType: return scalar.GetValue<decimal>();
+            }
+            if (field.Type is ListFieldType.Integer or ListFieldType.Decimal)
+            {
+                Span<byte> token = stackalloc byte[32];
+                if (TryFormatNativeNumber(scalar, token, out var length))
+                {
+                    var reader = ReadNumber(token[..length]);
+                    return field.Type == ListFieldType.Integer ? (object)reader.GetInt64() : reader.GetDecimal();
+                }
+            }
+        }
+
+        var json = SerializedElement(value);
         return field.Type switch
         {
             ListFieldType.Integer => json.GetInt64(),
@@ -179,6 +234,48 @@ public static class ListValidation
             ListFieldType.Boolean => json.GetBoolean(),
             _ => json.GetString()
         };
+    }
+
+    private static bool TryFormatNativeNumber(JsonValue value, Span<byte> token, out int length)
+    {
+        length = 0;
+        if (!NumericValueTypes.Contains(value.GetType())) return false;
+        // Use the writer's number formats. In particular, a floating-point cast
+        // can lose digits, and a whole decimal can serialize with a fractional scale.
+        return value.GetValue<object>() switch
+        {
+            byte number => Utf8Formatter.TryFormat(number, token, out length),
+            sbyte number => Utf8Formatter.TryFormat(number, token, out length),
+            short number => Utf8Formatter.TryFormat(number, token, out length),
+            ushort number => Utf8Formatter.TryFormat(number, token, out length),
+            int number => Utf8Formatter.TryFormat(number, token, out length),
+            uint number => Utf8Formatter.TryFormat(number, token, out length),
+            long number => Utf8Formatter.TryFormat(number, token, out length),
+            ulong number => Utf8Formatter.TryFormat(number, token, out length),
+            decimal number => Utf8Formatter.TryFormat(number, token, out length),
+            float number when float.IsFinite(number) => Utf8Formatter.TryFormat(number, token, out length),
+            double number when double.IsFinite(number) => Utf8Formatter.TryFormat(number, token, out length),
+            _ => false
+        };
+    }
+
+    private static Utf8JsonReader ReadNumber(ReadOnlySpan<byte> token)
+    {
+        var reader = new Utf8JsonReader(token);
+        reader.Read();
+        return reader;
+    }
+
+    private static JsonElement SerializedElement(JsonNode value)
+    {
+        if (value is JsonValue scalar && scalar.TryGetValue<JsonElement>(out var element))
+            return element;
+
+        // Keep the node's serializer settings, including any converter supplied at creation.
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+            value.WriteTo(writer);
+        return JsonElement.Parse(buffer.WrittenSpan);
     }
 
     internal static void Require([DoesNotReturnIf(false)] bool condition, string message)
@@ -216,16 +313,32 @@ public static class ListValidation
     private static void ValidateValue(ListField field, JsonNode? value)
     {
         if (value is null) { Require(!field.Required, "A required field cannot be null."); return; }
+        string? text = null;
         try
         {
             if (value is JsonValue scalar && scalar.TryGetValue<string>(out var originalText))
+            {
                 Require(IsWellFormedText(originalText), "Text contains a character that cannot be stored losslessly.");
+                if (scalar.GetType() == StringValueType || scalar.TryGetValue<JsonElement>(out _))
+                    text = originalText;
+            }
         }
         catch (InvalidOperationException) { throw new ListException(ListFailure.Validation, "Text encoding is invalid."); }
         catch (ArgumentException) { throw new ListException(ListFailure.Validation, "Text encoding is invalid."); }
-        using var document = JsonDocument.Parse(value.ToJsonString());
-        var json = document.RootElement;
-        var text = json.ValueKind == JsonValueKind.String ? json.GetString()! : null;
+        if (field.Type == ListFieldType.Boolean && value.GetType() == BooleanValueType) return;
+        if (field.Type is ListFieldType.Integer or ListFieldType.Decimal && value is JsonValue number)
+        {
+            Span<byte> token = stackalloc byte[32];
+            if (TryFormatNativeNumber(number, token, out var length))
+            {
+                var span = token[..length];
+                Require(field.Type == ListFieldType.Integer ? ReadNumber(span).TryGetInt64(out _) : ValidDecimal(Encoding.UTF8.GetString(span)),
+                    "Field value does not match its declared type or bounds.");
+                return;
+            }
+        }
+        var json = text is null ? SerializedElement(value) : default;
+        if (json.ValueKind == JsonValueKind.String) text = json.GetString();
         var valid = field.Type switch
         {
             ListFieldType.Text => text is not null && text.Length <= field.MaxLength && IsWellFormedText(text),
@@ -269,8 +382,9 @@ public static class ListValidation
             Require(Guid.TryParseExact(property.Key, "D", out var id) && property.Key == id.ToString("D"), "Value keys must be canonical field UUIDs.");
             writer.WritePropertyName(property.Key);
             if (property.Value is null) { writer.WriteNullValue(); continue; }
-            using var document = JsonDocument.Parse(property.Value.ToJsonString());
-            var value = document.RootElement;
+            if (property.Value.GetType() == StringValueType) { writer.WriteStringValue(property.Value.GetValue<string>()); continue; }
+            if (property.Value.GetType() == BooleanValueType) { writer.WriteBooleanValue(property.Value.GetValue<bool>()); continue; }
+            var value = SerializedElement(property.Value);
             switch (value.ValueKind)
             {
                 case JsonValueKind.String: writer.WriteStringValue(value.GetString()); break;
@@ -284,5 +398,32 @@ public static class ListValidation
             }
         }
         writer.WriteEndObject();
+    }
+
+    private sealed class CountingBuffer : IBufferWriter<byte>, IDisposable
+    {
+        private byte[] _buffer = [];
+
+        // Utf8JsonWriter keeps the committed byte count. Reuse scratch space after each commit.
+        public void Advance(int count) { }
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            sizeHint = Math.Max(1, sizeHint);
+            if (_buffer.Length < sizeHint)
+            {
+                var previous = _buffer;
+                _buffer = ArrayPool<byte>.Shared.Rent(sizeHint);
+                if (previous.Length > 0) ArrayPool<byte>.Shared.Return(previous, clearArray: true);
+            }
+            return _buffer;
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+
+        public void Dispose()
+        {
+            if (_buffer.Length > 0) ArrayPool<byte>.Shared.Return(_buffer, clearArray: true);
+        }
     }
 }
