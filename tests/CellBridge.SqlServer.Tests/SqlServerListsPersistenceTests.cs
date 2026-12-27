@@ -60,7 +60,7 @@ public sealed class SqlServerListsPersistenceTests(SqlServerFixture fixture)
     }
 
     [Fact]
-    public async Task ReceiptExpiryMigrationIndexesExistingRecordsWithoutChangingWorkspaceData()
+    public async Task ReceiptExpiryAndHistoryMigrationsPreserveExistingRecords()
     {
         database = await fixture.CreateDatabaseAsync();
         var options = Options();
@@ -80,12 +80,21 @@ public sealed class SqlServerListsPersistenceTests(SqlServerFixture fixture)
                 """);
             await original.CommitAsync();
         }
+        await using (var prior = new SqlServerListDbContext(options))
+            await prior.GetService<IMigrator>().MigrateAsync("20261226000000_ReceiptExpiry");
         await new SqlServerListMigrator(options).MigrateAsync();
         await using var scope = await SqlServerListWorkspaceTransaction.OpenAsync(options, first);
         Assert.Equal("Retained", (await scope.Context.Workspaces.SingleAsync()).Name);
         Assert.Equal("subject ", (await scope.Context.Memberships.SingleAsync()).Subject);
         var row = await scope.Context.Records.SingleAsync();
         Assert.Equal((record, 3L, 7L, json), (row.RecordId, row.Revision, row.Number, row.ValuesJson));
+        Assert.Empty(await scope.Context.RecordRevisions.ToListAsync());
+        Assert.Empty(await scope.Context.DeletedRecords.ToListAsync());
+        Assert.Equal(2, await scope.Context.Database.SqlQueryRaw<int>("""
+            SELECT COUNT(*) AS Value FROM sys.security_policies
+            WHERE schema_id=SCHEMA_ID('cellbridge_lists') AND is_enabled=1 AND is_schema_bound=1
+                AND name IN ('record_revisions_isolation','deleted_records_isolation')
+            """).SingleAsync());
         Assert.Equal(record, scope.Context.Entry(row).Property<Guid>(SqlServerListDbContext.RecordIdKey).CurrentValue);
         Assert.Equal("workspace_id,list_id,record_id_key", await scope.Context.Database.SqlQueryRaw<string>("""
             SELECT STRING_AGG(COL_NAME(c.object_id,c.column_id), ',') WITHIN GROUP (ORDER BY c.key_ordinal) AS Value

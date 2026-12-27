@@ -48,7 +48,8 @@ internal sealed partial class EfListEngine
                         WHERE predicate.object_id=policy.object_id
                             AND target.schema_id=ns.schema_id AND policy.name=target.name+'_isolation'
                             AND target.name IN ('workspaces','memberships','lists','list_schemas','list_counters','list_grants',
-                                'records','record_tombstones','create_receipts','record_references','saved_views','audit_events'))
+                                'records','record_tombstones','create_receipts','record_references','saved_views','audit_events',
+                                'record_revisions','deleted_records'))
                     AND (SELECT COUNT(*) FROM sys.security_predicates predicate WHERE predicate.object_id=policy.object_id)=3
               ) AS Policies,
               (
@@ -81,7 +82,7 @@ internal sealed partial class EfListEngine
             throw new ListException(ListFailure.Unavailable, $"Missing SQL Server Lists runtime permission: {check.Missing}.");
         if (check.Excess is not null)
             throw new ListException(ListFailure.Unavailable, $"Excess SQL Server Lists runtime permission: {check.Excess}.");
-        if (check.Versions != 1 || check.Policies != 12 || check.Triggers != 1) throw InvalidStored();
+        if (check.Versions != 1 || check.Policies != 14 || check.Triggers != 1) throw InvalidStored();
     }
 
     private sealed class ConfigurationCheck
@@ -116,6 +117,8 @@ internal sealed partial class EfListEngine
         ("uuid_key", ["EXECUTE"]),
         ("key_compare", ["EXECUTE"]),
         ("record_tombstones", ["SELECT", "INSERT"]),
+        ("record_revisions", ["SELECT", "INSERT", "DELETE"]),
+        ("deleted_records", ["SELECT", "INSERT", "DELETE"]),
         ("create_receipts", ["SELECT", "INSERT", "DELETE"]),
         ("audit_events", ["SELECT", "INSERT"])
     ];

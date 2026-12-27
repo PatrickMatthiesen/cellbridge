@@ -562,22 +562,23 @@ public sealed class PostgreSqlListEngineTests(ListDatabaseFixture database)
                 JsonNode.Parse("1000000000000000000000000000"))]));
         var afterEquivalentUpdate = await database.GetWorkspaceBytesAsync(workspace);
         var updateAuditBytes = AuditBytes(database.AdminActor.Subject, "record.update", 1);
-        Assert.Equal(updateAuditBytes, afterEquivalentUpdate - afterCreate);
-
         var smaller = NumberValues(field, "1e26");
         var previousJsonBytes = await database.GetCanonicalJsonBytesAsync(NumberValues(field,
             "1000000000000000000000000000").ToJsonString());
         var smallerJsonBytes = await database.GetCanonicalJsonBytesAsync(smaller.ToJsonString());
+        var actorBytes = System.Text.Encoding.UTF8.GetByteCount(database.AdminActor.Subject);
+        var archiveMetadata = 128 + 2L * actorBytes;
+        Assert.Equal(updateAuditBytes + previousJsonBytes + archiveMetadata, afterEquivalentUpdate - afterCreate);
         await database.Engine.UpdateRecordAsync(database.AdminActor, workspace, list.Id, recordId,
             new UpdateRecordRequest(2, 1, [new FieldChange(field.Id, JsonNode.Parse("1e26"))]));
         var afterSmallerUpdate = await database.GetWorkspaceBytesAsync(workspace);
-        Assert.Equal(updateAuditBytes + smallerJsonBytes - previousJsonBytes,
+        Assert.Equal(updateAuditBytes + smallerJsonBytes + archiveMetadata,
             afterSmallerUpdate - afterEquivalentUpdate);
 
         await database.Engine.DeleteRecordAsync(database.AdminActor, workspace, list.Id, recordId, 3);
         var afterDelete = await database.GetWorkspaceBytesAsync(workspace);
         var deleteAuditBytes = AuditBytes(database.AdminActor.Subject, "record.delete", 0);
-        Assert.Equal(deleteAuditBytes - smallerJsonBytes, afterDelete - afterSmallerUpdate);
+        Assert.Equal(deleteAuditBytes + archiveMetadata + 96 + actorBytes, afterDelete - afterSmallerUpdate);
         Assert.True(afterDelete > before);
     }
 
@@ -630,6 +631,7 @@ public sealed class PostgreSqlFactAttribute : FactAttribute;
 public sealed class ListDatabaseFixture : IAsyncLifetime
 {
     private string? _runtimeRole;
+    private NpgsqlConnectionStringBuilder? _runtimeConnection;
     private CellBridge.TestInfrastructure.PostgreSqlEnvironment? environment;
     public bool Available { get; private set; }
     public NpgsqlDataSource? AdminSource { get; private set; }
@@ -654,17 +656,21 @@ public sealed class ListDatabaseFixture : IAsyncLifetime
         await using (var create = new NpgsqlCommand($"CREATE ROLE \"{_runtimeRole}\" LOGIN PASSWORD '{password}' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT", connection))
             await create.ExecuteNonQueryAsync();
         await PostgreSqlListSetup.InitializeAsync(AdminSource, _runtimeRole);
-        var runtimeConnection = new NpgsqlConnectionStringBuilder(connectionString)
+        _runtimeConnection = new NpgsqlConnectionStringBuilder(connectionString)
         {
             Username = _runtimeRole,
             Password = password,
             ApplicationName = "CellBridge.Lists.PostgreSql.Tests"
         };
-        RuntimeSource = NpgsqlDataSource.Create(runtimeConnection.ConnectionString);
+        RuntimeSource = NpgsqlDataSource.Create(_runtimeConnection.ConnectionString);
         Engine = new PostgreSqlListEngine(RuntimeSource);
         await Engine.CheckHealthAsync();
         Available = true;
     }
+
+    internal NpgsqlDataSource CreateRuntimeSource(string databaseName) =>
+        NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(_runtimeConnection!.ConnectionString)
+            { Database = databaseName }.ConnectionString);
 
     public async Task<Guid> NewWorkspaceAsync(string name)
     {

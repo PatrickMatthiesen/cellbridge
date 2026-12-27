@@ -262,8 +262,11 @@ public sealed partial class SqlServerListEngineTests
             new(2, 1, [new(list.Fields[0].Id, JsonValue.Create("caller"))]));
         Assert.Equal("\u00e9 persisted \U0001F680", updated.Values[list.Fields[0].Id.ToString("D")]!.GetValue<string>());
         var after = await env.SnapshotAsync(list.Id);
-        var expectedDelta = Encoding.UTF8.GetByteCount(updated.Values.ToJsonString()) - Encoding.UTF8.GetByteCount(current.Values.ToJsonString()) +
-            96 + Encoding.UTF8.GetByteCount(Admin.Subject) + Encoding.UTF8.GetByteCount("record.update") + 16;
+        var previousBytes = Encoding.UTF8.GetByteCount(current.Values.ToJsonString());
+        var historyBytes = previousBytes + 128 + Encoding.UTF8.GetByteCount(current.CreatedBy) +
+            Encoding.UTF8.GetByteCount(current.ModifiedBy);
+        var auditBytes = 96 + Encoding.UTF8.GetByteCount(Admin.Subject) + Encoding.UTF8.GetByteCount("record.update") + 16;
+        var expectedDelta = Encoding.UTF8.GetByteCount(updated.Values.ToJsonString()) - previousBytes + historyBytes + auditBytes;
         Assert.Equal(expectedDelta, after.Bytes - before.Bytes);
         var quota = new SqlServerListEngine(env.RuntimeOptions, new ListLimits { MaxAuditEvents = after.Audits });
         await Failure(ListFailure.Limit, () => quota.UpdateRecordAsync(Admin, env.Workspace, list.Id, request.Id, new(3, 1, [])));

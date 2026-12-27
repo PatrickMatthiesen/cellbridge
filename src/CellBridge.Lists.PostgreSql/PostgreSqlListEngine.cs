@@ -4,7 +4,7 @@ using Npgsql;
 namespace CellBridge.Lists.PostgreSql;
 
 /// <summary>Lists persistence using the shared EF operation implementation.</summary>
-public sealed class PostgreSqlListEngine : IListEngine, IPagedListEngine
+public sealed partial class PostgreSqlListEngine : IListEngine, IPagedListEngine
 {
     private readonly EfListEngine _engine;
     public PostgreSqlListEngine(NpgsqlDataSource runtimeSource, ListLimits? limits = null)

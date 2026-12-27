@@ -13,12 +13,17 @@ namespace CellBridge.Lists.PostgreSql.Migrations
     [DbContext(typeof(PostgreSqlListDbContext))]
     partial class PostgreSqlListDbContextModelSnapshot : ModelSnapshot
     {
+        // If you encounter a merge conflict in the line below, it means you need to
+        // discard one of the migration branches and recreate its migrations on top of
+        // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
+        public override string LastMigrationId => "20261227000000_RecordHistory";
+
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
             modelBuilder
                 .HasDefaultSchema("cellbridge_lists")
-                .HasAnnotation("ProductVersion", "10.0.4")
+                .HasAnnotation("ProductVersion", "11.0.1")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -29,12 +34,12 @@ namespace CellBridge.Lists.PostgreSql.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("workspace_id");
 
-                    b.Property<long>("Id")
+                    var id = b.Property<long>("Id")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("bigint")
                         .HasColumnName("id");
 
-                    NpgsqlPropertyBuilderExtensions.UseIdentityAlwaysColumn(b.Property<long>("Id"));
+                    NpgsqlPropertyBuilderExtensions.UseIdentityAlwaysColumn(id);
 
                     b.Property<string>("Action")
                         .IsRequired()
@@ -46,7 +51,7 @@ namespace CellBridge.Lists.PostgreSql.Migrations
                         .HasColumnType("text")
                         .HasColumnName("actor");
 
-                    b.PrimitiveCollection<Guid[]>("FieldIds")
+                    b.Property<Guid[]>("FieldIds")
                         .IsRequired()
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid[]")
@@ -136,6 +141,54 @@ namespace CellBridge.Lists.PostgreSql.Migrations
                         .HasDatabaseName("create_receipts_by_expiry");
 
                     b.ToTable("create_receipts", "cellbridge_lists");
+                });
+
+            modelBuilder.Entity("CellBridge.Lists.PostgreSql.DeletedRecordRow", b =>
+                {
+                    b.Property<Guid>("WorkspaceId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("workspace_id");
+
+                    b.Property<Guid>("ListId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("list_id");
+
+                    b.Property<Guid>("RecordId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("record_id");
+
+                    b.Property<string>("DeletedBy")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("deleted_by");
+
+                    b.Property<DateTimeOffset>("DeletedUtc")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("deleted_utc");
+
+                    b.Property<long>("Number")
+                        .HasColumnType("bigint")
+                        .HasColumnName("number");
+
+                    b.Property<long>("Revision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("revision");
+
+                    b.Property<long>("StoredBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("stored_bytes");
+
+                    b.HasKey("WorkspaceId", "ListId", "RecordId")
+                        .HasName("deleted_records_pkey");
+
+                    b.HasIndex("WorkspaceId", "ListId", "Number")
+                        .IsUnique()
+                        .HasDatabaseName("deleted_records_by_number");
+
+                    b.ToTable("deleted_records", "cellbridge_lists", t =>
+                        {
+                            t.HasCheckConstraint("deleted_records_valid", "revision > 1 AND number > 0 AND stored_bytes > 0");
+                        });
                 });
 
             modelBuilder.Entity("CellBridge.Lists.PostgreSql.ListCounterRow", b =>
@@ -335,6 +388,68 @@ namespace CellBridge.Lists.PostgreSql.Migrations
                         .HasDatabaseName("record_references_by_target");
 
                     b.ToTable("record_references", "cellbridge_lists");
+                });
+
+            modelBuilder.Entity("CellBridge.Lists.PostgreSql.RecordRevisionRow", b =>
+                {
+                    b.Property<Guid>("WorkspaceId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("workspace_id");
+
+                    b.Property<Guid>("ListId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("list_id");
+
+                    b.Property<Guid>("RecordId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("record_id");
+
+                    b.Property<long>("Revision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("revision");
+
+                    b.Property<string>("CreatedBy")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("created_by");
+
+                    b.Property<DateTimeOffset>("CreatedUtc")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_utc");
+
+                    b.Property<string>("ModifiedBy")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("modified_by");
+
+                    b.Property<DateTimeOffset>("ModifiedUtc")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("modified_utc");
+
+                    b.Property<long>("Number")
+                        .HasColumnType("bigint")
+                        .HasColumnName("number");
+
+                    b.Property<long>("SchemaVersion")
+                        .HasColumnType("bigint")
+                        .HasColumnName("schema_version");
+
+                    b.Property<long>("StoredBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("stored_bytes");
+
+                    b.Property<string>("ValuesJson")
+                        .IsRequired()
+                        .HasColumnType("jsonb")
+                        .HasColumnName("values_json");
+
+                    b.HasKey("WorkspaceId", "ListId", "RecordId", "Revision")
+                        .HasName("record_revisions_pkey");
+
+                    b.ToTable("record_revisions", "cellbridge_lists", t =>
+                        {
+                            t.HasCheckConstraint("record_revisions_valid", "revision > 0 AND number > 0 AND stored_bytes > 0 AND jsonb_typeof(values_json) = 'object'");
+                        });
                 });
 
             modelBuilder.Entity("CellBridge.Lists.PostgreSql.RecordRow", b =>
@@ -572,6 +687,16 @@ namespace CellBridge.Lists.PostgreSql.Migrations
                         .HasConstraintName("create_receipts_workspace_id_list_id_fkey");
                 });
 
+            modelBuilder.Entity("CellBridge.Lists.PostgreSql.DeletedRecordRow", b =>
+                {
+                    b.HasOne("CellBridge.Lists.PostgreSql.RecordTombstoneRow", null)
+                        .WithMany()
+                        .HasForeignKey("WorkspaceId", "ListId", "RecordId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("deleted_records_identity_fk");
+                });
+
             modelBuilder.Entity("CellBridge.Lists.PostgreSql.ListCounterRow", b =>
                 {
                     b.HasOne("CellBridge.Lists.PostgreSql.ListRow", null)
@@ -650,6 +775,23 @@ namespace CellBridge.Lists.PostgreSql.Migrations
                         .OnDelete(DeleteBehavior.NoAction)
                         .IsRequired()
                         .HasConstraintName("record_references_target_fk");
+                });
+
+            modelBuilder.Entity("CellBridge.Lists.PostgreSql.RecordRevisionRow", b =>
+                {
+                    b.HasOne("CellBridge.Lists.PostgreSql.RecordTombstoneRow", null)
+                        .WithMany()
+                        .HasForeignKey("WorkspaceId", "ListId", "RecordId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("record_revisions_identity_fk");
+
+                    b.HasOne("CellBridge.Lists.PostgreSql.ListSchemaRow", null)
+                        .WithMany()
+                        .HasForeignKey("WorkspaceId", "ListId", "SchemaVersion")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired()
+                        .HasConstraintName("record_revisions_schema_fk");
                 });
 
             modelBuilder.Entity("CellBridge.Lists.PostgreSql.RecordRow", b =>

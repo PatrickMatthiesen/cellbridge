@@ -446,7 +446,7 @@ public sealed partial class HttpTests
             : AuthenticateResult.Fail("Invalid token"));
     }
 
-    private sealed class FakeEngine : IListEngine, IPagedListEngine
+    private sealed partial class FakeEngine : IListEngine, IPagedListEngine
     {
         public Guid Workspace { get; } = Guid.NewGuid();
         public Guid Text { get; } = Guid.NewGuid();

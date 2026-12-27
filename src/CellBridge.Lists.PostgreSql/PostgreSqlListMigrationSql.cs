@@ -7,6 +7,7 @@ internal static class PostgreSqlListMigrationSql
     internal const string CurrentMigrationId = "20261022033144_ListsSchemaV3";
     internal const string QueryFunctionsMigrationId = "20261022040000_EfQueryFunctions";
     internal const string ReceiptExpiryMigrationId = "20261226000000_ReceiptExpiry";
+    internal const string RecordHistoryMigrationId = "20261227000000_RecordHistory";
     internal const string ProductVersion = "10.0.4";
 
     // The SQL-created schemas need their original data transforms. Fresh databases

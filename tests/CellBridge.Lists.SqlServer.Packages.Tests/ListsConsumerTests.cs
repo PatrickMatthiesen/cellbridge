@@ -55,6 +55,8 @@ public sealed class ListsConsumerTests(ITestOutputHelper output)
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_lists.list_grants TO [runtime];
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_lists.records TO [runtime];
             GRANT SELECT,INSERT ON cellbridge_lists.record_tombstones TO [runtime];
+            GRANT SELECT,INSERT,DELETE ON cellbridge_lists.record_revisions TO [runtime];
+            GRANT SELECT,INSERT,DELETE ON cellbridge_lists.deleted_records TO [runtime];
             GRANT SELECT,INSERT,DELETE ON cellbridge_lists.create_receipts TO [runtime];
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_lists.record_references TO [runtime];
             GRANT SELECT,INSERT,UPDATE ON cellbridge_lists.saved_views TO [runtime];

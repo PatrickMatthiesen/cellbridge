@@ -28,6 +28,8 @@ public sealed class PostgreSqlListDbContext(DbContextOptions<PostgreSqlListDbCon
     internal DbSet<ListCounterRow> ListCounters => Set<ListCounterRow>();
     internal DbSet<ListGrantRow> ListGrants => Set<ListGrantRow>();
     internal DbSet<RecordRow> Records => Set<RecordRow>();
+    internal DbSet<RecordRevisionRow> RecordRevisions => Set<RecordRevisionRow>();
+    internal DbSet<DeletedRecordRow> DeletedRecords => Set<DeletedRecordRow>();
     internal DbSet<RecordTombstoneRow> RecordTombstones => Set<RecordTombstoneRow>();
     internal DbSet<CreateReceiptRow> CreateReceipts => Set<CreateReceiptRow>();
     internal DbSet<RecordReferenceRow> RecordReferences => Set<RecordReferenceRow>();
@@ -52,6 +54,7 @@ public sealed class PostgreSqlListDbContext(DbContextOptions<PostgreSqlListDbCon
         Configure(modelBuilder.Entity<ListCounterRow>(), "list_counters", [nameof(ListCounterRow.WorkspaceId), nameof(ListCounterRow.ListId)]);
         Configure(modelBuilder.Entity<ListGrantRow>(), "list_grants", [nameof(ListGrantRow.WorkspaceId), nameof(ListGrantRow.ListId), nameof(ListGrantRow.Subject)]);
         Configure(modelBuilder.Entity<RecordRow>(), "records", [nameof(RecordRow.WorkspaceId), nameof(RecordRow.ListId), nameof(RecordRow.RecordId)]);
+        ConfigureRecordHistory(modelBuilder);
         Configure(modelBuilder.Entity<RecordTombstoneRow>(), "record_tombstones", [nameof(RecordTombstoneRow.WorkspaceId), nameof(RecordTombstoneRow.ListId), nameof(RecordTombstoneRow.RecordId)]);
         Configure(modelBuilder.Entity<CreateReceiptRow>(), "create_receipts", [nameof(CreateReceiptRow.WorkspaceId), nameof(CreateReceiptRow.ListId), nameof(CreateReceiptRow.RecordId)]);
         Configure(modelBuilder.Entity<RecordReferenceRow>(), "record_references", [nameof(RecordReferenceRow.WorkspaceId), nameof(RecordReferenceRow.SourceListId), nameof(RecordReferenceRow.SourceRecordId), nameof(RecordReferenceRow.FieldId)]);
@@ -174,6 +177,33 @@ public sealed class PostgreSqlListDbContext(DbContextOptions<PostgreSqlListDbCon
             .HasName("c_compare").HasSchema("cellbridge_lists");
         modelBuilder.HasDbFunction(() => ClockTimestamp())
             .HasName("clock_timestamp").IsBuiltIn();
+    }
+
+    private static void ConfigureRecordHistory(ModelBuilder modelBuilder)
+    {
+        var revisions = modelBuilder.Entity<RecordRevisionRow>();
+        Configure(revisions, "record_revisions", [nameof(RecordRevisionRow.WorkspaceId), nameof(RecordRevisionRow.ListId),
+            nameof(RecordRevisionRow.RecordId), nameof(RecordRevisionRow.Revision)]);
+        revisions.Property(x => x.ValuesJson).HasColumnType("jsonb");
+        revisions.ToTable(table => table.HasCheckConstraint("record_revisions_valid",
+            "revision > 0 AND number > 0 AND stored_bytes > 0 AND jsonb_typeof(values_json) = 'object'"));
+        revisions.HasOne<RecordTombstoneRow>().WithMany()
+            .HasForeignKey(x => new { x.WorkspaceId, x.ListId, x.RecordId }).OnDelete(DeleteBehavior.Cascade)
+            .HasConstraintName("record_revisions_identity_fk");
+        revisions.HasOne<ListSchemaRow>().WithMany()
+            .HasForeignKey(x => new { x.WorkspaceId, x.ListId, x.SchemaVersion }).OnDelete(DeleteBehavior.NoAction)
+            .HasConstraintName("record_revisions_schema_fk");
+
+        var deleted = modelBuilder.Entity<DeletedRecordRow>();
+        Configure(deleted, "deleted_records", [nameof(DeletedRecordRow.WorkspaceId), nameof(DeletedRecordRow.ListId),
+            nameof(DeletedRecordRow.RecordId)]);
+        deleted.HasIndex(x => new { x.WorkspaceId, x.ListId, x.Number }).IsUnique()
+            .HasDatabaseName("deleted_records_by_number");
+        deleted.ToTable(table => table.HasCheckConstraint("deleted_records_valid",
+            "revision > 1 AND number > 0 AND stored_bytes > 0"));
+        deleted.HasOne<RecordTombstoneRow>().WithMany()
+            .HasForeignKey(x => new { x.WorkspaceId, x.ListId, x.RecordId }).OnDelete(DeleteBehavior.Cascade)
+            .HasConstraintName("deleted_records_identity_fk");
     }
 
     private static void Configure<TEntity>(EntityTypeBuilder<TEntity> entity, string table, string[] key)

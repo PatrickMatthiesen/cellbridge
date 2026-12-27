@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Text;
 using System.Text.Json.Nodes;
 using CellBridge.Lists;
 using CellBridge.Lists.SqlServer;
@@ -121,7 +122,10 @@ public sealed partial class SqlServerListEngineTests
         await Failure(ListFailure.Conflict, () => stale);
         var after = await env.SnapshotAsync(list.Id);
         Assert.Equal(before.Audits + 2, after.Audits);
-        Assert.Equal(before.Bytes + 2 * (96 + Admin.Subject.Length + "record.update".Length + 16), after.Bytes);
+        var actorBytes = Encoding.UTF8.GetByteCount(Admin.Subject);
+        var auditBytes = 96 + actorBytes + "record.update".Length + 16;
+        var historyBytes = 128 + 2 * actorBytes + Encoding.UTF8.GetByteCount(first.Values.ToJsonString());
+        Assert.Equal(before.Bytes + 2 * (auditBytes + historyBytes), after.Bytes);
     }
 
     private sealed class ObserveListCommands : DbCommandInterceptor

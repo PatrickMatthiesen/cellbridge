@@ -43,6 +43,8 @@ internal sealed partial class EfListEngine
                   ('list_grants', ARRAY['SELECT','INSERT','UPDATE','DELETE']),
                   ('records', ARRAY['SELECT','INSERT','UPDATE','DELETE']),
                   ('record_tombstones', ARRAY['INSERT']),
+                  ('record_revisions', ARRAY['SELECT','INSERT','DELETE']),
+                  ('deleted_records', ARRAY['SELECT','INSERT','DELETE']),
                   ('create_receipts', ARRAY['SELECT','INSERT','DELETE']),
                   ('record_references', ARRAY['SELECT','INSERT','UPDATE','DELETE']),
                   ('saved_views', ARRAY['SELECT','INSERT','UPDATE','DELETE']),
@@ -85,7 +87,12 @@ internal sealed partial class EfListEngine
                   EXISTS (SELECT 1 FROM pg_trigger t
                     WHERE t.tgrelid='cellbridge_lists.workspaces'::regclass
                       AND t.tgname='immutable_workspace_authorization_anchor' AND t.tgenabled='O'
-                      AND t.tgfoid='cellbridge_lists.reject_authorization_anchor_rebinding()'::regprocedure)
+                      AND t.tgfoid='cellbridge_lists.reject_authorization_anchor_rebinding()'::regprocedure),
+                  (SELECT count(*) FROM pg_class tbl
+                    JOIN pg_policy p ON p.polrelid=tbl.oid AND p.polname='workspace_isolation'
+                    WHERE tbl.oid IN (to_regclass('cellbridge_lists.record_revisions'),
+                      to_regclass('cellbridge_lists.deleted_records'))
+                    AND tbl.relrowsecurity AND tbl.relforcerowsecurity AND p.polcmd='*')=2
                 FROM cellbridge_lists.schema_version v
                 CROSS JOIN pg_roles r
                 CROSS JOIN pg_class c
@@ -93,10 +100,10 @@ internal sealed partial class EfListEngine
                 WHERE v.singleton AND r.rolname=current_user AND n.nspname='cellbridge_lists' AND c.relname='records'
                 """, connection);
             await using var reader = await command.ExecuteReaderAsync(ct);
-            if (!await reader.ReadAsync(ct) || reader.GetInt32(0) != 5)
+            if (!await reader.ReadAsync(ct) || reader.GetInt32(0) != 6)
                 throw new ListException(ListFailure.Unavailable, "The list schema version is missing or unsupported.");
             if (reader.GetBoolean(1) || reader.GetBoolean(2) || reader.GetBoolean(3) || reader.GetBoolean(4) ||
-                !reader.GetBoolean(5) || reader.GetBoolean(6) || !reader.GetBoolean(7))
+                !reader.GetBoolean(5) || reader.GetBoolean(6) || !reader.GetBoolean(7) || !reader.GetBoolean(8))
                 throw new ListException(ListFailure.Unavailable, "The list runtime role has unsafe database privileges.");
             _healthy = true;
         }

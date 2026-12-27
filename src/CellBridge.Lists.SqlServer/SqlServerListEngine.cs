@@ -10,7 +10,7 @@ namespace CellBridge.Lists.SqlServer;
 /// then construct this engine with restricted runtime credentials.
 /// A supplied external connection must be reserved for one operation at a time.
 /// </remarks>
-public sealed class SqlServerListEngine : IListEngine, IPagedListEngine
+public sealed partial class SqlServerListEngine : IListEngine, IPagedListEngine
 {
     private readonly EfListEngine _engine;
     public SqlServerListEngine(DbContextOptions<SqlServerListDbContext> options, ListLimits? limits = null, byte[]? continuationKey = null)

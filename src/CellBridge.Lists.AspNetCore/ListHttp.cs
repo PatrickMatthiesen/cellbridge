@@ -16,7 +16,7 @@ using Microsoft.Extensions.Logging;
 
 namespace CellBridge.Lists.AspNetCore;
 
-public static class CellBridgeListsExtensions
+public static partial class CellBridgeListsExtensions
 {
     public static IServiceCollection AddCellBridgeLists(this IServiceCollection services, Action<CellBridgeListsOptions> configure)
     {
@@ -67,6 +67,7 @@ public static class CellBridgeListsExtensions
             await s.Engine.DeleteRecordAsync(s.Actor, s.Workspace, s.List, s.Record, revision, s.Ct);
             return Results.NoContent();
         });
+        MapRecordHistory(group);
         Map(group, "POST", "/{listId:guid}/records/query", async s =>
         {
             var body = await s.Read<ListQueryRequest>();

@@ -138,7 +138,8 @@ internal sealed partial class EfListEngine
             {
                 return await PersistUpdateAsync(db, connection, transaction, workspaceId, listId, current,
                     context.RecordRow!,
-                    definition.SchemaVersion, normalizedValues.ToJsonString(), normalizedValues, actor.Subject, request.Changes,
+                    definition.SchemaVersion, normalizedValues.ToJsonString(), normalizedValues, actor.Subject,
+                    request.Changes.Select(x => x.FieldId).ToArray(), "record.update",
                     changedReferenceIds, references, context.RecordBytes, definition, authorization, ct);
             }
             catch (Exception ex) when (IsReferenceViolation(ex))
@@ -375,7 +376,7 @@ internal sealed partial class EfListEngine
     private async Task ValidateReferenceAssignmentsAsync(ListDbContext db,
         DbConnection connection, DbTransaction transaction, Guid workspaceId, string subject,
         IReadOnlyList<ReferenceAssignment> references, CancellationToken ct,
-        OperationAuthorization? authorization)
+        OperationAuthorization? authorization, (Guid ListId, Guid RecordId)? recoveringRecord = null)
     {
         if (authorization is not null && references
             .Select(reference => reference.TargetListId)
@@ -416,7 +417,8 @@ internal sealed partial class EfListEngine
             if (!targetDefinitions.TryGetValue(assignment.TargetListId, out var targetDefinition)) throw NotFound();
             if (assignment.DisplayFieldId is { } displayId && targetDefinition.Fields.All(x => x.Id != displayId))
                 throw Validation("The reference display field does not exist.");
-            if (!existingTargets.Contains(assignment.FieldId))
+            if (!existingTargets.Contains(assignment.FieldId) &&
+                recoveringRecord != (assignment.TargetListId, assignment.TargetRecordId))
                 throw Validation("The reference target does not exist.");
         }
     }
@@ -537,14 +539,13 @@ internal sealed partial class EfListEngine
         DbConnection connection, DbTransaction transaction,
         Guid workspaceId, Guid listId, ListRecord current, RecordRow record, long schemaVersion,
         string valuesJson, JsonObject responseValues, string actor,
-        IReadOnlyList<FieldChange> changes, IReadOnlySet<Guid> changedReferenceIds,
+        Guid[] auditFields, string action, IReadOnlySet<Guid> changedReferenceIds,
         IReadOnlyList<ReferenceAssignment> references, long previousBytes, ListDefinition definition,
         OperationAuthorization? authorization, CancellationToken ct)
     {
-        var auditFields = changes.Select(x => x.FieldId).ToArray();
         // SQL Server has always published patch field IDs in UUID order.
         if (RequiresPublicationReadback) Array.Sort(auditFields);
-        var auditBytes = AuditStorageBytes(actor, "record.update", auditFields.Length);
+        var auditBytes = AuditStorageBytes(actor, action, auditFields.Length);
         var revision = checked(current.Revision + 1);
         var valueBytes = await CanonicalJsonBytesAsync(db, valuesJson, ct);
         if (valueBytes > _limits.MaxRecordBytes)
@@ -558,7 +559,8 @@ internal sealed partial class EfListEngine
             }).SingleOrDefaultAsync(ct) ?? throw NotFound();
         var workspace = state.Workspace;
         RequireAuditCapacity(workspace);
-        var storageDelta = checked(valueBytes - previousBytes + auditBytes);
+        var historyDelta = await ArchiveRecordAsync(db, record, previousBytes, revision, ct);
+        var storageDelta = checked(valueBytes - previousBytes + auditBytes + historyDelta);
         if (_limits.MaxWorkspaceBytes is { } maximum && workspace.StoredBytes + storageDelta > maximum)
             await PruneExpiredReceiptsAsync(db, workspace, state.Now, storageDelta, ct);
         var nextBytes = checked(workspace.StoredBytes + storageDelta);
@@ -596,7 +598,7 @@ internal sealed partial class EfListEngine
             FieldId = reference.FieldId, TargetListId = reference.TargetListId,
             TargetRecordId = reference.TargetRecordId }));
         var audit = new AuditEventRow { WorkspaceId = workspaceId, Utc = record.ModifiedUtc,
-            Actor = actor, Action = "record.update", ListId = listId, RecordId = current.Id,
+            Actor = actor, Action = action, ListId = listId, RecordId = current.Id,
             Revision = revision, FieldIds = auditFields };
         StagePublicationAudit(db, audit);
         await SaveRequiredAsync(db, ct);
@@ -621,9 +623,13 @@ internal sealed partial class EfListEngine
             }).SingleOrDefaultAsync(ct) ?? throw NotFound();
         var workspace = state.Workspace;
         RequireAuditCapacity(workspace);
-        if (_limits.MaxWorkspaceBytes is { } maximum && workspace.StoredBytes - previousBytes + auditBytes > maximum)
-            await PruneExpiredReceiptsAsync(db, workspace, state.Now, auditBytes - previousBytes, ct);
-        var nextBytes = Math.Max(0, checked(workspace.StoredBytes - previousBytes + auditBytes));
+        var revision = checked(current.Revision + 1);
+        var historyDelta = await ArchiveRecordAsync(db, record, previousBytes, revision, ct);
+        var deletionBytes = 96L + Encoding.UTF8.GetByteCount(actor);
+        var storageDelta = checked(historyDelta + deletionBytes + auditBytes - previousBytes);
+        if (_limits.MaxWorkspaceBytes is { } maximum && workspace.StoredBytes + storageDelta > maximum)
+            await PruneExpiredReceiptsAsync(db, workspace, state.Now, storageDelta, ct);
+        var nextBytes = Math.Max(0, checked(workspace.StoredBytes + storageDelta));
         if (_limits.MaxWorkspaceBytes is { } maxBytes && nextBytes > maxBytes)
             throw Limit("The workspace storage or audit limit has been reached.");
         db.Records.Attach(record);
@@ -633,9 +639,12 @@ internal sealed partial class EfListEngine
             row.SourceListId == listId && row.SourceRecordId == current.Id).ToListAsync(ct));
         await SaveRequiredAsync(db, ct);
         db.Records.Remove(record);
+        db.DeletedRecords.Add(new DeletedRecordRow { WorkspaceId = workspaceId, ListId = listId,
+            RecordId = current.Id, Number = current.Number, Revision = revision,
+            DeletedUtc = state.Now, DeletedBy = actor, StoredBytes = deletionBytes });
         db.AuditEvents.Add(new AuditEventRow { WorkspaceId = workspaceId,
             Utc = state.Now, Actor = actor, Action = "record.delete",
-            ListId = listId, RecordId = current.Id, Revision = current.Revision, FieldIds = [] });
+            ListId = listId, RecordId = current.Id, Revision = revision, FieldIds = [] });
         await SaveRequiredAsync(db, ct);
     }
 

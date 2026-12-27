@@ -22,6 +22,7 @@ Both providers store list state, receipts and audit events in a separate
 tables or an [asynchronous host authority](host-list-authorization.md). The
 ASP.NET Core adapter maps native JSON endpoints, exports and a limited read-only
 OData feed.
+`IListRecordHistory` adds [record history and recovery](lists-history.md).
 `SqlServerListEngine` supports paged queries, record changes, references, saved
 views and audit.
 
@@ -344,8 +345,8 @@ supplied options. Use a non-retrying EF execution strategy. The provider rejects
 `EnableRetryOnFailure` because its explicit transactions and create receipts own
 retry behavior after uncertain outcomes.
 
-The PostgreSQL provider requires list schema version 5. Before upgrading an
-installation at version 1, 2, 3 or 4, stop every old list host and integration
+The PostgreSQL provider requires list schema version 6. Before upgrading an
+installation at version 1 through 5, stop every old list host and integration
 worker, back up the list schema, and run `InitializeAsync` with operator credentials. Setup creates
 per-list counters and normalized reference links, then recalculates each
 workspace's logical byte usage from its retained version 1 rows. This one-time
@@ -355,10 +356,11 @@ corrected them. Setup then adds the immutable authorization mode, domain, and
 tenant-scope columns used by host-authorized workspaces. The EF query migration
 adds PostgreSQL scalar functions for typed filtering and exact text and timestamp
 ordering. Version 5 indexes receipts by workspace and expiry and updates the
-UTF-16 key function to split each input once. Repeated setup does not scan
+UTF-16 key function to split each input once. Version 6 adds record history and
+recoverable deletion. Repeated setup does not scan
 retained rows again. A workspace whose recalculated usage exceeds its
 configured quota cannot add storage until its usage falls below the limit.
-Start only version 5 providers afterward. Running old providers
+Start only version 6 providers afterward. Running old providers
 during this migration can leave the new counters or links incomplete.
 
 Record mutations use shared schema locks, record row locks and foreign keys.
@@ -475,6 +477,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON OBJECT::cellbridge_lists.records TO cell
 GRANT SELECT, INSERT, UPDATE, DELETE ON OBJECT::cellbridge_lists.record_references TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT, UPDATE ON OBJECT::cellbridge_lists.saved_views TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT ON OBJECT::cellbridge_lists.record_tombstones TO cellbridge_lists_runtime;
+GRANT SELECT, INSERT, DELETE ON OBJECT::cellbridge_lists.record_revisions TO cellbridge_lists_runtime;
+GRANT SELECT, INSERT, DELETE ON OBJECT::cellbridge_lists.deleted_records TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT, DELETE ON OBJECT::cellbridge_lists.create_receipts TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT ON OBJECT::cellbridge_lists.audit_events TO cellbridge_lists_runtime;
 GRANT EXECUTE ON OBJECT::cellbridge_lists.scalar_key TO cellbridge_lists_runtime;
@@ -502,9 +506,10 @@ builder.Services.AddSingleton<IListEngine>(engine);
 ```
 
 Migration and provisioning are explicit setup steps. Registration, health checks
-and requests never migrate schemas. Run `20261226000000_ReceiptExpiry` before
-starting the updated host. It indexes receipt expiry and canonical record IDs
-and updates the text key function. Existing record values stay unchanged.
+and requests never migrate schemas. Run migrations through
+`20261227000000_RecordHistory` and refresh the runtime grants before starting
+the updated host. The migration adds history and recovery for future record
+changes. Existing record values stay unchanged.
 
 SQL Server uses the indexed subject digest together with exact subject bytes.
 Built-in permission changes lock the workspace exclusively. Host-authorized
@@ -553,13 +558,14 @@ limiting. Direct engine consumers own their connection-pool and workload setting
 Custom engine and response implementations must honor cancellation. If custom
 work ignores it, the adapter waits for that work to finish after aborting the
 transport, keeping request-scoped dependencies alive until that work ends.
-Deleting records frees their value bytes, not lifetime identity capacity.
+Deleting a record moves its values into history and keeps its ID counted
+toward the lifetime quota.
 
 SQL Server counts UTF-8 bytes of compact JSON written by `System.Text.Json`.
 PostgreSQL counts UTF-8 bytes of its JSONB text representation.
 Logical accounting includes these value bytes and defined charges for retained schemas,
-views, receipts, tombstones and ordinary audit metadata. It is not a database
-physical-size estimate. Membership and grant removal releases their row charges,
+views, receipts, tombstones, record history, deletion metadata and ordinary
+audit metadata. Membership and grant removal releases their row charges,
 including grants cascaded by membership removal. Retained audits keep their charges.
 Monitor tables, indexes, transaction logs and actual disk usage separately.
 Permission reductions use their separately bounded security-audit reserve rather
