@@ -5,6 +5,7 @@ using System.Text.Json;
 using CellBridge.AspNetCore;
 using CellBridge.Editors.AspNetCore;
 using CellBridge.Storage.Abstractions;
+using CellBridge.Storage.InMemory;
 using CellBridge.WebDemo;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
@@ -18,6 +19,50 @@ public sealed class BrowserNotesEndpointTests
     private static readonly SubjectIdentity Commenter = new("notes-commenter", "notes-commenter", "Notes Commenter");
     private static readonly SubjectIdentity Reader = new("notes-reader", "notes-reader", "Notes Reader");
     private static readonly SubjectIdentity Outsider = new("notes-outsider", "notes-outsider", "Notes Outsider");
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("/versions/1")]
+    public async Task RevocationDuringBodyReadWithholdsNoteText(string suffix)
+    {
+        var store = new NoteContentStore();
+        var service = new CellBridgeDocumentService(new(new InMemoryDocumentRepository(store), store));
+        await using var fixture = await StartAsync(services => services.AddSingleton(service));
+        using var reader = await fixture.SignInAsync(Reader.Subject, canCreate: false);
+        var head = (await service.CreateAsync("/shared/Private.md", "saved note text"u8.ToArray(), Owner))!;
+        await GrantAsync(DocumentAccess.Read);
+        store.OnRead = () => GrantAsync(DocumentAccess.None);
+        using var response = await reader.GetAsync(Api(head.ResourceId) + suffix);
+        Assert.Null(store.OnRead);
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.DoesNotContain("saved note text", await response.Content.ReadAsStringAsync());
+
+        async Task GrantAsync(DocumentAccess access)
+        {
+            var current = await service.GetDocumentMetadataAsync(head.ResourceId, Owner);
+            Assert.Equal(DocumentSharingUpdateStatus.Applied, await service.SetRecipientGrantAsync(head.ResourceId,
+                current.LifecycleGeneration, current.AuthorityGeneration, Owner, Reader, access));
+        }
+    }
+
+    private sealed class NoteContentStore : IContentStore
+    {
+        private readonly InMemoryContentStore inner = new();
+        public Func<Task>? OnRead { get; set; }
+        public bool Durable => false;
+        public bool Shared => false;
+        public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken ct = default) =>
+            inner.WriteAsync(source, ct);
+        public async ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken ct = default)
+        {
+            if (OnRead is { } callback)
+            {
+                OnRead = null;
+                await callback();
+            }
+            return await inner.OpenReadAsync(handle, ct);
+        }
+    }
 
     [Fact]
     public async Task MapsAuthorizedPageAndReadOnlyHistoryUnderHostRouteGroup()

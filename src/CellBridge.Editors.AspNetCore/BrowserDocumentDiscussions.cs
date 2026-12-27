@@ -202,26 +202,24 @@ internal static partial class BrowserDocumentEndpoints
             if (threads.Count >= DiscussionThreadLimit) return DiscussionFull();
             if (command.DocumentVersion is not { Length: 43 } || command.Anchor is null) return InvalidDiscussion();
             if (command.DocumentVersion != Version(head.Package)) return DiscussionAnchorConflict();
-            DocumentDownload download;
+            EditorDiscussionAnchor? anchor;
             if (route.IsNote)
             {
-                var (note, _, noteError) = await BrowserNoteEndpoints.OpenAsync(documents, head.ResourceId, actor, null, ct);
+                var (note, _, noteError) = await BrowserNoteEndpoints.ReadContentAsync(documents, head.ResourceId, actor, null, ct);
                 if (note is null) return noteError!;
-                download = note;
+                if (note.Package != head.Package || DiscussionKey(note.Current) != DiscussionKey(head))
+                    return DiscussionAnchorConflict();
+                anchor = NoteAnchor(command.Anchor, command.DocumentVersion, note.Package.RevisionNumber, note.Text);
             }
             else
             {
                 if (CheckDocument(head, route.Format) is { } packageError) return packageError;
-                download = await documents.OpenDocumentAsync(new DocumentIdentity.Resource(head.ResourceId), null, actor, ct);
-            }
-            await using var opened = download;
-            if (opened.Package != head.Package || DiscussionKey(opened.Current) != DiscussionKey(head))
-                return DiscussionAnchorConflict();
-            var anchor = route.IsNote
-                ? NoteAnchor(command.Anchor, command.DocumentVersion, opened.Package.RevisionNumber,
-                    await BrowserNoteEndpoints.ReadTextAsync(opened, ct))
-                : MakeDiscussionAnchor(command.Anchor, command.DocumentVersion, opened.Package.RevisionNumber,
+                await using var opened = await documents.OpenDocumentAsync(new DocumentIdentity.Resource(head.ResourceId), null, actor, ct);
+                if (opened.Package != head.Package || DiscussionKey(opened.Current) != DiscussionKey(head))
+                    return DiscussionAnchorConflict();
+                anchor = MakeDiscussionAnchor(command.Anchor, command.DocumentVersion, opened.Package.RevisionNumber,
                     route.Format.Extension, opened.Content);
+            }
             if (anchor is null) return Error(422, "Select a supported location in this document.");
             thread = new(Guid.NewGuid(), anchor, []) { Suggestion = command.Action == "propose" ? new() : null };
         }

@@ -132,8 +132,10 @@ public static class DocumentControlReducer
         // Text autosaves and validated OneNote cell merges use revision-based
         // concurrency. CheckFence verifies the lifecycle and exact revision after
         // the lock checks above, at publication.
-        if (expectedRevision.HasValue && (current.Head.Package.HostFileExtension is ".md" or ".txt" ||
-            current.Head.Package.IsOneNoteOnline)) return null;
+        var package = current.Head.Package;
+        // Text files created before typed notes were stored as opaque content.
+        var extension = package.IsOpaqueHostContent ? HostFileValidation.ExtensionForPath(current.Head.Path) : package.HostFileExtension;
+        if (expectedRevision.HasValue && (extension is ".md" or ".txt" || package.IsOneNoteOnline)) return null;
         return current.Head.Package.Length == 0 ? null : "FileAlreadyLockedOnServer";
     }
 

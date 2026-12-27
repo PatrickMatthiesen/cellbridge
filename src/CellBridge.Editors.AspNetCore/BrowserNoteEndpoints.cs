@@ -43,16 +43,14 @@ internal static class BrowserNoteEndpoints
         CellBridgeDocumentService documents, IAntiforgery antiforgery, ulong? revision, bool discussions)
     {
         var ct = context.RequestAborted;
-        var (opened, access, error) = await OpenAsync(documents, id, actor, revision, ct);
-        if (opened is null) return error!;
-        await using var note = opened;
-        var text = await ReadTextAsync(note, ct);
+        var (note, access, error) = await ReadContentAsync(documents, id, actor, revision, ct);
+        if (note is null) return error!;
         if (!documents.UsesStoredGrants)
             access = await documents.GetAccessAsync(actor, note.Current, ct);
         if (!access.HasFlag(DocumentAccess.Read)) throw new UnauthorizedAccessException();
 
         var canWrite = revision is null && access.HasFlag(EditAccess);
-        return Results.Json(new NoteView(Path.GetFileName(note.Current.Path), Format(note.Current), text, canWrite,
+        return Results.Json(new NoteView(Path.GetFileName(note.Current.Path), Format(note.Current), note.Text, canWrite,
             RevisionText(note.Package.RevisionNumber), GenerationText(note.Package.LifecycleGeneration), MaxNoteBytes,
             canWrite || discussions ? antiforgery.GetAndStoreTokens(context).RequestToken : null,
             discussions ? BrowserDocumentEndpoints.Version(note.Package) : null,
@@ -123,11 +121,9 @@ internal static class BrowserNoteEndpoints
             if (command.Text is not null) return Error(400, "Send only the version information when restoring a note.");
             if (source == revision) return Error(409, "This revision is already current.");
 
-            var (opened, _, error) = await OpenAsync(documents, id, scoped, source, ct);
-            if (opened is null) return error!;
-            await using var historical = opened;
-            bytes = await ReadBytesAsync(historical, ct);
-            _ = StrictUtf8.GetCharCount(bytes);
+            var (historical, _, error) = await ReadContentAsync(documents, id, scoped, source, ct);
+            if (historical is null) return error!;
+            bytes = StrictUtf8.GetBytes(historical.Text);
             operation = $"notes:restore:{RevisionText(source)}:{operationId:D}";
         }
         else
@@ -183,27 +179,31 @@ internal static class BrowserNoteEndpoints
         }
     }
 
-    internal static async ValueTask<(DocumentDownload? Download, DocumentAccess Access, IResult? Error)> OpenAsync(
+    internal sealed record NoteContent(DocumentHead Current, DocumentPackage Package, string Text);
+
+    internal static async ValueTask<(NoteContent? Note, DocumentAccess Access, IResult? Error)> ReadContentAsync(
         CellBridgeDocumentService documents, Guid id, CellBridgeActor actor, ulong? revision, CancellationToken ct)
     {
         IResult? error = null;
+        int length = 0;
+        string? text = null;
         var (download, access) = await documents.OpenDocumentIfAsync(new DocumentIdentity.Resource(id), revision,
             actor, (head, package, _) =>
             {
                 error = CheckFormat(head) ?? (package.Length > MaxNoteBytes ? TooLarge() : null);
-                return error is null;
-            }, ct, includeZipIndex: false);
-        return (download, access, error);
-    }
-
-    internal static async Task<string> ReadTextAsync(DocumentDownload note, CancellationToken ct) =>
-        StrictUtf8.GetString(await ReadBytesAsync(note, ct));
-
-    private static async Task<byte[]> ReadBytesAsync(DocumentDownload note, CancellationToken ct)
-    {
-        var bytes = new byte[checked((int)note.Package.Length)];
-        await note.Content.ReadExactlyAsync(bytes, ct);
-        return bytes;
+                if (error is not null) return false;
+                length = checked((int)package.Length);
+                return true;
+            }, ct, prepareTransfer: async (stream, token) =>
+            {
+                // Finish all storage reads before the final access and lifecycle check.
+                var bytes = new byte[length];
+                await stream.ReadExactlyAsync(bytes, token);
+                text = StrictUtf8.GetString(bytes);
+            }, includeZipIndex: false);
+        if (download is null) return (null, access, error);
+        await using (download)
+            return (new(download.Current, download.Package, text!), access, null);
     }
 
     internal static async ValueTask<DocumentHead> ReadHeadAsync(CellBridgeDocumentService documents, Guid id,

@@ -64,6 +64,39 @@ public sealed class NotesStorageTests
         Assert.Equal(saved.Revision.Package, replay.Revision.Package);
     }
 
+    [Theory]
+    [InlineData(".MD")]
+    [InlineData(".txt")]
+    public async Task FirstConditionalEditValidatesAndTypesAnExistingOpaqueNote(string extension)
+    {
+        var store = StorageTestDocuments.Memory();
+        var service = new CellBridgeDocumentService(new(new LegacyNoteRepository(store.Documents), store.Content));
+        var created = (await service.CreateAsync("/note" + extension, "old"u8.ToArray(), TestActor.Value))!;
+        var initial = (await store.Documents.ReadControlAsync(created.ResourceId))!.Head;
+        Assert.True(initial.Package.IsOpaqueHostContent);
+        await Assert.ThrowsAsync<InvalidDataException>(() => SaveAsync(service, initial, [0xff], "invalid", token: null));
+        var saved = await SaveAsync(service, initial, "new"u8.ToArray(), "edit", token: null);
+        Assert.Equal(extension.ToLowerInvariant(), saved.Revision.Package.HostFileExtension);
+        Assert.False(saved.Revision.Package.IsOpaqueHostContent);
+        Assert.Equal(2UL, saved.Revision.RevisionNumber);
+        await Assert.ThrowsAsync<WholeFileSaveConflictException>(() =>
+            SaveAsync(service, initial, "stale"u8.ToArray(), "stale", token: null));
+    }
+
+    // Older stores created text files without an extension on the package descriptor.
+    private sealed class LegacyNoteRepository(IDocumentRepository inner) : RepositoryTestProxy(inner)
+    {
+        public override ValueTask<CreateResult> CreateAsync(PreparedDocumentCreate create, CancellationToken ct = default)
+        {
+            var package = create.Head.Package with { IsOpaqueHostContent = true, HostFileExtension = null };
+            return base.CreateAsync(create with
+            {
+                Head = create.Head with { Package = package },
+                InitialRevision = create.InitialRevision with { Package = package },
+            }, ct);
+        }
+    }
+
     [Fact]
     public async Task ConditionalReceiptBindsExpectationsAndUnconditionalSavesKeepTheirOwnDigest()
     {
