@@ -21,6 +21,53 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
             sql => sql.MigrationsHistoryTable(SqlServerDocumentDbContext.MigrationsHistoryTable, SqlServerDocumentDbContext.Schema)).Options;
 
     [Fact]
+    public async Task RuntimeContextsResetBetweenLeasesAndLeaveSuppliedConnectionsOpen()
+    {
+        var runtime = await CreateRuntimeAsync();
+        var database = new SqlServerDocumentDatabase(Options(runtime));
+        var repository = new SqlServerRepositoryDatabase(Options(runtime));
+        foreach (var create in new Func<SqlServerDocumentDbContext>[] { database.CreateContext, repository.CreateContext })
+        {
+            var first = create();
+            var id = first.ContextId;
+            first.ChangeTracker.AutoDetectChangesEnabled = false;
+            await first.DisposeAsync();
+            await using var second = create();
+            Assert.Equal(id.InstanceId, second.ContextId.InstanceId);
+            Assert.True(second.ChangeTracker.AutoDetectChangesEnabled);
+        }
+
+        await using var connection = new SqlConnection(runtime);
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<SqlServerDocumentDbContext>().UseSqlServer(connection).Options;
+        var store = new SqlServerContentStore(options);
+        var handle = await store.WriteAsync(new MemoryStream([1, 2, 3]));
+        Assert.Equal(new byte[] { 1, 2, 3 }, await store.ReadVerifiedAsync(handle));
+        Assert.Equal(System.Data.ConnectionState.Open, connection.State);
+    }
+
+    [Fact]
+    public async Task SaveChangesHooksCanRejectTrackedChunksAndRollBackTheBatch()
+    {
+        var options = new DbContextOptionsBuilder<SqlServerDocumentDbContext>(Options(await CreateRuntimeAsync()))
+            .AddInterceptors(new RejectChunks()).Options;
+        var store = new SqlServerContentStore(options);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.WriteManyAsync([new byte[65537]]).AsTask());
+        Assert.Equal(0, await ScalarAsync<int>(database, "SELECT COUNT(*) FROM cellbridge_documents.objects"));
+    }
+
+    private sealed class RejectChunks : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries().Any(entry => entry.Metadata.GetTableName() == "chunks"))
+                throw new InvalidOperationException("Rejected tracked chunks.");
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    [Fact]
     public async Task ContentWritesRequireExplicitMigrationAndUnknownMigrationHistoryIsRejected()
     {
         database = await fixture.CreateDatabaseAsync();
@@ -36,7 +83,7 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
             "SELECT COUNT(*) FROM sys.schemas WHERE name='cellbridge_documents'"));
 
         var migrator = new SqlServerStorageMigrator(options);
-        await Task.WhenAll(migrator.MigrateAsync(), new SqlServerStorageMigrator(options).MigrateAsync());
+        await Task.WhenAll(migrator.MigrateAsync(), new SqlServerStateStore(options).InitializeAsync());
         await migrator.MigrateAsync();
         await store.WriteAsync(new MemoryStream([1, 2, 3]));
         await db.Database.ExecuteSqlRawAsync("""
@@ -152,9 +199,10 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
         for (var index = 0; index < handles.Count; index++)
             Assert.Equal(inputs[index].ToArray(), await store.ReadVerifiedAsync(handles[index]));
 
-        metadata.Reads = 0;
+        metadata.Reads = metadata.ChunkReads = 0;
         Assert.Equal(handles, await store.WriteManyAsync(inputs));
         Assert.Equal(1, metadata.Reads);
+        Assert.Equal(1, metadata.ChunkReads);
         await using var admin = new SqlServerDocumentDbContext(Options());
         await admin.Database.ExecuteSqlAsync($"UPDATE cellbridge_documents.chunks SET Bytes=0x030201 WHERE [Key]={handles[0].Key}");
         await Assert.ThrowsAsync<StorageCorruptionException>(() => store.WriteManyAsync(inputs).AsTask());
@@ -164,7 +212,7 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
 
     private sealed class CountBatchMetadataReads : DbCommandInterceptor
     {
-        public int Reads;
+        public int Reads, ChunkReads;
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
             CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
         {
@@ -172,6 +220,7 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
                 command.CommandText.Contains("[cellbridge_documents].[objects]", StringComparison.Ordinal) &&
                 command.CommandText.Contains("[Length]", StringComparison.Ordinal) &&
                 command.CommandText.Contains("[Sha256]", StringComparison.Ordinal)) Reads++;
+            if (command.CommandText.Contains("[cellbridge_documents].[chunks]", StringComparison.Ordinal)) ChunkReads++;
             return ValueTask.FromResult(result);
         }
     }
@@ -245,17 +294,18 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
     private sealed class CancelChunkInsert(CancellationTokenSource cancellation) : DbCommandInterceptor
     {
         public bool Triggered { get; private set; }
-        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
-            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        public override ValueTask<int> NonQueryExecutedAsync(DbCommand command, CommandExecutedEventData eventData,
+            int result, CancellationToken cancellationToken = default)
         {
-            if (command.CommandText.Contains("[cellbridge_documents].[chunks]", StringComparison.Ordinal) &&
-                (command.CommandText.Contains("INSERT", StringComparison.Ordinal) || command.CommandText.Contains("MERGE", StringComparison.Ordinal)))
+            if (command.CommandText.StartsWith("INSERT INTO [cellbridge_documents].[chunks]", StringComparison.Ordinal))
             {
+                Assert.NotNull(command.Transaction);
+                Assert.Equal(16, result);
+                Assert.Equal(48, command.Parameters.Count);
                 Triggered = true;
                 cancellation.Cancel();
-                cancellationToken.ThrowIfCancellationRequested();
             }
-            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+            return ValueTask.FromResult(result);
         }
     }
 }

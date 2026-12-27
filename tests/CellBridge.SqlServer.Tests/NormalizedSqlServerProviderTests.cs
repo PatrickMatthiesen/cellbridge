@@ -1,3 +1,4 @@
+using System.Data.SqlTypes;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.SqlServer;
 using CellBridge.Tests;
@@ -10,6 +11,21 @@ namespace CellBridge.SqlServer.Tests;
 [Collection("SQL Server")]
 public sealed class NormalizedSqlServerProviderTests(SqlServerFixture fixture)
 {
+    [Fact]
+    public async Task CatalogContinuationUsesTheLastVisiblePathAndResourceId()
+    {
+        var database = await SqlServerDocuments.CreateAsync(fixture);
+        await NormalizedProviderScenarios.CatalogContinuationAsync(database.Provider());
+    }
+
+    [Fact]
+    public async Task RecoveryCaptureBatchesOrderedDocumentsInOneTransaction()
+    {
+        var database = await SqlServerDocuments.CreateAsync(fixture);
+        await ImmutableIndexedReadScenario.RunRecoveryCaptureAsync(database.Provider(), interceptors => database.Provider(interceptors).Documents,
+            Comparer<Guid>.Create((left, right) => new SqlGuid(left).CompareTo(new SqlGuid(right))));
+    }
+
     [Fact]
     public async Task ReadPartitionKeepsCatalogAndMappingsOnOneCoherentSnapshot()
     {

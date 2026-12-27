@@ -44,7 +44,7 @@ provide their own customer lifecycle and user interface.
 | PowerPoint editing | Save and reopen presentations, including complex Copilot-generated slides. |
 | Document library | Create blank Office files, import existing documents and download saved files. |
 | Accounts and permissions | Local and optional [Microsoft Entra sign-in](docs/authentication.md), document ownership, read-only/editing access and revocation. |
-| Persistent storage | PostgreSQL document state with PostgreSQL or filesystem file content. |
+| Persistent storage | PostgreSQL with database or filesystem content, or SQL Server with database content. |
 | Revision history | Native Word, Excel and PowerPoint version listing, historical open and restore tested on Microsoft 365 16.0.20527. Authorized SOAP and reusable APIs use the same history. Hosts can opt in to [retaining recent revisions](docs/revision-history.md#retention-and-upgrades). |
 | Incremental transfers | Reuse stored file parts and send parts the client does not already have. |
 | Coauthoring | Two Windows desktops exchanged saved Word, Excel and PowerPoint changes under distinct accounts with AutoSave. Independent downloads retained both editors' changes. See [client coverage](docs/interoperability.md#client-coverage). |

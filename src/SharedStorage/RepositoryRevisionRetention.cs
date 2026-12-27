@@ -18,7 +18,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
 
         var id = head.ResourceId;
         var lifecycle = head.LifecycleGeneration;
-        var rows = await PrefetchAsync(db, StoredRevisions(db, head), removable, number => row => row.RevisionNumber == number,
+        var rows = await PrefetchAsync(db, StoredRevisions(db, head), removable, numbers => row => numbers.Contains(row.RevisionNumber),
             row => row.RevisionNumber, row => row.ResourceId == id && row.Lifecycle == lifecycle,
             "expired-revisions", ct, includeTracked: false);
         long bytes = 0;

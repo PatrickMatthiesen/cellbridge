@@ -23,6 +23,8 @@ internal interface IDocumentDatabase<TContext> where TContext : DbContext
     Task<bool> TryInsertChunksAsync(TContext db, IReadOnlyList<ChunkRow> chunks, CancellationToken ct) =>
         Task.FromResult(false);
     IQueryable<ObjectRow> ObjectsAtKeys(TContext db, IReadOnlyList<string> keys);
+    IQueryable<ChunkRow> ChunksAtKeys(TContext db, string[] keys) =>
+        db.Set<ChunkRow>().AsNoTracking().Where(row => keys.Contains(row.ObjectKey));
     Task<IReadOnlySet<string>> CreateObjectsAsync(TContext db, IReadOnlyList<ContentHandle> handles, CancellationToken ct);
 }
 

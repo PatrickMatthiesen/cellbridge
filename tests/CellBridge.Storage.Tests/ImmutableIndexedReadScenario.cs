@@ -9,6 +9,43 @@ namespace CellBridge.Tests;
 
 public static class ImmutableIndexedReadScenario
 {
+    public static async Task RunRecoveryCaptureAsync(StorageProvider provider, Func<IInterceptor[], IDocumentRepository> observed,
+        IComparer<Guid> resourceOrder)
+    {
+        var service = new CellBridgeDocumentService(provider);
+        var actor = new CellBridgeActor(new("capture:owner", "capture-owner", "Capture owner"), CanCreate: true);
+        var commands = new Commands();
+        var transactions = new Transactions();
+        var repository = observed([commands, transactions]);
+        var expected = new SortedDictionary<Guid, NormalizedDocumentSnapshot>(resourceOrder);
+        // Configuration, ordered IDs and receipts are fixed. Each batch adds 19 commands
+        // for one document or 21 for several with separate coordination, editors and clock.
+        foreach (var (count, commandCount) in new[] { (1, 22), (32, 24), (33, 43) })
+        {
+            while (expected.Count < count)
+            {
+                var index = expected.Count;
+                var head = (await service.CreateAsync($"/capture-{index}.docx", MinimalDocx.Create($"capture {index}"), actor))!;
+                expected.Add(head.ResourceId, (await provider.Documents.ExportDocumentAsync(head.ResourceId))!);
+            }
+            commands.Items.Clear();
+            transactions.Started = transactions.Committed = 0;
+            var capture = await repository.CaptureRecoveryAsync();
+            Assert.Equal(1, transactions.Started);
+            Assert.Equal(1, transactions.Committed);
+            Assert.All(commands.Items, command => Assert.True(command.Transaction));
+            Assert.Equal(commandCount, commands.Items.Count);
+            Assert.Equal((count + 31) / 32, commands.Items.Count(command => command.Sql.Contains("repository_elements", StringComparison.Ordinal)));
+            Assert.Empty(capture.Receipts);
+            Assert.Equal(expected.Keys, capture.Snapshots.Select(snapshot => snapshot.Current.Head.ResourceId));
+            foreach (var snapshot in capture.Snapshots)
+            {
+                var single = expected[snapshot.Current.Head.ResourceId];
+                Assert.Equivalent(single with { Current = single.Current with { UtcNow = snapshot.Current.UtcNow } }, snapshot, strict: true);
+            }
+        }
+    }
+
     public static async Task RunHeadReadAsync(StorageProvider provider, Func<IInterceptor[], IDocumentRepository> observed)
     {
         var actor = new CellBridgeActor(new("head:owner", "head-owner", "Head owner"), CanCreate: true);
@@ -101,6 +138,23 @@ public static class ImmutableIndexedReadScenario
             async () => Assert.Equal(Canonical(claims), Canonical(await repository.ReadMappingClaimsAsync(scope, requestedSerials))),
         };
         foreach (var read in reads) await AssertNoTransactionAsync(read);
+        // Both components of the omitted claim occur in the first batch, but never as a pair.
+        var omitted = claims[0].Serial;
+        var included = claims[1];
+        SerialId[] mixed =
+        [
+            new(omitted.Guid, ulong.MaxValue), new(Guid.NewGuid(), omitted.Value), included.Serial,
+            .. Enumerable.Range(0, 254).Select(i => new SerialId(Guid.NewGuid(), (ulong)i)),
+            included.Serial,
+        ];
+        await AssertNoTransactionAsync(async () =>
+            Assert.Equal(included, Assert.Single(await repository.ReadMappingClaimsAsync(scope, mixed[..256]))));
+        Assert.Single(commands.Items);
+        await AssertNoTransactionAsync(async () =>
+            Assert.Equal(included, Assert.Single(await repository.ReadMappingClaimsAsync(scope, mixed))));
+        Assert.Equal(2, commands.Items.Count);
+        Assert.Empty(await repository.ReadMappingClaimsAsync(scope with { ResourceId = Guid.NewGuid() }, mixed));
+        Assert.Empty(await repository.ReadMappingClaimsAsync(scope with { TargetPartition = 1 }, mixed));
         Assert.True((await provider.Documents.ChangeLifecycleAsync(new DocumentLifecycleCommand.Delete(head.ResourceId,
             head.LifecycleGeneration, head.StateVersion))).Applied);
         Assert.Null(await provider.Documents.FindAsync(new DocumentIdentity.Resource(head.ResourceId)));

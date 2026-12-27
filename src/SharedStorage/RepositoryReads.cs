@@ -102,12 +102,20 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
         }, cancellationToken);
     }
     public ValueTask<IReadOnlyList<DocumentHead>> ListAsync(int offset, int limit, CancellationToken cancellationToken = default)
+        => ListAsync(null, offset, limit, cancellationToken);
+
+    public ValueTask<IReadOnlyList<DocumentHead>> ListAfterAsync(DocumentCatalogKey? after, int limit, CancellationToken cancellationToken = default)
+        => ListAsync(after, 0, limit, cancellationToken);
+
+    private ValueTask<IReadOnlyList<DocumentHead>> ListAsync(DocumentCatalogKey? after, int offset, int limit, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
         return ReadAsync<IReadOnlyList<DocumentHead>>(async db =>
-            (await db.Set<RepositoryHeadRow>().AsNoTracking().Where(row => !row.IsDeleted)
-                .OrderBy(row => row.PathKey).Skip(offset).Take(limit).ToArrayAsync(cancellationToken)).Select(Head).ToArray(), cancellationToken);
+        {
+            var page = await database.ReadCatalogAsync(db, after, offset, limit, cancellationToken);
+            return page.Select(Head).ToArray();
+        }, cancellationToken);
     }
     private static Task<RepositoryPartitionRow[]> PartitionRowsAsync(TContext db, DocumentHead head, CancellationToken ct) =>
         db.Set<RepositoryPartitionRow>().AsNoTracking().Where(row => row.ResourceId == head.ResourceId && row.Lifecycle == head.LifecycleGeneration)
@@ -345,12 +353,18 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
             row.Partition == scope.TargetPartition && row.Sequence > checkpointSequence && row.Sequence <= sequence).OrderBy(row => row.Sequence).ToArrayAsync(ct);
         if (headers.Length > checkpointPolicy.MaxReplayChanges || headers.Sum(row => row.EncodedBytes) > checkpointPolicy.MaxReplayBytes)
             throw new StorageCorruptionException("Historical binding replay exceeds its checkpoint bound.");
-        var tail = new List<IndexedBindingDelta>();
+        var tail = new List<IndexedBindingDelta>(headers.Length);
+        if (headers.Length == 0) return IndexedDocumentGraph.Replay(checkpoint, tail, sequence, checkpointPolicy);
+        var changes = await db.Set<RepositoryBindingChangeRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId &&
+            row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition &&
+            row.Sequence > checkpointSequence && row.Sequence <= sequence)
+            .Select(row => new { row.Sequence, row.Json }).ToArrayAsync(ct);
+        var bySequence = changes.ToLookup(row => row.Sequence, row => row.Json);
+        if (changes.Length != headers.Sum(header => (long)header.ChangeCount))
+            throw new StorageCorruptionException("Historical binding changes disagree with their headers.");
         foreach (var header in headers)
         {
-            var changes = await db.Set<RepositoryBindingChangeRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId && row.Lifecycle == scope.LifecycleGeneration &&
-                row.Partition == scope.TargetPartition && row.Sequence == header.Sequence).Select(row => row.Json).ToArrayAsync(ct);
-            var ordered = changes.Select(Decode<IndexedBindingChange>).OrderBy(change => change.Key.Cell.LongId.Guid).ThenBy(change => change.Key.Cell.LongId.Value)
+            var ordered = bySequence[header.Sequence].Select(Decode<IndexedBindingChange>).OrderBy(change => change.Key.Cell.LongId.Guid).ThenBy(change => change.Key.Cell.LongId.Value)
                 .ThenBy(change => change.Key.Cell.ShortId.Guid).ThenBy(change => change.Key.Cell.ShortId.Value).ThenBy(change => change.Key.ObjectId.Guid)
                 .ThenBy(change => change.Key.ObjectId.Value).ThenBy(change => change.Key.ObjectPartitionId).ToImmutableArray();
             if (ordered.Length != header.ChangeCount) throw new StorageCorruptionException("A historical binding delta is incomplete.");

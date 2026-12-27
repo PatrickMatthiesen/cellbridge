@@ -1,3 +1,4 @@
+using CellBridge.Storage.Abstractions;
 using System.Data;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -21,6 +22,33 @@ internal sealed class PostgreSqlRepositoryDatabase(DbContextOptions<CellBridgeDb
         var (connection, transaction) = PostgreSqlDatabase.GetTransaction(db);
         await PostgreSqlStateMigration.ValidateRecoverySchemaAsync(connection, transaction, ct);
     }
+    public Task<RepositoryHeadRow[]> ReadCatalogAsync(CellBridgeDbContext db, DocumentCatalogKey? after, int offset, int limit, CancellationToken ct)
+    {
+        // Keep the entire boundary prefix. Paths in that group can sort in any order
+        // by their remaining characters, regardless of the index's ResourceId order.
+        const string seek = """
+            AND left("PathKey", 384) COLLATE "C" >= left(@path, 384) COLLATE "C"
+            AND ("PathKey", "ResourceId") > (@path, @id)
+            """;
+        var sql = $"""
+            SELECT * FROM (
+                SELECT * FROM cellbridge_repository_heads
+                WHERE NOT "IsDeleted" {(after is null ? "" : seek)}
+                ORDER BY left("PathKey", 384) COLLATE "C"
+                FETCH FIRST (@count) ROWS WITH TIES
+            ) candidates
+            ORDER BY "PathKey", "ResourceId" LIMIT @limit OFFSET @offset
+            """;
+        List<object> parameters = [new NpgsqlParameter("count", (long)offset + limit),
+            new NpgsqlParameter("limit", limit), new NpgsqlParameter("offset", offset)];
+        if (after is not null)
+        {
+            parameters.Add(new NpgsqlParameter("path", after.PathKey));
+            parameters.Add(new NpgsqlParameter("id", after.ResourceId));
+        }
+        return db.Set<RepositoryHeadRow>().FromSqlRaw(sql, parameters.ToArray()).AsNoTracking().ToArrayAsync(ct);
+    }
+
     public Task<RepositoryControlRow[]> ReadControlRowsAsync(CellBridgeDbContext db, Guid id, long lifecycle,
         bool includePartitions, bool includeClock, CancellationToken ct)
     {

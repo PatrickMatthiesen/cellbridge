@@ -16,6 +16,31 @@ namespace CellBridge.Storage.Tests;
 public sealed class RecoveryBulkProjectionTests
 {
     [PostgreSqlFact]
+    public Task MaintenanceValidatesSeveralDocumentsInOneBatchAndDetectsCorruptHistory() =>
+        BudgetAndQueryTests.WithDatabase(new(), async source =>
+        {
+            var content = new PostgreSqlContentStore(source);
+            var expected = await PrepareAsync(content, 3);
+            IDocumentRepository repository = new PostgreSqlStateStore(source, validationContent: content);
+            await repository.ImportRecoveryAsync(expected, Receipt(expected));
+            var orphan = await content.WriteAsync(new MemoryStream([21, 22, 23]));
+            var commands = new ProjectionCommands();
+            var maintenance = new StorageMaintenance(new DbContextOptionsBuilder<CellBridgeDbContext>()
+                .UseNpgsql(source).AddInterceptors(commands).Options);
+            var dry = await maintenance.CollectOrphansAsync();
+            Assert.Equal(3, dry.Documents);
+            Assert.Single(commands.Selects, sql => sql.Contains("cellbridge_repository_elements", StringComparison.Ordinal) &&
+                sql.Contains("ElementKey", StringComparison.Ordinal));
+            await using var corrupt = source.CreateCommand("""
+                DELETE FROM cellbridge_repository_mapping_intervals WHERE "ResourceId"=$1 AND "EndSequence" IS NULL
+                """);
+            corrupt.Parameters.AddWithValue(expected.Snapshots[1].Current.Head.ResourceId);
+            Assert.True(await corrupt.ExecuteNonQueryAsync() > 0);
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => maintenance.CollectOrphansAsync(true, true));
+            Assert.Equal(new byte[] { 21, 22, 23 }, await content.ReadVerifiedAsync(orphan));
+        });
+
+    [PostgreSqlFact]
     public Task ImportPublishesNormalizedHeadsAndHistoryWithoutLegacyAggregateRows() =>
         BudgetAndQueryTests.WithDatabase(new(), async source =>
         {

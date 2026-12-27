@@ -17,107 +17,189 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
     }
     public ValueTask<NormalizedDocumentSnapshot?> ExportDocumentAsync(Guid resourceId, CancellationToken cancellationToken = default) =>
         ReadAsync(db => ExportDocumentAsync(db, resourceId, cancellationToken), cancellationToken);
-    internal async Task ValidateOfflineInventoryAsync(TContext db, CancellationToken ct)
+    internal async Task<Guid[]> ValidateOfflineInventoryAsync(TContext db, CancellationToken ct)
     {
         await RepositoryInventory.ValidateOwnersAsync(db, ct);
-        var ids = await db.Set<RepositoryHeadRow>().AsNoTracking().OrderBy(row => row.ResourceId).Select(row => row.ResourceId).ToArrayAsync(ct);
-        foreach (var id in ids)
-            _ = await ExportDocumentAsync(db, id, ct) ?? throw new StorageCorruptionException("A normalized maintenance owner is missing.");
+        return await ExportInventoryAsync(db, ct);
     }
+
+    private async Task<Guid[]> ExportInventoryAsync(TContext db, CancellationToken ct,
+        ImmutableArray<NormalizedDocumentSnapshot>.Builder? documents = null)
+    {
+        var ids = await db.Set<RepositoryHeadRow>().AsNoTracking().OrderBy(row => row.ResourceId).Select(row => row.ResourceId).ToArrayAsync(ct);
+        if (documents is not null) documents.Capacity = ids.Length;
+        foreach (var group in ids.Chunk(32))
+        {
+            // Keep the provider's GUID order across and within batches.
+            var heads = await db.Set<RepositoryHeadRow>().AsNoTracking().Where(row => group.Contains(row.ResourceId))
+                .OrderBy(row => row.ResourceId).ToArrayAsync(ct);
+            if (heads.Length != group.Length) throw new StorageCorruptionException("A normalized document head is missing.");
+            // Bound the number of small graphs held together. A large document is
+            // still validated on its own, using the same checks as recovery export.
+            const long budget = 8 * 1024 * 1024;
+            var batch = new List<DocumentHead>();
+            long bytes = 0;
+            foreach (var head in heads.Select(Head))
+            {
+                if (batch.Count != 0 && head.Counters.StoredBytes > budget - bytes)
+                {
+                    await FlushAsync();
+                    batch.Clear();
+                    bytes = 0;
+                }
+                batch.Add(head);
+                bytes = checked(bytes + head.Counters.StoredBytes);
+            }
+            await FlushAsync();
+
+            async Task FlushAsync()
+            {
+                var snapshots = await ExportBatchAsync(db, batch, ct);
+                documents?.AddRange(snapshots);
+            }
+        }
+        return ids;
+    }
+
     private async Task<NormalizedDocumentSnapshot?> ExportDocumentAsync(TContext db, Guid id, CancellationToken ct)
     {
         var head = await HeadAsync(db, id, ct);
-        if (head is null) return null;
-        var control = await ControlAsync(db, head, ct);
-        var partitions = await db.Set<RepositoryPartitionRow>().AsNoTracking().Where(row => row.ResourceId == id).ToArrayAsync(ct);
-        var elements = await db.Set<RepositoryElementRow>().AsNoTracking().Where(row => row.ResourceId == id).ToArrayAsync(ct);
-        var visibility = await db.Set<RepositoryVisibilityRow>().AsNoTracking().Where(row => row.ResourceId == id).ToArrayAsync(ct);
-        var graph = await db.Set<RepositoryGraphRow>().AsNoTracking().Where(row => row.ResourceId == id).ToArrayAsync(ct);
-        if (graph.Any(row => row.Kind is not ("revision" or "object" or "cell" or "manifest")))
-            throw new StorageCorruptionException("Unknown normalized immutable graph record kind.");
-        foreach (var row in graph)
+        return head is null ? null : (await ExportBatchAsync(db, [head], ct)).Single();
+    }
+
+    private async Task<NormalizedDocumentSnapshot[]> ExportBatchAsync(TContext db, IReadOnlyList<DocumentHead> heads, CancellationToken ct)
+    {
+        var ids = heads.Select(head => head.ResourceId).ToArray();
+        IQueryable<T> Rows<T>() where T : class => db.Set<T>().AsNoTracking()
+            .Where(row => ids.Contains(EF.Property<Guid>(row, "ResourceId")));
+        async Task<ILookup<Guid, T>> GroupAsync<T>(IQueryable<T> query, Func<T, Guid> owner) =>
+            (await query.ToArrayAsync(ct)).ToLookup(owner);
+        async Task<ILookup<Guid, string>> JsonAsync<T>(IQueryable<T> query) where T : class =>
+            (await query.Select(row => new { Id = EF.Property<Guid>(row, "ResourceId"), Json = EF.Property<string>(row, "Json") })
+                .ToArrayAsync(ct)).ToLookup(row => row.Id, row => row.Json);
+
+        var partitionsById = await GroupAsync(Rows<RepositoryPartitionRow>().OrderBy(row => row.Partition), row => row.ResourceId);
+        var controls = new List<DocumentControlRead>(heads.Count);
+        if (heads.Count == 1)
         {
-            var scope = RowScope(id, row.Lifecycle, row.Partition);
-            var valid = row.Kind switch
+            var head = heads[0];
+            var current = partitionsById[head.ResourceId].Where(row => row.Lifecycle == head.LifecycleGeneration).ToArray();
+            controls.Add(await ControlAsync(db, head, ct, current));
+        }
+        else
+        {
+            var coordination = await JsonAsync(Rows<RepositoryCoordinationRow>());
+            var editors = await JsonAsync(Rows<RepositoryEditorRow>().OrderBy(row => row.ClientId));
+            var now = await database.ClockAsync(db, ct);
+            foreach (var head in heads)
             {
-                "revision" => Decode<IndexedRevisionManifest>(row.Json) is { } revision && revision.Scope == scope && ElementKey(revision.ElementId) == row.OwnerKey && row.RecordKey == "",
-                "object" => Decode<IndexedObjectDefinition>(row.Json) is { } obj && obj.Scope == scope && ElementKey(obj.GroupElement) == row.OwnerKey && obj.Ordinal.ToString("D10") == row.RecordKey,
-                "cell" => Decode<IndexedCellManifest>(row.Json) is { } cell && cell.Scope == scope && ElementKey(cell.ElementId) == row.OwnerKey && row.RecordKey == "",
-                "manifest" => Decode<IndexedStorageManifest>(row.Json) is { } manifest && manifest.Scope == scope && ElementKey(manifest.ElementId) == row.OwnerKey && row.RecordKey == "",
-                _ => false,
-            };
-            if (!valid) throw new StorageCorruptionException("An indexed graph row disagrees with its recovery identity.");
+                var id = head.ResourceId;
+                var rows = coordination[id].Select(json => new RepositoryControlRow { Kind = 1, Json = json })
+                    .Concat(editors[id].Select(json => new RepositoryControlRow { Kind = 2, Json = json })).ToArray();
+                var current = partitionsById[id].Where(row => row.Lifecycle == head.LifecycleGeneration).ToArray();
+                controls.Add(await ControlAsync(db, head, ct, current, now, rows));
+            }
         }
-        var intervals = await db.Set<RepositoryMappingIntervalRow>().AsNoTracking().Where(row => row.ResourceId == id).ToArrayAsync(ct);
-        foreach (var row in intervals)
+        var elementsById = await GroupAsync(Rows<RepositoryElementRow>(), row => row.ResourceId);
+        var visibilityById = await GroupAsync(Rows<RepositoryVisibilityRow>(), row => row.ResourceId);
+        var graphById = await GroupAsync(Rows<RepositoryGraphRow>(), row => row.ResourceId);
+        var intervalsById = await GroupAsync(Rows<RepositoryMappingIntervalRow>(), row => row.ResourceId);
+        var rootsById = await GroupAsync(Rows<RepositoryMappingRootRow>(), row => row.ResourceId);
+        var claimsById = await JsonAsync(Rows<RepositoryMappingClaimRow>());
+        var bindingsById = await JsonAsync(Rows<RepositoryBindingRow>());
+        var headersById = await GroupAsync(Rows<RepositoryDeltaRow>(), row => row.ResourceId);
+        var changesById = await GroupAsync(Rows<RepositoryBindingChangeRow>(), row => row.ResourceId);
+        var checkpointsById = await GroupAsync(Rows<RepositoryCheckpointRow>(), row => row.ResourceId);
+        var revisionsById = await JsonAsync(Rows<RepositoryRevisionRow>().OrderBy(row => row.RevisionNumber));
+        var receiptsById = await JsonAsync(Rows<RepositoryReceiptRow>());
+        var deliveriesById = await JsonAsync(Rows<RepositoryDeliveryRow>().OrderBy(row => row.Sequence));
+        var pathsById = (await Rows<RepositoryPathRow>().OrderBy(row => row.PathKey).Select(row => new { row.ResourceId, row.PathKey })
+            .ToArrayAsync(ct)).ToLookup(row => row.ResourceId, row => row.PathKey);
+        var referencesById = await GroupAsync(Rows<RepositoryReferenceRow>(), row => row.ResourceId);
+        var mappingsById = await GroupAsync(Rows<RepositoryMappingRow>(), row => row.ResourceId);
+        return controls.Select(Project).ToArray();
+
+        NormalizedDocumentSnapshot Project(DocumentControlRead control)
         {
-            var mapping = Decode<IndexedStorageMapping>(row.Json);
-            if (mapping.Scope != RowScope(id, row.Lifecycle, row.Partition) || RecordKey(mapping.Key) != row.MappingKey)
-                throw new StorageCorruptionException("A mapping interval disagrees with its recovery identity.");
+            ct.ThrowIfCancellationRequested();
+            var head = control.Head;
+            var id = head.ResourceId;
+            var graph = graphById[id];
+            var intervals = intervalsById[id];
+            var headers = headersById[id];
+            var changes = changesById[id];
+            var actualMappings = mappingsById[id];
+            if (graph.Any(row => row.Kind is not ("revision" or "object" or "cell" or "manifest")))
+                throw new StorageCorruptionException("Unknown normalized immutable graph record kind.");
+            foreach (var row in graph)
+            {
+                var scope = RowScope(id, row.Lifecycle, row.Partition);
+                var valid = row.Kind switch
+                {
+                    "revision" => Decode<IndexedRevisionManifest>(row.Json) is { } revision && revision.Scope == scope && ElementKey(revision.ElementId) == row.OwnerKey && row.RecordKey == "",
+                    "object" => Decode<IndexedObjectDefinition>(row.Json) is { } obj && obj.Scope == scope && ElementKey(obj.GroupElement) == row.OwnerKey && obj.Ordinal.ToString("D10") == row.RecordKey,
+                    "cell" => Decode<IndexedCellManifest>(row.Json) is { } cell && cell.Scope == scope && ElementKey(cell.ElementId) == row.OwnerKey && row.RecordKey == "",
+                    "manifest" => Decode<IndexedStorageManifest>(row.Json) is { } manifest && manifest.Scope == scope && ElementKey(manifest.ElementId) == row.OwnerKey && row.RecordKey == "",
+                    _ => false,
+                };
+                if (!valid) throw new StorageCorruptionException("An indexed graph row disagrees with its recovery identity.");
+            }
+            foreach (var row in intervals)
+            {
+                var mapping = Decode<IndexedStorageMapping>(row.Json);
+                if (mapping.Scope != RowScope(id, row.Lifecycle, row.Partition) || RecordKey(mapping.Key) != row.MappingKey)
+                    throw new StorageCorruptionException("A mapping interval disagrees with its recovery identity.");
+            }
+            var changesBySequence = changes.ToLookup(row => (row.Lifecycle, row.Partition, row.Sequence));
+            var deltaRecords = ImmutableArray.CreateBuilder<IndexedBindingDelta>();
+            foreach (var header in headers)
+            {
+                var selected = changesBySequence[(header.Lifecycle, header.Partition, header.Sequence)].Select(row => Decode<IndexedBindingChange>(row.Json));
+                var ordered = selected.OrderBy(change => change.Key.Cell.LongId.Guid).ThenBy(change => change.Key.Cell.LongId.Value)
+                    .ThenBy(change => change.Key.Cell.ShortId.Guid).ThenBy(change => change.Key.Cell.ShortId.Value)
+                    .ThenBy(change => change.Key.ObjectId.Guid).ThenBy(change => change.Key.ObjectId.Value).ThenBy(change => change.Key.ObjectPartitionId).ToImmutableArray();
+                if (ordered.Length != header.ChangeCount) throw new StorageCorruptionException("Recovery found an incomplete binding delta.");
+                deltaRecords.Add(new(RowScope(id, header.Lifecycle, header.Partition), header.PreviousSequence, header.Sequence, ordered, header.EncodedBytes));
+            }
+            var headerKeys = headers.Select(header => (header.Lifecycle, header.Partition, header.Sequence)).ToHashSet();
+            if (changes.Any(change => !headerKeys.Contains((change.Lifecycle, change.Partition, change.Sequence))))
+                throw new StorageCorruptionException("Recovery found orphan binding changes.");
+            var checkpointRecords = ImmutableArray.CreateBuilder<IndexedGraphCheckpoint>();
+            foreach (var group in checkpointsById[id].GroupBy(row => (row.Lifecycle, row.Partition, row.Sequence)))
+            {
+                if (group.Count(row => row.BindingKey == "" && row.Json == "null") != 1) throw new StorageCorruptionException("A recovery checkpoint marker is absent or duplicated.");
+                checkpointRecords.Add(IndexedDocumentGraph.Checkpoint(RowScope(id, group.Key.Lifecycle, group.Key.Partition), group.Key.Sequence,
+                    group.Where(row => row.BindingKey != "").Select(row => Decode<IndexedObjectBinding>(row.Json))));
+            }
+            var snapshot = new NormalizedDocumentSnapshot(control,
+                partitionsById[id].Select(row => new NormalizedPartitionRoot(Decode<PartitionHead>(row.Json), new(row.CheckpointSequence, row.ReplayChanges, row.ReplayBytes))).ToImmutableArray(),
+                elementsById[id].Select(row => new ScopedGraphElement(RowScope(id, row.Lifecycle, row.Partition), Decode<GraphElementState>(row.Json))).ToImmutableArray(),
+                visibilityById[id].Select(row => new NormalizedElementVisibility(RowScope(id, row.Lifecycle, row.Partition), ParseElementKey(row.ElementKey), row.StartSequence, row.EndSequence)).ToImmutableArray(),
+                graph.Where(row => row.Kind == "revision").Select(row => Decode<IndexedRevisionManifest>(row.Json)).ToImmutableArray(),
+                graph.Where(row => row.Kind == "object").Select(row => Decode<IndexedObjectDefinition>(row.Json)).ToImmutableArray(),
+                graph.Where(row => row.Kind == "cell").Select(row => Decode<IndexedCellManifest>(row.Json)).ToImmutableArray(),
+                graph.Where(row => row.Kind == "manifest").Select(row => Decode<IndexedStorageManifest>(row.Json)).ToImmutableArray(),
+                intervals.Select(row => new NormalizedMappingInterval(Decode<IndexedStorageMapping>(row.Json), row.StartSequence, row.EndSequence)).ToImmutableArray(),
+                rootsById[id].Select(row => new NormalizedMappingRoot(RowScope(id, row.Lifecycle, row.Partition), ParseElementKey(row.IndexKey), new(row.SerialGuid, (ulong)row.SerialValue), row.Sequence) { Head = Decode<PartitionHead>(row.Json) }).ToImmutableArray(),
+                claimsById[id].Select(Decode<IndexedStorageMapping>).ToImmutableArray(), bindingsById[id].Select(Decode<IndexedObjectBinding>).ToImmutableArray(), deltaRecords.ToImmutable(), checkpointRecords.ToImmutable(),
+                revisionsById[id].Select(Decode<DocumentRevisionRecord>).ToImmutableArray(), receiptsById[id].Select(Decode<DocumentOperationReceipt>).ToImmutableArray(),
+                deliveriesById[id].Select(Decode<DocumentDelivery>).ToImmutableArray(), pathsById[id].ToImmutableArray(), referencesById[id].Select(row => new NormalizedContentReference(new(row.ObjectKey, row.Length, row.Sha256), row.ReferenceCount)
+                    { IsPending = row.IsPending, AdmissionBytes = row.AdmissionBytes }).ToImmutableArray());
+            NormalizedDocumentRecovery.Validate(snapshot, limits.AllowExistingHistory(head.Counters.Revisions), checkpointPolicy);
+            var expectedMappings = intervals.Where(interval => interval.EndSequence is null).ToDictionary(interval => (interval.Lifecycle, interval.Partition, interval.MappingKey));
+            if (actualMappings.Count() != expectedMappings.Count || actualMappings.Any(row => !expectedMappings.TryGetValue((row.Lifecycle, row.Partition, row.MappingKey), out var interval) ||
+                interval.StartSequence != row.StartSequence || interval.Json != row.Json))
+                throw new StorageCorruptionException("Current mapping rows disagree with immutable recovery intervals.");
+            return snapshot;
         }
-        var roots = await db.Set<RepositoryMappingRootRow>().AsNoTracking().Where(row => row.ResourceId == id).ToArrayAsync(ct);
-        var claims = await db.Set<RepositoryMappingClaimRow>().AsNoTracking().Where(row => row.ResourceId == id).Select(row => row.Json).ToArrayAsync(ct);
-        var bindings = await db.Set<RepositoryBindingRow>().AsNoTracking().Where(row => row.ResourceId == id).Select(row => row.Json).ToArrayAsync(ct);
-        var headers = await db.Set<RepositoryDeltaRow>().AsNoTracking().Where(row => row.ResourceId == id).ToArrayAsync(ct);
-        var changes = await db.Set<RepositoryBindingChangeRow>().AsNoTracking().Where(row => row.ResourceId == id).ToArrayAsync(ct);
-        var checkpoints = await db.Set<RepositoryCheckpointRow>().AsNoTracking().Where(row => row.ResourceId == id).ToArrayAsync(ct);
-        var revisions = await db.Set<RepositoryRevisionRow>().AsNoTracking().Where(row => row.ResourceId == id).OrderBy(row => row.RevisionNumber).Select(row => row.Json).ToArrayAsync(ct);
-        var receipts = await db.Set<RepositoryReceiptRow>().AsNoTracking().Where(row => row.ResourceId == id).Select(row => row.Json).ToArrayAsync(ct);
-        var deliveries = await db.Set<RepositoryDeliveryRow>().AsNoTracking().Where(row => row.ResourceId == id).OrderBy(row => row.Sequence).Select(row => row.Json).ToArrayAsync(ct);
-        var paths = await db.Set<RepositoryPathRow>().AsNoTracking().Where(row => row.ResourceId == id).OrderBy(row => row.PathKey).Select(row => row.PathKey).ToArrayAsync(ct);
-        var references = await db.Set<RepositoryReferenceRow>().AsNoTracking().Where(row => row.ResourceId == id).ToArrayAsync(ct);
-        var changesBySequence = changes.ToLookup(row => (row.Lifecycle, row.Partition, row.Sequence));
-        var deltaRecords = ImmutableArray.CreateBuilder<IndexedBindingDelta>();
-        foreach (var header in headers)
-        {
-            var selected = changesBySequence[(header.Lifecycle, header.Partition, header.Sequence)].Select(row => Decode<IndexedBindingChange>(row.Json));
-            var ordered = selected.OrderBy(change => change.Key.Cell.LongId.Guid).ThenBy(change => change.Key.Cell.LongId.Value)
-                .ThenBy(change => change.Key.Cell.ShortId.Guid).ThenBy(change => change.Key.Cell.ShortId.Value)
-                .ThenBy(change => change.Key.ObjectId.Guid).ThenBy(change => change.Key.ObjectId.Value).ThenBy(change => change.Key.ObjectPartitionId).ToImmutableArray();
-            if (ordered.Length != header.ChangeCount) throw new StorageCorruptionException("Recovery found an incomplete binding delta.");
-            deltaRecords.Add(new(RowScope(id, header.Lifecycle, header.Partition), header.PreviousSequence, header.Sequence, ordered, header.EncodedBytes));
-        }
-        var headerKeys = headers.Select(header => (header.Lifecycle, header.Partition, header.Sequence)).ToHashSet();
-        if (changes.Any(change => !headerKeys.Contains((change.Lifecycle, change.Partition, change.Sequence))))
-            throw new StorageCorruptionException("Recovery found orphan binding changes.");
-        var checkpointRecords = ImmutableArray.CreateBuilder<IndexedGraphCheckpoint>();
-        foreach (var group in checkpoints.GroupBy(row => (row.Lifecycle, row.Partition, row.Sequence)))
-        {
-            if (group.Count(row => row.BindingKey == "" && row.Json == "null") != 1) throw new StorageCorruptionException("A recovery checkpoint marker is absent or duplicated.");
-            checkpointRecords.Add(IndexedDocumentGraph.Checkpoint(RowScope(id, group.Key.Lifecycle, group.Key.Partition), group.Key.Sequence,
-                group.Where(row => row.BindingKey != "").Select(row => Decode<IndexedObjectBinding>(row.Json))));
-        }
-        var snapshot = new NormalizedDocumentSnapshot(control,
-            partitions.Select(row => new NormalizedPartitionRoot(Decode<PartitionHead>(row.Json), new(row.CheckpointSequence, row.ReplayChanges, row.ReplayBytes))).ToImmutableArray(),
-            elements.Select(row => new ScopedGraphElement(RowScope(id, row.Lifecycle, row.Partition), Decode<GraphElementState>(row.Json))).ToImmutableArray(),
-            visibility.Select(row => new NormalizedElementVisibility(RowScope(id, row.Lifecycle, row.Partition), ParseElementKey(row.ElementKey), row.StartSequence, row.EndSequence)).ToImmutableArray(),
-            graph.Where(row => row.Kind == "revision").Select(row => Decode<IndexedRevisionManifest>(row.Json)).ToImmutableArray(),
-            graph.Where(row => row.Kind == "object").Select(row => Decode<IndexedObjectDefinition>(row.Json)).ToImmutableArray(),
-            graph.Where(row => row.Kind == "cell").Select(row => Decode<IndexedCellManifest>(row.Json)).ToImmutableArray(),
-            graph.Where(row => row.Kind == "manifest").Select(row => Decode<IndexedStorageManifest>(row.Json)).ToImmutableArray(),
-            intervals.Select(row => new NormalizedMappingInterval(Decode<IndexedStorageMapping>(row.Json), row.StartSequence, row.EndSequence)).ToImmutableArray(),
-            roots.Select(row => new NormalizedMappingRoot(RowScope(id, row.Lifecycle, row.Partition), ParseElementKey(row.IndexKey), new(row.SerialGuid, (ulong)row.SerialValue), row.Sequence) { Head = Decode<PartitionHead>(row.Json) }).ToImmutableArray(),
-            claims.Select(Decode<IndexedStorageMapping>).ToImmutableArray(), bindings.Select(Decode<IndexedObjectBinding>).ToImmutableArray(), deltaRecords.ToImmutable(), checkpointRecords.ToImmutable(),
-            revisions.Select(Decode<DocumentRevisionRecord>).ToImmutableArray(), receipts.Select(Decode<DocumentOperationReceipt>).ToImmutableArray(),
-            deliveries.Select(Decode<DocumentDelivery>).ToImmutableArray(), paths.ToImmutableArray(), references.Select(row => new NormalizedContentReference(new(row.ObjectKey, row.Length, row.Sha256), row.ReferenceCount)
-                { IsPending = row.IsPending, AdmissionBytes = row.AdmissionBytes }).ToImmutableArray());
-        NormalizedDocumentRecovery.Validate(snapshot, limits.AllowExistingHistory(head.Counters.Revisions), checkpointPolicy);
-        var actualMappings = await db.Set<RepositoryMappingRow>().AsNoTracking().Where(row => row.ResourceId == id).ToArrayAsync(ct);
-        var expectedMappings = intervals.Where(interval => interval.EndSequence is null).ToDictionary(interval => (interval.Lifecycle, interval.Partition, interval.MappingKey));
-        if (actualMappings.Length != expectedMappings.Count || actualMappings.Any(row => !expectedMappings.TryGetValue((row.Lifecycle, row.Partition, row.MappingKey), out var interval) ||
-            interval.StartSequence != row.StartSequence || interval.Json != row.Json))
-            throw new StorageCorruptionException("Current mapping rows disagree with immutable recovery intervals.");
-        return snapshot;
     }
     public ValueTask CheckRecoveryAsync(CancellationToken cancellationToken = default) => CheckHealthAsync(cancellationToken);
     public ValueTask<ProviderSnapshot> CaptureRecoveryAsync(CancellationToken cancellationToken = default) => ReadAsync(async db =>
     {
-        var ids = await db.Set<RepositoryHeadRow>().AsNoTracking().OrderBy(row => row.ResourceId).Select(row => row.ResourceId).ToArrayAsync(cancellationToken);
         var documents = ImmutableArray.CreateBuilder<NormalizedDocumentSnapshot>();
-        foreach (var id in ids) documents.Add(await ExportDocumentAsync(db, id, cancellationToken)
-            ?? throw new StorageCorruptionException("A document disappeared within the recovery snapshot."));
+        await ExportInventoryAsync(db, cancellationToken, documents);
         var receipts = await db.Set<RecoveryReceiptRow>().AsNoTracking().OrderBy(row => row.OperationId).Select(row => row.ReceiptJson).ToArrayAsync(cancellationToken);
-        return new ProviderSnapshot(documents.ToImmutable(), receipts.Select(Decode<RecoveryReceipt>).ToImmutableArray());
+        return new ProviderSnapshot(documents.MoveToImmutable(), receipts.Select(Decode<RecoveryReceipt>).ToImmutableArray());
     }, cancellationToken);
     public ValueTask<RecoveryReceipt?> FindRecoveryReceiptAsync(Guid operationId, CancellationToken cancellationToken = default) => ReadAsync(async db =>
     {

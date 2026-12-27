@@ -58,8 +58,11 @@ public sealed class EfPostgreSqlModelTests
         }
         Assert.Equal(modelConstraints, databaseConstraints);
 
-        var modelIndexes = entities.SelectMany(entity => entity.GetIndexes())
-            .Select(index => index.GetDatabaseName()).Order(StringComparer.Ordinal).ToArray();
+        // The catalog migration indexes an expression that EF cannot model.
+        // NormalizedRelationalSchemaAssertions also checks its key expression and order.
+        var expectedIndexes = entities.SelectMany(entity => entity.GetIndexes())
+            .Select(index => index.GetDatabaseName()).Append("IX_repository_heads_catalog")
+            .Order(StringComparer.Ordinal).ToArray();
         await using (var command = source.CreateCommand("""
             SELECT index_row.relname
             FROM pg_index definition
@@ -75,7 +78,7 @@ public sealed class EfPostgreSqlModelTests
             var databaseIndexes = new List<string>();
             await using var reader = await command.ExecuteReaderAsync();
             while (await reader.ReadAsync()) databaseIndexes.Add(reader.GetString(0));
-            Assert.Equal(modelIndexes, databaseIndexes);
+            Assert.Equal(expectedIndexes, databaseIndexes);
         }
 
         var document = entities.Single(entity => entity.GetTableName() == "cellbridge_documents");

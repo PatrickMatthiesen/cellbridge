@@ -1,3 +1,4 @@
+using CellBridge.Storage.Abstractions;
 using Microsoft.EntityFrameworkCore;
 using System.Data;
 
@@ -12,6 +13,7 @@ internal interface IRepositoryDatabase<TContext> where TContext : DbContext
     Task GuardAsync(TContext db, Guid id, CancellationToken ct);
     Task RecoveryGuardAsync(TContext db, CancellationToken ct);
     IQueryable<ObjectRow> ObjectsAtKeys(TContext db, IReadOnlyList<string> keys);
+    Task<RepositoryHeadRow[]> ReadCatalogAsync(TContext db, DocumentCatalogKey? after, int offset, int limit, CancellationToken ct);
     Task<RepositoryControlRow[]> ReadControlRowsAsync(TContext db, Guid id, long lifecycle, bool includePartitions, bool includeClock, CancellationToken ct);
     Task<DateTime> ClockAsync(TContext db, CancellationToken ct);
     bool IsDatabaseException(Exception error);

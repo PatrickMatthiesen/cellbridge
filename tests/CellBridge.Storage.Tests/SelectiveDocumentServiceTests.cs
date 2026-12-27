@@ -205,6 +205,7 @@ public sealed class SelectiveDocumentServiceTests
         Assert.Equal(1, summary.PendingDeliveryCount);
         Assert.Equal("destination conflict", summary.DeliveryBlock);
         Assert.Equal(0, selective.FullReadCount);
+        Assert.Equal(0, selective.MetadataReadCount);
     }
 
     [Fact]

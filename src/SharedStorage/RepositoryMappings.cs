@@ -108,57 +108,76 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
     {
         long metadata = 0;
         var sequence = publication.After.PublicationSequence;
-        foreach (var change in publication.MappingChanges)
+        var changes = publication.MappingChanges.Select(change => (Key: RecordKey(change.Key), Change: change)).ToArray();
+        if (changes.Select(item => item.Key).Distinct(StringComparer.Ordinal).Count() != changes.Length)
+            throw new InvalidDataException("A publication repeats a mapping key.");
+        foreach (var batch in changes.Chunk(PublicationReadBatchSize))
         {
-            var key = RecordKey(change.Key);
-            var current = await db.Set<RepositoryMappingRow>().FindAsync([scope.ResourceId, scope.LifecycleGeneration, scope.TargetPartition, key], ct);
-            var interval = current is null ? null : await db.Set<RepositoryMappingIntervalRow>().FindAsync(
-                [scope.ResourceId, scope.LifecycleGeneration, scope.TargetPartition, key, current.StartSequence], ct);
-            if ((current is null) != (interval is null)) throw new StorageCorruptionException("Current mapping and visibility interval disagree.");
-            if (change.Value is { } changed)
+            var keys = batch.Select(item => item.Key).ToArray();
+            // The guard covers the current projection and its exact interval. A left
+            // join keeps missing intervals distinguishable from new mapping keys.
+            var existing = await (
+                from mapping in db.Set<RepositoryMappingRow>()
+                where mapping.ResourceId == scope.ResourceId && mapping.Lifecycle == scope.LifecycleGeneration &&
+                    mapping.Partition == scope.TargetPartition && keys.Contains(mapping.MappingKey)
+                join history in db.Set<RepositoryMappingIntervalRow>()
+                    on new { mapping.ResourceId, mapping.Lifecycle, mapping.Partition, mapping.MappingKey, mapping.StartSequence }
+                    equals new { history.ResourceId, history.Lifecycle, history.Partition, history.MappingKey, history.StartSequence } into intervals
+                from history in intervals.DefaultIfEmpty()
+                select new { Current = mapping, Interval = history })
+                .TagWith("CellBridge mapping changes").ToDictionaryAsync(pair => pair.Current.MappingKey, StringComparer.Ordinal, ct);
+            foreach (var (key, change) in batch)
             {
-                var value = new IndexedStorageMapping(scope, publication.After.StorageIndex
-                    ?? throw new InvalidDataException("A mapping publication requires a logical root."), change.Key, changed.Target, changed.Serial);
-                var expectedType = change.Key.Kind switch
+                existing.TryGetValue(key, out var pair);
+                var current = pair?.Current;
+                var interval = pair?.Interval;
+                if (current is not null && (interval is null || interval.EndSequence is not null || interval.Json != current.Json))
+                    throw new StorageCorruptionException("Current mapping and visibility interval disagree.");
+                if (change.Value is { } changed)
                 {
-                    IndexedMappingKind.Manifest => CellBridge.FssHttpB.DataElementType.StorageManifestDataElementData,
-                    IndexedMappingKind.Cell => CellBridge.FssHttpB.DataElementType.CellManifestDataElementData,
-                    IndexedMappingKind.Revision => CellBridge.FssHttpB.DataElementType.RevisionManifestDataElementData,
-                    _ => throw new InvalidDataException("Unknown storage-index mapping kind."),
-                };
-                if (value.Target != new ExtendedId(0, Guid.Empty))
-                {
-                    var target = rows.Elements[ElementKey(value.Target)]
-                        ?? throw new InvalidDataException("A mapping update references an absent immutable target.");
-                    if (Decode<GraphElementState>(target.Json).Type != (uint)expectedType)
-                        throw new InvalidDataException("A storage-index mapping target has the wrong immutable element type.");
-                }
-                var json = Encode(value);
-                if (current is null)
-                {
-                    db.Set<RepositoryMappingRow>().Add(new() { ResourceId = scope.ResourceId, Lifecycle = scope.LifecycleGeneration,
+                    var value = new IndexedStorageMapping(scope, publication.After.StorageIndex
+                        ?? throw new InvalidDataException("A mapping publication requires a logical root."), change.Key, changed.Target, changed.Serial);
+                    var expectedType = change.Key.Kind switch
+                    {
+                        IndexedMappingKind.Manifest => CellBridge.FssHttpB.DataElementType.StorageManifestDataElementData,
+                        IndexedMappingKind.Cell => CellBridge.FssHttpB.DataElementType.CellManifestDataElementData,
+                        IndexedMappingKind.Revision => CellBridge.FssHttpB.DataElementType.RevisionManifestDataElementData,
+                        _ => throw new InvalidDataException("Unknown storage-index mapping kind."),
+                    };
+                    if (value.Target != new ExtendedId(0, Guid.Empty))
+                    {
+                        var target = rows.Elements[ElementKey(value.Target)]
+                            ?? throw new InvalidDataException("A mapping update references an absent immutable target.");
+                        if (Decode<GraphElementState>(target.Json).Type != (uint)expectedType)
+                            throw new InvalidDataException("A storage-index mapping target has the wrong immutable element type.");
+                    }
+                    var json = Encode(value);
+                    if (current is null)
+                    {
+                        db.Set<RepositoryMappingRow>().Add(new() { ResourceId = scope.ResourceId, Lifecycle = scope.LifecycleGeneration,
+                            Partition = scope.TargetPartition, MappingKey = key, StartSequence = sequence, Json = json });
+                        metadata = checked(metadata + Encoding.UTF8.GetByteCount(json));
+                    }
+                    else
+                    {
+                        var before = Decode<IndexedStorageMapping>(current.Json);
+                        if (before.Key != change.Key) throw new StorageCorruptionException("A mapping key hash collision was detected.");
+                        if (before.Target == value.Target && before.Serial == value.Serial) continue;
+                        metadata = checked(metadata + Encoding.UTF8.GetByteCount(json) - Encoding.UTF8.GetByteCount(current.Json));
+                        current.Json = json; current.StartSequence = sequence;
+                    }
+                    if (interval is not null) interval.EndSequence = sequence;
+                    db.Set<RepositoryMappingIntervalRow>().Add(new() { ResourceId = scope.ResourceId, Lifecycle = scope.LifecycleGeneration,
                         Partition = scope.TargetPartition, MappingKey = key, StartSequence = sequence, Json = json });
                     metadata = checked(metadata + Encoding.UTF8.GetByteCount(json));
                 }
                 else
                 {
-                    var before = Decode<IndexedStorageMapping>(current.Json);
-                    if (before.Key != change.Key) throw new StorageCorruptionException("A mapping key hash collision was detected.");
-                    if (before.Target == value.Target && before.Serial == value.Serial) continue;
-                    metadata = checked(metadata + Encoding.UTF8.GetByteCount(json) - Encoding.UTF8.GetByteCount(current.Json));
-                    current.Json = json; current.StartSequence = sequence;
+                    if (current is null && interval is null) continue;
+                    if (current is null || interval is null) throw new StorageCorruptionException("Current mapping and interval disagree.");
+                    metadata = checked(metadata - Encoding.UTF8.GetByteCount(current.Json));
+                    db.Set<RepositoryMappingRow>().Remove(current); interval.EndSequence = sequence;
                 }
-                if (interval is not null) interval.EndSequence = sequence;
-                db.Set<RepositoryMappingIntervalRow>().Add(new() { ResourceId = scope.ResourceId, Lifecycle = scope.LifecycleGeneration,
-                    Partition = scope.TargetPartition, MappingKey = key, StartSequence = sequence, Json = json });
-                metadata = checked(metadata + Encoding.UTF8.GetByteCount(json));
-            }
-            else
-            {
-                if (current is null && interval is null) continue;
-                if (current is null || interval is null) throw new StorageCorruptionException("Current mapping and interval disagree.");
-                metadata = checked(metadata - Encoding.UTF8.GetByteCount(current.Json));
-                db.Set<RepositoryMappingRow>().Remove(current); interval.EndSequence = sequence;
             }
         }
         if (publication.After.StorageIndex is { } rootId)

@@ -15,6 +15,51 @@ namespace CellBridge.SqlServer.Tests;
 public sealed class SqlServerMaintenanceTests(SqlServerFixture fixture)
 {
     [Fact]
+    public async Task MaintenanceBatchesDocumentValidationAndChunkDeletes()
+    {
+        var database = await SqlServerDocuments.CreateAsync(fixture);
+        var provider = database.Provider();
+        var service = new CellBridgeDocumentService(provider);
+        for (var index = 0; index < 3; index++)
+            await service.CreateAsync($"/batch-{index}.docx", MinimalDocx.Create($"body {index}"), SqlServerDocuments.Actor);
+        var inputs = Enumerable.Range(0, 257).Select(i => (ReadOnlyMemory<byte>)BitConverter.GetBytes(i)).ToArray();
+        foreach (var batch in inputs.Chunk(64)) await provider.Content.WriteManyAsync(batch);
+        var commands = new MaintenanceCommands();
+        var report = await new StorageMaintenance(database.Options(true, commands)).CollectOrphansAsync(true, true);
+        Assert.Equal(3, report.Documents);
+        Assert.Equal(257, report.OrphanObjects);
+        Assert.Equal(1, commands.ElementReads);
+        Assert.Equal(2, commands.ChunkDeletes);
+        Assert.Equal(2, commands.ObjectDeletes);
+        Assert.Equal(3, (await provider.Documents.CaptureRecoveryAsync()).Snapshots.Length);
+    }
+
+    private sealed class MaintenanceCommands : DbCommandInterceptor
+    {
+        public int ElementReads, ChunkDeletes, ObjectDeletes;
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("[repository_elements]", StringComparison.Ordinal) &&
+                command.CommandText.Contains("[ElementKey]", StringComparison.Ordinal)) ElementReads++;
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("DELETE", StringComparison.Ordinal))
+            {
+                Assert.NotNull(command.Transaction);
+                if (command.CommandText.Contains("[chunks]", StringComparison.Ordinal)) ChunkDeletes++;
+                if (command.CommandText.Contains("[objects]", StringComparison.Ordinal)) ObjectDeletes++;
+            }
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    [Fact]
     public async Task DryRunAndApplyPreserveHistoryCanonicalGraphsAndReceipts()
     {
         var database=await SqlServerDocuments.CreateAsync(fixture); var provider=database.Provider();

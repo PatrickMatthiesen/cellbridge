@@ -41,10 +41,10 @@ public static class NormalizedRelationalSchemaAssertions
                 JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
                 WHERE i.object_id=OBJECT_ID(@table) AND ic.key_ordinal>0 ORDER BY i.name,ic.key_ordinal
                 """ : """
-                SELECT idx.relname, a.attname, i.indisunique, key.ordinality::int
+                SELECT idx.relname, coalesce(a.attname, pg_get_indexdef(i.indexrelid, key.ordinality::int, true)), i.indisunique, key.ordinality::int
                 FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid
                 CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS key(attnum,ordinality)
-                JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=key.attnum
+                LEFT JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=key.attnum
                 WHERE i.indrelid=to_regclass(@table) ORDER BY idx.relname,key.ordinality
                 """;
             parameter = indexes.CreateParameter(); parameter.ParameterName = "table";
@@ -60,6 +60,15 @@ public static class NormalizedRelationalSchemaAssertions
                 }
             var expectedIndexes = table.Indexes.Select(index => (index.Name, Names: index.Columns.Select(column => column.Name).ToArray(), index.IsUnique))
                 .Append((Name: table.PrimaryKey!.Name, Names: table.PrimaryKey.Columns.Select(column => column.Name).ToArray(), IsUnique: true)).ToArray();
+            // PostgreSQL expression indexes are outside the EF model.
+            if (table.Name == "cellbridge_repository_heads")
+            {
+                Assert.True(actualIndexes.Remove("IX_repository_heads_catalog", out var catalog));
+                Assert.False(catalog.Unique);
+                Assert.Collection(catalog.Columns,
+                    expression => Assert.Contains("left(\"PathKey\", 384)", expression.Replace("\"left\"", "left")),
+                    id => Assert.Equal("ResourceId", id));
+            }
             if (actualIndexes.Count != expectedIndexes.Length) throw new InvalidOperationException(table.Name + " index count differs.");
             foreach (var index in expectedIndexes)
                 if (!actualIndexes.TryGetValue(index.Name, out var value) || value.Unique != index.IsUnique || !value.Columns.SequenceEqual(index.Names))

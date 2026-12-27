@@ -428,6 +428,13 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                     .HasColumnType("nvarchar(max)")
                     .UseCollation("Latin1_General_100_BIN2");
 
+                b.Property<string>("PathPrefix")
+                    .IsRequired()
+                    .ValueGeneratedOnAddOrUpdate()
+                    .HasColumnType("nvarchar(384)")
+                    .UseCollation("Latin1_General_100_BIN2")
+                    .HasComputedColumnSql("ISNULL(CONVERT(nvarchar(384), [PathKey]), N'') COLLATE Latin1_General_100_BIN2");
+
                 b.Property<int>("PendingDeliveries")
                     .HasColumnType("int");
 
@@ -442,6 +449,10 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
 
                 b.HasIndex("IsDeleted", "DeliveryBlocked", "PendingDeliveries", "ResourceId")
                     .HasDatabaseName("IX_repository_heads_1");
+
+                b.HasIndex("PathPrefix", "ResourceId")
+                    .HasDatabaseName("IX_repository_heads_catalog")
+                    .HasFilter("[IsDeleted] = 0");
 
                 b.ToTable("repository_heads", "cellbridge_documents");
             });
@@ -822,7 +833,7 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                     new
                     {
                         Id = 1,
-                        Version = 5
+                        Version = 6
                     });
             });
 

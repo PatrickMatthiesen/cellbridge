@@ -22,26 +22,22 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             foreach (var batch in elementIds.Distinct().Chunk(256))
             {
                 var requested = batch.ToDictionary(ElementKey, StringComparer.Ordinal);
-                if (current == publicationSequence)
-                {
-                    var keys = requested.Keys.ToArray();
-                    var visible = await db.Set<RepositoryVisibilityRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId &&
-                        row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition && keys.Contains(row.ElementKey) &&
-                        row.StartSequence <= publicationSequence && row.EndSequence == null)
-                        .Select(row => row.ElementKey).ToArrayAsync(cancellationToken);
-                    if (visible.Distinct(StringComparer.Ordinal).Count() != visible.Length)
-                        throw new StorageCorruptionException("An element has overlapping current visibility intervals.");
-                    result.AddRange(visible.Select(key => requested[key]));
-                }
-                else
-                    foreach (var pair in requested)
-                    {
-                        var interval = await db.Set<RepositoryVisibilityRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId &&
-                            row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition && row.ElementKey == pair.Key &&
-                            row.StartSequence <= publicationSequence).OrderByDescending(row => row.StartSequence)
-                            .Select(row => new { row.EndSequence }).FirstOrDefaultAsync(cancellationToken);
-                        if (interval is not null && (interval.EndSequence is null || interval.EndSequence > publicationSequence)) result.Add(pair.Value);
-                    }
+                var keys = requested.Keys.ToArray();
+                var intervals = db.Set<RepositoryVisibilityRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId &&
+                    row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition && row.StartSequence <= publicationSequence);
+                var candidates = intervals.Where(row => keys.Contains(row.ElementKey));
+                // Historical lookup uses the latest start at or before the requested
+                // sequence. An older interval cannot revive a subsequently retired ID.
+                var visible = await (current == publicationSequence
+                    ? candidates.Where(row => row.EndSequence == null)
+                    : candidates.Where(row => (row.EndSequence == null || row.EndSequence > publicationSequence) &&
+                        !intervals.Any(later => later.ElementKey == row.ElementKey && later.StartSequence > row.StartSequence)))
+                    .Select(row => row.ElementKey).ToArrayAsync(cancellationToken);
+                var found = visible.ToHashSet(StringComparer.Ordinal);
+                if (found.Count != visible.Length)
+                    throw new StorageCorruptionException("An element has overlapping visibility intervals.");
+                foreach (var pair in requested)
+                    if (found.Contains(pair.Key)) result.Add(pair.Value);
             }
             return result.ToImmutable();
         }, cancellationToken);
@@ -79,15 +75,26 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         IReadOnlyCollection<SerialId> serials, CancellationToken cancellationToken)
     {
         var result = ImmutableArray.CreateBuilder<IndexedStorageMapping>();
-        foreach (var group in serials.Distinct().GroupBy(serial => serial.Guid))
+        var claims = db.Set<RepositoryMappingClaimRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId &&
+            row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition);
+        foreach (var batch in serials.Distinct().Chunk(PublicationReadBatchSize))
         {
-            foreach (var batch in group.Chunk(256))
+            cancellationToken.ThrowIfCancellationRequested();
+            var guid = batch[0].Guid;
+            IQueryable<RepositoryMappingClaimRow> selected;
+            if (batch.All(key => key.Guid == guid))
             {
-                var values = batch.Select(serial => (decimal?)serial.Value).ToArray();
-                var json = await db.Set<RepositoryMappingClaimRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId &&
-                    row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition &&
-                    row.SerialGuid == group.Key && values.Contains(row.SerialValue)).Select(row => row.Json).ToArrayAsync(cancellationToken);
-                result.AddRange(json.Select(Decode<IndexedStorageMapping>));
+                var values = batch.Select(key => (decimal?)key.Value).ToArray();
+                selected = claims.Where(row => row.SerialGuid == guid && values.Contains(row.SerialValue));
+            }
+            else selected = claims.Where(ClaimKeys(batch.Select(key => new ClaimWriteKey(key.Guid, key.Value)).ToArray()));
+            var rows = await selected.Select(row => new { row.SerialGuid, row.SerialValue, row.Json }).ToArrayAsync(cancellationToken);
+            foreach (var row in rows)
+            {
+                var mapping = Decode<IndexedStorageMapping>(row.Json);
+                if (mapping.Scope != scope || mapping.Serial.Guid != row.SerialGuid || mapping.Serial.Value != row.SerialValue)
+                    throw new StorageCorruptionException("A mapping claim disagrees with its indexed identity.");
+                result.Add(mapping);
             }
         }
         return result.ToImmutable();

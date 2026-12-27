@@ -9,6 +9,10 @@ public sealed partial class InMemoryDocumentRepository : IDocumentRepository, II
 {
     private readonly ConcurrentDictionary<Guid, Entry> _documents = new();
     private readonly ConcurrentDictionary<string, Guid> _paths = new(StringComparer.Ordinal);
+    // Only live paths, each owned by one resource. Keep entries so ordinary head updates
+    // need no catalog lock. Never acquire a document guard while holding this lock.
+    private readonly object _catalogLock = new();
+    private readonly SortedList<string, Entry> _catalog = new(StringComparer.Ordinal);
     private readonly IContentStore _content;
     private readonly StorageLimits _limits;
     private readonly TimeProvider _clock;
@@ -110,13 +114,44 @@ public sealed partial class InMemoryDocumentRepository : IDocumentRepository, II
     }
 
     public ValueTask<IReadOnlyList<DocumentHead>> ListAsync(int offset, int limit, CancellationToken cancellationToken = default)
+        => ListAsync(null, offset, limit, cancellationToken);
+
+    public ValueTask<IReadOnlyList<DocumentHead>> ListAfterAsync(DocumentCatalogKey? after, int limit, CancellationToken cancellationToken = default)
+        => ListAsync(after, 0, limit, cancellationToken);
+
+    private ValueTask<IReadOnlyList<DocumentHead>> ListAsync(DocumentCatalogKey? after, int offset, int limit, CancellationToken cancellationToken)
     {
         EnsureOnline(cancellationToken);
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
-        IReadOnlyList<DocumentHead> result = _documents.Values.Select(e => Volatile.Read(ref e.Head))
-            .Where(h => !h.IsDeleted).OrderBy(h => h.PathKey, StringComparer.Ordinal).Skip(offset).Take(limit).ToArray();
-        return ValueTask.FromResult(result);
+        lock (_catalogLock)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var start = after is null ? offset : FirstAfter(after);
+            var page = new DocumentHead[Math.Min(limit, Math.Max(0, _catalog.Count - start))];
+            for (var i = 0; i < page.Length; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                page[i] = Volatile.Read(ref _catalog.GetValueAtIndex(start + i).Head);
+            }
+            return ValueTask.FromResult<IReadOnlyList<DocumentHead>>(page);
+        }
+    }
+
+    private int FirstAfter(DocumentCatalogKey after)
+    {
+        var low = 0;
+        var high = _catalog.Count;
+        while (low < high)
+        {
+            var middle = low + (high - low) / 2;
+            var order = string.CompareOrdinal(_catalog.GetKeyAtIndex(middle), after.PathKey);
+            if (order == 0)
+                order = Volatile.Read(ref _catalog.GetValueAtIndex(middle).Head).ResourceId.CompareTo(after.ResourceId);
+            if (order <= 0) low = middle + 1;
+            else high = middle;
+        }
+        return low;
     }
 
     public async ValueTask<DocumentControlRead?> ReadControlAsync(Guid id, CancellationToken cancellationToken = default)

@@ -15,6 +15,11 @@ namespace CellBridge.Storage.Tests;
 public sealed class NormalizedPostgreSqlProviderTests
 {
     [PostgreSqlFact]
+    public Task CatalogContinuationUsesTheLastVisiblePathAndResourceId() =>
+        BudgetAndQueryTests.WithDatabase(new(), source => NormalizedProviderScenarios.CatalogContinuationAsync(
+            new(new PostgreSqlStateStore(source), new PostgreSqlContentStore(source))));
+
+    [PostgreSqlFact]
     public Task ReadPartitionKeepsCatalogAndMappingsOnOneCoherentSnapshot() => BudgetAndQueryTests.WithDatabase(new(), async source =>
     {
         var content = new PostgreSqlContentStore(source);

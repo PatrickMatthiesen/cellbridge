@@ -81,14 +81,14 @@ public sealed class PostgreSqlStorageMigrator
                 ? "Missing storage schema version."
                 : "Multiple storage schema versions.");
         var previousSchema = versions[0];
-        if (previousSchema is not (3 or 4 or 5 or 6 or 7 or 8 or 9 or 10))
+        if (previousSchema is < 3 or > 11)
             throw new StorageUnavailableException(
-                "Unsupported storage schema. Only schema 3 through 10 initialization is supported; persisted data was not changed.");
+                "Unsupported storage schema. Only schema 3 through 11 initialization is supported; persisted data was not changed.");
 
         await CreateHistoryTableAsync(connection, npgsqlTransaction, cancellationToken);
         await ValidateHistoryAsync(connection, npgsqlTransaction, previousSchema >= 6, cancellationToken,
             allowAllowances: previousSchema >= 7, allowRemoval: previousSchema >= 8, allowNormalized: previousSchema >= 9,
-            allowContentStaging: previousSchema >= 10);
+            allowContentStaging: previousSchema >= 10, allowCatalog: previousSchema >= 11);
 
         if (previousSchema <= 5)
         {
@@ -128,7 +128,7 @@ public sealed class PostgreSqlStorageMigrator
 
     private static async Task ValidateHistoryAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         bool allowBaseline, CancellationToken cancellationToken, bool allowAllowances = false, bool allowRemoval = false,
-        bool allowNormalized = false, bool allowContentStaging = false)
+        bool allowNormalized = false, bool allowContentStaging = false, bool allowCatalog = false)
     {
         await using var command = new NpgsqlCommand(
             $"SELECT \"MigrationId\" FROM \"{CellBridgeDbContext.MigrationsHistoryTable}\"", connection, transaction);
@@ -142,9 +142,12 @@ public sealed class PostgreSqlStorageMigrator
                 !(allowAllowances && migration == UsageAllowanceMigration.MigrationId) &&
                 !(allowRemoval && migration == RemoveSharedQuotas.MigrationId) &&
                 !(allowNormalized && migration == NormalizedDocumentRepository.MigrationId) &&
-                !(allowContentStaging && migration == DocumentContentStaging.MigrationId))
+                !(allowContentStaging && migration == DocumentContentStaging.MigrationId) &&
+                !(allowCatalog && migration == DocumentCatalogIndex.MigrationId))
                 throw new StorageUnavailableException("Unsupported or inconsistent document migration history; persisted data was not changed.");
         }
+        if (allowCatalog && !applied.Contains(DocumentCatalogIndex.MigrationId))
+            throw new StorageUnavailableException("The document catalog index is missing its migration history.");
         if (allowContentStaging && !applied.Contains(DocumentContentStaging.MigrationId))
             throw new StorageUnavailableException("The document content staging schema is missing its migration history.");
         if (allowNormalized && !applied.Contains(NormalizedDocumentRepository.MigrationId))

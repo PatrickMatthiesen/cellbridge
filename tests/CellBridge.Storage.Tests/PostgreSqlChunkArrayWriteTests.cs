@@ -42,8 +42,15 @@ public sealed class PostgreSqlChunkArrayWriteTests
             Assert.Empty(await content.ReadVerifiedAsync(handles[3]));
             Assert.All(writes.Timeouts, timeout => Assert.Equal(45, timeout));
             writes.Rows.Clear();
+            writes.ChunkReads = 0;
             Assert.Equal(handles, await content.WriteManyAsync(new ReadOnlyMemory<byte>[] { second, first, second, ReadOnlyMemory<byte>.Empty }));
             Assert.Empty(writes.Rows);
+            Assert.Equal(1, writes.ChunkReads);
+            await using var corrupt = source.CreateCommand("DELETE FROM cellbridge_chunks WHERE object_key=$1 AND ordinal=1");
+            corrupt.Parameters.AddWithValue(handles[0].Key);
+            Assert.Equal(1, await corrupt.ExecuteNonQueryAsync());
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => content.WriteManyAsync(
+                new ReadOnlyMemory<byte>[] { first, second, ReadOnlyMemory<byte>.Empty }).AsTask());
         });
 
     [PostgreSqlFact]
@@ -157,6 +164,7 @@ public sealed class PostgreSqlChunkArrayWriteTests
 
     private sealed class ArrayWrites : DbCommandInterceptor
     {
+        public int ChunkReads;
         public List<int> Rows { get; } = [];
         public List<string> Sql { get; } = [];
         public List<int> Timeouts { get; } = [];
@@ -189,6 +197,7 @@ public sealed class PostgreSqlChunkArrayWriteTests
         public override ValueTask<DbDataReader> ReaderExecutedAsync(DbCommand command, CommandExecutedEventData eventData,
             DbDataReader result, CancellationToken cancellationToken = default)
         {
+            if (command.CommandText.Contains("FROM cellbridge_chunks", StringComparison.Ordinal)) ChunkReads++;
             RecordTrackedInsert(command);
             return ValueTask.FromResult(result);
         }

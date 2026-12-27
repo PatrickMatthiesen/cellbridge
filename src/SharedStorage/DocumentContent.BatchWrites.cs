@@ -79,7 +79,7 @@ internal sealed partial class DocumentContent<TContext> : IContentBatchWriter wh
             var digest = Convert.ToHexStringLower(SHA256.HashData(content.Span));
             var handle = new ContentHandle(digest, content.Length, digest);
             handles[index] = handle;
-            if (!unique.TryAdd(digest, (handle, content)) && unique[digest].Handle.Length != handle.Length)
+            if (!unique.TryAdd(digest, (handle, content)) && !unique[digest].Bytes.Span.SequenceEqual(content.Span))
                 throw new StorageCorruptionException("Conflicting immutable content hashes.");
         }
         return new(handles, unique.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => pair.Value).ToArray());
@@ -95,32 +95,24 @@ internal sealed partial class DocumentContent<TContext> : IContentBatchWriter wh
         // Existing objects remain immutable under the caller's publication gate.
         // A missing object may still race with another writer; verify that winner below.
         var keys = prepared.Unique.Select(item => item.Handle.Key).ToArray();
-        var existing = await database.ObjectsAtKeys(context, keys)
-            .Select(row => new { row.ObjectKey, row.Length, row.Sha256 })
-            .ToDictionaryAsync(row => row.ObjectKey,
-                row => new ContentMetadata { Length = row.Length, Sha256 = row.Sha256 }, StringComparer.Ordinal, cancellationToken);
-        var missing = new List<(ContentHandle Handle, ReadOnlyMemory<byte> Bytes)>();
-        foreach (var item in prepared.Unique)
-        {
-            if (existing.TryGetValue(item.Handle.Key, out var metadata))
-            {
-                await VerifyExistingContentAsync(context, item.Handle, metadata, cancellationToken);
-                continue;
-            }
-            missing.Add(item);
-        }
+        var existing = await database.ObjectsAtKeys(context, keys).ToDictionaryAsync(row => row.ObjectKey, StringComparer.Ordinal, cancellationToken);
+        var missing = prepared.Unique.Where(item => !existing.ContainsKey(item.Handle.Key)).ToArray();
+        await VerifyStoredBatchAsync(context, prepared.Unique.Where(item => existing.ContainsKey(item.Handle.Key)), existing, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        if (missing.Count == 0) return false;
+        if (missing.Length == 0) return false;
         // Preserve the prepared key order when batching creation locks and inserts.
         var inserted = await database.CreateObjectsAsync(context, missing.Select(item => item.Handle).ToArray(), cancellationToken);
+        var raced = missing.Where(item => !inserted.Contains(item.Handle.Key)).ToArray();
+        if (raced.Length != 0)
+        {
+            var winners = await database.ObjectsAtKeys(context, raced.Select(item => item.Handle.Key).ToArray())
+                .ToDictionaryAsync(row => row.ObjectKey, StringComparer.Ordinal, cancellationToken);
+            await VerifyStoredBatchAsync(context, raced, winners, cancellationToken);
+        }
         var pending = new List<ChunkRow>(ChunksPerBatch);
         foreach (var item in missing)
         {
-            if (!inserted.Contains(item.Handle.Key))
-            {
-                await VerifyExistingContentAsync(context, item.Handle, cancellationToken);
-                continue;
-            }
+            if (!inserted.Contains(item.Handle.Key)) continue;
             var ordinal = 0;
             for (var offset = 0; offset < item.Bytes.Length;)
             {
@@ -140,6 +132,32 @@ internal sealed partial class DocumentContent<TContext> : IContentBatchWriter wh
         if (pending.Count != 0) await SaveChunkBatchAsync(context, pending, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         return inserted.Count != 0;
+    }
+
+    private async Task VerifyStoredBatchAsync(TContext context, IEnumerable<(ContentHandle Handle, ReadOnlyMemory<byte> Bytes)> items,
+        IReadOnlyDictionary<string, ObjectRow> metadata, CancellationToken ct)
+    {
+        // The batch contract keeps the already hashed input unchanged until completion.
+        // Compare each stored byte directly without rehashing or buffering another copy.
+        var progress = new Dictionary<string, (ReadOnlyMemory<byte> Remaining, int Ordinal)>(StringComparer.Ordinal);
+        foreach (var (handle, bytes) in items)
+        {
+            if (!metadata.TryGetValue(handle.Key, out var stored) || stored.Length != handle.Length || stored.Sha256 != handle.Sha256)
+                throw new StorageCorruptionException("Existing content is missing or has invalid metadata.");
+            progress.Add(handle.Key, (bytes, 0));
+        }
+        if (progress.Count == 0) return;
+        var chunks = database.ChunksAtKeys(context, progress.Keys.ToArray()).OrderBy(row => row.ObjectKey).ThenBy(row => row.Ordinal);
+        await foreach (var chunk in chunks.AsAsyncEnumerable().WithCancellation(ct))
+        {
+            if (!progress.TryGetValue(chunk.ObjectKey, out var target) || chunk.Ordinal != target.Ordinal ||
+                chunk.Bytes.Length is 0 or > ChunkSize || chunk.Bytes.Length > target.Remaining.Length ||
+                !target.Remaining.Span[..chunk.Bytes.Length].SequenceEqual(chunk.Bytes))
+                throw new StorageCorruptionException("Existing content chunks failed integrity verification.");
+            progress[chunk.ObjectKey] = (target.Remaining[chunk.Bytes.Length..], target.Ordinal + 1);
+        }
+        if (progress.Values.Any(target => !target.Remaining.IsEmpty))
+            throw new StorageCorruptionException("Existing content is incomplete.");
     }
 
     internal sealed record PreparedWriteBatch(ContentHandle[] Handles,

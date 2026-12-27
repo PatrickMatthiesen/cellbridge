@@ -33,13 +33,22 @@ public sealed partial class InMemoryDocumentRepository
             };
             next = AccountedHead(entry, next, metadataDelta);
             DocumentPublicationRules.CheckLimits(next, _limits.AllowExistingHistory(entry.Head.Counters.Revisions));
-            if (!_paths.TryAdd(command.NewPathKey, command.ResourceId) && _paths[command.NewPathKey] != command.ResourceId)
-                return new(entry.Head, false, "FileAlreadyExists");
-            if (retiring) entry.RetiredPaths.Add(entry.Head.PathKey);
-            if (reactivating) entry.RetiredPaths.Remove(command.NewPathKey);
-            entry.OwnedPaths.Add(command.NewPathKey);
-            entry.MetadataBytes = checked(entry.MetadataBytes + metadataDelta);
-            Volatile.Write(ref entry.Head, next);
+            lock (_catalogLock)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!_paths.TryAdd(command.NewPathKey, command.ResourceId) && _paths[command.NewPathKey] != command.ResourceId)
+                    return new(entry.Head, false, "FileAlreadyExists");
+                if (retiring) entry.RetiredPaths.Add(entry.Head.PathKey);
+                if (reactivating) entry.RetiredPaths.Remove(command.NewPathKey);
+                entry.OwnedPaths.Add(command.NewPathKey);
+                entry.MetadataBytes = checked(entry.MetadataBytes + metadataDelta);
+                if (entry.Head.PathKey != next.PathKey)
+                {
+                    _catalog.Remove(entry.Head.PathKey);
+                    _catalog.Add(next.PathKey, entry);
+                }
+                Volatile.Write(ref entry.Head, next);
+            }
             return new(next, true);
         }
         finally { entry.Guard.Release(); }
@@ -68,7 +77,12 @@ public sealed partial class InMemoryDocumentRepository
                 var deleted = head with { IsDeleted = true, DeletedFromStateVersion = head.StateVersion,
                     StateVersion = checked(head.StateVersion + 1) };
                 deleted = AccountedHead(entry, deleted);
-                Volatile.Write(ref entry.Head, deleted);
+                lock (_catalogLock)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    _catalog.Remove(head.PathKey);
+                    Volatile.Write(ref entry.Head, deleted);
+                }
                 return new(true, deleted);
             }
             if (replacement is null) throw new ArgumentOutOfRangeException(nameof(command));
@@ -88,16 +102,21 @@ public sealed partial class InMemoryDocumentRepository
             await replacement.Guard.WaitAsync(cancellationToken);
             try
             {
-                if (!_documents.TryAdd(replacement.Head.ResourceId, replacement)) return new(false, head);
-                if (!_paths.TryUpdate(head.PathKey, replacement.Head.ResourceId, head.ResourceId))
+                lock (_catalogLock)
                 {
-                    _documents.TryRemove(new KeyValuePair<Guid, Entry>(replacement.Head.ResourceId, replacement));
-                    return new(false, head);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!_documents.TryAdd(replacement.Head.ResourceId, replacement)) return new(false, head);
+                    if (!_paths.TryUpdate(head.PathKey, replacement.Head.ResourceId, head.ResourceId))
+                    {
+                        _documents.TryRemove(new KeyValuePair<Guid, Entry>(replacement.Head.ResourceId, replacement));
+                        return new(false, head);
+                    }
+                    entry.OwnedPaths.Remove(head.PathKey);
+                    entry.MetadataBytes = checked(entry.MetadataBytes + retiredMetadata);
+                    Volatile.Write(ref entry.Head, retired);
+                    _catalog.Add(head.PathKey, replacement);
+                    return new(true, replacement.Head);
                 }
-                entry.OwnedPaths.Remove(head.PathKey);
-                entry.MetadataBytes = checked(entry.MetadataBytes + retiredMetadata);
-                Volatile.Write(ref entry.Head, retired);
-                return new(true, replacement.Head);
             }
             finally { replacement.Guard.Release(); }
         }
