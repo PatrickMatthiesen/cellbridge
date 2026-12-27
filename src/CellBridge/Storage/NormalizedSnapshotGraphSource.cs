@@ -82,10 +82,12 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
     /// <summary>Re-derive package and ZIP metadata from verified graph elements during offline import.</summary>
     public async ValueTask VerifyPackagesAsync(CancellationToken ct = default, int? portableEntryLimit = null)
     {
+        static bool IsOffice(string name) => Path.GetExtension(name).ToLowerInvariant() is ".docx" or ".xlsx" or ".pptx";
         var path = snapshot.Current.Head.Path;
-        var office = Path.GetExtension(path).ToLowerInvariant() is ".docx" or ".xlsx" or ".pptx";
+        var office = IsOffice(path);
         if (portableEntryLimit.HasValue && !office)
             throw new NotSupportedException("Portable file recovery supports DOCX, XLSX and PPTX packages.");
+        var hadOpaqueName = snapshot.PathClaims.Any(name => !IsOffice(name));
         var verified = new HashSet<(string Digest, string? FlatDigest, string? IndexDigest)>();
         foreach (var package in snapshot.ApplicationRevisions.Select(r => r.Package).Append(snapshot.Current.Head.Package)
                      .Concat(snapshot.Deliveries.Select(d => d.Package)).Distinct())
@@ -132,7 +134,12 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
                 var computed = await OfficePackageValidation.ValidateChunkedDocumentAsync(stream, validationPath,
                     limits.MaxDocumentBytes, parentIndex: null, ct);
                 if (portableEntryLimit is { } limit) StorageLimits.Check("recovery entries", computed.Entries.Length, limit);
-                if (computed.ComputeDigest() != package.ZipIndexSha256)
+                // A rename can give an opaque host upload an Office extension. Such
+                // revisions have a verified flat hash but no reusable ZIP evidence.
+                // Still validate the full ZIP above. Portable packages require the index.
+                if (package.ZipIndexSha256 is { } checksum
+                    ? computed.ComputeDigest() != checksum
+                    : portableEntryLimit.HasValue || package.ContentSha256 is null || !hadOpaqueName)
                     throw new StorageCorruptionException("Recovered ZIP validation index disagrees with its bytes.");
             }
             catch (InvalidDataException error)

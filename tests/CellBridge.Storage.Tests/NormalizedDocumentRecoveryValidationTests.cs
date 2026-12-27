@@ -91,6 +91,37 @@ public sealed class NormalizedDocumentRecoveryValidationTests
         Assert.Equal(2, recovered.PackageIndexes.Length);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InternalRecoveryKeepsAnOpaqueImportReadableAfterItGetsAnOfficeExtension(bool reupload)
+    {
+        var content = new InMemoryContentStore();
+        var repository = new InMemoryDocumentRepository(content);
+        var service = new CellBridgeDocumentService(new(repository, content));
+        var bytes = MinimalDocx.Create("uploaded as opaque content");
+        var created = (await service.CreateAsync("/upload.bin", bytes, TestActor.Value))!;
+        var renamed = await service.RenameDocumentAsync(created.ResourceId, "renamed.docx", TestActor.Value);
+        Assert.Null(renamed.Package.ZipIndexSha256);
+        if (reupload)
+        {
+            var locks = new SharedDocumentLocks(service);
+            Assert.True((await locks.ApplyAsync(created.ResourceId, HostLockOperation.Acquire, "host", TestActor.Value)).Success);
+            await service.SaveWholeFileAsync(created.ResourceId, new MemoryStream(MinimalDocx.Create("changed")),
+                "replace", TestActor.Value, "host");
+            await service.SaveWholeFileAsync(created.ResourceId, new MemoryStream(bytes), "revert", TestActor.Value, "host");
+            Assert.True((await locks.ApplyAsync(created.ResourceId, HostLockOperation.Release, "host", TestActor.Value)).Success);
+        }
+        var snapshot = (await repository.ExportDocumentAsync(created.ResourceId))!;
+        Assert.Equal(created.Package.PackageDigest, snapshot.Current.Head.Package.PackageDigest);
+        Assert.Equal(reupload, snapshot.Current.Head.Package.ZipIndexSha256 is not null);
+
+        var target = new InMemoryDocumentRepository(content);
+        var receipt = new RecoveryReceipt(Guid.NewGuid(), new string('b', 64), 1, 1);
+        Assert.Equal(receipt, await target.ImportRecoveryAsync(new([snapshot], []), receipt));
+        Assert.Equal(bytes, await StorageTestDocuments.PackageAsync(new(target, content), renamed.Package));
+    }
+
     private static async Task<NormalizedDocumentSnapshot> SnapshotAsync(InMemoryContentStore? content = null, bool rename = false)
     {
         content ??= new InMemoryContentStore();

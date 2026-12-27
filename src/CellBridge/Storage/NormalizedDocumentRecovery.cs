@@ -279,9 +279,11 @@ public static class NormalizedDocumentRecovery
                 (package.ContentSha256 is not null && !DocumentPackage.IsValidSha256(package.ContentSha256)) ||
                 !mappingRoots.TryGetValue((package.Root.Scope, package.Root.StorageIndex), out var logicalRoot))
                 throw new StorageCorruptionException("A package has no corresponding immutable mapping root.");
-            if (packageIndexes.TryGetValue(package.PackageDigest, out var index)
-                ? index.Length != package.Length || index.Checksum != package.ZipIndexSha256
-                : package.ZipIndexSha256 is not null)
+            // A later Office upload may index the same bytes as an earlier opaque import.
+            // Only a revision that recorded a checksum claims that index.
+            if (package.ZipIndexSha256 is { } checksum &&
+                (!packageIndexes.TryGetValue(package.PackageDigest, out var index) ||
+                    index.Length != package.Length || index.Checksum != checksum))
                 throw new StorageCorruptionException("Recovered ZIP validation index disagrees with its revision.");
             var scope = package.Root.Scope;
             var cellMapping = SelectedMapping(scope, new(IndexedMappingKind.Cell, Cell: package.Root.Cell), logicalRoot.Sequence);
