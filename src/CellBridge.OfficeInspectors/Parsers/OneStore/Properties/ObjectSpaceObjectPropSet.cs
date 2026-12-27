@@ -45,9 +45,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ObjectSpaceObjectPropSet structure.
         /// </summary>
         /// <param name="s">A stream containing ObjectSpaceObjectPropSet structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             long startIndex = s.Position;
             this.OIDs = new ObjectSpaceObjectStreamOfOIDs();
             this.OIDs.Parse(s);

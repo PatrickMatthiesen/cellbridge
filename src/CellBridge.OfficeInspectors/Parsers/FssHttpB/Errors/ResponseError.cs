@@ -38,9 +38,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ResponseError structure.
         /// </summary>
         /// <param name="s">A stream containing ResponseError structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.ErrorStart = new bit32StreamObjectHeaderStart();
             this.ErrorStart.Parse(s);
             this.ErrorTypeGUID = ReadGuid();

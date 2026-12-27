@@ -40,9 +40,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the bit32StreamObjectHeaderStart structure.
         /// </summary>
         /// <param name="s">A stream containing bit32StreamObjectHeaderStart structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             int index = 0;
             uint temp = ReadUint();
             if ((temp & 3) != 2)

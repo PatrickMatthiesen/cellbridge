@@ -34,9 +34,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the StorageManifestRootDeclareValues structure.
         /// </summary>
         /// <param name="s">A stream containing StorageManifestRootDeclareValues structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.StorageManifestRootDeclare = new bit16StreamObjectHeaderStart();
             this.StorageManifestRootDeclare.Parse(s);
             this.RootExtendedGUID = new ExtendedGUID();

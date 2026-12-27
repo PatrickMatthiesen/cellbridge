@@ -33,9 +33,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the HRESULTError structure.
         /// </summary>
         /// <param name="s">A stream containing HRESULTError structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.ErrorHRESULT = new bit32StreamObjectHeaderStart();
             this.ErrorHRESULT.Parse(s);
             this.ErrorCode = ReadUint();

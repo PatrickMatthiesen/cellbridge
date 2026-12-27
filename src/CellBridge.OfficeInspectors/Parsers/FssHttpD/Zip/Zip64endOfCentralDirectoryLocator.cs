@@ -42,9 +42,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the Zip64endOfCentralDirectoryLocator structure.
         /// </summary>
         /// <param name="s">A stream containing Zip64endOfCentralDirectoryLocator structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Zip64EndOfCentralDirLocatorSignature = ReadINT32();
             this.NumberOfTheDiskWithTheStartOfTheZip64EndOfCentralDirectory = ReadINT32();
             this.RelativeOffsetOfTheZip64EndOfCentralDirectoryRecord = ReadINT64();

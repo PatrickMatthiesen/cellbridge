@@ -33,10 +33,10 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// <returns>Return parserd ExtendedGUID structure.</returns>
         public ExtendedGUID TryParse(Stream s)
         {
-            base.Parse(s);
+            using var input = BeginParse(s);
             byte temp = ReadByte();
             s.Position -= 1;
-            ExtendedGUID extendedGUID = new ExtendedGUID();
+            ExtendedGUID extendedGUID;
             if (temp == 0x0)
             {
                 extendedGUID = new ExtendedGUIDNullValue();
@@ -63,7 +63,10 @@ namespace CellBridge.OfficeInspectors.Parsers
                 extendedGUID = new ExtendedGUID32BitUintValue();
                 extendedGUID.Parse(s);
             }
-
+            else
+            {
+                throw new InvalidDataException("Invalid extended GUID discriminator.");
+            }
             return extendedGUID;
         }
 

@@ -33,9 +33,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the Win32Error structure.
         /// </summary>
         /// <param name="s">A stream containing Win32Error structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.ErrorWin32 = new bit32StreamObjectHeaderStart();
             this.ErrorWin32.Parse(s);
             this.ErrorCode = ReadUint();

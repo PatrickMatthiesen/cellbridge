@@ -35,9 +35,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ObjectSpaceObjectStreamOfOIDs structure.
         /// </summary>
         /// <param name="s">A stream containing ObjectSpaceObjectStreamOfOIDs structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Header = new ObjectSpaceObjectStreamHeader();
             this.Header.Parse(s);
             List<CompactID> tempCompactIDList = new List<CompactID>();

@@ -37,9 +37,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the StorageIndexDataElement structure.
         /// </summary>
         /// <param name="s">A stream containing StorageIndexDataElement structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.DataElementStart = new StreamObjectHeader().TryParse(s);
             this.DataElementExtendedGUID = new ExtendedGUID();
             this.DataElementExtendedGUID = this.DataElementExtendedGUID.TryParse(s);

@@ -42,9 +42,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the CentralDirectoryFileHeader structure.
         /// </summary>
         /// <param name="s">A stream containing CentralDirectoryFileHeader structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.HeaderSignature = ReadINT32();
             this.SizeOfData = ReadINT16();
             if (this.SizeOfData > 0)

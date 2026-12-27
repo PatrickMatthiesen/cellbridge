@@ -39,149 +39,150 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ObjectData structure.
         /// </summary>
         /// <param name="s">A stream containing ObjectData structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s) => ReadObject(s, null);
+
+        /// <summary>Parse the ObjectData structure for ONESTORE.</summary>
+        protected override void ParseCore(Stream s, ulong partitionId) => ReadObject(s, partitionId);
+
+        private void ReadObject(Stream s, ulong? partitionId)
         {
-            base.Parse(s);
-            this.ObjectGroupObjectDataOrExcludedData = new StreamObjectHeader();
-            this.ObjectGroupObjectDataOrExcludedData = this.ObjectGroupObjectDataOrExcludedData.TryParse(s);
-            this.ObjectExtendedGUIDArray = new ExtendedGUIDArray();
-            this.ObjectExtendedGUIDArray.Parse(s);
-            this.CellIDArray = new CellIDArray();
-            this.CellIDArray.Parse(s);
-            this.DataSize = new CompactUnsigned64bitInteger();
-            this.DataSize = this.DataSize.TryParse(s);
-
-            if (ContainsStreamObjectStart16BitHeader(0x20))
+            ObjectGroupObjectDataOrExcludedData = new StreamObjectHeader().TryParse(s);
+            int length = ObjectGroupObjectDataOrExcludedData switch
             {
-                this.Data = new IntermediateNodeObjectData();
-                ((IntermediateNodeObjectData)this.Data).Parse(s);
+                bit16StreamObjectHeaderStart header => header.Length,
+                bit32StreamObjectHeaderStart header => header.GetDataLength(),
+                _ => throw new InvalidDataException("Invalid Object Data header.")
+            };
+            if (length > s.Length - s.Position)
+                throw new InvalidDataException("Object Data length exceeds the remaining payload.");
+            // Constrain the reference arrays and size field too. The next
+            // object's header must never complete a truncated preamble.
+            using var body = new ObjectBody(s, length);
+            ObjectExtendedGUIDArray = new ExtendedGUIDArray();
+            ObjectExtendedGUIDArray.Parse(body);
+            CellIDArray = new CellIDArray();
+            CellIDArray.Parse(body);
+            DataSize = new CompactUnsigned64bitInteger().TryParse(body);
+            ulong size = DataSize.GetUint(DataSize);
+            if (size != (ulong)(body.Length - body.Position))
+                throw new InvalidDataException("Object Data size does not match the declared length.");
+            if (size == 0) return;
 
+            if (size >= 2 && ContainsStreamObjectStart16BitHeader(0x20))
+            {
+                var node = new IntermediateNodeObjectData();
+                Data = node;
+                ReadNested(s, ReadBytes(size), node);
             }
-            else if (ContainsStreamObjectStart16BitHeader(0x1F))
+            else if (size >= 2 && ContainsStreamObjectStart16BitHeader(0x1F))
             {
-                this.Data = new LeafNodeObjectData();
-                ((LeafNodeObjectData)this.Data).Parse(s);
+                var node = new LeafNodeObjectData();
+                Data = node;
+                ReadNested(s, ReadBytes(size), node);
             }
-            else if ((int)this.DataSize.GetUint(this.DataSize) > 0)
+            else
             {
-
-                byte[] dataarray = ReadBytes((int)this.DataSize.GetUint(this.DataSize));
-
-                if (Utilities.IsEditorsTableHeader(dataarray))
-                {
-                    this.Data = dataarray;
-                    Context.IsNextEditorTable = true;
-                }
-                else if (Utilities.IsZIPFileHeaderMatch(dataarray, Utilities.LocalFileHeader) || Utilities.IsZIPFileHeaderMatch(dataarray, Utilities.CentralDirectoryHeader))
-                {
-                    s.Position -= (int)this.DataSize.GetUint(this.DataSize);
-                    long startPostion = s.Position;
-                    this.Data = new ZIPFileStructure();
-                    ((ZIPFileStructure)this.Data).Parse(s);
-                    if (s.Position - startPostion > (long)this.DataSize.GetUint(this.DataSize))
-                    {
-                        this.Data = dataarray;
-                    }
-                    s.Position = startPostion + (long)this.DataSize.GetUint(this.DataSize);
-                }
-                else if (Utilities.IsPNGHeader(dataarray))
-                {
-                    this.Data = dataarray;
-                }
-                else if (Context.IsNextEditorTable)
-                {
-                    this.Data = Utilities.ReadEditorsTable(dataarray);
-                    Context.IsNextEditorTable = false;
-                }
-                else
-                {
-
-                    this.Data = dataarray;
-                }
-
+                ReadPayload(s, ReadBytes(size), partitionId);
             }
         }
 
-        /// <summary>
-        /// Parse the ObjectData structure for ONESTORE message.
-        /// </summary>
-        /// <param name="s">A stream containing ObjectData structure.</param>
-        /// <param name="partitionId">A compact unsigned 64-bit integer that specifies the object partition of the object.</param>
-        public override void Parse(Stream s, ulong partitionId)
+        // A non-owning window lets the basic-type readers peek and rewind
+        // without allocating a second copy of the object payload.
+        private sealed class ObjectBody(Stream source, int length) : Stream
         {
-            base.Parse(s);
-            this.ObjectGroupObjectDataOrExcludedData = new StreamObjectHeader();
-            this.ObjectGroupObjectDataOrExcludedData = this.ObjectGroupObjectDataOrExcludedData.TryParse(s);
-            this.ObjectExtendedGUIDArray = new ExtendedGUIDArray();
-            this.ObjectExtendedGUIDArray.Parse(s);
-            this.CellIDArray = new CellIDArray();
-            this.CellIDArray.Parse(s);
-            this.DataSize = new CompactUnsigned64bitInteger();
-            this.DataSize = this.DataSize.TryParse(s);
-
-            if (ContainsStreamObjectStart16BitHeader(0x20))
+            private readonly long start = source.Position;
+            public override bool CanRead => true;
+            public override bool CanSeek => true;
+            public override bool CanWrite => false;
+            public override long Length => length;
+            public override long Position
             {
-                this.Data = new IntermediateNodeObjectData();
-                ((IntermediateNodeObjectData)this.Data).Parse(s);
-
+                get => source.Position - start;
+                set
+                {
+                    if (value < 0 || value > length) throw new EndOfStreamException();
+                    source.Position = start + value;
+                }
             }
-            else if (ContainsStreamObjectStart16BitHeader(0x1F))
+            public override int ReadByte() => Position < length ? source.ReadByte() : -1;
+            public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+            public override int Read(Span<byte> buffer) =>
+                source.Read(buffer[..(int)Math.Min(buffer.Length, length - Position)]);
+            public override long Seek(long offset, SeekOrigin origin) => Position = origin switch
             {
-                this.Data = new LeafNodeObjectData();
-                ((LeafNodeObjectData)this.Data).Parse(s);
-            }
-            else if ((int)this.DataSize.GetUint(this.DataSize) > 0)
-            {
-                // Record start read Position of Stream.
-                long startPosition = s.Position;
-                byte[] dataarray = ReadBytes((int)this.DataSize.GetUint(this.DataSize));
-                if (Utilities.IsEditorsTableHeader(dataarray))
-                {
-                    this.Data = dataarray;
-                    Context.IsNextEditorTable = true;
-                }
-                else if (Utilities.IsZIPFileHeaderMatch(dataarray, Utilities.LocalFileHeader) || Utilities.IsZIPFileHeaderMatch(dataarray, Utilities.CentralDirectoryHeader))
-                {
-                    s.Position -= (int)this.DataSize.GetUint(this.DataSize);
-                    long startPostion = s.Position;
-                    this.Data = new ZIPFileStructure();
-                    ((ZIPFileStructure)this.Data).Parse(s);
-                    if (s.Position - startPostion > (long)this.DataSize.GetUint(this.DataSize))
-                    {
-                        this.Data = dataarray;
-                    }
-                    s.Position = startPostion + (long)this.DataSize.GetUint(this.DataSize);
-                }
-                else if (Utilities.IsPNGHeader(dataarray))
-                {
-                    this.Data = dataarray;
-                }
-                else if (Context.IsNextEditorTable)
-                {
-                    this.Data = Utilities.ReadEditorsTable(dataarray);
-                    Context.IsNextEditorTable = false;
-                }
-                else
-                {
-                    s.Position = startPosition;
-                    if (partitionId == 4)
-                    {
-                        this.JCID = new JCID();
-                        this.JCID.Parse(s);
-                        this.Data = null;
-                    }
-                    else if (partitionId == 1)
-                    {
-                        this.ObjectSpaceObjectPropSet = new ObjectSpaceObjectPropSet();
-                        this.ObjectSpaceObjectPropSet.Parse(s);
-                        this.Data = null;
-                    }
-                    else
-                    {
-                        this.Data = dataarray;
-                    }
-                }
+                SeekOrigin.Begin => offset,
+                SeekOrigin.Current => checked(Position + offset),
+                SeekOrigin.End => checked(length + offset),
+                _ => throw new ArgumentOutOfRangeException(nameof(origin))
+            };
+            public override void Flush() { }
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
 
+        private static void ReadNested(Stream s, byte[] bytes, BaseStructure node)
+        {
+            // Keep nested lengths within this object and report errors at the
+            // corresponding offset in the outer response.
+            using var payload = new MemoryStream(bytes, writable: false);
+            try
+            {
+                node.Parse(payload);
+                if (payload.Position != payload.Length)
+                    throw new InvalidDataException("Unexpected trailing Object Data bytes.");
+            }
+            finally
+            {
+                s.Position += payload.Position - payload.Length;
+            }
+        }
+
+        private void ReadPayload(Stream s, byte[] bytes, ulong? partitionId)
+        {
+            if (Utilities.IsEditorsTableHeader(bytes))
+            {
+                Data = bytes;
+                Context.IsNextEditorTable = true;
+            }
+            else if (Utilities.IsZIPFileHeaderMatch(bytes, Utilities.LocalFileHeader) ||
+                     Utilities.IsZIPFileHeaderMatch(bytes, Utilities.CentralDirectoryHeader))
+            {
+                // A file partition can contain just a fragment of a ZIP record.
+                // Keep it opaque if decoding would require bytes from the next object.
+                using var payload = new MemoryStream(bytes, writable: false);
+                var zip = new ZIPFileStructure();
+                try
+                {
+                    zip.Parse(payload);
+                    Data = zip;
+                }
+                catch (Exception ex) when (ex is EndOfStreamException or InvalidDataException)
+                {
+                    Data = bytes;
+                }
+            }
+            else if (Utilities.IsPNGHeader(bytes))
+            {
+                Data = bytes;
+            }
+            else if (Context.IsNextEditorTable)
+            {
+                Data = Utilities.ReadEditorsTable(bytes);
+                Context.IsNextEditorTable = false;
+            }
+            else if (partitionId == 4)
+            {
+                JCID = new JCID();
+                ReadNested(s, bytes, JCID);
+            }
+            else if (partitionId == 1)
+            {
+                ObjectSpaceObjectPropSet = new ObjectSpaceObjectPropSet();
+                ReadNested(s, bytes, ObjectSpaceObjectPropSet);
+            }
+            else
+            {
+                Data = bytes;
             }
         }
     }

@@ -33,9 +33,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the LockId structure.
         /// </summary>
         /// <param name="s">A stream containing LockId structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.LockIdHeader = new bit32StreamObjectHeaderStart();
             this.LockIdHeader.Parse(s);
             this.LockIdGuid = ReadGuid();

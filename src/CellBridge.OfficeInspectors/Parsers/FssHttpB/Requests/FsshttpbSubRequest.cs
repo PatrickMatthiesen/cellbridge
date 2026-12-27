@@ -38,9 +38,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the FsshttpbSubRequests structure.
         /// </summary>
         /// <param name="s">A stream containing FsshttpbSubRequests structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.SubRequestStart = new bit32StreamObjectHeaderStart();
             this.SubRequestStart.Parse(s);
             this.RequestID = new CompactUnsigned64bitInteger();

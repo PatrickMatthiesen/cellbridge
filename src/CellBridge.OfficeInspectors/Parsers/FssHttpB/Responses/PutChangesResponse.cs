@@ -38,9 +38,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the PutChangesResponse structure.
         /// </summary>
         /// <param name="s">A stream containing PutChangesResponse structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             // OfficeDev's test-suite grammar and desktop Word accept these
             // reassignment records before the applied index and Knowledge.
             if (ContainsStreamObjectStart32BitHeader(0x045))

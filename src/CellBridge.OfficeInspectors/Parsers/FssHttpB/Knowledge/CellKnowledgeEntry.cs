@@ -33,9 +33,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the CellKnowledgeEntry structure.
         /// </summary>
         /// <param name="s">A stream containing CellKnowledgeEntry structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.cellKnowledgeEntry = new bit16StreamObjectHeaderStart();
             this.cellKnowledgeEntry.Parse(s);
             this.SerialNumber = new SerialNumber();

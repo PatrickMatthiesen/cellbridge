@@ -33,15 +33,16 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the StringItemArray structure.
         /// </summary>
         /// <param name="s">A stream containing StringItemArray structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Count = new CompactUnsigned64bitInteger();
             this.Count = this.Count.TryParse(s);
             List<StringItem> tempContent = new List<StringItem>();
             if (this.Count.GetUint(Count) > 0)
             {
                 ulong tempCount = this.Count.GetUint(Count);
+                if (tempCount > (ulong)(s.Length - s.Position))
+                    throw new InvalidDataException("StringItem count exceeds the remaining payload.");
                 do
                 {
                     StringItem tempGuid = new StringItem();

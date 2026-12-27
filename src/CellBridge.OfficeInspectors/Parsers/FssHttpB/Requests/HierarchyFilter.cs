@@ -35,15 +35,14 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the HierarchyFilter structure.
         /// </summary>
         /// <param name="s">A stream containing HierarchyFilter structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.QueryChangesFilterHierarchy = new bit32StreamObjectHeaderStart();
             this.QueryChangesFilterHierarchy.Parse(s);
             this.Depth = (HierarchyFilterDepth)ReadByte();
             this.Count = new CompactUnsigned64bitInteger();
             this.Count = this.Count.TryParse(s);
-            this.RootIndexKeyByteArray = ReadBytes((int)this.Count.GetUint(this.Count));
+            this.RootIndexKeyByteArray = ReadBytes(this.Count.GetUint(this.Count));
         }
     }
 }

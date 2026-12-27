@@ -34,9 +34,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the RevisionManifestRootDeclareValues structure.
         /// </summary>
         /// <param name="s">A stream containing RevisionManifestRootDeclareValues structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.RevisionManifestRootDeclare = new bit16StreamObjectHeaderStart();
             this.RevisionManifestRootDeclare.Parse(s);
             this.RootExtendedGUID = new ExtendedGUID();

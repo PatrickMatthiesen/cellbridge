@@ -33,9 +33,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the CellError structure.
         /// </summary>
         /// <param name="s">A stream containing CellError structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.ErrorCell = new bit32StreamObjectHeaderStart();
             this.ErrorCell.Parse(s);
             this.ErrorCode = (CellErrorCode)ReadUint();

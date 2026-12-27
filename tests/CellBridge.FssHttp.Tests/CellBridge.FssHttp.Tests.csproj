@@ -36,6 +36,7 @@
   <ItemGroup>
     <ProjectReference Include="../../src/CellBridge.Authentication/CellBridge.Authentication.csproj" />
     <ProjectReference Include="../../src/CellBridge.AspNetCore/CellBridge.AspNetCore.csproj" />
+    <ProjectReference Include="../../src/CellBridge.OfficeInspectors/CellBridge.OfficeInspectors.csproj" />
     <ProjectReference Include="../../src/CellBridge.Storage.InMemory/CellBridge.Storage.InMemory.csproj" />
   </ItemGroup>
 </Project>

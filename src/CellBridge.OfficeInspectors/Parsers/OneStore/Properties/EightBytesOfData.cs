@@ -31,9 +31,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the EightBytesOfData structure.
         /// </summary>
         /// <param name="s">A stream containing EightBytesOfData structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Data = new byte[8];
             this.Data = ReadBytes(8);
         }

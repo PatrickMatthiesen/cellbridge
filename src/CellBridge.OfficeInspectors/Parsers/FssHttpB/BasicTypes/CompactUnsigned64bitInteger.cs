@@ -32,10 +32,10 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// <param name="s">A stream containing CompactUnsigned64bitInteger structure.</param>
         public CompactUnsigned64bitInteger TryParse(Stream s)
         {
-            base.Parse(s);
+            using var input = BeginParse(s);
             byte temp = ReadByte();
             s.Position -= 1;
-            CompactUnsigned64bitInteger compactUint64 = new CompactUnsigned64bitInteger();
+            CompactUnsigned64bitInteger compactUint64;
             if (temp == 0x0)
             {
                 compactUint64 = new CompactUintZero();
@@ -76,7 +76,7 @@ namespace CellBridge.OfficeInspectors.Parsers
                 compactUint64 = new CompactUint49bitvalues();
                 compactUint64.Parse(s);
             }
-            else if (temp == 0x80)
+            else // 0x80
             {
                 compactUint64 = new CompactUint64bitvalues();
                 compactUint64.Parse(s);

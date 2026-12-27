@@ -38,9 +38,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the QueryAccessResponse structure.
         /// </summary>
         /// <param name="s">A stream containing QueryAccessResponse structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.ReadAccessResponseStart = new bit32StreamObjectHeaderStart();
             this.ReadAccessResponseStart.Parse(s);
             this.ReadAccessResponseError = new ResponseError();

@@ -35,9 +35,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the StorageIndexRevisionMappingValues structure.
         /// </summary>
         /// <param name="s">A stream containing StorageIndexRevisionMappingValues structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.StorageIndexRevisionMapping = new bit16StreamObjectHeaderStart();
             this.StorageIndexRevisionMapping.Parse(s);
             this.RevisionExtendedGUID = new ExtendedGUID();

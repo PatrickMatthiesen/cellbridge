@@ -57,9 +57,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the PutChangesRequest structure.
         /// </summary>
         /// <param name="s">A stream containing PutChangesRequest structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.putChangesRequest = new bit32StreamObjectHeaderStart();
             this.putChangesRequest.Parse(s);
             this.StorageIndexExtendedGUID = new ExtendedGUID();

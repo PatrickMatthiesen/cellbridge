@@ -28,9 +28,8 @@ namespace CellBridge.OfficeInspectors.Parsers
     {
         public CentralDirectoryFileHeader[] fileHeader;
         public CentralDirectoryDigitalSignature digitalSignature;
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             List<CentralDirectoryFileHeader> fileHeaderTemp = new List<CentralDirectoryFileHeader>();
             while (Utilities.IsZIPFileHeaderMatch(NextFourBytes(), Utilities.CentralDirectoryHeader))
             {
@@ -43,6 +42,7 @@ namespace CellBridge.OfficeInspectors.Parsers
             fileHeader = fileHeaderTemp.ToArray();
             if (Utilities.IsZIPFileHeaderMatch(NextFourBytes(), Utilities.SignatureCentralDirectory))
             {
+                digitalSignature = new CentralDirectoryDigitalSignature();
                 digitalSignature.Parse(s);
             }
         }

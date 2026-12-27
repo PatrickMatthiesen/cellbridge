@@ -26,9 +26,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the NoData structure.
         /// </summary>
         /// <param name="s">A stream containing NoData structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
         }
     }
 }

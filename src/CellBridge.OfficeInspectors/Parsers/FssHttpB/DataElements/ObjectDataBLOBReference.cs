@@ -35,9 +35,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ObjectDataBLOBReference structure.
         /// </summary>
         /// <param name="s">A stream containing ObjectDataBLOBReference structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.ObjectGroupObjectDataBLOBReference = new StreamObjectHeader();
             this.ObjectGroupObjectDataBLOBReference = this.ObjectGroupObjectDataBLOBReference.TryParse(s);
             this.ObjectExtendedGUIDArray = new ExtendedGUIDArray();

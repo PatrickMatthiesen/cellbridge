@@ -25,7 +25,7 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// <summary>
         /// Gets or sets an unsigned integer that specifies the number of CompactID structures.
         /// </summary>
-        [BitAttribute(16)]
+        [BitAttribute(24)]
         public uint Count;
 
         /// <summary>
@@ -50,12 +50,11 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the ObjectSpaceObjectStreamHeader structure.
         /// </summary>
         /// <param name="s">A stream containing ObjectSpaceObjectStreamHeader structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             int index = 0;
             uint temp = ReadUint();
-            this.Count = (ushort)GetBits(temp, index, 24);
+            this.Count = (uint)GetBits(temp, index, 24);
             index = index + 24;
             this.Reserved=(byte)GetBits(temp, index, 6);
             index = index + 6;

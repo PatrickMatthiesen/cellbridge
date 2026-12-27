@@ -33,9 +33,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the FileChunkReference structure.
         /// </summary>
         /// <param name="s">A stream containing FileChunkReference structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Start = new CompactUnsigned64bitInteger();
             this.Start = this.Start.TryParse(s);
             this.Length = new CompactUnsigned64bitInteger();

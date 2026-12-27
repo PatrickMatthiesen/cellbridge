@@ -35,9 +35,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the DataElementPackage structure.
         /// </summary>
         /// <param name="s">A stream containing DataElementPackage structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.DataElementPackageStart = new StreamObjectHeader().TryParse(s);
             this.Reserved = ReadByte();
 
@@ -117,9 +116,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// </summary>
         /// <param name="s">A stream containing DataElementPackage structure.</param>
         /// <param name="is2ndParse">A bool value specify it is 2nd parse for onestore message.</param>
-        public override void Parse(Stream s,  bool is2ndParse)
+        protected override void ParseCore(Stream s,  bool is2ndParse)
         {
-            base.Parse(s);
             this.DataElementPackageStart = new StreamObjectHeader().TryParse(s);
             this.Reserved = ReadByte();
 

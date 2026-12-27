@@ -33,9 +33,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the CellID structure.
         /// </summary>
         /// <param name="s">A stream containing CellID structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.EXGUID1 = new ExtendedGUID();
             this.EXGUID1 = this.EXGUID1.TryParse(s);
             this.EXGUID2 = new ExtendedGUID();

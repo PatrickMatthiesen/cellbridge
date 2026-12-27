@@ -47,9 +47,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the AdditionalFlags structure.
         /// </summary>
         /// <param name="s">A stream containing AdditionalFlags structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.AdditionalFlagsHeader = new bit32StreamObjectHeaderStart();
             this.AdditionalFlagsHeader.Parse(s);
             short tempUshort = ReadINT16();
@@ -59,7 +58,7 @@ namespace CellBridge.OfficeInspectors.Parsers
             this.D = (byte)GetBits(tempUshort, 3, 1);
             this.E = (byte)GetBits(tempUshort, 4, 1);
             this.F = (byte)GetBits(tempUshort, 5, 1);
-            this.Reserved = (byte)GetBits(tempUshort, 6, 16);
+            this.Reserved = GetBits(tempUshort, 6, 10);
 
             this.Reserved2 = new CompactUnsigned64bitInteger();
             this.Reserved2 = this.Reserved2.TryParse(s);

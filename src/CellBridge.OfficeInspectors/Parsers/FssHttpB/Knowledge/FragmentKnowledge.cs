@@ -34,9 +34,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the FragmentKnowledge structure.
         /// </summary>
         /// <param name="s">A stream containing FragmentKnowledge structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.FragmentKnowledgeStart = new bit32StreamObjectHeaderStart();
             this.FragmentKnowledgeStart.Parse(s);
             List<FragmentKnowledgeEntry> tempFragment = new List<FragmentKnowledgeEntry>();

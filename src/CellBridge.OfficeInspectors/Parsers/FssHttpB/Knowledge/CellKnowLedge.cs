@@ -35,9 +35,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the CellKnowLedge structure.
         /// </summary>
         /// <param name="s">A stream containing CellKnowLedge structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.CellKnowledgeStart = new bit16StreamObjectHeaderStart();
             this.CellKnowledgeStart.Parse(s);
             List<object> tempCell = new List<object>();

@@ -35,9 +35,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the SpecializedKnowledge structure.
         /// </summary>
         /// <param name="s">A stream containing SpecializedKnowledge structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.SpecializedKnowledgeStart = new bit32StreamObjectHeaderStart();
             this.SpecializedKnowledgeStart.Parse(s);
             this.GUID = ReadGuid();

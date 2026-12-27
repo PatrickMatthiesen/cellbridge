@@ -31,9 +31,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the TwoBytesOfData structure.
         /// </summary>
         /// <param name="s">A stream containing TwoBytesOfData structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.Data = new byte[2];
             this.Data = ReadBytes(2);
         }

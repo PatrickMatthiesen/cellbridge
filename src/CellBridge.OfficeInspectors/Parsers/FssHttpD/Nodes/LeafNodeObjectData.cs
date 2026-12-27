@@ -42,9 +42,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the LeafNodeObjectData structure.
         /// </summary>
         /// <param name="s">A stream containing LeafNodeObjectData structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.LeafNodeStart = new bit16StreamObjectHeaderStart();
             this.LeafNodeStart.Parse(s);
             this.SignatureHeader = new bit16StreamObjectHeaderStart();

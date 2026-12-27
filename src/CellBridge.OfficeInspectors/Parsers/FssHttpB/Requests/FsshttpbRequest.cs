@@ -68,9 +68,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the FsshttpbRequest structure.
         /// </summary>
         /// <param name="s">A stream containing FsshttpbRequest structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.ProtocolVersion = ReadUshort();
             this.MinimumVersion = ReadUshort();
             this.Signature = ReadUlong();
@@ -101,10 +100,10 @@ namespace CellBridge.OfficeInspectors.Parsers
                 {
                     this.ClientCount = new CompactUnsigned64bitInteger();
                     this.ClientCount = this.ClientCount.TryParse(s);
-                    this.ClientByteArray = ReadBytes((int)this.ClientCount.GetUint(this.ClientCount));
+                    this.ClientByteArray = ReadBytes(this.ClientCount.GetUint(this.ClientCount));
                     this.PlatformCount = new CompactUnsigned64bitInteger();
                     this.PlatformCount = this.PlatformCount.TryParse(s);
-                    this.PlatformByteArray = ReadBytes((int)this.PlatformCount.GetUint(this.PlatformCount));
+                    this.PlatformByteArray = ReadBytes(this.PlatformCount.GetUint(this.PlatformCount));
                 }
 
                 this.UserAgentVersion = new bit32StreamObjectHeaderStart();

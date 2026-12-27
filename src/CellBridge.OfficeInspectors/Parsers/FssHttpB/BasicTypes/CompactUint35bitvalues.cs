@@ -35,9 +35,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the CompactUint35bitvalues structure.
         /// </summary>
         /// <param name="s">A stream containing CompactUint35bitvalues structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             int index = 0;
             long temp = Read5Bytes();
             this.A = (byte)GetBits(temp, index, 5);

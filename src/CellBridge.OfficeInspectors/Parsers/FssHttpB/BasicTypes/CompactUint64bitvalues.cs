@@ -33,9 +33,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the CompactUint64bitvalues structure.
         /// </summary>
         /// <param name="s">A stream containing CompactUint64bitvalues structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.A = ReadByte();
             this.Uint = ReadUlong();
         }

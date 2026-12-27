@@ -37,9 +37,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the CompactID structure.
         /// </summary>
         /// <param name="s">A stream containing CompactID structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             int index = 0;
             uint temp = ReadUint();
             this.N = (byte)GetBits(temp, index, 8);

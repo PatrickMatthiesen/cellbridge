@@ -33,9 +33,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the DataElementIDsFilter structure.
         /// </summary>
         /// <param name="s">A stream containing DataElementIDsFilter structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.QueryChangesFilterDataElementIDs = new bit32StreamObjectHeaderStart();
             this.QueryChangesFilterDataElementIDs.Parse(s);
             this.DataElementIDs = new ExtendedGUIDArray();

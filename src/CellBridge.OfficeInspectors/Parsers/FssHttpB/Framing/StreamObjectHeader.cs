@@ -32,10 +32,10 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// <param name="s">A stream containing StreamObjectHeader structure.</param>
         public StreamObjectHeader TryParse(Stream s)
         {
-            base.Parse(s);
+            using var input = BeginParse(s);
             byte temp = ReadByte();
             s.Position -= 1;
-            StreamObjectHeader streamObjectHeader = new StreamObjectHeader();
+            StreamObjectHeader streamObjectHeader;
             if ((temp & 0x03) == 0x0)
             {
                 streamObjectHeader = new bit16StreamObjectHeaderStart();
@@ -45,6 +45,10 @@ namespace CellBridge.OfficeInspectors.Parsers
             {
                 streamObjectHeader = new bit32StreamObjectHeaderStart();
                 streamObjectHeader.Parse(s);
+            }
+            else
+            {
+                throw new InvalidDataException("Invalid stream object start header discriminator.");
             }
             return streamObjectHeader;
         }

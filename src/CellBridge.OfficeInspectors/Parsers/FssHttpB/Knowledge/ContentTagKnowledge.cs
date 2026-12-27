@@ -34,9 +34,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the WaterlineKnowledge structure.
         /// </summary>
         /// <param name="s">A stream containing WaterlineKnowledge structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.ContentTagKnowledgeStart = new bit16StreamObjectHeaderStart();
             this.ContentTagKnowledgeStart.Parse(s);
             List<ContentTagKnowledgeEntry> tempContentTag = new List<ContentTagKnowledgeEntry>();

@@ -34,9 +34,8 @@ namespace CellBridge.OfficeInspectors.Parsers
         /// Parse the CustomFilter structure.
         /// </summary>
         /// <param name="s">A stream containing CustomFilter structure.</param>
-        public override void Parse(Stream s)
+        protected override void ParseCore(Stream s)
         {
-            base.Parse(s);
             this.QueryChangesFilterSchemaSpecific = new bit32StreamObjectHeaderStart();
             this.QueryChangesFilterSchemaSpecific.Parse(s);
             this.SchemaGUID = ReadGuid();
