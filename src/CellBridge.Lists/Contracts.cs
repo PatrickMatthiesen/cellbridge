@@ -14,7 +14,7 @@ public enum ListAccess { None = 0, Read = 1, Write = 2, Design = 4 }
 public enum ListFieldType
 {
     Text, Boolean, Integer, Decimal, Date, Timestamp, Choice, Reference,
-    MultipleChoice, Url, Money, Percentage, Duration, Location, Person, Group
+    MultipleChoice, Url, Money, Percentage, Duration, Location, Person, Group, Document, Note
 }
 public enum FilterOperator { Equal, NotEqual, GreaterThan, GreaterOrEqual, LessThan, LessOrEqual, Contains, StartsWith }
 public enum ListFilterMode { All, Any }

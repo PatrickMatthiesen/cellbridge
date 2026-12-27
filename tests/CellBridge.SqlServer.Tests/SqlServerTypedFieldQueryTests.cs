@@ -32,4 +32,11 @@ public sealed partial class SqlServerListEngineTests
         var env = await SetupAsync();
         await new ListsTypedQueryScenario().VerifyAsync(env.Engine, Admin, env.Workspace);
     }
+
+    [Fact]
+    public async Task Document_and_note_links_persist_query_and_resolve_for_current_reader()
+    {
+        var env = await SetupAsync();
+        await ListsTypedQueryScenario.VerifyResourceLinksAsync(env.Engine, Admin, env.Workspace);
+    }
 }

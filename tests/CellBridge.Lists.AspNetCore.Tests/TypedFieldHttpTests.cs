@@ -49,8 +49,8 @@ public sealed partial class HttpTests
         await using var host = await Host.Create();
         var fields = AddTypedFields(host.Engine);
         const string data = """
-            Choices,URL,Money,Percentage,Duration,Location,Person,Group
-            Label,ftp://example.test,10.25,0.12,PT1H,"{""latitude"":1,""latitude"":2,""longitude"":3}",123,group:1
+            Choices,URL,Money,Percentage,Duration,Location,Person,Group,Document,Note
+            Label,ftp://example.test,10.25,0.12,PT1H,"{""latitude"":1,""latitude"":2,""longitude"":3}",123,group:1,https://example.test/test.docx,ABCDEF01-2345-6789-ABCD-EF0123456789
             """;
         var rows = await ReadRows(await host.Post("/import/preview", ImportBody("csv", data, fields.Select(field => field.Id).ToArray())));
         Assert.Equal(["invalid"], Statuses(rows));
@@ -93,6 +93,8 @@ public sealed partial class HttpTests
         Assert.Equal("CellBridge.Lists.MultipleChoiceValue", (string?)Property(ListFieldType.MultipleChoice).Attribute("Type"));
         Assert.Equal("CellBridge.Lists.LocationValue", (string?)Property(ListFieldType.Location).Attribute("Type"));
         Assert.Equal("Edm.Int64", (string?)Property(ListFieldType.Duration).Attribute("Type"));
+        Assert.Equal("Edm.Guid", (string?)Property(ListFieldType.Document).Attribute("Type"));
+        Assert.Equal("Edm.Guid", (string?)Property(ListFieldType.Note).Attribute("Type"));
         Assert.Equal("USD", (string?)Property(ListFieldType.Money).Elements(edm + "Annotation")
             .Single(annotation => (string?)annotation.Attribute("Term") == "CellBridge.Lists.CurrencyCode").Attribute("String"));
 
@@ -108,6 +110,8 @@ public sealed partial class HttpTests
         Assert.Equal(ieee754 ? "\"12.345678901234\"" : "12.345678901234", row.GetProperty(Name(ListFieldType.Percentage)).GetRawText());
         Assert.Equal(ieee754 ? JsonValueKind.String : JsonValueKind.Number, row.GetProperty(Name(ListFieldType.Money)).ValueKind);
         Assert.Equal("=principal:42", row.GetProperty(Name(ListFieldType.Person)).GetString());
+        Assert.Equal("abcdef01-2345-6789-abcd-ef0123456789", row.GetProperty(Name(ListFieldType.Document)).GetString());
+        Assert.Equal("abcdef02-2345-6789-abcd-ef0123456789", row.GetProperty(Name(ListFieldType.Note)).GetString());
 
         foreach (var (parameter, expression) in new[]
         {
@@ -128,7 +132,8 @@ public sealed partial class HttpTests
         var fields = new[]
         {
             ListFieldType.MultipleChoice, ListFieldType.Url, ListFieldType.Money, ListFieldType.Percentage,
-            ListFieldType.Duration, ListFieldType.Location, ListFieldType.Person, ListFieldType.Group
+            ListFieldType.Duration, ListFieldType.Location, ListFieldType.Person, ListFieldType.Group,
+            ListFieldType.Document, ListFieldType.Note
         }.Select(type => new ListField(Guid.NewGuid(), type.ToString(), type,
             Choices: type == ListFieldType.MultipleChoice ? [new("a", "Label")] : null,
             CurrencyCode: type == ListFieldType.Money ? "USD" : null)).ToArray();
@@ -150,6 +155,8 @@ public sealed partial class HttpTests
                 ListFieldType.Location => JsonNode.Parse("""{"latitude":1.123456789012,"longitude":-180}"""),
                 ListFieldType.Person => JsonValue.Create("=principal:42"),
                 ListFieldType.Group => JsonValue.Create("@group:😀"),
+                ListFieldType.Document => JsonValue.Create("abcdef01-2345-6789-abcd-ef0123456789"),
+                ListFieldType.Note => JsonValue.Create("abcdef02-2345-6789-abcd-ef0123456789"),
                 _ => throw new InvalidOperationException()
             };
         return values;

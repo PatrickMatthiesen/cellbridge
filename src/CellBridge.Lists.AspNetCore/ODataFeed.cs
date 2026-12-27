@@ -258,7 +258,7 @@ internal static partial class ODataFeed
             JsonNode? value;
             if (literal == "null") value = null;
             else if (literal.StartsWith('\'')) value = JsonValue.Create(literal[1..^1].Replace("''", "'"));
-            else if (field.Type == ListFieldType.Reference)
+            else if (field.Type is ListFieldType.Reference or ListFieldType.Document or ListFieldType.Note)
             {
                 if (!Guid.TryParseExact(literal, "D", out var reference)) throw HttpState.Invalid();
                 value = JsonValue.Create(reference.ToString("D"));
@@ -287,6 +287,7 @@ internal static partial class ODataFeed
         ListFieldType.Boolean => "Edm.Boolean", ListFieldType.Integer or ListFieldType.Duration => "Edm.Int64",
         ListFieldType.Decimal or ListFieldType.Money or ListFieldType.Percentage => "Edm.Decimal",
         ListFieldType.MultipleChoice => "CellBridge.Lists.MultipleChoiceValue", ListFieldType.Location => "CellBridge.Lists.LocationValue",
-        ListFieldType.Date => "Edm.Date", ListFieldType.Timestamp => "Edm.DateTimeOffset", ListFieldType.Reference => "Edm.Guid", _ => "Edm.String"
+        ListFieldType.Date => "Edm.Date", ListFieldType.Timestamp => "Edm.DateTimeOffset",
+        ListFieldType.Reference or ListFieldType.Document or ListFieldType.Note => "Edm.Guid", _ => "Edm.String"
     };
 }

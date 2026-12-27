@@ -60,6 +60,28 @@ public sealed class TypedFieldTests
     public void Typed_values_reject_wrong_shapes_and_out_of_range_values(ListFieldType type, string value) =>
         Reject(() => ListValidation.ValidateValue(Field(type), JsonNode.Parse(value)));
 
+    [Theory]
+    [InlineData(ListFieldType.Document, 16)]
+    [InlineData(ListFieldType.Note, 17)]
+    public void Resource_links_require_optional_fields_and_canonical_nonempty_guids(ListFieldType type, int ordinal)
+    {
+        Assert.Equal(ordinal, (int)type);
+        const string canonical = "abcdef01-2345-6789-abcd-ef0123456789";
+        var field = Field(type);
+        var definition = Definition(field);
+        ListValidation.ValidateDefinition(definition, new());
+        ListValidation.ValidateValue(field, JsonValue.Create(canonical));
+        ListValidation.ValidateValue(field, null);
+        Reject(() => ListValidation.ValidateDefinition(Definition(field with { Required = true }), new()));
+        Reject(() => ListValidation.ValidateDefinition(Definition(field with { ReferenceListId = Guid.NewGuid() }), new()));
+        foreach (var value in new[] { canonical.ToUpperInvariant(), canonical.Replace("-", ""), "{" + canonical + "}",
+            canonical + " ", Guid.Empty.ToString(), "https://example.test/" + canonical })
+            Reject(() => ListValidation.ValidateValue(field, JsonValue.Create(value)));
+        Reject(() => ListValidation.ValidateValue(field, new JsonObject { ["id"] = canonical, ["title"] = "Example" }));
+        Reject(() => ListValidation.ValidateQuery(definition,
+            new([new(field.Id, FilterOperator.GreaterThan, JsonValue.Create(canonical))]), new()));
+    }
+
     [Fact]
     public void Published_currency_and_selection_constraints_are_immutable()
     {

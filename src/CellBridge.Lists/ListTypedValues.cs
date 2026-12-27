@@ -14,11 +14,15 @@ public static partial class ListValidation
     internal static bool IsInteger(ListFieldType type) => type is ListFieldType.Integer or ListFieldType.Duration;
     internal static bool IsDecimal(ListFieldType type) => type is ListFieldType.Decimal or ListFieldType.Money or ListFieldType.Percentage;
     internal static bool IsStructured(ListFieldType type) => type is ListFieldType.MultipleChoice or ListFieldType.Location;
+    internal static bool IsResourceLink(ListFieldType type) => type is ListFieldType.Document or ListFieldType.Note;
     internal static bool IsOrdinalText(ListFieldType type) => type is ListFieldType.Text or ListFieldType.Choice or
         ListFieldType.Url or ListFieldType.Person or ListFieldType.Group;
 
     private static void ValidateTypedConstraints(ListField field)
     {
+        if (IsResourceLink(field.Type))
+            Require(!field.Required, "Document and note fields must be optional.");
+
         if (field.MaxSelections is { } count)
             Require(field.Type == ListFieldType.MultipleChoice && count >= 1 && count <= Math.Min(MaxChoiceSelections, field.Choices!.Count),
                 "Only a multiple choice field may declare a selection limit, within its declared choice count and the maximum of 64.");
@@ -29,6 +33,9 @@ public static partial class ListValidation
         else
             Require(field.CurrencyCode is null, "Only money fields may declare a currency code.");
     }
+
+    internal static bool TryCanonicalResourceId(string? text, out Guid id) =>
+        Guid.TryParseExact(text, "D", out id) && id != Guid.Empty && text == id.ToString("D");
 
     private static bool ValidTypedValue(ListField field, JsonElement json, string? text) => field.Type switch
     {

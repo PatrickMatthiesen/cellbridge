@@ -70,6 +70,7 @@ public static partial class CellBridgeListsExtensions
         MapRecordHistory(group);
         Map(group, "GET", "/{listId:guid}/changes", ReadListChangesAsync);
         MapListArchive(group);
+        MapResourceLinks(group);
         Map(group, "POST", "/{listId:guid}/records/query", async s =>
         {
             var body = await s.Read<ListQueryRequest>();

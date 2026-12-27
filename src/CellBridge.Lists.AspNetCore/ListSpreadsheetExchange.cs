@@ -216,6 +216,7 @@ internal static class ListSpreadsheetExchange
             ListFieldType.Percentage when cell.Kind == SpreadsheetCellKind.Text && scalar.EndsWith('%') =>
                 ParseCellJson(scalar[..^1], JsonValueKind.Number, 128),
             ListFieldType.Url when cell.Kind == SpreadsheetCellKind.Text => JsonValue.Create(text),
+            ListFieldType.Document or ListFieldType.Note when cell.Kind == SpreadsheetCellKind.Text => JsonValue.Create(text),
             ListFieldType.MultipleChoice when cell.Kind == SpreadsheetCellKind.Text => ParseCellJson(scalar, JsonValueKind.Array),
             ListFieldType.Location when cell.Kind == SpreadsheetCellKind.Text => ParseCellJson(scalar, JsonValueKind.Object),
             ListFieldType.Person or ListFieldType.Group when cell.Kind == SpreadsheetCellKind.Text =>

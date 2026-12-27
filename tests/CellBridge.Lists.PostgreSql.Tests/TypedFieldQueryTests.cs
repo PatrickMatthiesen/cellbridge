@@ -31,4 +31,9 @@ public sealed class PostgreSqlTypedFieldQueryTests(ListDatabaseFixture database)
     public async Task Typed_fields_persist_and_query_with_keyset_paging() =>
         await new ListsTypedQueryScenario().VerifyAsync(database.Engine, database.AdminActor,
             await database.NewWorkspaceAsync("typed field queries"));
+
+    [PostgreSqlFact]
+    public async Task Document_and_note_links_persist_query_and_resolve_for_current_reader() =>
+        await ListsTypedQueryScenario.VerifyResourceLinksAsync(database.Engine, database.AdminActor,
+            await database.NewWorkspaceAsync("document and note links"));
 }

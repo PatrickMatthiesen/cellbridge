@@ -172,7 +172,7 @@ public static partial class ListValidation
                     Budget(((string)Scalar(field, filter.Value)!).Length <= 4000, "Text search value exceeds the configured bounds.");
                 }
                 if (field.Type is ListFieldType.Boolean or ListFieldType.Choice or ListFieldType.Reference or
-                    ListFieldType.Url or ListFieldType.Person or ListFieldType.Group)
+                    ListFieldType.Url or ListFieldType.Person or ListFieldType.Group or ListFieldType.Document or ListFieldType.Note)
                     Require(filter.Operator is FilterOperator.Equal or FilterOperator.NotEqual, "This field type only supports equality comparisons.");
             }
         }
@@ -393,7 +393,7 @@ public static partial class ListValidation
             ListFieldType.Date => text is not null && DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _),
             ListFieldType.Timestamp => text is not null && DateTimeOffset.TryParseExact(text, ["yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var timestamp) && text == timestamp.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", CultureInfo.InvariantCulture),
             ListFieldType.Choice => text is not null && field.Choices?.Any(c => c.Id == text) == true,
-            ListFieldType.Reference => text is not null && Guid.TryParseExact(text, "D", out var id) && id != Guid.Empty && text == id.ToString("D"),
+            ListFieldType.Reference or ListFieldType.Document or ListFieldType.Note => TryCanonicalResourceId(text, out _),
             _ => ValidTypedValue(field, json, text)
         };
         Require(valid, "Field value does not match its declared type or bounds.");

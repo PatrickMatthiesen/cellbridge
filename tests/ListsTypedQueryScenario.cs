@@ -113,6 +113,144 @@ internal sealed class ListsTypedQueryScenario
         }
     }
 
+    internal static async Task VerifyResourceLinksAsync(IListEngine engine, ListActor admin, Guid workspace)
+    {
+        var links = Assert.IsAssignableFrom<IListResourceLinks>(engine);
+        var reader = new ListActor("test:reader:" + Guid.NewGuid(), "test:tenant");
+        var document = new ListField(Guid.NewGuid(), "Supporting document", ListFieldType.Document);
+        var note = new ListField(Guid.NewGuid(), "Supporting note", ListFieldType.Note);
+        var other = new ListField(Guid.NewGuid(), "Other", ListFieldType.Text);
+        var list = await engine.CreateListAsync(admin, workspace, new(Guid.NewGuid(), "Sources", [document, note, other]));
+        var foreign = await engine.CreateListAsync(admin, workspace, new(Guid.NewGuid(), "Other sources", [document, note]));
+        await engine.SetMembershipAsync(admin, workspace, reader.Subject, true, false, false);
+
+        var id = Guid.Parse("abcdef01-2345-6789-abcd-ef0123456789");
+        var alternate = Guid.Parse("abcdef02-2345-6789-abcd-ef0123456789");
+        var source = await Add(list.Id, id, id);
+        var second = await Add(list.Id, alternate, alternate);
+        var empty = await Add(list.Id, null, null);
+        var deleted = await Add(list.Id, alternate, alternate);
+        await engine.DeleteRecordAsync(admin, workspace, list.Id, deleted, 1);
+        var foreignRecord = await Add(foreign.Id, Guid.NewGuid(), Guid.NewGuid());
+
+        var docLookup = new ReferenceLookup(source, document.Id);
+        var noteLookup = new ReferenceLookup(source, note.Id);
+        var lookups = new[] { docLookup, noteLookup, new ReferenceLookup(empty, note.Id),
+            new ReferenceLookup(deleted, document.Id), new ReferenceLookup(foreignRecord, document.Id), docLookup };
+        var scope = new ListResourceLinkScope(reader, workspace, list.Id);
+        var docTarget = new ListResourceLinkTarget(ListFieldType.Document, id);
+        var noteTarget = new ListResourceLinkTarget(ListFieldType.Note, id);
+        var resolver = new ResourceResolver((actual, targets, _) =>
+        {
+            Assert.Equal(scope, actual);
+            Assert.Equal(2, targets.Count);
+            Assert.Contains(docTarget, targets);
+            Assert.Contains(noteTarget, targets);
+            return ValueTask.FromResult<IReadOnlyList<ListResourceLinkLabel>>(
+                [new(scope, docTarget, "Authorized document"), new(scope, noteTarget, "Authorized note")]);
+        });
+
+        await DeniedAsync();
+        await engine.SetListGrantAsync(admin, workspace, list.Id, reader.Subject, ListAccess.Read);
+        var response = await links.ResolveResourceLinksAsync(reader, workspace, list.Id, lookups, resolver);
+        Assert.Equal(lookups, response.Select(item => new ReferenceLookup(item.RecordId, item.FieldId)));
+        Assert.Equal(new string?[] { "Authorized document", "Authorized note", null, null, null, "Authorized document" },
+            response.Select(item => item.Label));
+        Assert.Equal(1, resolver.Calls);
+        Assert.All(await links.ResolveResourceLinksAsync(reader, workspace, list.Id, lookups, null), item => Assert.Null(item.Label));
+
+        var wrongField = await Assert.ThrowsAsync<ListException>(() => links.ResolveResourceLinksAsync(reader, workspace,
+            list.Id, [docLookup, new(source, other.Id)], resolver));
+        Assert.Equal(ListFailure.Validation, wrongField.Failure);
+        var limit = await Assert.ThrowsAsync<ListException>(() => links.ResolveResourceLinksAsync(reader, workspace,
+            list.Id, Enumerable.Repeat(docLookup, new ListLimits().MaxReferenceResolutions + 1).ToArray(), resolver));
+        Assert.Equal(ListFailure.Limit, limit.Failure);
+        Assert.Equal(1, resolver.Calls);
+
+        var partial = new ResourceResolver((_, _, _) => ValueTask.FromResult<IReadOnlyList<ListResourceLinkLabel>>(
+            [new(scope, docTarget, "Visible"),
+            new(scope with { Actor = reader with { TenantId = "foreign" } }, noteTarget, "Foreign tenant"),
+            new(scope with { Actor = new("test:other", reader.TenantId) }, noteTarget, "Foreign actor"),
+            new(scope with { WorkspaceId = Guid.NewGuid() }, noteTarget, "Foreign workspace"),
+            new(scope with { ListId = foreign.Id }, noteTarget, "Foreign list"),
+            new(scope, noteTarget with { ResourceId = alternate }, "Unrequested target")]));
+        var partialResult = await links.ResolveResourceLinksAsync(reader, workspace, list.Id, [docLookup, noteLookup], partial);
+        Assert.Equal(new string?[] { "Visible", null }, partialResult.Select(item => item.Label));
+        var duplicate = new ResourceResolver((_, _, _) => ValueTask.FromResult<IReadOnlyList<ListResourceLinkLabel>>(
+            [new(scope, docTarget, "First"), new(scope, docTarget, "Second"), new(scope, noteTarget, new string('n', 513))]));
+        Assert.All(await links.ResolveResourceLinksAsync(reader, workspace, list.Id, [docLookup, noteLookup], duplicate),
+            item => Assert.Null(item.Label));
+
+        foreach (var field in new[] { document, note })
+        {
+            var value = JsonValue.Create(id.ToString("D"));
+            var equality = await engine.QueryAsync(reader, workspace, list.Id, new([new(field.Id, FilterOperator.Equal, value)]));
+            Assert.Equal(source, Assert.Single(equality.Records).Id);
+            var nulls = await engine.QueryAsync(reader, workspace, list.Id, new([new(field.Id, FilterOperator.Equal)]));
+            Assert.Equal(empty, Assert.Single(nulls.Records).Id);
+            var first = await engine.QueryAsync(reader, workspace, list.Id, new(SortFieldId: field.Id, Limit: 1));
+            Assert.Equal(empty, Assert.Single(first.Records).Id);
+            var next = await engine.QueryAsync(reader, workspace, list.Id, new(SortFieldId: field.Id, AfterRecordId: first.NextRecordId, Limit: 1));
+            Assert.Equal(source, Assert.Single(next.Records).Id);
+            var last = await engine.QueryAsync(reader, workspace, list.Id, new(SortFieldId: field.Id, AfterRecordId: next.NextRecordId, Limit: 1));
+            Assert.Equal(second, Assert.Single(last.Records).Id);
+        }
+
+        var changing = new ResourceResolver(async (_, _, ct) =>
+        {
+            await engine.UpdateRecordAsync(admin, workspace, list.Id, source,
+                new(1, 1, [new(document.Id, JsonValue.Create(alternate.ToString("D")))]), ct);
+            return [new(scope, docTarget, "Old link"), new(scope, noteTarget, "Unchanged link")];
+        });
+        var changed = await links.ResolveResourceLinksAsync(reader, workspace, list.Id, [docLookup, noteLookup], changing);
+        Assert.Equal(new string?[] { null, "Unchanged link" }, changed.Select(item => item.Label));
+
+        var revoking = new ResourceResolver(async (_, _, ct) =>
+        {
+            await engine.SetListGrantAsync(admin, workspace, list.Id, reader.Subject, ListAccess.None, ct);
+            return [new(scope, noteTarget, "Revoked source")];
+        });
+        var revoked = await Assert.ThrowsAsync<ListException>(() =>
+            links.ResolveResourceLinksAsync(reader, workspace, list.Id, [noteLookup], revoking));
+        Assert.Equal(ListFailure.NotFound, revoked.Failure);
+        Assert.Equal(1, revoking.Calls);
+        await DeniedAsync();
+
+        async Task DeniedAsync()
+        {
+            var previousCalls = resolver.Calls;
+            var failure = await Assert.ThrowsAsync<ListException>(() =>
+                links.ResolveResourceLinksAsync(reader, workspace, list.Id, lookups, resolver));
+            Assert.Equal(ListFailure.NotFound, failure.Failure);
+            Assert.Equal(previousCalls, resolver.Calls);
+        }
+
+        async Task<Guid> Add(Guid listId, Guid? doc, Guid? memo)
+        {
+            var recordId = Guid.NewGuid();
+            await engine.CreateRecordAsync(admin, workspace, listId, new(recordId, 1, new()
+            {
+                [document.Id.ToString("D")] = doc?.ToString("D"),
+                [note.Id.ToString("D")] = memo?.ToString("D")
+            }));
+            return recordId;
+        }
+    }
+
+    private sealed class ResourceResolver(
+        Func<ListResourceLinkScope, IReadOnlyList<ListResourceLinkTarget>, CancellationToken,
+            ValueTask<IReadOnlyList<ListResourceLinkLabel>>> resolve) : IListResourceLinkResolver
+    {
+        public int Calls { get; private set; }
+
+        public ValueTask<IReadOnlyList<ListResourceLinkLabel>> ResolveAsync(ListResourceLinkScope scope,
+            IReadOnlyList<ListResourceLinkTarget> targets, CancellationToken ct = default)
+        {
+            Calls++;
+            return resolve(scope, targets, ct);
+        }
+    }
+
     private JsonObject Values(string money, decimal percentage, long duration, string principal, string choices) => new()
     {
         [_money.Id.ToString()] = JsonNode.Parse(money),
