@@ -26,7 +26,9 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
     [Fact]
     public async Task Disposal_tracks_a_pump_blocked_at_its_admission_lock()
     {
-        var store = new DistributedOfficeRealTimeSessionStore(new AllowAllAuthorizer(), new FakeHubContext(new FakeClients()), new FakeBackplane());
+        var broker = new FakeBackplane();
+        var store = new DistributedOfficeRealTimeSessionStore(new AllowAllAuthorizer(), new FakeHubContext(new FakeClients()), broker);
+        var member = await Connect(store, Guid.NewGuid(), "pump");
         await store.StartAsync(default);
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
         object sync = typeof(DistributedOfficeRealTimeSessionStore).GetField("_sync", flags)!.GetValue(store)!;
@@ -35,7 +37,7 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
         Task disposal;
         lock (sync)
         {
-            typeof(DistributedOfficeRealTimeSessionStore).GetMethod("SchedulePump", flags)!.Invoke(store, null);
+            broker.NotifyRoomChanged(member.Member.Room);
             Assert.True(SpinWait.SpinUntil(() => workers.CurrentCount < 4, TimeSpan.FromSeconds(2)));
             Assert.NotEmpty(running);
             disposal = store.DisposeAsync().AsTask();

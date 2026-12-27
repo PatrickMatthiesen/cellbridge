@@ -59,9 +59,10 @@ host identity and a fresh connection incarnation. Events have increasing room
 sequences. Presence snapshots return an atomic sequence watermark. Each recipient
 suppresses older queued presence changes covered by its snapshot, while typing
 events retain their independent delivery behavior.
-Each connection also keeps its admission snapshot's watermark. It skips all
-earlier events, including typing. Later presence snapshots do not advance that
-admission watermark or discard typing sent after admission.
+On admission, Redis returns the room epoch and sequence watermark. It sends
+the member list and presence payloads only on a separate snapshot request.
+The connection skips events through the admission watermark, including
+typing. Later presence snapshots preserve typing sent after admission.
 
 The server serializes snapshots and dispatch within each local room. SignalR can
 write a newer presence callback before it writes a concurrent snapshot invocation
@@ -81,13 +82,24 @@ Delivery is transient. An accepted invocation does not acknowledge every
 recipient or promise exactly-once delivery. A failed operation can have delivered
 to some recipients. The server does not retry an ambiguous typing mutation.
 Missing sequences, lost room state, epoch changes, broker interruption, or queue
-overflow close affected local sessions. Reconnecting obtains a fresh presence
-snapshot and discards the old typing backlog.
+overflow close affected local sessions. Reconnecting discards the old typing
+backlog. Request a fresh presence snapshot after reconnecting.
 
-Tickets expire after 20 minutes. Renewal requires fresh protocol metadata and a
-new SignalR connection. A membership heartbeat extends neither the ticket nor
-the document's editor/coauthor lease. The client renews those leases through the
+Tickets expire after 20 minutes. A Classic SignalR client can use
+`UpdateClientInfo` with fresh protocol metadata to renew the current ticket
+before expiry. A membership heartbeat extends neither the ticket nor the
+document's editor/coauthor lease. The client renews those leases through the
 document protocol. Reconnection can select a different host.
+
+RTC authorization has its own admission pool. The host applies
+`MaxConcurrentRequests` and `MaxQueuedRequests` separately to RTC and to
+ordinary protocol requests. A long upload or download cannot occupy an RTC
+permit. A check for one subject uses that subject's RTC limit. A batch that
+checks several subjects uses one permit for the room, with the same
+`MaxConcurrentRequestsPerSubject` and `MaxQueuedRequestsPerSubject` limits.
+Each check in the batch still evaluates its own ticket and permissions.
+Classic SignalR negotiation has a five-second deadline. If admission is full
+or the deadline expires, the server returns HTTP 503 so the client can retry.
 
 ## Bounds and failure handling
 
@@ -119,6 +131,7 @@ progress when admission or append returns busy. Count and byte bounds still
 apply. Subject indexes use expiring memberships rather than crash-sensitive
 counters.
 
+The distributed deadline timer sleeps when the host has no local connections.
 The host performs no room or database polling without local connections. Idle
 authorization checks batch members by local room. Missed heartbeat,
 authorization, or broker-health deadlines close affected sessions. Local ticket
@@ -134,13 +147,28 @@ host still reads the ordered log on the fallback interval. A subscription
 connection failure invalidates current sessions. The independent 50 millisecond
 deadline pass continues when all dispatch workers are occupied.
 
-Each group of at most four local recipients gets a fresh Redis membership
-observation and one common authorization batch. The worker starts permitted
+For each event, the worker observes Redis membership once for groups it can
+send immediately. It refreshes membership after waiting for authorization or
+transport and rechecks a denied sender for concurrent ticket renewal.
+Each group of at most four
+recipients gets a fresh common authorization batch. The worker starts permitted
 sends before awaiting them and monitors their deadlines independently. It keeps
 the room coordinator and worker slot until all sends finish, even when a
 transport ignores cancellation. PostgreSQL fetches the normalized head and
 control rows in one statement per coherent read. Authorization still takes two
 separate fresh control reads and retains the existing integrity checks.
+
+StackExchange.Redis caches scripts per server and handles a missing script
+after a cache flush. The adapter does not retry operations with unknown
+outcomes. Its argument counter measures logical inputs including script source.
+It does not estimate bytes transmitted over the network.
+
+On a single host, the server also sends to groups of at most four recipients,
+with at most 16 sends in progress. It combines revoked presence keys into
+departure callbacks and checks remaining recipients again before each group.
+A timed-out recipient leaves the room. Its pending send still occupies a slot
+until the transport finishes. Local tickets and inactive Classic SignalR
+negotiations have expiry timers, so cleanup does not require another connection.
 
 Opt-in raw protocol capture retains its existing behavior. Disable it for
 performance comparisons. New operational logs and metrics must not contain

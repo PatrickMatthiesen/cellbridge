@@ -73,7 +73,7 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
     }
 
     [Fact]
-    public async Task Joining_recipient_skips_presence_covered_by_its_admission_snapshot_without_skipping_existing_peers()
+    public async Task Joining_recipient_skips_presence_covered_by_its_admission_watermark_without_skipping_existing_peers()
     {
         var broker = new FakeBackplane();
         var clients = new FakeClients();
@@ -391,6 +391,7 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
         internal TaskCompletionSource ConnectStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource FourReadsStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int _readCalls;
+        internal int Observations;
         public long Generation { get; set; } = 1;
         public bool IsHealthy => true;
         public event Action<OfficeRealTimeRoomKey>? RoomChanged;
@@ -402,7 +403,7 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
             _members[member.Incarnation] = member;
             ConnectStarted.TrySetResult();
             if (HoldConnect is { } hold) await hold.Task;
-            return new OfficeRealTimeBackplaneConnectResult(OfficeRealTimeBackplaneStatus.Ok, Snapshot(member.Room));
+            return new OfficeRealTimeBackplaneConnectResult(OfficeRealTimeBackplaneStatus.Ok, Epoch, _sequence);
         }
 
         public Task<OfficeRealTimeBackplaneMutationResult> RenewTicketAsync(
@@ -439,8 +440,12 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
         }
 
         public Task<OfficeRealTimeBackplaneMembersResult> ObserveMembersAsync(OfficeRealTimeRoomKey room,
-            CancellationToken cancellationToken) => Task.FromResult(new OfficeRealTimeBackplaneMembersResult(
-            OfficeRealTimeBackplaneStatus.Ok, Epoch, _members.Values.Where(x => x.Room == room).ToArray(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+            CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Observations);
+            return Task.FromResult(new OfficeRealTimeBackplaneMembersResult(
+                OfficeRealTimeBackplaneStatus.Ok, Epoch, _members.Values.Where(x => x.Room == room).ToArray(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+        }
 
         public Task<OfficeRealTimeBackplaneMutationResult> MutateAsync(OfficeRealTimeBackplaneMember member,
             string epoch, string eventId, string kind, string clientKey, string method, string payloadJson,

@@ -341,6 +341,36 @@ public sealed class OfficeRealTimeEndpointTests
     }
 
     [Fact]
+    public async Task Soap_and_first_subject_pressure_do_not_starve_room_authorization()
+    {
+        await using var fixture = await Fixture.Start(configure: options =>
+        {
+            options.MaxConcurrentRequests = 2;
+            options.MaxConcurrentRequestsPerSubject = 1;
+            options.MaxQueuedRequests = options.MaxQueuedRequestsPerSubject = 0;
+        });
+        Guid client = await fixture.CreateCoauthorLease();
+        var ticket = new OfficeRealTimeTicket(fixture.ResourceId, fixture.Head.LifecycleGeneration,
+            TestActor.Value, client, fixture.Clock.GetUtcNow().AddMinutes(5));
+        var soap = fixture.App.Services.GetRequiredService<ProtocolRequestAdmission>();
+        var rtc = fixture.App.Services.GetRequiredService<OfficeRealTimeAccess>();
+        using var first = (await soap.AcquireAsync(ticket.Actor.Identity.Subject)).Lease;
+        using var second = (await soap.AcquireAsync("other")).Lease;
+        Assert.NotNull(first);
+        Assert.NotNull(second);
+        Assert.True(await rtc.AuthorizeAsync(ticket, DocumentAccess.Read, true, default));
+
+        using var held = (await rtc.Admission.AcquireAsync(OfficeRealTimeAccess.SubjectKey(ticket.Actor.Identity.Subject))).Lease;
+        Assert.NotNull(held);
+        await Assert.ThrowsAsync<OfficeRealTimeBusyException>(() =>
+            rtc.AuthorizeAsync(ticket, DocumentAccess.Read, true, default).AsTask());
+        var other = ticket with { Actor = new(new("other", "other", "Other")), ClientId = Guid.NewGuid() };
+        var allowed = await rtc.AuthorizeTogetherAsync(
+            [new(ticket, DocumentAccess.Read, true), new(other, DocumentAccess.Read, true)], default);
+        Assert.Equal(new[] { true, false }, allowed);
+    }
+
+    [Fact]
     public async Task TemporaryAdmissionPressureDoesNotBecomeAnAuthorizationDenial()
     {
         await using var fixture = await Fixture.Start(configure: options =>
@@ -352,12 +382,19 @@ public sealed class OfficeRealTimeEndpointTests
         });
         Guid client = await fixture.CreateCoauthorLease();
         var signature = (await fixture.Properties())["DocumentAccessToken"];
-        var limiter = fixture.App.Services.GetRequiredService<ProtocolRequestAdmission>();
-        using (var held = (await limiter.AcquireAsync(TestActor.Value.Identity.Subject)).Lease!)
+        var negotiate = QueryHelpers.AddQueryString("/_cellbridge/rtc/signalr/negotiate",
+            new Dictionary<string, string?> { ["clientProtocol"] = "1.4",
+                ["connectionData"] = """[{"name":"realtimechannelhub"}]""", ["qs"] = signature,
+                ["ClientId"] = client.ToString("D") });
+        var limiter = fixture.App.Services.GetRequiredService<OfficeRealTimeAccess>().Admission;
+        using (var held = (await limiter.AcquireAsync(OfficeRealTimeAccess.SubjectKey(TestActor.Value.Identity.Subject))).Lease!)
         {
             using var overloaded = await fixture.GetFindSession(signature, client);
             Assert.Equal(HttpStatusCode.ServiceUnavailable, overloaded.StatusCode);
             Assert.Equal(TimeSpan.FromSeconds(1), overloaded.Headers.RetryAfter?.Delta);
+            using var busy = await fixture.Client.GetAsync(negotiate);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, busy.StatusCode);
+            Assert.Equal(TimeSpan.FromSeconds(1), busy.Headers.RetryAfter?.Delta);
             var authorizer = fixture.App.Services.GetRequiredService<IOfficeRealTimeAuthorizer>();
             var ticket = new OfficeRealTimeTicket(fixture.ResourceId, fixture.Head.LifecycleGeneration,
                 TestActor.Value, client, fixture.Clock.GetUtcNow().AddMinutes(5));
@@ -366,6 +403,45 @@ public sealed class OfficeRealTimeEndpointTests
         }
         using var recovered = await fixture.GetFindSession(signature, client);
         Assert.Equal(HttpStatusCode.OK, recovered.StatusCode);
+        using var negotiated = await fixture.Client.GetAsync(negotiate);
+        Assert.Equal(HttpStatusCode.OK, negotiated.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Classic_negotiation_distinguishes_caller_cancellation_from_its_deadline(bool abort)
+    {
+        await using var fixture = await Fixture.Start(configure: options =>
+        {
+            options.MaxConcurrentRequestsPerSubject = 1;
+            options.MaxQueuedRequestsPerSubject = 1;
+        });
+        var ticket = new OfficeRealTimeTicket(fixture.ResourceId, fixture.Head.LifecycleGeneration,
+            TestActor.Value, await fixture.CreateCoauthorLease(), fixture.Clock.GetUtcNow().AddMinutes(5));
+        var limiter = fixture.App.Services.GetRequiredService<OfficeRealTimeAccess>().Admission;
+        using var held = (await limiter.AcquireAsync(OfficeRealTimeAccess.SubjectKey(ticket.Actor.Identity.Subject))).Lease;
+        Assert.NotNull(held);
+        using var caller = new CancellationTokenSource();
+        var context = new DefaultHttpContext { RequestServices = fixture.App.Services, RequestAborted = caller.Token };
+        context.Items[OfficeRealTimeRequest.TicketKey] = ticket;
+        context.Request.QueryString = QueryString.Create("clientProtocol", "1.4")
+            .Add("connectionData", """[{"name":"realtimechannelhub"}]""");
+        var pending = fixture.App.Services.GetRequiredService<OfficeClassicSignalR>().NegotiateAsync(context);
+        Assert.False(pending.IsCompleted);
+        if (abort)
+        {
+            caller.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.False(context.Response.Headers.ContainsKey("Retry-After"));
+        }
+        else
+        {
+            var result = await pending.WaitAsync(TimeSpan.FromSeconds(8));
+            await result.ExecuteAsync(context);
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, context.Response.StatusCode);
+            Assert.Equal("1", context.Response.Headers.RetryAfter.ToString());
+        }
     }
 
     [Fact]
@@ -377,8 +453,8 @@ public sealed class OfficeRealTimeEndpointTests
             options.MaxConcurrentRequestsPerSubject = 1;
         });
         Guid client = await fixture.CreateCoauthorLease();
-        var limiter = fixture.App.Services.GetRequiredService<ProtocolRequestAdmission>();
-        var held = (await limiter.AcquireAsync(TestActor.Value.Identity.Subject)).Lease!;
+        var limiter = fixture.App.Services.GetRequiredService<OfficeRealTimeAccess>().Admission;
+        var held = (await limiter.AcquireAsync(OfficeRealTimeAccess.SubjectKey(TestActor.Value.Identity.Subject))).Lease!;
         try
         {
             var authorizer = fixture.App.Services.GetRequiredService<IOfficeRealTimeAuthorizer>();

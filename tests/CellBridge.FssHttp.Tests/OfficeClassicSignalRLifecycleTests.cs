@@ -49,6 +49,47 @@ public sealed class OfficeClassicSignalRLifecycleTests
     }
 
     [Fact]
+    public async Task Fragmented_message_at_limit_accepts_empty_final_frame_then_rejects_one_extra_byte()
+    {
+        var sessions = new FakeSessionStore();
+        await using var fixture = await Fixture.Start(sessions);
+        var ticket = fixture.CreateTicket("fragmented");
+        string token = await fixture.NegotiateAsync(ticket);
+        using var socket = await fixture.ConnectAsync("/connect", fixture.TransportQuery(ticket, token));
+        Assert.Equal(1, (await ReceiveJsonAsync(socket)).GetProperty("S").GetInt32());
+
+        const string message = """{"H":"RealtimeChannelHub","M":"UpdatePresence","A":["{}"],"I":"fragmented"}""";
+        byte[] full = Encoding.UTF8.GetBytes(message.PadRight(64 * 1024));
+        await socket.SendAsync(full.AsMemory(0, 27), WebSocketMessageType.Text, false, default);
+        await socket.SendAsync(full.AsMemory(27), WebSocketMessageType.Text, false, default);
+        await socket.SendAsync(ReadOnlyMemory<byte>.Empty, WebSocketMessageType.Text, true, default);
+        Assert.Equal("fragmented", (await ReceiveJsonAsync(socket)).GetProperty("I").GetString());
+        await socket.SendAsync(Encoding.UTF8.GetBytes(message), WebSocketMessageType.Text, true, default);
+        Assert.Equal("fragmented", (await ReceiveJsonAsync(socket)).GetProperty("I").GetString());
+        await socket.SendAsync(full, WebSocketMessageType.Text, false, default);
+        await socket.SendAsync(new byte[] { 32 }, WebSocketMessageType.Text, true, default);
+        var closed = (await ReceiveAsync(socket)).Result;
+        Assert.Equal(WebSocketMessageType.Close, closed.MessageType);
+        Assert.Equal(WebSocketCloseStatus.PolicyViolation, closed.CloseStatus);
+        await sessions.Disconnected.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public async Task Active_socket_expires_without_another_negotiation()
+    {
+        var sessions = new FakeSessionStore();
+        await using var fixture = await Fixture.Start(sessions);
+        var ticket = fixture.CreateTicket("idle") with { ExpiresUtc = fixture.Clock.GetUtcNow().AddSeconds(1) };
+        fixture.RegisterTicket(ticket);
+        string token = await fixture.NegotiateAsync(ticket);
+        using var socket = await fixture.ConnectAsync("/connect", fixture.TransportQuery(ticket, token));
+        Assert.Equal(1, (await ReceiveJsonAsync(socket)).GetProperty("S").GetInt32());
+        fixture.Clock.Advance(TimeSpan.FromSeconds(2));
+        await sessions.Disconnected.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        Assert.Single(sessions.DisconnectedIds);
+    }
+
+    [Fact]
     public async Task Negotiation_slots_are_per_participant_and_expire_after_thirty_seconds()
     {
         await using var fixture = await Fixture.Start(new FakeSessionStore());
@@ -310,6 +351,7 @@ public sealed class OfficeClassicSignalRLifecycleTests
         private readonly ConcurrentDictionary<string, OfficeRealTimeTicket> _tickets = new(StringComparer.Ordinal);
         private HttpClient? _client;
         private OfficeClassicSignalR _classic = null!;
+        private OfficeRealTimeAccess _access = null!;
 
         private Fixture(WebApplication app, FakeSessionStore sessions, ManualClock clock)
         {
@@ -331,7 +373,8 @@ public sealed class OfficeClassicSignalRLifecycleTests
             var clock = (ManualClock)app.Services.GetRequiredService<TimeProvider>();
             var fixture = new Fixture(app, sessions, clock);
             OfficeRealTimeAccess access = new(null!, app.Services.GetRequiredService<IDataProtectionProvider>(),
-                clock, null!);
+                clock, new CellBridgeOptions());
+            fixture._access = access;
             OfficeClassicSignalR classic = new(sessions, app.Services.GetRequiredService<IOfficeRealTimeAuthorizer>(),
                 access, clock, app.Services.GetRequiredService<Microsoft.Extensions.Hosting.IHostApplicationLifetime>());
             fixture._classic = classic;
@@ -467,6 +510,8 @@ public sealed class OfficeClassicSignalRLifecycleTests
         public async ValueTask DisposeAsync()
         {
             await _app.StopAsync();
+            _classic.Dispose();
+            _access.Dispose();
             _client?.Dispose();
             await _app.DisposeAsync();
         }

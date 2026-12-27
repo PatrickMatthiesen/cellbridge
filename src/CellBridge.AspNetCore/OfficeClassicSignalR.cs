@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.WebSockets;
-using System.Text;
 using System.Text.Json;
 using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.Http;
@@ -16,7 +15,7 @@ namespace CellBridge.AspNetCore;
 /// <summary>Implements the Office-used ASP.NET SignalR 1.4 WebSocket subset over the shared RTC sessions.</summary>
 internal sealed class OfficeClassicSignalR(IOfficeRealTimeSessionStore sessions,
     IOfficeRealTimeAuthorizer authorizer, OfficeRealTimeAccess access, TimeProvider time, IHostApplicationLifetime lifetime,
-    ILogger<OfficeClassicSignalR>? logger = null, ProtocolCaptureStore? captures = null)
+    ILogger<OfficeClassicSignalR>? logger = null, ProtocolCaptureStore? captures = null) : IDisposable
 {
     private static readonly TimeSpan KeepAliveInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan DisconnectTimeout = TimeSpan.FromSeconds(30);
@@ -29,28 +28,51 @@ internal sealed class OfficeClassicSignalR(IOfficeRealTimeSessionStore sessions,
     private readonly object _negotiationLock = new();
     private readonly ConcurrentDictionary<string, PendingConnection> _pending = new(StringComparer.Ordinal);
 
+    private OfficeRealTimeExpiryTimer? _expiry;
+
+    public void Dispose() => _expiry?.Dispose();
+
     internal async Task<IResult> NegotiateAsync(HttpContext context)
     {
+        context.Response.Headers.CacheControl = "private, no-store";
         if (!IsSupportedRequest(context, out var ticket, out var hubName) ||
-            !await authorizer.AuthorizeAsync(ticket!, DocumentAccess.Read, true, context.RequestAborted).ConfigureAwait(false) ||
             OfficeRealTimeAccess.PublicBase(context) is not { } publicBase)
             return Results.NotFound();
+
+        IResult Busy()
+        {
+            context.Response.Headers.RetryAfter = "1";
+            return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+        }
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            if (!await authorizer.AuthorizeAsync(ticket!, DocumentAccess.Read, true, deadline.Token).ConfigureAwait(false))
+                return Results.NotFound();
+        }
+        catch (OfficeRealTimeBusyException) { return Busy(); }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !context.RequestAborted.IsCancellationRequested)
+        {
+            return Busy();
+        }
 
         string connectionId = Guid.NewGuid().ToString("N");
         string connectionToken = WebEncoders.Base64UrlEncode(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
         lock (_negotiationLock)
         {
-            RemoveExpiredTickets();
-            if (_pending.Values.Count(entry => SameParticipant(entry.Ticket, ticket!)) >= MaximumNegotiationsPerParticipant ||
-                _pending.Values.Count(entry => StringComparer.Ordinal.Equals(entry.Ticket.Actor.Identity.Subject,
-                    ticket!.Actor.Identity.Subject)) >= MaximumNegotiationsPerSubject)
+            _expiry ??= new(time, () => SweepTickets(null));
+            var counts = SweepTickets(ticket);
+            if (counts.Participant >= MaximumNegotiationsPerParticipant || counts.Subject >= MaximumNegotiationsPerSubject)
             {
                 context.Response.Headers.RetryAfter = "30";
                 return Results.StatusCode(StatusCodes.Status429TooManyRequests);
             }
-            if (_pending.Count >= 2048) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            if (_pending.Count >= 2048) return Busy();
             var pending = new PendingConnection(ticket!, hubName!, connectionId, publicBase, sessions, time);
-            if (!_pending.TryAdd(connectionToken, pending)) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            if (!_pending.TryAdd(connectionToken, pending)) return Busy();
+            _expiry.Schedule(pending.ExpiresUtc);
         }
         return Results.Text(JsonSerializer.Serialize(new
         {
@@ -144,7 +166,10 @@ internal sealed class OfficeClassicSignalR(IOfficeRealTimeSessionStore sessions,
                 await ReadMessagesAsync(socket, pending, connection.ConnectionId, sender, stopping.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
-            catch (WebSocketException) { }
+            catch (WebSocketException error)
+            {
+                logger?.LogDebug("Office classic RTC transport ended with {ErrorCode}.", error.WebSocketErrorCode);
+            }
             catch (JsonException)
             {
                 logger?.LogWarning("Office classic RTC connection rejected malformed JSON for client {ClientId}.", ticket!.ClientId);
@@ -162,12 +187,16 @@ internal sealed class OfficeClassicSignalR(IOfficeRealTimeSessionStore sessions,
                     stopping.Cancel();
                     try { if (keepAlive is not null) await keepAlive.ConfigureAwait(false); }
                     catch (OperationCanceledException) { }
-                    catch (WebSocketException) { }
+                    catch (WebSocketException error)
+                    {
+                        logger?.LogDebug("Office classic RTC keepalive failed with {ErrorCode}.", error.WebSocketErrorCode);
+                    }
                 }
                 finally
                 {
                     if (gateHeld) { pending.Gate.Release(); gateHeld = false; }
-                    await pending.DeactivateAsync(connection).ConfigureAwait(false);
+                    try { await pending.DeactivateAsync(connection).ConfigureAwait(false); }
+                    finally { _expiry?.Schedule(pending.ExpiresUtc); }
                 }
             }
             return Results.Empty;
@@ -178,32 +207,37 @@ internal sealed class OfficeClassicSignalR(IOfficeRealTimeSessionStore sessions,
     private async Task ReadMessagesAsync(WebSocket socket, PendingConnection pending, string connectionId,
         ClassicSocketSender sender, CancellationToken cancellationToken)
     {
-        byte[] chunk = new byte[8192];
-        var buffered = new ArrayBufferWriter<byte>();
-        while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(MaximumIncomingMessageBytes);
+        try
         {
-            WebSocketReceiveResult receive = await socket.ReceiveAsync(new ArraySegment<byte>(chunk), cancellationToken).ConfigureAwait(false);
-            if (receive.MessageType == WebSocketMessageType.Close) return;
-            if (receive.MessageType != WebSocketMessageType.Text) throw new InvalidDataException("SignalR messages must use text frames.");
-            for (int index = 0; index < receive.Count; index++)
+            int length = 0;
+            while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
             {
-                if (buffered.WrittenCount >= MaximumIncomingMessageBytes)
+                // A full message can still end with an empty continuation. Any
+                // extra byte rejects the message before its contents are parsed.
+                var destination = length == MaximumIncomingMessageBytes
+                    ? buffer.AsMemory(0, 1)
+                    : buffer.AsMemory(length, MaximumIncomingMessageBytes - length);
+                var receive = await socket.ReceiveAsync(destination, cancellationToken).ConfigureAwait(false);
+                if (receive.MessageType == WebSocketMessageType.Close) return;
+                if (receive.MessageType != WebSocketMessageType.Text)
+                    throw new InvalidDataException("SignalR messages must use text frames.");
+                length += receive.Count;
+                if (length > MaximumIncomingMessageBytes)
                     throw new InvalidDataException("SignalR message exceeds the configured limit.");
-                buffered.GetSpan(1)[0] = chunk[index];
-                buffered.Advance(1);
+                if (!receive.EndOfMessage) continue;
+                if (length == 0) throw new InvalidDataException("Empty SignalR WebSocket messages are not supported.");
+                await InvokeAsync(buffer.AsMemory(0, length), pending.Ticket, pending, connectionId, sender,
+                    cancellationToken).ConfigureAwait(false);
+                length = 0;
             }
-            if (!receive.EndOfMessage) continue;
-            if (buffered.WrittenCount == 0) throw new InvalidDataException("Empty SignalR WebSocket messages are not supported.");
-            await InvokeAsync(buffered.WrittenMemory.ToArray(), pending.Ticket, pending, connectionId, sender,
-                cancellationToken).ConfigureAwait(false);
-            buffered = new ArrayBufferWriter<byte>();
         }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
 
-    private async Task InvokeAsync(byte[] bytes, OfficeRealTimeTicket ticket, PendingConnection pending,
+    private async Task InvokeAsync(ReadOnlyMemory<byte> bytes, OfficeRealTimeTicket ticket, PendingConnection pending,
         string connectionId, ClassicSocketSender sender, CancellationToken cancellationToken)
     {
-        if (bytes.Length == 0) return;
         using JsonDocument message = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 16 });
         JsonElement root = message.RootElement;
         if (root.ValueKind != JsonValueKind.Object ||
@@ -389,20 +423,45 @@ internal sealed class OfficeClassicSignalR(IOfficeRealTimeSessionStore sessions,
     private static bool SameTicket(OfficeRealTimeTicket left, OfficeRealTimeTicket right) =>
         SameParticipant(left, right) && left.ExpiresUtc == right.ExpiresUtc;
 
-    private void RemoveExpiredTickets()
+    private (int Participant, int Subject) SweepTickets(OfficeRealTimeTicket? candidate)
     {
         DateTimeOffset now = time.GetUtcNow();
+        DateTimeOffset next = DateTimeOffset.MaxValue;
+        int participant = 0, subject = 0;
         foreach (var entry in _pending)
         {
-            if (entry.Value.ExpiresUtc > now || !entry.Value.Gate.Wait(0)) continue;
-            try
+            var pending = entry.Value;
+            var expires = pending.ExpiresUtc;
+            if (expires <= now && pending.Gate.Wait(0))
             {
-                // An admission already in progress can activate this entry.
-                // Recheck under its gate before retiring the negotiation token.
-                if (entry.Value.ExpiresUtc <= now) _pending.TryRemove(entry.Key, out _);
+                try
+                {
+                    // Admission or renewal may have changed the deadline.
+                    expires = pending.ExpiresUtc;
+                    if (expires <= now)
+                    {
+                        if (_pending.TryRemove(entry))
+                        {
+                            try { pending.AbortExpired(); }
+                            catch (Exception error)
+                            {
+                                logger?.LogWarning("Office classic RTC expiry abort failed with {ErrorType}.", error.GetType().Name);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                finally { pending.Gate.Release(); }
             }
-            finally { entry.Value.Gate.Release(); }
+            if (expires <= now) expires = now.AddSeconds(1);
+            if (expires < next) next = expires;
+            if (candidate is null) continue;
+            var ticket = pending.Ticket;
+            if (ticket.Actor.Identity.Subject == candidate.Actor.Identity.Subject) subject++;
+            if (SameParticipant(ticket, candidate)) participant++;
         }
+        _expiry?.Schedule(next);
+        return (participant, subject);
     }
 
     private sealed class PendingConnection(OfficeRealTimeTicket ticket, string hubName,
@@ -464,6 +523,12 @@ internal sealed class OfficeClassicSignalR(IOfficeRealTimeSessionStore sessions,
                 if (current) await sessions.DisconnectAsync(connection.ConnectionId, CancellationToken.None).ConfigureAwait(false);
             }
             finally { Gate.Release(); }
+        }
+
+        internal void AbortExpired()
+        {
+            // Deactivation in the socket handler owns the session disconnect.
+            _active?.Abort();
         }
 
         internal async Task DisconnectAsync()
