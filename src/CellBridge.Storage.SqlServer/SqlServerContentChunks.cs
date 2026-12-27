@@ -20,7 +20,10 @@ internal sealed partial class SqlServerDocumentDatabase
     private static bool CanInsertChunksDirectly(SqlServerDocumentDbContext db) => UsesDefaultModel(db) &&
         db.GetService<IInterceptors>().Aggregate<ISaveChangesInterceptor>() is null && !db.ChangeTracker.HasChanges();
 
-    public IQueryable<ChunkRow> ChunksAtKeys(SqlServerDocumentDbContext db, string[] keys)
+    public IQueryable<ChunkRow> ChunksAtKeys(SqlServerDocumentDbContext db, string[] keys) =>
+        QueryChunksAtKeys(db, keys);
+
+    internal static IQueryable<ChunkRow> QueryChunksAtKeys(SqlServerDocumentDbContext db, string[] keys)
     {
         if (!UsesDefaultModel(db) || keys.Length == 0) return db.Chunks.AsNoTracking().Where(row => keys.Contains(row.ObjectKey));
         // Avoid scans over unrelated uncommitted chunk inserts in concurrent publications.

@@ -14,6 +14,8 @@ internal sealed class SqlServerRepositoryDatabase(DbContextOptions<SqlServerDocu
     public IsolationLevel ReadIsolation => IsolationLevel.Snapshot;
     public IQueryable<ObjectRow> ObjectsAtKeys(SqlServerDocumentDbContext db, IReadOnlyList<string> keys) =>
         SqlServerDocumentDatabase.QueryObjectsAtKeys(db, keys);
+    public IQueryable<ChunkRow> ChunksAtKeys(SqlServerDocumentDbContext db, string[] keys) =>
+        SqlServerDocumentDatabase.QueryChunksAtKeys(db, keys);
     public Task ConfigureAsync(SqlServerDocumentDbContext db, CancellationToken ct) => SqlServerDocumentDatabase.ConfigureTransactionAsync(db, ct);
     public async Task CheckHealthAsync(SqlServerDocumentDbContext db, CancellationToken ct)
     {

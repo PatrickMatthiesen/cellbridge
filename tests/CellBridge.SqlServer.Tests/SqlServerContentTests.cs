@@ -2,6 +2,7 @@ using System.Data;
 using System.Security.Cryptography;
 using System.Data.Common;
 using CellBridge.Storage.Abstractions;
+using CellBridge.Storage.Shared;
 using CellBridge.Storage.SqlServer;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
@@ -254,6 +255,42 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
         Assert.Equal([0, 1], fallback.Select(row => row.Ordinal));
         Assert.Contains("FORCESEEK", capture.ChunkQueries[^1]);
         Assert.DoesNotContain("OPENJSON", capture.ChunkQueries[^1]);
+    }
+
+    [Fact]
+    public async Task PublicAndMigrationBatchReadsUseTheSameTypedChunkSeek()
+    {
+        var runtime = await CreateRuntimeAsync();
+        var bytes = RandomNumberGenerator.GetBytes(65536 + 19);
+        var handles = await new SqlServerContentStore(Options(runtime)).WriteManyAsync([bytes, ReadOnlyMemory<byte>.Empty]);
+        var capture = new CountBatchMetadataReads();
+        var options = new DbContextOptionsBuilder<SqlServerDocumentDbContext>(Options(runtime)).AddInterceptors(capture).Options;
+
+        var content = new SqlServerContentStore(options);
+        Assert.Equal(bytes, (await content.ReadManyAsync([handles[0]]))[handles[0].Key]);
+
+        var repository = new SqlServerRepositoryDatabase(options);
+        await using var db = repository.CreateContext();
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        var migration = new RepositoryContentReader<SqlServerDocumentDbContext>(db, null, new StorageLimits().MaxObjectBytes, repository);
+        var migrated = await migration.ReadManyAsync(handles);
+        Assert.Equal(bytes, migrated[handles[0].Key]);
+        Assert.Empty(migrated[handles[1].Key]);
+        Assert.Same(transaction, db.Database.CurrentTransaction);
+        Assert.Equal(ConnectionState.Open, db.Database.GetDbConnection().State);
+
+        Assert.Equal(2, capture.Reads);
+        Assert.Equal(2, capture.ChunkQueries.Count);
+        var sql = Assert.Single(capture.ChunkQueries.Distinct());
+        Assert.Contains("WITH (FORCESEEK)", sql);
+        Assert.Contains("OPENJSON(@keys) WITH ([ObjectKey] char(64) '$')", sql);
+        Assert.All(capture.ChunkParameters, parameters =>
+        {
+            var parameter = Assert.Single(parameters);
+            Assert.Equal("@keys", parameter.ParameterName);
+            Assert.Equal(SqlDbType.NVarChar, parameter.SqlDbType);
+            Assert.Equal(-1, parameter.Size);
+        });
     }
 
     private sealed class CountBatchMetadataReads : DbCommandInterceptor

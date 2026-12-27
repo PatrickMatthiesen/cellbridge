@@ -167,7 +167,11 @@ internal sealed class RepositoryContentReader<TContext>(TContext db, IContentSto
             if (external is null)
             {
                 await db.Database.OpenConnectionAsync(cancellationToken);
-                try { return await DocumentContentBatchReader.ReadAsync(db, keys => database.ObjectsAtKeys(db, keys), unique, cancellationToken); }
+                try
+                {
+                    return await DocumentContentBatchReader.ReadAsync(keys => database.ObjectsAtKeys(db, keys),
+                        keys => database.ChunksAtKeys(db, keys), unique, cancellationToken);
+                }
                 finally { await db.Database.CloseConnectionAsync(); }
             }
             var result = new Dictionary<string, byte[]>(unique.Length, StringComparer.Ordinal);
