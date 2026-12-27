@@ -1,10 +1,15 @@
-using System.Security.Claims;
+using System.Text.Encodings.Web;
 using CellBridge.AspNetCore;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
 
 namespace CellBridge.Authentication;
@@ -124,16 +129,52 @@ internal static class BrowserEntraAuthentication
                         await Unavailable(context.HttpContext);
                     }
                 },
-                OnRemoteFailure = context =>
-                {
-                    context.HandleResponse();
-                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                    context.Response.Headers.CacheControl = "no-store";
-                    context.Response.ContentType = "text/plain; charset=utf-8";
-                    return context.Response.WriteAsync("Microsoft sign-in failed. Return to the CellBridge login page and try again.");
-                },
+                OnRemoteFailure = RemoteFailure,
             };
         });
+        services.AddTransient<BrowserEntraHandler>();
+        services.PostConfigure<AuthenticationOptions>(options =>
+            options.SchemeMap[OidcScheme].HandlerType = typeof(BrowserEntraHandler));
+    }
+
+    private static Task RemoteFailure(RemoteFailureContext context)
+    {
+        context.HandleResponse();
+        var reason = context.Failure switch
+        {
+            OpenIdConnectProtocolException => "protocol-error",
+            SecurityTokenException => "token-validation",
+            HttpRequestException => "backchannel-failure",
+            OperationCanceledException or TimeoutException => "backchannel-timeout",
+            _ => "sign-in-rejected",
+        };
+        context.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>()
+            .CreateLogger(typeof(BrowserEntraAuthentication))
+            .LogWarning("Microsoft browser sign-in failed ({FailureCategory}).", reason);
+
+        var loginPath = context.Request.PathBase.Add("/auth/login").ToUriComponent();
+        if (loginPath.StartsWith("//", StringComparison.Ordinal))
+            loginPath = "/auth/login";
+        var loginHref = HtmlEncoder.Default.Encode(loginPath);
+        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+        context.Response.Headers.CacheControl = "no-store";
+        context.Response.ContentType = "text/html; charset=utf-8";
+        return context.Response.WriteAsync($"""
+            <!doctype html>
+            <html lang="en">
+            <head>
+              <meta charset="utf-8">
+              <meta name="viewport" content="width=device-width, initial-scale=1">
+              <title>Microsoft sign-in failed</title>
+            </head>
+            <body>
+              <main>
+                <h1>Microsoft sign-in failed</h1>
+                <p><a href="{loginHref}">Return to CellBridge sign-in</a> to try again.</p>
+              </main>
+            </body>
+            </html>
+            """, context.HttpContext.RequestAborted);
     }
 
     private static ValueTask<CellBridgeEntraAudienceSnapshot> Audience(HttpContext context) =>
@@ -152,6 +193,11 @@ internal static class BrowserEntraAuthentication
         context.Response.ContentType = "text/plain; charset=utf-8";
         return context.Response.WriteAsync("Microsoft sign-in is temporarily unavailable. Please try again shortly.");
     }
+
+    // Framework OIDC diagnostics can include provider messages and exceptions before RemoteFailure runs.
+    // Use this handler for the browser scheme so its failure event can log a bounded category.
+    private sealed class BrowserEntraHandler(IOptionsMonitor<OpenIdConnectOptions> options, HtmlEncoder htmlEncoder,
+        UrlEncoder urlEncoder) : OpenIdConnectHandler(options, NullLoggerFactory.Instance, htmlEncoder, urlEncoder);
 }
 
 internal sealed class BrowserEntraOptions

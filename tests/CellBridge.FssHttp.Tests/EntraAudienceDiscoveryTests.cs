@@ -3,6 +3,8 @@ using System.Net.Http.Headers;
 using System.Text;
 using CellBridge.AspNetCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace CellBridge.FssHttp.Tests;
 
@@ -83,6 +85,37 @@ public sealed class EntraAudienceDiscoveryTests
         var values = await Task.WhenAll(survivors);
         Assert.All(values, value => Assert.Same(values[0], value));
         Assert.Equal(1, source.Calls);
+    }
+
+    [Fact]
+    public async Task RefreshFailureAfterEveryWaiterCancelsStillAppliesBackoffAndPermitsRetry()
+    {
+        var clock = new ManualClock();
+        var response = new TaskCompletionSource<CellBridgeEntraRegistrationMetadata>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var source = new ScriptedSource(() => response.Task);
+        var provider = new CachedEntraAudienceProvider(source, clock, Settings);
+        using var first = new CancellationTokenSource();
+        using var second = new CancellationTokenSource();
+        var waiters = new[] { provider.GetAsync(first.Token).AsTask(), provider.GetAsync(second.Token).AsTask() };
+        first.Cancel();
+        second.Cancel();
+        foreach (var waiter in waiters)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiter);
+        Assert.False(source.LastToken.IsCancellationRequested);
+        Assert.Equal(1, source.Calls);
+
+        response.SetException(new InvalidOperationException("private-source-failure"));
+        var failure = await Assert.ThrowsAsync<EntraAudienceUnavailableException>(() => provider.GetAsync().AsTask());
+        Assert.Equal("discovery-failed", failure.ErrorCode);
+        Assert.DoesNotContain("private-source-failure", failure.ToString(), StringComparison.Ordinal);
+        source.Read = () => Task.FromResult(Metadata("AzureADMyOrg"));
+        var cachedFailure = await Assert.ThrowsAsync<EntraAudienceUnavailableException>(() => provider.GetAsync().AsTask());
+        Assert.Same(failure, cachedFailure);
+        Assert.Equal(1, source.Calls);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.True((await provider.GetAsync()).Allows(HomeTenant));
+        Assert.Equal(2, source.Calls);
     }
 
     [Fact]
@@ -177,7 +210,7 @@ public sealed class EntraAudienceDiscoveryTests
             Assert.Equal("mock-token", request.Headers.Authorization?.Parameter);
             return Json(RegistrationJson());
         });
-        var source = new GraphEntraRegistrationSource(new TestClientFactory(handler), clock, Settings);
+        var source = GraphSource(handler, clock);
         Assert.Equal(Application, (await source.ReadAsync(default)).ClientId);
         await source.ReadAsync(default);
         Assert.Equal(1, tokens);
@@ -203,24 +236,58 @@ public sealed class EntraAudienceDiscoveryTests
         var handler = new DelegateHandler(request => Task.FromResult(request.Method == HttpMethod.Post
             ? Json("{\"access_token\":\"mock-token\",\"expires_in\":3600}")
             : Error((HttpStatusCode)status)));
-        var source = new GraphEntraRegistrationSource(new TestClientFactory(handler), new ManualClock(), Settings);
+        using var logs = new EntraTestLogs();
+        using var loggerFactory = LoggerFactory.Create(builder => builder.AddProvider(logs));
+        var source = GraphSource(handler, new ManualClock(), loggerFactory.CreateLogger<GraphEntraRegistrationSource>());
         var failure = await Assert.ThrowsAsync<EntraAudienceUnavailableException>(() => source.ReadAsync(default));
         Assert.Equal(expected, failure.ErrorCode);
         Assert.DoesNotContain("provider-secret", failure.ToString(), StringComparison.Ordinal);
         if (status == 429) Assert.Equal(TimeSpan.FromMinutes(5), failure.RetryAfter);
+        AssertSafeDiscoveryLog(logs, "graph", expected, status);
     }
 
     [Theory]
     [InlineData(400, "credentials-rejected")]
     [InlineData(401, "credentials-rejected")]
+    [InlineData(403, "credentials-rejected")]
+    [InlineData(404, "discovery-http-failure")]
     [InlineData(429, "discovery-throttled")]
     public async Task CredentialEndpointErrorsNeverExposeTheProviderBody(int status, string expected)
     {
         var handler = new DelegateHandler(_ => Task.FromResult(Error((HttpStatusCode)status)));
-        var source = new GraphEntraRegistrationSource(new TestClientFactory(handler), new ManualClock(), Settings);
+        var logs = new EntraTestLogs();
+        var services = new ServiceCollection();
+        services.AddLogging(builder => builder.SetMinimumLevel(LogLevel.Trace).AddProvider(logs));
+        CellBridgeEntraAudienceRegistration.Add(services, new CellBridgeEntraOptions
+        {
+            DiscoverAccountTypes = true,
+            ClientSecret = Settings.ClientSecret,
+        }, HomeTenant, Application);
+        services.AddHttpClient(CellBridgeEntraAudienceRegistration.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => handler)
+            .RedactLoggedHeaders(_ => false);
+        using var provider = services.BuildServiceProvider();
+        var source = provider.GetRequiredService<ICellBridgeEntraRegistrationSource>();
         var failure = await Assert.ThrowsAsync<EntraAudienceUnavailableException>(() => source.ReadAsync(default));
         Assert.Equal(expected, failure.ErrorCode);
         Assert.DoesNotContain("provider-secret", failure.ToString(), StringComparison.Ordinal);
+        AssertSafeDiscoveryLog(logs, "token", expected, status);
+        Assert.All(logs.Entries, entry => Assert.DoesNotContain("provider-secret", entry.Message, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task GraphTransportFailureLogsABoundedCategoryWithoutExceptionText()
+    {
+        using var logs = new EntraTestLogs();
+        using var loggerFactory = LoggerFactory.Create(builder => builder.AddProvider(logs));
+        var handler = new DelegateHandler(request => request.Method == HttpMethod.Post
+            ? Task.FromResult(Token(1))
+            : throw new HttpRequestException("provider-secret mock-token-1 test-only-secret"));
+        var source = GraphSource(handler, new ManualClock(), loggerFactory.CreateLogger<GraphEntraRegistrationSource>());
+        var failure = await Assert.ThrowsAsync<EntraAudienceUnavailableException>(() => source.ReadAsync(default));
+        Assert.Equal("transport-failure", failure.ErrorCode);
+        Assert.DoesNotContain("provider-secret", failure.ToString(), StringComparison.Ordinal);
+        AssertSafeDiscoveryLog(logs, "graph", "transport-failure", null);
     }
 
     [Fact]
@@ -231,7 +298,7 @@ public sealed class EntraAudienceDiscoveryTests
         var handler = new DelegateHandler(request => Task.FromResult(request.Method == HttpMethod.Post
             ? Token(++tokens)
             : ++graph == 1 ? Error(HttpStatusCode.Unauthorized) : Json(RegistrationJson())));
-        var source = new GraphEntraRegistrationSource(new TestClientFactory(handler), new ManualClock(), Settings);
+        var source = GraphSource(handler, new ManualClock());
         await Assert.ThrowsAsync<EntraAudienceUnavailableException>(() => source.ReadAsync(default));
         Assert.Equal(Application, (await source.ReadAsync(default)).ClientId);
         Assert.Equal(2, tokens);
@@ -245,7 +312,7 @@ public sealed class EntraAudienceDiscoveryTests
     public async Task MalformedGraphPayloadsDoNotReachThePolicyCache(string response)
     {
         var handler = new DelegateHandler(request => Task.FromResult(request.Method == HttpMethod.Post ? Token(1) : Json(response)));
-        var source = new GraphEntraRegistrationSource(new TestClientFactory(handler), new ManualClock(), Settings);
+        var source = GraphSource(handler, new ManualClock());
         Assert.Equal("invalid-response", (await Assert.ThrowsAsync<EntraAudienceUnavailableException>(() => source.ReadAsync(default))).ErrorCode);
     }
 
@@ -253,7 +320,7 @@ public sealed class EntraAudienceDiscoveryTests
     public async Task OversizedGraphResponseIsRejectedBeforeParsing()
     {
         var handler = new DelegateHandler(request => Task.FromResult(request.Method == HttpMethod.Post ? Token(1) : Json(new string('x', 65537))));
-        var source = new GraphEntraRegistrationSource(new TestClientFactory(handler), new ManualClock(), Settings);
+        var source = GraphSource(handler, new ManualClock());
         Assert.Equal("response-too-large", (await Assert.ThrowsAsync<EntraAudienceUnavailableException>(() => source.ReadAsync(default))).ErrorCode);
     }
 
@@ -276,12 +343,30 @@ public sealed class EntraAudienceDiscoveryTests
     }
 
     private static CellBridgeEntraRegistrationMetadata Metadata(string audience) => new(Application, audience, 2);
+    private static GraphEntraRegistrationSource GraphSource(HttpMessageHandler handler, TimeProvider clock,
+        ILogger<GraphEntraRegistrationSource>? logger = null) =>
+        new(new TestClientFactory(handler), clock, Settings, logger ?? NullLogger<GraphEntraRegistrationSource>.Instance);
+
+    private static void AssertSafeDiscoveryLog(EntraTestLogs logs, string endpoint, string code, int? status)
+    {
+        var entry = Assert.Single(logs.Entries, entry => entry.Category == typeof(GraphEntraRegistrationSource).FullName);
+        Assert.Equal(LogLevel.Warning, entry.Level);
+        Assert.Contains(new KeyValuePair<string, object?>("Endpoint", endpoint), entry.Properties);
+        Assert.Contains(new KeyValuePair<string, object?>("FailureCode", code), entry.Properties);
+        Assert.Contains(new KeyValuePair<string, object?>("StatusCode", status), entry.Properties);
+        Assert.Null(entry.Exception);
+        Assert.DoesNotContain("provider-secret", entry.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("mock-token", entry.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("test-only-secret", entry.Message, StringComparison.Ordinal);
+    }
+
     private static string RegistrationJson() => $"{{\"appId\":\"{Application:D}\",\"signInAudience\":\"AzureADMyOrg\",\"api\":{{\"requestedAccessTokenVersion\":2}}}}";
     private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
     private static HttpResponseMessage Token(int number) => Json($"{{\"access_token\":\"mock-token-{number}\",\"expires_in\":3600}}");
     private static HttpResponseMessage Error(HttpStatusCode status)
     {
         var response = new HttpResponseMessage(status) { Content = new StringContent("provider-secret") };
+        response.Headers.Add("X-Provider-Error", "provider-secret");
         if (status == HttpStatusCode.TooManyRequests) response.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromDays(1));
         if (status == HttpStatusCode.Found) response.Headers.Location = new("https://untrusted.example/");
         return response;

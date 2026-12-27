@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 
 namespace CellBridge.AspNetCore;
 
@@ -92,9 +93,12 @@ internal static class CellBridgeEntraAudienceRegistration
         var settings = new EntraDiscoverySettings(homeTenantId, clientId, options.ClientSecret,
             options.AudienceRefreshInterval, options.DiscoveryTimeout);
         services.AddHttpClient(HttpClientName, client => client.Timeout = settings.Timeout)
-            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
+            // The registration source records bounded diagnostics for this client.
+            .RemoveAllLoggers();
         services.TryAddSingleton<ICellBridgeEntraRegistrationSource>(sp => new GraphEntraRegistrationSource(
-            sp.GetRequiredService<IHttpClientFactory>(), sp.GetRequiredService<TimeProvider>(), settings));
+            sp.GetRequiredService<IHttpClientFactory>(), sp.GetRequiredService<TimeProvider>(), settings,
+            sp.GetRequiredService<ILogger<GraphEntraRegistrationSource>>()));
         services.TryAddSingleton<ICellBridgeEntraAudienceProvider>(sp => new CachedEntraAudienceProvider(
             sp.GetRequiredService<ICellBridgeEntraRegistrationSource>(), sp.GetRequiredService<TimeProvider>(), settings));
     }
@@ -142,7 +146,11 @@ internal sealed class CachedEntraAudienceProvider(ICellBridgeEntraRegistrationSo
                 return ValueTask.FromResult(snapshot);
             if (_failure is not null && now < _retryAt)
                 return ValueTask.FromException<CellBridgeEntraAudienceSnapshot>(_failure);
-            if (_refresh is null || _refresh.IsCompleted) _refresh = RefreshAsync();
+            if (_refresh is null || _refresh.IsCompleted)
+            {
+                _refresh = RefreshAsync();
+                ObserveFault(_refresh);
+            }
             refresh = _refresh;
         }
         // The refresh is shared. Cancelling a browser request cancels only that waiter.
@@ -154,7 +162,9 @@ internal sealed class CachedEntraAudienceProvider(ICellBridgeEntraRegistrationSo
         try
         {
             using var timeout = new CancellationTokenSource(settings.Timeout, timeProvider);
-            var registration = await source.ReadAsync(timeout.Token).WaitAsync(settings.Timeout, timeProvider);
+            var read = source.ReadAsync(timeout.Token);
+            ObserveFault(read);
+            var registration = await read.WaitAsync(settings.Timeout, timeProvider);
             if (registration.ClientId != settings.ClientId)
                 throw new EntraAudienceUnavailableException("wrong-application");
             if (registration.RequestedAccessTokenVersion != 2)
@@ -192,10 +202,15 @@ internal sealed class CachedEntraAudienceProvider(ICellBridgeEntraRegistrationSo
             throw failure;
         }
     }
+
+    // A task can outlive every waiter, or a source can finish after the refresh timeout.
+    private static void ObserveFault(Task task) =>
+        _ = task.ContinueWith(static failed => { _ = failed.Exception; }, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 }
 
 internal sealed class GraphEntraRegistrationSource(IHttpClientFactory clients, TimeProvider timeProvider,
-    EntraDiscoverySettings settings) : ICellBridgeEntraRegistrationSource
+    EntraDiscoverySettings settings, ILogger<GraphEntraRegistrationSource> logger) : ICellBridgeEntraRegistrationSource
 {
     private const int MaximumResponseBytes = 64 * 1024;
     private readonly SemaphoreSlim _tokenGate = new(1, 1);
@@ -207,9 +222,11 @@ internal sealed class GraphEntraRegistrationSource(IHttpClientFactory clients, T
         using var timeout = new CancellationTokenSource(settings.Timeout, timeProvider);
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
         cancellationToken = operation.Token;
+        var endpoint = "token";
         try
         {
             var token = await GetTokenAsync(cancellationToken);
+            endpoint = "graph";
             using var request = new HttpRequestMessage(HttpMethod.Get,
                 $"https://graph.microsoft.com/v1.0/applications(appId='{settings.ClientId:D}')?$select=appId,signInAudience,api");
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -231,16 +248,26 @@ internal sealed class GraphEntraRegistrationSource(IHttpClientFactory clients, T
             if (application.ValueKind != JsonValueKind.String || !Guid.TryParse(application.GetString(), out var clientId) ||
                 audience.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(audience.GetString()) ||
                 version.ValueKind is not (JsonValueKind.Number or JsonValueKind.Null))
-                throw new EntraAudienceUnavailableException("invalid-response");
+                throw new DiscoveryFailure("invalid-response");
             int? tokenVersion = version.ValueKind == JsonValueKind.Null ? null
                 : version.TryGetInt32(out var parsedVersion) ? parsedVersion
-                : throw new EntraAudienceUnavailableException("invalid-response");
+                : throw new DiscoveryFailure("invalid-response");
             return new(clientId, audience.GetString()!, tokenVersion);
         }
-        catch (EntraAudienceUnavailableException) { throw; }
-        catch (Exception exception) when (exception is JsonException or HttpRequestException or OperationCanceledException or InvalidOperationException or FormatException or IOException)
+        catch (Exception exception)
         {
-            throw new EntraAudienceUnavailableException(exception is OperationCanceledException ? "discovery-timeout" : "invalid-response");
+            var failure = exception as DiscoveryFailure;
+            var code = failure?.Code ?? (exception switch
+            {
+                OperationCanceledException or TimeoutException => "discovery-timeout",
+                HttpRequestException or IOException => "transport-failure",
+                JsonException or FormatException or InvalidOperationException => "invalid-response",
+                _ => "discovery-failed",
+            });
+            var status = failure?.Status ?? (exception as HttpRequestException)?.StatusCode;
+            logger.LogWarning("Entra discovery failed at {Endpoint} ({FailureCode}, HTTP {StatusCode}).",
+                endpoint, code, (int?)status);
+            throw new EntraAudienceUnavailableException(code, failure?.RetryAfter);
         }
     }
 
@@ -269,7 +296,7 @@ internal sealed class GraphEntraRegistrationSource(IHttpClientFactory clients, T
             var expires = Property(document.RootElement, "expires_in");
             if (accessToken.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(accessToken.GetString()) ||
                 expires.ValueKind != JsonValueKind.Number || !expires.TryGetInt32(out var seconds) || seconds <= 0 || seconds > 86400)
-                throw new EntraAudienceUnavailableException("invalid-response");
+                throw new DiscoveryFailure("invalid-response");
             _token = accessToken.GetString()!;
             // Short token lifetimes remain usable for the current request but are not cached.
             _tokenExpires = timeProvider.GetUtcNow().AddSeconds(Math.Max(0, seconds - 60));
@@ -285,9 +312,9 @@ internal sealed class GraphEntraRegistrationSource(IHttpClientFactory clients, T
         {
             HttpStatusCode.TooManyRequests => "discovery-throttled",
             HttpStatusCode.Unauthorized => tokenEndpoint ? "credentials-rejected" : "graph-unauthorized",
+            HttpStatusCode.BadRequest or HttpStatusCode.Forbidden when tokenEndpoint => "credentials-rejected",
             HttpStatusCode.Forbidden => "graph-forbidden",
-            HttpStatusCode.BadRequest when tokenEndpoint => "credentials-rejected",
-            HttpStatusCode.NotFound => "application-not-found",
+            HttpStatusCode.NotFound when !tokenEndpoint => "application-not-found",
             _ => "discovery-http-failure",
         };
         TimeSpan? retryAfter = null;
@@ -297,21 +324,21 @@ internal sealed class GraphEntraRegistrationSource(IHttpClientFactory clients, T
             retryAfter = retry?.Delta ?? (retry?.Date is { } date ? date - timeProvider.GetUtcNow() : TimeSpan.FromSeconds(1));
             retryAfter = TimeSpan.FromSeconds(Math.Clamp(retryAfter.Value.TotalSeconds, 1, 300));
         }
-        throw new EntraAudienceUnavailableException(code, retryAfter);
+        throw new DiscoveryFailure(code, response.StatusCode, retryAfter);
     }
 
     private static JsonElement Property(JsonElement value, string name)
     {
-        if (value.ValueKind != JsonValueKind.Object) throw new EntraAudienceUnavailableException("invalid-response");
+        if (value.ValueKind != JsonValueKind.Object) throw new DiscoveryFailure("invalid-response");
         var matches = value.EnumerateObject().Where(p => p.NameEquals(name)).ToArray();
-        if (matches.Length != 1) throw new EntraAudienceUnavailableException("invalid-response");
+        if (matches.Length != 1) throw new DiscoveryFailure("invalid-response");
         return matches[0].Value;
     }
 
     private static async Task<JsonDocument> ReadJsonAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
         if (response.Content.Headers.ContentLength is > MaximumResponseBytes)
-            throw new EntraAudienceUnavailableException("response-too-large");
+            throw new DiscoveryFailure("response-too-large");
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         using var buffer = new MemoryStream();
         var chunk = new byte[4096];
@@ -319,9 +346,16 @@ internal sealed class GraphEntraRegistrationSource(IHttpClientFactory clients, T
         while ((read = await stream.ReadAsync(chunk, cancellationToken)) != 0)
         {
             if (buffer.Length + read > MaximumResponseBytes)
-                throw new EntraAudienceUnavailableException("response-too-large");
+                throw new DiscoveryFailure("response-too-large");
             buffer.Write(chunk, 0, read);
         }
         return JsonDocument.Parse(buffer.ToArray(), new JsonDocumentOptions { MaxDepth = 16 });
+    }
+
+    private sealed class DiscoveryFailure(string code, HttpStatusCode? status = null, TimeSpan? retryAfter = null) : Exception
+    {
+        public string Code { get; } = code;
+        public HttpStatusCode? Status { get; } = status;
+        public TimeSpan? RetryAfter { get; } = retryAfter;
     }
 }
