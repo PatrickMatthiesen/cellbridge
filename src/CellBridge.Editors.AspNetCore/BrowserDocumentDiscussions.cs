@@ -32,23 +32,23 @@ internal static partial class BrowserDocumentEndpoints
 
     internal static void MapBrowserDiscussions(this IEndpointRouteBuilder app, CellBridgeEditorOptions options)
     {
-        var sections = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (options.EnableWord) sections.Add(".docx", "word");
-        if (options.EnableWorkbook) sections.Add(".xlsx", "workbooks");
-        if (options.EnableSlides) sections.Add(".pptx", "slides");
-        foreach (var (extension, section) in sections)
-        {
-            var format = new DocumentFormat("discussion", extension, "", DiscussionBodyLimit, "16 KiB", "");
-            app.MapPost($"/api/{section}/{{id:guid}}/discussions",
-                (Guid id, HttpContext context, CellBridgeDocumentService documents, IAntiforgery antiforgery,
-                    IEditorDiscussionStore store) => RunDiscussionAsync(context, id, format, sections, documents, antiforgery, store))
-                .RequireAuthorization();
-        }
+        if (options.EnableWord) app.MapBrowserDiscussion("word", ".docx");
+        if (options.EnableWorkbook) app.MapBrowserDiscussion("workbooks", ".xlsx");
+        if (options.EnableSlides) app.MapBrowserDiscussion("slides", ".pptx");
     }
 
-    private static async Task<IResult> RunDiscussionAsync(HttpContext context, Guid id, DocumentFormat format,
-        IReadOnlyDictionary<string, string> sections, CellBridgeDocumentService documents, IAntiforgery antiforgery,
-        IEditorDiscussionStore store)
+    internal static void MapBrowserDiscussion(this IEndpointRouteBuilder app, string section, string extension)
+    {
+        var route = new DiscussionRoute(section, new("discussion", extension, "", DiscussionBodyLimit, "16 KiB", ""));
+        app.MapPost(route.Pattern,
+            (Guid id, HttpContext context, CellBridgeDocumentService documents, IAntiforgery antiforgery,
+                IEditorDiscussionStore store) => RunDiscussionAsync(context, id, route, documents, antiforgery, store))
+            .WithMetadata(route)
+            .RequireAuthorization();
+    }
+
+    private static async Task<IResult> RunDiscussionAsync(HttpContext context, Guid id, DiscussionRoute route,
+        CellBridgeDocumentService documents, IAntiforgery antiforgery, IEditorDiscussionStore store)
     {
         try
         {
@@ -57,20 +57,20 @@ internal static partial class BrowserDocumentEndpoints
             if (actor.Identity.Subject.Length > DiscussionSubjectLimit) return Results.StatusCode(403);
             var ct = context.RequestAborted;
             var (command, error) = await ReadJsonCommandAsync<DiscussionCommand>(
-                context, antiforgery, format, DiscussionJson, "Send the discussion request as JSON.");
+                context, antiforgery, route.Format, DiscussionJson, "Send the discussion request as JSON.");
             if (error is not null) return error;
             if (command is null) return InvalidDiscussion();
             var head = await documents.GetDocumentMetadataAsync(id, actor, ct);
             if (head.IsDeleted || head.ReplacedBy is not null) return Results.NotFound();
-            if (CheckFormat(head, format) is { } wrongFormat) return wrongFormat;
+            if (route.CheckFormat(head) is { } wrongFormat) return wrongFormat;
             var key = DiscussionKey(head);
 
             if (command.Action == "inbox")
-                return await ReadDiscussionInboxAsync(context, actor, key, sections, documents, store, ct);
+                return await ReadDiscussionInboxAsync(context, actor, key, route, documents, store, ct);
 
             var snapshot = await store.ReadAsync(key, ct) ?? EmptyDiscussion;
             head = await RecheckDiscussionAsync(documents, actor, key, ct);
-            if (CheckFormat(head, format) is { } changedFormat) return changedFormat;
+            if (route.CheckFormat(head) is { } changedFormat) return changedFormat;
             var access = await RequireAccessAsync(documents, actor, head, DocumentAccess.Read, ct);
 
             if (command.Action == "readNotice")
@@ -83,7 +83,7 @@ internal static partial class BrowserDocumentEndpoints
             {
                 var canWrite = access.HasFlag(DocumentAccess.Write);
                 var candidates = canPost ? await DiscussionCandidatesAsync(documents, head, actor, directory, ct) : [];
-                var reviewers = canWrite ? await EligibleReviewersAsync(documents, head, actor, candidates, policy, ct) : [];
+                var reviewers = canWrite && !route.IsNote ? await EligibleReviewersAsync(documents, head, actor, candidates, policy, ct) : [];
                 var latest = await RecheckDiscussionAsync(documents, actor, key, ct);
                 var currentAccess = await RequireAccessAsync(documents, actor, latest, DocumentAccess.Read, ct);
                 if (!SameDiscussionAuthority(head, latest) || access != currentAccess ||
@@ -99,11 +99,11 @@ internal static partial class BrowserDocumentEndpoints
                     documentRevision = latest.Package.RevisionNumber.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     recipients = candidates.Select(candidate => new { id = CandidateId(candidate.Subject), name = candidate.DisplayName }),
                     reviewRecipients = reviewers.Select(candidate => new { id = CandidateId(candidate.Subject), name = candidate.DisplayName }),
-                    reviewRequests = ReviewRequestsView(snapshot, documentVersion, actor, canPost),
+                    reviewRequests = route.IsNote ? Array.Empty<object>() : ReviewRequestsView(snapshot, documentVersion, actor, canPost),
                     threads = snapshot.Threads.Select(thread => new
                     {
                         thread.Id, thread.Anchor, thread.Messages, thread.Resolved,
-                        suggestion = SuggestionView(thread, documentVersion),
+                        suggestion = route.IsNote ? null : SuggestionView(thread, documentVersion),
                         assignedTo = thread.Assignee?.Name,
                         assignee = thread.Assignee is { } person && candidates.Any(candidate => candidate.Subject == person.Subject)
                             ? CandidateId(person.Subject) : null,
@@ -111,16 +111,19 @@ internal static partial class BrowserDocumentEndpoints
                 }, DiscussionJson);
             }
 
+            var reviewAction = command.Action is "requestReview" or "approve" or "requestChanges" or
+                "acceptSuggestion" or "dismissSuggestion";
+            if (route.IsNote && (reviewAction || command.Action == "propose")) return InvalidDiscussion();
             if (!canPost) return Error(403, "You do not have permission to post to this discussion.");
             if (command.Version != snapshot.Version) return DiscussionConflict();
-            if (command.Action is "requestReview" or "approve" or "requestChanges" or "acceptSuggestion" or "dismissSuggestion")
+            if (reviewAction)
                 return await ChangeReviewAsync(command, context, actor, head, snapshot, access, documents, directory, policy, store, ct);
-            return await ChangeDiscussionAsync(command, context, actor, head, format, snapshot, documents, directory, policy, store, ct);
+            return await ChangeDiscussionAsync(command, context, actor, head, route, snapshot, documents, directory, policy, store, ct);
 
             async ValueTask RecheckReadAsync(CancellationToken token)
             {
                 var current = await RecheckDiscussionAsync(documents, actor, key, token);
-                if (CheckFormat(current, format) is not null) throw new KeyNotFoundException();
+                if (route.CheckFormat(current) is not null) throw new KeyNotFoundException();
                 await RequireAccessAsync(documents, actor, current, DocumentAccess.Read, token);
             }
         }
@@ -138,7 +141,7 @@ internal static partial class BrowserDocumentEndpoints
         }
         catch (Exception exception) when (exception is JsonException or AntiforgeryValidationException or BadHttpRequestException)
         {
-            if (exception is BadHttpRequestException { StatusCode: 413 }) return RequestTooLarge(format);
+            if (exception is BadHttpRequestException { StatusCode: 413 }) return RequestTooLarge(route.Format);
             return Error(400, "The discussion request or request token is invalid.");
         }
         catch (Exception exception) when (exception is UnauthorizedAccessException or
@@ -150,7 +153,7 @@ internal static partial class BrowserDocumentEndpoints
         {
             return Results.NotFound();
         }
-        catch (InvalidDataException)
+        catch (Exception exception) when (exception is InvalidDataException or DecoderFallbackException)
         {
             return Error(422, "The browser cannot validate the selected discussion location.");
         }
@@ -170,7 +173,7 @@ internal static partial class BrowserDocumentEndpoints
     }
 
     private static async Task<IResult> ChangeDiscussionAsync(DiscussionCommand command, HttpContext context,
-        CellBridgeActor actor, DocumentHead head, DocumentFormat format, EditorDiscussionSnapshot snapshot,
+        CellBridgeActor actor, DocumentHead head, DiscussionRoute route, EditorDiscussionSnapshot snapshot,
         CellBridgeDocumentService documents, IEditorDiscussionDirectory? directory, IEditorDiscussionReaderPolicy? policy,
         IEditorDiscussionStore store, CancellationToken ct)
     {
@@ -199,12 +202,26 @@ internal static partial class BrowserDocumentEndpoints
             if (threads.Count >= DiscussionThreadLimit) return DiscussionFull();
             if (command.DocumentVersion is not { Length: 43 } || command.Anchor is null) return InvalidDiscussion();
             if (command.DocumentVersion != Version(head.Package)) return DiscussionAnchorConflict();
-            if (CheckDocument(head, format) is { } packageError) return packageError;
-            await using var opened = await documents.OpenDocumentAsync(new DocumentIdentity.Resource(head.ResourceId), null, actor, ct);
+            DocumentDownload download;
+            if (route.IsNote)
+            {
+                var (note, _, noteError) = await BrowserNoteEndpoints.OpenAsync(documents, head.ResourceId, actor, null, ct);
+                if (note is null) return noteError!;
+                download = note;
+            }
+            else
+            {
+                if (CheckDocument(head, route.Format) is { } packageError) return packageError;
+                download = await documents.OpenDocumentAsync(new DocumentIdentity.Resource(head.ResourceId), null, actor, ct);
+            }
+            await using var opened = download;
             if (opened.Package != head.Package || DiscussionKey(opened.Current) != DiscussionKey(head))
                 return DiscussionAnchorConflict();
-            var anchor = MakeDiscussionAnchor(command.Anchor, command.DocumentVersion, opened.Package.RevisionNumber,
-                format.Extension, opened.Content);
+            var anchor = route.IsNote
+                ? NoteAnchor(command.Anchor, command.DocumentVersion, opened.Package.RevisionNumber,
+                    await BrowserNoteEndpoints.ReadTextAsync(opened, ct))
+                : MakeDiscussionAnchor(command.Anchor, command.DocumentVersion, opened.Package.RevisionNumber,
+                    route.Format.Extension, opened.Content);
             if (anchor is null) return Error(422, "Select a supported location in this document.");
             thread = new(Guid.NewGuid(), anchor, []) { Suggestion = command.Action == "propose" ? new() : null };
         }
@@ -310,10 +327,19 @@ internal static partial class BrowserDocumentEndpoints
     }
 
     private static async Task<IResult> ReadDiscussionInboxAsync(HttpContext context, CellBridgeActor actor, EditorDiscussionKey source,
-        IReadOnlyDictionary<string, string> sections, CellBridgeDocumentService documents, IEditorDiscussionStore store, CancellationToken ct)
+        DiscussionRoute sourceRoute, CellBridgeDocumentService documents, IEditorDiscussionStore store, CancellationToken ct)
     {
         var requestPath = context.Request.Path.Value!;
         var mount = context.Request.PathBase.Add(new PathString(requestPath[..requestPath.LastIndexOf("/api/", StringComparison.OrdinalIgnoreCase)]));
+        // Include only sibling editor routes, regardless of which mapping registered first.
+        var sourcePattern = RoutePattern((RouteEndpoint)context.GetEndpoint()!);
+        var mountPattern = sourcePattern[..^sourceRoute.Pattern.Length];
+        var sections = context.RequestServices.GetRequiredService<EndpointDataSource>().Endpoints.OfType<RouteEndpoint>()
+            .Select(endpoint => (Route: endpoint.Metadata.GetMetadata<DiscussionRoute>(), Endpoint: endpoint))
+            .Where(item => item.Route is { } route && RoutePattern(item.Endpoint) == mountPattern + route.Pattern)
+            .Select(item => item.Route!)
+            .Distinct()
+            .ToDictionary(route => route.Format.Extension, StringComparer.OrdinalIgnoreCase);
         var inbox = await store.ReadInboxAsync(actor.Identity.Subject, ct);
         var visible = new List<DiscussionInboxItem>();
         foreach (var item in inbox)
@@ -333,14 +359,15 @@ internal static partial class BrowserDocumentEndpoints
 
             var extension = Path.GetExtension(head.Path);
             if (extension.Equals(".xlsm", StringComparison.OrdinalIgnoreCase)) extension = ".xlsx";
-            if (!sections.TryGetValue(extension, out var section)) continue;
-            var route = $"/{section}/{head.ResourceId:D}";
+            if (extension.Equals(".md", StringComparison.OrdinalIgnoreCase)) extension = ".txt";
+            if (!sections.TryGetValue(extension, out var targetRoute)) continue;
+            var route = $"/{targetRoute.Section}/{head.ResourceId:D}";
             var page = mount.Add(new PathString(route)).ToUriComponent();
             var api = mount.Add(new PathString($"/api{route}/discussions")).ToUriComponent();
             if (page.StartsWith("//", StringComparison.Ordinal) || api.StartsWith("//", StringComparison.Ordinal)) continue;
             foreach (var notice in item.Notices)
             {
-                if (notice.Subject != actor.Identity.Subject) continue;
+                if (notice.Subject != actor.Identity.Subject || targetRoute.IsNote && notice.Kind == "reviewRequest") continue;
                 var target = notice.Kind == "reviewRequest" ? "review" : "discussion";
                 visible.Add(new(notice.Id, notice.Kind, notice.Read, notice.Updated, Path.GetFileName(head.Path),
                     $"{page}?{target}={notice.ThreadId:D}", api));
@@ -353,6 +380,8 @@ internal static partial class BrowserDocumentEndpoints
             notices = visible.OrderBy(notice => notice.Read).ThenByDescending(notice => notice.Updated).Take(DiscussionInboxLimit),
             more = visible.Count > DiscussionInboxLimit,
         }, DiscussionJson);
+
+        static string RoutePattern(RouteEndpoint endpoint) => "/" + endpoint.RoutePattern.RawText!.TrimStart('/');
     }
 
     private static async ValueTask<SubjectIdentity[]> DiscussionCandidatesAsync(CellBridgeDocumentService documents,
@@ -419,6 +448,13 @@ internal static partial class BrowserDocumentEndpoints
         Guid? Thread, string? Text, string[]? Mentions, string? Assignee, Guid? Notice, Guid? Review);
     private sealed record DiscussionInboxItem(Guid Id, string Kind, bool Read, DateTimeOffset Updated,
         string Document, string Url, string Api);
+    private sealed record DiscussionRoute(string Section, DocumentFormat Format)
+    {
+        internal string Pattern => $"/api/{Section}/{{id:guid}}/discussions";
+        internal bool IsNote => Section == "notes";
+        internal IResult? CheckFormat(DocumentHead head) => IsNote
+            ? BrowserNoteEndpoints.CheckFormat(head) : BrowserDocumentEndpoints.CheckFormat(head, Format);
+    }
     private sealed class DiscussionRecipientException : Exception;
     private sealed class DiscussionChangedException(bool anchorChanged = false) : Exception
     {

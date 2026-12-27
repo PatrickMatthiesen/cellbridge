@@ -1,5 +1,6 @@
 import { renderNote } from './notes-preview.js';
 import { mergeNote } from './notes-merge.js';
+import { mountDiscussions } from './discussions.js';
 
 const api = new URL(document.body.dataset.notesApi, window.location.href);
 // The document feed is a sibling of the Notes API within the same route group and PathBase.
@@ -44,6 +45,8 @@ const isRevision = value => typeof value === 'string' && /^[1-9][0-9]*$/u.test(v
 const normalized = text => text.replace(lineBreaks, '\n');
 
 let note;
+let discussions;
+let sourceFocused = false;
 let savedText = '';
 let lineEnding = '\n';
 let saveTimer;
@@ -152,6 +155,55 @@ function canToggleTask() {
     return note?.canWrite && !unavailable && !composing && !conflict && !refreshNeeded() && !pendingRestore;
 }
 
+function discussionSnapshot() {
+    return {
+        csrfToken: note?.csrfToken,
+        version: !unavailable && !dirty() && !writing && !composing && !conflict && !failure &&
+            !pendingRestore && !refreshNeeded() ? note?.discussionVersion : undefined,
+    };
+}
+
+function readDiscussionSelection() {
+    if (!discussionSnapshot().version || source.hidden || !sourceFocused) return;
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    const line = textarea.value.slice(0, start).split('\n').length;
+    // A selection ending at the start of the next line does not include that line.
+    const endLine = textarea.value.slice(0, end > start ? end - 1 : end).split('\n').length;
+    return { location: { line, endLine }, label: line === endLine ? `Line ${line}` : `Lines ${line}–${endLine}` };
+}
+
+function lineOffsets(text, { line, endLine }) {
+    if (!Number.isSafeInteger(line) || !Number.isSafeInteger(endLine) || line < 1 || endLine < line) return;
+    let start = 0;
+    let end = 0;
+    for (let number = 1; number <= endLine; number++) {
+        if (number === line) start = end;
+        const next = text.indexOf('\n', end);
+        if (number === endLine) return [start, next === -1 ? text.length : next];
+        if (next === -1) return;
+        end = next + 1;
+    }
+}
+
+function jumpToDiscussion(anchor) {
+    if (discussionSnapshot().version !== anchor.version || source.hidden)
+        return 'Open the saved revision to see this location.';
+    const offsets = lineOffsets(textarea.value, anchor);
+    if (!offsets) return 'This location is unavailable.';
+    textarea.focus();
+    textarea.setSelectionRange(...offsets);
+    return true;
+}
+
+function openSavedDiscussionLocation(anchor) {
+    if (unavailable || pendingRestore || !isRevision(anchor.revision)) return 'This revision is unavailable.';
+    history.open = true;
+    if (listVersion === undefined && !historyLoading) void loadHistory();
+    void showRevision(anchor.revision, anchor);
+    return true;
+}
+
 function updateTaskControls() {
     const enabled = Boolean(canToggleTask() && textarea.value === renderedDraft);
     if (enabled === tasksEnabled) return;
@@ -172,7 +224,7 @@ function updateControls() {
     downloadSaved.disabled = downloading;
     importButton.hidden = !canWrite;
     importButton.disabled = importing || !canImport();
-    textarea.readOnly = Boolean(unavailable || pendingRestore);
+    textarea.readOnly = !canWrite || pendingRestore !== null;
     recovery.hidden = !unsaved && !conflict && !outdated && !unavailable;
     element('note-copy').hidden = !unsaved;
     element('note-download').hidden = !unsaved;
@@ -190,6 +242,7 @@ function updateControls() {
     restore.textContent = pendingRestore && !writing ? 'Retry restore' : 'Restore this revision';
     more.disabled = pendingRestore !== null || historyLoading;
     element('history-refresh').disabled = pendingRestore !== null;
+    discussions?.update();
 
     if (unavailable) setStatus('unavailable', unsaved
         ? `${unavailable} Copy or download your local edits before reopening.`
@@ -247,7 +300,10 @@ function adoptText(text) {
     note.text = text;
     lineEnding = endingOf(text);
     savedText = normalized(text);
-    if (textarea.value !== savedText) textarea.value = savedText;
+    if (textarea.value !== savedText) {
+        textarea.value = savedText;
+        sourceFocused = document.activeElement === textarea;
+    }
     renderCurrent();
 }
 
@@ -264,9 +320,11 @@ function fence(command) {
 
 function acceptVersion(version) {
     if (version.lifecycleGeneration !== note.lifecycleGeneration || !isRevision(version.revision) ||
-        BigInt(version.revision) < BigInt(note.revision))
+        BigInt(version.revision) < BigInt(note.revision) ||
+        (note.discussionVersion && !validDiscussionVersion(version.discussionVersion)))
         throw new Error('The server did not confirm the saved revision. Try again.');
     note.revision = version.revision;
+    note.discussionVersion = version.discussionVersion;
 }
 
 function writeFailed(error) {
@@ -362,7 +420,7 @@ async function loadHistory(append = false) {
     }
 }
 
-async function showRevision(revision) {
+async function showRevision(revision, anchor) {
     if (pendingRestore || unavailable) return;
     ++activity;
     clearSelection();
@@ -383,14 +441,24 @@ async function showRevision(revision) {
         heading.textContent = `Revision ${view.revision}`;
         heading.tabIndex = -1;
         renderNote(element('history-preview'), view.text, view.format);
+        const location = element('history-location');
+        location.replaceChildren();
+        const text = anchor ? normalized(view.text) : '';
+        const offsets = anchor && lineOffsets(text, anchor);
+        if (offsets) {
+            heading.textContent += ` · ${anchor.label}`;
+            location.append(comparisonText(text.slice(...offsets), anchor.label));
+        }
         historicalPane.hidden = false;
-        historyStatus.textContent = note.canWrite && dirty()
+        historyStatus.textContent = anchor && !offsets ? 'The saved location is unavailable.' : note.canWrite && dirty()
             ? 'Save your edits before restoring a revision.'
             : view.revision === note.revision ? 'This revision is current.' : '';
         updateControls();
         heading.focus();
     } catch (error) {
-        if (loadId === previewRequest) historyStatus.textContent = error.message || 'The saved revision could not be opened.';
+        if (loadId !== previewRequest) return;
+        if (anchor && [401, 403].includes(error.status) && stopAfterReadError(error)) return;
+        historyStatus.textContent = error.message || 'The saved revision could not be opened.';
     }
 }
 
@@ -612,6 +680,7 @@ async function importNoteText() {
 }
 
 save.addEventListener('click', saveNow);
+textarea.addEventListener('focus', () => { sourceFocused = true; });
 textarea.addEventListener('input', () => {
     ++activity;
     if (!dirty()) manualSave = false;
@@ -696,15 +765,21 @@ restore.addEventListener('click', restoreRevision);
 
 function showNote(view, mergedText) {
     clearReview();
+    if (note?.lifecycleGeneration !== view.lifecycleGeneration && discussions) {
+        discussions.destroy();
+        discussions = undefined;
+        sourceFocused = false;
+    }
     note = view;
     element('note-name').textContent = note.name;
     document.title = `${note.name} | CellBridge Notes`;
     const markdown = note.format === 'markdown';
     element('note-label').textContent = markdown ? 'Markdown source' : 'Note text';
     element('note-preview-heading').textContent = note.canWrite ? 'Preview' : 'Note content';
-    source.hidden = !note.canWrite;
-    previewPane.hidden = note.canWrite && !markdown;
-    workspace.dataset.split = String(note.canWrite && markdown);
+    const showSource = note.canWrite || Boolean(note.discussionVersion);
+    source.hidden = !showSource;
+    previewPane.hidden = showSource && !markdown;
+    workspace.dataset.split = String(showSource && markdown);
     adoptText(note.text);
     manualSave = mergedText !== undefined && mergedText !== savedText;
     if (manualSave) {
@@ -714,6 +789,17 @@ function showNote(view, mergedText) {
     workspace.hidden = false;
     history.hidden = false;
     updateControls();
+    if (!discussions && note.discussionVersion) {
+        discussions = mountDiscussions({
+            snapshot: discussionSnapshot,
+            readSelection: readDiscussionSelection,
+            jumpTo: jumpToDiscussion,
+            toolbar: element('note-actions'),
+            reviewEnabled: false,
+            openSavedLocation: openSavedDiscussionLocation,
+            onReadAccessLost: stopAfterReadError,
+        });
+    }
 }
 
 function invalidateHistory() {
@@ -724,11 +810,14 @@ function invalidateHistory() {
     more.hidden = true;
     historyStatus.textContent = '';
     element('history-preview').replaceChildren();
+    element('history-location').replaceChildren();
     clearSelection();
 }
 
 function stopSync(message) {
     unavailable = message;
+    discussions?.destroy();
+    discussions = undefined;
     clearTimeout(saveTimer);
     clearTimeout(previewTimer);
     clearTimeout(pollTimer);
@@ -812,12 +901,17 @@ function canRefresh() {
         !failure && !pendingRestore && !unavailable;
 }
 
+function validDiscussionVersion(value) {
+    return typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/u.test(value);
+}
+
 function validateCurrentNote(view) {
     if (!isRevision(view.revision) || !isRevision(view.lifecycleGeneration) || typeof view.text !== 'string' ||
         typeof view.name !== 'string' || typeof view.canWrite !== 'boolean' ||
         (view.format !== 'text' && view.format !== 'markdown') || !Number.isSafeInteger(view.maxBytes) ||
         view.maxBytes <= 0 ||
-        (view.canWrite && (typeof view.csrfToken !== 'string' || !view.csrfToken)))
+        (view.discussionVersion != null && !validDiscussionVersion(view.discussionVersion)) ||
+        ((view.canWrite || view.discussionVersion) && (typeof view.csrfToken !== 'string' || !view.csrfToken)))
         throw new Error('The server did not return a valid note.');
 
     if (note) {

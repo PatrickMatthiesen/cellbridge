@@ -22,16 +22,22 @@ async function until(predicate, message) {
     assert.ok(predicate(), message);
 }
 
-function setup(t, api = '/api/notes/test', changeFeed = false) {
+function setup(t, api = '/api/notes/test', changeFeed = false, { discussions = false, deepLink = '' } = {}) {
     const html = template.replaceAll('{{assets}}', '/assets').replace('{{apiUrl}}', api)
         .replace('{{enableChangeFeed}}', String(changeFeed))
+        .replace('{{discussionUrl}}', discussions ? api + '/discussions' : '')
         .replace('{{libraryUrl}}', '/library');
-    const { window } = new JSDOM(html, { url: 'https://notes.example/', runScripts: 'outside-only' });
+    const { window } = new JSDOM(html, { url: 'https://notes.example/notes/test' + deepLink, runScripts: 'outside-only' });
     const unexpected = [];
     closeAfterTest(t, window, unexpected);
     window.TextEncoder = TextEncoder;
     window.TextDecoder = TextDecoder;
     window.confirm = () => true;
+    window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    window.HTMLDialogElement.prototype.close = function () {
+        this.open = false;
+        window.queueMicrotask(() => this.dispatchEvent(new window.Event('close')));
+    };
     const get = id => window.document.getElementById(id);
     const edit = text => {
         get('note-text').value = text;
@@ -40,8 +46,8 @@ function setup(t, api = '/api/notes/test', changeFeed = false) {
     return { window, get, edit, unexpected };
 }
 
-async function start(t, initial, reply = () => undefined) {
-    const { window, get, edit, unexpected } = setup(t);
+async function start(t, initial, reply = () => undefined, options) {
+    const { window, get, edit, unexpected } = setup(t, undefined, false, options);
     const requests = [];
     let opening = true;
     Object.defineProperty(window.document, 'hidden', { value: false });
@@ -63,6 +69,147 @@ async function start(t, initial, reply = () => undefined) {
     await until(() => !get('note-workspace').hidden, 'The note opened');
     return { window, get, edit, requests };
 }
+
+const discussionVersion = 'a'.repeat(43);
+const discussionThread = 'b884d24a-172c-4c3e-83a8-f51ab1d41e67';
+const discussionTime = '2026-12-27T14:00:00+00:00';
+const threadMessage = text => ({ author: 'Reader', text, created: discussionTime, mentions: [] });
+const inboxView = (notices = []) => ({ unread: notices.filter(notice => !notice.read).length, notices, more: false });
+
+test('a read-only Notes commenter selects source lines, mentions, assigns, replies and opens the inbox', async t => {
+    const note = { ...saved, text: '# Heading\r\nbeta\rgamma\ndelta', canWrite: false, discussionVersion };
+    const person = { id: 'candidate', name: '<img src=x>' };
+    const discussion = { version: 0, canPost: true, canWrite: false, documentVersion: discussionVersion,
+        recipients: [person], threads: [] };
+    const notice = { id: 'notice', kind: 'mention', updated: discussionTime, document: 'Other.md', read: false,
+        url: '/notes/other?discussion=' + discussionThread, api: '/api/notes/other/discussions' };
+    const { window, get, requests } = await start(t, note, (path, command) => {
+        if (path === '/api/notes/other/discussions' && command.action === 'readNotice') {
+            notice.read = true;
+            return new Response(null, { status: 204 });
+        }
+        if (path !== '/discussions') return;
+        if (command.action === 'read') return response(discussion);
+        if (command.action === 'inbox') return response(inboxView([notice]));
+        if (command.action === 'create') {
+            discussion.version++;
+            discussion.threads.push({ id: discussionThread, anchor: { ...command.anchor, label: 'Lines 2–3',
+                version: discussionVersion, revision: note.revision }, assignedTo: person.name, assignee: person.id,
+                messages: [threadMessage(command.text)] });
+            return response({ thread: discussionThread });
+        }
+        if (command.action === 'reply') {
+            discussion.version++;
+            discussion.threads[0].messages.push(threadMessage(command.text));
+            return response({ thread: discussionThread });
+        }
+    }, { discussions: true });
+    const source = get('note-text');
+    const dialog = get('editor-discussion-dialog');
+    const button = label => [...dialog.querySelectorAll('button')].find(item => item.textContent === label);
+    assert.ok(source.readOnly);
+    assert.ok(get('note-save').hidden);
+    assert.ok(get('note-import').hidden);
+    assert.equal(get('note-preview').querySelector('h1').textContent, 'Heading');
+    source.focus();
+    source.setSelectionRange(source.value.indexOf('beta'), source.value.indexOf('delta'));
+    get('editor-discussions').click();
+    await until(() => button('Start thread'), 'A saved line range can be discussed');
+    assert.equal(button('Review'), undefined);
+    assert.equal(button('Propose change'), undefined);
+    assert.match(dialog.textContent, /Discuss Lines 2–3/u);
+    const message = dialog.querySelector('textarea');
+    message.value = '<script>literal text</script>';
+    dialog.querySelector('input[type="checkbox"]').click();
+    const assignee = dialog.querySelector('select');
+    assignee.value = person.id;
+    assignee.dispatchEvent(new window.Event('change'));
+    button('Start thread').click();
+    await until(() => button('Post reply'), 'The saved thread can receive replies');
+    const create = requests.find(item => item.command?.action === 'create');
+    assert.deepEqual(create.command, { action: 'create', text: message.value, mentions: [person.id],
+        documentVersion: discussionVersion, anchor: { line: 2, endLine: 3 }, assignee: person.id, version: 0 });
+    assert.equal(create.csrf, note.csrfToken);
+    assert.equal(dialog.querySelector('script, img'), null);
+    dialog.querySelector('textarea').value = 'Follow-up';
+    button('Post reply').click();
+    await until(() => dialog.textContent.includes('Follow-up'), 'The reply is shown');
+    button('Go to location').click();
+    assert.equal(source.value.slice(source.selectionStart, source.selectionEnd), 'beta\ngamma');
+    assert.ok(!dialog.open);
+    get('editor-discussions').click();
+    button('Inbox (1)').click();
+    await until(() => dialog.querySelector('a[href^="/notes/other"]'), 'The inbox contains a discussion deep link');
+    const link = dialog.querySelector('a[href^="/notes/other"]');
+    assert.equal(link.getAttribute('href'), notice.url);
+    button('Mark as read').click();
+    await until(() => button('Inbox'), 'Marking the notice read updated the inbox');
+});
+
+test('dirty and stale Notes open the anchored saved text and start new threads only after a save', async t => {
+    const note = { ...saved, name: 'Test.txt', format: 'text', text: 'first\nold second', discussionVersion };
+    const nextVersion = 'b'.repeat(43);
+    const discussion = { version: 1, canPost: true, canWrite: true, documentVersion: nextVersion, recipients: [],
+        threads: [{ id: discussionThread, anchor: { revision: note.revision, line: 2, endLine: 2,
+            label: 'Line 2', version: discussionVersion }, messages: [threadMessage('Old line')] }] };
+    const nextRevision = (BigInt(note.revision) + 1n).toString();
+    const { get, edit, requests } = await start(t, note, (path, command) => {
+        if (path === '/discussions' && command.action === 'read') return response(discussion);
+        if (path === '/discussions' && command.action === 'inbox') return response(inboxView());
+        if (path === '/versions') return response({ revision: note.revision, lifecycleGeneration: note.lifecycleGeneration,
+            nextOffset: null, items: [{ revision: note.revision, modifiedUtc: discussionTime }] });
+        if (path === `/versions/${note.revision}`) return response({ ...note, canWrite: false, csrfToken: null });
+        if (path === '' && command) return response({ revision: nextRevision, lifecycleGeneration: note.lifecycleGeneration,
+            discussionVersion: nextVersion });
+    }, { discussions: true, deepLink: '?discussion=' + discussionThread });
+    const dialog = get('editor-discussion-dialog');
+    const button = label => [...dialog.querySelectorAll('button')].find(item => item.textContent === label);
+    await until(() => button(`Open revision ${note.revision}`), 'The stale deep link offers saved history');
+    assert.equal(button('Go to location'), undefined);
+    button('Close').click();
+    const source = get('note-text');
+    edit('new first\nnew second');
+    source.focus();
+    source.setSelectionRange(11, 11);
+    discussion.documentVersion = discussionVersion;
+    get('editor-discussions').click();
+    await until(() => button(`Open revision ${note.revision}`), 'A dirty editor also offers the saved revision');
+    assert.equal(button('New thread'), undefined);
+    assert.equal(button('Go to location'), undefined);
+    button(`Open revision ${note.revision}`).click();
+    await until(() => !get('history-preview-pane').hidden, 'The saved revision opened');
+    assert.equal(get('history-location').textContent, 'old second');
+    assert.equal(source.value, 'new first\nnew second');
+    get('note-save').click();
+    await until(() => get('note-status').textContent === 'Saved', 'The edited text saved');
+    discussion.documentVersion = nextVersion;
+    source.focus();
+    get('editor-discussions').click();
+    await until(() => button('New thread'), 'A newly saved line can be discussed');
+    assert.equal(button('Go to location'), undefined);
+    button('New thread').click();
+    assert.match(dialog.textContent, /Discuss Line 2/u);
+    assert.ok(button('Start thread'));
+    assert.equal(requests.filter(item => item.command?.action === 'create').length, 0);
+});
+
+test('a denied discussion read hides the saved note and removes discussion controls', async t => {
+    let denied = false;
+    const note = { ...saved, canWrite: false, discussionVersion };
+    const { get } = await start(t, note, (path, command) => {
+        if (path !== '/discussions') return;
+        if (command.action === 'inbox') return response(inboxView());
+        if (command.action === 'read' && denied) return response({ error: 'Access changed.' }, 403);
+    }, { discussions: true });
+    denied = true;
+    get('editor-discussions').click();
+    await until(() => get('note-status').dataset.state === 'unavailable', 'Access loss clears saved content');
+    assert.ok(get('note-workspace').hidden);
+    assert.equal(get('note-text').value, '');
+    assert.equal(get('note-preview').textContent, '');
+    assert.equal(get('editor-discussions'), null);
+    assert.equal(get('editor-discussion-dialog'), null);
+});
 
 test('Markdown renders tables and checklists while blocking HTML, unsafe links and all images', async t => {
     const { get } = await start(t, { ...saved, canWrite: false, text: [

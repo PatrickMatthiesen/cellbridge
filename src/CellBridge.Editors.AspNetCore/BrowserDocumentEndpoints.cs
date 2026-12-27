@@ -594,7 +594,7 @@ internal static partial class BrowserDocumentEndpoints
             mergeScope, presenceScope, package, pathUri, draftScope);
     }
 
-    private static string Version(DocumentPackage package) =>
+    internal static string Version(DocumentPackage package) =>
         WebEncoders.Base64UrlEncode(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(package)));
 
     private static IResult? CheckDocument(DocumentHead head, DocumentFormat format) =>

@@ -7,12 +7,12 @@
     <link rel="stylesheet" href="{{assets}}/notes.css">
     <script defer src="{{assets}}/notes.js"></script>
 </head>
-<body data-notes-api="{{apiUrl}}" data-notes-change-feed="{{enableChangeFeed}}">
+<body data-notes-api="{{apiUrl}}" data-notes-change-feed="{{enableChangeFeed}}" data-discussion-url="{{discussionUrl}}">
     <main>
         <header class="note-header">
             <a href="{{libraryUrl}}">Back to library</a>
             <h1 id="note-name">Note</h1>
-            <div class="note-actions">
+            <div class="note-actions" id="note-actions">
                 <p id="note-status" role="status">Opening note…</p>
                 <button id="note-save" type="button" hidden>Save now</button>
                 <button id="note-download-saved" type="button" hidden>Download saved note</button>
@@ -63,6 +63,7 @@
                     <div class="note-actions">
                         <button id="history-restore" type="button" hidden>Restore this revision</button>
                     </div>
+                    <div id="history-location"></div>
                     <div id="history-preview" class="note-content"></div>
                 </section>
             </div>

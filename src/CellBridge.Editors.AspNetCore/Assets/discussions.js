@@ -41,12 +41,15 @@ function revisionLink(revision) {
     });
 }
 
-export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
+export function mountDiscussions({
+    snapshot, readSelection, jumpTo, toolbar = document.querySelector('.masthead'),
+    reviewEnabled = true, openSavedLocation, onReadAccessLost,
+}) {
     const url = sameOriginDiscussionUrl(document.body.dataset.discussionUrl, location.href);
     if (!url || document.getElementById('editor-discussions')) return;
 
     const query = new URL(location.href).searchParams;
-    let activeReview = idPattern.test(query.get('review') ?? '') ? query.get('review') : undefined;
+    let activeReview = reviewEnabled && idPattern.test(query.get('review') ?? '') ? query.get('review') : undefined;
     let activeTab = activeReview ? 'review' : 'threads';
     let busy = false;
     let reloadPending = false;
@@ -54,6 +57,7 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
     let pointerSelection;
     let inbox;
     let released = false;
+    let disposed = false;
     let editorVersion;
     const requested = query.get('discussion');
     const state = { view: null, drafts: new Map(), thread: idPattern.test(requested ?? '') ? requested : undefined };
@@ -63,7 +67,7 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
     toolbarButton.setAttribute('aria-haspopup', 'dialog');
     toolbarButton.setAttribute('aria-controls', 'editor-discussion-dialog');
     toolbarButton.addEventListener('pointerdown', () => { pointerSelection = captureSelection(); });
-    document.querySelector('.masthead').append(toolbarButton);
+    toolbar.append(toolbarButton);
 
     const dialog = element('dialog', '', { id: 'editor-discussion-dialog', className: 'editor-discussion-dialog' });
     const heading = element('h2', 'Discussions', { id: 'editor-discussion-title', tabIndex: -1 });
@@ -77,7 +81,9 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
     const reviewButton = button('Review', () => switchTab('review'));
     const inboxButton = button('Inbox', () => switchTab('inbox'), 'inbox');
     const refresh = button('Refresh', requestReload);
-    tabs.append(threadsButton, reviewButton, inboxButton, refresh);
+    tabs.append(threadsButton);
+    if (reviewEnabled) tabs.append(reviewButton);
+    tabs.append(inboxButton, refresh);
     const status = element('p', '', { className: 'editor-discussion-status' });
     status.setAttribute('role', 'status');
     const content = element('div', '', { className: 'editor-discussion-content' });
@@ -86,7 +92,7 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
     dialog.addEventListener('close', () => {
         state.view = null;
         if (!dialog.open) content.replaceChildren();
-        if (!released) toolbarButton.focus({ preventScroll: true });
+        if (!released && !disposed) toolbarButton.focus({ preventScroll: true });
         released = false;
     });
 
@@ -124,7 +130,7 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
     }
 
     async function run(action) {
-        if (busy) return;
+        if (busy || disposed) return;
         busy = true;
         dialog.setAttribute('aria-busy', 'true');
         status.textContent = '';
@@ -148,8 +154,14 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
         else void run(load);
     }
 
-    function request(command, endpoint = url) {
-        return requestDiscussion(endpoint, snapshot()?.csrfToken ?? '', command);
+    async function request(command, endpoint = url) {
+        try {
+            return await requestDiscussion(endpoint, snapshot()?.csrfToken ?? '', command);
+        } catch (error) {
+            if (!disposed && (command.action === 'inbox' || command.action === 'read') && discussionAccessLost(error))
+                onReadAccessLost?.(error);
+            throw error;
+        }
     }
 
     function setUnread(count) {
@@ -164,6 +176,7 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
     }
 
     async function load() {
+        if (disposed) return;
         if (activeTab === 'inbox' || !dialog.open) {
             await loadInbox();
             if (dialog.open && activeTab === 'inbox') render();
@@ -330,7 +343,7 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
     function renderThread(thread, view) {
         const details = element('section', '', { className: 'editor-discussion-thread' });
         details.append(element('h3', thread.anchor.label));
-        if (thread.suggestion) {
+        if (reviewEnabled && thread.suggestion) {
             const suggestion = thread.suggestion;
             details.append(element('p', `Suggestion · ${suggestionState(suggestion)}`));
             if (suggestion.decidedBy) details.append(element('p',
@@ -345,19 +358,25 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
         }
         const revisionText = `Revision ${thread.anchor.revision}`;
         if (thread.anchor.version === snapshot()?.version && thread.anchor.version === view.documentVersion) {
-            details.append(element('p', revisionText), button('Go to location', () => {
+            details.append(element('p', revisionText), goTo('Go to location', jumpTo));
+        } else if (openSavedLocation) {
+            details.append(goTo(`Open revision ${thread.anchor.revision}`, openSavedLocation));
+        } else {
+            details.append(revisionLink(thread.anchor.revision));
+        }
+
+        function goTo(label, navigate) {
+            return button(label, () => {
                 released = true;
                 dialog.close();
-                const result = jumpTo(thread.anchor);
+                const result = navigate(thread.anchor);
                 if (result !== true) {
                     dialog.addEventListener('close', () => {
                         open();
                         status.textContent = result || 'This location is unavailable.';
                     }, { once: true });
                 }
-            }));
-        } else {
-            details.append(revisionLink(thread.anchor.revision));
+            });
         }
         if (thread.assignedTo) details.append(element('p', `Assigned to ${thread.assignedTo}`));
         for (const message of thread.messages) {
@@ -423,7 +442,7 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
             if (!thread) form.append(assignment(view, draft.assignee, value => { draft.assignee = value; }));
         }
         form.append(element('button', thread ? 'Post reply' : 'Start thread', { type: 'submit' }));
-        const propose = thread ? null : element('button', 'Propose change', { type: 'submit' });
+        const propose = thread || !reviewEnabled ? null : element('button', 'Propose change', { type: 'submit' });
         if (propose) form.append(propose);
         form.addEventListener('submit', event => {
             event.preventDefault();
@@ -456,10 +475,28 @@ export function mountDiscussions({ snapshot, readSelection, jumpTo }) {
             if (dialog.open && activeTab !== 'inbox') await loadInbox();
         });
     }, 45_000);
-    window.addEventListener('pagehide', event => {
+    window.addEventListener('pagehide', onPageHide);
+
+    function onPageHide(event) {
         if (!event.persisted) clearInterval(timer);
         if (dialog.open) dialog.close();
         clearAccess();
         content.replaceChildren();
-    });
+    }
+
+    return {
+        update() {
+            const version = snapshot()?.version;
+            if (version === editorVersion) return;
+            editorVersion = version;
+            render();
+        },
+        destroy() {
+            disposed = true;
+            onPageHide({ persisted: false });
+            window.removeEventListener('pagehide', onPageHide);
+            toolbarButton.remove();
+            dialog.remove();
+        },
+    };
 }

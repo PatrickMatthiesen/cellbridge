@@ -5,13 +5,19 @@ using System.Text.Json;
 using CellBridge.AspNetCore;
 using CellBridge.Editors.AspNetCore;
 using CellBridge.Storage.Abstractions;
+using CellBridge.WebDemo;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace CellBridge.WebDemo.Tests;
 
 public sealed class BrowserNotesEndpointTests
 {
     private static readonly CellBridgeActor Owner = new(new("notes-owner", "notes-owner", "Notes Owner"), CanCreate: true);
+    private static readonly SubjectIdentity Commenter = new("notes-commenter", "notes-commenter", "Notes Commenter");
+    private static readonly SubjectIdentity Reader = new("notes-reader", "notes-reader", "Notes Reader");
+    private static readonly SubjectIdentity Outsider = new("notes-outsider", "notes-outsider", "Notes Outsider");
 
     [Fact]
     public async Task MapsAuthorizedPageAndReadOnlyHistoryUnderHostRouteGroup()
@@ -34,7 +40,10 @@ public sealed class BrowserNotesEndpointTests
         Assert.Contains($"data-notes-api=\"{api}\"", markup);
         Assert.Contains("/workspace/_cellbridge/notes/", markup);
         Assert.Contains("data-notes-change-feed=\"false\"", markup);
+        Assert.Contains("data-discussion-url=\"\"", markup);
         Assert.Contains("href=\"/workspace/library\"", markup);
+        using var disabled = await reader.PostAsJsonAsync(api + "/discussions", new { action = "read" });
+        Assert.Equal(HttpStatusCode.NotFound, disabled.StatusCode);
 
         using var response = await reader.GetAsync(api);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -63,6 +72,158 @@ public sealed class BrowserNotesEndpointTests
         Assert.Equal(HttpStatusCode.Forbidden, deniedSave.StatusCode);
         using var deniedRestore = await SendAsync(reader, $"{api}/versions/{revision}/restore", Command(editable, null), null);
         Assert.Equal(HttpStatusCode.Forbidden, deniedRestore.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("MD")]
+    [InlineData("txt")]
+    public async Task OptionalDiscussionsValidateSavedLinesWithoutGrantingWriteAccess(string extension)
+    {
+        using var directory = new ReviewTestDirectory();
+        await using var fixture = await StartAsync(services =>
+        {
+            services.AddSingleton(new DiscussionStorageDirectory(directory.Root, directory.WebRoot));
+            services.AddSingleton<IDataProtectionProvider>(new EphemeralDataProtectionProvider());
+            services.AddCellBridgeEditorDiscussions<FileEditorDiscussionStore>();
+            services.AddSingleton<IEditorDiscussionDirectory, NotesDiscussionDirectory>();
+            services.AddSingleton<IEditorDiscussionReaderPolicy, NotesReaderPolicy>();
+        });
+        const string text = "one\r\ntwo\rthree\n";
+        var head = (await fixture.Service.CreateAsync($"/Plan.{extension}", Encoding.UTF8.GetBytes(text), Owner))!;
+        var inboxHead = (await fixture.Service.CreateAsync("/Inbox.txt", [], Owner))!;
+        var word = (await fixture.Service.CreateAsync("/Meeting.docx", OfficeDocumentTemplates.CreateWordDocument(), Owner))!;
+        await GrantAsync(head.ResourceId, Commenter, DocumentAccess.Read);
+        await GrantAsync(head.ResourceId, Reader, DocumentAccess.Read);
+        await GrantAsync(inboxHead.ResourceId, Commenter, DocumentAccess.Read);
+        await GrantAsync(word.ResourceId, Commenter, DocumentAccess.Read);
+        using var owner = await fixture.SignInAsync(Owner.Identity.Subject);
+        using var commenter = await fixture.SignInAsync(Commenter.Subject, canCreate: false);
+        using var reader = await fixture.SignInAsync(Reader.Subject, canCreate: false);
+        using var outsider = await fixture.SignInAsync(Outsider.Subject);
+        var api = Api(head.ResourceId);
+        Assert.Contains($"data-discussion-url=\"{api}/discussions\"", await commenter.GetStringAsync($"/workspace/notes/{head.ResourceId:D}"));
+
+        var note = await owner.GetFromJsonAsync<JsonElement>(api);
+        var commentView = await commenter.GetFromJsonAsync<JsonElement>(api);
+        var readerView = await reader.GetFromJsonAsync<JsonElement>(api);
+        var token = note.GetProperty("csrfToken").GetString();
+        var commentToken = commentView.GetProperty("csrfToken").GetString();
+        var readerToken = readerView.GetProperty("csrfToken").GetString();
+        var documentVersion = note.GetProperty("discussionVersion").GetString();
+        Assert.False(commentView.GetProperty("canWrite").GetBoolean());
+        Assert.False(string.IsNullOrEmpty(commentToken));
+
+        using var missingToken = await SendAsync(owner, api + "/discussions", new { action = "read" }, null);
+        Assert.Equal(HttpStatusCode.BadRequest, missingToken.StatusCode);
+        var outsiderToken = await BrowserEditorFixture.ReadLibraryCsrfTokenAsync(outsider);
+        await DiscussAsync(outsider, api, outsiderToken, new { action = "read" }, HttpStatusCode.Forbidden);
+        await DiscussAsync(outsider, api, outsiderToken, new { action = "inbox" }, HttpStatusCode.Forbidden);
+        var display = await DiscussAsync(owner, api, token, new { action = "read" });
+        Assert.Equal(documentVersion, display.GetProperty("documentVersion").GetString());
+        var recipients = display.GetProperty("recipients").EnumerateArray().ToArray();
+        Assert.Equal(2, recipients.Length);
+        Assert.DoesNotContain(recipients, person => person.GetProperty("name").GetString() == Outsider.DisplayName);
+        var chosen = recipients.Single(person => person.GetProperty("name").GetString() == Commenter.DisplayName)
+            .GetProperty("id").GetString()!;
+        Assert.False((await DiscussAsync(reader, api, readerToken, new { action = "read" })).GetProperty("canPost").GetBoolean());
+        var post = new { action = "create", version = 0, documentVersion, anchor = new { line = 2, endLine = 4 }, text = "Check these lines" };
+        await DiscussAsync(reader, api, readerToken, post, HttpStatusCode.Forbidden);
+        await DiscussAsync(owner, api, token, post with { anchor = new { line = 2, endLine = 5 } }, HttpStatusCode.UnprocessableEntity);
+        await DiscussAsync(owner, api, token, new { post.action, post.version, post.documentVersion,
+            anchor = new { line = 2, paragraph = 0 }, post.text }, HttpStatusCode.UnprocessableEntity);
+        await DiscussAsync(owner, api, token, post with { action = "propose" }, HttpStatusCode.BadRequest);
+
+        var created = await DiscussAsync(owner, api, token, new { post.action, post.version, post.documentVersion, post.anchor,
+            post.text, assignee = chosen, mentions = new[] { chosen } });
+        var thread = created.GetProperty("thread").GetGuid();
+        var beforeSave = await DiscussAsync(commenter, api, commentToken, new { action = "read" });
+        Assert.True(beforeSave.GetProperty("canPost").GetBoolean());
+        Assert.False(beforeSave.GetProperty("canWrite").GetBoolean());
+        var anchor = Assert.Single(beforeSave.GetProperty("threads").EnumerateArray()).GetProperty("anchor");
+        Assert.Equal(2, anchor.GetProperty("line").GetInt32());
+        Assert.Equal(4, anchor.GetProperty("endLine").GetInt32());
+        Assert.Equal("1", anchor.GetProperty("revision").GetString());
+
+        var wordApi = $"/api/word/{word.ResourceId:D}";
+        var wordView = await owner.GetFromJsonAsync<JsonElement>(wordApi);
+        await DiscussAsync(owner, wordApi, token, new { action = "create", version = 0,
+            documentVersion = wordView.GetProperty("version").GetString(), anchor = new { paragraph = 0 }, text = "Office thread",
+            mentions = new[] { chosen } });
+        var inboxApi = Api(inboxHead.ResourceId);
+        var inbox = await DiscussAsync(commenter, inboxApi, commentToken, new { action = "inbox" });
+        Assert.Equal(2, inbox.GetProperty("unread").GetInt32());
+        var notices = inbox.GetProperty("notices").EnumerateArray().ToArray();
+        Assert.All(notices, notice =>
+        {
+            Assert.Equal($"/workspace/notes/{head.ResourceId:D}?discussion={thread:D}", notice.GetProperty("url").GetString());
+            Assert.Equal(api + "/discussions", notice.GetProperty("api").GetString());
+        });
+        using var absentOfficeRoute = await commenter.PostAsJsonAsync($"/workspace/api/word/{word.ResourceId:D}/discussions",
+            new { action = "inbox" });
+        Assert.Equal(HttpStatusCode.NotFound, absentOfficeRoute.StatusCode);
+        var wordInbox = await DiscussAsync(commenter, wordApi, commentToken, new { action = "inbox" });
+        var urls = wordInbox.GetProperty("notices").EnumerateArray().Select(notice => notice.GetProperty("url").GetString()).ToArray();
+        Assert.Equal(3, wordInbox.GetProperty("unread").GetInt32());
+        Assert.Equal(2, urls.Count(url => url == $"/notes/{head.ResourceId:D}?discussion={thread:D}"));
+        Assert.Contains(urls, url => url!.StartsWith($"/word/{word.ResourceId:D}?discussion=", StringComparison.Ordinal));
+        await DiscussAsync(commenter, api, commentToken, new { action = "readNotice", notice = notices[0].GetProperty("id").GetGuid() },
+            HttpStatusCode.NoContent);
+
+        var reply = new { action = "reply", version = 2, thread, text = "Reviewed" };
+        await DiscussAsync(commenter, api, commentToken, reply);
+        await DiscussAsync(commenter, api, commentToken, reply, HttpStatusCode.Conflict);
+        Assert.Equal(text, (await owner.GetFromJsonAsync<JsonElement>(api)).GetProperty("text").GetString());
+        using var saved = await SendAsync(owner, api, Command(note, "Only one line"), token);
+        Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
+        var updated = await saved.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.NotEqual(documentVersion, updated.GetProperty("discussionVersion").GetString());
+        await DiscussAsync(owner, api, token, post with { version = 3 }, HttpStatusCode.Conflict);
+        var afterSave = await DiscussAsync(commenter, api, commentToken, new { action = "read" });
+        Assert.Equal(updated.GetProperty("discussionVersion").GetString(), afterSave.GetProperty("documentVersion").GetString());
+        Assert.Equal(anchor.GetRawText(), Assert.Single(afterSave.GetProperty("threads").EnumerateArray()).GetProperty("anchor").GetRawText());
+        var history = await commenter.GetFromJsonAsync<JsonElement>(api + "/versions/1");
+        Assert.Equal(text, history.GetProperty("text").GetString());
+        Assert.Equal(JsonValueKind.Null, history.GetProperty("csrfToken").ValueKind);
+        using var deniedWrite = await SendAsync(commenter, api, Command(updated, "Forbidden"), commentToken);
+        using var deniedRestore = await SendAsync(commenter, api + "/versions/1/restore", Command(updated, null), commentToken);
+        Assert.Equal(HttpStatusCode.Forbidden, deniedWrite.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, deniedRestore.StatusCode);
+
+        await DiscussAsync(commenter, api, commentToken, new { action = "create", version = 3,
+            documentVersion = updated.GetProperty("discussionVersion").GetString(), anchor = new { line = 1 }, text = "New line" });
+        await GrantAsync(head.ResourceId, Commenter, DocumentAccess.None);
+        await DiscussAsync(commenter, api, commentToken, reply with { version = 4 }, HttpStatusCode.Forbidden);
+        Assert.Equal(0, (await DiscussAsync(commenter, inboxApi, commentToken, new { action = "inbox" })).GetProperty("unread").GetInt32());
+        using var deniedHistory = await commenter.GetAsync(api + "/versions/1");
+        Assert.Equal(HttpStatusCode.Forbidden, deniedHistory.StatusCode);
+
+        async Task GrantAsync(Guid id, SubjectIdentity recipient, DocumentAccess access)
+        {
+            var current = await fixture.Service.GetDocumentMetadataAsync(id, Owner);
+            Assert.Equal(DocumentSharingUpdateStatus.Applied, await fixture.Service.SetRecipientGrantAsync(id,
+                current.LifecycleGeneration, current.AuthorityGeneration, Owner, recipient, access));
+        }
+    }
+
+    private static async Task<JsonElement> DiscussAsync(HttpClient client, string api, string? token, object command,
+        HttpStatusCode expected = HttpStatusCode.OK)
+    {
+        using var response = await SendAsync(client, api + "/discussions", command, token);
+        Assert.Equal(expected, response.StatusCode);
+        Assert.True(response.Headers.CacheControl is { Private: true, NoStore: true });
+        return expected == HttpStatusCode.OK ? await response.Content.ReadFromJsonAsync<JsonElement>() : default;
+    }
+
+    private sealed class NotesDiscussionDirectory : IEditorDiscussionDirectory
+    {
+        public ValueTask<IReadOnlyList<SubjectIdentity>> ListCandidatesAsync(DocumentHead document, CellBridgeActor actor,
+            int limit, CancellationToken cancellationToken) => ValueTask.FromResult<IReadOnlyList<SubjectIdentity>>([Commenter, Reader, Outsider]);
+    }
+
+    private sealed class NotesReaderPolicy : IEditorDiscussionReaderPolicy
+    {
+        public ValueTask<bool> CanPostAsync(DocumentHead document, CellBridgeActor actor, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(actor.Identity.Subject == Commenter.Subject);
     }
 
     [Fact]
@@ -194,7 +355,8 @@ public sealed class BrowserNotesEndpointTests
         Assert.Equal("2", change.GetProperty("revision").GetString());
     }
 
-    private static Task<BrowserEditorFixture> StartAsync() => BrowserEditorFixture.StartAsync(
+    private static Task<BrowserEditorFixture> StartAsync(Action<IServiceCollection>? configureServices = null) => BrowserEditorFixture.StartAsync(
+        configureServices,
         configureEndpoints: app => app.MapGroup("/workspace").MapCellBridgeNotes("/workspace/library"));
 
     private static string Api(Guid id) => $"/workspace/api/notes/{id:D}";

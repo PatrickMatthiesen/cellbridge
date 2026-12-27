@@ -7,6 +7,7 @@ internal static partial class BrowserDocumentEndpoints
     private static EditorDiscussionAnchor? MakeDiscussionAnchor(DiscussionLocation location, string version, ulong revision,
         string extension, Stream package) => (extension, location) switch
     {
+        (_, { Line: not null } or { EndLine: not null }) => null,
         (".docx", { Paragraph: >= 0 and var paragraph, Sheet: null, Row: null, Column: null, EndRow: null,
             EndColumn: null, Slide: null, Shape: null }) => WordAnchor(package, paragraph, version, revision),
         (".xlsx", { Paragraph: null, Sheet: >= 0 and < BrowserWorkbook.MaxSheets and var sheet, Row: >= 0 and var row,
@@ -16,6 +17,26 @@ internal static partial class BrowserDocumentEndpoints
             Slide: >= 0 and var slide, Shape: null or >= 0 }) => SlideAnchor(package, slide, location.Shape, version, revision),
         _ => null,
     };
+
+    private static EditorDiscussionAnchor? NoteAnchor(DiscussionLocation location, string version, ulong revision, string text)
+    {
+        if (location is not { Line: >= 1 and var start, EndLine: var end, Paragraph: null, Sheet: null,
+            Row: null, Column: null, EndRow: null, EndColumn: null, Slide: null, Shape: null }) return null;
+        var finish = end ?? start;
+        if (finish < start) return null;
+
+        // A CRLF pair is one break, as are lone CR and LF. An empty note has line 1.
+        var lines = 1;
+        for (var index = 0; index < text.Length && lines < finish; index++)
+        {
+            if (text[index] == '\n' || text[index] == '\r' && (index + 1 == text.Length || text[index + 1] != '\n'))
+                lines++;
+        }
+        if (finish > lines) return null;
+
+        var label = start == finish ? $"Line {start}" : $"Lines {start}–{finish}";
+        return new(version, revision, label) { Line = start, EndLine = finish };
+    }
 
     private static EditorDiscussionAnchor? WordAnchor(Stream package, int source, string version, ulong revision)
     {
@@ -50,7 +71,7 @@ internal static partial class BrowserDocumentEndpoints
     }
 
     private sealed record DiscussionLocation(int? Paragraph, int? Sheet, int? Row, int? Column,
-        int? EndRow, int? EndColumn, int? Slide, int? Shape);
+        int? EndRow, int? EndColumn, int? Slide, int? Shape, int? Line, int? EndLine);
 }
 
 internal static partial class BrowserWorkbook

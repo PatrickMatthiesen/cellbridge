@@ -1,8 +1,20 @@
+@import './editor-discussions.css';
+
 :root {
     color-scheme: light;
     background: #f5f4ef;
     color: #20271f;
     font: 16px/1.5 system-ui, sans-serif;
+    --cb-font: 1rem/1.5 system-ui, sans-serif;
+    --cb-border-subtle: #b1b8ae;
+    --cb-bg-app: #f5f4ef;
+    --cb-bg-surface: #fff;
+    --cb-bg-hover: #f3f5f1;
+    --cb-text-primary: #20271f;
+    --cb-accent: #215b48;
+    --cb-focus-ring: #186f55;
+    --cb-radius-control: .35rem;
+    --cb-shadow-pane: 0 8px 32px rgb(0 0 0 / 16%);
 }
 
 * { box-sizing: border-box; }

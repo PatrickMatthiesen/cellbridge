@@ -7,7 +7,10 @@ public static partial class CellBridgeEditorExtensions
     private const string NotesAssetPath = "/_cellbridge/notes";
 
     /// <summary>Maps the opt-in browser editor for UTF-8 Markdown and plain-text notes.</summary>
-    /// <remarks>Register antiforgery with AddAntiforgery or AddCellBridgeEditors before mapping the routes.</remarks>
+    /// <remarks>
+    /// Register antiforgery with AddAntiforgery or AddCellBridgeEditors before mapping the routes.
+    /// Register an editor discussion store to enable discussions.
+    /// </remarks>
     /// <param name="app">The application or route group that exposes Notes.</param>
     /// <param name="libraryPath">The library path relative to the application root.</param>
     /// <param name="enableChangeFeed">Poll document changes. Map the change feed on the same application or route group.</param>
@@ -16,6 +19,7 @@ public static partial class CellBridgeEditorExtensions
     {
         ArgumentNullException.ThrowIfNull(app);
         var library = ValidateLibraryPath(libraryPath);
+        var discussions = app.ServiceProvider.GetService<IEditorDiscussionStore>() is not null;
         using var stream = OpenResource("Notes.html") ?? throw new InvalidOperationException("Missing Notes template.");
         using var reader = new StreamReader(stream);
         var template = new PageTemplate(reader.ReadToEnd().Replace("{{enableChangeFeed}}",
@@ -44,7 +48,7 @@ public static partial class CellBridgeEditorExtensions
                     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; " +
                     "base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
                 context.Response.Headers["Referrer-Policy"] = "no-referrer";
-                return template.Render(id, "", assetUrl, apiUrl, libraryUrl, discussionUrl: "");
+                return template.Render(id, "", assetUrl, apiUrl, libraryUrl, discussions ? apiUrl + "/discussions" : "");
             })).RequireAuthorization();
 
         app.MapGet(NotesAssetPath + "/{version}/{file}", (HttpContext context, string version, string file) =>
@@ -64,7 +68,8 @@ public static partial class CellBridgeEditorExtensions
             return Results.Stream(asset, contentType);
         });
 
-        BrowserNoteEndpoints.Map(app.MapGroup("/api/notes/{id:guid}").RequireAuthorization());
+        BrowserNoteEndpoints.Map(app.MapGroup("/api/notes/{id:guid}").RequireAuthorization(), discussions);
+        if (discussions) app.MapBrowserDiscussion("notes", ".txt");
         return app;
     }
 }

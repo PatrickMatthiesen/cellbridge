@@ -68,6 +68,23 @@ descriptions without fetching images. Links to web pages and relative
 paths open separately from the note. All preview assets are bundled with
 the editor package.
 
+## Discuss a saved note
+
+When your host enables editor discussions, place the caret on a source line or
+select a range in the Markdown source or plain text. Open **Discuss** and use
+**Start thread**. To start a thread, save any local edits and select the location
+again in the current revision. Readers can select text in the read-only editor.
+Your host decides whether readers can post.
+
+Use **@Mention people**, **Assign to** and **Post reply** in the discussion
+panel. **Inbox** opens a thread from a mention or assignment. **Go to
+location** selects the source lines while the anchored revision is current
+and your editor is clean. **Open revision** shows the original lines in version
+history if that revision is still available to you. Line numbers stay with
+their saved revision when the note changes.
+
+See the [discussion guide](editor-discussions.md) for permissions and hosting.
+
 ## Enable Notes in an ASP.NET Core host
 
 Register antiforgery with `AddAntiforgery()` or `AddCellBridgeEditors()`
@@ -101,6 +118,12 @@ app.MapCellBridgeNotes(libraryPath: "/library", enableChangeFeed: true);
 app.MapCellBridgeDocumentChanges();
 ```
 
+To enable discussions, register a store with
+`AddCellBridgeEditorDiscussions<TStore>()` before building the host. Map
+`MapCellBridgeNotes` as usual. A Notes-only host can register
+`AddAntiforgery()` and map Notes with this store. The default mapping without
+a store serves the Notes page and file API with no discussion endpoint.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/notes/{id}` | Read current text, revision, lifecycle and edit capability |
@@ -108,10 +131,21 @@ app.MapCellBridgeDocumentChanges();
 | GET | `/api/notes/{id}/versions?offset=0` | List a page of saved revisions |
 | GET | `/api/notes/{id}/versions/{revision}` | Read a saved revision |
 | POST | `/api/notes/{id}/versions/{revision}/restore` | Save a historical revision's text against the current revision and lifecycle |
+| POST | `/api/notes/{id}/discussions` | Read or change threads and inbox entries when the host configures a store |
 
-Both POST requests take JSON with `revision` and `lifecycleGeneration`
+Save and restore take JSON with `revision` and `lifecycleGeneration`
 as decimal strings and `operationId` as a 32-digit hexadecimal GUID. A save
 also takes `text`. Send the current note's `csrfToken` in the
 `X-CellBridge-CSRF` header. Keep the operation ID if retrying the same
 request after a lost response. An outdated revision or lifecycle returns
 HTTP 409.
+
+When discussions are enabled, the current note response includes
+`discussionVersion` and issues `csrfToken` to readers as well as writers.
+Successful saves and restores return the saved `discussionVersion`. To start
+a thread, send `action: "create"`, the discussion snapshot `version`, the
+note's `discussionVersion` as `documentVersion`, `text`, and an `anchor` with
+one-based `line` and optional inclusive `endLine`. Use the same
+`X-CellBridge-CSRF` header for discussion requests. Thread and inbox actions
+require current document access. Only users with file write access can save
+or restore the note.

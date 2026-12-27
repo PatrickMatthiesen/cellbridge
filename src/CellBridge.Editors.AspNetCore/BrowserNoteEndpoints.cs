@@ -16,30 +16,30 @@ internal static class BrowserNoteEndpoints
     private const DocumentAccess EditAccess = DocumentAccess.Read | DocumentAccess.Write;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
-    public static void Map(RouteGroupBuilder routes)
+    public static void Map(RouteGroupBuilder routes, bool discussions)
     {
         routes.MapGet("", (HttpContext context, Guid id, CellBridgeDocumentService documents, IAntiforgery antiforgery) =>
-            RunAsync(context, id, actor => ReadAsync(context, id, actor, documents, antiforgery, null)));
+            RunAsync(context, id, actor => ReadAsync(context, id, actor, documents, antiforgery, null, discussions)));
         routes.MapPost("", (HttpContext context, Guid id, CellBridgeDocumentService documents, IAntiforgery antiforgery) =>
-            RunAsync(context, id, actor => WriteAsync(context, id, actor, documents, antiforgery, null)));
+            RunAsync(context, id, actor => WriteAsync(context, id, actor, documents, antiforgery, null, discussions)));
         routes.MapGet("/versions", (HttpContext context, Guid id, CellBridgeDocumentService documents) =>
             RunAsync(context, id, actor => ListAsync(context, id, actor, documents)));
         routes.MapGet("/versions/{revision}", (HttpContext context, Guid id, string revision,
             CellBridgeDocumentService documents, IAntiforgery antiforgery) =>
-            RunAsync(context, id, actor => ReadAsync(context, id, actor, documents, antiforgery, ParseRevision(revision))));
+            RunAsync(context, id, actor => ReadAsync(context, id, actor, documents, antiforgery, ParseRevision(revision), false)));
         routes.MapPost("/versions/{revision}/restore", (HttpContext context, Guid id, string revision,
             CellBridgeDocumentService documents, IAntiforgery antiforgery) =>
-            RunAsync(context, id, actor => WriteAsync(context, id, actor, documents, antiforgery, ParseRevision(revision))));
+            RunAsync(context, id, actor => WriteAsync(context, id, actor, documents, antiforgery, ParseRevision(revision), discussions)));
     }
 
     private static async Task<IResult> ReadAsync(HttpContext context, Guid id, CellBridgeActor actor,
-        CellBridgeDocumentService documents, IAntiforgery antiforgery, ulong? revision)
+        CellBridgeDocumentService documents, IAntiforgery antiforgery, ulong? revision, bool discussions)
     {
         var ct = context.RequestAborted;
         var (opened, access, error) = await OpenAsync(documents, id, actor, revision, ct);
         if (opened is null) return error!;
         await using var note = opened;
-        var text = StrictUtf8.GetString(await ReadBytesAsync(note, ct));
+        var text = await ReadTextAsync(note, ct);
         if (!documents.UsesStoredGrants)
             access = await documents.GetAccessAsync(actor, note.Current, ct);
         if (!access.HasFlag(DocumentAccess.Read)) throw new UnauthorizedAccessException();
@@ -54,7 +54,8 @@ internal static class BrowserNoteEndpoints
             revision = RevisionText(note.Package.RevisionNumber),
             lifecycleGeneration = GenerationText(note.Package.LifecycleGeneration),
             maxBytes = MaxNoteBytes,
-            csrfToken = canWrite ? antiforgery.GetAndStoreTokens(context).RequestToken : null,
+            csrfToken = canWrite || discussions ? antiforgery.GetAndStoreTokens(context).RequestToken : null,
+            discussionVersion = discussions ? BrowserDocumentEndpoints.Version(note.Package) : null,
         }, JsonSerializerOptions.Web);
     }
 
@@ -92,7 +93,7 @@ internal static class BrowserNoteEndpoints
     }
 
     private static async Task<IResult> WriteAsync(HttpContext context, Guid id, CellBridgeActor actor,
-        CellBridgeDocumentService documents, IAntiforgery antiforgery, ulong? restoreRevision)
+        CellBridgeDocumentService documents, IAntiforgery antiforgery, ulong? restoreRevision, bool discussions)
     {
         var ct = context.RequestAborted;
         var head = await ReadHeadAsync(documents, id, actor, ct);
@@ -144,6 +145,7 @@ internal static class BrowserNoteEndpoints
         {
             revision = RevisionText(result.Revision.RevisionNumber),
             lifecycleGeneration = GenerationText(result.Revision.LifecycleGeneration),
+            discussionVersion = discussions ? BrowserDocumentEndpoints.Version(result.Revision.Package) : null,
         }, JsonSerializerOptions.Web);
     }
 
@@ -180,7 +182,7 @@ internal static class BrowserNoteEndpoints
         }
     }
 
-    private static async ValueTask<(DocumentDownload? Download, DocumentAccess Access, IResult? Error)> OpenAsync(
+    internal static async ValueTask<(DocumentDownload? Download, DocumentAccess Access, IResult? Error)> OpenAsync(
         CellBridgeDocumentService documents, Guid id, CellBridgeActor actor, ulong? revision, CancellationToken ct)
     {
         IResult? error = null;
@@ -192,6 +194,9 @@ internal static class BrowserNoteEndpoints
             }, ct, includeZipIndex: false);
         return (download, access, error);
     }
+
+    internal static async Task<string> ReadTextAsync(DocumentDownload note, CancellationToken ct) =>
+        StrictUtf8.GetString(await ReadBytesAsync(note, ct));
 
     private static async Task<byte[]> ReadBytesAsync(DocumentDownload note, CancellationToken ct)
     {

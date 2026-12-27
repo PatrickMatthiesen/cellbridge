@@ -13,7 +13,16 @@ public sealed record EditorDiscussionAnchor(string Version,
     [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] ulong Revision,
     string Label,
     int? Paragraph = null, int? Sheet = null, int? Row = null, int? Column = null,
-    int? EndRow = null, int? EndColumn = null, int? Slide = null, int? Shape = null);
+    int? EndRow = null, int? EndColumn = null, int? Slide = null, int? Shape = null)
+{
+    /// <summary>The first one-based source line of a browser note anchor.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Line { get; init; }
+
+    /// <summary>The last one-based source line of a browser note anchor, inclusive.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? EndLine { get; init; }
+}
 
 public sealed record EditorDiscussionMessage(string Author, string Text, DateTimeOffset Created,
     string[] Mentions);
