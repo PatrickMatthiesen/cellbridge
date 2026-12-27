@@ -1,3 +1,4 @@
+using System.Buffers.Text;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -28,6 +29,7 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     private long _wakeHintsReceived;
     private long _wakeHintBytesReceived;
     private int _subscriptionHealthy = 1;
+    private readonly byte[] _wakePrefix;
     private readonly RedisChannel _wakePattern;
     private int _healthy = 1;
     private int _disposed;
@@ -56,7 +58,9 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         _logger = logger;
         _connection.ConnectionFailed += OnConnectionFailed;
         _connection.ConnectionRestored += OnConnectionRestored;
-        _wakePattern = RedisChannel.Pattern(_prefix + "room:*:meta:wake");
+        var roomPrefix = _prefix + "room:";
+        _wakePrefix = Encoding.ASCII.GetBytes(roomPrefix);
+        _wakePattern = RedisChannel.Pattern(roomPrefix + "*:meta:wake");
         try { _connection.GetSubscriber().Subscribe(_wakePattern, OnWakeHint); }
         catch { _connection.Dispose(); throw; }
     }
@@ -73,22 +77,35 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     private void OnWakeHint(RedisChannel channel, RedisValue value)
     {
         if (Volatile.Read(ref _disposed) != 0 || value != "1") return;
-        string text = channel.ToString();
-        string prefix = _prefix + "room:";
-        const string suffix = ":meta:wake";
-        if (!text.StartsWith(prefix, StringComparison.Ordinal) || !text.EndsWith(suffix, StringComparison.Ordinal)) return;
-        string identity = text[prefix.Length..^suffix.Length];
-        int separator = identity.IndexOf(':');
-        if (separator != 32 || !Guid.TryParseExact(identity[..separator], "N", out var resource) ||
-            !long.TryParse(identity[(separator + 1)..], System.Globalization.NumberStyles.None,
-                System.Globalization.CultureInfo.InvariantCulture, out long generation) || generation < 1) return;
-        var room = new OfficeRealTimeRoomKey(resource, generation);
-        if (text != RoomKey(room) + suffix) return;
+        ReadOnlySpan<byte> name = (byte[]?)channel;
+        if (!TryParseWakeRoom(name, _wakePrefix, out var room)) return;
         Interlocked.Increment(ref _wakeHintsReceived);
-        Interlocked.Add(ref _wakeHintBytesReceived, Encoding.UTF8.GetByteCount(text) + 1);
+        Interlocked.Add(ref _wakeHintBytesReceived, name.Length + 1L);
         // This callback only signals bounded local scheduling state. The log,
         // membership observation and authorization still decide delivery.
         RoomChanged?.Invoke(room);
+    }
+
+    internal static bool TryParseWakeRoom(ReadOnlySpan<byte> name, ReadOnlySpan<byte> prefix,
+        out OfficeRealTimeRoomKey room)
+    {
+        room = default;
+        const int guidLength = 32;
+        var suffix = ":meta:wake"u8;
+        var length = name.Length - prefix.Length - suffix.Length;
+        if (length <= guidLength + 1 || !name.StartsWith(prefix) || !name.EndsWith(suffix)) return false;
+
+        // Match RoomKey's lowercase N GUID and positive decimal generation exactly.
+        var identity = name.Slice(prefix.Length, length);
+        var id = identity[..guidLength];
+        var number = identity[(guidLength + 1)..];
+        if (identity[guidLength] != ':' || id.ContainsAnyInRange((byte)'A', (byte)'F') ||
+            !Utf8Parser.TryParse(id, out Guid resource, out _, 'N') ||
+            number[0] is < (byte)'1' or > (byte)'9' ||
+            !Utf8Parser.TryParse(number, out long generation, out var consumed) || consumed != number.Length)
+            return false;
+        room = new(resource, generation);
+        return true;
     }
 
     public async Task<OfficeRealTimeBackplaneConnectResult> ConnectAsync(OfficeRealTimeBackplaneMember member,

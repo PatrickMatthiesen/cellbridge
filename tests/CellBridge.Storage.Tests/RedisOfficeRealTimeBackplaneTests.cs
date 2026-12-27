@@ -10,6 +10,44 @@ using StackExchange.Redis;
 
 namespace CellBridge.Storage.Tests;
 
+public sealed class RedisWakeHintTests
+{
+    [Fact]
+    public void ParsesCanonicalChannelBytesWithoutPerHintAllocations()
+    {
+        var channel = RedisChannel.Literal("test:room:abcdefabcdefabcd0123456789abcdef:9223372036854775807:meta:wake");
+        var prefix = "test:room:"u8;
+        var expected = new OfficeRealTimeRoomKey(Guid.Parse("abcdefabcdefabcd0123456789abcdef"), long.MaxValue);
+        Assert.True(RedisOfficeRealTimeBackplane.TryParseWakeRoom((byte[]?)channel, prefix, out var actual));
+        Assert.Equal(expected, actual);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var accepted = 0;
+        for (var index = 0; index < 2048; index++)
+            if (RedisOfficeRealTimeBackplane.TryParseWakeRoom((byte[]?)channel, prefix, out var room) && room == expected)
+                accepted++;
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(2048, accepted);
+        Assert.InRange(allocated, 0, 1024);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("0")]
+    [InlineData("+1")]
+    [InlineData("01")]
+    [InlineData("-1")]
+    [InlineData("1 ")]
+    [InlineData("1\0")]
+    [InlineData("1:2")]
+    [InlineData("9223372036854775808")]
+    public void RejectsNoncanonicalOrOutOfRangeGenerations(string generation)
+    {
+        var channel = Encoding.UTF8.GetBytes($"test:room:abcdefabcdefabcd0123456789abcdef:{generation}:meta:wake");
+        Assert.False(RedisOfficeRealTimeBackplane.TryParseWakeRoom(channel, "test:room:"u8, out _));
+    }
+}
+
 // These test the trusted coordination adapter directly. They do not qualify
 // ticket issuance or document authorization; the Kestrel tests exercise those.
 public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackplaneTests.SharedBackendFixture backend,
@@ -384,7 +422,7 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
         await EventuallyAsync(() => hints.Count == 2, TimeSpan.FromSeconds(3));
         Assert.All(hints, hint => Assert.Equal(room, hint));
         Assert.Equal(2, f.Broker.WakeHintsReceived);
-        Assert.True(f.Broker.WakeHintBytesReceived > 0);
+        Assert.Equal(2L * (Encoding.UTF8.GetByteCount(f.RoomPrefix(room) + ":meta:wake") + 1), f.Broker.WakeHintBytesReceived);
     }
 
     [Fact]
