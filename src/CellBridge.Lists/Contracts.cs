@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace CellBridge.Lists;
 
@@ -11,7 +12,8 @@ public sealed record ListActor(string Subject)
 [Flags]
 public enum ListAccess { None = 0, Read = 1, Write = 2, Design = 4 }
 public enum ListFieldType { Text, Boolean, Integer, Decimal, Date, Timestamp, Choice, Reference }
-public enum FilterOperator { Equal, NotEqual, GreaterThan, GreaterOrEqual, LessThan, LessOrEqual }
+public enum FilterOperator { Equal, NotEqual, GreaterThan, GreaterOrEqual, LessThan, LessOrEqual, Contains, StartsWith }
+public enum ListFilterMode { All, Any }
 public enum ListFailure { Validation, NotFound, Forbidden, Conflict, Limit, Unavailable, NotSupported }
 
 public sealed class ListException(ListFailure failure, string message) : Exception(message)
@@ -40,18 +42,17 @@ public sealed record CreateRecordResult(Guid Id, long Revision, long Number, boo
 public sealed record FieldChange(Guid FieldId, JsonNode? Value = null, bool Remove = false);
 public sealed record UpdateRecordRequest(long ExpectedRevision, long SchemaVersion, IReadOnlyList<FieldChange> Changes);
 public sealed record RecordFilter(Guid FieldId, FilterOperator Operator, JsonNode? Value = null);
+public readonly record struct ListSort(Guid FieldId, bool Descending = false);
 public sealed record ListQuery(IReadOnlyList<RecordFilter>? Filters = null, Guid? SortFieldId = null,
-    bool Descending = false, Guid? AfterRecordId = null, int Limit = 100);
+    bool Descending = false, Guid? AfterRecordId = null, int Limit = 100,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] ListFilterMode FilterMode = ListFilterMode.All,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<ListSort>? SortFields = null);
 public sealed record RecordPage(IReadOnlyList<ListRecord> Records, Guid? NextRecordId, long SchemaVersion);
-public sealed record SavedListView(Guid Id, Guid ListId, string Name, ListQuery Query,
-    IReadOnlyList<Guid> VisibleFields);
-public sealed record SaveViewRequest(Guid Id, string Name, ListQuery Query, IReadOnlyList<Guid> VisibleFields);
 public sealed record MergeRequest(long SchemaVersion, JsonObject OriginalValues, IReadOnlyList<FieldChange> Changes);
 public sealed record FieldMerge(Guid FieldId, bool OriginalPresent, JsonNode? OriginalValue,
     bool CurrentPresent, JsonNode? CurrentValue, bool ProposedPresent, JsonNode? ProposedValue, bool Conflict);
 public sealed record MergePreview(long CurrentRevision, long SchemaVersion, IReadOnlyList<FieldChange> SuggestedChanges,
     IReadOnlyList<FieldMerge> Fields);
-public sealed record ReferenceLabel(Guid RecordId, long Number, JsonNode? Label);
 public sealed record AuditEvent(long Id, DateTimeOffset Utc, string Actor, string Action, Guid? ListId,
     Guid? RecordId, long? Revision, IReadOnlyList<Guid> FieldIds, string? TargetSubject = null);
 public sealed record ListDefinitionPage(IReadOnlyList<ListDefinition> Lists, string? Continuation);
@@ -67,6 +68,8 @@ public sealed class ListLimits
     public long? MaxWorkspaceBytes { get; init; }
     public int MaxPageSize { get; init; } = 500;
     public int MaxFilters { get; init; } = 12;
+    public int MaxSortFields { get; init; } = 4;
+    public int MaxReferenceResolutions { get; init; } = 100;
     public int MaxViewsPerList { get; init; } = 32;
     public int MaxSchemaVersions { get; init; } = 128;
     /// <summary>Optional ordinary audit-event quota. Null disables this quota.</summary>
@@ -84,6 +87,8 @@ public sealed class ListLimits
         if (MaxWorkspaceBytes is <= 0) throw new ArgumentOutOfRangeException(nameof(MaxWorkspaceBytes));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxPageSize);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxFilters);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxSortFields);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxReferenceResolutions);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxViewsPerList);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxSchemaVersions);
         if (MaxAuditEvents is <= 0) throw new ArgumentOutOfRangeException(nameof(MaxAuditEvents));
@@ -113,7 +118,11 @@ public interface IListEngine
     Task<MergePreview> PreviewMergeAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, MergeRequest request, CancellationToken ct = default);
     Task<IReadOnlyList<SavedListView>> GetViewsAsync(ListActor actor, Guid workspaceId, Guid listId, CancellationToken ct = default);
     Task<SavedListView> SaveViewAsync(ListActor actor, Guid workspaceId, Guid listId, SaveViewRequest request, CancellationToken ct = default);
+    Task DeleteViewAsync(ListActor actor, Guid workspaceId, Guid listId, Guid viewId, long expectedVersion,
+        ListViewScope scope = ListViewScope.Shared, CancellationToken ct = default);
     Task<ReferenceLabel> ResolveReferenceAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, Guid fieldId, CancellationToken ct = default);
+    Task<IReadOnlyList<ReferenceResolution>> ResolveReferencesAsync(ListActor actor, Guid workspaceId, Guid listId,
+        IReadOnlyList<ReferenceLookup> lookups, CancellationToken ct = default);
     Task SetMembershipAsync(ListActor actor, Guid workspaceId, string subject, bool member, bool canCreateLists, bool canManageGrants, CancellationToken ct = default);
     Task SetListGrantAsync(ListActor actor, Guid workspaceId, Guid listId, string subject, ListAccess access, CancellationToken ct = default);
     Task<IReadOnlyList<AuditEvent>> GetAuditAsync(ListActor actor, Guid workspaceId, int limit = 100, CancellationToken ct = default);

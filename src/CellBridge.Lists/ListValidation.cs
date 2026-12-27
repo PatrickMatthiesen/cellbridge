@@ -137,9 +137,19 @@ public static class ListValidation
         ArgumentNullException.ThrowIfNull(query);
         Budget(query.Limit > 0 && query.Limit <= limits.MaxPageSize, "Page size exceeds the configured bounds.");
         Budget((query.Filters?.Count ?? 0) <= limits.MaxFilters, "Filter count exceeds the configured limit.");
+        Budget((query.SortFields?.Count ?? 0) <= limits.MaxSortFields, "Sort field count exceeds the configured limit.");
+        Require(Enum.IsDefined(query.FilterMode), "Unknown filter mode.");
         var fields = definition.Fields.ToDictionary(f => f.Id);
         Require(query.AfterRecordId != Guid.Empty, "Page cursor must be a nonempty record ID.");
         if (query.SortFieldId is { } sort) Require(fields.ContainsKey(sort), "Unknown sort field.");
+        if (query.SortFields is { } sorts)
+        {
+            Require(sorts.Count > 0 && query.SortFieldId is null && !query.Descending,
+                "Use either SortFields or the single-sort options.");
+            var seen = new HashSet<Guid>();
+            foreach (var column in sorts)
+                Require(fields.ContainsKey(column.FieldId) && seen.Add(column.FieldId), "Unknown or duplicate sort field.");
+        }
         foreach (var filter in query.Filters ?? [])
         {
             Require(filter is not null, "Filters cannot be null.");
@@ -150,11 +160,19 @@ public static class ListValidation
             else
             {
                 ValidateValue(field! with { Required = false }, filter.Value);
+                if (filter.Operator is FilterOperator.Contains or FilterOperator.StartsWith)
+                {
+                    Require(field!.Type == ListFieldType.Text, "Text search requires a text field.");
+                    Budget(((string)Scalar(field, filter.Value)!).Length <= 4000, "Text search value exceeds the configured bounds.");
+                }
                 if (field!.Type is ListFieldType.Boolean or ListFieldType.Choice or ListFieldType.Reference)
                     Require(filter.Operator is FilterOperator.Equal or FilterOperator.NotEqual, "This field type only supports equality comparisons.");
             }
         }
     }
+
+    internal static IReadOnlyList<ListSort> QuerySorts(ListQuery query) =>
+        query.SortFields ?? (query.SortFieldId is { } field ? [new(field, query.Descending)] : []);
 
     /// <summary>Hashes ID, original schema version, sorted field keys, and canonical JSON scalars. Missing keys differ from null.</summary>
     public static string CreateDigest(CreateRecordRequest request)

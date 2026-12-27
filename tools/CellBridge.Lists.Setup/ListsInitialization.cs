@@ -77,7 +77,7 @@ internal static class ListsInitialization
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_lists.list_grants TO {{identifier}};
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_lists.records TO {{identifier}};
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_lists.record_references TO {{identifier}};
-            GRANT SELECT,INSERT,UPDATE ON cellbridge_lists.saved_views TO {{identifier}};
+            GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_lists.saved_views TO {{identifier}};
             GRANT SELECT,INSERT ON cellbridge_lists.record_tombstones TO {{identifier}};
             GRANT SELECT,INSERT,DELETE ON cellbridge_lists.record_revisions TO {{identifier}};
             GRANT SELECT,INSERT,DELETE ON cellbridge_lists.deleted_records TO {{identifier}};

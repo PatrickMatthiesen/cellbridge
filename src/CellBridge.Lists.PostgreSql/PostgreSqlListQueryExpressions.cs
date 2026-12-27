@@ -33,6 +33,13 @@ internal sealed partial class EfListEngine
     private static Expression SortComparison(ListField field, Expression left, Expression right) =>
         CompareScalars(field, JsonScalar(field, left), JsonScalar(field, right));
 
+    private static Expression FilterTextSearch(ListField field, Expression row, string text, bool startsWith)
+    {
+        var position = Substitute<Func<string?, int>>(value => EF.Functions.Collate(value!, "C").IndexOf(text), JsonScalar(field, row));
+        return startsWith ? Expression.Equal(position, Expression.Constant(0))
+            : Expression.GreaterThanOrEqual(position, Expression.Constant(0));
+    }
+
     private static Expression CompareScalars(ListField field, Expression left, Expression right) => field.Type switch
     {
         ListFieldType.Integer => NumericComparison(Substitute<Func<string?, long?>>(value => (long?)Convert.ToInt64(value), left),

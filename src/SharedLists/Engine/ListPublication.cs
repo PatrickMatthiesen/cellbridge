@@ -118,13 +118,4 @@ internal sealed partial class EfListEngine
     private static IEnumerable<Guid> ChangedFields(JsonObject previous, JsonObject current) => previous.Select(pair => pair.Key)
         .Concat(current.Select(pair => pair.Key)).Distinct().Where(key => previous.ContainsKey(key) != current.ContainsKey(key) ||
             !JsonNode.DeepEquals(previous[key], current[key])).Select(Guid.Parse);
-
-    private void ValidateView(ListDefinition definition, SavedListView view)
-    {
-        ListValidation.ValidateQuery(definition, view.Query, _limits);
-        if (view.Id == Guid.Empty || view.ListId != definition.Id || string.IsNullOrWhiteSpace(view.Name) ||
-            view.Name.Length > 200 || !ListValidation.IsWellFormedText(view.Name)) throw Validation("A view ID and valid name are required.");
-        if (view.VisibleFields is null || view.VisibleFields.Distinct().Count() != view.VisibleFields.Count ||
-            view.VisibleFields.Any(id => definition.Fields.All(field => field.Id != id))) throw Validation("A view contains an unknown or duplicate field.");
-    }
 }

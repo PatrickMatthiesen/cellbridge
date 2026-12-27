@@ -120,6 +120,8 @@ public class ValidationTests
         Check(nameof(ListLimits.MaxWorkspaceBytes), new() { MaxWorkspaceBytes = -1 });
         Check(nameof(ListLimits.MaxPageSize), new() { MaxPageSize = 0 });
         Check(nameof(ListLimits.MaxFilters), new() { MaxFilters = 0 });
+        Check(nameof(ListLimits.MaxSortFields), new() { MaxSortFields = 0 });
+        Check(nameof(ListLimits.MaxReferenceResolutions), new() { MaxReferenceResolutions = 0 });
         Check(nameof(ListLimits.MaxViewsPerList), new() { MaxViewsPerList = 0 });
         Check(nameof(ListLimits.MaxSchemaVersions), new() { MaxSchemaVersions = 0 });
         Check(nameof(ListLimits.MaxAuditEvents), new() { MaxAuditEvents = 0 });

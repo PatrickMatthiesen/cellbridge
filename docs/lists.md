@@ -43,7 +43,8 @@ grants are flags, not a hierarchy:
 | Read schema, record, query, view, export or feed | `Read` |
 | Create or delete a record | `Write` |
 | Patch a record or preview a merge | `Read` and `Write` |
-| Publish schema or save a view | `Design` |
+| Publish schema or change a shared view | `Design` |
+| Change a personal view | `Read` and ownership of the view |
 | Create a list | Membership's `CanCreateLists`; the creator receives an explicit `Read`, `Write`, `Design` grant |
 | Change membership or list grants; read audit | Membership's `CanManageGrants` |
 
@@ -201,15 +202,17 @@ receipts.
 
 For repeatable write and large-list measurements, see
 [measuring list performance](list-performance.md).
+For saved view versions, text search, OR filters, multiple sort keys and batch
+reference labels, see [Lists views, queries and reference labels](list-views-and-queries.md).
 
-`ListQuery` supports conjunctions of `Equal`, `NotEqual`, `GreaterThan`,
-`GreaterOrEqual`, `LessThan` and `LessOrEqual`. Boolean, choice and reference fields
-support only equality and inequality. Null supports only equality and inequality;
+`ListQuery` supports `Equal`, `NotEqual`, `GreaterThan`, `GreaterOrEqual`,
+`LessThan` and `LessOrEqual`. Boolean, choice and reference fields support only
+equality and inequality. Null supports only equality and inequality, and
 missing values compare as null in queries. Relational comparisons never match a
 null value. Text uses ordinal comparison, numbers use their declared numeric type,
 and timestamps sort chronologically. Nulls sort first ascending and last
-descending. Default ordering is the canonical record UUID; field sorting uses that
-UUID as its tie breaker. Descending reverses both comparisons.
+descending. Default ordering is the canonical record UUID. Single-field
+sorting uses that UUID as its tie breaker in the same direction.
 
 The native query endpoint accepts this envelope:
 
@@ -475,7 +478,7 @@ GRANT SELECT, INSERT, UPDATE ON OBJECT::cellbridge_lists.list_counters TO cellbr
 GRANT SELECT, INSERT, UPDATE, DELETE ON OBJECT::cellbridge_lists.list_grants TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON OBJECT::cellbridge_lists.records TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON OBJECT::cellbridge_lists.record_references TO cellbridge_lists_runtime;
-GRANT SELECT, INSERT, UPDATE ON OBJECT::cellbridge_lists.saved_views TO cellbridge_lists_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON OBJECT::cellbridge_lists.saved_views TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT ON OBJECT::cellbridge_lists.record_tombstones TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT, DELETE ON OBJECT::cellbridge_lists.record_revisions TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT, DELETE ON OBJECT::cellbridge_lists.deleted_records TO cellbridge_lists_runtime;
@@ -533,7 +536,8 @@ record's original values and revision. Text must contain valid Unicode and canno
 include U+0000, which PostgreSQL text/JSONB cannot store.
 
 Default bounds are 64 fields, 100 lists per workspace, 64 KiB record JSON,
-500 rows per page, 12 predicates, 32 views per list, 128 schema versions and
+500 rows per page, 12 predicates, four sort fields, 100 reference lookups per
+batch, 32 views per list, 128 schema versions and
 10,000 reserved security events. HTTP bodies are bounded at 128 KiB; SQL
 statement/lock timeouts default to 10 seconds. Lifetime record identities,
 logical workspace bytes and ordinary audit-event quotas are optional host

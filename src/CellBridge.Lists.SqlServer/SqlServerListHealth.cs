@@ -112,7 +112,7 @@ internal sealed partial class EfListEngine
         ("list_counters", ["SELECT", "INSERT", "UPDATE"]),
         ("list_grants", ["SELECT", "INSERT", "UPDATE", "DELETE"]),
         ("records", ["SELECT", "INSERT", "UPDATE", "DELETE"]),
-        ("saved_views", ["SELECT", "INSERT", "UPDATE"]),
+        ("saved_views", ["SELECT", "INSERT", "UPDATE", "DELETE"]),
         ("scalar_key", ["EXECUTE"]),
         ("uuid_key", ["EXECUTE"]),
         ("key_compare", ["EXECUTE"]),

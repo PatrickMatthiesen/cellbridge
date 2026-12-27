@@ -71,6 +71,21 @@ internal sealed partial class EfListEngine
     private static Expression CompareStrings(Expression left, Expression right) =>
         Substitute<Func<string?, string?, int>>((a, b) => string.Compare(a, b), left, right);
 
+    private static Expression FilterTextSearch(ListField field, Expression row, string text, bool startsWith)
+    {
+        // JSON_VALUE can return at most 4000 characters. For long fields remove
+        // scalar_key's ordinal sort terminator before passing the value to CHARINDEX.
+        var binary = Substitute<Func<string?, string>>(value => EF.Functions.Collate(value!, "Latin1_General_100_BIN2"),
+            field.MaxLength <= 4000 ? JsonValue(field, row) : ScalarKey(field, row));
+        var value = field.MaxLength <= 4000 ? binary : Substitute<Func<string, string>>(
+            key => key.Substring(0, EF.Functions.DataLength(key)!.Value / 2 - 1), binary);
+        // EF's IndexOf translation tests for an empty needle with SQL equality.
+        // SQL Server's padding rules also equate an all-space needle with empty.
+        return startsWith
+            ? Substitute<Func<string?, bool>>(scalar => SqlServerListDbContext.CharIndex(text, scalar) == 1, value)
+            : Substitute<Func<string?, bool>>(scalar => SqlServerListDbContext.CharIndex(text, scalar) > 0, value);
+    }
+
     private static Expression? FilterEquality(ListField field, RecordFilter filter, Expression row)
     {
         if (field.Type == ListFieldType.Integer)

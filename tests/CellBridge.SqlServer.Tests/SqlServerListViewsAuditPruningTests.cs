@@ -28,7 +28,7 @@ public sealed partial class SqlServerListEngineTests
             Assert.Single(await env.Engine.GetViewsAsync(new("reader"), env.Workspace, list.Id)).Query)).Records).Id);
         var limited = new SqlServerListEngine(env.RuntimeOptions, new ListLimits { MaxViewsPerList = 1 });
         await Failure(ListFailure.Limit, () => limited.SaveViewAsync(Admin, env.Workspace, list.Id, viewRequest with { Id = Guid.NewGuid() }));
-        await limited.SaveViewAsync(Admin, env.Workspace, list.Id, viewRequest with { Name = "Updated" });
+        await limited.SaveViewAsync(Admin, env.Workspace, list.Id, viewRequest with { Name = "Updated", ExpectedVersion = view.Version });
         var second = Guid.Parse("00000001-0000-0000-0000-ffffffffffff");
         await env.Engine.SaveViewAsync(Admin, env.Workspace, list.Id, viewRequest with { Id = second });
         Assert.Equal(new[] { second, id }, (await env.Engine.GetViewsAsync(Admin, env.Workspace, list.Id)).Select(value => value.Id));
@@ -59,17 +59,19 @@ public sealed partial class SqlServerListEngineTests
         var list = await env.CreateListAsync();
         var request = new SaveViewRequest(Guid.NewGuid(), "Original", new(Limit: 1), [list.Fields[0].Id]);
         if (existing) await env.Engine.SaveViewAsync(Admin, env.Workspace, list.Id, request);
+        var expectedVersion = existing ? 1 : 0;
+        var next = request with { ExpectedVersion = expectedVersion };
         var before = await env.SnapshotAsync(list.Id);
         var suppress = new SqlServerListEngine(env.OptionsWith(new SuppressAuditSave(fakeCount)));
-        await Failure(ListFailure.Unavailable, () => suppress.SaveViewAsync(Admin, env.Workspace, list.Id, request with { Name = "Changed" }));
+        await Failure(ListFailure.Unavailable, () => suppress.SaveViewAsync(Admin, env.Workspace, list.Id, next with { Name = "Changed" }));
         Assert.Equal(before, await env.SnapshotAsync(list.Id));
         var quota = new SqlServerListEngine(env.RuntimeOptions, new ListLimits { MaxAuditEvents = before.Audits });
-        await Failure(ListFailure.Limit, () => quota.SaveViewAsync(Admin, env.Workspace, list.Id, request with { Name = "No quota" }));
+        await Failure(ListFailure.Limit, () => quota.SaveViewAsync(Admin, env.Workspace, list.Id, next with { Name = "No quota" }));
         Assert.Equal(before, await env.SnapshotAsync(list.Id));
         var views = await env.Engine.GetViewsAsync(Admin, env.Workspace, list.Id);
         if (existing) Assert.Equal("Original", Assert.Single(views).Name);
         else Assert.Empty(views);
-        await env.Engine.SaveViewAsync(Admin, env.Workspace, list.Id, request);
+        await env.Engine.SaveViewAsync(Admin, env.Workspace, list.Id, next);
         Assert.Single(await env.Engine.GetViewsAsync(Admin, env.Workspace, list.Id));
     }
 

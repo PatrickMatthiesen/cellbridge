@@ -465,6 +465,8 @@ public sealed partial class HttpTests
         public Func<CancellationToken, Task>? QueryWait { get; set; }
         public Func<ListActor, Guid, CancellationToken, Task>? ListsWait { get; set; }
         public (int PageSize, string? Continuation)? LastListPage { get; private set; }
+        public (Guid Id, long Version, ListViewScope Scope)? LastViewDelete { get; private set; }
+        public IReadOnlyList<ReferenceLookup>? LastReferenceLookups { get; private set; }
         public FakeEngine()
         {
             Definition = new ListDefinition(Guid.NewGuid(), Workspace, "Test", 1,
@@ -507,7 +509,20 @@ public sealed partial class HttpTests
         public Task<MergePreview> PreviewMergeAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, MergeRequest request, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<IReadOnlyList<SavedListView>> GetViewsAsync(ListActor actor, Guid workspaceId, Guid listId, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<SavedListView> SaveViewAsync(ListActor actor, Guid workspaceId, Guid listId, SaveViewRequest request, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task DeleteViewAsync(ListActor actor, Guid workspaceId, Guid listId, Guid viewId, long expectedVersion,
+            ListViewScope scope = ListViewScope.Shared, CancellationToken ct = default)
+        {
+            LastViewDelete = (viewId, expectedVersion, scope);
+            return Task.CompletedTask;
+        }
         public Task<ReferenceLabel> ResolveReferenceAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, Guid fieldId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<IReadOnlyList<ReferenceResolution>> ResolveReferencesAsync(ListActor actor, Guid workspaceId, Guid listId,
+            IReadOnlyList<ReferenceLookup> lookups, CancellationToken ct = default)
+        {
+            LastReferenceLookups = lookups;
+            return Task.FromResult<IReadOnlyList<ReferenceResolution>>(lookups.Select(lookup =>
+                new ReferenceResolution(lookup.RecordId, lookup.FieldId, null, null)).ToArray());
+        }
         public Task SetMembershipAsync(ListActor actor, Guid workspaceId, string subject, bool member, bool canCreateLists, bool canManageGrants, CancellationToken ct = default) => throw new NotImplementedException();
         public Task SetListGrantAsync(ListActor actor, Guid workspaceId, Guid listId, string subject, ListAccess access, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<IReadOnlyList<AuditEvent>> GetAuditAsync(ListActor actor, Guid workspaceId, int limit = 100, CancellationToken ct = default) => throw new NotImplementedException();

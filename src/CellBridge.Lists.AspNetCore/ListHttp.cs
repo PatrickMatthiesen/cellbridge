@@ -85,7 +85,22 @@ public static partial class CellBridgeListsExtensions
             if (body.Query is null || body.Query.AfterRecordId is not null) throw HttpState.Invalid();
             return Results.Json(await s.Engine.SaveViewAsync(s.Actor, s.Workspace, s.List, body, s.Ct), HttpState.Json);
         });
+        Map(group, "DELETE", "/{listId:guid}/views/{viewId:guid}", async s =>
+        {
+            s.CheckQuery("expectedVersion", "scope");
+            if (!long.TryParse(s.SingleQuery("expectedVersion"), out var version) || version < 1) throw HttpState.Invalid();
+            var scope = ListViewScope.Shared;
+            if (s.SingleQuery("scope") is { } raw &&
+                (!Enum.TryParse(raw, ignoreCase: true, out scope) || !Enum.IsDefined(scope))) throw HttpState.Invalid();
+            await s.Engine.DeleteViewAsync(s.Actor, s.Workspace, s.List, s.Route("viewId"), version, scope, s.Ct);
+            return Results.NoContent();
+        });
         Map(group, "GET", "/{listId:guid}/records/{recordId:guid}/references/{fieldId:guid}", async s => Results.Json(await s.Engine.ResolveReferenceAsync(s.Actor, s.Workspace, s.List, s.Record, s.Route("fieldId"), s.Ct), HttpState.Json));
+        Map(group, "POST", "/{listId:guid}/references/resolve", async s =>
+        {
+            var body = await s.Read<ResolveReferencesRequest>();
+            return Results.Json(await s.Engine.ResolveReferencesAsync(s.Actor, s.Workspace, s.List, body.Lookups, s.Ct), HttpState.Json);
+        });
         Map(group, "PUT", "/{listId:guid}/grants", async s =>
         {
             var body = await s.Read<ListGrantRequest>();
@@ -319,6 +334,12 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
             case SaveViewRequest request:
                 ValidateQueryEnvelope(request.Query);
                 break;
+            case ResolveReferencesRequest request:
+                if (request.Lookups is not { Count: > 0 } ||
+                    request.Lookups.Any(lookup => lookup.RecordId == Guid.Empty || lookup.FieldId == Guid.Empty)) throw Invalid();
+                if (request.Lookups.Count > Options.Limits.MaxReferenceResolutions)
+                    throw new ListException(ListFailure.Limit, "Reference lookup count exceeds the configured limit.");
+                break;
             case MergeRequest request:
                 ValidateJson(request.OriginalValues);
                 ValidateChanges(request.Changes);
@@ -347,6 +368,7 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
 
     private void ValidateQueryEnvelope(ListQuery query)
     {
+        if (query is null) throw Invalid();
         if (query.Filters is not { } filters) return;
         foreach (var filter in filters)
         {

@@ -388,65 +388,6 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
         }, ct, mutation: true);
     }
 
-    public async Task<IReadOnlyList<SavedListView>> GetViewsAsync(ListActor actor, Guid workspaceId,
-        Guid listId, CancellationToken ct = default) => await ReadAsync(actor, workspaceId, async (db, connection, transaction, member, authorization) =>
-    {
-        await RequireAccessAsync(db, workspaceId, listId, actor.Subject, ListAccess.Read, ct, authorization);
-        var definitions = await db.SavedViews.AsNoTracking()
-            .Where(row => row.WorkspaceId == workspaceId && row.ListId == listId)
-            .OrderBy(row => ListDbContext.UuidKey(row.ViewId)).Select(row => row.Definition).ToListAsync(ct);
-        return definitions.Select(ListJson.Deserialize<SavedListView>).ToArray();
-    }, [(listId, ListAuthorizationAction.Read)], ct);
-
-    public async Task<SavedListView> SaveViewAsync(ListActor actor, Guid workspaceId, Guid listId,
-        SaveViewRequest request, CancellationToken ct = default)
-    {
-        ValidateActor(actor);
-        ArgumentNullException.ThrowIfNull(request);
-        if (request.VisibleFields is null) throw Validation("Visible fields are required.");
-        request = request with { VisibleFields = request.VisibleFields.ToArray() };
-        var authorization = await AuthorizeOperationAsync(actor, workspaceId,
-            [(listId, ListAuthorizationAction.Design)], ct);
-        return await InTransactionAsync(workspaceId, false, authorization, async (db, connection, transaction) =>
-        {
-            await AuthorizeMemberAsync(db, workspaceId, actor.Subject, ct, authorization);
-            await RequireAccessAsync(db, workspaceId, listId, actor.Subject, ListAccess.Design, ct, authorization);
-            var definition = await GetDefinitionAsync(db, connection, transaction, workspaceId, listId, true, ct);
-            ListValidation.ValidateQuery(definition, request.Query, _limits);
-            if (request.Id == Guid.Empty || string.IsNullOrWhiteSpace(request.Name) || request.Name.Length > 200 ||
-                !ListValidation.IsWellFormedText(request.Name))
-                throw Validation("A view ID and valid name are required.");
-            if (request.VisibleFields.Distinct().Count() != request.VisibleFields.Count ||
-                request.VisibleFields.Any(id => definition.Fields.All(x => x.Id != id)))
-                throw Validation("A view contains an unknown or duplicate field.");
-            await _locks.QuotaAsync(db, workspaceId, ct);
-            var count = await db.SavedViews.LongCountAsync(row => row.WorkspaceId == workspaceId &&
-                row.ListId == listId && row.ViewId != request.Id, ct);
-            var existing = await db.SavedViews.SingleOrDefaultAsync(row => row.WorkspaceId == workspaceId &&
-                row.ListId == listId && row.ViewId == request.Id, ct);
-            if (existing is null && count >= _limits.MaxViewsPerList) throw Limit("The saved view limit has been reached.");
-            var view = new SavedListView(request.Id, listId, request.Name, ListJson.NormalizeQuery(request.Query), request.VisibleFields);
-            var json = ListJson.Serialize(view);
-            long? previousBytes = existing is null ? null : await CanonicalJsonBytesAsync(db, existing.Definition, ct);
-            var row = existing ?? new SavedViewRow { WorkspaceId = workspaceId, ListId = listId, ViewId = request.Id };
-            row.Definition = json;
-            if (existing is null) db.SavedViews.Add(row);
-            await SaveRequiredAsync(db, ct);
-            await ReloadPublicationAsync(db, ct, row);
-            var persisted = ListJson.Deserialize<SavedListView>(row.Definition);
-            ValidateView(definition, persisted);
-            if (persisted.Id != request.Id || persisted.ListId != listId) throw InvalidPublication();
-            await ReserveStorageAsync(db, workspaceId,
-                await CanonicalJsonBytesAsync(db, row.Definition, ct) - (previousBytes ?? -64), ct);
-            json = row.Definition;
-            await AuditAsync(db, connection, transaction, workspaceId, actor.Subject, "view.save", listId, null, null,
-                persisted.VisibleFields, false, ct);
-            await ReloadPublicationAsync(db, ct, row);
-            if (row.Definition != json) throw InvalidPublication();
-            return persisted;
-        }, ct, mutation: true);
-    }
-
     private async Task<T> ReadAsync<T>(ListActor actor, Guid workspaceId,
         Func<ListDbContext, DbConnection, DbTransaction, Membership, OperationAuthorization?, Task<T>> operation,
         IReadOnlyList<(Guid? ListId, ListAuthorizationAction Action)> requirements, CancellationToken ct)

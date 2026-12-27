@@ -467,18 +467,18 @@ public sealed class PostgreSqlListEngineTests(ListDatabaseFixture database)
         await database.Engine.SaveViewAsync(database.AdminActor, workspace, list.Id, request);
         var afterCreate = await database.GetWorkspaceBytesAsync(workspace);
 
-        await database.Engine.SaveViewAsync(database.AdminActor, workspace, list.Id, request);
+        await database.Engine.SaveViewAsync(database.AdminActor, workspace, list.Id, request with { ExpectedVersion = 1 });
         var afterSame = await database.GetWorkspaceBytesAsync(workspace);
         var auditBytes = 96 + System.Text.Encoding.UTF8.GetByteCount(database.AdminActor.Subject) +
             System.Text.Encoding.UTF8.GetByteCount("view.save") + 16;
         Assert.Equal(auditBytes, afterSame - afterCreate);
 
-        var larger = request with { Name = new string('L', 101) };
+        var larger = request with { Name = new string('L', 101), ExpectedVersion = 2 };
         await database.Engine.SaveViewAsync(database.AdminActor, workspace, list.Id, larger);
         var afterLarger = await database.GetWorkspaceBytesAsync(workspace);
         Assert.Equal(auditBytes + 100, afterLarger - afterSame);
 
-        await database.Engine.SaveViewAsync(database.AdminActor, workspace, list.Id, request);
+        await database.Engine.SaveViewAsync(database.AdminActor, workspace, list.Id, request with { ExpectedVersion = 3 });
         var afterSmaller = await database.GetWorkspaceBytesAsync(workspace);
         Assert.Equal(auditBytes - 100, afterSmaller - afterLarger);
     }
@@ -532,13 +532,13 @@ public sealed class PostgreSqlListEngineTests(ListDatabaseFixture database)
             new SaveViewRequest(viewId, "Exponent", new ListQuery(exponentFilters), [field.Id]));
         var afterExponent = await database.GetWorkspaceBytesAsync(workspace);
         await database.Engine.SaveViewAsync(database.AdminActor, workspace, list.Id,
-            new SaveViewRequest(viewId, "Exponent", new ListQuery(expandedFilters), [field.Id]));
+            new SaveViewRequest(viewId, "Exponent", new ListQuery(expandedFilters), [field.Id], ExpectedVersion: 1));
         var afterExpanded = await database.GetWorkspaceBytesAsync(workspace);
         var auditBytes = AuditBytes(database.AdminActor.Subject, "view.save", 1);
         Assert.Equal(auditBytes, afterExpanded - afterExponent);
 
         await database.Engine.SaveViewAsync(database.AdminActor, workspace, list.Id,
-            new SaveViewRequest(viewId, "Exponent", new ListQuery(exponentFilters), [field.Id]));
+            new SaveViewRequest(viewId, "Exponent", new ListQuery(exponentFilters), [field.Id], ExpectedVersion: 2));
         var afterSecondExponent = await database.GetWorkspaceBytesAsync(workspace);
         Assert.Equal(auditBytes, afterSecondExponent - afterExpanded);
     }

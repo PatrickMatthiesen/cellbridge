@@ -3,7 +3,7 @@ using System.Text.Json.Nodes;
 
 namespace CellBridge.Lists;
 
-/// <summary>Bounded conjunctions, ordinal text comparisons, and a stable UUID tie breaker. Pages are not snapshots.</summary>
+/// <summary>Bounded filtering, ordinal text comparisons, and a stable UUID tie breaker.</summary>
 public static class ListQueryEvaluator
 {
     public static RecordPage Query(ListDefinition definition, IReadOnlyList<ListRecord> records, ListQuery query, ListLimits limits)
@@ -26,7 +26,9 @@ public static class ListQueryEvaluator
         }
         var filters = (query.Filters ?? []).Select(filter => new QueryFilter(Column(filter.FieldId),
             filter.Operator, Normalize(fields[filter.FieldId], filter.Value))).ToArray();
-        var sortColumn = query.SortFieldId is { } sort ? Column(sort) : -1;
+        var sorts = ListValidation.QuerySorts(query);
+        var sortColumns = sorts.Select(sort => Column(sort.FieldId)).ToArray();
+        var matchAll = query.FilterMode == ListFilterMode.All;
         // Reuse these slots between records. A repeated predicate or the sort field
         // reads the same normalized scalar without another JSON conversion.
         var normalized = new object?[columns.Count];
@@ -35,35 +37,39 @@ public static class ListQueryEvaluator
         foreach (var record in records)
         {
             Array.Clear(loaded);
-            var matches = true;
+            var matches = matchAll || filters.Length == 0;
             foreach (var filter in filters)
             {
-                if (!loaded[filter.Column])
+                if (Matches(ReadColumn(record, filter.Column), filter.Value, filter.Operator) != matchAll)
                 {
-                    var column = columns[filter.Column];
-                    normalized[filter.Column] = Normalize(column.Field, record.Values[column.Key]);
-                    loaded[filter.Column] = true;
-                }
-                if (!Matches(normalized[filter.Column], filter.Value, filter.Operator))
-                {
-                    matches = false;
+                    matches = !matchAll;
                     break;
                 }
             }
             if (!matches) continue;
-            object? sortValue = null;
-            if (sortColumn >= 0)
+            var firstSortValue = sortColumns.Length == 0 ? null : ReadColumn(record, sortColumns[0]);
+            object?[]? additionalSortValues = null;
+            if (sortColumns.Length > 1)
             {
-                var column = columns[sortColumn];
-                sortValue = loaded[sortColumn] ? normalized[sortColumn] : Normalize(column.Field, record.Values[column.Key]);
+                additionalSortValues = new object?[sortColumns.Length - 1];
+                for (var index = 1; index < sortColumns.Length; index++)
+                    additionalSortValues[index - 1] = ReadColumn(record, sortColumns[index]);
             }
-            candidates.Add(new QueryCandidate(record, record.Id.ToString("D"), sortValue));
+            candidates.Add(new QueryCandidate(record, firstSortValue, additionalSortValues));
         }
         candidates.Sort((left, right) =>
         {
-            var comparison = sortColumn >= 0 ? Compare(left.SortValue, right.SortValue) : 0;
-            if (comparison == 0) comparison = StringComparer.Ordinal.Compare(left.CanonicalId, right.CanonicalId);
-            return query.Descending ? -comparison : comparison;
+            if (sorts.Count > 0)
+            {
+                var comparison = Compare(left.FirstSortValue, right.FirstSortValue);
+                if (comparison != 0) return sorts[0].Descending ? -comparison : comparison;
+                for (var index = 1; index < sorts.Count; index++)
+                {
+                    comparison = Compare(left.AdditionalSortValues![index - 1], right.AdditionalSortValues![index - 1]);
+                    if (comparison != 0) return sorts[index].Descending ? -comparison : comparison;
+                }
+            }
+            return query.Descending ? right.Record.Id.CompareTo(left.Record.Id) : left.Record.Id.CompareTo(right.Record.Id);
         });
         var offset = 0;
         if (query.AfterRecordId is { } after)
@@ -77,12 +83,25 @@ public static class ListQueryEvaluator
         for (var index = 0; index < count; index++) page[index] = candidates[offset + index].Record;
         var hasMore = candidates.Count - offset > count;
         return new RecordPage(page, hasMore ? page[^1].Id : null, definition.SchemaVersion);
+
+        object? ReadColumn(ListRecord record, int index)
+        {
+            if (!loaded[index])
+            {
+                var column = columns[index];
+                normalized[index] = Normalize(column.Field, record.Values[column.Key]);
+                loaded[index] = true;
+            }
+            return normalized[index];
+        }
     }
 
     private static bool Matches(object? left, object? right, FilterOperator op)
     {
         // Missing and explicit null both compare as null in queries, unlike merge snapshots.
         if (op is not FilterOperator.Equal and not FilterOperator.NotEqual && (left is null || right is null)) return false;
+        if (op == FilterOperator.Contains) return ((string)left!).Contains((string)right!, StringComparison.Ordinal);
+        if (op == FilterOperator.StartsWith) return ((string)left!).StartsWith((string)right!, StringComparison.Ordinal);
         var comparison = Compare(left, right);
         return op switch
         {
@@ -113,5 +132,5 @@ public static class ListQueryEvaluator
 
     private readonly record struct QueryColumn(ListField Field, string Key);
     private readonly record struct QueryFilter(int Column, FilterOperator Operator, object? Value);
-    private readonly record struct QueryCandidate(ListRecord Record, string CanonicalId, object? SortValue);
+    private readonly record struct QueryCandidate(ListRecord Record, object? FirstSortValue, object?[]? AdditionalSortValues);
 }

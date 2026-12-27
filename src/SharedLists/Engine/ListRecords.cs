@@ -181,37 +181,6 @@ internal sealed partial class EfListEngine
         return ListMerge.Preview(definition, current, request, _limits);
     }, [(listId, ListAuthorizationAction.Read), (listId, ListAuthorizationAction.Write)], ct);
 
-    public async Task<ReferenceLabel> ResolveReferenceAsync(ListActor actor, Guid workspaceId, Guid listId,
-        Guid recordId, Guid fieldId, CancellationToken ct = default)
-    {
-        ValidateActor(actor);
-        var authorization = await AuthorizeForListWithReferencesAsync(actor, workspaceId, listId,
-            [ListAuthorizationAction.Read], new HashSet<Guid> { fieldId }, ct);
-        return await InTransactionAsync(workspaceId, false, authorization, async (db, connection, transaction) =>
-        {
-            await AuthorizeMemberAsync(db, workspaceId, actor.Subject, ct, authorization);
-            await RequireAccessAsync(db, workspaceId, listId, actor.Subject, ListAccess.Read, ct, authorization);
-            await _locks.ListSharedAsync(db, workspaceId, listId, ct);
-            var source = await GetDefinitionAsync(db, connection, transaction, workspaceId, listId, false, ct);
-            var field = source.Fields.SingleOrDefault(x => x.Id == fieldId && x.Type == ListFieldType.Reference)
-                ?? throw Validation("The reference field does not exist.");
-            var sourceRecord = await ReadRecordAsync(db, connection, transaction, workspaceId, listId, recordId, false, ct) ?? throw NotFound();
-            if (sourceRecord.Values[fieldId.ToString("D")] is not JsonValue referenceValue) throw NotFound();
-            var targetRecordId = Guid.Parse(referenceValue.GetValue<string>());
-            await RequireAccessAsync(db, workspaceId, field.ReferenceListId!.Value, actor.Subject, ListAccess.Read, ct, authorization);
-            await _locks.ListSharedAsync(db, workspaceId, field.ReferenceListId.Value, ct);
-            var targetDefinition = await GetDefinitionAsync(db, connection, transaction, workspaceId, field.ReferenceListId.Value, false, ct);
-            var target = await ReadRecordAsync(db, connection, transaction, workspaceId, targetDefinition.Id, targetRecordId, false, ct) ?? throw NotFound();
-            JsonNode? label = null;
-            if (field.ReferenceDisplayFieldId is { } displayId)
-            {
-                if (targetDefinition.Fields.All(x => x.Id != displayId)) throw Validation("The reference display field does not exist.");
-                target.Values.TryGetPropertyValue(displayId.ToString("D"), out label);
-            }
-            return new ReferenceLabel(targetRecordId, target.Number, label?.DeepClone());
-        }, ct);
-    }
-
     private async Task<OperationAuthorization?> AuthorizeForListWithReferencesAsync(ListActor actor,
         Guid workspaceId, Guid listId, IReadOnlyList<ListAuthorizationAction> sourceActions,
         IReadOnlySet<Guid> referenceFieldIds, CancellationToken ct)
