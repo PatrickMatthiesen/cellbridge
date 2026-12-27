@@ -1,3 +1,5 @@
+import { createVersionComparison } from './editor-version-comparison.js';
+
 const timestamp = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
 const isRevision = value => typeof value === 'string' && /^\d+$/.test(value);
 const changed = 'The current version changed. Reload history to review the latest version.';
@@ -49,7 +51,7 @@ function failure(error, restoring = false) {
         : 'Could not load version history. Try again.';
 }
 
-export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersion }) {
+export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersion, editor }) {
     const icon = window.CellBridgeIcons.create;
     const endpoint = apiUrl.replace(/\/$/, '') + '/versions';
     const options = { credentials: 'same-origin', redirect: 'error', cache: 'no-store' };
@@ -95,7 +97,10 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
     confirmation.append(explanation, cancel, confirm);
     const previewTitle = element('strong');
     preview.append(latest, previewTitle, restore, confirmation);
-    scroll.append(status, retry, preview, list, more);
+    const comparison = createVersionComparison({
+        editor, endpoint, options, getPage, invalidate, isBlocked: () => Boolean(opening || restoring), action, element
+    });
+    scroll.append(status, retry, preview, comparison.node, list, more);
     panel.append(header, scroll);
     document.body.append(panel);
 
@@ -122,11 +127,15 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
         if (reload) scroll.scrollTop = 0;
     }
 
-    function invalidate(text) {
+    function invalidate(text = changed) {
+        const restoreFocus = comparison.node.contains(document.activeElement);
         snapshot = null;
+        comparison.reset();
         confirmation.hidden = more.hidden = true;
+        list.replaceChildren();
         updateRestore();
         message(text, true);
+        if (restoreFocus) retry.focus();
     }
 
     function row(item) {
@@ -152,6 +161,15 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
         return entry;
     }
 
+    async function getPage(offset, signal) {
+        const response = await fetch(endpoint + '?offset=' + offset, { ...options, signal });
+        if (!response.ok) throw response;
+        const page = await response.json();
+        if (!isRevision(page.currentRevision) || !page.version || !Array.isArray(page.items) ||
+            !page.items.every(item => isRevision(item?.revision))) throw new Error();
+        return page;
+    }
+
     async function load(offset) {
         if (reading || opening || restoring) return;
         const controller = reading = new AbortController();
@@ -160,6 +178,7 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
         if (offset) more.textContent = 'Loading older versions…';
         if (!offset) {
             snapshot = null;
+            comparison.reset();
             more.hidden = true;
             list.replaceChildren();
             scroll.scrollTop = 0;
@@ -167,12 +186,8 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
         updateRestore();
         message(offset ? '' : 'Loading version history…');
         try {
-            const response = await fetch(endpoint + '?offset=' + offset, { ...options, signal: controller.signal });
-            if (!response.ok) throw response;
-            const page = await response.json();
+            const page = await getPage(offset, controller.signal);
             if (controller.signal.aborted) return;
-            if (!isRevision(page.currentRevision) || !page.version || !Array.isArray(page.items) ||
-                !page.items.every(item => isRevision(item.revision))) throw new Error();
             // Offset pagination is only valid while the head of the history stays the same.
             if (offset && (snapshot.currentRevision !== page.currentRevision || snapshot.version !== page.version)) {
                 invalidate(changed);
@@ -182,6 +197,7 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
             else if (!page.canRestore) snapshot.canRestore = false;
             const entries = page.items.map(row);
             list.append(...entries);
+            comparison.addPage(page, revision);
             if (offset && document.activeElement === more) {
                 entries.map(entry => entry.querySelector('button')).find(Boolean)?.focus();
             }
@@ -203,6 +219,7 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
     async function openVersion(target) {
         if (opening || restoring) return;
         const controller = opening = new AbortController();
+        comparison.clear();
         confirmation.hidden = true;
         updateRestore();
         let ready;
@@ -217,6 +234,7 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
             return;
         }
         opening = null;
+        comparison.sync();
         updateRestore();
         message(revision !== null && !loadedVersion()
             ? 'The preview is not ready. Use Back to current to return to the latest version.'
@@ -227,6 +245,7 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
     async function restoreVersion() {
         if (panel.hidden || confirmation.hidden || restoring || opening || reading || !canRestore()) return;
         restoring = true;
+        comparison.clear();
         const { version, currentRevision, csrfToken } = snapshot;
         confirmation.hidden = more.hidden = true;
         restore.hidden = true;
@@ -270,6 +289,7 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
         reading?.abort();
         opening?.abort();
         reading = opening = null;
+        comparison.reset();
         panel.hidden = true;
         button.setAttribute('aria-expanded', 'false');
         // The File menu closes before the pane opens. Focus its visible trigger
@@ -318,5 +338,6 @@ export function bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersi
         opening = null;
         if (!panel.hidden) load(0);
     });
+    window.addEventListener('pagehide', () => comparison.reset());
     if (revision !== null) show();
 }

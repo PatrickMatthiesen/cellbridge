@@ -2,14 +2,16 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { transform } from 'esbuild';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
 import { assertNoNode, assertSameNode, closeAfterTest } from './test-assets.mjs';
 
 const source = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/editor-versions.js', import.meta.url);
 const icons = await readFile(new URL('editor-icons.js', source), 'utf8');
-const { code } = await transform(await readFile(source, 'utf8'), {
-    format: 'iife', globalName: 'versions', define: { 'window.location.assign': 'recordNavigation' }
+const { outputFiles: [{ text: code }] } = await build({
+    entryPoints: [fileURLToPath(source)], bundle: true, write: false, format: 'iife',
+    globalName: 'versions', define: { 'window.location.assign': 'recordNavigation' }
 });
 const apiUrl = 'https://host.test/base/api/file';
 const currentRevision = '18446744073709551614';
@@ -20,28 +22,29 @@ const page = {
     items: [item(currentRevision), item(older)], nextOffset: null
 };
 
-function setup(t, replies, { revision = null, beforeOpen = async () => true, loadedVersion = () => 'loaded' } = {}) {
+function setup(t, replies, { revision = null, beforeOpen = async () => true, loadedVersion = () => 'loaded', editor = 'word' } = {}) {
     const url = new URL('https://host.test/base/edit/file?returnUrl=%2Fbase%2Fhome#stale');
     if (revision) url.searchParams.set('revision', revision);
-    const { window } = new JSDOM('<header class="masthead"><button id="version-history"></button></header>', {
+    const { window } = new JSDOM('<header class="masthead"><button id="version-history"></button></header><main><textarea></textarea></main>', {
         url: url.href, runScripts: 'outside-only'
     });
     closeAfterTest(t, window);
     const { document } = window;
     const calls = [];
     const destinations = [];
+    window.TextDecoder = TextDecoder;
     window.recordNavigation = href => destinations.push(href);
     window.fetch = async (target, options) => {
         calls.push({ target, ...options });
         const reply = await replies.shift();
         if (typeof reply === 'number') return { ok: false, status: reply };
         if (reply === 'offline') throw new window.TypeError();
-        return { ok: true, json: async () => reply };
+        return reply instanceof Response ? reply : Response.json(reply);
     };
     const button = document.querySelector('button');
     window.eval(icons);
     window.eval(code + '\nwindow.bindVersions = versions.bindVersions;');
-    window.bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersion });
+    window.bindVersions({ button, apiUrl, revision, beforeOpen, loadedVersion, editor });
     const panel = document.getElementById(button.getAttribute('aria-controls'));
     const control = label => [...panel.querySelectorAll('button')].find(node =>
         !node.closest('[hidden]') && (node.textContent === label || node.getAttribute('aria-label') === label));
@@ -190,4 +193,176 @@ test('retry distinguishes unsupported history, denied access and a network outag
     }
     await setImmediate();
     assert.equal(status(), '');
+});
+
+const word = (version, ...paragraphs) => ({
+    version,
+    paragraphs: paragraphs.map(text => ({ runs: [{ text }] }))
+});
+
+test('comparison pins the saved revisions, shows text safely and keeps an editor draft intact', async t => {
+    let beforeOpenCalls = 0;
+    const { button, calls, control, document, destinations, panel } = setup(t, [
+        page, word('old', 'Hello', 'Old <img src=x>'), word(page.version, 'Hello', 'New <script>value</script>'), page
+    ], { beforeOpen: async () => ++beforeOpenCalls });
+    const draft = document.querySelector('textarea');
+    draft.value = 'local draft';
+    button.click();
+    await setImmediate();
+    control('Compare versions').click();
+    const [before, after] = panel.querySelectorAll('select');
+    assertSameNode(document.activeElement, before);
+    assert.equal(before.labels[0].textContent.startsWith('Before'), true);
+    assert.equal(before.value, older);
+    assert.equal(after.value, currentRevision);
+    control('Compare saved versions').click();
+    await setImmediate();
+    const results = panel.querySelector('.editor-versions-compare-results');
+    assert.match(results.textContent, /Paragraph 2/);
+    assert.match(results.querySelector('del').textContent, /Old <img/);
+    assert.match(results.querySelector('ins').textContent, /New <script>/);
+    assertNoNode(results.querySelector('img, script'));
+    assert.equal(panel.querySelector('.editor-versions-compare-status').textContent, '1 difference.');
+    assert.deepEqual(calls.map(call => call.target), [
+        apiUrl + '/versions?offset=0', apiUrl + '/versions/' + older,
+        apiUrl + '/versions/' + currentRevision, apiUrl + '/versions?offset=0'
+    ]);
+    assert.ok(calls.every(call => !call.method && call.cache === 'no-store' &&
+        call.credentials === 'same-origin' && call.redirect === 'error'));
+    assert.equal(draft.value, 'local draft');
+    assert.equal(beforeOpenCalls, 0);
+    assert.deepEqual(destinations, []);
+});
+
+test('pagination adds historical targets and changing a selection clears the previous result', async t => {
+    const { button, calls, control, panel, window } = setup(t, [
+        { ...page, nextOffset: 2 }, { ...page, items: [item('2')] },
+        word('old', 'same text'), word('even older', 'same text'), { ...page, currentRevision: '999', version: 'new-head' }
+    ]);
+    button.click();
+    await setImmediate();
+    control('Compare versions').click();
+    control('Show older versions').click();
+    await setImmediate();
+    const [before, after] = panel.querySelectorAll('select');
+    assert.equal(before.value, older);
+    after.value = '2';
+    after.dispatchEvent(new window.Event('change'));
+    control('Compare saved versions').click();
+    await setImmediate();
+    assert.equal(calls[3].target, apiUrl + '/versions/2');
+    const result = panel.querySelector('.editor-versions-compare-status');
+    assert.match(result.textContent, /No differences found in the content available/);
+    assert.match(panel.querySelector('.editor-versions-compare-help:not([hidden])').textContent, /Formatting/);
+    after.value = before.value;
+    after.dispatchEvent(new window.Event('change'));
+    assert.match(result.textContent, /Choose two different saved versions/);
+    assert.equal(control('Compare saved versions').getAttribute('aria-disabled'), 'true');
+    control('Compare saved versions').click();
+    assert.equal(calls.length, 5);
+});
+
+test('cancel and close abort both reads and ignore completed replies from a superseded request', async t => {
+    const first = [Promise.withResolvers(), Promise.withResolvers()];
+    const second = [Promise.withResolvers(), Promise.withResolvers()];
+    const { button, calls, control, document, panel } = setup(t, [
+        page, ...first.map(item => item.promise), ...second.map(item => item.promise), page
+    ]);
+    button.click();
+    await setImmediate();
+    control('Compare versions').click();
+    control('Compare saved versions').click();
+    control('Cancel comparison').click();
+    assertSameNode(document.activeElement, control('Compare saved versions'));
+    assert.ok(calls.slice(1).every(call => call.signal.aborted));
+    control('Compare saved versions').click();
+    first.forEach(item => item.resolve(word('late', 'Never render')));
+    await setImmediate();
+    assert.match(panel.querySelector('.editor-versions-compare-status').textContent, /Loading/);
+    button.click();
+    assert.ok(calls.slice(3).every(call => call.signal.aborted));
+    button.click();
+    second.forEach(item => item.resolve(word('late', 'Never render')));
+    await setImmediate();
+    assert.equal(calls.length, 6);
+    assert.ok(!control('Cancel comparison'));
+    assert.equal(panel.querySelector('.editor-versions-compare-results').textContent, '');
+});
+
+test('a partial read clears comparison output and a late permission check revokes the pane contents', async t => {
+    const { button, calls, control, panel, status } = setup(t, [
+        page, word('old', 'private old text'), 410,
+        word('old', 'private old text'), word(page.version, 'private current text'), 403
+    ]);
+    button.click();
+    await setImmediate();
+    control('Compare versions').click();
+    control('Compare saved versions').click();
+    await setImmediate();
+    assert.match(panel.querySelector('.editor-versions-compare-status').textContent, /no longer available/);
+    assert.doesNotMatch(panel.textContent, /private old text/);
+    assert.ok(calls[1].signal.aborted);
+    control('Compare saved versions').click();
+    await setImmediate();
+    assert.match(status(), /permission/);
+    assert.ok(control('Reload history'));
+    assertNoNode(panel.querySelector('.editor-versions-list li'));
+    assert.doesNotMatch(panel.textContent, /private (old|current) text/);
+});
+
+test('a changed head, including a new revision with the same version token, requires a history reload', async t => {
+    const { button, control, panel, status } = setup(t, [
+        page, word('old', 'Before'), word(page.version, 'After'), { ...page, currentRevision: '999' }
+    ]);
+    button.click();
+    await setImmediate();
+    control('Compare versions').click();
+    control('Compare saved versions').click();
+    await setImmediate();
+    assert.match(status(), /current version changed/i);
+    assert.ok(control('Reload history'));
+    assert.equal(panel.querySelector('.editor-versions-compare-results').textContent, '');
+});
+
+test('a large streamed projection cancels without parsing or displaying the partial side', async t => {
+    let canceled = false;
+    const chunk = new Uint8Array(1024 * 1024);
+    const stream = new ReadableStream({
+        pull(controller) { controller.enqueue(chunk); },
+        cancel() { canceled = true; }
+    });
+    const { button, control, panel } = setup(t, [
+        page, new Response(stream), word(page.version, 'Never render')
+    ]);
+    button.click();
+    await setImmediate();
+    control('Compare versions').click();
+    control('Compare saved versions').click();
+    await setImmediate();
+    assert.ok(canceled);
+    assert.match(panel.querySelector('.editor-versions-compare-status').textContent, /exceeds the comparison size limit/);
+    assert.equal(panel.querySelector('.editor-versions-compare-results').textContent, '');
+});
+
+test('workbook and presentation comparisons show labeled version values', async t => {
+    const workbook = (version, formula) => ({
+        version,
+        sheets: [{ name: 'Budget', cells: [{ address: 'A3', value: '10', formula, rawType: 'formula', resultType: 'number' }] }]
+    });
+    const slides = (version, text) => ({
+        version,
+        deck: { slides: [{ slideId: 256, shapes: [{ id: 2, paragraphs: [{ text }] }] }] }
+    });
+    for (const [editor, old, current, expected] of [
+        ['workbook', workbook('old', '=A1'), workbook(page.version, '=SUM(A1:A2)'), /Budget · A3.*Before.*Formula=A1.*After.*Formula=SUM\(A1:A2\)/],
+        ['slides', slides('old', 'Old title'), slides(page.version, 'New title'), /Slide 1 · Shape 1 · Paragraph 1.*BeforeOld titleAfterNew title/]
+    ]) {
+        const { button, control, panel } = setup(t, [page, old, current, page], { editor });
+        button.click();
+        await setImmediate();
+        control('Compare versions').click();
+        control('Compare saved versions').click();
+        await setImmediate();
+        assert.match(panel.querySelector('.editor-versions-compare-results').textContent, expected);
+    }
 });
