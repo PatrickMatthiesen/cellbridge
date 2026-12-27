@@ -193,6 +193,60 @@ public sealed class McpSelectivePackageTests(ITestOutputHelper output)
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReplaysAnExcelSheetAdditionWithOnlyTwoRevisionsInBudget(bool syncBetweenAdds)
+    {
+        CountingContent? content = null;
+        PaddedPackageRepository? repository = null;
+        await using var host = await McpTestHost.StartAsync(
+            configure: options => options.MaxWorkbookBytes = 896 * 1024,
+            wrapContent: inner => content = new(inner),
+            wrapRepository: inner => repository = new(inner, content!));
+        var workbook = ReplacePart(OfficeDocumentTemplates.CreateExcelWorkbook(), "xl/worksheets/sheet1.xml",
+            $"""
+            <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <sheetData/><!--{new string('x', 80 * 1024)}-->
+            </worksheet>
+            """);
+        var document = await host.CreateOfficeDocumentAsync(McpTestHost.WorkbookPath, workbook);
+        var map = await repository!.ReadMapAsync(document.Package);
+        var worksheet = Assert.Single(map.Slices, slice => slice.Length >= 80 * 1024);
+        // Each revision retains the untouched worksheet group. The 7 MiB allowance fits two copies.
+        await repository.PadAsync(worksheet, 3 * MiB);
+
+        using var http = host.CreateHttp("owner");
+        var mcp = new McpHttpSession(http);
+        await mcp.InitializeAsync();
+        var workbookHandle = Handle(await OpenAsync(mcp, new { resourceId = document.ResourceId }));
+        var first = await SuccessAsync(mcp, "add_sheet",
+            new { workbookHandle, sheetName = "Second", operationId = "second" });
+        AssertWriteStatus(first, "Success");
+        var firstHead = (await host.ReadControlAsync(document.ResourceId)).Head.Package;
+
+        if (syncBetweenAdds)
+        {
+            var synced = await SuccessAsync(mcp, "sync_workbook", new { workbookHandle });
+            Assert.Equal(Revision(first), Revision(synced));
+        }
+
+        var arguments = new { workbookHandle, sheetName = "Third", operationId = "third" };
+        var response = await mcp.CallAsync("add_sheet", arguments);
+        var secondHead = (await host.ReadControlAsync(document.ResourceId)).Head.Package;
+        Assert.Equal(firstHead.RevisionNumber + 1, secondHead.RevisionNumber);
+        Assert.False(response.TryGetProperty("isError", out var isError) && isError.GetBoolean(), response.ToString());
+        var second = response.GetProperty("structuredContent");
+        AssertWriteStatus(second, "Success");
+        Assert.True(JsonElement.DeepEquals(second, await SuccessAsync(mcp, "add_sheet", arguments)));
+        Assert.Equal(secondHead, (await host.ReadControlAsync(document.ResourceId)).Head.Package);
+
+        var listed = await SuccessAsync(mcp, "list_sheets", new { workbookHandle });
+        Assert.Equal(Revision(second), Revision(listed));
+        Assert.Equal(new[] { "Sheet1", "Second", "Third" },
+            listed.GetProperty("sheets").EnumerateArray().Select(sheet => sheet.GetProperty("name").GetString()));
+    }
+
     [Fact]
     public async Task DropsTheIncomingCacheWhenExcelCannotRetainAllProtectedRevisions()
     {

@@ -164,7 +164,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
                     return new ExcelWriteResult(edit.Status, current.Revision, edit.Conflicts, edit.Detail);
 
                 var proposal = new Proposal(current.Revision, edit.Package, edit.AddedSheetId);
-                var result = await SendProposalAsync(proposal, cancellationToken, original.Revision);
+                var result = await SendProposalAsync(proposal, cancellationToken);
                 if (result.Succeeded)
                     return new ExcelWriteResult(ExcelWriteStatus.Success, result.Revision, []) { AddedSheetId = proposal.AddedSheetId };
                 if (result.Status == CellBridgeCommitStatus.OutcomeUnknown)
@@ -186,8 +186,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
         }
     }
 
-    private async Task<CellBridgeCommitResult> SendProposalAsync(Proposal proposal, CancellationToken cancellationToken,
-        string? keep = null)
+    private async Task<CellBridgeCommitResult> SendProposalAsync(Proposal proposal, CancellationToken cancellationToken)
     {
         if (_unresolved is null)
             Budget().Charge(proposal.Package.Length);
@@ -205,7 +204,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
 
         _unresolved = null;
         if (result.Succeeded)
-            Remember(_document.CommittedOfficeRevision(result.Revision, proposal.Package), keep);
+            Remember(_document.CommittedOfficeRevision(result.Revision, proposal.Package));
         return result;
     }
 
