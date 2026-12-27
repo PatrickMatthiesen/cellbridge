@@ -65,6 +65,7 @@ public static class AuthorizedDocumentCatalog
         new(state.ResourceId, state.Path, state.Package.Length, state.ContentVersion, state.ModifiedUtc, state.ActiveEditors)
         {
             Security = state.Security,
+            IsOneNoteOnline = state.Package.IsOneNoteOnline,
             PendingDeliveryCount = state.Counters.PendingDeliveries,
             DeliveryBlock = state.Delivery?.BlockedReason,
         };

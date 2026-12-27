@@ -119,7 +119,9 @@
                     _ => null,
                 };
                 var name = document.NotebookName ?? document.Name;
-                var fileType = document.NotebookName is not null ? "OneNote notebook" : string.IsNullOrEmpty(extension) ? "FILE" : extension;
+                var fileType = document.NotebookName is not null ? "OneNote notebook"
+                    : document.IsOnlineSection ? "OneNote section"
+                    : string.IsNullOrEmpty(extension) ? "FILE" : extension;
                 <article class="file-card">
                     <div class="file-card-top"><span class="file-type type-@extension.ToLowerInvariant()">@fileType</span><span class="version">v@(document.Version)</span></div>
                     <div class="file-card-body">
@@ -129,6 +131,10 @@
                         @if (document.ActiveEditors > 0)
                         {
                             <div class="presence"><span class="presence-dot"></span>@document.ActiveEditors active session@(document.ActiveEditors == 1 ? "" : "s")</div>
+                        }
+                        else if (document.IsOnlineSection)
+                        {
+                            <div class="presence quiet">Check Saved history for downloads</div>
                         }
                         else if (document.NotebookName is null || document.OfficeLaunchUrl is not null)
                         {
@@ -140,7 +146,7 @@
                         {
                             <a class="button button-primary" href="@document.OfficeLaunchUrl" title="Open @name in @document.ApplicationLabel">Open in @document.ApplicationLabel <span>↗</span></a>
                         }
-                        else if (editor is null)
+                        else if (editor is null && !document.IsOnlineSection)
                         {
                             <span class="unsupported">@(document.NotebookName is not null ? "OneNote launch unavailable" : "Office launch unavailable")</span>
                         }

@@ -177,7 +177,9 @@ public sealed class IndexModel(
         var hasSafeUri = DocumentLinks.TryBuildDocumentUri(publicBaseUri, document.Path, out var documentUri);
         var application = DocumentLinks.GetApplication(document.Name, document.Path);
         var officeLaunchUrl = hasSafeUri ? DocumentLinks.BuildOfficeLaunchUrl(application, documentUri) : null;
-        var folder = notebooks.Enabled ? OneNoteNotebookLibrary.NotebookFolder(document.Path) : null;
+        var folder = notebooks.Enabled && document.IsOneNoteOnline
+            ? OneNoteNotebookLibrary.NotebookFolder(document.Path) : null;
+        bool onlineSection = document.IsOneNoteOnline && document.Name.EndsWith(".one", StringComparison.OrdinalIgnoreCase);
         if (folder is not null && DocumentLinks.TryBuildDocumentUri(publicBaseUri, folder, out var notebookUri) &&
             await notebooks.CanOpenAsync(document, folder, actor, cancellationToken))
             officeLaunchUrl = DocumentLinks.BuildOneNoteLaunchUrl(notebookUri);
@@ -186,16 +188,17 @@ public sealed class IndexModel(
             string.IsNullOrWhiteSpace(document.Name) ? document.Path : document.Name,
             document.Path,
             document.ContentType,
-            FormatSize(document.Size),
+            document.IsOneNoteOnline ? $"Stored {FormatSize(document.Size)}" : FormatSize(document.Size),
             FormatModified(document.LastModifiedUtc),
             document.Version,
             Math.Max(0, document.ActiveEditors),
             application,
-            hasSafeUri && folder is null ? DocumentLinks.BuildDownloadUri(documentUri) : null,
+            hasSafeUri && folder is null && !onlineSection ? DocumentLinks.BuildDownloadUri(documentUri) : null,
             officeLaunchUrl)
         {
             ResourceId = document.ResourceId,
             CanDelete = document.CanDelete,
+            IsOnlineSection = onlineSection,
             NotebookName = folder is null ? null : Path.GetFileName(folder.TrimEnd('/')),
         };
     }

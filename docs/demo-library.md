@@ -128,8 +128,11 @@ The demo creates `Open Notebook.onetoc2` and the named `.one` section under
 separate access permissions. Grant access to both files to share the notebook.
 A notebook folder name already in use is rejected. If creation stops after the
 index is committed, refresh the library to see what was stored. An index with
-no readable section has no launch button. The owner can remove an incomplete
-index using the file's **Delete** action.
+no readable synchronized section has no launch button. The owner can remove
+an incomplete index using the file's **Delete** action. Standalone uploads
+keep their ordinary download links. For a synchronized section, the file
+card shows the stored size and links to **Saved history** to check available
+downloads.
 
 The index owner can add more sections in desktop OneNote when the host uses
 stored grants and the account can create documents. Grant access to each new

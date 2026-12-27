@@ -85,6 +85,8 @@ public sealed record DocumentSummary(Guid ResourceId, string Path, long Length,
     uint ContentVersion, DateTime ModifiedUtc, int ActiveEditors)
 {
     public DocumentSecurity Security { get; init; } = DocumentSecurity.Empty;
+    /// <summary>The stored length describes an online OneNote graph. A standalone export can differ in size or be unavailable.</summary>
+    public bool IsOneNoteOnline { get; init; }
     public int PendingDeliveryCount { get; init; }
     public string? DeliveryBlock { get; init; }
 }

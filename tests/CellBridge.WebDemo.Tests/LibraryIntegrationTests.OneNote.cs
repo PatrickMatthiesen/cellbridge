@@ -5,6 +5,7 @@ using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.Tests;
+using CellBridge.TestFixtures;
 
 namespace CellBridge.WebDemo.Tests;
 
@@ -45,6 +46,41 @@ public sealed partial class LibraryIntegrationTests
         Assert.Contains("Note created.", html);
         Assert.Contains($"/notes/{stored.ResourceId}", html);
         Assert.DoesNotContain("onenote:", html);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task LibraryOffersNotebookLaunchOnlyForSynchronizedFiles(bool onlineIndex, bool onlineSection)
+    {
+        await using var fixture = await Fixture.Start(notebooks: true);
+        const string prefix = "/shared/Files/";
+        const string indexFile = "Open Notebook.onetoc2";
+        const string sectionFile = "Meeting.one";
+        var id = Guid.NewGuid();
+        var sectionId = Guid.NewGuid();
+        var index = onlineIndex
+            ? await fixture.Service.CreateOneNoteFileAsync(prefix + Uri.EscapeDataString(indexFile),
+                OneNoteOnlineFactory.CreateTableOfContents(indexFile, [new(sectionFile, sectionId)], id), NotebookOwner)
+            : await fixture.Service.CreateAsync(prefix + Uri.EscapeDataString(indexFile),
+                OneNoteFixture.Create(".onetoc2"), NotebookOwner);
+        var section = onlineSection
+            ? await fixture.Service.CreateOneNoteFileAsync(prefix + sectionFile,
+                OneNoteOnlineFactory.CreateSection(sectionFile, sectionId, id), NotebookOwner)
+            : await fixture.Service.CreateAsync(prefix + sectionFile, OneNoteFixture.Create(".one"), NotebookOwner);
+        Assert.NotNull(index);
+        Assert.NotNull(section);
+        using var owner = fixture.Client();
+        await fixture.SignIn(owner, "writer");
+        var html = await owner.GetStringAsync("/library");
+        Assert.Equal(onlineIndex && onlineSection, html.Contains("Open in OneNote", StringComparison.Ordinal));
+        Assert.Equal(!onlineIndex, html.Contains($"download=\"{indexFile}\"", StringComparison.Ordinal));
+        Assert.Equal(!onlineSection, html.Contains($"download=\"{sectionFile}\"", StringComparison.Ordinal));
+        Assert.Equal(onlineSection, html.Contains("OneNote section", StringComparison.Ordinal));
+        Assert.Equal(onlineSection, html.Contains("Check Saved history for downloads", StringComparison.Ordinal));
+        Assert.Contains($"/library/history/{section.ResourceId:D}", html);
     }
 
     [Fact]

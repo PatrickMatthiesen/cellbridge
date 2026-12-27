@@ -95,15 +95,18 @@ public sealed class OneNoteNotebookLibrary(CellBridgeDocumentService service, Ce
         foreach (var candidate in candidates)
         {
             if (!candidate.PathKey.StartsWith(prefix, StringComparison.Ordinal)) break;
-            if (candidate.Package.HostFileExtension != ".one" || candidate.PathKey.AsSpan(prefix.Length).Contains('/'))
+            if (!candidate.Package.IsOneNoteOnline || candidate.Package.HostFileExtension != ".one" ||
+                candidate.PathKey.AsSpan(prefix.Length).Contains('/'))
                 continue;
 
             try
             {
                 var section = await service.GetDocumentMetadataAsync(candidate.ResourceId, actor, cancellationToken);
-                if (section.PathKey != candidate.PathKey || section.Package.HostFileExtension != ".one") continue;
+                if (section.PathKey != candidate.PathKey || !section.Package.IsOneNoteOnline ||
+                    section.Package.HostFileExtension != ".one") continue;
                 var current = await service.GetDocumentMetadataAsync(index.ResourceId, actor, cancellationToken);
-                return current.Path == index.Path && current.Package.HostFileExtension == ".onetoc2";
+                return current.Path == index.Path && current.Package.IsOneNoteOnline &&
+                    current.Package.HostFileExtension == ".onetoc2";
             }
             catch (UnauthorizedAccessException) { }
             catch (KeyNotFoundException) { }

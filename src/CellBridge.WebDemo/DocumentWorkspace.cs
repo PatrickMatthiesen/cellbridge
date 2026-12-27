@@ -35,6 +35,7 @@ public sealed class DocumentWorkspace(CellBridgeDocumentService service)
             document.Length, document.ContentVersion, document.ModifiedUtc, document.ActiveEditors)
         {
             ResourceId = document.ResourceId,
+            IsOneNoteOnline = document.IsOneNoteOnline,
             CanDelete = document.Security.Owner == actor.Identity.Subject &&
                 document.Security.AccessFor(actor.Identity.Subject).HasFlag(DocumentAccess.Write),
         };

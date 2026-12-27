@@ -101,6 +101,7 @@ public sealed record DocumentCard(
     public Guid ResourceId { get; init; }
     public bool CanDelete { get; init; }
     public string? NotebookName { get; init; }
+    public bool IsOnlineSection { get; init; }
     public string ApplicationLabel => NotebookName is not null ? "OneNote" : Application switch
     {
         OfficeApplication.Word => "Word",
