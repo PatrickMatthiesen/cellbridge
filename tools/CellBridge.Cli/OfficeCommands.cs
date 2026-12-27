@@ -1,12 +1,17 @@
 using System.Globalization;
 using System.Text.Json;
-using System.Xml;
 using CellBridge.Client;
 using CellBridge.Client.PowerPoint;
 using CellBridge.Client.Word;
 
 static class OfficeCommands
 {
+    internal static void PrintHelp(string application)
+    {
+        Console.WriteLine(SharedHelp);
+        Console.WriteLine(application == "word" ? WordHelp : PowerPointHelp);
+    }
+
     internal static async Task<int> RunAsync(Uri origin, string mount, Uri document, string application,
         string[] options, CancellationToken ct)
     {
@@ -24,14 +29,20 @@ static class OfficeCommands
                 case "--wam" when !wam:
                     wam = true;
                     break;
-                case "--account" when account is null && index + 1 < options.Length:
-                    account = ParseInt(options[++index], "account number", 1);
+                case "--account" when account is null:
+                    if (++index >= options.Length || !int.TryParse(options[index], NumberStyles.None,
+                        CultureInfo.InvariantCulture, out int number) || number < 1)
+                        throw new CliUsageException("Supply a positive account number after --account.");
+                    account = number;
                     break;
-                case "--script" when script is null && index + 1 < options.Length:
-                    script = options[++index];
+                case "--script" when script is null:
+                    if (++index >= options.Length || string.IsNullOrWhiteSpace(options[index]) ||
+                        options[index].StartsWith("--", StringComparison.Ordinal) || options[index] == "-h")
+                        throw new CliUsageException("Supply a path or - after --script.");
+                    script = options[index];
                     break;
                 default:
-                    throw new ArgumentException($"Invalid {application} option '{options[index]}'. See --help.");
+                    throw new CliUsageException($"Invalid or repeated {application} option. See cellbridge {application} --help.");
             }
         }
 
@@ -142,7 +153,7 @@ static class OfficeCommands
                         break;
                     case "editors":
                         RequireNoArguments(command, arguments);
-                        EmulatorCommands.PrintEditors(document);
+                        await EmulatorCommands.RefreshEditorsAsync(document, ct);
                         break;
                     case "revision":
                         RequireNoArguments(command, arguments);
@@ -190,16 +201,14 @@ static class OfficeCommands
                         break;
                 }
             }
-            catch (Exception error) when (error is ArgumentException or FormatException or JsonException or XmlException or
-                InvalidOperationException or KeyNotFoundException or UnauthorizedAccessException or InvalidDataException or
-                IOException or HttpRequestException)
+            catch (Exception error) when (!ct.IsCancellationRequested && CliErrors.IsExpected(error))
             {
                 if (script is not null)
                 {
-                    Console.Error.WriteLine($"{(script == "-" ? "stdin" : script)}:{lineNumber}: {error.Message}");
+                    Console.Error.WriteLine($"{(script == "-" ? "stdin" : script)}:{lineNumber}: {CliErrors.Describe(error)}");
                     return 1;
                 }
-                Console.Error.WriteLine(error.Message);
+                Console.Error.WriteLine(CliErrors.Describe(error));
             }
         }
     }

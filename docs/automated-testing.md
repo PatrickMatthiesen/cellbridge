@@ -198,6 +198,18 @@ storage and recovery, and Lists authorization and operations. It does not test
 live Office editing or establish SQL Server performance or full provider parity.
 Fixture startup and health failures are setup failures, not test results.
 
+## CLI and operator commands
+
+The Linux CLI job checks help, argument errors, exit codes, sign-in redirects
+and repeated editor queries. It uses temporary files and a local HTTP server
+with in-memory documents. To run the same checks after a Debug solution build,
+build the test host and run the command tests.
+
+```sh
+dotnet build tests/CellBridge.Cli.Tests/OfficeReviewHost
+python3 tests/CellBridge.Cli.Tests/tool_commands.py
+```
+
 ## Package checks
 
 ```sh

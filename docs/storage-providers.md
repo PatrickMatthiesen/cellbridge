@@ -29,6 +29,15 @@ Use a separate instance with restricted runtime credentials in the host.
 The setup tool accepts `PostgreSql` and `SqlServer` for `Storage:Provider` or
 `Lists:Provider`. It defaults to PostgreSQL when the relevant setting is absent.
 It rejects empty or unknown values before selecting a database.
+Use `CellBridge.Storage.Setup --help` or `CellBridge.Lists.Setup --help`
+to check the accepted options without connecting to a database.
+
+`CellBridge.Lists.Setup` and `CellBridge.Storage.Setup --initialize-lists`
+use `Lists:Provider` and prefer `ConnectionStrings:lists-admin` over
+`ConnectionStrings:lists`. Supply setup credentials and a separate
+`Lists:RuntimeRole`. Set `Lists:RuntimePassword` for provisioning and
+the runtime health check. For a PostgreSQL role already provisioned by
+an operator, the standalone Lists tool also accepts just the role name.
 
 For PostgreSQL:
 

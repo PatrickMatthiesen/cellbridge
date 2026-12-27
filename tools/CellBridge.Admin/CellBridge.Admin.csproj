@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><IsPackable>false</IsPackable></PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="CellBridge.FssHttp.Tests" />
+    <Compile Include="../OperatorCommand.cs" Link="OperatorCommand.cs" />
     <ProjectReference Include="../../src/CellBridge.Authentication/CellBridge.Authentication.csproj" />
     <ProjectReference Include="../../src/CellBridge.AspNetCore/CellBridge.AspNetCore.csproj" />
     <ProjectReference Include="../../src/CellBridge.Storage.FileSystem/CellBridge.Storage.FileSystem.csproj" />

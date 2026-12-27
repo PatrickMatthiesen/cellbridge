@@ -7,15 +7,15 @@ using CellBridge.Client.Word;
 
 static class ReviewCommands
 {
-    private const string Usage = """
+    internal const string Usage = """
         cellbridge --backend native word revisions list|accept|reject <document-guid-or-editor-url> --server <https-origin> [--prefix <path>] [--json]
         cellbridge --backend office word revisions list|accept|reject <document-url> [--server <origin>] [--wam] [--json]
         Accept and reject require --version <version> --source <number> --id <id>.
         """;
 
-    internal static async Task<int> RunAsync(string backend, string[] args, CancellationToken ct)
+    internal static async Task<int> RunAsync(string? backend, string[] args, CancellationToken ct)
     {
-        if (args is ["--help" or "-h"])
+        if (args is ["--help" or "-h"] or ["list" or "accept" or "reject", "--help" or "-h"])
         {
             Console.WriteLine(Usage);
             return 0;
@@ -26,6 +26,8 @@ static class ReviewCommands
         try
         {
             ct.ThrowIfCancellationRequested();
+            if (backend is null)
+                throw new ArgumentException("Word revisions requires --backend office or --backend native. See word revisions --help.");
             var command = Parse(backend, args);
             var mount = Environment.GetEnvironmentVariable("CELLBRIDGE_PATH_BASE") ?? "";
             result = backend == "native" ? await RunNativeAsync(command, mount, ct) : await RunOfficeAsync(command, mount, ct);
@@ -50,10 +52,10 @@ static class ReviewCommands
         {
             result = new(1, "accessDenied", "The server denied access to the Word document.");
         }
-        catch (Exception error) when (error is HttpRequestException or JsonException or IOException or InvalidOperationException or
-            InvalidDataException or FormatException or OperationCanceledException)
+        catch (Exception error) when (CliErrors.IsExpected(error))
         {
-            result = new(1, "requestFailed", "Could not complete the Word revision command.");
+            result = new(1, "requestFailed", error is JsonException
+                ? "The server returned invalid JSON for Word revisions." : CliErrors.Describe(error));
         }
 
         if (result.Message is not null)

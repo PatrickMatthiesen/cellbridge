@@ -14,13 +14,13 @@ static class EmulatorCommands
         var notifications = PrintNotificationsAsync(session, listening.Token);
         try
         {
-            var previous = session.GetSnapshot().Revision;
+            var previous = session.Revision;
             Console.WriteLine($"QueryChanges revision {previous}");
             PrintEditors(session);
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
             while (await timer.WaitForNextTickAsync(ct))
             {
-                var revision = (await session.SyncAsync(ct)).Revision;
+                var revision = await session.SyncRevisionAsync(ct);
                 Console.WriteLine($"QueryChanges revision {revision} ({(previous == revision ? "unchanged" : "changed")})");
                 previous = revision;
                 PrintEditors(session);
@@ -39,7 +39,7 @@ static class EmulatorCommands
         await using var session = await CellBridgeDocumentSession.OpenAsync(transport, document,
             new() { Mode = CellBridgeDocumentSessionMode.EagerWriter }, ct);
         var workbook = new ExcelWorkbookSession(session);
-        var result = await workbook.SetCellsAsync(sheet, [new(address, value)], session.GetSnapshot().Revision,
+        var result = await workbook.SetCellsAsync(sheet, [new(address, value)], session.Revision,
             cancellationToken: ct);
         PrintWrite(result);
         return result.Status == ExcelWriteStatus.Success ? 0 : 1;
@@ -50,10 +50,9 @@ static class EmulatorCommands
         await using var session = await CellBridgeDocumentSession.OpenAsync(transport, document,
             new() { Mode = CellBridgeDocumentSessionMode.LazyWriter }, ct);
         var workbook = new ExcelWorkbookSession(session);
-        Console.WriteLine("editors | sheets | read <sheet> <range> | set <sheet> <cell> <json> | clear <sheet> <range>");
-        Console.WriteLine("add-sheet <name> | sync | retry | quit");
+        PrintHelp();
 
-        var revision = session.GetSnapshot().Revision;
+        var revision = session.Revision;
         while (true)
         {
             if (!Console.IsInputRedirected)
@@ -69,6 +68,9 @@ static class EmulatorCommands
             {
                 switch (fields[0])
                 {
+                    case "help":
+                        PrintHelp();
+                        break;
                     case "quit":
                         return;
                     case "sync":
@@ -82,7 +84,7 @@ static class EmulatorCommands
                             revision = retried.Revision;
                         break;
                     case "editors":
-                        PrintEditors(session);
+                        await RefreshEditorsAsync(session, ct);
                         break;
                     case "sheets":
                         foreach (var sheet in workbook.ListSheets())
@@ -121,17 +123,25 @@ static class EmulatorCommands
                         break;
                 }
             }
-            catch (Exception error) when (error is ArgumentException or FormatException or JsonException or
-                InvalidOperationException or UnauthorizedAccessException or IOException or HttpRequestException)
+            catch (Exception error) when (!ct.IsCancellationRequested && CliErrors.IsExpected(error))
             {
-                Console.Error.WriteLine(error.Message);
+                Console.Error.WriteLine(CliErrors.Describe(error));
             }
         }
     }
 
+    internal static void PrintHelp()
+    {
+        Console.WriteLine("editors | sheets | read <sheet> <range> | set <sheet> <cell> <json> | clear <sheet> <range>");
+        Console.WriteLine("add-sheet <name> | sync | retry | help | quit");
+    }
+
+    internal static async Task RefreshEditorsAsync(CellBridgeDocumentSession session, CancellationToken ct) =>
+        Console.WriteLine($"EditorsTable {JsonSerializer.Serialize(await session.RefreshEditorsAsync(ct))}");
+
     internal static ExcelCellValue ParseValue(string value)
     {
-        using var json = JsonDocument.Parse(value);
+        using var json = ParseCellJson(value);
         var element = json.RootElement;
         return element.ValueKind switch
         {
@@ -140,8 +150,14 @@ static class EmulatorCommands
             JsonValueKind.Number => new(ExcelCellType.Number, element.GetRawText()),
             JsonValueKind.True or JsonValueKind.False => ExcelCellValue.Boolean(element.GetBoolean()),
             JsonValueKind.Null => ExcelCellValue.Blank,
-            _ => throw new ArgumentException("Enter a JSON string, number, boolean, or null."),
+            _ => throw new CliUsageException("Enter a JSON string, number, boolean, or null."),
         };
+    }
+
+    private static JsonDocument ParseCellJson(string value)
+    {
+        try { return JsonDocument.Parse(value); }
+        catch (JsonException) { throw new CliUsageException("Invalid JSON cell value. Enter a quoted string, number, boolean, or null."); }
     }
 
     private static (uint Sheet, string[] Fields) ParseSheetArguments(string arguments, int count)
@@ -175,6 +191,6 @@ static class EmulatorCommands
                 Console.WriteLine($"RTC {notification}");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (IOException error) { Console.Error.WriteLine($"RTC disconnected. {error.Message}"); }
+        catch (IOException error) { Console.Error.WriteLine($"RTC disconnected. {CliErrors.Describe(error)}"); }
     }
 }

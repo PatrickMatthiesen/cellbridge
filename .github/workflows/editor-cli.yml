@@ -70,3 +70,12 @@ jobs:
         run: |
           dotnet restore tests/CellBridge.Cli.Tests/NativeOpsSmokeHost/NativeOpsSmokeHost.csproj
           python tests/CellBridge.Cli.Tests/native_ops_smoke.py --dotnet "$(command -v dotnet)" "$RUNNER_TEMP"/cellbridge-cli-packages/CellBridge.Cli.*.nupkg
+      - name: Check CLI and operator commands
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for tool in Cli Admin Lists.Setup Storage.Setup Storage.Portability; do
+            dotnet build "tools/CellBridge.$tool"
+          done
+          dotnet build tests/CellBridge.Cli.Tests/OfficeReviewHost
+          python tests/CellBridge.Cli.Tests/tool_commands.py
