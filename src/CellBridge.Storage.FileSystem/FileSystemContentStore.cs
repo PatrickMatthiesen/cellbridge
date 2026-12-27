@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using CellBridge.Storage.Abstractions;
@@ -11,6 +12,8 @@ namespace CellBridge.Storage.FileSystem;
 /// </summary>
 public sealed class FileSystemContentStore : IContentStore
 {
+    private const int BlockSize = 64 * 1024;
+    private static readonly ArrayPool<byte> WriteBuffers = ArrayPool<byte>.Create(BlockSize, maxArraysPerBucket: 4);
     private readonly string _root;
     private readonly long _maxObjectBytes;
     public bool Durable => true;
@@ -34,53 +37,90 @@ public sealed class FileSystemContentStore : IContentStore
         }
         FlushDirectory(_root);
     }
-    public async ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default)
+
+    public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default) =>
+        WriteAsync(source, reserve: null, cancellationToken);
+
+    internal async ValueTask<ContentHandle> WriteAsync(Stream source,
+        Func<ContentHandle, CancellationToken, Task>? reserve, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var temporary = Path.Combine(_root, Guid.NewGuid().ToString("N") + ".tmp");
+        var output = ConfidentialFileSystem.CreateFile(temporary, FileAccess.Write, bufferSize: 4096);
+        var published = false;
         try
         {
-            long length = 0;
-            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            await using (var output = ConfidentialFileSystem.CreateFile(temporary, FileAccess.Write,
-                FileOptions.Asynchronous | FileOptions.WriteThrough))
+            ContentHandle handle;
+            await using (output)
             {
-                var buffer = new byte[65536];
-                int read;
-                while ((read = await source.ReadAsync(buffer, cancellationToken)) != 0)
-                {
-                    length = checked(length + read);
-                    StorageLimits.Check("object bytes", length, _maxObjectBytes);
-                    hash.AppendData(buffer.AsSpan(0, read));
-                    await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                }
+                handle = await StageAsync(source, output, cancellationToken);
                 await output.FlushAsync(cancellationToken);
                 output.Flush(flushToDisk: true);
+                if (reserve is not null)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await reserve(handle, cancellationToken);
+                }
             }
+
+            // A cancelled or unconfirmed reservation may leave a row but must never publish a file.
             cancellationToken.ThrowIfCancellationRequested();
-            var digest = Convert.ToHexStringLower(hash.GetHashAndReset());
-            var handle = new ContentHandle(digest, length, digest);
-            var destination = ObjectPath(digest);
+            var destination = ObjectPath(handle.Key);
             if (OperatingSystem.IsWindows())
             {
-                if (!MoveFileEx(temporary, destination, 8) && !File.Exists(destination))
-                    throw new IOException("Saving file content failed.", Marshal.GetLastWin32Error());
+                published = MoveFileEx(temporary, destination, 8); // MOVEFILE_WRITE_THROUGH
+                if (!published)
+                {
+                    var error = Marshal.GetLastWin32Error();
+                    if (!File.Exists(destination)) throw new IOException("Saving file content failed.", error);
+                }
             }
             else
             {
-                try { File.Move(temporary, destination, overwrite: false); }
+                try
+                {
+                    File.Move(temporary, destination, overwrite: false);
+                    published = true;
+                }
                 catch (IOException) when (File.Exists(destination)) { }
+                // A concurrent winner may still be about to sync the directory.
                 FlushDirectory(_root);
             }
-            // Verify reused objects as well; existence alone is not proof of integrity.
-            await using var verified = await OpenReadAsync(handle, cancellationToken);
+            if (!published)
+            {
+                // Only our own file was hashed as it was written.
+                await using var verified = await OpenReadAsync(handle, cancellationToken);
+            }
             return handle;
         }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        finally { if (!published) File.Delete(temporary); }
     }
+
+    private async ValueTask<ContentHandle> StageAsync(Stream source, Stream output, CancellationToken cancellationToken)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = WriteBuffers.Rent(BlockSize);
+        try
+        {
+            long length = 0;
+            int read;
+            while ((read = await source.ReadAsync(buffer.AsMemory(0, BlockSize), cancellationToken)) != 0)
+            {
+                length = checked(length + read);
+                StorageLimits.Check("object bytes", length, _maxObjectBytes);
+                hash.AppendData(buffer.AsSpan(0, read));
+                await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+            }
+            var digest = Convert.ToHexStringLower(hash.GetHashAndReset());
+            return new ContentHandle(digest, length, digest);
+        }
+        finally { WriteBuffers.Return(buffer, clearArray: true); }
+    }
+
     public async ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default)
     {
         FileStream stream;
-        try { stream = new FileStream(ObjectPath(handle.Key), FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.Asynchronous); }
+        try { stream = new FileStream(ObjectPath(handle.Key), FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous); }
         catch (FileNotFoundException ex) { throw new StorageCorruptionException("Referenced content is missing.", ex); }
         try
         {

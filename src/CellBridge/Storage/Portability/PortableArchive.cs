@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Immutable;
 using System.IO.Compression;
 using System.Security.Cryptography;
@@ -33,11 +34,13 @@ public sealed partial class PortableArchive(StorageLimits? storageLimits = null,
             {
                 using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
                 {
-                    var bytes = JsonSerializer.SerializeToUtf8Bytes(manifest);
-                    StorageLimits.Check("recovery manifest bytes", bytes.LongLength, _archive.MaxManifestBytes);
-                    long expanded = bytes.LongLength;
+                    long expanded;
                     await using (var entry = zip.CreateEntry("manifest.json", CompressionLevel.NoCompression).Open())
-                        await entry.WriteAsync(bytes, cancellationToken);
+                    {
+                        using var writer = new ManifestStream(entry, _archive);
+                        await JsonSerializer.SerializeAsync(writer, manifest, cancellationToken: cancellationToken);
+                        expanded = writer.Length;
+                    }
                     for (int i = 0; i < handles.Length; i++)
                     {
                         expanded = checked(expanded + handles[i].Length);
@@ -231,17 +234,26 @@ public sealed partial class PortableArchive(StorageLimits? storageLimits = null,
     private static async ValueTask CopyVerifiedAsync(Stream input, Stream output, ContentHandle handle, CancellationToken cancellationToken)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[65536]; long length = 0;
-        while (length < handle.Length)
+        // Most graph members are small. Size the rental to the object, keeping
+        // one byte for the end-of-stream check on empty members.
+        var blockSize = (int)Math.Clamp(handle.Length, 1, 64 * 1024);
+        var buffer = ArrayPool<byte>.Shared.Rent(blockSize);
+        try
         {
-            int read = await input.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, handle.Length - length)), cancellationToken);
-            if (read == 0) throw new StorageCorruptionException("Truncated recovery content.");
-            length += read; hash.AppendData(buffer, 0, read);
-            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+            long length = 0;
+            while (length < handle.Length)
+            {
+                int read = await input.ReadAsync(buffer.AsMemory(0, (int)Math.Min(blockSize, handle.Length - length)), cancellationToken);
+                if (read == 0) throw new StorageCorruptionException("Truncated recovery content.");
+                length += read;
+                hash.AppendData(buffer, 0, read);
+                await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+            }
+            if (await input.ReadAsync(buffer.AsMemory(0, 1), cancellationToken) != 0 ||
+                Convert.ToHexStringLower(hash.GetHashAndReset()) != handle.Sha256)
+                throw new StorageCorruptionException("Recovery content integrity failure.");
         }
-        if (await input.ReadAsync(buffer.AsMemory(0, 1), cancellationToken) != 0 ||
-            Convert.ToHexStringLower(hash.GetHashAndReset()) != handle.Sha256)
-            throw new StorageCorruptionException("Recovery content integrity failure.");
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
 
     private static ProviderSnapshot Remap(ProviderSnapshot snapshot, IReadOnlyDictionary<string, ContentHandle> handles)
@@ -273,6 +285,42 @@ public sealed partial class PortableArchive(StorageLimits? storageLimits = null,
         return snapshot with { Snapshots = documents };
     }
 
+    // The ZIP entry is owned by ExportAsync. Charge uncompressed UTF-8 bytes before each write.
+    private sealed class ManifestStream(Stream entry, PortableRecoveryLimits limits) : Stream
+    {
+        private long written;
+        public override long Length => written;
+        public override long Position { get => written; set => throw new NotSupportedException(); }
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override void Flush() => entry.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        private void Charge(int count)
+        {
+            long total = checked(written + count);
+            StorageLimits.Check("recovery manifest bytes", total, limits.MaxManifestBytes);
+            StorageLimits.Check("recovery expanded bytes", total, limits.MaxExpandedBytes);
+            written = total;
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Charge(count);
+            entry.Write(buffer, offset, count);
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Charge(buffer.Length);
+            return entry.WriteAsync(buffer, cancellationToken);
+        }
+    }
+
     private sealed class StagedArchive : IDisposable
     {
         public PortableManifest Manifest { get; set; } = null!;
@@ -293,14 +341,14 @@ public sealed partial class PortableArchive(StorageLimits? storageLimits = null,
         public Stream Create(ContentHandle handle, int ordinal)
         {
             var path = Path.Combine(_root, ordinal.ToString("D8")); _paths.Add(handle.Key, (handle, path));
-            return ConfidentialFileSystem.CreateFile(path, FileAccess.Write);
+            return ConfidentialFileSystem.CreateFile(path, FileAccess.Write, bufferSize: 4096);
         }
         public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!_paths.TryGetValue(handle.Key, out var entry) || entry.Handle != handle)
                 throw new StorageCorruptionException("Missing validated recovery content.");
-            return ValueTask.FromResult<Stream>(new FileStream(entry.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.Asynchronous));
+            return ValueTask.FromResult<Stream>(new FileStream(entry.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous));
         }
         public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public void Dispose() => Directory.Delete(_root, recursive: true);

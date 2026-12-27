@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Immutable;
 using System.IO.Compression;
 using System.Text.Json;
@@ -213,19 +214,28 @@ public sealed partial class PortableArchive
         using var zip = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true);
         if (zip.GetEntry("[Content_Types].xml") is null || zip.GetEntry(main) is null)
             throw new StorageCorruptionException("Recovered package lacks required Office members.");
-        var buffer = new byte[65536]; long expanded = 0;
-        foreach (var entry in zip.Entries)
+        const int blockSize = 64 * 1024;
+        var buffer = ArrayPool<byte>.Shared.Rent(blockSize);
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            StorageLimits.Check("expanded package bytes", checked(expanded + entry.Length), _storage.MaxDocumentBytes);
-            await using var bytes = entry.Open(); long actual = 0; int read;
-            while ((read = await bytes.ReadAsync(buffer, cancellationToken)) != 0)
+            long expanded = 0;
+            foreach (var entry in zip.Entries)
             {
-                actual += read; expanded = checked(expanded + read);
-                StorageLimits.Check("expanded package bytes", expanded, _storage.MaxDocumentBytes);
+                cancellationToken.ThrowIfCancellationRequested();
+                StorageLimits.Check("expanded package bytes", checked(expanded + entry.Length), _storage.MaxDocumentBytes);
+                await using var bytes = entry.Open();
+                long actual = 0;
+                int read;
+                while ((read = await bytes.ReadAsync(buffer.AsMemory(0, blockSize), cancellationToken)) != 0)
+                {
+                    actual += read;
+                    expanded = checked(expanded + read);
+                    StorageLimits.Check("expanded package bytes", expanded, _storage.MaxDocumentBytes);
+                }
+                if (actual != entry.Length) throw new StorageCorruptionException("Recovered package member length mismatch.");
             }
-            if (actual != entry.Length) throw new StorageCorruptionException("Recovered package member length mismatch.");
         }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
 
     private static void CheckNamespace(ProviderSnapshot snapshot)

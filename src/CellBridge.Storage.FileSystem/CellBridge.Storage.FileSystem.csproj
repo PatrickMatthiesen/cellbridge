@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
   <ItemGroup><ProjectReference Include="../CellBridge/CellBridge.csproj" /></ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="CellBridge.Storage.PostgreSql" /></ItemGroup>
 </Project>
