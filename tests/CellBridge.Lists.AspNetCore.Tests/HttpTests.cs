@@ -477,6 +477,11 @@ public sealed partial class HttpTests
         public Task<ListDefinition> GetListAsync(ListActor actor, Guid workspaceId, Guid listId, CancellationToken ct = default)
         {
             Calls++;
+            if (workspaceId == Workspace && RollupParent is { } parent && listId == parent.Id)
+            {
+                if (!CanReadRollupParent) throw new ListException(ListFailure.Forbidden, "private parent");
+                return Task.FromResult(parent);
+            }
             if (workspaceId != Workspace || listId != Definition.Id) throw new ListException(ListFailure.Forbidden, "secret workspace details");
             if (ArchiveSummary is not null) throw new ListException(ListFailure.NotFound, "The list is archived.");
             return Task.FromResult(Definition);

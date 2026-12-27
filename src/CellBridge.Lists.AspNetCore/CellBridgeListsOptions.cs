@@ -22,6 +22,8 @@ public sealed class CellBridgeListsOptions
     public bool EnableRecordBatchMutations { get; set; }
     /// <summary>Expose the authenticated complete-query summary endpoint. Defaults to off.</summary>
     public bool EnableSummaries { get; set; }
+    /// <summary>Expose the authenticated related-record rollup endpoint. Defaults to off.</summary>
+    public bool EnableRollups { get; set; }
 }
 
 public sealed record ListQueryRequest(ListQuery Query, string? Cursor = null);

@@ -303,7 +303,11 @@ public sealed partial class HttpTests
             => MayWrite ? GetListAsync(actor, workspaceId, listId, ct) : throw new ListException(ListFailure.Forbidden, "private");
 
         public async Task<string> GetExportVersionAsync(ListActor actor, Guid workspaceId, Guid listId, CancellationToken ct)
-            => $"{(await GetListAsync(actor, workspaceId, listId, ct)).SchemaVersion}/{ExchangeVersion}";
+        {
+            var definition = await GetListAsync(actor, workspaceId, listId, ct);
+            var version = listId == RollupParent?.Id ? RollupParentVersion : ExchangeVersion;
+            return $"{definition.SchemaVersion}/{version}";
+        }
 
         public Task<CreateRecordResult> CreateRecordAsync(ListActor actor, Guid workspaceId, Guid listId,
             CreateRecordRequest request, CancellationToken ct = default)

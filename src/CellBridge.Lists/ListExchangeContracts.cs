@@ -11,8 +11,9 @@ public interface IListWriteDefinitionReader
 public interface IListExportVersionProvider
 {
     /// <summary>
-    /// Authorizes list reads and returns an equality token that changes on every committed record or schema
-    /// mutation in the list. Providers may also change the token for other workspace operations.
+    /// Authorizes reads of an active list and returns an equality token that changes on every committed
+    /// record mutation, schema change, or archive/restore cycle. Providers may also change the token for
+    /// other workspace operations.
     /// </summary>
     Task<string> GetExportVersionAsync(ListActor actor, Guid workspaceId, Guid listId,
         CancellationToken ct = default);

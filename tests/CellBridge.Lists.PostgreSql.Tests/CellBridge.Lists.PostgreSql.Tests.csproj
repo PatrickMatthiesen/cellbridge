@@ -25,6 +25,7 @@
     <Compile Include="../ListDiscussionScenario.cs" Link="ListDiscussionScenario.cs" />
     <Compile Include="../ListViewPresentationScenario.cs" Link="ListViewPresentationScenario.cs" />
     <Compile Include="../ListSummaryScenario.cs" Link="ListSummaryScenario.cs" />
+    <Compile Include="../ListRollupScenario.cs" Link="ListRollupScenario.cs" />
     <Compile Include="../ListRecordBatchScenario.cs" Link="ListRecordBatchScenario.cs" />
     <EmbeddedResource Include="../../testdata/lists/postgresql-schema3.sql">
       <LogicalName>CellBridge.Lists.PostgreSql.Tests.Fixtures.postgresql-schema3.sql</LogicalName>

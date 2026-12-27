@@ -38,10 +38,7 @@ public static class ListSummaries
         if (definition.SchemaVersion != request.SchemaVersion)
             throw new ListException(ListFailure.Conflict, "The list schema changed.");
 
-        ListValidation.ValidateQuery(definition, request.Query, limits);
-        foreach (var filter in request.Query.Filters ?? [])
-            if (filter.Value is { } value && Encoding.UTF8.GetByteCount(value.ToJsonString()) > limits.MaxRecordBytes)
-                throw new ListException(ListFailure.Limit, "Record body limit exceeded.");
+        ValidateCompleteQuery(definition, request.Query, limits);
 
         var fields = definition.Fields.ToDictionary(field => field.Id);
         var groupField = request.GroupByFieldId is { } id ? FindField(id) : null;
@@ -49,17 +46,7 @@ public static class ListSummaries
             (ListFieldType.Choice or ListFieldType.Boolean or ListFieldType.Date or ListFieldType.Timestamp))
             throw Validation("Grouping requires a choice, boolean, date, or timestamp field.");
         var groupFieldKey = groupField?.Id.ToString("D");
-        var seen = new HashSet<ListSummaryMeasure>();
-        var measures = request.Measures.Select(specification =>
-        {
-            if (specification is null || !Enum.IsDefined(specification.Operator) || !seen.Add(specification))
-                throw Validation("Measures must use known operators and unique field and operator pairs.");
-            var field = FindField(specification.FieldId);
-            if (specification.Operator != ListSummaryOperator.CountNonEmpty &&
-                !ListValidation.IsInteger(field.Type) && !ListValidation.IsDecimal(field.Type))
-                throw Validation("Sum, average, min, and max require a numeric field.");
-            return new Measure(field, specification.Operator);
-        }).ToArray();
+        var measures = PrepareMeasures(request.Measures, fields);
 
         var global = new Bucket(measures.Length);
         var groups = new SortedDictionary<string, Bucket>(StringComparer.Ordinal);
@@ -69,28 +56,13 @@ public static class ListSummaries
             if (row.WorkspaceId != workspaceId || row.ListId != listId)
                 throw new ListException(ListFailure.Unavailable, "A query record is outside the summary scope.");
             var group = groupField is null ? null : GetGroup(GroupKey(groupField, row.Values[groupFieldKey!]));
-            global.RecordCount++;
-            if (group is not null) group.RecordCount++;
-
-            for (var index = 0; index < measures.Length; index++)
-            {
-                var measure = measures[index];
-                var value = row.Values[measure.Key];
-                if (value is null) continue;
-                var number = BigInteger.Zero;
-                if (measure.Operator != ListSummaryOperator.CountNonEmpty) number = ScaleNumber(measure.Field, value);
-                else if (!NonEmpty(value)) continue;
-                global.Values[index].Add(measure.Operator, number);
-                if (group is not null) group.Values[index].Add(measure.Operator, number);
-            }
+            global.Add(row, measures, group);
         }
 
-        var columns = measures.Select(measure => new ListSummaryColumn(measure.Field.Id, measure.Operator,
-            measure.Operator == ListSummaryOperator.CountNonEmpty ? null : measure.Field.CurrencyCode)).ToArray();
         var summaries = new List<ListSummaryGroup>();
         if (nullGroup is not null) summaries.Add(new ListSummaryGroup(null, nullGroup.Result(measures)));
         foreach (var group in groups) summaries.Add(new ListSummaryGroup(group.Key, group.Value.Result(measures)));
-        var result = new ListSummaryResult(definition.SchemaVersion, request.GroupByFieldId, columns,
+        var result = new ListSummaryResult(definition.SchemaVersion, request.GroupByFieldId, Columns(measures),
             global.Result(measures), summaries);
         await read.CheckVersionAsync(ct);
         ct.ThrowIfCancellationRequested();
@@ -111,6 +83,35 @@ public static class ListSummaries
             return bucket;
         }
     }
+
+    internal static void ValidateCompleteQuery(ListDefinition definition, ListQuery query, ListLimits limits)
+    {
+        ListValidation.ValidateQuery(definition, query, limits);
+        foreach (var filter in query.Filters ?? [])
+            if (filter.Value is { } value && Encoding.UTF8.GetByteCount(value.ToJsonString()) > limits.MaxRecordBytes)
+                throw new ListException(ListFailure.Limit, "Record body limit exceeded.");
+    }
+
+    internal static Measure[] PrepareMeasures(IReadOnlyList<ListSummaryMeasure> specifications,
+        IReadOnlyDictionary<Guid, ListField> fields)
+    {
+        var seen = new HashSet<ListSummaryMeasure>();
+        return specifications.Select(specification =>
+        {
+            if (specification is null || !Enum.IsDefined(specification.Operator) || !seen.Add(specification))
+                throw Validation("Measures must use known operators and unique field and operator pairs.");
+            if (!fields.TryGetValue(specification.FieldId, out var field))
+                throw Validation("A summary field ID is unknown.");
+            if (specification.Operator != ListSummaryOperator.CountNonEmpty &&
+                !ListValidation.IsInteger(field.Type) && !ListValidation.IsDecimal(field.Type))
+                throw Validation("Sum, average, min, and max require a numeric field.");
+            return new Measure(field, specification.Operator);
+        }).ToArray();
+    }
+
+    internal static ListSummaryColumn[] Columns(Measure[] measures) =>
+        measures.Select(measure => new ListSummaryColumn(measure.Field.Id, measure.Operator,
+            measure.Operator == ListSummaryOperator.CountNonEmpty ? null : measure.Field.CurrencyCode)).ToArray();
 
     private static bool NonEmpty(JsonNode value) =>
         value is not JsonArray { Count: 0 } &&
@@ -160,18 +161,35 @@ public static class ListSummaries
 
     private static ListException Validation(string message) => new(ListFailure.Validation, message);
 
-    private sealed record Measure(ListField Field, ListSummaryOperator Operator)
+    internal sealed record Measure(ListField Field, ListSummaryOperator Operator)
     {
         internal string Key { get; } = Field.Id.ToString("D");
     }
 
-    private sealed class Bucket(int measureCount)
+    internal sealed class Bucket(int measureCount)
     {
-        internal int RecordCount;
-        internal readonly Aggregate[] Values = new Aggregate[measureCount];
+        private int recordCount;
+        private readonly Aggregate[] values = new Aggregate[measureCount];
+
+        internal void Add(ListRecord row, Measure[] measures, Bucket? group = null)
+        {
+            recordCount++;
+            if (group is not null) group.recordCount++;
+            for (var index = 0; index < measures.Length; index++)
+            {
+                var measure = measures[index];
+                var value = row.Values[measure.Key];
+                if (value is null) continue;
+                var number = BigInteger.Zero;
+                if (measure.Operator != ListSummaryOperator.CountNonEmpty) number = ScaleNumber(measure.Field, value);
+                else if (!NonEmpty(value)) continue;
+                values[index].Add(measure.Operator, number);
+                if (group is not null) group.values[index].Add(measure.Operator, number);
+            }
+        }
 
         internal ListSummaryBucket Result(Measure[] measures) =>
-            new(RecordCount, measures.Select((measure, index) => Values[index].Result(measure.Operator)).ToArray());
+            new(recordCount, measures.Select((measure, index) => values[index].Result(measure.Operator)).ToArray());
     }
 
     private struct Aggregate
