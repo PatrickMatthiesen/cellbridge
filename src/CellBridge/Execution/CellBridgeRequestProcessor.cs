@@ -351,7 +351,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                 Error = new ResponseError(ErrorType.Cell, (ulong)CellErrorCode.RequestStreamSchemaError,
                     "The binary Cell request is malformed."),
             };
-            subResponse.SubResponseDataBase64 = invalid.ToByteArray(FsshttpbSerializationProfile.SharePoint13_11);
+            subResponse.SetBinaryResponse(invalid);
             return null;
         }
         // DataElement.Deserialize detached each payload from the caller's SOAP/MTOM
@@ -379,11 +379,11 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
             subResponse.SubResponseDataAttributes["LastModifiedTime"] = execution.State.ModifiedUtc.ToFileTimeUtc().ToString();
             subResponse.SubResponseDataAttributes["ModifiedBy"] = execution.State.Security.ModifiedBy?.Login ?? "unknown";
         }
-        subResponse.SubResponseDataBase64 = fsshttpbResponse.ToByteArray(
-            FsshttpbSerializationProfile.SharePoint13_11);
-        if (log.IsEnabled(LogLevel.Debug))
+        subResponse.SetBinaryResponse(fsshttpbResponse);
+        var length = subResponse.BinaryLength;
+        if (log.IsEnabled(LogLevel.Debug) && length <= 64 * 1024)
         {
-            var inspection = FsshttpbResponseInspector.Inspect(subResponse.SubResponseDataBase64);
+            var inspection = FsshttpbResponseInspector.Inspect(subResponse.SubResponseDataBase64!);
             log.LogDebug(
                 "Cell response dump token={Token} partition={Partition}:{NewLine}{Dump}",
                 subRequest.SubRequestToken,
@@ -391,8 +391,8 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                 Environment.NewLine,
                 inspection.ToCanonicalText());
         }
-        log.LogInformation("Cell response token={Token} partition={Partition} bytes={Bytes}",
-            subRequest.SubRequestToken, partitionKind, subResponse.SubResponseDataBase64.Length);
+        log.LogInformation("Cell response token={Token} partition={Partition} bytes={Bytes} elements={Elements}",
+            subRequest.SubRequestToken, partitionKind, length, fsshttpbResponse.DataElementPackage?.DataElements.Count ?? 0);
         return execution;
     }
 

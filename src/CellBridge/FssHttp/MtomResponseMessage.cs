@@ -27,7 +27,12 @@ public sealed class MtomResponseMessage
     internal static string ContentId(int index) => $"http://tempuri.org/{index}";
 
     internal static MtomResponseMessage Create(string soapXml, string soapNamespace,
-        IReadOnlyList<ReadOnlyMemory<byte>> binaryParts)
+        IReadOnlyList<ReadOnlyMemory<byte>> binaryParts) =>
+        CreateSegmented(soapXml, soapNamespace, binaryParts.Select(static part =>
+            (IReadOnlyList<ReadOnlyMemory<byte>>)[part]).ToArray());
+
+    internal static MtomResponseMessage CreateSegmented(string soapXml, string soapNamespace,
+        IReadOnlyList<IReadOnlyList<ReadOnlyMemory<byte>>> binaryParts)
     {
         var boundary = "urn:uuid:" + Guid.NewGuid().ToString().ToUpperInvariant();
         var rootContentId = ContentId(0);
@@ -45,7 +50,7 @@ public sealed class MtomResponseMessage
         {
             AddHeader($"--{boundary}\r\n",
                 $"Content-ID: <{ContentId(i + 1)}>\r\nContent-Transfer-Encoding: binary\r\nContent-Type: application/octet-stream");
-            segments.Add(binaryParts[i]);
+            segments.AddRange(binaryParts[i]);
             AddAscii("\r\n");
         }
 

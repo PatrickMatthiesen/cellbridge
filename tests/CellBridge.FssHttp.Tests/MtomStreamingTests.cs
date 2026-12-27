@@ -1,6 +1,7 @@
 using System.Text;
 using System.Xml.Linq;
 using CellBridge.FssHttp;
+using CellBridge.FssHttpB;
 
 namespace CellBridge.FssHttp.Tests;
 
@@ -156,9 +157,42 @@ public sealed class MtomStreamingTests
         Assert.True(message.ContentLength > 4 * 1024 * 1024);
     }
 
+    [Fact]
+    public async Task TypedResponseWritesBorrowedElementBuffersAsOneAttachment()
+    {
+        var first = StorageManifestBuilder.BuildObjectDataBlobDataElement(new(1, Guid.NewGuid()), SerialNumber.Null,
+            new byte[4 * 1024 * 1024]);
+        var second = StorageManifestBuilder.BuildObjectDataBlobDataElement(new(2, Guid.NewGuid()), SerialNumber.Null,
+            new byte[256 * 1024]);
+        var binary = new FsshttpbResponse { DataElementPackage = new() { DataElements = { first, second } } };
+        var cell = new FssHttpSubResponse();
+        var response = new CellStorageResponse { Responses = { new() { SubResponses = { cell } } } };
+        cell.SetBinaryResponse(binary);
+        response.PrepareMtomMessage();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        cell.SetBinaryResponse(binary);
+        var message = response.PrepareMtomMessage();
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 65536);
+        Assert.Equal(2, message.PartCount);
+        var wire = binary.ToByteArray(FsshttpbSerializationProfile.SharePoint13_11);
+        cell.SubResponseDataBase64 = [123];
+        Assert.Null(cell.BinaryResponse);
+        binary.DataElementPackage.DataElements.Clear();
+
+        using var destination = new NonSeekableDestination();
+        await message.WriteToAsync(destination);
+        Assert.Contains((ReadOnlyMemory<byte>)first.Data!, destination.Writes);
+        Assert.Contains((ReadOnlyMemory<byte>)second.Data!, destination.Writes);
+        var parts = MtomMessageParser.ParseViews(destination.Bytes, message.ContentType);
+        Assert.Equal(2, parts.Count);
+        Assert.True(parts[1].ContentMemory.Span.SequenceEqual(wire));
+        Assert.Equal(message.ContentLength, destination.Writes.Sum(b => (long)b.Length));
+    }
+
     private sealed class NonSeekableDestination : Stream
     {
         private readonly MemoryStream _inner = new();
+        public List<ReadOnlyMemory<byte>> Writes { get; } = [];
         public byte[] Bytes => _inner.ToArray();
         public override bool CanRead => false;
         public override bool CanSeek => false;
@@ -167,7 +201,10 @@ public sealed class MtomStreamingTests
         public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
         public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
-            => _inner.WriteAsync(buffer, cancellationToken);
+        {
+            Writes.Add(buffer);
+            return _inner.WriteAsync(buffer, cancellationToken);
+        }
         public override void Flush() => _inner.Flush();
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();

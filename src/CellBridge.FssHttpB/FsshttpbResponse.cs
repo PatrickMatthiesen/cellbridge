@@ -92,6 +92,51 @@ public sealed class FsshttpbResponse
         StreamObjectHeaderEnd.WriteEnd16Bit(writer, StreamObjectTypeHeaderEnd.Response);
     }
 
+    private bool OwnsWriter() => Status || SubResponses.TrueForAll(static subResponse => subResponse.Status || subResponse.Data is
+            null or QueryAccessSubResponseData or QueryChangesSubResponseData or PutChangesSubResponseData
+                or AllocateExtendedGuidRangeSubResponseData or UnknownSubResponseData);
+
+    /// <summary>Prepares wire framing and borrows element buffers until the caller finishes writing.</summary>
+    public IReadOnlyList<ReadOnlyMemory<byte>> PrepareSegments(
+        FsshttpbSerializationProfile profile = FsshttpbSerializationProfile.Current)
+    {
+        // Third-party subresponses can inspect or retain the complete writer.
+        if (!OwnsWriter()) return [ToByteArray(profile)];
+        var framing = new BinaryWriterEx();
+        var borrowed = new List<(int Offset, ReadOnlyMemory<byte> Payload)>();
+        SerializePrefix(framing, profile);
+        if (!Status)
+            DataElementPackage?.Serialize(framing, profile, borrowed);
+        SerializeSuffix(framing);
+
+        // Take slices only after all writes, as the framing buffer can grow.
+        var metadata = framing.WrittenMemory;
+        var segments = new ReadOnlyMemory<byte>[borrowed.Count * 2 + 1];
+        int start = 0, index = 0;
+        foreach (var (offset, payload) in borrowed)
+        {
+            segments[index++] = metadata[start..offset];
+            segments[index++] = payload;
+            start = offset;
+        }
+        segments[index] = metadata[start..];
+        return segments;
+    }
+
+    /// <summary>Writes the response at the current stream position and leaves the stream open.</summary>
+    public async ValueTask WriteToAsync(Stream destination,
+        FsshttpbSerializationProfile profile = FsshttpbSerializationProfile.Current,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        cancellationToken.ThrowIfCancellationRequested();
+        foreach (var segment in PrepareSegments(profile))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await destination.WriteAsync(segment, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     /// <summary>Serializes the response to a byte array.</summary>
     public byte[] ToByteArray() => ToByteArray(FsshttpbSerializationProfile.Current);
 
@@ -100,9 +145,7 @@ public sealed class FsshttpbResponse
     {
         _ = profile.ProtocolVersion();
         int initialCapacity = EstimateInitialCapacity(out long packageCapacity);
-        bool ownsWriter = Status || SubResponses.TrueForAll(static subResponse => subResponse.Status || subResponse.Data is
-            null or QueryAccessSubResponseData or QueryChangesSubResponseData or PutChangesSubResponseData
-                or AllocateExtendedGuidRangeSubResponseData or UnknownSubResponseData);
+        bool ownsWriter = OwnsWriter();
         if (ownsWriter && initialCapacity > 0 && packageCapacity >= DataElementPackage.LargePackageThreshold
             && DataElementPackage is { } package
             && TrySerializeLargePackage(profile, package, initialCapacity - (int)packageCapacity) is { } bytes)
