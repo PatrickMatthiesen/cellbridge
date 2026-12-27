@@ -30,4 +30,5 @@
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup><Compile Include="../CellBridge.Storage.Tests/ControlReadBatchScenario.cs" Link="ControlReadBatchScenario.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../CellBridge.ListChangeScenario.cs" Link="ListChangeScenario.cs" /></ItemGroup>
 </Project>

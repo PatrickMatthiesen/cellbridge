@@ -24,4 +24,5 @@
       <LogicalName>CellBridge.Lists.PostgreSql.Tests.Fixtures.postgresql-schema3.sql</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
+  <ItemGroup><Compile Include="../CellBridge.ListChangeScenario.cs" Link="ListChangeScenario.cs" /></ItemGroup>
 </Project>

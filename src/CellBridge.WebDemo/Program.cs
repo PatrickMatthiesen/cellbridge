@@ -114,8 +114,12 @@ if (!string.IsNullOrWhiteSpace(listsConnection))
         checkListsHealth = services => services.GetRequiredService<SqlServerListEngine>().CheckHealthAsync();
     }
     else throw new InvalidOperationException("Unknown Lists storage provider.");
-    builder.Services.AddCellBridgeLists(options => options.ActorResolver = context =>
-        CellBridgeActor.FromPrincipal(context.User) is { } actor ? new ListActor(actor.Identity.Subject) : null);
+    builder.Services.AddCellBridgeLists(options =>
+    {
+        options.ActorResolver = context => CellBridgeActor.FromPrincipal(context.User) is { } actor
+            ? new ListActor(actor.Identity.Subject) : null;
+        options.EnableChangeFeed = builder.Configuration.GetValue("Lists:EnableChangeFeed", false);
+    });
 }
 builder.Services.AddWebDemo();
 var app = builder.Build();

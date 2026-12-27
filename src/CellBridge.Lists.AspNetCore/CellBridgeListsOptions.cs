@@ -14,6 +14,8 @@ public sealed class CellBridgeListsOptions
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
     public ListLimits Limits { get; set; } = new();
     public bool EnableOData { get; set; } = true;
+    /// <summary>Expose the authenticated per-list change feed. Defaults to off.</summary>
+    public bool EnableChangeFeed { get; set; }
 }
 
 public sealed record ListQueryRequest(ListQuery Query, string? Cursor = null);
