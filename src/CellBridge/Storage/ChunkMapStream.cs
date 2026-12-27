@@ -361,18 +361,15 @@ public sealed class ChunkMapStream : Stream
                 throw new StorageCorruptionException("Chunk slice bounds exceed its physical storage element.");
             var data = elementBytes.Slice(slice.OffsetInElement, slice.Length);
             lock (_cacheLock)
-            {
-                // The map rejects conflicting handles for a key. Every cache fill verifies
-                // that handle, so a successful slice check also survives LRU eviction.
-                if (!_verifiedSlices[index])
-                {
-                    bool matchesElement = slice.OffsetInElement == 0 && slice.Length == elementBytes.Length &&
-                        string.Equals(slice.DataSha256, slice.ElementHandle.Sha256, StringComparison.Ordinal);
-                    if (!matchesElement && Convert.ToHexStringLower(SHA256.HashData(data.Span)) != slice.DataSha256)
-                        throw new StorageCorruptionException("Chunk slice content disagrees with its verified Merkle leaf digest.");
-                    _verifiedSlices[index] = true;
-                }
-            }
+                if (_verifiedSlices[index]) return data;
+
+            // Each fill verifies the same immutable handle. Hash outside the
+            // shared lock so unrelated readers can keep using the cache.
+            bool matchesElement = slice.OffsetInElement == 0 && slice.Length == elementBytes.Length &&
+                string.Equals(slice.DataSha256, slice.ElementHandle.Sha256, StringComparison.Ordinal);
+            if (!matchesElement && Convert.ToHexStringLower(SHA256.HashData(data.Span)) != slice.DataSha256)
+                throw new StorageCorruptionException("Chunk slice content disagrees with its verified Merkle leaf digest.");
+            lock (_cacheLock) _verifiedSlices[index] = true;
             return data;
         }
 

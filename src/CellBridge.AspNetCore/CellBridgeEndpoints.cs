@@ -445,7 +445,7 @@ static async Task<IResult> HandleAdmittedCellStoragePost(HttpContext ctx, CellBr
         }
     }
 
-    await using var querySpool = parts is null ? null : new QueryResponseSpool();
+    await using var querySpool = parts is null ? null : new QueryResponseSpool(service.Provider.Limits.MaxGraphBytes);
     var execution = await ctx.RequestServices.GetRequiredService<CellBridgeRequestProcessor>()
         .ExecuteAsync(request, PublicOrigin(ctx), actor, ctx.RequestAborted, ctx.Request.PathBase.Value ?? "", querySpool);
     ctx.RequestAborted.ThrowIfCancellationRequested();

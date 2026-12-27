@@ -117,6 +117,32 @@ public sealed class ChunkMapStreamTests
     }
 
     [Fact]
+    public async Task ConcurrentReadersVerifyIndependentSlicesOfTheSameCachedElement()
+    {
+        var store = new TestChunkStore();
+        byte[] chunk = new byte[128 * 1024];
+        chunk[0] = 33;
+        var original = store.Map(chunk, chunk, chunk);
+        var map = new FileChunkMap(original.TotalLength,
+            original.Slices.SetItem(2, original.Slices[2] with { DataSha256 = new string('0', 64) }));
+        using var root = new ChunkMapStream(map, store, chunk.Length + 2);
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = Enumerable.Range(0, 12).Select(async i =>
+        {
+            using var view = root.CreateIndependentView();
+            int index = i % map.Slices.Length;
+            view.Position = map.Slices[index].StartOffset;
+            await start.Task;
+            if (index == 2) Assert.Throws<StorageCorruptionException>(() => view.ReadByte());
+            else Assert.Equal(33, view.ReadByte());
+        }).ToArray();
+        start.SetResult();
+        await Task.WhenAll(reads).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Single(store.Reads);
+        Assert.Equal(0, root.Position);
+    }
+
+    [Fact]
     public async Task WarmRangesOnlyBatchesIntersectedSlicesAndVerifiesEachAlias()
     {
         var source = new TestChunkStore();

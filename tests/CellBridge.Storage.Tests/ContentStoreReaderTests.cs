@@ -68,11 +68,37 @@ public sealed class ContentStoreReaderTests
             var dispose = staging.DisposeAsync().AsTask();
             try { Assert.False(dispose.IsCompleted); }
             finally { output.Release.SetResult(); }
-            if (cancel) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dispose);
-            else await dispose;
+            await dispose;
         }
         if (cancel) Assert.Empty(output.ToArray());
         else Assert.Equal(new byte[] { 1, 2, 3, 4 }, output.ToArray());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DisposalPreservesThePrimaryFailureWhenAPendingWriteAlsoFails(bool cancel)
+    {
+        using var output = new DelayedWriteStream();
+        using var cancellation = new CancellationTokenSource();
+        async Task FailRead()
+        {
+            await using var staging = new ContentBatchStaging(output, new byte[8]);
+            var handle = Handle([1, 2, 3, 4, 5]);
+            await staging.AppendAsync(handle, 0, new byte[] { 1, 2, 3, 4 }, default);
+            var next = await staging.GetBufferAsync(1, cancellation.Token);
+            Assert.Equal(1, output.WriteCount);
+            output.Release.SetException(new IOException("secondary write failure"));
+            if (cancel) cancellation.Cancel();
+            await staging.AppendAsync(handle, 4, next[..1], cancellation.Token);
+        }
+
+        if (cancel)
+        {
+            var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(FailRead);
+            Assert.Equal(cancellation.Token, error.CancellationToken);
+        }
+        else await Assert.ThrowsAsync<StorageCorruptionException>(FailRead);
     }
 
     [Theory]

@@ -246,9 +246,11 @@ ACLs that also cover newly created files. On Windows, files inherit the parent
 ACL. Restrict content, recovery output and service temporary directories.
 
 Request bodies larger than 256 KiB, whole-file uploads and content writes can
-use temporary files. HTTP MTOM queries also use temporary files when
-[response staging](protocol-version-decision.md#response-serialization)
-exceeds 256 KiB. Aspire points `TMPDIR`, `TMP` and `TEMP` at `artifacts/tmp`
+use temporary files. HTTP MTOM queries reuse immutable buffers and files
+directly. For other data, [response staging](protocol-version-decision.md#response-serialization)
+uses a temporary file above 256 KiB. If the file cannot be created or
+extended, budget up to `MaxGraphBytes` of staged data in RAM per request.
+Aspire points `TMPDIR`, `TMP` and `TEMP` at `artifacts/tmp`
 by default. `Parameters__TemporaryDirectory` overrides it. Other hosts can set
 the operating system's temporary directory before starting the process. Use a
 private disk-backed directory. A `tmpfs` temporary directory consumes RAM.
@@ -396,11 +398,13 @@ and enqueue delivery when a destination is bound. A whole-file unchanged retry
 can record its receipt without adding an application revision.
 
 The whole-file save path validates the uploaded ZIP and its expanded size on
-a private staging file. It then resolves the file graph and verifies the path,
-length and SHA-256 digest against that input before publication. Protocol saves
-and restores validate the selected graph through its chunk map. A whole-file
-upload with the same length as a delta revision may compare both streams
-when the revision has no recorded flat hash.
+a private staging file. It uses the checked ZIP record offsets to build the
+graph from that file with a reusable 1 MiB buffer. The framed elements stay
+in memory through publication. The service resolves the graph and verifies
+the path, length and SHA-256 digest against the input before publishing.
+Protocol saves and restores validate the selected graph through its chunk map.
+A whole-file upload with the same length as a delta revision may compare both
+streams when the revision has no recorded flat hash.
 
 Supported operations commit independently. A later failing operation does not
 undo an earlier accepted save. Unsupported partial upload modes remain explicit
@@ -419,6 +423,8 @@ Physical writes accept non-seekable streams, enforce the object limit and publis
 complete immutable objects under their SHA-256 keys. The filesystem store hashes
 stream input while writing a private temporary file in the content directory.
 For a prepared save it reuses the digest of each private, immutable buffer.
+When the key already exists, it verifies the file and checks any PostgreSQL
+reservation without writing another temporary file.
 It flushes the file to disk before renaming it. With PostgreSQL, the store commits
 the object reservation before publishing the file. Linux synchronizes directories
 and newly created parent entries. Windows uses `MOVEFILE_WRITE_THROUGH` for the

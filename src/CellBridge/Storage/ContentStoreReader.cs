@@ -8,6 +8,13 @@ internal interface IContentVerificationSource
     ValueTask<Stream> OpenReadForVerificationAsync(ContentHandle handle, CancellationToken cancellationToken);
 }
 
+// The store never changes a published file. The caller owns the verified
+// read handle and can replay its contents without making a temporary copy.
+internal interface IImmutableFileContentSource
+{
+    ValueTask<FileStream> OpenVerifiedFileAsync(ContentHandle handle, CancellationToken cancellationToken);
+}
+
 // Only for stores whose private arrays remain immutable for the lifetime of a read.
 // Callers verify the bytes before retaining a view for the response and capture.
 internal interface IImmutableContentSource

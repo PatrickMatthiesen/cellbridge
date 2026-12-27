@@ -94,11 +94,12 @@ internal sealed class ContentBatchStaging(Stream destination, Memory<byte> scrat
         return pending;
     }
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         _hash.Dispose();
-        // A failed read or cancellation must still release the writer's
-        // reference to the block before the request can reuse the buffer.
-        return DrainAsync();
+        // CompleteAsync observes write failures on the success path. On a
+        // failed read, wait for the buffer to be released without replacing
+        // the original corruption or cancellation with a second exception.
+        await DrainAsync().AsTask().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 }

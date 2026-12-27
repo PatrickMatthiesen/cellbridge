@@ -140,18 +140,25 @@ uses the matching XML media type, including the MTOM root-part metadata.
 
 For HTTP MTOM `QueryChanges`, the server checks each selected element's
 length and SHA-256 before sending any bytes. The in-memory content store
-lends its immutable buffers to the response. Other stores read up to 64
-elements at a time. PostgreSQL and SQL Server stream ordered chunks of up
-to 64 KiB each. They group up to 32 MiB of elements per query and stream a
-larger element on its own. Other providers materialize up to 1 MiB per
-batch and stream larger elements individually.
+lends its immutable buffers to the response. Filesystem stores verify each
+object in place. The response keeps up to 32 files open and uses read-only
+memory mappings for additional objects. Both forms refer to the verified
+file even if another process replaces its path.
 
-The server stages up to 256 KiB of data that it cannot borrow in memory,
-then moves that data to a private temporary file. The file is deleted
-when the request ends. Allow temporary disk space for concurrent responses.
-Negotiated hashing can require a complete object group in memory.
-After the last storage read the server rechecks access and the document
-lifecycle before capture or HTTP output. Capture and HTTP use the same
+Other stores read up to 64 elements at a time. PostgreSQL and SQL Server
+stream ordered chunks of up to 64 KiB each. They group up to 32 MiB of
+elements per query and stream a larger element on its own. Other providers
+materialize up to 1 MiB per batch and stream larger elements individually.
+
+The server keeps up to 256 KiB of staged data in memory and writes larger
+batches to a private temporary file. If it cannot create or extend the file,
+it keeps the remaining bytes in 64 KiB memory pages. The request's memory
+limit for staged data is `MaxGraphBytes`. Negotiated hashing can require a
+complete object group in memory. The request releases the file and pages
+when it ends.
+
+After verification the server rechecks access and the document lifecycle
+before capture or HTTP output. Capture and HTTP use the same
 verified bytes and exact `Content-Length`. The HTTP writer groups framing
 and data into blocks of up to 256 KiB and reads file ranges directly into
 the response pipe.

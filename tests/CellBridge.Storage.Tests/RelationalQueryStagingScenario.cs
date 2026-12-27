@@ -23,21 +23,24 @@ internal static class RelationalQueryStagingScenario
             all.Add(handle);
         }
         foreach (var reader in readers)
-            await VerifyResponseAsync(reader.Store, expected, all, reader.Commands, reader.ExpectedCommands);
+        {
+            await VerifyResponseAsync(reader.Store, expected, all, reader.Commands, reader.ExpectedCommands, writable: true);
+            await VerifyResponseAsync(reader.Store, expected, all, reader.Commands, reader.ExpectedCommands, writable: false);
+        }
     }
 
     private static async Task VerifyResponseAsync(IContentStore store, Dictionary<string, byte[]> expected,
-        List<ContentHandle> all, List<string> commands, int expectedCommands)
+        List<ContentHandle> all, List<string> commands, int expectedCommands, bool writable)
     {
         commands.Clear();
         var selected = all.OrderByDescending(handle => handle.Key, StringComparer.Ordinal).Append(all[^1])
             .Select((handle, i) => (Element: Element((uint)i), Handle: handle)).ToList();
         var response = new FsshttpbResponse { DataElementPackage = new() };
         response.DataElementPackage.DataElements.AddRange(selected.Select(entry => entry.Element));
-        await using var spool = new QueryResponseSpool();
+        await using var spool = new QueryResponseSpool(openFile: writable ? null : () => throw new UnauthorizedAccessException());
         await spool.StageAsync(store, selected, int.MaxValue, default);
         await spool.FlushAsync(default);
-        Assert.True(spool.IsOnDisk);
+        Assert.Equal(writable, spool.IsOnDisk);
         Assert.Equal(expectedCommands, commands.Count);
         Assert.All(commands, sql => Assert.StartsWith("SELECT", sql));
         Assert.All(selected, entry => Assert.Null(entry.Element.Data));

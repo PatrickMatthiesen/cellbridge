@@ -136,6 +136,114 @@ public sealed class MtomQueryResponseTests
     }
 
     [Fact]
+    public async Task ImmutableWrappersBorrowOnlyTheVerifiedBufferAndDetachTheParserCopy()
+    {
+        var content = new InMemoryContentStore();
+        var bytes = DocumentBytes(seed: 9, chunks: 1);
+        var handle = await content.WriteAsync(new MemoryStream(bytes));
+        var first = Payload(1);
+        var second = Payload(2);
+        await using var spool = new QueryResponseSpool(openFile: () => throw new InvalidOperationException("unexpected spill"));
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => spool.ReadWrapperAsync(content, first,
+            handle with { Sha256 = new string('0', 64) }, int.MaxValue, default).AsTask());
+        var parsed = await spool.ReadWrapperAsync(content, first, handle, int.MaxValue, default);
+        Assert.Equal(bytes, parsed.Data);
+        parsed.Data![0]++;
+        await spool.StageAsync(content, [(second, handle)], int.MaxValue, default);
+        Assert.True(spool.PayloadEquals(first, second, default));
+        Assert.Equal(bytes, spool.Materialize(first).Data);
+        Assert.Equal(bytes, await content.ReadVerifiedAsync(handle));
+        Assert.False(spool.IsOnDisk);
+    }
+
+    [Theory]
+    [InlineData("read-only")]
+    [InlineData("missing")]
+    [InlineData("full")]
+    public async Task UnavailableScratchStorageKeepsVerifiedBytesForCaptureAndWire(string failure)
+    {
+        var content = new BatchContent { TrackReads = true };
+        var bytes = DocumentBytes(seed: 12, chunks: 2);
+        var handle = await content.WriteAsync(new MemoryStream(bytes));
+        int opened = 0;
+        using var scratch = new CaptureDirectory();
+        Directory.CreateDirectory(scratch.Path);
+        await using var spool = new QueryResponseSpool(openFile: () =>
+        {
+            opened++;
+            return failure switch
+            {
+                "read-only" => throw new UnauthorizedAccessException(),
+                "missing" => throw new DirectoryNotFoundException(),
+                _ => new FullFile(Path.Combine(scratch.Path, "test")),
+            };
+        });
+        var prefix = Payload(1);
+        var body = Payload(2);
+        var suffix = Payload(3);
+        prefix.Data = [1, 2, 3];
+        spool.StageInline(prefix, default);
+        await spool.StageAsync(content, [(body, handle)], int.MaxValue, default);
+        suffix.Data = [4, 5];
+        spool.StageInline(suffix, default);
+        await spool.FlushAsync(default);
+        Assert.Equal(1, opened);
+        Assert.Equal(failure == "full", spool.IsOnDisk);
+        Assert.Equal(bytes, spool.Materialize(body).Data);
+        Assert.Equal(new byte[] { 1, 2, 3 }, spool.Materialize(prefix).Data);
+        Assert.Equal(new byte[] { 4, 5 }, spool.Materialize(suffix).Data);
+        var response = new FsshttpbResponse { DataElementPackage = new() { DataElements = { prefix, body, suffix } } };
+        var part = Assert.IsType<MtomResponseMessage.Part>(spool.PrepareAttachment(response, default));
+        using var capture = new MemoryStream();
+        await part.WriteToAsync(capture, default);
+        prefix.Data = [1, 2, 3];
+        body.Data = bytes;
+        suffix.Data = [4, 5];
+        var expected = response.ToByteArray(FsshttpbSerializationProfile.SharePoint13_11);
+        Assert.Equal(expected.LongLength, part.Length);
+        Assert.True(expected.AsSpan().SequenceEqual(capture.ToArray()));
+        using var wire = new MemoryStream();
+        var writer = System.IO.Pipelines.PipeWriter.Create(wire, new(leaveOpen: true));
+        using var output = new MtomPipeStream(writer);
+        await part.WriteToAsync(output, default);
+        await output.FlushAsync();
+        await writer.CompleteAsync();
+        Assert.True(expected.AsSpan().SequenceEqual(wire.ToArray()));
+        Assert.Single(content.StreamReads);
+    }
+
+    [Fact]
+    public async Task MissingScratchStorageStillEnforcesTheMemoryLimit()
+    {
+        var content = new BatchContent();
+        var handle = await content.WriteAsync(new MemoryStream(new byte[QueryResponseSpool.BatchBytes + 1]));
+        var element = Payload(1);
+        await using var spool = new QueryResponseSpool(QueryResponseSpool.BatchBytes, () => throw new IOException());
+        await Assert.ThrowsAsync<StorageQuotaExceededException>(() =>
+            spool.StageAsync(content, [(element, handle)], int.MaxValue, default).AsTask());
+        Assert.Same(element, spool.Materialize(element));
+    }
+
+    private static DataElement Payload(uint id) =>
+        new(DataElementType.ObjectDataBLOBDataElementData, new(id, Guid.NewGuid()), new(Guid.NewGuid(), 1));
+
+    private sealed class FullFile(string path) :
+        FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.Asynchronous)
+    {
+        private int _writes;
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken ct = default)
+        {
+            if (++_writes == 2)
+            {
+                await base.WriteAsync(bytes[..7], ct);
+                throw new IOException("The temporary volume filled up during a write.");
+            }
+            await base.WriteAsync(bytes, ct);
+        }
+    }
+
+    [Fact]
     public async Task BorrowedPayloadsMustPassLengthAndDigestChecksBeforePublication()
     {
         var content = new InMemoryContentStore();
@@ -184,6 +292,15 @@ public sealed class MtomQueryResponseTests
             Assert.Null(entry.Element.Data);
             Assert.Equal(entry.Handle.Length, spool.PayloadLength(entry.Element));
         });
+
+        // A later subrequest can read an early wrapper and then add more
+        // generated data. The read must not move the append position.
+        Assert.Equal(130, BitConverter.ToInt32(spool.Materialize(elements[130].Element).Data!));
+        var indexElement = Payload(133);
+        indexElement.Data = [1, 2, 3];
+        spool.StageInline(indexElement, default);
+        Assert.Equal(131, BitConverter.ToInt32(spool.Materialize(elements[131].Element).Data!));
+        Assert.Equal(new byte[] { 1, 2, 3 }, spool.Materialize(indexElement).Data);
     }
 
     [Theory]

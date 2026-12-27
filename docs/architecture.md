@@ -162,9 +162,10 @@ and provider contracts. The [protocol guide](protocol-version-decision.md#synchr
 explains changed-part selection, graph retention and materialization constraints.
 
 HTTP MTOM queries verify selected data elements in bounded batches. The
-service can borrow immutable buffers from the in-memory store. It stages
-other payloads in memory or a private temporary file and rechecks access
-after the last read and before sending headers. Capture and HTTP use the
+service borrows immutable buffers from the in-memory store and replays
+verified files directly from filesystem stores. It stages other payloads
+in memory or a private temporary file. It rechecks access after verification
+and before sending headers. Capture and HTTP use the
 same prepared message and exact content length.
 See [response serialization](protocol-version-decision.md#response-serialization)
 for buffer ownership and XML precedence.

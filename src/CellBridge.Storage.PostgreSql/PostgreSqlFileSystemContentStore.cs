@@ -7,7 +7,7 @@ using Npgsql;
 namespace CellBridge.Storage.PostgreSql;
 
 /// <summary>Registers immutable filesystem objects in PostgreSQL before publication.</summary>
-public sealed class PostgreSqlFileSystemContentStore : IContentStore, IContentVerificationSource, IPreparedContentWriter
+public sealed class PostgreSqlFileSystemContentStore : IContentStore, IContentVerificationSource, IImmutableFileContentSource, IPreparedContentWriter
 {
     private readonly DbContextOptions<CellBridgeDbContext> _options;
     private readonly PooledDbContextFactory<CellBridgeDbContext>? _contextFactory;
@@ -82,6 +82,9 @@ public sealed class PostgreSqlFileSystemContentStore : IContentStore, IContentVe
 
     ValueTask<Stream> IContentVerificationSource.OpenReadForVerificationAsync(ContentHandle handle, CancellationToken cancellationToken) =>
         ((IContentVerificationSource)_files).OpenReadForVerificationAsync(handle, cancellationToken);
+
+    ValueTask<FileStream> IImmutableFileContentSource.OpenVerifiedFileAsync(ContentHandle handle, CancellationToken cancellationToken) =>
+        ((IImmutableFileContentSource)_files).OpenVerifiedFileAsync(handle, cancellationToken);
 
     private CellBridgeDbContext CreateContext() =>
         _contextFactory?.CreateDbContext() ?? new CellBridgeDbContext(_options);

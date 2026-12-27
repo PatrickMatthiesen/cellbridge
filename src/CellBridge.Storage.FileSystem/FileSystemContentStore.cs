@@ -10,7 +10,7 @@ namespace CellBridge.Storage.FileSystem;
 /// never deleted. Shared must only be enabled for a backend whose flush and rename
 /// guarantees have been verified by the operator; it does not enable file sharing.
 /// </summary>
-public sealed class FileSystemContentStore : IContentStore, IContentVerificationSource, IPreparedContentWriter
+public sealed class FileSystemContentStore : IContentStore, IContentVerificationSource, IImmutableFileContentSource, IPreparedContentWriter
 {
     private const int BlockSize = 64 * 1024;
     private static readonly ArrayPool<byte> Buffers = ArrayPool<byte>.Create(BlockSize, maxArraysPerBucket: 4);
@@ -50,15 +50,31 @@ public sealed class FileSystemContentStore : IContentStore, IContentVerification
         foreach (var item in batch) await WritePreparedAsync(item, null, cancellationToken);
     }
 
-    internal ValueTask<ContentHandle> WritePreparedAsync(PreparedContent item,
+    internal async ValueTask<ContentHandle> WritePreparedAsync(PreparedContent item,
         Func<ContentHandle, CancellationToken, Task>? reserve, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        StorageLimits.Check("object bytes", item.Handle.Length, _maxObjectBytes);
-        return WriteCoreAsync(async output =>
+        var handle = item.Handle;
+        StorageLimits.Check("object bytes", handle.Length, _maxObjectBytes);
+        if (File.Exists(ObjectPath(handle.Key)))
+        {
+            await using var existing = await OpenVerifiedFileAsync(handle, ct);
+            if (reserve is not null)
+            {
+                ct.ThrowIfCancellationRequested();
+                await reserve(handle, ct);
+            }
+            ct.ThrowIfCancellationRequested();
+            // The writer that published this file may still be about to sync the directory.
+            FlushDirectory(_root);
+            ct.ThrowIfCancellationRequested();
+            return handle;
+        }
+
+        return await WriteCoreAsync(async output =>
         {
             await output.WriteAsync(item.Bytes, ct);
-            return item.Handle;
+            return handle;
         }, reserve, ct);
     }
 
@@ -144,6 +160,14 @@ public sealed class FileSystemContentStore : IContentStore, IContentVerification
         if (handle.Length <= BlockSize)
             return new MemoryStream(await this.ReadVerifiedAsync(handle, cancellationToken: cancellationToken), writable: false);
 
+        return await OpenVerifiedFileAsync(handle, cancellationToken);
+    }
+
+    ValueTask<FileStream> IImmutableFileContentSource.OpenVerifiedFileAsync(ContentHandle handle, CancellationToken cancellationToken) =>
+        OpenVerifiedFileAsync(handle, cancellationToken);
+
+    private async ValueTask<FileStream> OpenVerifiedFileAsync(ContentHandle handle, CancellationToken cancellationToken)
+    {
         var stream = OpenObject(handle, cancellationToken);
         try
         {

@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.CompilerServices;
 using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
@@ -8,7 +9,8 @@ using CellBridge.Storage.Abstractions;
 namespace CellBridge.AspNetCore;
 
 /// <summary>Request-owned storage for verified MTOM QueryChanges payloads.</summary>
-internal sealed class QueryResponseSpool : IAsyncDisposable
+internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 * 1024,
+    Func<FileStream>? openFile = null) : IAsyncDisposable
 {
     internal const int BatchBytes = 1024 * 1024;
     // Providers that stream individual rows can group more keys without
@@ -18,17 +20,19 @@ internal sealed class QueryResponseSpool : IAsyncDisposable
     internal const int MemoryBytes = 256 * 1024;
     private const int CopyBytes = 256 * 1024;
 
-    // A negative offset borrows a verified immutable array already owned by
-    // the in-memory store. All other offsets refer to request-owned storage.
-    private sealed record Extent(long Offset, int Length, ReadOnlyMemory<byte> Borrowed = default);
+    internal const int OpenFileLimit = 32;
+
+    // Keep verified files and immutable memory separate from temporary payloads.
+    private sealed record Extent(long Offset, int Length, ReadOnlyMemory<byte> Borrowed = default, Stream? File = null);
     private readonly ConditionalWeakTable<DataElement, Extent> _elements = new();
     private readonly Dictionary<string, (ContentHandle Handle, Extent Extent)> _verified = new(StringComparer.Ordinal);
     private readonly Dictionary<Guid, DocumentHead> _observedQueries = new();
-    private Stream _stream = new MemoryStream();
+    private readonly QueryPayloadBuffer _stream = new(maximumMemoryBytes, openFile);
+    private readonly List<Stream> _files = [];
     private byte[]? _copyBuffer;
 
     internal IReadOnlyDictionary<Guid, DocumentHead> ObservedQueries => _observedQueries;
-    internal bool IsOnDisk => _stream is FileStream;
+    internal bool IsOnDisk => _stream.IsOnDisk;
 
     internal void Observe(DocumentHead state)
     {
@@ -49,7 +53,6 @@ internal sealed class QueryResponseSpool : IAsyncDisposable
         }
 
         var batch = new List<ContentHandle>(BatchElements);
-        var immutable = content as IImmutableContentSource;
         var stager = content as IContentBatchStager;
         int batchLimit = stager is null ? BatchBytes : StreamedBatchBytes;
         long bytes = 0;
@@ -57,11 +60,14 @@ internal sealed class QueryResponseSpool : IAsyncDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (TryGetExtent(handle, out _)) continue;
-            if (immutable is not null)
+            if (content is IImmutableContentSource immutable)
             {
-                var payload = immutable.BorrowForVerification(handle, cancellationToken);
-                ContentStoreReader.Verify(handle, payload.Span);
-                _verified.Add(handle.Key, (handle, new(-1, payload.Length, payload)));
+                Borrow(immutable, handle, cancellationToken);
+                continue;
+            }
+            if (content is IImmutableFileContentSource files)
+            {
+                await VerifyFileAsync(files, handle, cancellationToken);
                 continue;
             }
             if (batch.Count == BatchElements || handle.Length > batchLimit - bytes)
@@ -90,7 +96,7 @@ internal sealed class QueryResponseSpool : IAsyncDisposable
             if (batch.Count == 0) return;
             if (stager is not null)
             {
-                var start = await PrepareAppendAsync(bytes, cancellationToken, streamChunks: true);
+                var start = _stream.PrepareAppend(bytes);
                 await using var staging = new ContentBatchStaging(_stream, IsOnDisk ? CopyBuffer : default);
                 await stager.StageAsync(batch, staging, cancellationToken);
                 await staging.CompleteAsync(cancellationToken);
@@ -107,9 +113,43 @@ internal sealed class QueryResponseSpool : IAsyncDisposable
         }
     }
 
+    private Extent Borrow(IImmutableContentSource content, ContentHandle handle, CancellationToken ct)
+    {
+        var bytes = content.BorrowForVerification(handle, ct);
+        ContentStoreReader.Verify(handle, bytes.Span);
+        var extent = new Extent(-1, bytes.Length, bytes);
+        _verified.Add(handle.Key, (handle, extent));
+        return extent;
+    }
+
+    private async ValueTask<Extent> VerifyFileAsync(IImmutableFileContentSource source, ContentHandle handle,
+        CancellationToken ct)
+    {
+        var file = await source.OpenVerifiedFileAsync(handle, ct);
+        Stream? replay = file;
+        if (handle.Length == 0 || _files.Count >= OpenFileLimit)
+        {
+            // A read-only view stays bound to the verified file even if its
+            // path is replaced after the descriptor closes.
+            await using (file)
+                replay = handle.Length == 0 ? null : MapFile(file, handle.Length);
+        }
+        if (replay is not null) _files.Add(replay);
+        var extent = new Extent(0, (int)handle.Length, File: replay);
+        _verified.Add(handle.Key, (handle, extent));
+        return extent;
+
+        static Stream MapFile(FileStream verified, long length)
+        {
+            using var mapping = MemoryMappedFile.CreateFromFile(verified, null, 0, MemoryMappedFileAccess.Read,
+                HandleInheritability.None, leaveOpen: true);
+            return mapping.CreateViewStream(0, length, MemoryMappedFileAccess.Read);
+        }
+    }
+
     private async ValueTask<Extent> AppendVerifiedAsync(ContentHandle handle, byte[] payload, CancellationToken ct)
     {
-        long offset = await PrepareAppendAsync(handle.Length, ct);
+        long offset = _stream.PrepareAppend(handle.Length);
         await _stream.WriteAsync(payload, ct);
         var extent = new Extent(offset, payload.Length);
         _verified.Add(handle.Key, (handle, extent));
@@ -119,10 +159,25 @@ internal sealed class QueryResponseSpool : IAsyncDisposable
     internal async ValueTask<DataElement> ReadWrapperAsync(IContentStore content, DataElement element, ContentHandle handle,
         long maxObjectBytes, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         ContentStoreReader.ValidateLength(handle, maxObjectBytes);
-        if (TryGetExtent(handle, out var extent))
+        if (!TryGetExtent(handle, out var extent))
         {
-            _elements.Add(element, extent!);
+            if (content is IImmutableContentSource immutable)
+                extent = Borrow(immutable, handle, cancellationToken);
+            else if (content is IImmutableFileContentSource files)
+                extent = await VerifyFileAsync(files, handle, cancellationToken);
+        }
+        if (extent is not null)
+        {
+            _elements.Add(element, extent);
+            if (extent.File is { } file)
+            {
+                var wrapper = GC.AllocateUninitializedArray<byte>(extent.Length);
+                file.Position = 0;
+                await file.ReadExactlyAsync(wrapper, cancellationToken);
+                return new(element.DataElementType, element.DataElementExtendedGuid, element.SerialNumber) { Data = wrapper };
+            }
             return Materialize(element);
         }
         // Graph traversal needs this wrapper immediately. Keep its verified
@@ -143,8 +198,9 @@ internal sealed class QueryResponseSpool : IAsyncDisposable
     internal void StageInline(DataElement element, CancellationToken cancellationToken)
     {
         if (element.Data is not { } payload) return;
-        long offset = PrepareAppend(payload.LongLength, cancellationToken);
-        _stream.Write(payload);
+        cancellationToken.ThrowIfCancellationRequested();
+        long offset = _stream.PrepareAppend(payload.LongLength);
+        _stream.Write(payload.AsSpan());
         _elements.Add(element, new(offset, payload.Length));
         element.Data = null;
     }
@@ -200,31 +256,39 @@ internal sealed class QueryResponseSpool : IAsyncDisposable
             await destination.WriteAsync(element.Data!, token);
             return;
         }
-        if (extent.Offset < 0)
-        {
-            await destination.WriteAsync(extent.Borrowed, token);
-            return;
-        }
-        if (_stream is MemoryStream memory)
-        {
-            await destination.WriteAsync(memory.GetBuffer().AsMemory((int)extent.Offset, extent.Length), token);
-            return;
-        }
-        if (destination is MtomPipeStream pipe && _stream is FileStream file)
-        {
-            await pipe.WriteFileRangeAsync(file, extent.Offset, extent.Length, token);
-            return;
-        }
-        var buffer = CopyBuffer;
-        Seek(extent.Offset);
-        for (int remaining = extent.Length; remaining > 0;)
+        for (int position = 0; position < extent.Length;)
         {
             token.ThrowIfCancellationRequested();
-            var block = buffer[..Math.Min(CopyBytes, remaining)];
-            await _stream.ReadExactlyAsync(block, token);
-            await destination.WriteAsync(block, token);
-            remaining -= block.Length;
+            var block = NextBlock(extent, position, extent.Length - position);
+            if (block.Source is null)
+                await destination.WriteAsync(block.Memory, token);
+            else if (destination is MtomPipeStream pipe && block.Source is FileStream file)
+                await pipe.WriteFileRangeAsync(file, block.Offset, block.Length, token);
+            else
+                await CopyRangeAsync(block.Source, block.Offset, block.Length, destination, token);
+            position += block.Length;
         }
+    }
+
+    private async ValueTask CopyRangeAsync(Stream source, long offset, int length, Stream destination, CancellationToken token)
+    {
+        var buffer = CopyBuffer;
+        source.Position = offset;
+        while (length > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            var block = buffer[..Math.Min(CopyBytes, length)];
+            await source.ReadExactlyAsync(block, token);
+            await destination.WriteAsync(block, token);
+            length -= block.Length;
+        }
+    }
+
+    private QueryPayloadBuffer.Block NextBlock(Extent extent, int position, int remaining)
+    {
+        if (extent.Offset < 0) return new(extent.Borrowed.Slice(position, remaining));
+        if (extent.File is not null) return new(extent.File, position, remaining);
+        return _stream.NextBlock(extent.Offset + position, remaining);
     }
 
     private bool TryGetExtent(ContentHandle handle, out Extent? extent)
@@ -241,7 +305,7 @@ internal sealed class QueryResponseSpool : IAsyncDisposable
 
     private async ValueTask ReadAndStageAsync(IContentStore content, ContentHandle handle, CancellationToken cancellationToken)
     {
-        await PrepareAppendAsync(handle.Length, cancellationToken, streamChunks: true);
+        _stream.PrepareAppend(handle.Length);
         await using var staging = new ContentBatchStaging(_stream, CopyBuffer);
         await content.StageVerifiedAsync(handle, staging, cancellationToken);
         await staging.CompleteAsync(cancellationToken);
@@ -251,55 +315,21 @@ internal sealed class QueryResponseSpool : IAsyncDisposable
 
     private Memory<byte> CopyBuffer => (_copyBuffer ??= ArrayPool<byte>.Shared.Rent(2 * CopyBytes)).AsMemory(0, 2 * CopyBytes);
 
-    private async ValueTask<long> PrepareAppendAsync(long length, CancellationToken cancellationToken, bool streamChunks = false)
-    {
-        long offset = _stream.Length;
-        if (_stream is MemoryStream memory && length > MemoryBytes - offset)
-        {
-            var file = CreateFile(streamChunks ? 1 : CopyBytes);
-            try { await file.WriteAsync(memory.GetBuffer().AsMemory(0, (int)offset), cancellationToken); }
-            catch { await file.DisposeAsync(); throw; }
-            memory.Dispose();
-            _stream = file;
-        }
-        Seek(offset);
-        return offset;
-    }
-
-    private long PrepareAppend(long length, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        long offset = _stream.Length;
-        if (_stream is MemoryStream memory && length > MemoryBytes - offset)
-        {
-            var file = CreateFile();
-            try { file.Write(memory.GetBuffer().AsSpan(0, (int)offset)); }
-            catch { file.Dispose(); throw; }
-            memory.Dispose();
-            _stream = file;
-        }
-        Seek(offset);
-        return offset;
-    }
-
-    private static FileStream CreateFile(int bufferSize = CopyBytes) => ConfidentialFileSystem.CreateFile(
-        Path.Combine(Path.GetTempPath(), "cellbridge-query-" + Guid.NewGuid().ToString("N") + ".tmp"),
-        options: FileOptions.Asynchronous | FileOptions.DeleteOnClose, bufferSize: bufferSize);
-
     private void Read(Extent extent, int position, Span<byte> bytes)
     {
-        if (extent.Offset < 0)
+        while (!bytes.IsEmpty)
         {
-            extent.Borrowed.Span.Slice(position, bytes.Length).CopyTo(bytes);
-            return;
+            var block = NextBlock(extent, position, bytes.Length);
+            if (block.Source is null)
+                block.Memory.Span.CopyTo(bytes);
+            else
+            {
+                block.Source.Position = block.Offset;
+                block.Source.ReadExactly(bytes[..block.Length]);
+            }
+            position += block.Length;
+            bytes = bytes[block.Length..];
         }
-        Seek(extent.Offset + position);
-        _stream.ReadExactly(bytes);
-    }
-
-    private void Seek(long offset)
-    {
-        if (_stream.Position != offset) _stream.Position = offset;
     }
 
     internal Task FlushAsync(CancellationToken cancellationToken) => _stream.FlushAsync(cancellationToken);
@@ -311,6 +341,8 @@ internal sealed class QueryResponseSpool : IAsyncDisposable
             ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
             _copyBuffer = null;
         }
+        foreach (var file in _files) file.Dispose();
+        _files.Clear();
         return _stream.DisposeAsync();
     }
 }

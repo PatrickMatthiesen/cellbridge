@@ -267,6 +267,40 @@ public sealed partial class OfficeRealTimeMultipleHostTests(OfficeRealTimeMultip
     }
 
     [Fact]
+    public async Task Rtc_heartbeats_and_authorization_continue_under_full_protocol_admission()
+    {
+        await using var fixture = await Fixture.StartAsync(backend, distributedHosts: 1, configure: options =>
+        {
+            options.MaxConcurrentRequests = options.MaxConcurrentRequestsPerSubject = 2;
+            options.MaxQueuedRequests = options.MaxQueuedRequestsPerSubject = 0;
+        });
+        var host = fixture.First;
+        var file = await fixture.CreateDocumentAsync();
+        Guid client = await fixture.JoinCoauthoringAsync(file.Path);
+        string ticket = await fixture.GetDocumentTicketAsync(host, file.Path);
+
+        var admission = host.App.Services.GetRequiredService<ProtocolRequestAdmission>();
+        string subject = TestActor.Value.Identity.Subject;
+        using var first = (await admission.AcquireAsync(subject)).Lease;
+        using var second = (await admission.AcquireAsync(subject)).Lease;
+        Assert.NotNull(first);
+        Assert.NotNull(second);
+        using var rejected = await host.Http.GetAsync(file.Path);
+        Assert.Equal(HttpStatusCode.TooManyRequests, rejected.StatusCode);
+
+        await using var peer = await fixture.ConnectAsync(host, ticket, client);
+        await WaitUntilAsync(() =>
+        {
+            var diagnostics = host.Scheduler.Diagnostics;
+            return diagnostics.HeartbeatCalls >= 2 && diagnostics.AuthorizationSweeps >= 1 && diagnostics.ActiveWorkers == 0;
+        }, TimeSpan.FromSeconds(15));
+        var presence = await peer.Connection.InvokeAsync<Dictionary<string, string>>("GetCompletePresenceState")
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(presence);
+        Assert.False(peer.Closed.Task.IsCompleted);
+    }
+
+    [Fact]
     public async Task Ticket_expiry_closes_the_socket_and_protocol_renewal_reconnects()
     {
         await using var fixture = await Fixture.StartAsync(backend);
@@ -883,14 +917,14 @@ public sealed partial class OfficeRealTimeMultipleHostTests(OfficeRealTimeMultip
         }
 
         internal static async Task<Fixture> StartAsync(SharedBackendFixture backend, int distributedHosts = 2,
-            bool includeLocalHost = false, bool faultableFirstHost = false)
+            bool includeLocalHost = false, bool faultableFirstHost = false, Action<CellBridgeOptions>? configure = null)
         {
             var result = new Fixture(backend.PostgresConnection, backend.RedisConnection);
             try
             {
                 for (int i = 0; i < distributedHosts; i++)
-                    await result.StartHostAsync(distributed: true, faultable: faultableFirstHost && i == 0);
-                if (includeLocalHost) result.local = await result.StartHostAsync(distributed: false);
+                    await result.StartHostAsync(distributed: true, faultable: faultableFirstHost && i == 0, configure: configure);
+                if (includeLocalHost) result.local = await result.StartHostAsync(distributed: false, configure: configure);
                 return result;
             }
             catch
@@ -900,7 +934,7 @@ public sealed partial class OfficeRealTimeMultipleHostTests(OfficeRealTimeMultip
             }
         }
 
-        private async Task<Host> StartHostAsync(bool distributed, bool faultable = false)
+        private async Task<Host> StartHostAsync(bool distributed, bool faultable = false, Action<CellBridgeOptions>? configure = null)
         {
             var dataSource = NpgsqlDataSource.Create(postgresConnection);
             var limits = new StorageLimits();
@@ -922,6 +956,7 @@ public sealed partial class OfficeRealTimeMultipleHostTests(OfficeRealTimeMultip
                     options.OfficeRealTimeRedisNamespace = roomNamespace;
                 }
                 options.PublicOrigin = PublicOrigin;
+                configure?.Invoke(options);
             });
             if (faultable)
             {
