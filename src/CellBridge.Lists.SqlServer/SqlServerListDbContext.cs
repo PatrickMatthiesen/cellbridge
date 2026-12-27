@@ -32,8 +32,12 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
     internal DbSet<SavedViewRow> SavedViews => Set<SavedViewRow>();
     internal DbSet<AuditEventRow> AuditEvents => Set<AuditEventRow>();
 
+    internal const string RecordIdKey = "RecordIdKey";
+    private static Guid ReadRecordIdKey(byte[] bytes) => new(bytes, bigEndian: true);
+
     internal static DateTimeOffset ClockTimestamp() => throw new NotSupportedException("SQL mapping only.");
 
+    internal static string? JsonValue(string json, string path) => throw new NotSupportedException("SQL mapping only.");
     internal static string? ScalarKey(string json, string field, int type) => throw new NotSupportedException("SQL mapping only.");
     internal static string UuidKey(Guid value) => throw new NotSupportedException("SQL mapping only.");
     internal static int? KeyCompare(string? left, string? right) => throw new NotSupportedException("SQL mapping only.");
@@ -56,8 +60,13 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
                 false, [false, false], typeof(DateTimeOffset), new DateTimeOffsetTypeMapping("datetimeoffset", System.Data.DbType.DateTimeOffset)));
         modelBuilder.HasDbFunction(() => ScalarKey(default!, default!, default))
             .HasName("scalar_key").HasSchema(Schema);
+        modelBuilder.HasDbFunction(() => JsonValue(default!, default!))
+            .HasName("JSON_VALUE").IsBuiltIn();
+        // List and view discovery also use canonical order. Record pages use the indexed key below.
         modelBuilder.HasDbFunction(() => UuidKey(default))
-            .HasName("uuid_key").HasSchema(Schema);
+            .HasTranslation(args => new CollateExpression(new SqlFunctionExpression("CONVERT",
+                [new SqlFragmentExpression("nvarchar(36)"), args[0]], true, [false, true], typeof(string),
+                new StringTypeMapping("nvarchar(36)", System.Data.DbType.String)), "Latin1_General_100_BIN2"));
         modelBuilder.HasDbFunction(() => KeyCompare(default, default))
             .HasName("key_compare").HasSchema(Schema);
 
@@ -123,6 +132,15 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
             table.HasCheckConstraint("records_revision_check", "revision > 0");
             table.HasCheckConstraint("records_number_check", "number > 0");
         });
+        // uniqueidentifier sorts by the trailing bytes first. Decode the UUID's hex
+        // digits in canonical order and store the resulting bytes only in the index.
+        // record_id is required. ISNULL makes SQL Server report the same nullability for the key.
+        modelBuilder.Entity<RecordRow>().Property<Guid>(RecordIdKey)
+            .HasColumnName("record_id_key").HasColumnType("binary(16)")
+            .HasConversion(id => id.ToByteArray(true), bytes => ReadRecordIdKey(bytes))
+            .HasComputedColumnSql("ISNULL(CONVERT(binary(16), REPLACE(CONVERT(char(36), [record_id]), '-', ''), 2), 0x)", stored: false);
+        modelBuilder.Entity<RecordRow>().HasIndex(nameof(RecordRow.WorkspaceId), nameof(RecordRow.ListId), RecordIdKey)
+            .HasDatabaseName("records_by_uuid");
         modelBuilder.Entity<RecordRow>().Property(x => x.ValuesJson).HasColumnType("nvarchar(max)");
         modelBuilder.Entity<SavedViewRow>().Property(x => x.Definition).HasColumnType("nvarchar(max)");
         modelBuilder.Entity<AuditEventRow>().Property(x => x.Id).UseIdentityColumn();
@@ -132,6 +150,8 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
         modelBuilder.Entity<AuditEventRow>().Property(x => x.Security).HasDefaultValue(false);
         modelBuilder.Entity<RecordRow>().HasAlternateKey(x => new { x.WorkspaceId, x.ListId, x.Number })
             .HasName("records_workspace_id_list_id_number_key");
+        modelBuilder.Entity<CreateReceiptRow>().HasIndex(x => new { x.WorkspaceId, x.ExpiresUtc })
+            .HasDatabaseName("create_receipts_by_expiry");
         modelBuilder.Entity<RecordReferenceRow>().HasIndex(x => new { x.WorkspaceId, x.TargetListId, x.TargetRecordId })
             .HasDatabaseName("record_references_by_target");
 

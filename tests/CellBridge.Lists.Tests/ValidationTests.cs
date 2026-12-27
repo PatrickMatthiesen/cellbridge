@@ -107,9 +107,28 @@ public class ValidationTests
         Assert.Null(limits.MaxAuditEvents);
         limits.Validate();
         new ListLimits { MaxRecordsPerList = 200000, MaxWorkspaceBytes = 4L * 1024 * 1024 * 1024, MaxAuditEvents = 1000000 }.Validate();
-        Assert.Throws<ArgumentException>(() => new ListLimits { MaxRecordsPerList = 0 }.Validate());
-        Assert.Throws<ArgumentException>(() => new ListLimits { MaxWorkspaceBytes = -1 }.Validate());
-        Assert.Throws<ArgumentException>(() => new ListLimits { MaxAuditEvents = 0 }.Validate());
+    }
+
+    [Fact]
+    public void Invalid_limits_identify_the_setting()
+    {
+        Check(nameof(ListLimits.MaxFields), new() { MaxFields = 0 });
+        Check(nameof(ListLimits.MaxLists), new() { MaxLists = 0 });
+        Check(nameof(ListLimits.MaxRecordBytes), new() { MaxRecordBytes = 0 });
+        Check(nameof(ListLimits.MaxRecordsPerList), new() { MaxRecordsPerList = 0 });
+        Check(nameof(ListLimits.MaxWorkspaceBytes), new() { MaxWorkspaceBytes = -1 });
+        Check(nameof(ListLimits.MaxPageSize), new() { MaxPageSize = 0 });
+        Check(nameof(ListLimits.MaxFilters), new() { MaxFilters = 0 });
+        Check(nameof(ListLimits.MaxViewsPerList), new() { MaxViewsPerList = 0 });
+        Check(nameof(ListLimits.MaxSchemaVersions), new() { MaxSchemaVersions = 0 });
+        Check(nameof(ListLimits.MaxAuditEvents), new() { MaxAuditEvents = 0 });
+        Check(nameof(ListLimits.MaxSecurityAuditEvents), new() { MaxSecurityAuditEvents = 0 });
+        Check(nameof(ListLimits.ReceiptLifetime), new() { ReceiptLifetime = TimeSpan.Zero });
+        Check(nameof(ListLimits.StatementTimeout), new() { StatementTimeout = TimeSpan.Zero });
+        Check(nameof(ListLimits.StatementTimeout), new() { StatementTimeout = TimeSpan.FromMilliseconds(int.MaxValue + 1L) });
+
+        static void Check(string name, ListLimits limits) =>
+            Assert.Throws<ArgumentOutOfRangeException>(name, limits.Validate);
     }
 
     [Fact]

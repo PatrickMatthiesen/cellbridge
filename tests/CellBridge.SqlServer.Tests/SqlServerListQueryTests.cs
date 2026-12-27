@@ -9,6 +9,41 @@ namespace CellBridge.SqlServer.Tests;
 
 public sealed partial class SqlServerListEngineTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DefaultPagesOrderAndSeekDirectlyOnCanonicalUuidKey(bool descending)
+    {
+        var observer = new RecordCommands();
+        var env = await SetupAsync(observer);
+        var list = await env.CreateListAsync();
+        Guid[] ids = [
+            Guid.Parse("000000ff-ffff-ffff-ffff-ffffffffffff"),
+            Guid.Parse("00000100-0000-0000-0000-000000000001"),
+            Guid.Parse("80000000-0000-0000-0000-000000000000")
+        ];
+        foreach (var id in ids)
+            await env.Engine.CreateRecordAsync(Admin, env.Workspace, list.Id, Request(list) with { Id = id });
+        if (descending) Array.Reverse(ids);
+        observer.Commands.Clear();
+        var query = new ListQuery(Descending: descending, Limit: 1);
+        var first = await env.Engine.QueryAsync(Admin, env.Workspace, list.Id, query);
+        Assert.Equal(ids[0], first.NextRecordId);
+        var next = await env.Engine.QueryAsync(Admin, env.Workspace, list.Id, query with { AfterRecordId = first.NextRecordId });
+        Assert.Equal(ids[1], next.NextRecordId);
+        Assert.Equal(2, observer.Commands.Count);
+        Assert.All(observer.Commands, sql =>
+        {
+            Assert.Matches(@"ORDER BY \[\w+\]\.\[record_id_key\]" + (descending ? " DESC" : ""), sql);
+            Assert.DoesNotContain("uuid_key", sql);
+            Assert.DoesNotContain("CONVERT", sql);
+        });
+        Assert.Matches(@"\[record_id_key\] " + (descending ? "<" : ">") + @" \[\w+\]\.\[record_id_key\]", observer.Commands[1]);
+        Assert.Empty((await env.Engine.QueryAsync(Admin, env.Workspace, list.Id, query with { AfterRecordId = ids[^1] })).Records);
+        await env.Engine.DeleteRecordAsync(Admin, env.Workspace, list.Id, ids[0], 1);
+        await Failure(ListFailure.Validation, () => env.Engine.QueryAsync(Admin, env.Workspace, list.Id, query with { AfterRecordId = ids[0] }));
+    }
+
     [Fact]
     public async Task ExactQueryKeysPreserveDecimalDomainUtf16LongTextAndTimestampPaging()
     {
@@ -140,7 +175,13 @@ public sealed partial class SqlServerListEngineTests
         Assert.Equal(ids[1], Assert.Single(second.Records).Id);
         Assert.NotEmpty(observer.Commands);
         Assert.All(observer.Commands, sql => Assert.Contains("TOP(", sql.Replace(" ", "")));
-        Assert.Contains(observer.Commands, sql => sql.Contains("scalar_key", StringComparison.Ordinal) && sql.Contains("ORDER BY", StringComparison.Ordinal));
+        Assert.All(observer.Commands, sql =>
+        {
+            Assert.Contains("JSON_VALUE", sql);
+            Assert.Contains("ORDER BY", sql);
+            Assert.DoesNotContain("scalar_key", sql);
+            Assert.DoesNotContain("uuid_key", sql);
+        });
         await env.Engine.UpdateRecordAsync(Admin, env.Workspace, list.Id, ids[0], new(1, 1, [new(field.Id, JsonValue.Create(4))]));
         Assert.Empty((await env.Engine.QueryAsync(Admin, env.Workspace, list.Id, query with { AfterRecordId = ids[0] })).Records);
         await Failure(ListFailure.Validation, () => env.Engine.QueryAsync(Admin, env.Workspace, list.Id,
@@ -184,7 +225,9 @@ public sealed partial class SqlServerListEngineTests
             Assert.Contains("TOP(", sql.Replace(" ", ""));
             Assert.DoesNotContain(value, sql);
             Assert.Contains(3, parameters);
-            Assert.Contains(new JsonObject { [field.Id.ToString("D")] = value }.ToJsonString(), parameters);
+            Assert.Contains(value + "\0", parameters);
+            Assert.DoesNotContain("uuid_key", sql);
+            Assert.DoesNotContain("key_compare", sql);
             if (previousSql is not null) Assert.Equal(previousSql, sql);
             previousSql = sql;
         }

@@ -1,5 +1,6 @@
 using System.Data.Common;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
@@ -38,21 +39,6 @@ internal sealed partial class EfListEngine
         }
     }
 
-    private async Task LockAuthorizationAsync(SqlServerListDbContext db, Guid workspaceId, bool exclusive, bool mutation,
-        OperationAuthorization? authorization, CancellationToken ct)
-    {
-        await SqlServerListDatabase.LockAsync(db, SqlServerListDatabase.WorkspaceLock(workspaceId), exclusive || mutation, _limits, ct);
-        await RequireAnchorAsync(db, workspaceId, authorization, authorization is not null, ct);
-    }
-
-    // The workspace lock already protects these rows for the whole operation.
-    private static Task LockQuotaAsync(DbConnection connection, DbTransaction transaction, Guid workspaceId, CancellationToken ct) => Task.CompletedTask;
-    private static Task LockWorkspaceMutationAsync(DbConnection connection, DbTransaction transaction, Guid workspaceId, CancellationToken ct) => Task.CompletedTask;
-    private static Task LockListSchemaSharedAsync(DbConnection connection, DbTransaction transaction, Guid workspaceId, Guid listId, CancellationToken ct) => Task.CompletedTask;
-    private static Task LockListExclusiveAsync(DbConnection connection, DbTransaction transaction, Guid workspaceId, Guid listId, CancellationToken ct) => Task.CompletedTask;
-    private static Task LockCreateStateAsync(DbConnection connection, DbTransaction transaction, Guid workspaceId, Guid listId, CancellationToken ct) => Task.CompletedTask;
-    private Task LockRecordAsync(SqlServerListDbContext db, Guid workspaceId, Guid listId, Guid recordId, bool deleteLock, CancellationToken ct) => Task.CompletedTask;
-
     private static Task ConfigureWorkspaceAsync(DbConnection connection, DbTransaction transaction, Guid workspaceId, CancellationToken ct) => Task.CompletedTask;
     private static Task<long> CanonicalJsonBytesAsync(SqlServerListDbContext db, string json, CancellationToken ct) =>
         Task.FromResult((long)Encoding.UTF8.GetByteCount(JsonNode.Parse(json)!.ToJsonString()));
@@ -72,11 +58,19 @@ internal sealed partial class EfListEngine
     private static async Task<HashSet<Guid>> LockReferenceTargetsAsync(SqlServerListDbContext db,
         Guid workspaceId, ReferenceAssignment[] ordered, Guid[] lockableFieldIds, CancellationToken ct)
     {
-        var found = new HashSet<Guid>();
-        foreach (var reference in ordered.Where(reference => lockableFieldIds.Contains(reference.FieldId)))
-            if (await db.Records.AsNoTracking().AnyAsync(row => row.WorkspaceId == workspaceId &&
-                row.ListId == reference.TargetListId && row.RecordId == reference.TargetRecordId, ct)) found.Add(reference.FieldId);
-        return found;
+        if (lockableFieldIds.Length == 0) return [];
+        var fields = lockableFieldIds.ToHashSet();
+        var targets = JsonSerializer.Serialize(ordered.Where(reference => fields.Contains(reference.FieldId))
+            .Select(reference => new { reference.FieldId, reference.TargetListId, reference.TargetRecordId }));
+        // Keep each field paired with its exact target, including repeated targets.
+        return await db.Database.SqlQuery<Guid>($"""
+            SELECT t.FieldId AS [Value]
+            FROM OPENJSON({targets}) WITH (
+                FieldId uniqueidentifier, TargetListId uniqueidentifier, TargetRecordId uniqueidentifier
+            ) AS t
+            JOIN cellbridge_lists.records AS r ON r.workspace_id = {workspaceId}
+                AND r.list_id = t.TargetListId AND r.record_id = t.TargetRecordId
+            """).ToHashSetAsync(ct);
     }
 
     private static bool IsUniqueViolation(Exception ex) => ex is SqlException { Number: 2601 or 2627 } || ex.InnerException is not null && IsUniqueViolation(ex.InnerException);

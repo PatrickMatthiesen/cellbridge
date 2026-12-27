@@ -77,12 +77,20 @@ public sealed class ListLimits
 
     public void Validate()
     {
-        if (MaxFields <= 0 || MaxLists <= 0 || MaxRecordBytes <= 0 || MaxRecordsPerList is <= 0 ||
-            MaxWorkspaceBytes is <= 0 || MaxPageSize <= 0 || MaxFilters <= 0 || MaxViewsPerList <= 0 ||
-            MaxSchemaVersions <= 0 || MaxAuditEvents is <= 0 || MaxSecurityAuditEvents <= 0 ||
-            ReceiptLifetime <= TimeSpan.Zero || StatementTimeout <= TimeSpan.Zero ||
-            StatementTimeout.TotalMilliseconds > int.MaxValue)
-            throw new ArgumentException("Configured list limits and retention must be positive and statement timeout must fit a millisecond integer.");
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxFields);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxLists);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxRecordBytes);
+        if (MaxRecordsPerList is <= 0) throw new ArgumentOutOfRangeException(nameof(MaxRecordsPerList));
+        if (MaxWorkspaceBytes is <= 0) throw new ArgumentOutOfRangeException(nameof(MaxWorkspaceBytes));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxPageSize);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxFilters);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxViewsPerList);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxSchemaVersions);
+        if (MaxAuditEvents is <= 0) throw new ArgumentOutOfRangeException(nameof(MaxAuditEvents));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxSecurityAuditEvents);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(ReceiptLifetime, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(StatementTimeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(StatementTimeout, TimeSpan.FromMilliseconds(int.MaxValue));
     }
 }
 

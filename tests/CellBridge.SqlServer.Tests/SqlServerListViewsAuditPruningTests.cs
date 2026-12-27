@@ -130,6 +130,38 @@ public sealed partial class SqlServerListEngineTests
     }
 
     [Fact]
+    public async Task NewCreatesReclaimExpiredReceiptsExactlyOnceWithoutRetryingTheOldId()
+    {
+        var env = await SetupAsync();
+        var list = await env.CreateListAsync();
+        var request = Request(list);
+        var empty = await env.SnapshotAsync(list.Id);
+        await env.Engine.CreateRecordAsync(Admin, env.Workspace, list.Id, request);
+        var before = await env.SnapshotAsync(list.Id);
+        var charge = before.Bytes - empty.Bytes;
+        var reclaimed = 192 + Encoding.UTF8.GetByteCount(Admin.Subject) +
+            Encoding.UTF8.GetByteCount(ListValidation.CreateDigest(request));
+        await using (var scope = await SqlServerListWorkspaceTransaction.OpenAsync(env.AdminOptions, env.Workspace))
+        {
+            (await scope.Context.CreateReceipts.SingleAsync()).ExpiresUtc = await SqlServerListDatabase.ClockAsync(scope.Context, default);
+            await scope.Context.SaveChangesAsync();
+            await scope.CommitAsync();
+        }
+        var budget = before.Bytes + 2 * charge - reclaimed;
+        var quota = new SqlServerListEngine(env.RuntimeOptions, new ListLimits { MaxWorkspaceBytes = budget });
+        var fresh = new[] { Request(list), Request(list) };
+        await Task.WhenAll(fresh.Select(value => quota.CreateRecordAsync(Admin, env.Workspace, list.Id, value)));
+        var after = await env.SnapshotAsync(list.Id);
+        Assert.Equal(budget, after.Bytes);
+        Assert.Equal(2, after.Receipts);
+        Assert.Equal(3, after.Claims);
+        await Failure(ListFailure.Conflict, () => quota.CreateRecordAsync(Admin, env.Workspace, list.Id, request));
+        foreach (var value in fresh)
+            Assert.True((await quota.CreateRecordAsync(Admin, env.Workspace, list.Id, value)).Replayed);
+        Assert.Equal(after, await env.SnapshotAsync(list.Id));
+    }
+
+    [Fact]
     public async Task ExpirationPrunesOnlyAfterWriteAuthorityReclaimsQuotaOnceAndNeverReleasesIdentity()
     {
         var env = await SetupAsync();
@@ -150,7 +182,8 @@ public sealed partial class SqlServerListEngineTests
         var fresh = request with { Id = Guid.NewGuid() };
         var max = before.Bytes + createBytes - 1;
         var quota = new SqlServerListEngine(env.RuntimeOptions, new ListLimits { MaxWorkspaceBytes = max });
-        await Failure(ListFailure.Limit, () => quota.CreateRecordAsync(Admin, env.Workspace, list.Id, fresh));
+        var insufficient = new SqlServerListEngine(env.RuntimeOptions, new ListLimits { MaxWorkspaceBytes = before.Bytes });
+        await Failure(ListFailure.Limit, () => insufficient.CreateRecordAsync(Admin, env.Workspace, list.Id, fresh));
         await Failure(ListFailure.NotFound, () => env.Engine.CreateRecordAsync(new("reader"), env.Workspace, list.Id, request));
         Assert.Equal(before, await env.SnapshotAsync(list.Id));
         await Failure(ListFailure.Unavailable, () => new SqlServerListEngine(env.OptionsWith(new SuppressAllSaves()))

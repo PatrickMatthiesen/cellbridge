@@ -27,7 +27,7 @@ internal sealed partial class EfListEngine
             else if (workspace.AuthorizationMode != "builtin")
                 throw Conflict("The workspace has a different immutable authorization anchor.");
             else workspace.Name = name;
-            var membership = await db.Memberships.SingleOrDefaultAsync(row => row.WorkspaceId == workspaceId && row.Subject == administratorSubject, ct);
+            var membership = await MembershipsFor(db, administratorSubject).SingleOrDefaultAsync(row => row.WorkspaceId == workspaceId, ct);
             if (membership is null)
             {
                 membership = new MembershipRow { WorkspaceId = workspaceId, Subject = administratorSubject };

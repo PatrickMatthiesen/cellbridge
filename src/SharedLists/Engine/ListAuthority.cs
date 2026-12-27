@@ -19,8 +19,8 @@ internal sealed partial class EfListEngine
             var administrator = await AuthorizeMemberAsync(db, workspaceId, actor.Subject, ct, null);
             if (!administrator.CanManageGrants) throw Forbidden();
             await _locks.QuotaAsync(db, workspaceId, ct);
-            var existing = await db.Memberships.SingleOrDefaultAsync(
-                row => row.WorkspaceId == workspaceId && row.Subject == subject, ct);
+            var existing = await MembershipsFor(db, subject).SingleOrDefaultAsync(
+                row => row.WorkspaceId == workspaceId, ct);
             bool? oldCreate = existing?.CanCreateLists;
             bool? oldManage = existing?.CanManageGrants;
             var reduction = oldCreate is not null && (!member || oldCreate.Value && !canCreateLists || oldManage!.Value && !canManageGrants);
@@ -39,15 +39,14 @@ internal sealed partial class EfListEngine
             }
             else if (oldCreate is not null)
             {
-                var grantCount = await db.ListGrants.LongCountAsync(
-                    row => row.WorkspaceId == workspaceId && row.Subject == subject, ct);
-                db.ListGrants.RemoveRange(await db.ListGrants.Where(row => row.WorkspaceId == workspaceId && row.Subject == subject).ToListAsync(ct));
+                var grants = await GrantsFor(db, subject).Where(row => row.WorkspaceId == workspaceId).ToListAsync(ct);
+                db.ListGrants.RemoveRange(grants);
                 await SaveRequiredAsync(db, ct);
                 db.Memberships.Remove(existing!);
                 await SaveRequiredAsync(db, ct);
                 var subjectBytes = System.Text.Encoding.UTF8.GetByteCount(subject);
                 await ReserveStorageAsync(db, workspaceId,
-                    -(128 + subjectBytes + grantCount * (80 + subjectBytes)), ct);
+                    -(128 + subjectBytes + grants.Count * (80L + subjectBytes)), ct);
             }
             await AuditAsync(db, connection, transaction, workspaceId, actor.Subject,
                 member ? "membership.set" : "membership.remove", null, null, null, Array.Empty<Guid>(), reduction, ct, subject);
@@ -70,11 +69,11 @@ internal sealed partial class EfListEngine
             await _locks.QuotaAsync(db, workspaceId, ct);
             if (!await db.Lists.AnyAsync(row => row.WorkspaceId == workspaceId && row.ListId == listId, ct))
                 throw NotFound();
-            if (access != ListAccess.None && !await db.Memberships.AnyAsync(
-                    row => row.WorkspaceId == workspaceId && row.Subject == subject, ct))
+            if (access != ListAccess.None && !await MembershipsFor(db, subject).AnyAsync(
+                    row => row.WorkspaceId == workspaceId, ct))
                 throw Validation("The grant subject is not a workspace member.");
-            var existing = await db.ListGrants.SingleOrDefaultAsync(row => row.WorkspaceId == workspaceId &&
-                row.ListId == listId && row.Subject == subject, ct);
+            var existing = await GrantsFor(db, subject).SingleOrDefaultAsync(row => row.WorkspaceId == workspaceId &&
+                row.ListId == listId, ct);
             var old = (ListAccess)(existing?.Access ?? 0);
             var reduction = (old & access) != old;
             if (access == ListAccess.None)

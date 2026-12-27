@@ -45,10 +45,15 @@ internal sealed partial class EfListEngine
         _ => Substitute<Func<string?, string?, int>>((a,b) => PostgreSqlListDbContext.CCompare(a,b), left, right)
     };
 
-    private static Expression NumericComparison(Expression left, Expression right) => Expression.Condition(
-        Expression.OrElse(Expression.Equal(left, Expression.Constant(null, left.Type)), Expression.Equal(right, Expression.Constant(null, right.Type))),
-        Expression.Constant(null, typeof(int?)), Expression.Condition(Expression.Equal(left,right), Expression.Constant((int?)0, typeof(int?)),
-            Expression.Condition(Expression.LessThan(left,right), Expression.Constant((int?)-1, typeof(int?)), Expression.Constant((int?)1, typeof(int?)))));
+    private static Expression? FilterEquality(ListField field, RecordFilter filter, Expression row)
+    {
+        if (field.Type is not (ListFieldType.Text or ListFieldType.Choice or ListFieldType.Reference or
+            ListFieldType.Date or ListFieldType.Timestamp)) return null;
+        // These representations are canonical, so equality needs no sort key.
+        var text = JsonSerializer.Deserialize<string>(filter.Value!.ToJsonString());
+        return Substitute<Func<string?, bool>>(value => EF.Functions.Collate(value!, "C") == text,
+            JsonScalar(field, row));
+    }
 
     private static Expression FilterComparison(ListField field, RecordFilter filter, Expression row)
     {

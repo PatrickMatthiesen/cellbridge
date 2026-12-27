@@ -236,9 +236,17 @@ so restart the query.
 Both database providers compile filters, typed ordering and keyset pagination
 into parameterized SQL. Only one page and its look-ahead row cross the database
 connection. Queries preserve exact integer/decimal values, 100 ns timestamp
-precision and UTF-16 ordinal text comparison. Ordered text expressions have a
-higher database cost than UUID/numeric paging. Index selection remains an
-operator decision based on the actual fields and query workload.
+precision and UTF-16 ordinal text comparison. PostgreSQL compares text for
+equality under the C collation and builds UTF-16 keys for ordered comparisons.
+SQL Server indexes a computed 16-byte key in canonical UUID order within each
+workspace and list. Default record pages can seek from the cursor and read in
+either direction. The index adds storage and write cost, but the table does
+not store a second copy of the key. Runtime checks require SQL Server's
+[session settings for indexed computed columns](https://learn.microsoft.com/en-us/sql/relational-databases/indexes/indexes-on-computed-columns#set-option-requirements).
+SQL Server uses binary UTF-16 comparison with a terminator to distinguish
+trailing spaces and reads long text with `OPENJSON` to avoid the 4,000
+character limit of `JSON_VALUE`.
+Choose additional indexes based on the actual fields and query workload.
 
 GET `/{listId}/export.csv` or `/{listId}/export.xlsx` below the list API root.
 Only `limit` and `fields` query parameters are supported; `fields` is a
@@ -325,8 +333,8 @@ supplied options. Use a non-retrying EF execution strategy. The provider rejects
 `EnableRetryOnFailure` because its explicit transactions and create receipts own
 retry behavior after uncertain outcomes.
 
-The PostgreSQL provider requires list schema version 4. Before upgrading an
-installation at version 1, 2 or 3, stop every old list host and integration
+The PostgreSQL provider requires list schema version 5. Before upgrading an
+installation at version 1, 2, 3 or 4, stop every old list host and integration
 worker, back up the list schema, and run `InitializeAsync` with operator credentials. Setup creates
 per-list counters and normalized reference links, then recalculates each
 workspace's logical byte usage from its retained version 1 rows. This one-time
@@ -335,10 +343,11 @@ did not charge, without charging rows again if a later version 1 build already
 corrected them. Setup then adds the immutable authorization mode, domain, and
 tenant-scope columns used by host-authorized workspaces. The EF query migration
 adds PostgreSQL scalar functions for typed filtering and exact text and timestamp
-ordering, then records version 4 in the same transaction. Repeated setup does not
-scan retained rows again. A workspace whose recalculated usage exceeds its
+ordering. Version 5 indexes receipts by workspace and expiry and updates the
+UTF-16 key function to split each input once. Repeated setup does not scan
+retained rows again. A workspace whose recalculated usage exceeds its
 configured quota cannot add storage until its usage falls below the limit.
-Start only version 4 providers afterward. Running old providers
+Start only version 5 providers afterward. Running old providers
 during this migration can leave the new counters or links incomplete.
 
 Record mutations use shared schema locks, record row locks and foreign keys.
@@ -461,8 +470,10 @@ GRANT EXECUTE ON OBJECT::cellbridge_lists.key_compare TO cellbridge_lists_runtim
 ```
 
 Keep this user out of owner and DDL roles. Do not grant broad table writes or
-permission to change security policies. Runtime health checks verify these
-permissions. SQL Server requires `DELAYED_DURABILITY = DISABLED`. Row-level security
+permission to change security policies. Each SQL Server operation session
+checks the schema, migration history, security policies, trigger and effective
+permissions in one database command. `CheckHealthAsync` runs the same checks.
+A successful check does not cache authority. SQL Server requires `DELAYED_DURABILITY = DISABLED`. Row-level security
 uses `CONTEXT_INFO`; host authorization still decides whether an actor may operate.
 
 Register the engine with restricted runtime options, then use the same
@@ -478,10 +489,21 @@ builder.Services.AddSingleton<IListEngine>(engine);
 ```
 
 Migration and provisioning are explicit setup steps. Registration, health checks
-and requests never migrate schemas. Do not enable `EnableRetryOnFailure`; the
-engine manages transactions and create retries. Required database locks stay
-enabled. SQL Server performance and live reporting-client compatibility have not
-been tested.
+and requests never migrate schemas. Run `20261226000000_ReceiptExpiry` before
+starting the updated host. It indexes receipt expiry and canonical record IDs
+and updates the text key function. Existing record values stay unchanged.
+
+SQL Server uses the indexed subject digest together with exact subject bytes.
+Permission changes lock the workspace exclusively. Record writers can prepare
+different records concurrently. Each writer locks the record identity through
+commit, including a new ID, and takes the workspace accounting lock before
+allocating a number or changing quotas. Page reads and schema changes exclude
+record mutations on that list while the transaction runs.
+
+Do not enable `EnableRetryOnFailure`. The engine manages transactions and create
+retries. Keep the required database locks enabled. The [HTTP load tests](list-performance.md)
+exercise SQL Server with a disposable database. Production capacity and live
+reporting-client compatibility remain unverified.
 
 ### Shared limits and operation
 
@@ -531,7 +553,15 @@ audited reductions and fails closed for subsequent workspace data operations.
 Do not bypass the authority with unaudited grant changes.
 Plan operator capacity restoration before exhaustion.
 
-There is no automatic receipt/audit retention job or public maintenance API yet.
+A new record create checks for expired receipts across its workspace. It removes
+up to 64 per batch and releases their logical byte charges in the same transaction.
+If a record write would exceed the byte quota, it can collect additional batches
+until the write fits or no expired receipts remain. A failed write rolls back
+that cleanup. A retry of an expired ID can also remove its receipt and still
+returns a conflict. Tombstones and lifetime identity counts remain intact.
+Idle workspaces retain expired receipts. There is no background cleanup job,
+automatic audit pruning or public maintenance API.
+
 Operator retention work must preserve the promised receipt window, lifetime
 identities and schemas needed by records, and update logical counters
 transactionally. Do not delete retained rows casually to reclaim quota. Back up

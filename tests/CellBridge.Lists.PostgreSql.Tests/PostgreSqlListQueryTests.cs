@@ -12,6 +12,28 @@ namespace CellBridge.Lists.PostgreSql.Tests;
 public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
 {
     [PostgreSqlFact]
+    public async Task OrdinalEqualityUsesExactTextWithoutBuildingUtf16SortKeys()
+    {
+        var (list, records) = await TypedRecordsAsync();
+        var field = list.Fields.Single(field => field.Type == ListFieldType.Text);
+        var observer = new QueryCommandInterceptor();
+        var engine = new PostgreSqlListEngine(new DbContextOptionsBuilder<PostgreSqlListDbContext>()
+            .UseNpgsql(database.RuntimeSource!).AddInterceptors(observer).Options);
+        foreach (var op in new[] { FilterOperator.Equal, FilterOperator.NotEqual })
+        {
+            var value = records[3].Values[field.Id.ToString("D")]!.DeepClone();
+            await AssertPagesAsync(list, records, new([new(field.Id, op, value)], Limit: 2), engine);
+        }
+        var queries = observer.Commands.Where(command => Table(command, "records")).ToArray();
+        Assert.NotEmpty(queries);
+        Assert.All(queries, command =>
+        {
+            Assert.Contains("COLLATE", command.Text);
+            Assert.DoesNotContain("utf16_", command.Text);
+        });
+    }
+
+    [PostgreSqlFact]
     public async Task ConsumerRelationalNullsCannotChangeFiltersOrPagination()
     {
         var (definition, records) = await TypedRecordsAsync();
