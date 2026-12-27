@@ -52,7 +52,8 @@ internal static class AuthorizationDecisionFreshness
 
 /// <summary>
 /// A process-local authorization decision cache. Successful admission is the return boundary of
-/// <see cref="AuthorizeAsync"/>. Invalidation does not cancel work admitted before that boundary.
+/// <see cref="AuthorizeAsync"/> or <see cref="AuthorizeBatchAsync"/>. Invalidation does not cancel
+/// work admitted before that boundary.
 /// </summary>
 internal sealed class BoundedAuthorizationCache<T>
 {
@@ -95,44 +96,19 @@ internal sealed class BoundedAuthorizationCache<T>
         for (var attempt = 0; attempt <= _options.MaximumInvalidationRetries; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            Entry? ownedEntry = null;
+            Entry entry;
             Task<PendingResult>? pending = null;
-            Entry? joinedEntry = null;
-            T cachedValue = default!;
-            var cacheHit = false;
 
             lock (_gate)
             {
-                if (_entries.TryGetValue(key, out var existing))
+                if (GetEntry(key) is { } existing)
                 {
-                    if (existing.Pending is not null)
-                    {
-                        pending = existing.Pending.Task;
-                        joinedEntry = existing;
-                    }
-                    else if (IsFresh(existing))
-                    {
-                        Touch(existing);
-                        cachedValue = existing.Value;
-                        cacheHit = true;
-                    }
-                    else
-                    {
-                        Remove(existing, PendingResult.Retry);
-                    }
+                    entry = existing;
+                    if (entry.Pending is null) return entry.Value;
+                    pending = entry.Pending.Task;
                 }
-
-                if (!cacheHit && pending is null)
-                {
-                    MakeRoom();
-                    var completion = new TaskCompletionSource<PendingResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    var node = _leastRecentlyUsed.AddLast(key);
-                    ownedEntry = new Entry(key, node, completion);
-                    _entries.Add(key, ownedEntry);
-                }
+                else entry = Reserve(key);
             }
-
-            if (cacheHit) return cachedValue;
 
             if (pending is not null)
             {
@@ -141,7 +117,7 @@ internal sealed class BoundedAuthorizationCache<T>
                 // A normal coalesced completion or capacity eviction is not an
                 // invalidation retry. The waiter still acquires its own admission below.
                 lock (_gate)
-                    if (!IsInvalidated(joinedEntry!)) attempt--;
+                    if (!IsInvalidated(entry)) attempt--;
                 continue;
             }
 
@@ -154,22 +130,173 @@ internal sealed class BoundedAuthorizationCache<T>
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                Abandon(key, ownedEntry!, PendingResult.Retry);
+                Abandon(entry, PendingResult.Retry);
                 throw;
             }
             catch
             {
                 var denied = _deniedDecision();
-                Abandon(key, ownedEntry!, PendingResult.Return(denied));
+                Abandon(entry, PendingResult.Return(denied));
                 return denied;
             }
 
-            var admitted = TryAdmit(key, ownedEntry!, decision, evaluationStartedUtc, evaluationStartedTimestamp);
+            var admitted = TryAdmit(entry, decision, evaluationStartedUtc, evaluationStartedTimestamp);
             if (admitted.Admitted) return admitted.Value;
             if (!admitted.Retry) return admitted.Value;
         }
 
         return _deniedDecision();
+    }
+
+    internal async ValueTask<IReadOnlyList<T>> AuthorizeBatchAsync(
+        IReadOnlyList<AuthorizationCacheKey?> keys,
+        Func<IReadOnlyList<int>, CancellationToken, ValueTask<AuthorizationCacheDecision<T>[]>> evaluate,
+        CancellationToken cancellationToken)
+    {
+        var itemsByKey = new Dictionary<AuthorizationCacheKey, BatchItem>();
+        var uniqueItems = new List<BatchItem>();
+        var orderedItems = new BatchItem?[keys.Count];
+        for (var index = 0; index < keys.Count; index++)
+        {
+            if (keys[index] is not { } key || !IsValidKey(key)) continue;
+            if (!itemsByKey.TryGetValue(key, out var item))
+            {
+                item = new BatchItem(key, index);
+                itemsByKey.Add(key, item);
+                uniqueItems.Add(item);
+            }
+            orderedItems[index] = item;
+        }
+
+        var misses = new List<BatchItem>();
+        var owned = new List<(BatchItem Item, Entry Entry)>();
+        var joined = new List<(BatchItem Item, Entry Entry, Task<PendingResult> Pending)>();
+        while (uniqueItems.Count != 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            misses.Clear();
+            owned.Clear();
+            joined.Clear();
+            lock (_gate)
+            {
+                foreach (var item in uniqueItems)
+                {
+                    if (item.Admitted is { } admitted)
+                    {
+                        // Other elements may have kept this batch in flight since the hit or evaluation.
+                        if (IsInvalidated(admitted)) RetryAfterInvalidation(item);
+                        else if (!IsFresh(admitted)) Deny(item);
+                    }
+                    if (item.Denied || item.Admitted is not null) continue;
+
+                    var entry = GetEntry(item.Key);
+                    if (entry is null) misses.Add(item);
+                    else if (entry.Pending is { } pending) joined.Add((item, entry, pending.Task));
+                    else item.Admitted = entry;
+                }
+
+                // Find all hits before reserving misses, which may evict entries at capacity.
+                foreach (var item in misses) owned.Add((item, Reserve(item.Key)));
+                if (owned.Count == 0 && joined.Count == 0) break;
+            }
+
+            if (owned.Count != 0)
+                await EvaluateOwnedAsync(owned, evaluate, cancellationToken).ConfigureAwait(false);
+
+            foreach (var (item, entry, pending) in joined)
+            {
+                var result = await pending.WaitAsync(cancellationToken).ConfigureAwait(false);
+                lock (_gate)
+                {
+                    if (IsInvalidated(entry)) RetryAfterInvalidation(item);
+                    else if (result.ReturnValue) Deny(item);
+                    // A normal completion or capacity eviction still requires a lookup.
+                }
+            }
+        }
+
+        var results = new T[orderedItems.Length];
+        for (var index = 0; index < results.Length; index++)
+            results[index] = orderedItems[index]?.Admitted is { } entry ? entry.Value : _deniedDecision();
+        return results;
+    }
+
+    private async ValueTask EvaluateOwnedAsync(
+        List<(BatchItem Item, Entry Entry)> owned,
+        Func<IReadOnlyList<int>, CancellationToken, ValueTask<AuthorizationCacheDecision<T>[]>> evaluate,
+        CancellationToken cancellationToken)
+    {
+        var indices = owned.Select(pair => pair.Item.Index).ToArray();
+        var evaluationStartedUtc = _timeProvider.GetUtcNow();
+        var evaluationStartedTimestamp = _timeProvider.GetTimestamp();
+        AuthorizationCacheDecision<T>[] decisions;
+        try
+        {
+            decisions = await evaluate(indices, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            foreach (var (_, entry) in owned) Abandon(entry, PendingResult.Retry);
+            throw;
+        }
+        catch
+        {
+            var denied = PendingResult.Return(_deniedDecision());
+            foreach (var (item, entry) in owned)
+            {
+                Abandon(entry, denied);
+                Deny(item);
+            }
+            return;
+        }
+
+        for (var index = 0; index < owned.Count; index++)
+        {
+            var (item, entry) = owned[index];
+            var admitted = TryAdmit(entry, decisions[index], evaluationStartedUtc, evaluationStartedTimestamp);
+            if (admitted.Admitted) item.Admitted = entry;
+            else if (admitted.Retry) RetryAfterInvalidation(item);
+            else Deny(item);
+        }
+    }
+
+    private void RetryAfterInvalidation(BatchItem item)
+    {
+        item.Admitted = null;
+        if (item.InvalidationRetries == _options.MaximumInvalidationRetries) Deny(item);
+        else item.InvalidationRetries++;
+    }
+
+    private static void Deny(BatchItem item)
+    {
+        item.Admitted = null;
+        item.Denied = true;
+    }
+
+    private Entry? GetEntry(AuthorizationCacheKey key)
+    {
+        if (_entries.TryGetValue(key, out var existing))
+        {
+            if (existing.Pending is not null) return existing;
+            if (IsFresh(existing))
+            {
+                Touch(existing);
+                return existing;
+            }
+            existing.Freshness = TimeSpan.Zero;
+            Remove(existing, PendingResult.Retry);
+        }
+        return null;
+    }
+
+    private Entry Reserve(AuthorizationCacheKey key)
+    {
+        MakeRoom();
+        var completion = new TaskCompletionSource<PendingResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entry = new Entry(key, _leastRecentlyUsed.AddLast(key), completion);
+        _entries.Add(key, entry);
+        return entry;
     }
 
     internal void InvalidateSubject(string subject)
@@ -193,7 +320,6 @@ internal sealed class BoundedAuthorizationCache<T>
     internal void InvalidateAll() => Invalidate(static _ => true);
 
     private AdmissionResult TryAdmit(
-        AuthorizationCacheKey key,
         Entry ownedEntry,
         AuthorizationCacheDecision<T> decision,
         DateTimeOffset evaluationStartedUtc,
@@ -201,7 +327,7 @@ internal sealed class BoundedAuthorizationCache<T>
     {
         lock (_gate)
         {
-            _entries.TryGetValue(key, out var current);
+            _entries.TryGetValue(ownedEntry.Key, out var current);
             if (IsInvalidated(ownedEntry))
             {
                 if (ReferenceEquals(current, ownedEntry)) Remove(ownedEntry, PendingResult.Retry);
@@ -232,18 +358,14 @@ internal sealed class BoundedAuthorizationCache<T>
                 return AdmissionResult.Denied(denied);
             }
 
-            // Capacity eviction is not revocation. The completed decision remains valid for this
-            // operation, but admitting it must not grow the bounded cache or displace a newer key.
-            if (!ReferenceEquals(current, ownedEntry))
-                return AdmissionResult.Success(decision.Value);
-
             var completion = ownedEntry.Pending!;
             ownedEntry.Pending = null;
             ownedEntry.Value = decision.Value;
             ownedEntry.AdmittedTimestamp = nowTimestamp;
             ownedEntry.Freshness = freshness;
             ownedEntry.AbsoluteDeadlineUtc = absoluteDeadlineUtc;
-            Touch(ownedEntry);
+            // An evicted result can still be used by its owner without repopulating the cache.
+            if (ReferenceEquals(current, ownedEntry)) Touch(ownedEntry);
             completion.TrySetResult(PendingResult.Retry);
             return AdmissionResult.Success(decision.Value);
         }
@@ -312,11 +434,11 @@ internal sealed class BoundedAuthorizationCache<T>
         }
     }
 
-    private void Abandon(AuthorizationCacheKey key, Entry entry, PendingResult result)
+    private void Abandon(Entry entry, PendingResult result)
     {
         lock (_gate)
         {
-            if (_entries.TryGetValue(key, out var current) && ReferenceEquals(current, entry)) Remove(entry, result);
+            if (_entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry)) Remove(entry, result);
             else entry.Pending?.TrySetResult(result);
         }
     }
@@ -326,15 +448,18 @@ internal sealed class BoundedAuthorizationCache<T>
         while (_entries.Count >= _options.Capacity)
         {
             var key = _leastRecentlyUsed.First!.Value;
-            var entry = _entries[key];
-            entry.EvictedEpoch = _epoch;
-            Remove(entry, PendingResult.Retry);
+            Evict(_entries[key]);
         }
     }
 
-    // Resident entries observe only matching invalidations. Once capacity eviction removes an
-    // in-flight entry, retain no identity metadata in the cache: a later invalidation conservatively
-    // supersedes that evaluation. This keeps eviction from admitting a subsequently revoked allow.
+    private void Evict(Entry entry)
+    {
+        entry.EvictedEpoch = _epoch;
+        Remove(entry, PendingResult.Retry);
+    }
+
+    // Resident entries observe only matching invalidations. After eviction, a later invalidation
+    // conservatively supersedes a decision still in use by a pending batch or point call.
     private bool IsInvalidated(Entry entry) => entry.Invalidated ||
         entry.EvictedEpoch is { } epoch && epoch != _epoch;
 
@@ -374,6 +499,15 @@ internal sealed class BoundedAuthorizationCache<T>
         internal long AdmittedTimestamp { get; set; }
         internal TimeSpan Freshness { get; set; }
         internal DateTimeOffset AbsoluteDeadlineUtc { get; set; }
+    }
+
+    private sealed class BatchItem(AuthorizationCacheKey key, int index)
+    {
+        internal AuthorizationCacheKey Key { get; } = key;
+        internal int Index { get; } = index;
+        internal Entry? Admitted { get; set; }
+        internal int InvalidationRetries { get; set; }
+        internal bool Denied { get; set; }
     }
 
     private readonly record struct PendingResult(bool ReturnValue, T Value)
