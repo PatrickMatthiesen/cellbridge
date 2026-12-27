@@ -3,6 +3,73 @@ namespace CellBridge.FssHttpB.Tests;
 public sealed class BinaryParsingBoundsTests
 {
     [Fact]
+    public void NodeProbeTreatsInvalidHeadersAsRawButRejectsTruncatedNodeBodies()
+    {
+        var writer = new BinaryWriterEx();
+        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.LeafNodeObject, 40000).Serialize(writer);
+        byte[] bytes = writer.ToArray();
+        for (int count = 0; count < bytes.Length; count++)
+            Assert.Equal(ObjectGroupPayloadKind.Raw, ObjectGroupDataElement.ParseNode(bytes[..count]).Kind);
+        Assert.Throws<InvalidDataException>(() => ObjectGroupDataElement.ParseNode(bytes));
+
+        bytes[0] &= 0xFB; // Missing compound bit.
+        Assert.Equal(ObjectGroupPayloadKind.Raw, ObjectGroupDataElement.ParseNode(bytes).Kind);
+        foreach (byte value in new byte[] { 1, 3, 0xFF })
+            Assert.Equal(ObjectGroupPayloadKind.Raw, ObjectGroupDataElement.ParseNode([value, 0, 0, 0]).Kind);
+    }
+
+    [Fact]
+    public void RawNodeProbesAvoidPerChunkAllocations()
+    {
+        // End markers, short starts, a non-node, a missing compound bit and a truncated large length.
+        byte[][] chunks = [[1], [3], [0], [2, 0], [0, 0], [0xF8, 0], [0xFE, 0, 0xFE, 0xFF, 0x80]];
+        long minimum = long.MaxValue;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 256; i++)
+                foreach (var chunk in chunks)
+                    _ = ObjectGroupDataElement.ParseNode(chunk);
+            minimum = Math.Min(minimum, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+        Assert.InRange(minimum, 0, 1024);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void PutChangesLeavesTheEnclosingEndHeaderUnread(byte end)
+    {
+        var writer = new BinaryWriterEx();
+        writer.WriteByte(0xFF);
+        new StreamObjectHeaderStart16Bit(StreamObjectTypeHeaderStart.Knowledge).Serialize(writer);
+        new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.Knowledge).Serialize(writer);
+        writer.WriteByte(end);
+        writer.WriteByte(0);
+        var reader = new BinaryReaderEx(writer.ToArray(), 1, writer.Length - 1);
+        var data = PutChangesSubResponseData.Deserialize(reader);
+        Assert.Equal(writer.ToArray()[1..^2], data.KnowledgeBytes);
+        Assert.Equal(2, reader.Remaining);
+        Assert.Equal(end, reader.ReadByte());
+    }
+
+    [Fact]
+    public void PutChangesOwnsTheCompleteSerialReassignmentAndKnowledgeFrames()
+    {
+        Guid guid = Guid.NewGuid();
+        var serials = PutChangesSerialReassignments.Serialize([
+            new(DataElementType.ObjectGroupDataElementData, new(1, guid), new(guid, 10)),
+            new(DataElementType.ObjectGroupDataElementData, new(2, guid), new(guid, 11)),
+        ]);
+        var knowledge = BinaryKnowledgeBuilder.FromRanges([], ExGuid.Null, 0);
+        byte[] wire = [..serials, ..knowledge];
+        var parsed = PutChangesSubResponseData.Deserialize(new(wire));
+        Array.Clear(wire);
+        Assert.Equal(serials, parsed.SerialNumberReassignAllBytes);
+        Assert.Equal(knowledge, parsed.KnowledgeBytes);
+    }
+
+    [Fact]
     public void PutChangesRejectsAuthorCountBeforeAllocatingEntries()
     {
         var wire = PutChangesWithAuthors(
@@ -104,7 +171,10 @@ public sealed class BinaryParsingBoundsTests
             StreamObjectHeaderStart.LargeLengthSentinel) { LargeLength = new(length) };
         var wire = new BinaryWriterEx();
         header.Serialize(wire);
-        var error = Assert.Throws<InvalidDataException>(() => StreamObjectHeaderStart.Parse(new(wire.ToArray())));
+        var reader = new BinaryReaderEx(wire.ToArray());
+        Assert.Null(StreamObjectHeaderStart.Read(reader, required: false));
+        Assert.Equal(0, reader.Position);
+        var error = Assert.Throws<InvalidDataException>(() => StreamObjectHeaderStart.Parse(reader));
         Assert.Contains("length", error.Message);
     }
 

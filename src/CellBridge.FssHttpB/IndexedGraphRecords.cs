@@ -73,11 +73,13 @@ public static class IndexedGraphRecords
         return new(schemaId, roots);
     }
 
-    public static byte[] ReadBlob(DataElement element)
+    public static byte[] ReadBlob(DataElement element) => ReadBlobView(element).ToArray();
+
+    internal static ReadOnlyMemory<byte> ReadBlobView(DataElement element)
     {
         var reader = Reader(element, DataElementType.ObjectDataBLOBDataElementData);
         var body = Body(reader, StreamObjectTypeHeaderStart.ObjectDataBLOB);
-        var bytes = body.ReadBytes(body.Remaining);
+        var bytes = body.ReadMemory(body.Remaining);
         Empty(reader);
         return bytes;
     }

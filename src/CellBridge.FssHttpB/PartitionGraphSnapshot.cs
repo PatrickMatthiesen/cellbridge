@@ -35,18 +35,17 @@ public sealed partial class PartitionGraphSnapshot
     /// <summary>Reads only the selected index and manifest for application file-cell routing.</summary>
     public static ExGuid ReadStorageManifestId(DataElement index)
     {
-        if (index.DataElementType != DataElementType.StorageIndexDataElementData)
-            throw new InvalidDataException("Expected a storage index.");
-        return Clone(ParseStorageIndex(index).ManifestMapping?.Guid ??
+        return Clone(ParseStorageIndex(index).ManifestMapping ??
             throw new InvalidDataException("Storage index has no storage manifest mapping."));
     }
 
     public static IReadOnlyCollection<CellId> ReadFileCells(DataElement index, DataElement manifest)
     {
+        var parsed = ParseStorageIndex(index);
         if (manifest.DataElementType != DataElementType.StorageManifestDataElementData ||
-            !ReadStorageManifestId(index).Equals(manifest.DataElementExtendedGuid))
+            parsed.ManifestMapping is null || !parsed.ManifestMapping.Equals(manifest.DataElementExtendedGuid))
             throw new InvalidDataException("Selected index does not map this storage manifest.");
-        var cells = ParseStorageIndex(index).CellMappings.Select(c => c.CellId).ToArray();
+        var cells = parsed.CellMappings.Keys;
         var file = ParseStorageManifest(manifest).CellId;
         if (!cells.Contains(file)) throw new InvalidDataException("Selected index does not map its file root cell.");
         // Put the file root first; remaining cells keep their index order.
@@ -233,24 +232,22 @@ public sealed partial class PartitionGraphSnapshot
             ParseStorageIndex(RequireElement(candidates, expectedIndex,
                 DataElementType.StorageIndexDataElementData, "expected storage index"));
         var current = ParseStorageIndex(currentIndex);
-        bool Matches(StorageMapping? actual, StorageMapping? anticipated)
+        bool Matches(ExGuid? actual, ExGuid? anticipated)
         {
             if (anticipated is null)
-                return !implyNullExpected || actual is null || actual.Guid.IsNull;
-            if (anticipated.Guid.IsNull)
-                return actual is null || actual.Guid.IsNull;
+                return !implyNullExpected || actual is null || actual.IsNull;
+            if (anticipated.IsNull)
+                return actual is null || actual.IsNull;
             // Serial numbers describe the sender's knowledge, not the mapped value.
-            return actual is not null && actual.Guid.Equals(anticipated.Guid);
+            return actual is not null && actual.Equals(anticipated);
         }
         if (proposed.ManifestMapping is not null && !Matches(current.ManifestMapping, expected.ManifestMapping))
             return false;
-        foreach (var update in proposed.CellMappings)
-            if (!Matches(current.CellMappings.SingleOrDefault(x => x.CellId.Equals(update.CellId))?.Mapping,
-                expected.CellMappings.SingleOrDefault(x => x.CellId.Equals(update.CellId))?.Mapping))
+        foreach (var cell in proposed.CellMappings.Keys)
+            if (!Matches(current.CellMappings.GetValueOrDefault(cell), expected.CellMappings.GetValueOrDefault(cell)))
                 return false;
-        foreach (var update in proposed.RevisionMappings)
-            if (!Matches(current.RevisionMappings.SingleOrDefault(x => x.Revision.Equals(update.Revision))?.Mapping,
-                expected.RevisionMappings.SingleOrDefault(x => x.Revision.Equals(update.Revision))?.Mapping))
+        foreach (var revision in proposed.RevisionMappings.Keys)
+            if (!Matches(current.RevisionMappings.GetValueOrDefault(revision), expected.RevisionMappings.GetValueOrDefault(revision)))
                 return false;
         return true;
     }
@@ -295,22 +292,19 @@ public sealed partial class PartitionGraphSnapshot
         if (index.RevisionMappings.Count == 0)
             throw new InvalidDataException($"Storage index {storageIndex} has no revision mapping.");
 
-        var manifestElement = RequireElement(elements, index.ManifestMapping.Guid,
+        var manifestElement = RequireElement(elements, index.ManifestMapping,
             DataElementType.StorageManifestDataElementData, "storage manifest");
         var manifest = ParseStorageManifest(manifestElement);
-        var cellMapping = index.CellMappings.SingleOrDefault(x => x.CellId.Equals(manifest.CellId));
-        if (cellMapping is null)
+        if (!index.CellMappings.TryGetValue(manifest.CellId, out var cellMapping))
             throw new InvalidDataException("The storage-index cell mappings do not contain the manifest root CellID.");
 
-        var cellElement = RequireElement(elements, cellMapping.Mapping.Guid,
+        var cellElement = RequireElement(elements, cellMapping,
             DataElementType.CellManifestDataElementData, "cell manifest");
         var currentRevision = ParseCellManifest(cellElement);
-        var revisionMapping = index.RevisionMappings.SingleOrDefault(
-            x => x.Revision.Equals(currentRevision));
-        if (revisionMapping is null)
+        if (!index.RevisionMappings.TryGetValue(currentRevision, out var revisionMapping))
             throw new InvalidDataException("The storage-index revision mappings do not contain the cell's current revision.");
 
-        var revisionElement = RequireElement(elements, revisionMapping.Mapping.Guid,
+        var revisionElement = RequireElement(elements, revisionMapping,
             DataElementType.RevisionManifestDataElementData, "revision manifest");
         var revision = ParseRevisionManifest(revisionElement);
         if (!revision.Revision.Equals(currentRevision))
@@ -336,45 +330,38 @@ public sealed partial class PartitionGraphSnapshot
 
     private static StorageIndexInfo ParseStorageIndex(DataElement element)
     {
+        if (element.DataElementType != DataElementType.StorageIndexDataElementData)
+            throw new InvalidDataException("Expected a storage index.");
         var reader = new BinaryReaderEx(element.Data ?? throw new InvalidDataException("Storage index has no payload."));
-        StorageMapping? manifest = null;
-        var cells = new List<CellMapping>();
-        var revisions = new List<RevisionMapping>();
+        ExGuid? manifest = null;
+        var cells = new Dictionary<CellId, ExGuid>();
+        var revisions = new Dictionary<ExGuid, ExGuid>();
         while (reader.Remaining > 0)
         {
             var header = StreamObjectHeaderStart.Parse(reader);
-            var body = ReadBody(reader, header, "storage-index mapping");
-            var bodyReader = new BinaryReaderEx(body);
+            var body = new BinaryReaderEx(ReadBody(reader, header, "storage-index mapping"));
             switch (header.Type)
             {
                 case StreamObjectTypeHeaderStart.StorageIndexManifestMapping:
                     if (manifest is not null)
                         throw new InvalidDataException("A storage index contains duplicate manifest mappings.");
-                    manifest = new StorageMapping(
-                        ExGuid.Deserialize(bodyReader),
-                        SerialNumber.Deserialize(bodyReader));
-                    RequireEmpty(bodyReader, "storage-index manifest mapping");
+                    manifest = ExGuid.Deserialize(body);
                     break;
                 case StreamObjectTypeHeaderStart.StorageIndexCellMapping:
-                    cells.Add(new CellMapping(
-                        CellId.Deserialize(bodyReader),
-                        new StorageMapping(ExGuid.Deserialize(bodyReader), SerialNumber.Deserialize(bodyReader))));
-                    RequireEmpty(bodyReader, "storage-index cell mapping");
+                    if (!cells.TryAdd(CellId.Deserialize(body), ExGuid.Deserialize(body)))
+                        throw new InvalidDataException("A storage index contains duplicate cell mappings.");
                     break;
                 case StreamObjectTypeHeaderStart.StorageIndexRevisionMapping:
-                    revisions.Add(new RevisionMapping(
-                        ExGuid.Deserialize(bodyReader),
-                        new StorageMapping(ExGuid.Deserialize(bodyReader), SerialNumber.Deserialize(bodyReader))));
-                    RequireEmpty(bodyReader, "storage-index revision mapping");
+                    if (!revisions.TryAdd(ExGuid.Deserialize(body), ExGuid.Deserialize(body)))
+                        throw new InvalidDataException("A storage index contains duplicate revision mappings.");
                     break;
                 default:
                     throw new InvalidDataException($"Unexpected {header.Type} in storage-index data.");
             }
+            // Validate the serial on the wire even though resolution only uses the target.
+            _ = SerialNumber.Deserialize(body);
+            RequireEmpty(body, "storage-index mapping");
         }
-
-        if (cells.Select(c => c.CellId).Distinct().Count() != cells.Count ||
-            revisions.Select(r => r.Revision).Distinct().Count() != revisions.Count)
-            throw new InvalidDataException("A storage index contains duplicate cell or revision mappings.");
         return new StorageIndexInfo(manifest, cells, revisions);
     }
 
@@ -522,15 +509,9 @@ public sealed partial class PartitionGraphSnapshot
     }
 
     private sealed record StorageIndexInfo(
-        StorageMapping? ManifestMapping,
-        IReadOnlyList<CellMapping> CellMappings,
-        IReadOnlyList<RevisionMapping> RevisionMappings);
-
-    private sealed record StorageMapping(ExGuid Guid, SerialNumber SerialNumber);
-
-    private sealed record CellMapping(CellId CellId, StorageMapping Mapping);
-
-    private sealed record RevisionMapping(ExGuid Revision, StorageMapping Mapping);
+        ExGuid? ManifestMapping,
+        Dictionary<CellId, ExGuid> CellMappings,
+        Dictionary<ExGuid, ExGuid> RevisionMappings);
 
     private sealed record StorageManifestInfo(ExGuid RootExtendedGuid, CellId CellId);
 

@@ -34,7 +34,7 @@ public sealed class BinaryItem
     /// <summary>Deserializes a binary item from the reader.</summary>
     public static BinaryItem Deserialize(BinaryReaderEx reader)
     {
-        ulong length = Compact64bitInt.Deserialize(reader).Value;
+        ulong length = Compact64bitInt.ReadValue(reader);
         if (length > int.MaxValue)
         {
             throw new InvalidDataException($"Binary item length {length} exceeds int.MaxValue.");
@@ -83,7 +83,7 @@ public sealed class StringItem
     public static StringItem Deserialize(BinaryReaderEx reader, int maximumCharacters)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(maximumCharacters);
-        ulong length = Compact64bitInt.Deserialize(reader).Value;
+        ulong length = Compact64bitInt.ReadValue(reader);
         if (length > (ulong)maximumCharacters)
         {
             throw new InvalidDataException(
@@ -102,7 +102,7 @@ public sealed class StringItem
 /// A Cell ID: a pair of extended GUIDs.
 /// [MS-FSSHTTPB] section 2.2.1.10.
 /// </summary>
-public sealed class CellId
+public sealed class CellId : IEquatable<CellId>
 {
     /// <summary>Creates a cell ID from two extended GUIDs.</summary>
     public CellId(ExGuid longId, ExGuid shortId)
@@ -117,6 +117,8 @@ public sealed class CellId
     /// <summary>The second (short) extended GUID.</summary>
     public ExGuid ShortId { get; set; }
 
+    internal int GetSerializedLength() => LongId.GetSerializedLength() + ShortId.GetSerializedLength();
+
     /// <summary>Serializes the cell ID to the writer.</summary>
     public void Serialize(BinaryWriterEx writer)
     {
@@ -129,8 +131,11 @@ public sealed class CellId
         new(ExGuid.Deserialize(reader), ExGuid.Deserialize(reader));
 
     /// <inheritdoc />
-    public override bool Equals(object? obj) =>
-        obj is CellId other && other.LongId.Equals(LongId) && other.ShortId.Equals(ShortId);
+    public override bool Equals(object? obj) => Equals(obj as CellId);
+
+    /// <inheritdoc />
+    public bool Equals(CellId? other) =>
+        other is not null && other.LongId.Equals(LongId) && other.ShortId.Equals(ShortId);
 
     /// <inheritdoc />
     public override int GetHashCode() => HashCode.Combine(LongId, ShortId);
@@ -167,7 +172,7 @@ public sealed class FileChunk
     /// <summary>Deserializes a file chunk from the reader.</summary>
     public static FileChunk Deserialize(BinaryReaderEx reader)
     {
-        ulong length = Compact64bitInt.Deserialize(reader).Value;
+        ulong length = Compact64bitInt.ReadValue(reader);
         if (length > int.MaxValue)
         {
             throw new InvalidDataException($"File chunk length {length} exceeds int.MaxValue.");

@@ -61,6 +61,8 @@ public sealed class IndexedDocumentGraphTests
         }
         await Assert.ThrowsAsync<StorageCorruptionException>(async () =>
             await Reader().OpenReadAsync(descriptor with { Sha256 = new string('0', 64) }));
+        await Assert.ThrowsAsync<StorageCorruptionException>(async () =>
+            await Reader().OpenReadAsync(descriptor with { Length = descriptor.Length + 1 }));
 
         GraphDocumentPackageReader Reader() => new(
             (_, _) => ValueTask.FromResult<IReadOnlyList<IndexedObjectBinding>>(resolved.Bindings),

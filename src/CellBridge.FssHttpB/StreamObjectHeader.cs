@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+
 namespace CellBridge.FssHttpB;
 
 // Stream object type enums (StreamObjectTypeHeaderStart / StreamObjectTypeHeaderEnd)
@@ -124,31 +126,100 @@ public abstract class StreamObjectHeaderStart
     /// Returns the parsed header; the reader is positioned after the header
     /// (including any LargeLength compact integer).
     /// </summary>
-    public static StreamObjectHeaderStart Parse(BinaryReaderEx reader)
-    {
-        // Peek the 2-bit header type without consuming.
-        int pos = reader.Position;
-        int headerType = reader.ReadByte() & 0x03;
-        reader.Position = pos;
+    public static StreamObjectHeaderStart Parse(BinaryReaderEx reader) =>
+        Read(reader, required: true)!;
 
-        StreamObjectHeaderStart header = headerType switch
-        {
-            HeaderType16Bit => new StreamObjectHeaderStart16Bit(),
-            HeaderType32Bit => new StreamObjectHeaderStart32Bit(),
-            _ => throw new InvalidDataException(
-                $"Invalid stream object header start type {headerType} at position {pos}."),
-        };
-        header.Deserialize(reader);
+    // An optional header leaves the reader untouched on end markers, malformed
+    // starts and truncated input. Once recognized, its body is still mandatory.
+    internal static StreamObjectHeaderStart? Read(BinaryReaderEx reader, bool required)
+    {
+        var fields = ReadFields(reader, required);
+        if (fields.Size == 0) return null;
+        StreamObjectHeaderStart header = fields.Size == 2
+            ? new StreamObjectHeaderStart16Bit()
+            : new StreamObjectHeaderStart32Bit();
+        header.SetFields(fields);
         return header;
     }
 
-    internal static byte[] ReadFramedObject(BinaryReaderEx reader, StreamObjectTypeHeaderStart expectedType)
+    internal readonly record struct Fields(StreamObjectTypeHeaderStart Type, int Compound, int Length, int Size);
+
+    internal static Fields ReadFields(BinaryReaderEx reader, bool required = true)
     {
-        int start = reader.Position;
-        SkipFramedObject(reader, expectedType);
+        var fields = Decode(reader.RemainingSpan, required);
+        reader.Skip(fields.Size);
+        return fields;
+    }
+
+    // Probe raw object chunks without allocating a reader or a header.
+    internal static Fields Decode(ReadOnlySpan<byte> bytes, bool required)
+    {
+        if (!bytes.IsEmpty && (bytes[0] & 1) != 0)
+        {
+            if (!required) return default;
+            throw new InvalidDataException($"Invalid stream object header start type {bytes[0] & 3}.");
+        }
+        int size = !bytes.IsEmpty && (bytes[0] & 2) != 0 ? 4 : 2;
+        if (bytes.Length < size)
+        {
+            if (!required) return default;
+            throw new EndOfStreamException("Truncated stream object header start.");
+        }
+
+        uint word = size == 2
+            ? BinaryPrimitives.ReadUInt16LittleEndian(bytes)
+            : BinaryPrimitives.ReadUInt32LittleEndian(bytes);
+        int compound = (int)(word >> 2) & 1;
+        var type = (StreamObjectTypeHeaderStart)((word >> 3) & (size == 2 ? 0x3Fu : 0x3FFFu));
+        int length = (int)(word >> (size == 2 ? 9 : 17));
+        if (length == LargeLengthSentinel)
+        {
+            if (!Compact64bitInt.TryDecode(bytes[size..], out ulong large, out int width))
+            {
+                if (!required) return default;
+                throw new EndOfStreamException("Truncated stream object large length.");
+            }
+            if (large > int.MaxValue)
+            {
+                if (!required) return default;
+                throw new InvalidDataException($"Stream object length {large} exceeds the supported buffer size.");
+            }
+            length = (int)large;
+            size += width;
+        }
+
+        if (compound == 0 && CompoundTypes.Contains(type))
+        {
+            if (!required) return default;
+            throw new InvalidDataException($"Stream object type {type} is compound but the header Compound bit is 0.");
+        }
+        return new(type, compound, length, size);
+    }
+
+    private void SetFields(Fields fields)
+    {
+        HeaderType = fields.Size == 2 ? HeaderType16Bit : HeaderType32Bit;
+        Type = fields.Type;
+        Compound = fields.Compound;
+        Length = fields.Length;
+        if (this is StreamObjectHeaderStart32Bit wide)
+            wide.LargeLength = fields.Size > 4 ? new Compact64bitInt((ulong)Length) : null;
+    }
+
+    private protected void Deserialize(BinaryReaderEx reader, int expected)
+    {
+        int actual = reader.PeekByte() & 3;
+        if (actual != expected)
+            throw new InvalidDataException($"Expected header start type {expected}, got {actual}.");
+        SetFields(ReadFields(reader));
+    }
+
+    internal static ReadOnlyMemory<byte> ReadFramedObject(BinaryReaderEx reader, StreamObjectHeaderStart header, int start)
+    {
+        SkipFramedObject(reader, header, 0);
         int length = reader.Position - start;
         reader.Position = start;
-        return reader.ReadBytes(length);
+        return reader.ReadMemory(length);
     }
 
     internal static void SkipFramedObject(BinaryReaderEx reader, StreamObjectTypeHeaderStart expectedType)
@@ -169,10 +240,7 @@ public abstract class StreamObjectHeaderStart
 
         while (true)
         {
-            int position = reader.Position;
-            int discriminator = reader.ReadByte() & 3;
-            reader.Position = position;
-            if (discriminator is 1 or 3)
+            if (StreamObjectHeaderEnd.IsNext(reader))
             {
                 var end = StreamObjectHeaderEnd.Parse(reader);
                 if ((int)end.Type != (int)header.Type)
@@ -224,26 +292,7 @@ public sealed class StreamObjectHeaderStart16Bit : StreamObjectHeaderStart
     public override int HeaderSize => 2;
 
     /// <inheritdoc />
-    public override void Deserialize(BinaryReaderEx reader)
-    {
-        var bits = new BitReader(reader);
-        HeaderType = (int)bits.ReadBits(2);
-        if (HeaderType != HeaderType16Bit)
-        {
-            throw new InvalidDataException($"Expected 16-bit header start type {HeaderType16Bit}, got {HeaderType}.");
-        }
-
-        Compound = (int)bits.ReadBits(1);
-        int typeValue = (int)bits.ReadBits(6);
-        Type = (StreamObjectTypeHeaderStart)typeValue;
-        Length = (int)bits.ReadBits(7);
-
-        if (CompoundTypes.Contains(Type) && Compound != 1)
-        {
-            throw new InvalidDataException(
-                $"Stream object type {Type} is compound but the header Compound bit is 0.");
-        }
-    }
+    public override void Deserialize(BinaryReaderEx reader) => Deserialize(reader, HeaderType16Bit);
 
     /// <summary>Serializes this header to the writer.</summary>
     public void Serialize(BinaryWriterEx writer) =>
@@ -260,7 +309,7 @@ public sealed class StreamObjectHeaderStart16Bit : StreamObjectHeaderStart
 /// </summary>
 public sealed class StreamObjectHeaderStart32Bit : StreamObjectHeaderStart
 {
-    /// <summary>Optional large length present when <see cref="StreamObjectHeaderStart.Length"/> is 32767.</summary>
+    /// <summary>Optional large length present when the wire length field is the 32767 sentinel.</summary>
     public Compact64bitInt? LargeLength { get; set; }
 
     /// <summary>Creates a 32-bit header start for the given type and payload length.</summary>
@@ -271,16 +320,9 @@ public sealed class StreamObjectHeaderStart32Bit : StreamObjectHeaderStart
         Type = type;
         Compound = CompoundTypes.Contains(type) ? 1 : 0;
 
+        Length = length;
         if (length >= LargeLengthSentinel)
-        {
-            Length = LargeLengthSentinel;
             LargeLength = new Compact64bitInt((ulong)length);
-        }
-        else
-        {
-            Length = length;
-            LargeLength = null;
-        }
     }
 
     /// <summary>Creates a 32-bit header start with zero payload length.</summary>
@@ -294,53 +336,35 @@ public sealed class StreamObjectHeaderStart32Bit : StreamObjectHeaderStart
     {
     }
 
-    /// <inheritdoc />
-    public override int HeaderSize =>
-        LargeLength is not null ? 4 + Compact64bitIntEncodedSize(LargeLength.Value) : 4;
-
-    /// <inheritdoc />
-    public override void Deserialize(BinaryReaderEx reader)
+    // Length holds the decoded byte count. Preserve an explicit large length
+    // on sentinel headers and the extended encoding of smaller wire values.
+    private ulong? WireLargeLength
     {
-        var bits = new BitReader(reader);
-        HeaderType = (int)bits.ReadBits(2);
-        if (HeaderType != HeaderType32Bit)
+        get
         {
-            throw new InvalidDataException($"Expected 32-bit header start type {HeaderType32Bit}, got {HeaderType}.");
-        }
-
-        Compound = (int)bits.ReadBits(1);
-        int typeValue = (int)bits.ReadBits(14);
-        Type = (StreamObjectTypeHeaderStart)typeValue;
-        Length = (int)bits.ReadBits(15);
-
-        if (Length == LargeLengthSentinel)
-        {
-            LargeLength = Compact64bitInt.Deserialize(reader);
-            if (LargeLength.Value > int.MaxValue)
-                throw new InvalidDataException($"Stream object length {LargeLength.Value} exceeds the supported buffer size.");
-            Length = (int)LargeLength.Value;
-        }
-        else
-        {
-            LargeLength = null;
-        }
-
-        if (CompoundTypes.Contains(Type) && Compound != 1)
-        {
-            throw new InvalidDataException(
-                $"Stream object type {Type} is compound but the header Compound bit is 0.");
+            if (Length == LargeLengthSentinel && LargeLength is not null)
+                return LargeLength.Value;
+            if (Length >= LargeLengthSentinel || LargeLength?.Value == (ulong)Length)
+                return (ulong)Length;
+            return null;
         }
     }
+
+    /// <inheritdoc />
+    public override int HeaderSize =>
+        WireLargeLength is ulong large ? 4 + Compact64bitIntEncodedSize(large) : 4;
+
+    /// <inheritdoc />
+    public override void Deserialize(BinaryReaderEx reader) => Deserialize(reader, HeaderType32Bit);
 
     /// <summary>Serializes this header to the writer.</summary>
     public void Serialize(BinaryWriterEx writer)
     {
-        writer.WriteUInt32(Encode32Bit(Compound, Type, Length));
-
-        if (Length == LargeLengthSentinel && LargeLength is not null)
-        {
-            Compact64bitInt.Write(writer, LargeLength.Value);
-        }
+        ArgumentOutOfRangeException.ThrowIfNegative(Length);
+        ulong? large = WireLargeLength;
+        writer.WriteUInt32(Encode32Bit(Compound, Type, large.HasValue ? LargeLengthSentinel : Length));
+        if (large.HasValue)
+            Compact64bitInt.Write(writer, large.Value);
     }
 }
 
@@ -353,12 +377,14 @@ public abstract class StreamObjectHeaderEnd
     /// <summary>The stream object end type.</summary>
     public StreamObjectTypeHeaderEnd Type { get; set; }
 
+    // Both end discriminators have the low bit set.
+    internal static bool IsNext(BinaryReaderEx reader) => (reader.PeekByte() & 1) != 0;
+
     /// <summary>Parses a header end at the current reader position.</summary>
     public static StreamObjectHeaderEnd Parse(BinaryReaderEx reader)
     {
         int pos = reader.Position;
-        int headerType = reader.ReadByte() & 0x03;
-        reader.Position = pos;
+        int headerType = reader.PeekByte() & 0x03;
 
         StreamObjectHeaderEnd end = headerType switch
         {
@@ -401,14 +427,14 @@ public sealed class StreamObjectHeaderEnd8Bit : StreamObjectHeaderEnd
     /// <inheritdoc />
     public override void Deserialize(BinaryReaderEx reader)
     {
-        var bits = new BitReader(reader);
-        int headerType = (int)bits.ReadBits(2);
+        int word = reader.ReadByte();
+        int headerType = word & 3;
         if (headerType != 0x1)
         {
             throw new InvalidDataException($"Expected 8-bit header end type 0x1, got {headerType}.");
         }
 
-        Type = (StreamObjectTypeHeaderEnd)bits.ReadBits(6);
+        Type = (StreamObjectTypeHeaderEnd)(word >> 2);
     }
 
     /// <summary>Serializes this header end to the writer.</summary>
@@ -435,14 +461,13 @@ public sealed class StreamObjectHeaderEnd16Bit : StreamObjectHeaderEnd
     /// <inheritdoc />
     public override void Deserialize(BinaryReaderEx reader)
     {
-        var bits = new BitReader(reader);
-        int headerType = (int)bits.ReadBits(2);
+        int headerType = reader.PeekByte() & 3;
         if (headerType != 0x3)
         {
             throw new InvalidDataException($"Expected 16-bit header end type 0x3, got {headerType}.");
         }
 
-        Type = (StreamObjectTypeHeaderEnd)bits.ReadBits(14);
+        Type = (StreamObjectTypeHeaderEnd)(reader.ReadUInt16() >> 2);
     }
 
     /// <summary>Serializes this header end to the writer.</summary>

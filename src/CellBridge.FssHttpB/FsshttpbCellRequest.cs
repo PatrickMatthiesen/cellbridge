@@ -160,15 +160,6 @@ public sealed class FsshttpbCellRequest
         requestEnd.Serialize(writer);
     }
 
-    /// <summary>Determines whether the next header at this position is a header end (vs a start).</summary>
-    private static bool IsHeaderEnd(BinaryReaderEx reader)
-    {
-        int pos = reader.Position;
-        int discriminator = reader.ReadByte() & 0x03;
-        reader.Position = pos;
-        return discriminator == 0x1 || discriminator == 0x3;
-    }
-
     /// <summary>
     /// Skips an object after its start header has been consumed. A compound
     /// object's declared length is its fixed preamble; child stream objects
@@ -184,7 +175,7 @@ public sealed class FsshttpbCellRequest
         }
 
         StreamObjectTypeHeaderEnd expectedEnd = (StreamObjectTypeHeaderEnd)(int)start.Type;
-        while (!IsHeaderEnd(reader))
+        while (!StreamObjectHeaderEnd.IsNext(reader))
         {
             SkipObject(reader, StreamObjectHeaderStart.Parse(reader), depth + 1);
         }
@@ -199,7 +190,7 @@ public sealed class FsshttpbCellRequest
     /// <summary>Skips remaining children of a compound object and its end header.</summary>
     private static void SkipToCompoundEnd(BinaryReaderEx reader, StreamObjectTypeHeaderEnd expectedEnd)
     {
-        while (!IsHeaderEnd(reader))
+        while (!StreamObjectHeaderEnd.IsNext(reader))
         {
             SkipObject(reader, StreamObjectHeaderStart.Parse(reader));
         }
@@ -274,7 +265,7 @@ public sealed class FsshttpbCellRequest
                 throw new InvalidDataException("Expected a zero-length 32-bit compound UserAgent header.");
             bool hasUserAgentGuid = false;
             bool hasUserAgentVersion = false;
-            while (!IsHeaderEnd(reader))
+            while (!StreamObjectHeaderEnd.IsNext(reader))
             {
                 var header = StreamObjectHeaderStart.Parse(reader);
                 if (header.Type == StreamObjectTypeHeaderStart.UserAgentGUID)
@@ -318,10 +309,9 @@ public sealed class FsshttpbCellRequest
         }
 
         // Sub-requests until the Request end header.
-        request.SubRequests = new List<FsshttpbCellSubRequest>();
         bool hasRoundtripOptions = false;
         bool hasDataElementPackage = false;
-        while (reader.Remaining > 0 && !IsHeaderEnd(reader))
+        while (reader.Remaining > 0 && !StreamObjectHeaderEnd.IsNext(reader))
         {
             var header = StreamObjectHeaderStart.Parse(reader);
             if (header.Type == StreamObjectTypeHeaderStart.SubRequest)
@@ -335,8 +325,7 @@ public sealed class FsshttpbCellRequest
             {
                 if (hasDataElementPackage) throw new InvalidDataException("Duplicate data element package.");
                 hasDataElementPackage = true;
-                reader.Position -= header.HeaderSize;
-                request.DataElementPackage = DataElementPackage.Deserialize(reader);
+                request.DataElementPackage = DataElementPackage.Deserialize(reader, header);
             }
             else if (header.Type == StreamObjectTypeHeaderStart.RequestHashOptions)
             {
@@ -439,9 +428,9 @@ public sealed class FsshttpbCellSubRequest
 
         int preambleStart = reader.Position;
         int preambleEnd = preambleStart + start.Length;
-        var requestId = Compact64bitInt.Deserialize(reader).Value;
-        var requestType = (RequestTypes)Compact64bitInt.Deserialize(reader).Value;
-        var priority = Compact64bitInt.Deserialize(reader).Value;
+        var requestId = Compact64bitInt.ReadValue(reader);
+        var requestType = (RequestTypes)Compact64bitInt.ReadValue(reader);
+        var priority = Compact64bitInt.ReadValue(reader);
 
         if (reader.Position != preambleEnd)
         {
@@ -452,7 +441,7 @@ public sealed class FsshttpbCellSubRequest
             throw new InvalidDataException("Subrequest ID must be less than 0xFFFFFFFF.");
 
         Guid? targetPartition = null;
-        if (!IsHeaderEnd(reader))
+        if (!StreamObjectHeaderEnd.IsNext(reader))
         {
             int position = reader.Position;
             var targetHeader = StreamObjectHeaderStart.Parse(reader);
@@ -509,7 +498,7 @@ public sealed class FsshttpbCellSubRequest
     {
         bool hasLockId = false;
         bool hasAdditionalFlags = false;
-        while (!IsHeaderEnd(reader))
+        while (!StreamObjectHeaderEnd.IsNext(reader))
         {
             var header = StreamObjectHeaderStart.Parse(reader);
             if (header.Type == StreamObjectTypeHeaderStart.TargetPartitionId)
@@ -550,14 +539,6 @@ public sealed class FsshttpbCellSubRequest
         }
     }
 
-    private static bool IsHeaderEnd(BinaryReaderEx reader)
-    {
-        int position = reader.Position;
-        int discriminator = reader.ReadByte() & 0x03;
-        reader.Position = position;
-        return discriminator is 0x1 or 0x3;
-    }
-
     private static void SkipObject(BinaryReaderEx reader, StreamObjectHeaderStart start, int depth = 0)
     {
         if (depth > 32) throw new InvalidDataException("Binary object nesting limit exceeded.");
@@ -568,7 +549,7 @@ public sealed class FsshttpbCellSubRequest
         }
 
         StreamObjectTypeHeaderEnd expectedEnd = (StreamObjectTypeHeaderEnd)(int)start.Type;
-        while (!IsHeaderEnd(reader))
+        while (!StreamObjectHeaderEnd.IsNext(reader))
         {
             SkipObject(reader, StreamObjectHeaderStart.Parse(reader), depth + 1);
         }
@@ -723,8 +704,9 @@ public sealed class QueryChangesSubRequestData : ISubRequestData
         bool hasArguments = false;
         bool hasConstraint = false;
         bool hasVersioning = false;
-        while (!IsHeaderEnd(reader))
+        while (!StreamObjectHeaderEnd.IsNext(reader))
         {
+            int start = reader.Position;
             var header = StreamObjectHeaderStart.Parse(reader);
             if (header.Type != StreamObjectTypeHeaderStart.QueryChangesFilterFlags)
                 precedingUnsupportedFilter = false;
@@ -775,7 +757,7 @@ public sealed class QueryChangesSubRequestData : ISubRequestData
                     hasConstraint = true;
                     byte[] constraintPayload = reader.ReadBytes(header.Length);
                     var constraintReader = new BinaryReaderEx(constraintPayload);
-                    data.MaxDataElements = Compact64bitInt.Deserialize(constraintReader).Value;
+                    data.MaxDataElements = Compact64bitInt.ReadValue(constraintReader);
                     if (constraintReader.Remaining != 0)
                         throw new InvalidDataException("Query Changes data constraint contains trailing bytes.");
                     break;
@@ -797,8 +779,7 @@ public sealed class QueryChangesSubRequestData : ISubRequestData
 
                 case StreamObjectTypeHeaderStart.Knowledge:
                     if (data.Knowledge is not null) throw new InvalidDataException("Duplicate client knowledge.");
-                    reader.Position -= header.HeaderSize;
-                    data.Knowledge = ClientKnowledge.Deserialize(reader);
+                    data.Knowledge = ClientKnowledge.Deserialize(reader, header, start);
                     break;
 
                 default:
@@ -811,14 +792,6 @@ public sealed class QueryChangesSubRequestData : ISubRequestData
         return data;
     }
 
-    private static bool IsHeaderEnd(BinaryReaderEx reader)
-    {
-        int position = reader.Position;
-        int discriminator = reader.ReadByte() & 0x03;
-        reader.Position = position;
-        return discriminator is 0x1 or 0x3;
-    }
-
     private static void SkipObject(BinaryReaderEx reader, StreamObjectHeaderStart start, int depth = 0)
     {
         if (depth > 32) throw new InvalidDataException("Binary object nesting limit exceeded.");
@@ -829,7 +802,7 @@ public sealed class QueryChangesSubRequestData : ISubRequestData
         }
 
         StreamObjectTypeHeaderEnd expectedEnd = (StreamObjectTypeHeaderEnd)(int)start.Type;
-        while (!IsHeaderEnd(reader))
+        while (!StreamObjectHeaderEnd.IsNext(reader))
         {
             SkipObject(reader, StreamObjectHeaderStart.Parse(reader), depth + 1);
         }
@@ -935,7 +908,7 @@ public sealed class PutChangesSubRequestData : ISubRequestData
         data.ExpectedStorageIndex = ExGuid.Deserialize(payload);
         data.Flags = payload.ReadByte();
         data.ContentVersionCoherencyCheck = BinaryItem.Deserialize(payload).Content;
-        var count = Compact64bitInt.Deserialize(payload).Value;
+        var count = Compact64bitInt.ReadValue(payload);
         if (count > MaximumAuthorLogins)
             throw new InvalidDataException($"Author login count exceeds the {MaximumAuthorLogins}-entry limit.");
         if (count > (ulong)payload.Remaining)

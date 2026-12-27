@@ -92,15 +92,6 @@ public sealed class FsshttpbResponse
         StreamObjectHeaderEnd.WriteEnd16Bit(writer, StreamObjectTypeHeaderEnd.Response);
     }
 
-    /// <summary>Determines whether the next header at this position is a header end (vs a start).</summary>
-    private static bool IsHeaderEnd(BinaryReaderEx reader)
-    {
-        int pos = reader.Position;
-        int discriminator = reader.ReadByte() & 0x03;
-        reader.Position = pos;
-        return discriminator == 0x1 || discriminator == 0x3;
-    }
-
     /// <summary>Serializes the response to a byte array.</summary>
     public byte[] ToByteArray() => ToByteArray(FsshttpbSerializationProfile.Current);
 
@@ -233,33 +224,21 @@ public sealed class FsshttpbResponse
         }
         else
         {
-            // Peek for an optional data element package.
-            if (!IsHeaderEnd(reader))
+            while (!StreamObjectHeaderEnd.IsNext(reader))
             {
-                int pos = reader.Position;
                 var header = StreamObjectHeaderStart.Parse(reader);
-                reader.Position = pos;
-
-                if (header.Type == StreamObjectTypeHeaderStart.DataElementPackage)
+                if (header.Type == StreamObjectTypeHeaderStart.DataElementPackage &&
+                    response.DataElementPackage is null && response.SubResponses.Count == 0)
                 {
-                    response.DataElementPackage = DataElementPackage.Deserialize(reader);
+                    response.DataElementPackage = DataElementPackage.Deserialize(reader, header);
                 }
-            }
-
-            response.SubResponses = new List<FsshttpbSubResponse>();
-            while (reader.Remaining > 0 && !IsHeaderEnd(reader))
-            {
-                int pos = reader.Position;
-                var header = StreamObjectHeaderStart.Parse(reader);
-                reader.Position = pos;
-
-                if (header.Type == StreamObjectTypeHeaderStart.FsshttpbSubResponse)
+                else if (header.Type == StreamObjectTypeHeaderStart.FsshttpbSubResponse)
                 {
-                    response.SubResponses.Add(FsshttpbSubResponse.Deserialize(reader));
+                    response.SubResponses.Add(FsshttpbSubResponse.Deserialize(reader, header));
                 }
                 else
                 {
-                    break;
+                    throw new InvalidDataException($"Unexpected {header.Type} in FsshttpbResponse.");
                 }
             }
         }
@@ -324,9 +303,11 @@ public sealed class FsshttpbSubResponse
     }
 
     /// <summary>Deserializes a sub-response from the reader.</summary>
-    public static FsshttpbSubResponse Deserialize(BinaryReaderEx reader)
+    public static FsshttpbSubResponse Deserialize(BinaryReaderEx reader) =>
+        Deserialize(reader, StreamObjectHeaderStart.Parse(reader));
+
+    internal static FsshttpbSubResponse Deserialize(BinaryReaderEx reader, StreamObjectHeaderStart start)
     {
-        var start = StreamObjectHeaderStart.Parse(reader);
         if (start.Type != StreamObjectTypeHeaderStart.FsshttpbSubResponse)
         {
             throw new InvalidDataException($"Expected FsshttpbSubResponse header, got {start.Type}.");
@@ -336,8 +317,8 @@ public sealed class FsshttpbSubResponse
 
         var subResponse = new FsshttpbSubResponse
         {
-            RequestId = Compact64bitInt.Deserialize(payload).Value,
-            RequestType = (RequestTypes)Compact64bitInt.Deserialize(payload).Value,
+            RequestId = Compact64bitInt.ReadValue(payload),
+            RequestType = (RequestTypes)Compact64bitInt.ReadValue(payload),
         };
 
         byte statusByte = payload.ReadByte();
@@ -460,18 +441,14 @@ public sealed class QueryAccessSubResponseData : ISubResponseData
         if (writeEnd.Type != StreamObjectTypeHeaderEnd.WriteAccessResponse)
             throw new InvalidDataException($"Expected WriteAccessResponse end, got {writeEnd.Type}.");
 
-        if (reader.Remaining > 0)
+        if (reader.Remaining > 0 && !StreamObjectHeaderEnd.IsNext(reader))
         {
             int position = reader.Position;
-            int discriminator = reader.ReadByte() & 3;
-            reader.Position = position;
-            if (discriminator is 0 or 2)
-            {
-                var type = StreamObjectHeaderStart.Parse(reader).Type;
+            var header = StreamObjectHeaderStart.Parse(reader);
+            if (header.Type == AdditionalAccessResponseType)
+                data.AdditionalAccessResponseBytes = StreamObjectHeaderStart.ReadFramedObject(reader, header, position).ToArray();
+            else
                 reader.Position = position;
-                if (type == AdditionalAccessResponseType)
-                    data.AdditionalAccessResponseBytes = StreamObjectHeaderStart.ReadFramedObject(reader, type);
-            }
         }
         return data;
     }
@@ -604,7 +581,7 @@ public sealed class QueryChangesSubResponseData : ISubResponseData
             throw new InvalidDataException($"Expected Knowledge header, got {knowledge.Type}.");
         }
 
-        while (!IsHeaderEnd(reader))
+        while (!StreamObjectHeaderEnd.IsNext(reader))
         {
             var specialized = StreamObjectHeaderStart.Parse(reader);
             if (specialized.Type != StreamObjectTypeHeaderStart.SpecializedKnowledge || specialized.Length != 16)
@@ -651,14 +628,6 @@ public sealed class QueryChangesSubResponseData : ISubResponseData
         return data;
     }
 
-    private static bool IsHeaderEnd(BinaryReaderEx reader)
-    {
-        int position = reader.Position;
-        int discriminator = reader.ReadByte() & 3;
-        reader.Position = position;
-        return discriminator is 1 or 3;
-    }
-
     private static void ParseCellKnowledge(BinaryReaderEx reader, QueryChangesSubResponseData data)
     {
         var cellKnowledge = StreamObjectHeaderStart.Parse(reader);
@@ -667,15 +636,15 @@ public sealed class QueryChangesSubResponseData : ISubResponseData
             throw new InvalidDataException($"Expected CellKnowledge header, got {cellKnowledge.Type}.");
         }
 
-        while (!IsHeaderEnd(reader))
+        while (!StreamObjectHeaderEnd.IsNext(reader))
         {
             var entry = StreamObjectHeaderStart.Parse(reader);
             var payload = new BinaryReaderEx(reader.ReadMemory(entry.Length));
             if (entry.Type == StreamObjectTypeHeaderStart.CellKnowledgeRange)
             {
                 data.CellKnowledgeCellGuid = ExGuid.ReadGuid(payload);
-                ulong from = Compact64bitInt.Deserialize(payload).Value;
-                data.CellKnowledgeTo = Compact64bitInt.Deserialize(payload).Value;
+                ulong from = Compact64bitInt.ReadValue(payload);
+                data.CellKnowledgeTo = Compact64bitInt.ReadValue(payload);
                 if (from > data.CellKnowledgeTo)
                     throw new InvalidDataException("Invalid CellKnowledgeRange bounds.");
             }
@@ -708,7 +677,7 @@ public sealed class QueryChangesSubResponseData : ISubResponseData
             throw new InvalidDataException($"Expected WaterlineKnowledge header, got {waterlineKnowledge.Type}.");
         }
 
-        while (!IsHeaderEnd(reader))
+        while (!StreamObjectHeaderEnd.IsNext(reader))
         {
             var entry = StreamObjectHeaderStart.Parse(reader);
             if (entry.Type != StreamObjectTypeHeaderStart.WaterlineKnowledgeEntry)
@@ -716,8 +685,8 @@ public sealed class QueryChangesSubResponseData : ISubResponseData
 
             var payload = new BinaryReaderEx(reader.ReadMemory(entry.Length));
             var storageId = ExGuid.Deserialize(payload);
-            ulong waterline = Compact64bitInt.Deserialize(payload).Value;
-            _ = Compact64bitInt.Deserialize(payload); // Reserved.
+            ulong waterline = Compact64bitInt.ReadValue(payload);
+            _ = Compact64bitInt.ReadValue(payload); // Reserved.
             if (payload.Remaining != 0)
                 throw new InvalidDataException("Unexpected bytes in the WaterlineKnowledgeEntry.");
             if (data.WaterlineCellStorageExtendedGuid is null)
@@ -791,42 +760,43 @@ public sealed class PutChangesSubResponseData : ISubResponseData
     {
         ArgumentNullException.ThrowIfNull(reader);
         var data = new PutChangesSubResponseData();
-        using var serials = new MemoryStream();
+        BinaryWriterEx? serials = null;
 
         while (reader.Remaining > 0)
         {
-            var type = PeekStartType(reader);
-            if (type is null)
+            int start = reader.Position;
+            var header = StreamObjectHeaderStart.Read(reader, required: false);
+            if (header is null)
                 break;
 
-            switch (type.Value)
+            switch (header.Type)
             {
                 case StreamObjectTypeHeaderStart.PutChangesResponseSerialNumberReassignAll:
-                    serials.SetLength(0);
-                    serials.Write(StreamObjectHeaderStart.ReadFramedObject(reader, type.Value));
+                    serials = new BinaryWriterEx();
+                    serials.WriteBytes(StreamObjectHeaderStart.ReadFramedObject(reader, header, start).Span);
                     break;
 
                 case StreamObjectTypeHeaderStart.PutChangesResponseSerialNumberReassign:
-                    if (serials.Length == 0)
+                    if (serials is null)
                         throw new InvalidDataException("Serial reassignment entry has no reassignment header.");
-                    serials.Write(StreamObjectHeaderStart.ReadFramedObject(reader, type.Value));
+                    serials.WriteBytes(StreamObjectHeaderStart.ReadFramedObject(reader, header, start).Span);
                     break;
 
                 case StreamObjectTypeHeaderStart.PutChangesResponse:
-                    data.PutChangesResponse = PutChangesResponse.Deserialize(reader);
+                    data.PutChangesResponse = PutChangesResponse.Deserialize(reader, header, start);
                     break;
 
                 case StreamObjectTypeHeaderStart.Knowledge:
-                    data.KnowledgeBytes = StreamObjectHeaderStart.ReadFramedObject(reader, type.Value);
+                    data.KnowledgeBytes = StreamObjectHeaderStart.ReadFramedObject(reader, header, start).ToArray();
                     break;
 
                 case StreamObjectTypeHeaderStart.DiagnosticRequestOptionOutput:
-                    data.DiagnosticRequestOptionOutput = DiagnosticRequestOptionOutput.Deserialize(reader);
+                    data.DiagnosticRequestOptionOutput = DiagnosticRequestOptionOutput.Deserialize(reader, header);
                     break;
 
                 default:
                     throw new InvalidDataException(
-                        $"Unexpected PutChanges response object {type.Value} ({(int)type.Value}).");
+                        $"Unexpected PutChanges response object {header.Type} ({(int)header.Type}).");
             }
         }
 
@@ -836,29 +806,8 @@ public sealed class PutChangesSubResponseData : ISubResponseData
                 "PutChangesSubResponseData is missing its mandatory Knowledge object.");
         }
 
-        if (serials.Length != 0)
-            data.SerialNumberReassignAllBytes = serials.ToArray();
+        data.SerialNumberReassignAllBytes = serials?.ToArray();
         return data;
-    }
-
-    private static StreamObjectTypeHeaderStart? PeekStartType(BinaryReaderEx reader)
-    {
-        if (reader.Remaining <= 0)
-            return null;
-
-        int position = reader.Position;
-        try
-        {
-            return StreamObjectHeaderStart.Parse(reader).Type;
-        }
-        catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or ArgumentOutOfRangeException)
-        {
-            return null;
-        }
-        finally
-        {
-            reader.Position = position;
-        }
     }
 }
 
@@ -912,7 +861,11 @@ public sealed class PutChangesResponse
     {
         ArgumentNullException.ThrowIfNull(reader);
         int start = reader.Position;
-        var header = StreamObjectHeaderStart.Parse(reader);
+        return Deserialize(reader, StreamObjectHeaderStart.Parse(reader), start);
+    }
+
+    internal static PutChangesResponse Deserialize(BinaryReaderEx reader, StreamObjectHeaderStart header, int start)
+    {
         if (header.Type != StreamObjectTypeHeaderStart.PutChangesResponse)
             throw new InvalidDataException($"Expected PutChangesResponse header, got {header.Type}.");
 
@@ -921,7 +874,7 @@ public sealed class PutChangesResponse
         reader.Position = start;
         var result = new PutChangesResponse { RawBytes = reader.ReadBytes(payloadEnd - start) };
         result.AppliedStorageIndexID = ExGuid.Deserialize(payload);
-        ulong count = Compact64bitInt.Deserialize(payload).Value;
+        ulong count = Compact64bitInt.ReadValue(payload);
         if (count > (ulong)payload.Remaining)
             throw new InvalidDataException($"PutChangesResponse ExGUID array exceeds the payload: {count}.");
         for (ulong i = 0; i < count; i++)
@@ -950,9 +903,11 @@ public sealed class DiagnosticRequestOptionOutput
     }
 
     /// <summary>Deserializes the one-byte diagnostic option object.</summary>
-    public static DiagnosticRequestOptionOutput Deserialize(BinaryReaderEx reader)
+    public static DiagnosticRequestOptionOutput Deserialize(BinaryReaderEx reader) =>
+        Deserialize(reader, StreamObjectHeaderStart.Parse(reader));
+
+    internal static DiagnosticRequestOptionOutput Deserialize(BinaryReaderEx reader, StreamObjectHeaderStart header)
     {
-        var header = StreamObjectHeaderStart.Parse(reader);
         if (header.Type != StreamObjectTypeHeaderStart.DiagnosticRequestOptionOutput)
             throw new InvalidDataException($"Expected DiagnosticRequestOptionOutput header, got {header.Type}.");
         if (header.Length != 1)

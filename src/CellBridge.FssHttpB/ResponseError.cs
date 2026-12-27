@@ -89,7 +89,7 @@ public sealed class ResponseError
         if (start.Length != 16)
             throw new InvalidDataException($"ResponseError must have a 16-byte fixed payload, got {start.Length}.");
 
-        Guid errorTypeGuid = new Guid(reader.ReadBytes(16));
+        Guid errorTypeGuid = ExGuid.ReadGuid(reader);
         ErrorType type = errorTypeGuid switch
         {
             var guid when guid == CellErrorGuid => ErrorType.Cell,
@@ -114,7 +114,7 @@ public sealed class ResponseError
         ulong errorCode = reader.ReadUInt32();
 
         string? errorMessage = null;
-        if (reader.Remaining > 0 && !IsHeaderEnd(reader))
+        if (reader.Remaining > 0 && !StreamObjectHeaderEnd.IsNext(reader))
         {
             var stringHeader = StreamObjectHeaderStart.Parse(reader);
             if (stringHeader.Type == StreamObjectTypeHeaderStart.ErrorStringSupplementalInfo)
@@ -133,14 +133,6 @@ public sealed class ResponseError
         }
 
         return new ResponseError(type, errorCode, errorMessage);
-    }
-
-    private static bool IsHeaderEnd(BinaryReaderEx reader)
-    {
-        int position = reader.Position;
-        int discriminator = reader.ReadByte() & 0x03;
-        reader.Position = position;
-        return discriminator is 1 or 3;
     }
 }
 

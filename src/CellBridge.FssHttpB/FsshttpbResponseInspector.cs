@@ -228,7 +228,7 @@ internal sealed class Parser
             item.ExtendedGuid = Format(id);
             var serial = SerialNumber.Deserialize(reader);
             item.SerialNumber = Format(serial);
-            item.DataElementType = (DataElementType)Compact64bitInt.Deserialize(reader).Value;
+            item.DataElementType = (DataElementType)Compact64bitInt.ReadValue(reader);
             if (reader.Position != metadataEnd)
                 throw new InvalidDataException("DataElement metadata length mismatch.");
             int dataStart = reader.Position;
@@ -443,14 +443,14 @@ internal sealed class Parser
                             AddExGuidField(item, reader, "object-ref");
                         if (reader.Remaining > 0)
                         {
-                            ulong cellCount = Compact64bitInt.Deserialize(reader).Value;
+                            ulong cellCount = Compact64bitInt.ReadValue(reader);
                             item.Fields.Add("cell-count=" + cellCount);
                             for (ulong i = 0; i < cellCount && reader.Remaining > 0; i++)
                                 AddCellField(item, reader);
                         }
                         if (reader.Remaining > 0)
                         {
-                            ulong dataLength = Compact64bitInt.Deserialize(reader).Value;
+                            ulong dataLength = Compact64bitInt.ReadValue(reader);
                             item.Fields.Add("data-bytes=" + dataLength);
                         }
                     }
@@ -521,8 +521,8 @@ internal sealed class Parser
         var sub = new FsshttpbSubResponseInspection { Offset = offset, PayloadLength = start.Length };
         try
         {
-            sub.RequestId = Compact64bitInt.Deserialize(reader).Value;
-            sub.RequestType = (RequestTypes)Compact64bitInt.Deserialize(reader).Value;
+            sub.RequestId = Compact64bitInt.ReadValue(reader);
+            sub.RequestType = (RequestTypes)Compact64bitInt.ReadValue(reader);
             sub.Status = (reader.ReadByte() & 1) != 0;
             if (reader.Position != fixedEnd)
                 throw new InvalidDataException("Subresponse fixed-field length mismatch.");
@@ -558,11 +558,11 @@ internal sealed class Parser
     }
 
     private static void AddCompactField(FsshttpbStreamObjectInspection item, BinaryReaderEx reader, string name)
-        => item.Fields.Add(name + "=" + Compact64bitInt.Deserialize(reader).Value);
+        => item.Fields.Add(name + "=" + Compact64bitInt.ReadValue(reader));
 
     private static void AddBinaryItemField(FsshttpbStreamObjectInspection item, BinaryReaderEx reader, string name)
     {
-        ulong length = Compact64bitInt.Deserialize(reader).Value;
+        ulong length = Compact64bitInt.ReadValue(reader);
         if (length > int.MaxValue || length > (ulong)reader.Remaining)
             throw new InvalidDataException($"{name} length {length} exceeds remaining payload");
         var value = reader.ReadMemory((int)length);
@@ -586,23 +586,14 @@ internal sealed class Parser
         return position + length;
     }
 
-    private static bool IsEnd(BinaryReaderEx reader)
-    {
-        if (reader.Remaining == 0) return false;
-        int position = reader.Position;
-        bool result = (reader.ReadByte() & 3) is 1 or 3;
-        reader.Position = position;
-        return result;
-    }
+    private static bool IsEnd(BinaryReaderEx reader) => reader.Remaining > 0 && StreamObjectHeaderEnd.IsNext(reader);
 
     private static int HeaderEndSize(BinaryReaderEx reader)
     {
         if (reader.Remaining == 0) throw new EndOfStreamException("Missing stream object end header.");
-        int position = reader.Position;
-        int size = (reader.ReadByte() & 3) == 1 ? 1 : 2;
-        reader.Position = position;
-        return size;
+        return (reader.PeekByte() & 3) == 1 ? 1 : 2;
     }
+
     private static void SkipEnd(BinaryReaderEx reader, StreamObjectTypeHeaderEnd expected)
     {
         var end = StreamObjectHeaderEnd.Parse(reader);
