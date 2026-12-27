@@ -13,6 +13,23 @@ public sealed class RawOfficeZipTests
     private static ReadOnlySpan<byte> Prefix => "package prefix"u8;
     private static readonly OfficePackageLimits Limits = new();
 
+    [Fact]
+    public void ReusingASnapshotStillChecksLimitsAndNeverCachesFailedValidation()
+    {
+        var snapshot = new RawOfficeZip.Snapshot(CreateCompressedArchive(2));
+        using (var first = snapshot.Open(Limits, Budget()))
+            Assert.Equal(2048, first.ExpandedBytes);
+        Assert.Throws<InvalidDataException>(() => snapshot.Open(Limits with { MaxExpandedBytes = 2047 }, Budget()));
+        Assert.Throws<InvalidDataException>(() => snapshot.Open(Limits with { MaxPartBytes = 1023 }, Budget()));
+        Assert.Throws<InvalidDataException>(() => snapshot.Open(Limits with { MaxEntries = 1 }, Budget()));
+
+        var malformed = CreateCompressedArchive(1);
+        UnderstateFirstEntrySize(malformed);
+        var invalid = new RawOfficeZip.Snapshot(malformed);
+        Assert.Throws<InvalidDataException>(() => invalid.Open(Limits, Budget()));
+        Assert.Throws<InvalidDataException>(() => invalid.Open(Limits, Budget()));
+    }
+
     [Theory]
     [InlineData("ordinary")]
     [InlineData("owned")]

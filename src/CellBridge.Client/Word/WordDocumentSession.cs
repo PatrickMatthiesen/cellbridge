@@ -3,13 +3,14 @@ namespace CellBridge.Client.Word;
 /// <summary>Reads Word revisions and applies edits through a caller-owned document session.</summary>
 public sealed class WordDocumentSession
 {
-    private readonly OfficeRevisionSession _session;
+    private readonly OfficeRevisionSession<WordDocument> _session;
 
-    /// <summary>Opens the current Word package and limits the bytes retained for revision history and a proposed save.</summary>
+    /// <summary>Opens the current Word package and limits retained revision history, proposed saves and cached reads.</summary>
     public WordDocumentSession(CellBridgeDocumentSession documentSession,
-        long maxSessionBytes = OfficeRevisionSession.DefaultMaxSessionBytes)
+        long maxSessionBytes = OfficePackageLimits.DefaultSessionBytes)
     {
-        _session = new(documentSession, maxSessionBytes, package => WordDocument.Open(package));
+        _session = new(documentSession, maxSessionBytes, WordDocument.OpenSnapshot,
+            static (model, available) => model.TryCache(available));
     }
 
     public string Revision => _session.Revision;
@@ -18,16 +19,16 @@ public sealed class WordDocumentSession
     public Task<string> SyncAsync(CancellationToken cancellationToken = default) =>
         _session.SyncAsync(cancellationToken);
 
-    public WordDocumentSummary GetSummary() => _session.Read(package => WordDocument.Open(package).GetSummary());
+    public WordDocumentSummary GetSummary() => _session.Read(document => document.GetSummary());
 
     public IReadOnlyList<WordParagraph> ReadParagraphs(int startIndex = 0, int maxParagraphs = 1000) =>
-        _session.Read(package => WordDocument.Open(package).ReadParagraphs(startIndex, maxParagraphs));
+        _session.Read(document => document.ReadParagraphs(startIndex, maxParagraphs));
 
     public IReadOnlyList<WordParagraph> ListHeadings() =>
-        _session.Read(package => WordDocument.Open(package).ListHeadings());
+        _session.Read(document => document.ListHeadings());
 
     /// <summary>Lists tracked changes in the current revision. Use the same revision when submitting a decision.</summary>
-    public IReadOnlyList<WordTrackedChange> ListTrackedChanges() => _session.Read(WordEditingPackage.ListTrackedChanges);
+    public IReadOnlyList<WordTrackedChange> ListTrackedChanges() => _session.Read(document => document.ListTrackedChanges());
 
     /// <summary>Accepts or rejects a tracked change at the supplied document revision.</summary>
     /// <param name="source">The zero-based Word body block index, including tables.</param>
@@ -45,7 +46,7 @@ public sealed class WordDocumentSession
 
         return _session.ApplyAsync(baseRevision, (original, _) =>
         {
-            var package = WordEditingPackage.TryReview(original, source, id, decision);
+            var package = WordEditingPackage.TryReview(original.Snapshot, source, id, decision);
             return package is null ? new(null, ["The tracked change is unavailable or cannot be reviewed."]) : new(package, []);
         }, cancellationToken, requireExactRevision: true);
     }
@@ -53,7 +54,7 @@ public sealed class WordDocumentSession
     /// <summary>Compares two retained revisions. Throws if either revision is unavailable.</summary>
     public WordDiffResult ComputeDiff(string beforeRevision, string afterRevision, int maxChanges = 1000) =>
         _session.Diff(beforeRevision, afterRevision, maxChanges,
-            (before, after) => WordDocument.Open(after).Diff(WordDocument.Open(before), maxChanges));
+            (before, after) => after.Diff(before, maxChanges));
 
     public Task<OfficeWriteResult> ApplyAsync(WordEdit edit, string baseRevision,
         CancellationToken cancellationToken = default)

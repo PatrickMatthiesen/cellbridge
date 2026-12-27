@@ -10,7 +10,7 @@ public sealed partial class PowerPointPresentationSession
 {
     private readonly CellBridgeDocumentSession _document;
     private readonly string _versionPrefix;
-    private readonly SemaphoreSlim _commandGate = new(1, 1);
+    private readonly SessionGate _commandGate = new();
     private bool _hasPendingOperation;
     private bool _requiresRefresh;
 
@@ -31,7 +31,7 @@ public sealed partial class PowerPointPresentationSession
             try
             {
                 var revision = await _session.SyncAsync(cancellationToken).ConfigureAwait(false);
-                var result = _session.Read(package => PowerPointDocumentPackage.ExecuteBytes(package, command,
+                var result = _session.Read(package => PowerPointDocumentPackage.ExecuteSnapshot(package, command,
                     GetVersion(revision), CanEdit, cancellationToken).Result);
                 if (result.Status == PowerPointDocumentStatus.Success)
                     _requiresRefresh = false;
@@ -57,7 +57,7 @@ public sealed partial class PowerPointPresentationSession
             PowerPointDocumentResult? resultWithoutProposal = null;
             var result = await _session.ApplyAsync(baseRevision, (_, current) =>
             {
-                var (result, updatedPackage) = PowerPointDocumentPackage.ExecuteBytes(current, command,
+                var (result, updatedPackage) = PowerPointDocumentPackage.ExecuteSnapshot(current, command,
                     GetVersion(baseRevision), canEdit: true, cancellationToken);
                 if (updatedPackage is null)
                     resultWithoutProposal = result;
@@ -76,7 +76,7 @@ public sealed partial class PowerPointPresentationSession
                 return Task.FromResult(_requiresRefresh ? UnknownOutcome() :
                     new PowerPointDocumentResult(PowerPointDocumentStatus.InvalidCommand,
                         "There is no unresolved PowerPoint command to retry."));
-            if (!CanEdit)
+            if (!_document.CanRetryConditionalCommit)
                 return Task.FromResult(UnknownOutcome());
 
             return WriteOperationAsync(async () => MapWriteResult(

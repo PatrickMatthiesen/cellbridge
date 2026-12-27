@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using CellBridge.Client.Excel;
 using CellBridge.Client.PowerPoint;
+using CellBridge.Client.Word;
 
 namespace CellBridge.Client.Tests;
 
@@ -60,6 +61,208 @@ public sealed class NativeDocumentClientTests
         Assert.Equal(ExcelDocumentStatus.Success, saved.Status);
         Assert.Equal("saved-version", saved.Version);
         Assert.Equal(2, posts);
+    }
+
+    [Fact]
+    public async Task ReadAndWriteReuseTheTokenButAlwaysCheckTheReturnedVersion()
+    {
+        int gets = 0, posts = 0;
+        using var client = new NativeDocumentClient(Origin, handler: new Respond(async (request, ct) =>
+        {
+            if (request.Method == HttpMethod.Get)
+                return Snapshot(++gets == 1 ? "one" : "peer");
+
+            var body = await ReadCommandAsync(request, ct);
+            posts++;
+            if (posts == 2)
+            {
+                Assert.Equal("one", body.GetProperty("version").GetString());
+                return Json(HttpStatusCode.OK, new { status = "success", version = "two", canEdit = true });
+            }
+            return Json(HttpStatusCode.OK, new { status = "success", version = posts == 1 ? "one" : "peer", canEdit = true });
+        }));
+        var workbook = client.ForWorkbook(DocumentId);
+        var first = await workbook.ExecuteAsync(new(ExcelDocumentOperation.ListSheets));
+        var saved = await workbook.ExecuteAsync(new(ExcelDocumentOperation.AddSheet, first.Version, SheetName: "Draft"));
+        Assert.Equal("two", saved.Version);
+        var stale = await workbook.ExecuteAsync(new(ExcelDocumentOperation.ListSheets, saved.Version));
+        Assert.Equal(ExcelDocumentStatus.Conflict, stale.Status);
+        Assert.Equal("peer", stale.Version);
+        Assert.Equal(1, gets);
+        Assert.Equal(3, posts);
+
+        var fresh = await workbook.ExecuteAsync(new(ExcelDocumentOperation.ListSheets));
+        Assert.Equal("peer", fresh.Version);
+        Assert.Equal(2, gets);
+        Assert.Equal(4, posts);
+    }
+
+    [Fact]
+    public async Task RepeatedReadOnlyOperationsFetchLiveResultsWithoutRepeatingMetadata()
+    {
+        int gets = 0, posts = 0;
+        using var client = new NativeDocumentClient(Origin, handler: new Respond(async (request, ct) =>
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                gets++;
+                return Snapshot("one", canEdit: false);
+            }
+            await ReadCommandAsync(request, ct);
+            return Json(HttpStatusCode.OK, new { status = "success", version = ++posts == 1 ? "one" : "two", canEdit = false });
+        }));
+        var presentation = client.ForPresentation(DocumentId);
+        Assert.Equal("one", (await presentation.ExecuteAsync(new(PowerPointDocumentOperation.ListSlides))).Version);
+        Assert.Equal("two", (await presentation.ExecuteAsync(new(PowerPointDocumentOperation.ListSlides))).Version);
+        Assert.Equal(1, gets);
+        Assert.Equal(2, posts);
+    }
+
+    [Fact]
+    public async Task NewSignInInvalidatesAllBoundSessionsIncludingWord()
+    {
+        var origin = new Uri("http://127.0.0.1:8080");
+        int account = 0, workbookGets = 0, reviewGets = 0;
+        using var client = new NativeDocumentClient(origin, handler: new Respond((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/auth/login")
+            {
+                if (request.Method == HttpMethod.Get)
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""<input name="__RequestVerificationToken" value="login">"""),
+                    });
+                account++;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Found)
+                {
+                    Headers = { Location = new Uri("/auth/complete", UriKind.Relative) },
+                });
+            }
+            if (path == "/auth/complete")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request });
+            if (path == $"/api/word/{DocumentId:D}/revisions")
+            {
+                Assert.Equal(HttpMethod.Get, request.Method);
+                reviewGets++;
+                return Task.FromResult(Json(HttpStatusCode.OK, new
+                {
+                    version = "one", canReview = account == 1, csrfToken = $"word-{account}",
+                    revisions = new[] { new WordTrackedChange("id", 1, "insert", "draft", "author", null, 0, 5, true) },
+                }));
+            }
+            if (request.Method == HttpMethod.Get)
+            {
+                workbookGets++;
+                return Task.FromResult(Json(HttpStatusCode.OK, new { version = "one", canEdit = true, csrfToken = $"token-{account}" }));
+            }
+            Assert.Equal($"token-{account}", Assert.Single(request.Headers.GetValues("X-CellBridge-CSRF")));
+            return Task.FromResult(Json(HttpStatusCode.OK, new { status = "success", version = "one", canEdit = true }));
+        }));
+        var workbook = client.ForWorkbook(DocumentId);
+        var review = client.ForWordReview($"{origin}word/{DocumentId:D}");
+        await client.SignInAsync("first", "test");
+        Assert.Equal("one", (await workbook.ExecuteAsync(new(ExcelDocumentOperation.ListSheets))).Version);
+        Assert.True((await review.ListAsync()).CanReview);
+        await client.SignInAsync("second", "test");
+        Assert.Equal("one", (await workbook.ExecuteAsync(new(ExcelDocumentOperation.ListSheets))).Version);
+        Assert.Equal(WordReviewStatus.Unsupported, (await review.DecideAsync("one", 1, "id", WordReviewDecision.Accept)).Status);
+        Assert.Equal(2, workbookGets);
+        Assert.Equal(2, reviewGets);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.Conflict)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    public async Task RejectedWriteDropsCachedTokenWithoutReplay(HttpStatusCode code)
+    {
+        int gets = 0, posts = 0;
+        using var client = new NativeDocumentClient(Origin, handler: new Respond((request, _) =>
+        {
+            if (request.Method == HttpMethod.Get)
+                return Task.FromResult(Json(HttpStatusCode.OK, new { version = "one", canEdit = true, csrfToken = $"token-{++gets}" }));
+            Assert.Equal($"token-{gets}", Assert.Single(request.Headers.GetValues("X-CellBridge-CSRF")));
+            if (++posts == 2)
+                return Task.FromResult(Json(code, new { error = "secret-server-message" }));
+            return Task.FromResult(Json(HttpStatusCode.OK, new { status = "success", version = "one", canEdit = true }));
+        }));
+        var workbook = client.ForWorkbook(DocumentId);
+        await workbook.ExecuteAsync(new(ExcelDocumentOperation.ListSheets));
+        var failed = await workbook.ExecuteAsync(new(ExcelDocumentOperation.AddSheet, "one", SheetName: "Draft"));
+        Assert.NotEqual(ExcelDocumentStatus.Success, failed.Status);
+        Assert.DoesNotContain("secret-server-message", failed.Message);
+        Assert.Equal(1, gets);
+        Assert.Equal(2, posts);
+        Assert.Equal("one", (await workbook.ExecuteAsync(new(ExcelDocumentOperation.ListSheets))).Version);
+        Assert.Equal(2, gets);
+        Assert.Equal(3, posts);
+    }
+
+    [Fact]
+    public async Task OversizedMetadataStopsBeforePosting()
+    {
+        using var client = new NativeDocumentClient(Origin, handler: new Respond((request, _) =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            return Task.FromResult(Snapshot(new string('x', 64 * 1024)));
+        }));
+        var result = await client.ForWorkbook(DocumentId).ExecuteAsync(new(ExcelDocumentOperation.ListSheets));
+        Assert.Equal(ExcelDocumentStatus.RequestFailed, result.Status);
+        Assert.Contains("size limit", result.Message);
+    }
+
+    [Fact]
+    public async Task SignInCannotChangeTheAccountBetweenMetadataAndPost()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var client = new NativeDocumentClient(Origin, handler: new Respond(async (request, ct) =>
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                entered.SetResult();
+                await release.Task.WaitAsync(ct);
+                return Snapshot("one");
+            }
+            await ReadCommandAsync(request, ct);
+            return Json(HttpStatusCode.OK, new { status = "success", version = "two", canEdit = true });
+        }));
+        var write = client.ForWorkbook(DocumentId).ExecuteAsync(
+            new(ExcelDocumentOperation.AddSheet, "one", SheetName: "Draft"), timeout.Token);
+        await entered.Task.WaitAsync(timeout.Token);
+        try
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => client.SignInAsync("other", "test", timeout.Token));
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+        Assert.Equal("two", (await write).Version);
+    }
+
+    [Fact]
+    public async Task CookieRotationRequiresNewMetadata()
+    {
+        int gets = 0;
+        using var client = new NativeDocumentClient(Origin, handler: new Respond((request, _) =>
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                gets++;
+                return Task.FromResult(Snapshot("one"));
+            }
+            var result = Json(HttpStatusCode.OK, new { status = "success", version = "one", canEdit = true });
+            result.Headers.Add("Set-Cookie", "session=next");
+            return Task.FromResult(result);
+        }));
+        var workbook = client.ForWorkbook(DocumentId);
+        await workbook.ExecuteAsync(new(ExcelDocumentOperation.ListSheets));
+        await workbook.ExecuteAsync(new(ExcelDocumentOperation.ListSheets));
+        Assert.Equal(2, gets);
     }
 
     [Fact]

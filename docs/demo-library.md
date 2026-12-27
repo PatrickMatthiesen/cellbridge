@@ -259,9 +259,14 @@ document again after `conflict`, `baseRevisionUnavailable` or
 write took effect before submitting a new command.
 
 SDK callers can sign in once with `NativeDocumentClient.SignInAsync` and
-bind a document with `ForWorkbook` or `ForPresentation`. These methods
-return the same typed operation interfaces as `ExcelWorkbookSession` and
-`PowerPointPresentationSession` over an Office document session.
+bind a document with `ForWordReview`, `ForWorkbook` or `ForPresentation`.
+Each accepts a resource GUID or an editor URL on the configured origin and
+route. The bound sessions share the client's cookies. Finish pending operations
+before signing in again. Dispose the client when finished.
+
+Use HTTPS except for loopback development. The client owns its HTTP handler.
+The default handler recycles pooled connections after five minutes. A custom
+handler must preserve cookies and disable automatic redirects and retries.
 
 ## Review tracked Word changes
 

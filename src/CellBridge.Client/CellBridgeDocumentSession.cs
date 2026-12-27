@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Threading.Channels;
 using System.Xml;
 using System.Xml.Linq;
+using CellBridge.AspNetCore;
 using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
@@ -27,7 +28,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
 
     private readonly ICellBridgeClientTransport _transport;
     private readonly CellBridgeDocumentSessionOptions _options;
-    private readonly SemaphoreSlim _gate = new(1);
+    private readonly SessionGate _gate = new();
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Channel<string> _notifications = Channel.CreateBounded<string>(new BoundedChannelOptions(1)
     {
@@ -137,11 +138,28 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         }
     }
 
+    /// <summary>Returns the current revision without copying the Office package.</summary>
+    public string Revision
+    {
+        get
+        {
+            ThrowIfClosing();
+            return State.Revision;
+        }
+    }
+
+    // Only typed sessions may borrow published bytes. They never mutate or expose the backing array.
+    internal CellBridgeDocumentSnapshot BorrowSnapshot()
+    {
+        ThrowIfClosing();
+        return Snapshot(State, detached: false);
+    }
+
     /// <summary>Returns the current revision and a detached copy of its Office package.</summary>
     public CellBridgeDocumentSnapshot GetSnapshot()
     {
         ThrowIfClosing();
-        return CopySnapshot(State);
+        return Snapshot(State, detached: true);
     }
 
     /// <summary>Returns the editor entries from the last synchronized editors-table partition.</summary>
@@ -192,12 +210,19 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
 
     /// <summary>Queries current partition graphs and publishes their state together.</summary>
     public Task<CellBridgeDocumentSnapshot> SyncAsync(CancellationToken cancellationToken = default) =>
-        SyncAsync(explicitSync: true, cancellationToken);
+        SyncAsync(explicitSync: true, detached: true, cancellationToken);
+
+    /// <summary>Synchronizes all partitions and returns the published revision without copying the Office package.</summary>
+    public async Task<string> SyncRevisionAsync(CancellationToken cancellationToken = default) =>
+        (await SyncForReadAsync(cancellationToken).ConfigureAwait(false)).Revision;
+
+    internal Task<CellBridgeDocumentSnapshot> SyncForReadAsync(CancellationToken cancellationToken) =>
+        SyncAsync(explicitSync: true, detached: false, cancellationToken);
 
     internal Task<CellBridgeDocumentSnapshot> SyncForEditAsync(CancellationToken cancellationToken) =>
-        SyncAsync(explicitSync: false, cancellationToken);
+        SyncAsync(explicitSync: false, detached: false, cancellationToken);
 
-    private async Task<CellBridgeDocumentSnapshot> SyncAsync(bool explicitSync, CancellationToken cancellationToken)
+    private async Task<CellBridgeDocumentSnapshot> SyncAsync(bool explicitSync, bool detached, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);
         try
@@ -207,7 +232,7 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 throw new InvalidOperationException("Retry the unresolved save with its original revision and package before syncing.");
             if (!explicitSync && _fileNeedsRefresh)
                 throw new InvalidOperationException("Call SyncAsync and inspect the document before editing after an unverified save.");
-            return CopySnapshot(await SyncCoreAsync(cancellationToken));
+            return Snapshot(await SyncCoreAsync(cancellationToken), detached);
         }
         finally { _gate.Release(); }
     }
@@ -215,8 +240,16 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
     /// <summary>Attempts to commit one package against the supplied revision.</summary>
     /// <remarks>If the response is lost, retry with the same revision and package. If the result is
     /// <see cref="CellBridgeCommitStatus.OutcomeUnknown"/>, sync and inspect the current document before editing.</remarks>
-    public async Task<CellBridgeCommitResult> TryCommitAsync(string expectedRevision, ReadOnlyMemory<byte> package,
-        CancellationToken cancellationToken = default)
+    public Task<CellBridgeCommitResult> TryCommitAsync(string expectedRevision, ReadOnlyMemory<byte> package,
+        CancellationToken cancellationToken = default) =>
+        TryCommitAsync(expectedRevision, package, _options.HostManagedCommit.HasValue, cancellationToken);
+
+    // Typed edits already own an immutable, complete proposal. Share it with the retry and verified state.
+    internal Task<CellBridgeCommitResult> CommitOwnedAsync(string expectedRevision, byte[] package, CancellationToken cancellationToken) =>
+        TryCommitAsync(expectedRevision, package, true, cancellationToken);
+
+    private async Task<CellBridgeCommitResult> TryCommitAsync(string expectedRevision, ReadOnlyMemory<byte> package,
+        bool takeOwnership, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(expectedRevision);
         if (package.Length > _options.MaxPackageBytes)
@@ -244,9 +277,8 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
             var pending = _pending;
             if (pending is null)
             {
-                // A one-shot browser commit transfers its exact package. Public callers and slices
-                // need a detached copy for retries and for the new session state.
-                var bytes = _options.HostManagedCommit.HasValue &&
+                // Public callers and slices need a detached copy for retries and the new session state.
+                var bytes = takeOwnership &&
                     MemoryMarshal.TryGetArray(package, out var segment) && segment.Array is { } owned &&
                     owned.Length == package.Length ? owned : package.ToArray();
                 var binary = current.File.CreateSave(current.FileCell, bytes,
@@ -285,6 +317,12 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         Volatile.Read(ref _pending) is { } pending && pending.Revision == revision &&
         package.AsSpan().SequenceEqual(pending.Package);
 
+    internal bool CanRetryConditionalReview => !IsReader && Volatile.Read(ref _pending) is { HadAmbiguousResponse: true } &&
+        (SupportsConditionalReview || _transport is HttpCellBridgeTransport { CanRetryConditionalReview: true });
+
+    internal bool CanRetryConditionalCommit => CanRetryConditionalReview &&
+        Guid.TryParse(ResourceId, out var resource) && resource != Guid.Empty;
+
     public ValueTask DisposeAsync()
     {
         lock (_closeGate)
@@ -302,9 +340,11 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         PutChangesSubResponseData save;
         for (int attempt = 0; ; attempt++)
         {
+            pending.WasDispatched = false;
             try
             {
-                outer = await SendSingleAsync(pending.Request, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                outer = await SendSingleAsync(pending.Request, cancellationToken, pending);
                 if (outer.FailedCoalesceHResult is { } hresult)
                 {
                     _pending = null;
@@ -330,6 +370,16 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
                 save = operation.Data as PutChangesSubResponseData ??
                     throw new InvalidDataException("Save response did not include PutChanges data.");
                 break;
+            }
+            catch (Exception error) when (!pending.WasDispatched)
+            {
+                // A failed preflight says nothing about an earlier upload. Never retry
+                // the token callback automatically or discard that earlier proposal.
+                if (!pending.HadAmbiguousResponse)
+                    _pending = null;
+                else if (error is not (OperationCanceledException or OutOfMemoryException))
+                    throw UnknownSaveOutcome(error);
+                throw;
             }
             catch (HttpRequestException error) when (error.StatusCode is HttpStatusCode.RequestEntityTooLarge
                 or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
@@ -1021,9 +1071,17 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         };
     }
 
-    private async Task<FssHttpResponse> SendAsync(CellStorageRequest request, CancellationToken cancellationToken)
+    private async Task<FssHttpResponse> SendAsync(CellStorageRequest request, CancellationToken cancellationToken,
+        PendingSave? save = null)
     {
-        var execution = await _transport.ExecuteAsync(request, cancellationToken);
+        CellStorageExecution execution;
+        if (save is not null && _transport is HttpCellBridgeTransport http)
+            execution = await http.ExecuteAsync(request, cancellationToken, save.MarkDispatched);
+        else
+        {
+            save?.MarkDispatched();
+            execution = await _transport.ExecuteAsync(request, cancellationToken);
+        }
         if (execution.IsCancelled)
             throw new OperationCanceledException("The response is incomplete.", cancellationToken);
         if (execution.Response.Fault is { } fault)
@@ -1035,8 +1093,9 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
         return response;
     }
 
-    private async Task<FssHttpSubResponse> SendSingleAsync(CellStorageRequest request, CancellationToken cancellationToken) =>
-        FindResponse(await SendAsync(request, cancellationToken), request.Requests[0].SubRequests[0]);
+    private async Task<FssHttpSubResponse> SendSingleAsync(CellStorageRequest request, CancellationToken cancellationToken,
+        PendingSave? save = null) =>
+        FindResponse(await SendAsync(request, cancellationToken, save), request.Requests[0].SubRequests[0]);
 
     private static FssHttpSubResponse FindResponse(FssHttpResponse response, FssHttpSubRequest request)
     {
@@ -1116,8 +1175,10 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
 
     private SessionState State => Volatile.Read(ref _state) ?? throw new ObjectDisposedException(nameof(CellBridgeDocumentSession));
 
-    private CellBridgeDocumentSnapshot CopySnapshot(SessionState state) =>
-        new(state.Revision, state.Package?.ToArray() ?? state.File.ReadFile().Materialize(_options.MaxPackageBytes));
+    private CellBridgeDocumentSnapshot Snapshot(SessionState state, bool detached) =>
+        new(state.Revision, state.Package is { } bytes
+            ? detached ? bytes.ToArray() : bytes
+            : state.File.ReadFile().Materialize(_options.MaxPackageBytes));
 
     private sealed record SessionState(DocumentSessionGraph File, DocumentSessionGraph? Metadata,
         DocumentSessionGraph? Editors, CellId FileCell, byte[]? Package)
@@ -1133,6 +1194,8 @@ public sealed class CellBridgeDocumentSession : IAsyncDisposable
 
     private sealed record PendingSave(string Revision, byte[] Package, FsshttpbCellRequest Binary, CellStorageRequest Request)
     {
+        internal bool WasDispatched { get; set; }
+        internal void MarkDispatched() => WasDispatched = true;
         internal bool HadAmbiguousResponse { get; set; }
     }
 }

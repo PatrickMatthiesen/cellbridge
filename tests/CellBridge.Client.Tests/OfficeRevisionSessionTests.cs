@@ -16,6 +16,130 @@ public sealed class OfficeRevisionSessionTests
         Mode = CellBridgeDocumentSessionMode.LazyWriter,
     };
 
+    [Fact]
+    public async Task ExcelReadCacheFollowsTheRawSessionAndReturnsDetachedCollections()
+    {
+        await using var host = await DocumentSessionScenarioTests.ScenarioHost.StartAsync(false);
+        var original = OfficeDocumentTemplates.CreateExcelWorkbook();
+        await host.CreateAsync(original);
+        await using var document = await CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl, Writer);
+        var session = new ExcelWorkbookSession(document);
+        var revision = session.GetValidatedRevision();
+        var summary = session.GetWorkbookSummary();
+        var sheet = Assert.Single(summary.Sheets);
+        Assert.IsAssignableFrom<IList<ExcelSheet>>(summary.Sheets)[0] = new(0, "Corrupted");
+        Assert.Equal(sheet, Assert.Single(session.ListSheets()));
+
+        var range = session.ReadRange(sheet.SheetId, "A1:B1");
+        Assert.IsAssignableFrom<IList<ExcelCell>>(range)[0] = range[1];
+        Assert.Equal("A1", session.ReadRange(sheet.SheetId, "A1:B1")[0].Address);
+        Assert.Throws<ArgumentOutOfRangeException>(() => session.ReadRange(sheet.SheetId, "A1:B1", 1));
+
+        var command = new ExcelDocumentCommand(ExcelDocumentOperation.ReadRange, SheetId: sheet.SheetId, Range: "A1:B1");
+        var first = await session.ExecuteAsync(command);
+        var cells = Assert.IsAssignableFrom<IList<ExcelCell>>(first.Cells);
+        cells[0] = cells[1];
+        Assert.Equal("A1", (await session.ExecuteAsync(command)).Cells![0].Address);
+        Assert.Equal(ExcelDocumentStatus.InvalidCommand, (await session.ExecuteAsync(command, 1)).Status);
+
+        // A warmed read must not allocate a ZIP directory or another copy of the workbook.
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        for (var index = 0; index < 16; index++)
+        {
+            _ = session.Revision;
+            _ = session.GetValidatedRevision();
+            _ = session.GetWorkbookSummary();
+            _ = session.ReadRange(sheet.SheetId, "A1:B1");
+        }
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - start, 0, 32_768);
+
+        var value = ExcelCellValue.String("raw change");
+        var updated = ExcelWorkbook.MergeCells(original, original, sheet.SheetId, [new("A1", value)]).Package!;
+        var committed = await document.TryCommitAsync(revision, updated);
+        Assert.True(committed.Succeeded);
+        Array.Clear(updated);
+        Array.Clear(document.GetSnapshot().Package);
+        Array.Clear((await document.SyncAsync()).Package);
+        var latest = session.ReadRangeAtRevision(sheet.SheetId, "A1:B1");
+        Assert.Equal(committed.Revision, latest.Revision);
+        Assert.Equal(value, latest.Cells[0].Value);
+        Assert.Equal(ExcelDocumentStatus.Conflict, (await session.ExecuteAsync(command with { Version = first.Version })).Status);
+        Assert.Equal(value, (await session.ExecuteAsync(command)).Cells![0].Value);
+    }
+
+    [Fact]
+    public async Task WordReadsItsOwnRevisionUntilSyncAndIsolatesParagraphs()
+    {
+        await using var host = await DocumentSessionScenarioTests.ScenarioHost.StartAsync(false, documentPath: "/shared/cache.docx");
+        var original = WordDocumentTests.CreateBlankParagraphWithId();
+        await host.CreateAsync(original);
+        await using var document = await CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl, Writer);
+        var session = new WordDocumentSession(document);
+        var revision = session.Revision;
+        var paragraphs = session.ReadParagraphs();
+        Assert.IsAssignableFrom<IList<WordParagraph>>(paragraphs)[0] = paragraphs[0] with { Text = "Corrupted" };
+        Assert.Empty(Assert.Single(session.ReadParagraphs()).Text);
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        for (var index = 0; index < 16; index++)
+        {
+            _ = session.GetSummary();
+            _ = session.ReadParagraphs();
+        }
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - start, 0, 32_768);
+
+        var edits = WordDocument.Open(original);
+        edits.ApplyEdits([new WordAppendParagraph("New text")]);
+        var commit = await document.TryCommitAsync(revision, edits.ToArray());
+        Assert.True(commit.Succeeded);
+        Assert.Equal(revision, session.Revision);
+        Assert.Single(session.ReadParagraphs());
+        Assert.Equal(commit.Revision, await session.SyncAsync());
+        Assert.Equal("New text", session.ReadParagraphs()[1].Text);
+        Assert.Single(session.ComputeDiff(revision, commit.Revision).Changes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SynchronousReadsDoNotWaitForAnInFlightSave(bool excel)
+    {
+        var path = excel ? "/shared/save.xlsx" : "/shared/save.docx";
+        await using var host = await DocumentSessionScenarioTests.ScenarioHost.StartAsync(false, documentPath: path);
+        await host.CreateAsync(excel ? OfficeDocumentTemplates.CreateExcelWorkbook() : WordDocumentTests.CreateBlankParagraphWithId());
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var proceed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var transport = new InterceptSaves(host.Transport, async (_, send) =>
+        {
+            entered.SetResult();
+            await proceed.Task;
+            return await send();
+        });
+        await using var document = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, Writer);
+        var revision = document.Revision;
+        var workbook = excel ? new ExcelWorkbookSession(document) : null;
+        var word = excel ? null : new WordDocumentSession(document);
+        Task save = excel
+            ? workbook!.SetCellsAsync(1, [new("A1", ExcelCellValue.Number(42))], revision)
+            : word!.ApplyAsync(new WordAppendParagraph("New text"), revision);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await Task.Run(() =>
+            {
+                if (excel)
+                    Assert.Equal(revision, workbook!.ReadRangeAtRevision(1, "A1").Revision);
+                else
+                    Assert.Empty(word!.ComputeDiff(revision, revision).Changes);
+            }).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            proceed.TrySetResult();
+            await save;
+        }
+        Assert.NotEqual(revision, document.Revision);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

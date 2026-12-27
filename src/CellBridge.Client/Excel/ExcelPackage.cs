@@ -53,8 +53,14 @@ internal sealed class ExcelPackage : IDisposable
         _editorBytes = input.Bytes;
     }
 
+    internal ExcelPackage(RawOfficeZip.Snapshot snapshot, ExcelWorkbookLimits limits, PackageMemoryBudget budget,
+        bool requireStandardWorkbook = false)
+        : this(snapshot.Bytes, limits, budget, requireStandardWorkbook, null, snapshot)
+    {
+    }
+
     private ExcelPackage(byte[] bytes, ExcelWorkbookLimits limits, PackageMemoryBudget budget,
-        bool requireStandardWorkbook, RawOfficeZip.EditorInput? editorInput)
+        bool requireStandardWorkbook, RawOfficeZip.EditorInput? editorInput, RawOfficeZip.Snapshot? snapshot = null)
     {
         _limits = limits;
         _budget = budget;
@@ -63,7 +69,7 @@ internal sealed class ExcelPackage : IDisposable
             throw new InvalidDataException("The workbook exceeds the package size limit.");
 
         _zip = editorInput is null
-            ? new RawOfficeZip(bytes, limits.MaxExpandedBytes, budget, limits.MaxPartBytes, limits.MaxEntries)
+            ? (snapshot ?? new RawOfficeZip.Snapshot(bytes)).Open(limits.PackageLimits, budget)
             : new RawOfficeZip(editorInput, limits.PackageLimits, budget);
         try
         {

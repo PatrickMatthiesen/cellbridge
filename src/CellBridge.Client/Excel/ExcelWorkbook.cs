@@ -47,7 +47,7 @@ public static class ExcelWorkbook
     }
 
     internal static (IReadOnlyList<ExcelWorkbookCellChange> Changes, bool Truncated) DiffValues(
-        byte[] beforeBytes, byte[] afterBytes, int maxChanges, ExcelWorkbookLimits limits,
+        RawOfficeZip.Snapshot beforeBytes, RawOfficeZip.Snapshot afterBytes, int maxChanges, ExcelWorkbookLimits limits,
         PackageMemoryBudget budget, CancellationToken cancellationToken)
     {
         using var before = new ExcelPackage(beforeBytes, limits, budget);
@@ -99,7 +99,7 @@ public static class ExcelWorkbook
         var expected = expectedValues is null ? null : ParseEdits(
             expectedValues.Select(pair => new ExcelCellEdit(pair.Key, pair.Value)), settings.MaxCellsPerOperation, budget,
             validateValues: false);
-        return MergeCells(basePackage, currentPackage, sameRevision, sheetId, changes, expected, policy, settings, budget);
+        return MergeCells(new(basePackage), new(currentPackage), sameRevision, sheetId, changes, expected, policy, settings, budget);
     }
 
     public static ExcelSheetAddition AddSheet(byte[] package, string sheetName, ExcelWorkbookLimits? limits = null)
@@ -116,7 +116,8 @@ public static class ExcelWorkbook
         return new ExcelSheetAddition(sheetId, workbook.Save());
     }
 
-    internal static ExcelMergeResult MergeCells(byte[] baseBytes, byte[] currentBytes, bool sameRevision, uint sheetId,
+    internal static ExcelMergeResult MergeCells(RawOfficeZip.Snapshot baseBytes, RawOfficeZip.Snapshot currentBytes,
+        bool sameRevision, uint sheetId,
         Dictionary<CellAddress, ExcelCellValue> changes, Dictionary<CellAddress, ExcelCellValue>? expected,
         ExcelConflictPolicy policy, ExcelWorkbookLimits limits, PackageMemoryBudget budget)
     {

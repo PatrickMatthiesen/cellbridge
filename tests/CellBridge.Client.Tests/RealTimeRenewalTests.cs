@@ -188,6 +188,12 @@ public sealed class RealTimeRenewalTests
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
         await using var app = builder.Build();
+        var authorization = new List<string>();
+        app.Use((context, next) =>
+        {
+            authorization.Add(context.Request.Headers.Authorization.ToString());
+            return next(context);
+        });
         app.UseWebSockets();
         app.MapGet("/signalr/negotiate", () => Results.Text(
             """{"TryWebSockets":true,"ProtocolVersion":"1.4","ConnectionToken":"connection"}""", "application/json"));
@@ -209,10 +215,13 @@ public sealed class RealTimeRenewalTests
         await app.StartAsync(timeout.Token);
         var origin = new Uri(app.Urls.Single());
         using var http = new HttpClient();
-        var transport = new HttpCellBridgeTransport(http, origin);
+        int tokens = 0;
+        var transport = new HttpCellBridgeTransport(http, origin,
+            bearerTokenProvider: _ => ValueTask.FromResult($"rtc-{++tokens}"));
         var target = new RealTimeConnectionTarget(origin, "ticket", null, Guid.NewGuid().ToString("B"));
         var channel = Assert.IsAssignableFrom<ICellBridgeRealTimeChannel>(await transport.TryConnectRealTimeAsync(target, timeout.Token));
 
+        Assert.Equal(["Bearer rtc-1", "Bearer rtc-2"], authorization);
         var disposal = channel.DisposeAsync().AsTask();
         try
         {

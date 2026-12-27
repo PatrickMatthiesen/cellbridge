@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Xml.Linq;
+using CellBridge.Client.Word;
 using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
 
@@ -39,6 +40,125 @@ public sealed class HttpTransportTests
         Assert.Equal(["/demo/auth/login", "/demo/auth/login", "/demo/auth/complete"], paths);
     }
 
+    [Theory]
+    [InlineData("http://localhost:5000")]
+    [InlineData("http://127.0.0.1")]
+    [InlineData("http://[::1]:8080/")]
+    public void DevelopmentLoopbackOriginsAreAccepted(string value)
+    {
+        var origin = new Uri(value);
+        using var native = new NativeDocumentClient(origin);
+        using var review = new NativeWordReviewClient(origin);
+        using var http = new HttpClient();
+        _ = new HttpCellBridgeTransport(http, origin);
+    }
+
+    [Theory]
+    [InlineData("http://client.test/")]
+    [InlineData("http://localhost.example/")]
+    [InlineData("http://127.0.0.1@client.test/")]
+    [InlineData("http://localhost/../")]
+    [InlineData("https://client.test/site/")]
+    [InlineData("https://client.test/?account=reader")]
+    public async Task UnsafeAuthenticationOriginsFailBeforeAnyRequest(string value)
+    {
+        var origin = new Uri(value);
+        using var http = new HttpClient(new Respond(_ => throw new InvalidOperationException("Unexpected HTTP request.")));
+        Assert.Throws<ArgumentException>(() => new NativeDocumentClient(origin));
+        Assert.Throws<ArgumentException>(() => new NativeWordReviewClient(origin));
+        Assert.Throws<ArgumentException>(() => new HttpCellBridgeTransport(http, origin));
+        Assert.Throws<ArgumentException>(() => HttpCellBridgeTransport.ForSharePoint(http, origin));
+        await Assert.ThrowsAsync<ArgumentException>(() => WebDemoLogin.SignInAsync(http, origin, "reader", "password"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BearerProviderRunsPerRequestWithoutChangingClientDefaults(bool sharePoint)
+    {
+        int calls = 0;
+        var tokens = new List<string?>();
+        using var http = new HttpClient(new Respond(request =>
+        {
+            tokens.Add(request.Headers.Authorization?.ToString());
+            return SoapResponse(Origin.AbsoluteUri);
+        }));
+        ValueTask<string> Token(CancellationToken ct)
+        {
+            Assert.True(ct.CanBeCanceled);
+            return ValueTask.FromResult($"token-{++calls}");
+        }
+        var transport = sharePoint
+            ? HttpCellBridgeTransport.ForSharePoint(http, Origin, bearerTokenProvider: Token)
+            : new HttpCellBridgeTransport(http, Origin, bearerTokenProvider: Token);
+        await transport.ExecuteAsync(WhoAmI());
+        await transport.ExecuteAsync(WhoAmI());
+        Assert.Equal(["Bearer token-1", "Bearer token-2"], tokens);
+        Assert.Null(http.DefaultRequestHeaders.Authorization);
+    }
+
+    [Fact]
+    public async Task FailedTokenProviderDoesNotExposeCredentialsOrSendTheRequest()
+    {
+        using var http = new HttpClient(new Respond(_ => throw new InvalidOperationException("Unexpected HTTP request.")));
+        var transport = new HttpCellBridgeTransport(http, Origin,
+            bearerTokenProvider: _ => throw new InvalidOperationException("sensitive-token"));
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => transport.ExecuteAsync(WhoAmI()));
+        Assert.Contains("token provider", error.Message);
+        Assert.DoesNotContain("sensitive-token", error.ToString());
+    }
+
+    [Fact]
+    public async Task DenialCannotEstablishOrTransferConditionalReviewCapability()
+    {
+        bool advertise = false, redirect = false;
+        using var http = new HttpClient(new Respond(request =>
+        {
+            if (redirect)
+                request.RequestUri = new Uri(Origin, "/other/_vti_bin/cellstorage.svc");
+            var response = advertise ? SoapResponse(Origin.AbsoluteUri) : new HttpResponseMessage(HttpStatusCode.Forbidden);
+            response.RequestMessage = request;
+            response.Headers.Add("X-CellBridge-Review", "conditional-v1");
+            return response;
+        }));
+        var transport = new HttpCellBridgeTransport(http, Origin);
+        await Assert.ThrowsAsync<HttpRequestException>(() => transport.ExecuteAsync(WhoAmI()));
+        Assert.False(transport.SupportsConditionalReview);
+        Assert.False(transport.CanRetryConditionalReview);
+
+        advertise = true;
+        await transport.ExecuteAsync(WhoAmI());
+        Assert.True(transport.SupportsConditionalReview);
+        redirect = true;
+        advertise = false;
+        await Assert.ThrowsAsync<HttpRequestException>(() => transport.ExecuteAsync(WhoAmI()));
+        Assert.False(transport.SupportsConditionalReview);
+        Assert.False(transport.CanRetryConditionalReview);
+    }
+
+    [Fact]
+    public async Task UntrustedHttpReasonPhraseIsOmittedFromDiagnostics()
+    {
+        using var http = new HttpClient(new Respond(_ => new(HttpStatusCode.Forbidden) { ReasonPhrase = "sensitive-detail" }));
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            new HttpCellBridgeTransport(http, Origin).ExecuteAsync(WhoAmI()));
+        Assert.Equal(HttpStatusCode.Forbidden, error.StatusCode);
+        Assert.Contains("permissions", error.Message);
+        Assert.DoesNotContain("sensitive-detail", error.ToString());
+    }
+
+    [Fact]
+    public async Task OversizedLoginPageDoesNotTriggerCredentialSubmission()
+    {
+        using var http = new HttpClient(new Respond(request =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            return new(HttpStatusCode.OK) { Content = new StringContent(new string('x', 1024 * 1024 + 1)) };
+        }));
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => WebDemoLogin.SignInAsync(http, Origin, "reader", "password"));
+        Assert.Equal(HttpRequestError.ConfigurationLimitExceeded, error.HttpRequestError);
+    }
+
     [Fact]
     public async Task NonSuccessSoapFaultPreservesTheServerReason()
     {
@@ -67,6 +187,36 @@ public sealed class HttpTransportTests
         var transport = new HttpCellBridgeTransport(http, Origin, maxResponseBytes: 128);
 
         await Assert.ThrowsAsync<HttpRequestException>(() => transport.ExecuteAsync(WhoAmI()));
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(1)]
+    public async Task OfficeResponseMustMatchItsDeclaredSize(int difference)
+    {
+        using var http = new HttpClient(new Respond(_ =>
+        {
+            var response = SoapResponse(Origin.AbsoluteUri);
+            response.Content.Headers.ContentLength += difference;
+            return response;
+        }));
+        var transport = new HttpCellBridgeTransport(http, Origin);
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => transport.ExecuteAsync(WhoAmI()));
+        Assert.Contains("declared length", error.Message);
+    }
+
+    [Fact]
+    public async Task OfficeResponsesWithoutContentLengthRemainBounded()
+    {
+        using var http = new HttpClient(new Respond(_ =>
+        {
+            var response = SoapResponse(Origin.AbsoluteUri);
+            response.Content.Headers.ContentLength = null;
+            return response;
+        }));
+        var transport = new HttpCellBridgeTransport(http, Origin, maxResponseBytes: 32);
+        await Assert.ThrowsAsync<HttpRequestException>(() => transport.ExecuteAsync(WhoAmI()));
+        await new HttpCellBridgeTransport(http, Origin).ExecuteAsync(WhoAmI());
     }
 
     [Fact]

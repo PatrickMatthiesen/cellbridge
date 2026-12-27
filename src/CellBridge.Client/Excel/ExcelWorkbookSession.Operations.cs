@@ -34,7 +34,7 @@ public sealed partial class ExcelWorkbookSession
                 if (!CanWriteOperations)
                     return UnsupportedProvider();
 
-                var existing = Remember(_document.GetSnapshot());
+                var existing = Remember(_document.BorrowSnapshot());
                 if (OperationVersion(existing.Revision) != command.Version)
                 {
                     if (_history.Any(snapshot => OperationVersion(snapshot.Revision) == command.Version))
@@ -45,12 +45,12 @@ public sealed partial class ExcelWorkbookSession
             }
 
             var current = Remember(await (command.IsWrite ? _document.SyncForEditAsync(cancellationToken) :
-                _document.SyncAsync(cancellationToken)).ConfigureAwait(false));
+                _document.SyncForReadAsync(cancellationToken)).ConfigureAwait(false));
             if (command.IsWrite && !CanWriteOperations)
                 return UnsupportedProvider();
 
-            var (result, updated) = ExcelDocumentPackage.Execute(current.Package, command,
-                OperationVersion(current.Revision), CanWriteOperations, LimitsForRead(current), maxReadCells, cancellationToken);
+            var (result, updated) = _view.Execute(command,
+                OperationVersion(current.Revision), CanWriteOperations, maxReadCells, cancellationToken);
             if (!command.IsWrite && result.CanEdit is true && !_document.IsEagerWriter)
                 result = result with { CanEdit = null };
             return updated is null ? result :
@@ -61,7 +61,7 @@ public sealed partial class ExcelWorkbookSession
         {
             return failure;
         }
-        finally { _gate.Release(); }
+        finally { Release(); }
     }
 
     /// <summary>Resends the retained typed proposal with its original version, request identity, and package.</summary>
@@ -73,7 +73,7 @@ public sealed partial class ExcelWorkbookSession
             if (_unresolved is not { IsTyped: true } pending)
                 return _operationOutcomeUnknown ? UnknownOperationOutcome() :
                     new(ExcelDocumentStatus.InvalidCommand, "There is no retained typed Excel proposal.");
-            if (!CanWriteOperations)
+            if (!_document.CanRetryConditionalCommit)
                 return UnknownOperationOutcome();
             return await CommitOperationAsync(pending, cancellationToken).ConfigureAwait(false);
         }
@@ -81,7 +81,7 @@ public sealed partial class ExcelWorkbookSession
         {
             return failure;
         }
-        finally { _gate.Release(); }
+        finally { Release(); }
     }
 
     private async Task<ExcelDocumentResult> CommitOperationAsync(Proposal proposal, CancellationToken cancellationToken)

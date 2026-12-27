@@ -17,6 +17,25 @@ public sealed class PowerPointDocumentSessionTests
         EnableRealTime = false,
     };
 
+    [Fact]
+    public async Task CommandsAndLocalReadsShareOnlyTheCurrentPresentation()
+    {
+        await using var host = await DocumentSessionScenarioTests.ScenarioHost.StartAsync(false, documentPath: DocumentPath);
+        await host.CreateAsync(OfficeDocumentTemplates.CreatePowerPointPresentation());
+        await using var document = await CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl, Writer);
+        var session = new PowerPointPresentationSession(document);
+        var list = await session.ExecuteAsync(new(PowerPointDocumentOperation.ListSlides));
+        Assert.Same(list.Slides, session.ListSlides());
+        var slide = Assert.Single(list.Slides!);
+        var read = await session.ExecuteAsync(new(PowerPointDocumentOperation.ReadSlide, SlideId: slide.Id));
+        Assert.Same(slide, read.Slide);
+        var saved = await session.ExecuteAsync(new(PowerPointDocumentOperation.SetSlideNotes, list.Version, slide.Id,
+            Text: "Updated"));
+        Assert.Equal(PowerPointDocumentStatus.Success, saved.Status);
+        Assert.Equal("Updated", session.ReadSlide(slide.Id).Notes);
+        Assert.Null(slide.Notes);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

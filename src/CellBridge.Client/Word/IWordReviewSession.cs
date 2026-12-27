@@ -38,7 +38,7 @@ public sealed record WordReviewResult(WordReviewStatus Status, string? Message =
 public sealed class OfficeWordReviewSession(CellBridgeDocumentSession document) : IWordReviewSession
 {
     private readonly WordDocumentSession _word = new(document);
-    private readonly SemaphoreSlim _gate = new(1);
+    private readonly SessionGate _gate = new();
     private bool _used;
 
     public async Task<WordReviewResult> ListAsync(CancellationToken cancellationToken = default)

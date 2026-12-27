@@ -40,11 +40,27 @@ integration.
 The sample account database is not packaged.
 
 `CellBridge.Client` opens stateful document sessions over MS-FSSHTTP and
-MS-FSSHTTPB. Use `HttpCellBridgeTransport` with an authenticated `HttpClient`
-and the host's public origin. Use `InProcessCellBridgeTransport` with a
+MS-FSSHTTPB. Pass a caller-owned `HttpClient` with automatic redirects disabled
+and the host's public origin to `HttpCellBridgeTransport`. Use HTTPS except for
+loopback development. For bearer authentication, the constructor and
+`ForSharePoint` accept a `bearerTokenProvider` that returns a raw token for
+each request, including real-time negotiation and WebSocket upgrade.
+Use `InProcessCellBridgeTransport` with a
 `CellBridgeRequestProcessor` and a host-resolved actor. Reader sessions can
 sync document snapshots. Writer sessions can submit a package against the
-revision they read. `ExcelWorkbookSession` reads and edits `.xlsx` cells
+revision they read. Read `CellBridgeDocumentSession.Revision` for the local
+revision. Use `SyncRevisionAsync()` to pull changes and return the new revision
+without copying the package. `GetSnapshot()` and `SyncAsync()` return detached
+packages for callers that need the bytes.
+
+If a save response is lost, keep the same session and pending proposal.
+If a retry returns HTTP 401 or 403, restore the original user's access first.
+Use `RetryPendingOperationAsync()` for an Excel or PowerPoint operation or
+`RetryPendingCommitAsync()` for a pending package edit. A retry sends the
+original proposal. Submitting a new edit can duplicate a change that the
+server already accepted.
+
+`ExcelWorkbookSession` reads and edits `.xlsx` cells
 and reports conflicts when edits overlap. Automatic refresh in desktop Excel
 after a client save still needs desktop interoperability testing.
 
@@ -54,7 +70,10 @@ slides and edits shape text, speaker notes and the slide list in `.pptx` files.
 Both wrap a caller-owned `CellBridgeDocumentSession`, compare retained revisions
 and require the base revision for each edit. They rewrite affected Open XML
 package parts through the raw ZIP layer and report conflicts when changes
-overlap or a target cannot be matched safely.
+overlap or a target cannot be matched safely. Parsed Word and PowerPoint
+models share the session's retention budget with revision history and
+pending edits. If a model would exceed the remaining allowance, subsequent
+reads parse it again.
 
 `CellBridge.Editors.AspNetCore` is an optional browser editor package for an
 existing authenticated CellBridge app. The app supplies authentication,
@@ -263,7 +282,7 @@ is a body block index that counts tables. A stale base requires a fresh read.
 
 Use `CellBridge.Client.Word.IWordReviewSession` to review the same document
 through either provider. For native access, sign in with
-`NativeWordReviewClient.SignInAsync` and call `ForDocument(resourceId)`.
+`NativeDocumentClient.SignInAsync` and call `ForWordReview(resourceId)`.
 For Office, pass a caller-owned `CellBridgeDocumentSession` to
 `new OfficeWordReviewSession(document)`. Open it in `LazyWriter` mode for
 decisions. Use `ListAsync` and pass the returned version, source and ID to

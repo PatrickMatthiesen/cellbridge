@@ -15,9 +15,9 @@ internal static class PowerPointDocumentPackage
         return (result, updated is null ? null : BrowserPackageInput.CreateOwnedStream(updated));
     }
 
-    internal static (PowerPointDocumentResult Result, byte[]? UpdatedPackage) ExecuteBytes(byte[] input,
+    internal static (PowerPointDocumentResult Result, byte[]? UpdatedPackage) ExecuteSnapshot(PowerPointPresentation input,
         PowerPointDocumentCommand command, string version, bool canEdit, CancellationToken cancellationToken) =>
-        ExecuteCore(() => input, command, version, canEdit, cancellationToken);
+        ExecuteCore(() => input.Snapshot.Bytes, command, version, canEdit, cancellationToken, input);
 
     internal static bool IsRead(PowerPointDocumentOperation operation) =>
         operation is PowerPointDocumentOperation.ListSlides or PowerPointDocumentOperation.ReadSlide;
@@ -59,7 +59,8 @@ internal static class PowerPointDocumentPackage
     }
 
     private static (PowerPointDocumentResult Result, byte[]? UpdatedPackage) ExecuteCore(Func<byte[]> readInput,
-        PowerPointDocumentCommand command, string version, bool canEdit, CancellationToken cancellationToken)
+        PowerPointDocumentCommand command, string version, bool canEdit, CancellationToken cancellationToken,
+        PowerPointPresentation? presentation = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (Validate(command) is { } message)
@@ -74,9 +75,18 @@ internal static class PowerPointDocumentPackage
 
         try
         {
-            var bytes = readInput();
-            using var package = new PowerPointPackage(bytes);
-            PowerPointPresentation.ValidatePackage(bytes, package);
+            if (read && presentation is not null)
+            {
+                var view = presentation.Read(command.SlideId, ref canEdit);
+                cancellationToken.ThrowIfCancellationRequested();
+                return (new(PowerPointDocumentStatus.Success, Version: version, CanEdit: canEdit,
+                    Slides: view.Slides, Slide: view.Slide), null);
+            }
+
+            var snapshot = presentation?.Snapshot ?? new RawOfficeZip.Snapshot(readInput());
+            using var package = new PowerPointPackage(snapshot);
+            if (presentation is null)
+                PowerPointPresentation.ValidatePackage(snapshot.Bytes, package);
             cancellationToken.ThrowIfCancellationRequested();
             canEdit = canEdit && !package.IsReadOnly();
             var result = new PowerPointDocumentResult(PowerPointDocumentStatus.Success, Version: version, CanEdit: canEdit);

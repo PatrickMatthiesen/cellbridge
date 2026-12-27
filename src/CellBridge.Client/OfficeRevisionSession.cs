@@ -1,53 +1,84 @@
 namespace CellBridge.Client;
 
-internal sealed class OfficeRevisionSession
+internal sealed class OfficeRevisionSession<T> where T : class
 {
-    internal const long DefaultMaxSessionBytes = 512L * 1024 * 1024;
     private const int MaxRetainedRevisions = 8;
     private const int MaxCommitAttempts = 4;
 
     private readonly CellBridgeDocumentSession _document;
-    private readonly Action<byte[]> _validate;
+    private readonly Func<RawOfficeZip.Snapshot, T> _open;
+    private readonly Func<T, long, bool> _tryCache;
     private readonly long _maxSessionBytes;
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly SessionGate _gate = new();
     private readonly LinkedList<CellBridgeDocumentSnapshot> _history = [];
-    private CellBridgeDocumentSnapshot _current;
+    // Retain parsed content only for the current snapshot. Older revisions keep just their bytes.
+    private sealed class View(CellBridgeDocumentSnapshot snapshot, RawOfficeZip.Snapshot package, long available)
+    {
+        internal readonly CellBridgeDocumentSnapshot Snapshot = snapshot;
+        internal readonly RawOfficeZip.Snapshot Package = package;
+        internal readonly long Available = available;
+        internal T? Model;
+    }
+
+    private View _view;
+    private CellBridgeDocumentSnapshot Current => _view.Snapshot;
     private long _retainedBytes;
     private Proposal? _pending;
 
-    internal OfficeRevisionSession(CellBridgeDocumentSession documentSession, long maxSessionBytes, Action<byte[]> validate)
+    internal OfficeRevisionSession(CellBridgeDocumentSession documentSession, long maxSessionBytes,
+        Func<RawOfficeZip.Snapshot, T> open, Func<T, long, bool> tryCache)
     {
         ArgumentNullException.ThrowIfNull(documentSession);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxSessionBytes);
         _document = documentSession;
         _maxSessionBytes = maxSessionBytes;
-        _validate = validate;
-        _current = documentSession.GetSnapshot();
-        CheckSize(_current.Package.LongLength);
-        _validate(_current.Package);
-        _history.AddLast(_current);
-        _retainedBytes = _current.Package.LongLength;
+        _open = open;
+        _tryCache = tryCache;
+        var initial = documentSession.BorrowSnapshot();
+        CheckSize(initial.Package.LongLength);
+        _history.AddLast(initial);
+        _retainedBytes = initial.Package.LongLength;
+        _view = new(initial, new(initial.Package), _maxSessionBytes - _retainedBytes);
+        GetModel(_view); // Validate even when there is no room to retain the parsed model.
     }
 
-    internal string Revision => Volatile.Read(ref _current).Revision;
+    internal string Revision => Volatile.Read(ref _view).Snapshot.Revision;
     internal bool HasPendingCommit => Volatile.Read(ref _pending) is not null;
 
-    internal TResult Read<TResult>(Func<byte[], TResult> read) => read(Volatile.Read(ref _current).Package);
+    internal TResult Read<TResult>(Func<T, TResult> read) => read(GetModel(Volatile.Read(ref _view)));
+
+    private T GetModel(View view)
+    {
+        if (Volatile.Read(ref view.Model) is { } cached)
+            return cached;
+        lock (view)
+        {
+            if (view.Model is { } model)
+                return model;
+            var parsed = _open(view.Package);
+            if (_tryCache(parsed, view.Available))
+                Volatile.Write(ref view.Model, parsed);
+            return parsed;
+        }
+    }
 
     internal TResult Diff<TResult>(string beforeRevision, string afterRevision, int maxChanges,
-        Func<byte[], byte[], TResult> diff)
+        Func<T, T, TResult> diff)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(beforeRevision);
         ArgumentException.ThrowIfNullOrWhiteSpace(afterRevision);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxChanges);
-        _gate.Wait();
-        try
+        CellBridgeDocumentSnapshot before, after;
+        View current;
+        lock (_history)
         {
-            var before = Find(beforeRevision) ?? throw new KeyNotFoundException($"Revision '{beforeRevision}' is not retained.");
-            var after = Find(afterRevision) ?? throw new KeyNotFoundException($"Revision '{afterRevision}' is not retained.");
-            return diff(before.Package, after.Package);
+            before = Find(beforeRevision) ?? throw new KeyNotFoundException($"Revision '{beforeRevision}' is not retained.");
+            after = Find(afterRevision) ?? throw new KeyNotFoundException($"Revision '{afterRevision}' is not retained.");
+            current = _view;
         }
-        finally { _gate.Release(); }
+        var previous = before == current.Snapshot ? GetModel(current) : _open(new(before.Package));
+        return diff(previous, before == after ? previous :
+            after == current.Snapshot ? GetModel(current) : _open(new(after.Package)));
     }
 
     internal async Task<string> SyncAsync(CancellationToken cancellationToken)
@@ -56,14 +87,14 @@ internal sealed class OfficeRevisionSession
         try
         {
             ThrowIfPending();
-            var snapshot = await _document.SyncAsync(cancellationToken).ConfigureAwait(false);
+            var snapshot = await _document.SyncForReadAsync(cancellationToken).ConfigureAwait(false);
             RememberSyncedSnapshot(snapshot);
-            return _current.Revision;
+            return Current.Revision;
         }
         finally { _gate.Release(); }
     }
 
-    internal async Task<OfficeWriteResult> ApplyAsync(string baseRevision, Func<byte[], byte[], MergeResult> merge,
+    internal async Task<OfficeWriteResult> ApplyAsync(string baseRevision, Func<T, T, MergeResult> merge,
         CancellationToken cancellationToken, bool requireExactRevision = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(baseRevision);
@@ -75,14 +106,16 @@ internal sealed class OfficeRevisionSession
                 ThrowIfConditionalReviewUnsupported();
             var original = Find(baseRevision);
             if (original is null)
-                return new(OfficeWriteStatus.BaseRevisionUnavailable, _current.Revision, []);
-            if (requireExactRevision && _current.Revision != baseRevision)
+                return new(OfficeWriteStatus.BaseRevisionUnavailable, Current.Revision, []);
+            if (requireExactRevision && Current.Revision != baseRevision)
                 return ExactRevisionConflict();
 
+            var originalView = original == Current ? _view : null;
+            T? baseline = null;
             await SyncForEditAsync(cancellationToken, requireExactRevision ? null : original).ConfigureAwait(false);
             if (requireExactRevision)
             {
-                if (_current.Revision != baseRevision)
+                if (Current.Revision != baseRevision)
                     return ExactRevisionConflict();
                 ThrowIfConditionalReviewUnsupported();
             }
@@ -91,14 +124,19 @@ internal sealed class OfficeRevisionSession
             for (var attempt = 0; attempt < maxAttempts; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var result = merge(original.Package, _current.Package);
+                baseline ??= originalView is null ? _open(new(original.Package)) : GetModel(originalView);
+                var result = merge(baseline, original == Current ? baseline : GetModel(_view));
                 if (result.Package is not { } package)
-                    return new(OfficeWriteStatus.Conflict, _current.Revision, result.Conflicts);
+                    return new(OfficeWriteStatus.Conflict, Current.Revision, result.Conflicts);
 
-                CheckSize(package.LongLength + _current.Package.LongLength +
-                    (original == _current ? 0 : original.Package.LongLength));
-                TrimHistory(package.LongLength, original);
-                var proposal = new Proposal(_current.Revision, package, result.AddedSlideId, requireExactRevision);
+                CheckSize(package.LongLength + Current.Package.LongLength +
+                    (original == Current ? 0 : original.Package.LongLength));
+                lock (_history)
+                {
+                    TrimHistory(package.LongLength, original);
+                    UpdateCacheBudget(package.LongLength);
+                }
+                var proposal = new Proposal(Current.Revision, package, result.AddedSlideId, requireExactRevision);
                 if (await SendAsync(proposal, cancellationToken).ConfigureAwait(false) is { } outcome)
                     return outcome;
 
@@ -110,7 +148,7 @@ internal sealed class OfficeRevisionSession
                 await SyncForEditAsync(cancellationToken, requireExactRevision ? null : original).ConfigureAwait(false);
             }
 
-            return requireExactRevision ? ExactRevisionConflict() : new(OfficeWriteStatus.RetryExhausted, _current.Revision, []);
+            return requireExactRevision ? ExactRevisionConflict() : new(OfficeWriteStatus.RetryExhausted, Current.Revision, []);
         }
         finally { _gate.Release(); }
     }
@@ -121,20 +159,23 @@ internal sealed class OfficeRevisionSession
         try
         {
             var pending = _pending ?? throw new InvalidOperationException("There is no unresolved Office proposal.");
+            if (pending.RequireExactRevision && !_document.CanRetryConditionalReview)
+                return new(OfficeWriteStatus.OutcomeUnknown, Current.Revision, [],
+                    Detail: "The provider no longer advertises conditional writes for this proposal.");
             if (await SendAsync(pending, cancellationToken).ConfigureAwait(false) is { } outcome)
                 return outcome;
 
             await SyncForEditAsync(cancellationToken).ConfigureAwait(false);
             if (pending.RequireExactRevision)
                 return ExactRevisionConflict();
-            return new(OfficeWriteStatus.RetryExhausted, _current.Revision, [],
+            return new(OfficeWriteStatus.RetryExhausted, Current.Revision, [],
                 Detail: "The recovered proposal had a confirmed revision conflict. Resubmit the edit to rebase.");
         }
         finally { _gate.Release(); }
     }
 
     private OfficeWriteResult ExactRevisionConflict() =>
-        new(OfficeWriteStatus.Conflict, _current.Revision, ["The document revision has changed. List tracked changes again."]);
+        new(OfficeWriteStatus.Conflict, Current.Revision, ["The document revision has changed. List tracked changes again."]);
 
     private void ThrowIfConditionalReviewUnsupported()
     {
@@ -148,13 +189,13 @@ internal sealed class OfficeRevisionSession
         CellBridgeCommitResult result;
         try
         {
-            result = await _document.TryCommitAsync(proposal.Revision, proposal.Package, cancellationToken).ConfigureAwait(false);
+            result = await _document.CommitOwnedAsync(proposal.Revision, proposal.Package, cancellationToken).ConfigureAwait(false);
         }
         catch (IOException error) when (!cancellationToken.IsCancellationRequested)
         {
             if (!RememberPending(proposal))
                 throw;
-            return new(OfficeWriteStatus.OutcomeUnknown, _current.Revision, [], Detail: error.Message);
+            return new(OfficeWriteStatus.OutcomeUnknown, Current.Revision, [], Detail: error.Message);
         }
         catch
         {
@@ -169,6 +210,7 @@ internal sealed class OfficeRevisionSession
             return new(OfficeWriteStatus.Success, result.Revision, [], proposal.AddedSlideId);
         }
 
+        UpdateCacheBudget(0);
         return result.Status == CellBridgeCommitStatus.OutcomeUnknown
             ? new(OfficeWriteStatus.OutcomeUnknown, result.Revision, [],
                 Detail: (result.Detail ?? "The replay conflicted after a lost response.") +
@@ -180,6 +222,8 @@ internal sealed class OfficeRevisionSession
     {
         var pending = _document.HasPendingCommit(proposal.Revision, proposal.Package);
         Volatile.Write(ref _pending, pending ? proposal : null);
+        if (!pending)
+            UpdateCacheBudget(0);
         return pending;
     }
 
@@ -191,28 +235,48 @@ internal sealed class OfficeRevisionSession
 
     private void RememberSyncedSnapshot(CellBridgeDocumentSnapshot snapshot, CellBridgeDocumentSnapshot? keep = null)
     {
+        if (snapshot.Revision == Current.Revision)
+            return;
         if (Find(snapshot.Revision) is null)
         {
             CheckSize(snapshot.Package.LongLength + (keep?.Package.LongLength ?? 0));
-            _validate(snapshot.Package);
+            var package = new RawOfficeZip.Snapshot(snapshot.Package);
+            Remember(snapshot, keep, package, _open(package));
         }
-        Remember(snapshot, keep);
+        else
+            Remember(snapshot, keep);
     }
 
     private CellBridgeDocumentSnapshot? Find(string revision) =>
         _history.FirstOrDefault(snapshot => snapshot.Revision == revision);
 
-    private void Remember(CellBridgeDocumentSnapshot snapshot, CellBridgeDocumentSnapshot? keep = null)
+    private void Remember(CellBridgeDocumentSnapshot snapshot, CellBridgeDocumentSnapshot? keep = null,
+        RawOfficeZip.Snapshot? package = null, T? model = null)
     {
-        var retained = Find(snapshot.Revision);
-        if (retained is null)
-            _retainedBytes += snapshot.Package.LongLength;
-        else
-            _history.Remove(retained);
-        snapshot = retained ?? snapshot;
-        _history.AddLast(snapshot);
-        Volatile.Write(ref _current, snapshot);
-        TrimHistory(0, keep);
+        lock (_history)
+        {
+            var retained = Find(snapshot.Revision);
+            if (retained is null)
+                _retainedBytes += snapshot.Package.LongLength;
+            else
+                _history.Remove(retained);
+            snapshot = retained ?? snapshot;
+            _history.AddLast(snapshot);
+            TrimHistory(0, keep);
+            var view = new View(snapshot, package ?? new(snapshot.Package), _maxSessionBytes - _retainedBytes);
+            if (model is not null && _tryCache(model, view.Available))
+                view.Model = model;
+            Volatile.Write(ref _view, view);
+        }
+    }
+
+    // Give revision evidence and the proposal priority. Publish a fresh view so a concurrent
+    // reader finishing an old parse cannot repopulate the cache under the previous limit.
+    private void UpdateCacheBudget(long reservedBytes)
+    {
+        var available = _maxSessionBytes - _retainedBytes - reservedBytes;
+        if (_view.Available != available)
+            Volatile.Write(ref _view, new(Current, _view.Package, available));
     }
 
     private void TrimHistory(long reservedBytes, CellBridgeDocumentSnapshot? keep)
@@ -220,7 +284,7 @@ internal sealed class OfficeRevisionSession
         while (_history.Count > MaxRetainedRevisions || _retainedBytes + reservedBytes > _maxSessionBytes)
         {
             var eviction = _history.First!;
-            while (eviction.Value == _current || eviction.Value == keep)
+            while (eviction == _history.Last || eviction.Value == keep)
                 eviction = eviction.Next!;
             _retainedBytes -= eviction.Value.Package.LongLength;
             _history.Remove(eviction);

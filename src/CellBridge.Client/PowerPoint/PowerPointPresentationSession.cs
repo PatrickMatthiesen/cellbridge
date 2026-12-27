@@ -3,13 +3,14 @@ namespace CellBridge.Client.PowerPoint;
 /// <summary>Reads PowerPoint revisions and applies edits through a caller-owned document session.</summary>
 public sealed partial class PowerPointPresentationSession : IPowerPointDocumentSession
 {
-    private readonly OfficeRevisionSession _session;
+    private readonly OfficeRevisionSession<PowerPointPresentation> _session;
 
-    /// <summary>Opens the current PowerPoint package and limits the bytes retained for revision history and a proposed save.</summary>
+    /// <summary>Opens the current PowerPoint package and limits retained revision history, proposed saves and cached reads.</summary>
     public PowerPointPresentationSession(CellBridgeDocumentSession documentSession,
-        long maxSessionBytes = OfficeRevisionSession.DefaultMaxSessionBytes)
+        long maxSessionBytes = OfficePackageLimits.DefaultSessionBytes)
     {
-        _session = new(documentSession, maxSessionBytes, package => PowerPointPresentation.Open(package));
+        _session = new(documentSession, maxSessionBytes, PowerPointPresentation.OpenSnapshot,
+            static (model, available) => model.TryCache(available));
         _document = documentSession;
         _versionPrefix = MakeVersionPrefix(documentSession);
     }
@@ -26,16 +27,16 @@ public sealed partial class PowerPointPresentationSession : IPowerPointDocumentS
         }, cancellationToken);
 
     public IReadOnlyList<PowerPointSlide> ListSlides() =>
-        _session.Read(package => PowerPointPresentation.Open(package).ListSlides());
+        _session.Read(presentation => presentation.ListSlides());
 
     public PowerPointSlide ReadSlide(uint slideId) =>
-        _session.Read(package => PowerPointPresentation.Open(package).ReadSlide(slideId));
+        _session.Read(presentation => presentation.ReadSlide(slideId));
 
     /// <summary>Compares two retained revisions. Throws if either revision is unavailable.</summary>
     public IReadOnlyList<PowerPointSlideChange> ComputeDiff(string beforeRevision, string afterRevision,
         int maxChanges = 1000) =>
         _session.Diff(beforeRevision, afterRevision, maxChanges, (before, after) =>
-            PowerPointPresentation.Open(before).Diff(PowerPointPresentation.Open(after)).Take(maxChanges).ToArray());
+            before.Diff(after).Take(maxChanges).ToArray());
 
     public Task<OfficeWriteResult> ApplyAsync(PowerPointEdit edit, string baseRevision,
         CancellationToken cancellationToken = default)
@@ -43,11 +44,9 @@ public sealed partial class PowerPointPresentationSession : IPowerPointDocumentS
         ArgumentNullException.ThrowIfNull(edit);
         return InSessionAsync(() => _session.ApplyAsync(baseRevision, (original, latest) =>
         {
-            var baseline = PowerPointPresentation.Open(original);
-            var current = ReferenceEquals(original, latest) ? baseline : PowerPointPresentation.Open(latest);
-            var result = PowerPointPresentation.Merge(baseline, current, edit);
+            var result = PowerPointPresentation.Merge(original, latest, edit);
             return result.Succeeded
-                ? new(result.Presentation!.ToArray(), [], result.AddedSlideId)
+                ? new(result.Presentation!.Snapshot.Bytes, [], result.AddedSlideId)
                 : new(null, [result.Conflict!]);
         }, cancellationToken), cancellationToken);
     }

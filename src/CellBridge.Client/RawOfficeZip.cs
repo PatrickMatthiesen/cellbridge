@@ -23,6 +23,22 @@ internal sealed class RawOfficeZip : IDisposable
     private readonly Dictionary<string, ZipArchiveEntry> _parts;
     private bool _ownsValidatedEditorInput;
 
+    // The owner supplies private, immutable bytes for a single revision. A fresh archive still
+    // checks the directory and all caller limits, but only the first open needs to inflate every part.
+    internal sealed class Snapshot(byte[] bytes)
+    {
+        private bool _validated;
+        internal byte[] Bytes => bytes;
+
+        internal RawOfficeZip Open(OfficePackageLimits limits, PackageMemoryBudget budget)
+        {
+            var zip = new RawOfficeZip(bytes, bytes.Length, limits.MaxExpandedBytes, budget, limits.MaxPartBytes,
+                limits.MaxEntries, validateExpanded: !Volatile.Read(ref _validated));
+            Volatile.Write(ref _validated, true);
+            return zip;
+        }
+    }
+
     internal sealed class EditorInput
     {
         private EditorInput(byte[] bytes, int bufferCapacity, bool verifiedProjection)

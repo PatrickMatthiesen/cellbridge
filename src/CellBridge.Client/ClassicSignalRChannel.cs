@@ -35,7 +35,8 @@ internal sealed class ClassicSignalRChannel : ICellBridgeRealTimeChannel
         _receive = ReceiveAsync();
     }
 
-    internal static async Task<ICellBridgeRealTimeChannel?> TryConnectAsync(HttpClient client, Uri origin,
+    internal static async Task<ICellBridgeRealTimeChannel?> TryConnectAsync(HttpCellBridgeTransport transport,
+        HttpClient client, Uri origin,
         RealTimeConnectionTarget target, CancellationToken cancellationToken)
     {
         var endpoint = target.Endpoint;
@@ -52,7 +53,7 @@ internal sealed class ClassicSignalRChannel : ICellBridgeRealTimeChannel
         var ct = timeout.Token;
         try
         {
-            using var invoker = new HttpMessageInvoker(new SameOriginHandler(client));
+            using var invoker = new HttpMessageInvoker(new SameOriginHandler(transport));
             var negotiate = Route(endpoint, basePath, "negotiate",
                 ("clientProtocol", "1.4"), ("connectionData", """[{"name":"RealtimeChannelHub"}]"""),
                 ("qs", target.DocumentAccessToken), ("ClientId", target.ClientId));
@@ -287,13 +288,13 @@ internal sealed class ClassicSignalRChannel : ICellBridgeRealTimeChannel
 
     // Use the caller's handler for TLS and proxy settings. Check the final URI before
     // accepting negotiation data or opening a socket that can receive renewed tickets.
-    private sealed class SameOriginHandler(HttpClient client) : HttpMessageHandler
+    private sealed class SameOriginHandler(HttpCellBridgeTransport transport) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
             var origin = request.RequestUri!;
-            var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            var response = await transport.SendAuthorizedAsync(request, cancellationToken)
                 .ConfigureAwait(false);
             var finalUri = response.RequestMessage?.RequestUri ?? request.RequestUri;
             if (finalUri is not null && IsSameOrigin(origin, finalUri))
