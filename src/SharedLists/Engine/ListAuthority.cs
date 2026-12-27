@@ -67,6 +67,8 @@ internal sealed partial class EfListEngine
             var administrator = await AuthorizeMemberAsync(db, workspaceId, actor.Subject, ct, null);
             if (!administrator.CanManageGrants) throw Forbidden();
             await _locks.QuotaAsync(db, workspaceId, ct);
+            // Workspace grant administrators can revoke archived grants or
+            // designate a designer for recovery if the original designers leave.
             if (!await db.Lists.AnyAsync(row => row.WorkspaceId == workspaceId && row.ListId == listId, ct))
                 throw NotFound();
             if (access != ListAccess.None && !await MembershipsFor(db, subject).AnyAsync(

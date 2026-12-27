@@ -42,7 +42,8 @@ internal sealed partial class EfListEngine
             if (authorization is not null && targetListIds.Any(id => !authorization.Allows(id, ListAccess.Read)))
                 throw NotFound();
 
-            var targetLists = db.Lists.AsNoTracking().Where(row => row.WorkspaceId == workspaceId && targetListIds.Contains(row.ListId));
+            var targetLists = db.Lists.AsNoTracking().Where(row => row.WorkspaceId == workspaceId &&
+                row.ArchivedUtc == null && targetListIds.Contains(row.ListId));
             if (authorization is null)
             {
                 var grants = GrantsFor(db, actor.Subject).AsNoTracking();

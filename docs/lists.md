@@ -23,6 +23,7 @@ tables or an [asynchronous host authority](host-list-authorization.md). The
 ASP.NET Core adapter maps native JSON endpoints, exports and a limited read-only
 OData feed.
 `IListRecordHistory` adds [record history and recovery](lists-history.md).
+`IListArchive` adds [list archive and recovery](list-archive.md).
 `SqlServerListEngine` supports paged queries, record changes, references, saved
 views and audit.
 
@@ -44,6 +45,7 @@ grants are flags, not a hierarchy:
 | Create or delete a record | `Write` |
 | Patch a record or preview a merge | `Read` and `Write` |
 | Publish schema or change a shared view | `Design` |
+| Archive, discover archived lists or restore a list | `Design` |
 | Change a personal view | `Read` and ownership of the view |
 | Create a list | Membership's `CanCreateLists`; the creator receives an explicit `Read`, `Write`, `Design` grant |
 | Change membership or list grants; read audit | Membership's `CanManageGrants` |
@@ -354,8 +356,8 @@ supplied options. Use a non-retrying EF execution strategy. The provider rejects
 `EnableRetryOnFailure` because its explicit transactions and create receipts own
 retry behavior after uncertain outcomes.
 
-The PostgreSQL provider requires list schema version 6. Before upgrading an
-installation at version 1 through 5, stop every old list host and integration
+The PostgreSQL provider requires list schema version 7. Before upgrading an
+installation at version 1 through 6, stop every old list host and integration
 worker, back up the list schema, and run `InitializeAsync` with operator credentials. Setup creates
 per-list counters and normalized reference links, then recalculates each
 workspace's logical byte usage from its retained version 1 rows. This one-time
@@ -366,10 +368,10 @@ tenant-scope columns used by host-authorized workspaces. The EF query migration
 adds PostgreSQL scalar functions for typed filtering and exact text and timestamp
 ordering. Version 5 indexes receipts by workspace and expiry and updates the
 UTF-16 key function to split each input once. Version 6 adds record history and
-recoverable deletion. Repeated setup does not scan
+recoverable deletion. Version 7 adds list archive and recovery. Repeated setup does not scan
 retained rows again. A workspace whose recalculated usage exceeds its
 configured quota cannot add storage until its usage falls below the limit.
-Start only version 6 providers afterward. Running old providers
+Start only version 7 providers afterward. Running old providers
 during this migration can leave the new counters or links incomplete.
 
 Record mutations use shared schema locks, record row locks and foreign keys.
@@ -516,9 +518,9 @@ builder.Services.AddSingleton<IListEngine>(engine);
 
 Migration and provisioning are explicit setup steps. Registration, health checks
 and requests never migrate schemas. Run migrations through
-`20261227000000_RecordHistory` and refresh the runtime grants before starting
-the updated host. The migration adds history and recovery for future record
-changes. Existing record values stay unchanged.
+`20261227100000_ListArchive` before starting the updated host. The record history
+migration requires the history table grants listed above. List archive uses the
+existing lists table grants.
 
 SQL Server uses the indexed subject digest together with exact subject bytes.
 Built-in permission changes lock the workspace exclusively. Host-authorized

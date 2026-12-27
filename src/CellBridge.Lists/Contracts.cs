@@ -36,7 +36,12 @@ public sealed record ListField(Guid Id, string Name, ListFieldType Type, bool Re
 public sealed record ListTemplate(Guid Id, string Name, long Version, IReadOnlyList<ListField> Fields);
 public sealed record ListDefinition(Guid Id, Guid WorkspaceId, string Name, long SchemaVersion,
     IReadOnlyList<ListField> Fields, Guid? TemplateId = null, long? TemplateVersion = null,
-    string? NumberPrefix = null);
+    string? NumberPrefix = null)
+{
+    /// <summary>The archive/restore generation reported by engines that support list recovery.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long LifecycleVersion { get; init; }
+}
 public sealed record CreateListRequest(Guid Id, string Name, IReadOnlyList<ListField> Fields,
     Guid? TemplateId = null, long? TemplateVersion = null, string? NumberPrefix = null);
 public sealed record PublishSchemaRequest(long ExpectedVersion, string Name, IReadOnlyList<ListField> Fields);
@@ -53,7 +58,11 @@ public sealed record ListQuery(IReadOnlyList<RecordFilter>? Filters = null, Guid
     bool Descending = false, Guid? AfterRecordId = null, int Limit = 100,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] ListFilterMode FilterMode = ListFilterMode.All,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<ListSort>? SortFields = null);
-public sealed record RecordPage(IReadOnlyList<ListRecord> Records, Guid? NextRecordId, long SchemaVersion);
+public sealed record RecordPage(IReadOnlyList<ListRecord> Records, Guid? NextRecordId, long SchemaVersion)
+{
+    [JsonIgnore]
+    public long LifecycleVersion { get; init; }
+}
 public sealed record MergeRequest(long SchemaVersion, JsonObject OriginalValues, IReadOnlyList<FieldChange> Changes);
 public sealed record FieldMerge(Guid FieldId, bool OriginalPresent, JsonNode? OriginalValue,
     bool CurrentPresent, JsonNode? CurrentValue, bool ProposedPresent, JsonNode? ProposedValue, bool Conflict);

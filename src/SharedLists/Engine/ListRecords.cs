@@ -216,7 +216,7 @@ internal sealed partial class EfListEngine
             : await (
             from workspace in db.Workspaces.AsNoTracking()
             from list in db.Lists.AsNoTracking().Where(row =>
-                row.WorkspaceId == workspace.WorkspaceId && row.ListId == listId)
+                row.WorkspaceId == workspace.WorkspaceId && row.ListId == listId && row.ArchivedUtc == null)
             from schema in db.ListSchemas.AsNoTracking().Where(row =>
                 row.WorkspaceId == list.WorkspaceId && row.ListId == list.ListId &&
                 row.SchemaVersion == list.SchemaVersion)
@@ -231,11 +231,12 @@ internal sealed partial class EfListEngine
                     : db.ListGrants.Where(row => row.WorkspaceId == workspaceId &&
                             row.ListId == listId && row.Subject == subject)
                         .Select(row => (int?)row.Access).SingleOrDefault() ?? 0,
-                DefinitionJson = schema.Definition
+                DefinitionJson = schema.Definition,
+                LifecycleVersion = list.LifecycleVersion
             }).SingleOrDefaultAsync(ct)) ?? throw MissingContext();
         RequireProjectionAccess(projection.SecurityAuditCount, projection.IsMember, projection.Access,
             requiredAccess);
-        return ListJson.Deserialize<ListDefinition>(projection.DefinitionJson);
+        return ListJson.Deserialize<ListDefinition>(projection.DefinitionJson) with { LifecycleVersion = projection.LifecycleVersion };
     }
 
     private async Task<CreateRecordContext> ReadCreateContextAsync(ListDbContext db,
@@ -252,7 +253,7 @@ internal sealed partial class EfListEngine
             : await (
             from workspace in db.Workspaces.AsNoTracking()
             from list in db.Lists.AsNoTracking().Where(row =>
-                row.WorkspaceId == workspace.WorkspaceId && row.ListId == listId)
+                row.WorkspaceId == workspace.WorkspaceId && row.ListId == listId && row.ArchivedUtc == null)
             from schema in db.ListSchemas.AsNoTracking().Where(row =>
                 row.WorkspaceId == list.WorkspaceId && row.ListId == list.ListId &&
                 row.SchemaVersion == list.SchemaVersion)
@@ -303,7 +304,7 @@ internal sealed partial class EfListEngine
             : await (
             from workspace in db.Workspaces.AsNoTracking()
             from list in db.Lists.AsNoTracking().Where(row =>
-                row.WorkspaceId == workspace.WorkspaceId && row.ListId == listId)
+                row.WorkspaceId == workspace.WorkspaceId && row.ListId == listId && row.ArchivedUtc == null)
             from schema in db.ListSchemas.AsNoTracking().Where(row =>
                 row.WorkspaceId == list.WorkspaceId && row.ListId == list.ListId &&
                 row.SchemaVersion == list.SchemaVersion)
@@ -360,7 +361,7 @@ internal sealed partial class EfListEngine
                     equals new { schema.WorkspaceId, schema.ListId, schema.SchemaVersion }
                 join grant in GrantsFor(db, subject).AsNoTracking()
                     on new { list.WorkspaceId, list.ListId } equals new { grant.WorkspaceId, grant.ListId }
-                where list.WorkspaceId == workspaceId && targetIds.Contains(list.ListId) &&
+                where list.WorkspaceId == workspaceId && list.ArchivedUtc == null && targetIds.Contains(list.ListId) &&
                       (grant.Access & (int)ListAccess.Read) != 0
                 select new { list.ListId, schema.Definition }).ToDictionaryAsync(row => row.ListId,
                 row => row.Definition, ct)
@@ -368,7 +369,7 @@ internal sealed partial class EfListEngine
                 join schema in db.ListSchemas.AsNoTracking()
                     on new { list.WorkspaceId, list.ListId, list.SchemaVersion }
                     equals new { schema.WorkspaceId, schema.ListId, schema.SchemaVersion }
-                where list.WorkspaceId == workspaceId && targetIds.Contains(list.ListId)
+                where list.WorkspaceId == workspaceId && list.ArchivedUtc == null && targetIds.Contains(list.ListId)
                 select new { list.ListId, schema.Definition }).ToDictionaryAsync(row => row.ListId,
                 row => row.Definition, ct);
         var targetDefinitions = definitions.ToDictionary(pair => pair.Key,
@@ -716,6 +717,7 @@ internal sealed partial class EfListEngine
     private sealed record Receipt(string Actor, long SchemaVersion, string Digest, long Revision, long Number, bool Live);
     private sealed class ListDefinitionProjection
     {
+        public long LifecycleVersion { get; init; }
         public int SecurityAuditCount { get; init; }
         public bool IsMember { get; init; }
         public int Access { get; init; }

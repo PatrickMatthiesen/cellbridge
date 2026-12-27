@@ -79,8 +79,6 @@ internal sealed partial class EfListEngine : IListRecordHistory
         return ReadAsync(actor, workspaceId, async (db, connection, transaction, member, authorization) =>
         {
             await RequireAccessAsync(db, workspaceId, listId, actor.Subject, ListAccess.Read, ct, authorization);
-            if (!await db.Lists.AnyAsync(row => row.WorkspaceId == workspaceId && row.ListId == listId, ct))
-                throw NotFound();
             var rows = DeletedRecords(db, workspaceId, listId);
             if (afterNumber is { } after) rows = rows.Where(row => row.Number > after);
             var records = await rows.OrderBy(row => row.Number).Take(pageSize + 1)

@@ -28,6 +28,8 @@ internal sealed class ListRow
     public long? TemplateVersion { get; set; }
     public string? NumberPrefix { get; set; }
     public long NextNumber { get; set; } = 1;
+    public long LifecycleVersion { get; set; } = 1;
+    public DateTimeOffset? ArchivedUtc { get; set; }
 }
 internal sealed class ListSchemaRow { public Guid WorkspaceId { get; set; } public Guid ListId { get; set; } public long SchemaVersion { get; set; } public string Definition { get; set; } = null!; }
 internal sealed class ListCounterRow { public Guid WorkspaceId { get; set; } public Guid ListId { get; set; } public long IdentityCount { get; set; } public long NextNumber { get; set; } = 1; }

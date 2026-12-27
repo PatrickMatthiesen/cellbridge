@@ -268,6 +268,10 @@ namespace CellBridge.Lists.SqlServer.Migrations
 
             modelBuilder.Entity("CellBridge.Lists.SqlServer.ListRow", b =>
                 {
+                    b.Property<DateTimeOffset?>("ArchivedUtc")
+                        .HasColumnType("datetimeoffset")
+                        .HasColumnName("archived_utc");
+
                     b.Property<Guid>("WorkspaceId")
                         .HasColumnType("uniqueidentifier")
                         .HasColumnName("workspace_id");
@@ -287,6 +291,12 @@ namespace CellBridge.Lists.SqlServer.Migrations
                         .HasColumnType("bigint")
                         .HasDefaultValue(1L)
                         .HasColumnName("next_number");
+
+                    b.Property<long>("LifecycleVersion")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasDefaultValue(1L)
+                        .HasColumnName("lifecycle_version");
 
                     b.Property<string>("NumberPrefix")
                         .HasColumnType("nvarchar(max)")
@@ -310,6 +320,8 @@ namespace CellBridge.Lists.SqlServer.Migrations
 
                     b.ToTable("lists", "cellbridge_lists", t =>
                         {
+                            t.HasCheckConstraint("lists_lifecycle_version_check", "lifecycle_version > 0");
+
                             t.HasCheckConstraint("lists_next_number_check", "next_number > 0");
 
                             t.HasCheckConstraint("lists_schema_version_check", "schema_version > 0");

@@ -31,7 +31,8 @@ internal sealed partial class EfListEngine
                 var hasMore = rows.Count > query.Limit;
                 if (hasMore) rows.RemoveAt(rows.Count - 1);
                 var result = rows.Select(ToListRecord).ToArray();
-                return new RecordPage(result, hasMore ? result[^1].Id : null, definition.SchemaVersion);
+                return new RecordPage(result, hasMore ? result[^1].Id : null, definition.SchemaVersion)
+                { LifecycleVersion = definition.LifecycleVersion };
             }, ct);
         }
     }

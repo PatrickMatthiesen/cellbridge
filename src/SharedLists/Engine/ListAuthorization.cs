@@ -119,6 +119,31 @@ internal sealed partial class EfListEngine
         return decisions;
     }
 
+    private async Task<(IReadOnlySet<Guid> Allowed, OperationAuthorization Authorization)> AuthorizeCandidatesAsync(
+        ListActor actor, Guid workspaceId, Guid[] candidates, ListAuthorizationAction action,
+        OperationAuthorization authorization, CancellationToken ct)
+    {
+        if (candidates.Length == 0) return (new HashSet<Guid>(), authorization);
+        var requests = candidates.Select(id => new ListAuthorizationRequest(authorization.Anchor.Domain!, actor.Subject,
+            authorization.Anchor.Scope, workspaceId, id, action)).ToArray();
+        IReadOnlyList<ListAuthorizationDecision> decisions;
+        var callStartedUtc = DateTimeOffset.UtcNow;
+        try
+        {
+            decisions = _authorizationProvider is IListBatchAuthorizationProvider batch
+                ? await batch.AuthorizeBatchAsync(requests, ct)
+                : await AuthorizeSeparatelyAsync(_authorizationProvider!, requests, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { throw AuthorizationUnavailable(); }
+        if (decisions is null || decisions.Count != requests.Length) throw AuthorizationUnavailable();
+        var now = DateTimeOffset.UtcNow;
+        for (var i = 0; i < decisions.Count; i++)
+            ListAuthorizationValidation.ValidateDecision(decisions[i], callStartedUtc, now);
+        return (candidates.Where((_, index) => decisions[index].Allowed).ToHashSet(),
+            new OperationAuthorization(authorization.Anchor, authorization.Decisions.Concat(requests.Zip(decisions)).ToArray()));
+    }
+
     private Task<WorkspaceAnchor?> ReadAnchorAsync(Guid workspaceId, CancellationToken ct) =>
         MapStoreFailuresAsync<WorkspaceAnchor?>(async () =>
         {
@@ -150,10 +175,10 @@ internal sealed partial class EfListEngine
         else if (current.Mode != "builtin") throw NotFound();
     }
 
-    private string ProtectContinuation(ListActor actor, Guid workspaceId, Guid afterCandidateId)
+    private string ProtectContinuation(ListActor actor, Guid workspaceId, Guid afterCandidateId, bool archived = false)
     {
         var payload = new ContinuationPayload(workspaceId, ContinuationContextFingerprint(actor),
-            afterCandidateId, DateTimeOffset.UtcNow.AddHours(1));
+            afterCandidateId, DateTimeOffset.UtcNow.AddHours(1), archived);
         var plaintext = JsonSerializer.SerializeToUtf8Bytes(payload);
         var nonce = RandomNumberGenerator.GetBytes(12);
         var ciphertext = new byte[plaintext.Length];
@@ -166,7 +191,7 @@ internal sealed partial class EfListEngine
         return token;
     }
 
-    private ContinuationPayload UnprotectContinuation(string value, ListActor actor, Guid workspaceId)
+    private ContinuationPayload UnprotectContinuation(string value, ListActor actor, Guid workspaceId, bool archived = false)
     {
         try
         {
@@ -178,7 +203,7 @@ internal sealed partial class EfListEngine
             aes.Decrypt(bytes.AsSpan(0, 12), bytes.AsSpan(28), bytes.AsSpan(12, 16), plaintext,
                 Encoding.UTF8.GetBytes(ContinuationPurpose));
             var payload = JsonSerializer.Deserialize<ContinuationPayload>(plaintext) ?? throw new CryptographicException();
-            if (payload.WorkspaceId != workspaceId || payload.AfterCandidateId == Guid.Empty ||
+            if (payload.WorkspaceId != workspaceId || payload.AfterCandidateId == Guid.Empty || payload.Archived != archived ||
                 payload.ContextFingerprint is not { Length: 32 } ||
                 !CryptographicOperations.FixedTimeEquals(payload.ContextFingerprint, ContinuationContextFingerprint(actor)) ||
                 payload.ExpiresUtc <= DateTimeOffset.UtcNow)
@@ -228,5 +253,5 @@ internal sealed partial class EfListEngine
             (!access.HasFlag(ListAccess.Design) || Allows(listId, ListAuthorizationAction.Design));
     }
     private sealed record ContinuationPayload(Guid WorkspaceId, byte[] ContextFingerprint,
-        Guid AfterCandidateId, DateTimeOffset ExpiresUtc);
+        Guid AfterCandidateId, DateTimeOffset ExpiresUtc, bool Archived = false);
 }

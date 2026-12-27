@@ -478,6 +478,7 @@ public sealed partial class HttpTests
         {
             Calls++;
             if (workspaceId != Workspace || listId != Definition.Id) throw new ListException(ListFailure.Forbidden, "secret workspace details");
+            if (ArchiveSummary is not null) throw new ListException(ListFailure.NotFound, "The list is archived.");
             return Task.FromResult(Definition);
         }
         public async Task<RecordPage> QueryAsync(ListActor actor, Guid workspaceId, Guid listId, ListQuery query, CancellationToken ct = default)
@@ -486,9 +487,10 @@ public sealed partial class HttpTests
             Queries++;
             LastQuery = query;
             if (QueryWait is { } wait) await wait(ct);
-            return Candidates is null
+            var page = Candidates is null
                 ? new RecordPage([Record], query.AfterRecordId is null ? Record.Id : null, Definition.SchemaVersion)
                 : ListQueryEvaluator.Query(Definition, Candidates, query, new ListLimits());
+            return page with { LifecycleVersion = Definition.LifecycleVersion };
         }
         public async Task<IReadOnlyList<ListDefinition>> GetListsAsync(ListActor actor, Guid workspaceId, CancellationToken ct = default)
         { Calls++; if (ListsWait is { } wait) await wait(actor, workspaceId, ct); return [Definition]; }

@@ -42,7 +42,7 @@ internal sealed partial class EfListEngine : IListChangeFeed
             // identity. Another writer in the same workspace cannot commit past it.
             // Use the existing (workspace_id, id) key even when the list is quiet.
             var window = await db.Lists.AsNoTracking().Where(row => row.WorkspaceId == workspaceId &&
-                    row.ListId == listId)
+                    row.ListId == listId && row.ArchivedUtc == null)
                 .Select(row => new
                 {
                     Head = audit.OrderByDescending(e => e.Id).Select(e => e.Id).FirstOrDefault(),

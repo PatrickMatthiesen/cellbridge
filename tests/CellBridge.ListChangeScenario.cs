@@ -70,6 +70,17 @@ internal static class ListChangeScenario
         await Read(fresh.Checkpoint);
         Assert.Equal(audit.Select(e => e.Id), (await engine.GetAuditAsync(owner, workspace)).Select(e => e.Id));
 
+        var archive = Assert.IsAssignableFrom<IListArchive>(engine);
+        var archived = await archive.ArchiveListAsync(owner, workspace, list.Id, new(2, list.LifecycleVersion));
+        await Failure(ListFailure.NotFound, () => Read(null));
+        await Failure(ListFailure.NotFound, () => Read(fresh.Checkpoint));
+        await archive.RestoreListAsync(owner, workspace, list.Id, new(2, archived.LifecycleVersion));
+        var afterRestore = await Read(fresh.Checkpoint);
+        Assert.True(afterRestore.ResetRequired);
+        Assert.Null(afterRestore.Checkpoint);
+        Assert.Empty(afterRestore.Changes);
+        Assert.False((await Read(null)).ResetRequired);
+
         Task<ListChangePage> Read(ListChangeCheckpoint? checkpoint) =>
             feed.ReadListChangesAsync(reader, workspace, list.Id, checkpoint, 2);
         static async Task Failure(ListFailure failure, Func<Task> invoke) =>

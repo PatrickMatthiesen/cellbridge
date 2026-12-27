@@ -60,7 +60,7 @@ public sealed class SqlServerListsPersistenceTests(SqlServerFixture fixture)
     }
 
     [Fact]
-    public async Task ReceiptExpiryAndHistoryMigrationsPreserveExistingRecords()
+    public async Task ReceiptExpiryHistoryAndArchiveMigrationsPreserveExistingRecords()
     {
         database = await fixture.CreateDatabaseAsync();
         var options = Options();
@@ -81,11 +81,14 @@ public sealed class SqlServerListsPersistenceTests(SqlServerFixture fixture)
             await original.CommitAsync();
         }
         await using (var prior = new SqlServerListDbContext(options))
-            await prior.GetService<IMigrator>().MigrateAsync("20261226000000_ReceiptExpiry");
+            await prior.GetService<IMigrator>().MigrateAsync("20261227000000_RecordHistory");
         await new SqlServerListMigrator(options).MigrateAsync();
         await using var scope = await SqlServerListWorkspaceTransaction.OpenAsync(options, first);
         Assert.Equal("Retained", (await scope.Context.Workspaces.SingleAsync()).Name);
         Assert.Equal("subject ", (await scope.Context.Memberships.SingleAsync()).Subject);
+        var existingList = await scope.Context.Lists.SingleAsync();
+        Assert.Null(existingList.ArchivedUtc);
+        Assert.Equal(1, existingList.LifecycleVersion);
         var row = await scope.Context.Records.SingleAsync();
         Assert.Equal((record, 3L, 7L, json), (row.RecordId, row.Revision, row.Number, row.ValuesJson));
         Assert.Empty(await scope.Context.RecordRevisions.ToListAsync());

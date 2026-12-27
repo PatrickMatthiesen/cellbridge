@@ -253,6 +253,10 @@ namespace CellBridge.Lists.PostgreSql.Migrations
 
             modelBuilder.Entity("CellBridge.Lists.PostgreSql.ListRow", b =>
                 {
+                    b.Property<DateTimeOffset?>("ArchivedUtc")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("archived_utc");
+
                     b.Property<Guid>("WorkspaceId")
                         .HasColumnType("uuid")
                         .HasColumnName("workspace_id");
@@ -271,6 +275,12 @@ namespace CellBridge.Lists.PostgreSql.Migrations
                         .HasColumnType("bigint")
                         .HasDefaultValue(1L)
                         .HasColumnName("next_number");
+
+                    b.Property<long>("LifecycleVersion")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasDefaultValue(1L)
+                        .HasColumnName("lifecycle_version");
 
                     b.Property<string>("NumberPrefix")
                         .HasColumnType("text")
@@ -293,6 +303,8 @@ namespace CellBridge.Lists.PostgreSql.Migrations
 
                     b.ToTable("lists", "cellbridge_lists", t =>
                         {
+                            t.HasCheckConstraint("lists_lifecycle_version_check", "lifecycle_version > 0");
+
                             t.HasCheckConstraint("lists_next_number_check", "next_number > 0");
 
                             t.HasCheckConstraint("lists_schema_version_check", "schema_version > 0");

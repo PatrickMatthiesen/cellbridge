@@ -24,7 +24,7 @@ internal sealed partial class EfListEngine
         EF.CompileAsyncQuery((ListDbContext db, Guid workspaceId, Guid listId, string subject, int requiredAccess, bool hostAuthorized, CancellationToken ct) => (
             from workspace in db.Workspaces.AsNoTracking()
             from list in db.Lists.AsNoTracking().Where(row =>
-                row.WorkspaceId == workspace.WorkspaceId && row.ListId == listId)
+                row.WorkspaceId == workspace.WorkspaceId && row.ListId == listId && row.ArchivedUtc == null)
             from schema in db.ListSchemas.AsNoTracking().Where(row =>
                 row.WorkspaceId == list.WorkspaceId && row.ListId == list.ListId &&
                 row.SchemaVersion == list.SchemaVersion)
@@ -39,7 +39,8 @@ internal sealed partial class EfListEngine
                     : db.ListGrants.Where(row => row.WorkspaceId == workspaceId &&
                             row.ListId == listId && row.Subject == subject)
                         .Select(row => (int?)row.Access).SingleOrDefault() ?? 0,
-                DefinitionJson = schema.Definition
+                DefinitionJson = schema.Definition,
+                LifecycleVersion = list.LifecycleVersion
             }
         ).SingleOrDefault());
 
@@ -47,7 +48,7 @@ internal sealed partial class EfListEngine
         EF.CompileAsyncQuery((ListDbContext db, Guid workspaceId, Guid listId, Guid recordId, string subject, int requiredAccess, bool hostAuthorized, CancellationToken ct) => (
             from workspace in db.Workspaces.AsNoTracking()
             from list in db.Lists.AsNoTracking().Where(row =>
-                row.WorkspaceId == workspace.WorkspaceId && row.ListId == listId)
+                row.WorkspaceId == workspace.WorkspaceId && row.ListId == listId && row.ArchivedUtc == null)
             from schema in db.ListSchemas.AsNoTracking().Where(row =>
                 row.WorkspaceId == list.WorkspaceId && row.ListId == list.ListId &&
                 row.SchemaVersion == list.SchemaVersion)
@@ -79,7 +80,7 @@ internal sealed partial class EfListEngine
         EF.CompileAsyncQuery((ListDbContext db, Guid workspaceId, Guid listId, Guid recordId, string subject, int requiredAccess, bool hostAuthorized, CancellationToken ct) => (
             from workspace in db.Workspaces.AsNoTracking()
             from list in db.Lists.AsNoTracking().Where(row =>
-                row.WorkspaceId == workspace.WorkspaceId && row.ListId == listId)
+                row.WorkspaceId == workspace.WorkspaceId && row.ListId == listId && row.ArchivedUtc == null)
             from schema in db.ListSchemas.AsNoTracking().Where(row =>
                 row.WorkspaceId == list.WorkspaceId && row.ListId == list.ListId &&
                 row.SchemaVersion == list.SchemaVersion)

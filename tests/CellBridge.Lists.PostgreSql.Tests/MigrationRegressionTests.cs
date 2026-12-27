@@ -16,6 +16,7 @@ public sealed class MigrationRegressionTests(ListDatabaseFixture database)
     [PostgreSqlTheory]
     [InlineData("20261022040000_EfQueryFunctions")]
     [InlineData("20261226000000_ReceiptExpiry")]
+    [InlineData("20261227000000_RecordHistory")]
     public async Task UpgradePreservesCurrentRecordsAndStartsWithEmptyHistory(string previousMigration)
     {
         var name = "lists_pre_history_" + Guid.NewGuid().ToString("N");
@@ -39,7 +40,7 @@ public sealed class MigrationRegressionTests(ListDatabaseFixture database)
             var role = new NpgsqlConnectionStringBuilder(database.RuntimeSource!.ConnectionString).Username!;
             await PostgreSqlListSetup.InitializeAsync(source, role);
             await AssertVersionThreeRowsAsync(source, fixture);
-            await AssertVersionAndHistoryAsync(source, 6, expectHistory: true);
+            await AssertVersionAndHistoryAsync(source, 7, expectHistory: true);
             await using var index = source.CreateCommand(
                 "SELECT to_regclass('cellbridge_lists.create_receipts_by_expiry') IS NOT NULL");
             Assert.True((bool)(await index.ExecuteScalarAsync())!);
@@ -51,6 +52,8 @@ public sealed class MigrationRegressionTests(ListDatabaseFixture database)
             await using var runtime = database.CreateRuntimeSource(name);
             var engine = new PostgreSqlListEngine(runtime);
             var actor = new ListActor(fixture.Subject);
+            Assert.Equal(1, (await engine.GetListAsync(actor, fixture.Workspace, fixture.List)).LifecycleVersion);
+            Assert.Empty((await engine.GetArchivedListsPageAsync(actor, fixture.Workspace)).Lists);
             var initial = await engine.GetRecordHistoryAsync(actor, fixture.Workspace, fixture.List, fixture.Record);
             Assert.Equal(3, Assert.Single(initial.Revisions).Revision);
             await engine.UpdateRecordAsync(actor, fixture.Workspace, fixture.List, fixture.Record, new(3, 1, []));
@@ -218,10 +221,10 @@ public sealed class MigrationRegressionTests(ListDatabaseFixture database)
 
             await PostgreSqlListSetup.InitializeAsync(ownerSource, runtimeRole);
             await AssertVersionThreeRowsAsync(ownerSource, fixture);
-            await AssertVersionAndHistoryAsync(ownerSource, 6, expectHistory: true);
+            await AssertVersionAndHistoryAsync(ownerSource, 7, expectHistory: true);
             await PostgreSqlListSetup.InitializeAsync(ownerSource, runtimeRole);
             await AssertVersionThreeRowsAsync(ownerSource, fixture);
-            await AssertVersionAndHistoryAsync(ownerSource, 6, expectHistory: true);
+            await AssertVersionAndHistoryAsync(ownerSource, 7, expectHistory: true);
 
             // ProductVersion records the EF tool version, not the library schema.
             // Patch upgrades accept the same migrations without rewriting their metadata.
@@ -233,7 +236,7 @@ public sealed class MigrationRegressionTests(ListDatabaseFixture database)
                     """))
                 {
                     metadata.Parameters.AddWithValue(productVersion);
-                    Assert.Equal(4, await metadata.ExecuteNonQueryAsync());
+                    Assert.Equal(5, await metadata.ExecuteNonQueryAsync());
                 }
                 await PostgreSqlListSetup.InitializeAsync(ownerSource, runtimeRole);
                 await AssertVersionThreeRowsAsync(ownerSource, fixture);
@@ -242,8 +245,8 @@ public sealed class MigrationRegressionTests(ListDatabaseFixture database)
                     WHERE "ProductVersion"=$1
                     """);
                 preserved.Parameters.AddWithValue(productVersion);
-                Assert.Equal(4L, await preserved.ExecuteScalarAsync());
-                await AssertVersionAndHistoryAsync(ownerSource, 6, expectHistory: true);
+                Assert.Equal(5L, await preserved.ExecuteScalarAsync());
+                await AssertVersionAndHistoryAsync(ownerSource, 7, expectHistory: true);
             }
 
             await using (var removeHistory = ownerSource.CreateCommand("""
@@ -253,10 +256,11 @@ public sealed class MigrationRegressionTests(ListDatabaseFixture database)
                 Assert.Equal(1, await removeHistory.ExecuteNonQueryAsync());
             var currentHistoryError = await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 PostgreSqlListSetup.InitializeAsync(ownerSource, runtimeRole));
-            Assert.Contains("does not match schema version 6", currentHistoryError.Message,
+            Assert.Contains("does not match schema version 7", currentHistoryError.Message,
                 StringComparison.Ordinal);
-            await AssertVersionAndHistoryRowsAsync(ownerSource, 6,
-                ["20261022033144_ListsSchemaV3", "20261226000000_ReceiptExpiry", "20261227000000_RecordHistory"]);
+            await AssertVersionAndHistoryRowsAsync(ownerSource, 7,
+                ["20261022033144_ListsSchemaV3", "20261226000000_ReceiptExpiry", "20261227000000_RecordHistory",
+                    "20261227100000_ListArchive"]);
         }
         finally
         {
@@ -428,7 +432,7 @@ public sealed class MigrationRegressionTests(ListDatabaseFixture database)
             FROM cellbridge_lists."__CellBridgeListsMigrationsHistory"
             """);
         Assert.Equal(new[] { "20261022033144_ListsSchemaV3", "20261022040000_EfQueryFunctions", "20261226000000_ReceiptExpiry",
-                "20261227000000_RecordHistory" },
+                "20261227000000_RecordHistory", "20261227100000_ListArchive" },
             (string[])(await history.ExecuteScalarAsync())!);
     }
 
@@ -716,7 +720,7 @@ public sealed class MigrationRegressionTests(ListDatabaseFixture database)
     private static async Task AssertMigratedAsync(NpgsqlDataSource ownerSource, MigrationFixture fixture)
     {
         await using var version = ownerSource.CreateCommand("SELECT version FROM cellbridge_lists.schema_version");
-        Assert.Equal(6, await version.ExecuteScalarAsync());
+        Assert.Equal(7, await version.ExecuteScalarAsync());
         await using var history = ownerSource.CreateCommand("""
             SELECT "MigrationId" FROM cellbridge_lists."__CellBridgeListsMigrationsHistory"
             ORDER BY "MigrationId"
@@ -731,6 +735,8 @@ public sealed class MigrationRegressionTests(ListDatabaseFixture database)
             Assert.Equal("20261226000000_ReceiptExpiry", historyReader.GetString(0));
             Assert.True(await historyReader.ReadAsync());
             Assert.Equal("20261227000000_RecordHistory", historyReader.GetString(0));
+            Assert.True(await historyReader.ReadAsync());
+            Assert.Equal("20261227100000_ListArchive", historyReader.GetString(0));
             Assert.False(await historyReader.ReadAsync());
         }
         await using var connection = await ownerSource.OpenConnectionAsync();

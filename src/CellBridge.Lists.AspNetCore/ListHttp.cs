@@ -69,6 +69,7 @@ public static partial class CellBridgeListsExtensions
         });
         MapRecordHistory(group);
         Map(group, "GET", "/{listId:guid}/changes", ReadListChangesAsync);
+        MapListArchive(group);
         Map(group, "POST", "/{listId:guid}/records/query", async s =>
         {
             var body = await s.Read<ListQueryRequest>();
@@ -415,7 +416,11 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
         return value.Count == 0 ? null : value[0];
     }
     public void CheckSchema(ListDefinition definition, RecordPage page)
-    { if (definition.SchemaVersion != page.SchemaVersion) throw new ListException(ListFailure.Conflict, "Schema changed."); }
+    {
+        if (definition.SchemaVersion != page.SchemaVersion ||
+            (page.LifecycleVersion != 0 && definition.LifecycleVersion != page.LifecycleVersion))
+            throw new ListException(ListFailure.Conflict, "The list schema or archive state changed.");
+    }
 
     public ListQuery Query(ListQuery query, string? cursor, ListDefinition definition, string purpose = "native")
     {
@@ -428,6 +433,7 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
         {
             var payload = JsonSerializer.Deserialize<CursorPayload>(Protector.Unprotect(cursor), Json) ?? throw Invalid();
             if (payload.Workspace != Workspace || payload.List != List || payload.Schema != definition.SchemaVersion
+                || payload.LifecycleVersion != definition.LifecycleVersion
                 || payload.SubjectHash != Fingerprint(Actor.Subject) || payload.TenantHash != Fingerprint(Actor.TenantId)
                 || payload.Digest != Digest(query, purpose) || payload.Expires < DateTimeOffset.UtcNow) throw Invalid();
             return query with { AfterRecordId = payload.After };
@@ -436,11 +442,12 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
     }
     public string? Cursor(ListQuery query, ListDefinition definition, Guid? next, string purpose = "native") => next is null ? null
         : Protector.Protect(JsonSerializer.Serialize(new CursorPayload(Workspace, List, definition.SchemaVersion, Fingerprint(Actor.Subject), Fingerprint(Actor.TenantId),
-            Digest(query, purpose), next.Value, DateTimeOffset.UtcNow.AddHours(1)), Json));
+            Digest(query, purpose), next.Value, DateTimeOffset.UtcNow.AddHours(1), definition.LifecycleVersion), Json));
     private IDataProtector Protector => Context.RequestServices.GetRequiredService<IDataProtectionProvider>().CreateProtector("CellBridge.Lists.Cursor.v2");
     // Hash the exact UTF-16 code units without normalizing identity text. Null is distinct from empty.
     private static string? Fingerprint(string? value) => value is null ? null
         : Convert.ToHexString(SHA256.HashData(MemoryMarshal.AsBytes(value.AsSpan())));
     private static string Digest(ListQuery query, string purpose) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(purpose + "\n" + JsonSerializer.Serialize(query, Json))));
-    private sealed record CursorPayload(Guid Workspace, Guid List, long Schema, string? SubjectHash, string? TenantHash, string Digest, Guid After, DateTimeOffset Expires);
+    private sealed record CursorPayload(Guid Workspace, Guid List, long Schema, string? SubjectHash, string? TenantHash,
+        string Digest, Guid After, DateTimeOffset Expires, long LifecycleVersion);
 }

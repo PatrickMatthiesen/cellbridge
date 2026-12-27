@@ -100,7 +100,7 @@ internal sealed partial class EfListEngine
                 WHERE v.singleton AND r.rolname=current_user AND n.nspname='cellbridge_lists' AND c.relname='records'
                 """, connection);
             await using var reader = await command.ExecuteReaderAsync(ct);
-            if (!await reader.ReadAsync(ct) || reader.GetInt32(0) != 6)
+            if (!await reader.ReadAsync(ct) || reader.GetInt32(0) != 7)
                 throw new ListException(ListFailure.Unavailable, "The list schema version is missing or unsupported.");
             if (reader.GetBoolean(1) || reader.GetBoolean(2) || reader.GetBoolean(3) || reader.GetBoolean(4) ||
                 !reader.GetBoolean(5) || reader.GetBoolean(6) || !reader.GetBoolean(7) || !reader.GetBoolean(8))
@@ -209,7 +209,7 @@ internal sealed partial class EfListEngine
         await using var batch = new NpgsqlBatch((NpgsqlConnection)connection, (NpgsqlTransaction)transaction);
         var list = new NpgsqlBatchCommand("""
             SELECT list_id FROM cellbridge_lists.lists
-            WHERE workspace_id=$1 AND list_id=$2 FOR SHARE
+            WHERE workspace_id=$1 AND list_id=$2 AND archived_utc IS NULL FOR SHARE
             """);
         list.Parameters.AddWithValue(workspaceId);
         list.Parameters.AddWithValue(listId);

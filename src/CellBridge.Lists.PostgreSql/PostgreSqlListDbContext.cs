@@ -83,9 +83,11 @@ public sealed class PostgreSqlListDbContext(DbContextOptions<PostgreSqlListDbCon
         modelBuilder.Entity<MembershipRow>().Property(x => x.CanCreateLists).HasDefaultValue(false);
         modelBuilder.Entity<MembershipRow>().Property(x => x.CanManageGrants).HasDefaultValue(false);
         modelBuilder.Entity<ListRow>().Property(x => x.NextNumber).HasDefaultValue(1L);
+        modelBuilder.Entity<ListRow>().Property(x => x.LifecycleVersion).HasDefaultValue(1L);
         modelBuilder.Entity<ListRow>().ToTable(table =>
         {
             table.HasCheckConstraint("lists_schema_version_check", "schema_version > 0");
+            table.HasCheckConstraint("lists_lifecycle_version_check", "lifecycle_version > 0");
             table.HasCheckConstraint("lists_next_number_check", "next_number > 0");
         });
         modelBuilder.Entity<ListSchemaRow>().ToTable(table => table.HasCheckConstraint(

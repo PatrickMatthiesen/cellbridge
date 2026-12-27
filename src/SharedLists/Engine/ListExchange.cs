@@ -33,7 +33,7 @@ internal sealed partial class EfListEngine
             var counters = await db.Workspaces.AsNoTracking().Where(row => row.WorkspaceId == workspaceId)
                 .Select(row => new { row.AuditCount, row.SecurityAuditCount }).SingleAsync(ct);
             return string.Create(CultureInfo.InvariantCulture,
-                $"{definition.SchemaVersion}/{counters.AuditCount}/{counters.SecurityAuditCount}");
+                $"{definition.SchemaVersion}/{definition.LifecycleVersion}/{counters.AuditCount}/{counters.SecurityAuditCount}");
         }, ct);
     }
 }
