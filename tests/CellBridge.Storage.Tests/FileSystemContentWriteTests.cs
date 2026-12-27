@@ -1,31 +1,36 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Data.Common;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.FileSystem;
 using CellBridge.Storage.PostgreSql;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Win32.SafeHandles;
 using Npgsql;
 
 namespace CellBridge.Storage.Tests;
 
 public sealed class FileSystemContentWriteTests
 {
-    [Fact]
-    public async Task ConcurrentWritersPublishOneVerifiedFilePerDigest()
+    [Theory]
+    [InlineData(6)]
+    [InlineData(16)]
+    public async Task ConcurrentWritersPublishOneVerifiedFilePerDigest(int writersPerDigest)
     {
         using var files = new PortabilityTests.TemporaryFiles();
         var root = files.Path("objects");
         var stores = new[] { new FileSystemContentStore(root), new FileSystemContentStore(root) };
         var inputs = new[] { RandomNumberGenerator.GetBytes(131073), RandomNumberGenerator.GetBytes(131073) };
         var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var writes = inputs.Select(bytes => Task.WhenAll(Enumerable.Range(0, 6).Select(i =>
+        var writes = inputs.Select(bytes => Task.WhenAll(Enumerable.Range(0, writersPerDigest).Select(i =>
             stores[i % 2].WriteAsync(new PausedInput(bytes, start.Task)).AsTask()))).ToArray();
         int staged = Directory.GetFiles(root, "*.tmp").Length;
         start.SetResult();
         var handles = await Task.WhenAll(writes);
-        Assert.Equal(12, staged);
+        Assert.Equal(inputs.Length * writersPerDigest, staged);
         Assert.Equal(2, Directory.GetFiles(root).Length);
         for (int i = 0; i < inputs.Length; ++i)
         {
@@ -34,6 +39,40 @@ public sealed class FileSystemContentWriteTests
             Assert.All(handles[i], handle => Assert.Equal(expected, handle));
             Assert.Equal(inputs[i], await stores[i].ReadVerifiedAsync(expected));
         }
+    }
+
+    [Fact]
+    public async Task WindowsCollisionVerifiesWhilePublishedFileHasDeleteAccess()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var files = new PortabilityTests.TemporaryFiles();
+        var root = files.Path("objects");
+        var store = new FileSystemContentStore(root);
+        var bytes = RandomNumberGenerator.GetBytes(65537);
+        using var input = new MemoryStream(bytes);
+        var handle = await store.WriteAsync(input);
+        var path = Path.Combine(root, handle.Key + ".blob");
+
+        // Hold the access used by a rename after the destination name becomes visible.
+        const uint deleteAccess = 0x00010000;
+        using var renameHandle = CreateFileW(path, deleteAccess, FileShare.ReadWrite | FileShare.Delete,
+            IntPtr.Zero, FileMode.Open, 0, IntPtr.Zero);
+        if (renameHandle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+
+        input.Position = 0;
+        Assert.Equal(handle, await store.WriteAsync(input));
+        Assert.Equal(path, Assert.Single(Directory.GetFiles(root)));
+
+        await using var read = await store.OpenReadAsync(handle);
+        Assert.False(read.CanWrite);
+        Assert.Throws<IOException>(() =>
+        {
+            using var write = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+        });
+        var actual = new byte[bytes.Length];
+        await read.ReadExactlyAsync(actual);
+        Assert.Equal(bytes, actual);
     }
 
     [Theory]
@@ -136,6 +175,29 @@ public sealed class FileSystemContentWriteTests
     }
 
     [Fact]
+    public async Task WindowsCollisionPropagatesIncompatibleSharing()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var files = new PortabilityTests.TemporaryFiles();
+        var root = files.Path("objects");
+        var store = new FileSystemContentStore(root);
+        byte[] bytes = [1, 2, 3];
+        using var input = new MemoryStream(bytes);
+        var handle = await store.WriteAsync(input);
+        var path = Path.Combine(root, handle.Key + ".blob");
+
+        using (File.Open(path, FileMode.Open, FileAccess.Write, FileShare.Read | FileShare.Delete))
+        {
+            input.Position = 0;
+            var error = await Assert.ThrowsAsync<IOException>(() => store.WriteAsync(input).AsTask());
+            Assert.Equal(unchecked((int)0x80070020), error.HResult); // ERROR_SHARING_VIOLATION
+            Assert.Equal(path, Assert.Single(Directory.GetFiles(root)));
+        }
+        Assert.Equal(bytes, await store.ReadVerifiedAsync(handle));
+    }
+
+    [Fact]
     public async Task InputFailureRemovesPartialFile()
     {
         using var files = new PortabilityTests.TemporaryFiles();
@@ -144,6 +206,10 @@ public sealed class FileSystemContentWriteTests
         await Assert.ThrowsAsync<IOException>(() => store.WriteAsync(new FailedInput()).AsTask());
         Assert.Empty(Directory.GetFiles(root));
     }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
+        IntPtr securityAttributes, FileMode creationDisposition, uint flags, IntPtr templateFile);
 
     private sealed class PausedInput(byte[] bytes, Task start) : MemoryStream(bytes)
     {
