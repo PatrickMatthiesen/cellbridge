@@ -129,10 +129,11 @@ public static class DocumentControlReducer
             return coordination.HostLock is { } host && host.ExpiresUtc > current.UtcNow &&
                 host.Token == token && host.OwnerSubject == admission.Actor.Subject ? null : "InvalidCoauthSession";
         if (coordination.HostLock is { } active && active.ExpiresUtc > current.UtcNow) return "FileAlreadyLockedOnServer";
-        // Text editors use revision-based concurrency. Requiring a separate lease for
-        // every autosave would strand a locked note after a client disconnect.
-        // CheckFence enforces the lifecycle and exact revision at publication.
-        if (expectedRevision.HasValue && current.Head.Package.HostFileExtension is ".md" or ".txt") return null;
+        // Text autosaves and validated OneNote cell merges use revision-based
+        // concurrency. CheckFence verifies the lifecycle and exact revision after
+        // the lock checks above, at publication.
+        if (expectedRevision.HasValue && (current.Head.Package.HostFileExtension is ".md" or ".txt" ||
+            current.Head.Package.IsOneNoteOnline)) return null;
         return current.Head.Package.Length == 0 ? null : "FileAlreadyLockedOnServer";
     }
 

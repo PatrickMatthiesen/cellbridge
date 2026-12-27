@@ -447,7 +447,11 @@ public static class IndexedPartitionSavePreparer
                         if (historicalPackage.IsOneNoteOnline != head.Package.IsOneNoteOnline)
                             throw new StorageCorruptionException("The stored OneNote representation changed.");
                         if (historicalPackage.IsOneNoteOnline)
-                            await OneNoteOnlinePackage.ReadAsync(chunkStream, hostExtension, limits, cancellationToken);
+                        {
+                            var store = await OneNoteOnlinePackage.ReadAsync(chunkStream, hostExtension, limits, cancellationToken);
+                            if (store.PendingCells.Count != 0)
+                                throw new InvalidDataException("A partially synchronized OneNote revision cannot be restored.");
+                        }
                         else
                             await HostFileValidation.ValidateAsync(chunkStream, hostExtension, limits.MaxDocumentBytes, cancellationToken);
                         flatSha256 = historicalPackage.ContentSha256;

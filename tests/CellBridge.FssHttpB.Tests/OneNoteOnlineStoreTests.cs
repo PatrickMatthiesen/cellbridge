@@ -113,6 +113,34 @@ public sealed class OneNoteOnlineStoreTests
         Assert.Contains(SectionCell, store.Graph.GetObjects(alternate).SelectMany(obj => obj.CellReferences));
     }
 
+    [Fact]
+    public void OnlinePageCanPublishTheLinkedHistoryContextInTheNextPut()
+    {
+        var fixture = new Fixture(fault: "contexts");
+        var index = fixture.Elements.Single(e => e.DataElementExtendedGuid.Equals(fixture.Index));
+        var mappings = StorageIndexPatch.Read(index);
+        var alternate = mappings.Single(m => m.Cell?.ShortId.Equals(SectionCell.ShortId) == true &&
+            !m.Cell.LongId.Equals(Context)).Cell!;
+        index.Data = StorageIndexPatch.Serialize(mappings.Where(m => !alternate.Equals(m.Cell)));
+        Assert.Throws<InvalidDataException>(() => fixture.Graph());
+        var graph = GenericPartitionGraphSnapshot.CreateOnline(fixture.Elements, fixture.Index);
+        var store = OneNoteOnlineStore.Read(graph, OneNoteOnlineReadProfile.OneDrive);
+        Assert.Equal(alternate, Assert.Single(store.PendingCells));
+        Assert.Contains(PageCell, store.DataCells);
+    }
+
+    [Fact]
+    public void OnlyTheDesktopProfileAcceptsAnImplicitFalseFileInvalidFlagWithAGuid()
+    {
+        var graph = new Fixture(fault: "desktop-image").Graph();
+        Assert.Throws<InvalidDataException>(() => OneNoteOnlineStore.Read(graph));
+        var store = OneNoteOnlineStore.Read(graph, OneNoteOnlineReadProfile.OneDrive);
+        Assert.Equal(EmbeddedBytes, store.Graph.GetObjectPartitions(PageCell, File)
+            .Single(p => p.Declaration.PartitionId == 2).Content);
+        Assert.Throws<InvalidDataException>(() => OneNoteOnlineStore.Read(
+            new Fixture(fault: "no-identity").Graph(), OneNoteOnlineReadProfile.OneDrive));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -292,12 +320,18 @@ public sealed class OneNoteOnlineStoreTests
             var page = fault == "space-cycle"
                 ? new Item(Content, 1, Props([0x201], [0x202], [], (0x20000001, []), (0x28000002, [])), [File], Cells: [SectionCell])
                 : new Item(Content, 1, Props([0x201], [], [], (0x20000001, [])), [File]);
+            var fileProperties = fault switch
+            {
+                "desktop-image" => Props([], [], [], (0x1C003424, Sized(Encoding.Unicode.GetBytes(".png\0"))),
+                    (0x1C00343E, Sized(FileIdentity.ToByteArray()))),
+                "no-identity" => Props([], [], [], (0x1C003424, Sized(Encoding.Unicode.GetBytes(".png\0")))),
+                _ => Props([], [], [], (0x1C00343E, Sized(FileIdentity.ToByteArray())), (0x0800343D, []),
+                    (0x1C003424, Sized(fault == "blob-property" ? [0xFF] : Encoding.Unicode.GetBytes(".bin")))),
+            };
             Elements.Add(Group(Id(22),
                 Jcid(Content, 0x00060037), page,
                 Jcid(Metadata, 0x00020030), new Item(Metadata, 1, Props([], [], [])),
-                Jcid(File, 0x00080036), new Item(File, 1, Props([], [], [],
-                    (0x1C00343E, Sized(FileIdentity.ToByteArray())), (0x0800343D, []),
-                    (0x1C003424, Sized(fault == "blob-property" ? [0xFF] : Encoding.Unicode.GetBytes(".bin"))))),
+                Jcid(File, fault == "desktop-image" ? 0x00080039u : 0x00080036u), new Item(File, 1, fileProperties),
                 new Item(File, fault == "partition" ? 5u : 2u, [], Blob: Blob)));
             if (fault != "blob") Elements.Add(BlobElement(Blob, EmbeddedBytes));
             Elements.Add(BlobElement(Id(99), new byte[EmbeddedBytes.Length * 4]));

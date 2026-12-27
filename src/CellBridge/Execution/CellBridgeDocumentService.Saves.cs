@@ -18,6 +18,9 @@ public sealed partial class CellBridgeDocumentService
         using var timing = CellBridgeMetrics.Measure(CellBridgePhase.SaveTotal);
         var id = initial.ResourceId;
         if (!Access(actor, initial).HasFlag(DocumentAccess.Write)) return Wrap(CellBridgeAuthorization.Denied(operation), initial);
+        if (kind == DocumentPartitionKind.FileContents && initial.Package.IsOneNoteOnline)
+            return await SaveOneNoteAsync(initial, operation, package, ownsPackage, attributes, actor, expectedPackage,
+                cancellationToken);
         if (kind is not (DocumentPartitionKind.FileContents or DocumentPartitionKind.Metadata) ||
             operation.Data is not PutChangesSubRequestData put || package is null || put.StorageIndex.IsNull ||
             (put.Flags & ~0x79) != 0 || (put.AdditionalFlagsBits & 0x38) != 0 ||

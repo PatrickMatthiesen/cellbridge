@@ -67,9 +67,12 @@ public sealed class OneNoteOnlineStore
     /// must wait for these cells instead of dropping their content.</summary>
     public IReadOnlyList<CellId> PendingCells => Graph.PendingCells;
 
+    // A native page edit introduces the page's default context, then its
+    // version-history context. The latter must stay in the same object space.
     internal static bool CanDeferChild(CellId parent, CellId child) =>
-        child.LongId.Equals(DefaultContext) && !child.ShortId.IsNull && !parent.ShortId.Equals(child.ShortId) &&
-        !HeaderCell.Equals(child) && !HeaderCell.Equals(parent);
+        !child.ShortId.IsNull && !child.LongId.IsNull && !parent.Equals(child) &&
+        !HeaderCell.ShortId.Equals(child.ShortId) && !HeaderCell.ShortId.Equals(parent.ShortId) &&
+        (child.LongId.Equals(DefaultContext) || child.ShortId.Equals(parent.ShortId));
 
     public static bool IsOneNoteSchema(Guid schema) => schema == SectionSchema || schema == TableOfContentsSchema;
 
@@ -87,7 +90,7 @@ public sealed class OneNoteOnlineStore
         try
         {
             var header = ReadHeader(graph, kind, profile, ref remainingProperties);
-            var (contentRoot, cells) = ValidateDataCells(graph, kind, dataCell, ref remainingProperties);
+            var (contentRoot, cells) = ValidateDataCells(graph, kind, dataCell, profile, ref remainingProperties);
             return new(graph, kind, header, dataCell, contentRoot, cells);
         }
         catch (EndOfStreamException error)
@@ -169,7 +172,7 @@ public sealed class OneNoteOnlineStore
     }
 
     private static (ExGuid ContentRoot, CellId[] Cells) ValidateDataCells(GenericPartitionGraphSnapshot graph, OneNoteOnlineKind kind,
-        CellId dataCell, ref int remainingProperties)
+        CellId dataCell, OneNoteOnlineReadProfile profile, ref int remainingProperties)
     {
         var visitedCells = new HashSet<CellId> { dataCell };
         var pendingCells = new Queue<CellId>();
@@ -188,7 +191,7 @@ public sealed class OneNoteOnlineStore
             spaceEdges.Add(cell, targets);
             foreach (var partitions in graph.ReadCurrentObjects(cell).GroupBy(obj => obj.ObjectGuid))
             {
-                var obj = ValidateObject(partitions, cell, validatedData, validatedFiles, ref remainingProperties);
+                var obj = ValidateObject(partitions, cell, validatedData, validatedFiles, profile, ref remainingProperties);
                 objects.Add(partitions.Key, obj);
                 foreach (var reference in obj.Data.CellReferences)
                 {
@@ -271,7 +274,8 @@ public sealed class OneNoteOnlineStore
     }
 
     private static (uint Jcid, ObjectGroupObject Data) ValidateObject(IEnumerable<ObjectGroupObject> partitions, CellId cell,
-        HashSet<ObjectGroupObject> validatedData, HashSet<ObjectGroupObject> validatedFiles, ref int remainingProperties)
+        HashSet<ObjectGroupObject> validatedData, HashSet<ObjectGroupObject> validatedFiles,
+        OneNoteOnlineReadProfile profile, ref int remainingProperties)
     {
         ObjectGroupObject? metadata = null, data = null, file = null;
         foreach (var obj in partitions)
@@ -308,7 +312,7 @@ public sealed class OneNoteOnlineStore
             {
                 var properties = new Dictionary<uint, ReadOnlyMemory<byte>>();
                 OneNotePropertySet.Validate(data, cell, DefaultContext, ref remainingProperties, properties);
-                ValidateFileProperties(properties);
+                ValidateFileProperties(properties, profile);
             }
         }
         else if (data.CellReferences.Count != 0 || validatedData.Add(data))
@@ -318,11 +322,15 @@ public sealed class OneNoteOnlineStore
         return (jcid, data);
     }
 
-    private static void ValidateFileProperties(Dictionary<uint, ReadOnlyMemory<byte>> properties)
+    private static void ValidateFileProperties(Dictionary<uint, ReadOnlyMemory<byte>> properties,
+        OneNoteOnlineReadProfile profile)
     {
         const uint fileGuid = 0x1C00343E, extension = 0x1C003424;
         bool invalid = properties.ContainsKey(0x8800343D);
-        bool valid = properties.ContainsKey(0x0800343D);
+        // Desktop OneNote omits a false FileDataObject_InvalidData on a pasted
+        // image. Only the online profile accepts this, with the GUID still required.
+        bool valid = properties.ContainsKey(0x0800343D) ||
+            (profile == OneNoteOnlineReadProfile.OneDrive && !invalid && properties.ContainsKey(fileGuid));
         if (invalid == valid || invalid == properties.ContainsKey(fileGuid) || !properties.TryGetValue(extension, out var fileExtension))
             throw new InvalidDataException("Invalid OneNote file data object properties.");
         if (valid) _ = RequireProperty(properties, fileGuid, 16);

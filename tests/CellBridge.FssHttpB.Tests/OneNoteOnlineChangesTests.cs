@@ -1,13 +1,12 @@
 using System.Text;
 using CellBridge.FssHttpB;
 using static CellBridge.Tests.GraphFixture;
+using static CellBridge.Tests.OneNoteEditFixture;
 
 namespace CellBridge.FssHttpB.Tests;
 
 public sealed class OneNoteOnlineChangesTests
 {
-    private static readonly Guid Roles = new("4A3717F8-1C14-49E7-9526-81D942DE1741");
-
     [Fact]
     public void AddsAPageInTwoCompletePutsThenEditsItsText()
     {
@@ -38,7 +37,7 @@ public sealed class OneNoteOnlineChangesTests
         var page = ApplyWire(link, addPage, pageUpload);
         Assert.Empty(OneNoteOnlineStore.Read(page, OneNoteOnlineReadProfile.OneDrive).PendingCells);
         Assert.Contains(fixture.Page, OneNoteOnlineStore.Read(page).DataCells);
-        Assert.Equal("First draft", fixture.GetText(page));
+        Assert.Equal("First draft", GetText(fixture, page));
 
         var newGroup = Group(NewId(),
             new Item(fixture.Text, 1, Properties([], [], (0x1C001C22, Atom("Revised text")))));
@@ -49,8 +48,8 @@ public sealed class OneNoteOnlineChangesTests
             [ReadMappings(page).Single(mapping => fixture.Page.Equals(mapping.Cell))],
             updatedRevision, newGroup, updatedHead);
         var edited = ApplyWire(page, edit, editUpload);
-        Assert.Equal("Revised text", fixture.GetText(edited));
-        Assert.Equal("First draft", fixture.GetText(page));
+        Assert.Equal("Revised text", GetText(fixture, edited));
+        Assert.Equal("First draft", GetText(fixture, page));
         Assert.Equal(fixture.SectionBase, before.GetCurrentRevision(fixture.Before.DataCell));
         Assert.Contains(fixture.PageGroup.DataElementExtendedGuid, edited.GetRequiredElements(fixture.Page));
         Assert.Contains(fixture.SectionGroup.DataElementExtendedGuid, edited.GetRequiredElements(fixture.Before.DataCell));
@@ -60,7 +59,7 @@ public sealed class OneNoteOnlineChangesTests
         Assert.True(knowledge.Contains(initialMapping.Serial));
         Assert.True(knowledge.Contains(newGroup.SerialNumber));
         Assert.All(ReadMappings(edited), mapping => Assert.True(knowledge.Contains(mapping.Serial)));
-        Assert.Equal("Revised text", fixture.GetText(
+        Assert.Equal("Revised text", GetText(fixture,
             GenericPartitionGraphSnapshot.Create(edited.Elements, edited.StorageIndex)));
     }
 
@@ -255,133 +254,12 @@ public sealed class OneNoteOnlineChangesTests
         return OneNoteOnlineChanges.Apply(current, put, package.DataElements);
     }
 
-    private static (PutChangesSubRequestData Put, DataElement[] Elements) Upload(IReadOnlyList<StorageIndexMapping> proposed,
-        IReadOnlyList<StorageIndexMapping> expected, params DataElement[] records)
+    private static string GetText(SectionEdit fixture, GenericPartitionGraphSnapshot graph)
     {
-        var proposedIndex = Index(NewId(), proposed);
-        var put = new PutChangesSubRequestData
-        {
-            StorageIndex = proposedIndex.DataElementExtendedGuid,
-            Flags = 0x38,
-            HasAdditionalFlags = true,
-            AdditionalFlagsBits = 0x20,
-        };
-        if (expected.Count == 0) return (put, [proposedIndex, .. records]);
-        var expectedIndex = Index(NewId(), expected);
-        put.ExpectedStorageIndex = expectedIndex.DataElementExtendedGuid;
-        return (put, [proposedIndex, expectedIndex, .. records]);
-    }
-
-    private static IReadOnlyList<StorageIndexMapping> ReadMappings(GenericPartitionGraphSnapshot graph) =>
-        StorageIndexPatch.Read(graph.Elements.Single(element => element.DataElementExtendedGuid.Equals(graph.StorageIndex)));
-
-    private static DataElement Index(ExGuid id, IEnumerable<StorageIndexMapping> mappings) =>
-        new(DataElementType.StorageIndexDataElementData, id, SerialNumber.Null) { Data = StorageIndexPatch.Serialize(mappings) };
-
-    private static StorageIndexMapping CellMapping(CellId cell, DataElement manifest) =>
-        new(StreamObjectTypeHeaderStart.StorageIndexCellMapping, null, cell, manifest.DataElementExtendedGuid, SerialNumber.Null);
-
-    private static StorageIndexMapping RevisionMapping(ExGuid revision, DataElement manifest) =>
-        new(StreamObjectTypeHeaderStart.StorageIndexRevisionMapping, revision, null, manifest.DataElementExtendedGuid, SerialNumber.Null);
-
-    private static DataElement Cell(ExGuid id, ExGuid revision) =>
-        StorageManifestBuilder.BuildCellManifestDataElement(id, SerialNumber.Null, revision);
-
-    private static DataElement Revision(ExGuid id, ExGuid revision, ExGuid parent, ExGuid group,
-        params (uint Role, ExGuid Object)[] roots) =>
-        Element(DataElementType.RevisionManifestDataElementData, id, writer =>
-        {
-            Record(writer, StreamObjectTypeHeaderStart.RevisionManifest, body => { revision.Serialize(body); parent.Serialize(body); });
-            foreach (var (role, obj) in roots)
-                Record(writer, StreamObjectTypeHeaderStart.RevisionManifestRootDeclare,
-                    body => { new ExGuid(role, Roles).Serialize(body); obj.Serialize(body); });
-            Record(writer, StreamObjectTypeHeaderStart.RevisionManifestObjectGroupReferences, group.Serialize);
-        });
-
-    private static ExGuid NewId() => new(1, Guid.NewGuid());
-
-    private static byte[] U32(uint value) => [(byte)value, (byte)(value >> 8), (byte)(value >> 16), (byte)(value >> 24)];
-
-    private static byte[] Atom(string text)
-    {
-        var bytes = Encoding.Unicode.GetBytes(text);
-        return [.. U32((uint)bytes.Length), .. bytes];
-    }
-
-    private static byte[] Properties(ExGuid[] objects, CellId[] cells, params (uint Id, byte[] Value)[] props)
-    {
-        var writer = new BinaryWriterEx();
-        writer.WriteUInt32((uint)objects.Length | (cells.Length == 0 ? 0x80000000u : 0));
-        for (int i = 0; i < objects.Length; i++)
-            writer.WriteUInt32(((uint)(i + 1) << 8) | objects[i].Value);
-        if (cells.Length > 0)
-        {
-            writer.WriteUInt32((uint)cells.Length);
-            for (int i = 0; i < cells.Length; i++)
-                writer.WriteUInt32(((uint)(i + 1) << 8) | cells[i].ShortId.Value);
-        }
-        writer.WriteUInt16((ushort)props.Length);
-        foreach (var prop in props) writer.WriteUInt32(prop.Id);
-        foreach (var prop in props) writer.WriteBytes(prop.Value);
-        return writer.ToArray();
-    }
-
-    private sealed class SectionEdit
-    {
-        public readonly OneNoteOnlineStore Before = OneNoteOnlineStore.Read(OneNoteOnlineFactory.CreateSection("Notes.one"));
-        public readonly ExGuid SectionBase, Text = NewId();
-        public readonly CellId Page;
-        public readonly DataElement SectionGroup, SectionRevision, SectionHead, PageGroup, PageRevision, PageHead;
-        public readonly StorageIndexMapping SectionMapping, SectionRevisionMapping, PageMapping, PageRevisionMapping;
-
-        public SectionEdit()
-        {
-            SectionBase = Before.Graph.GetCurrentRevision(Before.DataCell);
-            var sectionRevision = NewId();
-            var pageRevision = NewId();
-            Page = new(Before.DataCell.LongId, NewId());
-            var series = NewId();
-            var metadata = NewId();
-            var pageManifest = NewId();
-            var pageNode = NewId();
-            var outline = NewId();
-            var outlineElement = NewId();
-            SectionGroup = Group(NewId(),
-                new Item(Before.ContentRoot, 1, Properties([series], [], (0x24001C20, U32(1))), [series]),
-                new Item(series, 4, U32(0x00060008)),
-                new Item(series, 1, Properties([], [Page], (0x2C001D63, U32(1))), Cells: [Page]));
-            SectionRevision = Revision(NewId(), sectionRevision, SectionBase, SectionGroup.DataElementExtendedGuid);
-            SectionHead = Cell(NewId(), sectionRevision);
-            SectionMapping = CellMapping(Before.DataCell, SectionHead);
-            SectionRevisionMapping = RevisionMapping(sectionRevision, SectionRevision);
-
-            PageGroup = Group(NewId(),
-                new Item(pageManifest, 4, U32(0x00060037)),
-                new Item(pageManifest, 1, Properties([pageNode], [], (0x24001C1F, U32(1))), [pageNode]),
-                new Item(metadata, 4, U32(0x00020030)),
-                new Item(metadata, 1, Properties([], [], (0x1C001CF3, Atom("Page")))),
-                new Item(pageNode, 4, U32(0x0006000B)),
-                new Item(pageNode, 1, Properties([outline], [], (0x24001C20, U32(1))), [outline]),
-                new Item(outline, 4, U32(0x0006000C)),
-                new Item(outline, 1, Properties([outlineElement], [], (0x24001C20, U32(1))), [outlineElement]),
-                new Item(outlineElement, 4, U32(0x0006000D)),
-                new Item(outlineElement, 1, Properties([Text], [], (0x24001C1F, U32(1))), [Text]),
-                new Item(Text, 4, U32(0x0006000E)),
-                new Item(Text, 1, Properties([], [], (0x1C001C22, Atom("First draft")))));
-            PageRevision = Revision(NewId(), pageRevision, ExGuid.Null, PageGroup.DataElementExtendedGuid,
-                (1, pageManifest), (2, metadata));
-            PageHead = Cell(NewId(), pageRevision);
-            PageMapping = CellMapping(Page, PageHead);
-            PageRevisionMapping = RevisionMapping(pageRevision, PageRevision);
-        }
-
-        public string GetText(GenericPartitionGraphSnapshot graph)
-        {
-            var obj = graph.GetObjectPartitions(Page, Text).Single(partition => partition.Declaration.PartitionId == 1);
-            var properties = new Dictionary<uint, ReadOnlyMemory<byte>>();
-            int budget = 32;
-            OneNotePropertySet.Validate(obj, Page, Page.LongId, ref budget, properties);
-            return Encoding.Unicode.GetString(properties[0x1C001C22].Span);
-        }
+        var obj = graph.GetObjectPartitions(fixture.Page, fixture.Text).Single(partition => partition.Declaration.PartitionId == 1);
+        var properties = new Dictionary<uint, ReadOnlyMemory<byte>>();
+        int budget = 32;
+        OneNotePropertySet.Validate(obj, fixture.Page, fixture.Page.LongId, ref budget, properties);
+        return Encoding.Unicode.GetString(properties[0x1C001C22].Span);
     }
 }

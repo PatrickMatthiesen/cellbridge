@@ -29,7 +29,7 @@ public sealed partial class CellBridgeDocumentService
 
     private async ValueTask<WholeFileSaveResult> SaveWholeFileCoreAsync(Guid resourceId, Stream content,
         string operationKey, CellBridgeActor actor, (long Lifecycle, ulong Revision)? expected, string? hostLockToken,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, OneNoteWrite? online = null)
     {
         ArgumentNullException.ThrowIfNull(content);
         ArgumentNullException.ThrowIfNull(actor);
@@ -41,6 +41,10 @@ public sealed partial class CellBridgeDocumentService
         var before = await provider.Documents.ReadControlAsync(resourceId, cancellationToken) ?? throw TargetChangedOrMissing();
         actor = await AuthorizeActorAsync(actor, before.Head, DocumentAccess.Write, cancellationToken, fresh: true);
         Demand(actor, before.Head, DocumentAccess.Write);
+        if (before.Head.Package.IsOneNoteOnline != (online is not null))
+            throw new InvalidOperationException("Online OneNote files require native cell updates.");
+        if (online is not null && before.Coordination.Generation != online.Coordination)
+            throw new WholeFileSaveConflictException("The selected notebook file lock changed.");
         if (expected is { } target && before.Head.LifecycleGeneration != target.Lifecycle)
             throw new WholeFileSaveConflictException("The selected document lifecycle changed.");
         var identity = new SaveOperationIdentity(before.Head.LifecycleGeneration, SaveOperationFamily.WholeFile, 0, operationKey);
@@ -61,7 +65,9 @@ public sealed partial class CellBridgeDocumentService
         var digestInput = expected is { } version
             ? string.Create(CultureInfo.InvariantCulture, $"conditional:{version.Lifecycle}:{version.Revision}:{length}:{sha256}:{lockDigest}")
             : string.Create(CultureInfo.InvariantCulture, $"{length}:{sha256}:{lockDigest}");
-        var digest = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(digestInput)));
+        // A native upload has client-chosen identities. Its generated merged
+        // index and server serials may differ across concurrent retries.
+        var digest = online?.Digest ?? Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(digestInput)));
         if (await ReplayAsync(cancellationToken) is { } replay) return replay;
 
         StorageLimits.Check("whole-file save receipts", before.Head.Counters.WholeFileSaveReceipts + 1L, provider.Limits.MaxWholeFileSaveReceipts);
