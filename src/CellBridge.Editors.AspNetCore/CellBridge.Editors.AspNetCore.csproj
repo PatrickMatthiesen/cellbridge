@@ -50,7 +50,7 @@
   </Target>
 
   <!-- Hash the input list so deleted files and changes with older timestamps also invalidate it. -->
-  <Target Name="PrepareEditorAssetInputs">
+  <Target Name="PrepareEditorAssetInputs" DependsOnTargets="RestoreEditorNpmPackages">
     <PropertyGroup>
       <_EditorAssetOutput>$(IntermediateOutputPath)editor-assets</_EditorAssetOutput>
       <_EditorAssetInputs>$(IntermediateOutputPath)editor-assets.inputs</_EditorAssetInputs>
@@ -80,7 +80,8 @@
                       Overwrite="true" WriteOnlyWhenDifferent="true" />
   </Target>
 
-  <Target Name="GenerateEditorAssets" DependsOnTargets="RestoreEditorNpmPackages;PrepareEditorAssetInputs"
+  <Target Name="GenerateEditorAssets" DependsOnTargets="PrepareEditorAssetInputs"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(NoBuild)' != 'true'"
           Inputs="$(_EditorAssetInputs);$(_EditorNpmLock)" Outputs="@(_EditorGeneratedAsset)">
     <Delete Files="@(_EditorGeneratedAsset)" />
     <Exec Command="node &quot;$(_EditorAssetTools)/build.mjs&quot; --outdir &quot;$(_EditorAssetOutput)&quot; $(_EditorAssetBuildArgs)" />
@@ -100,7 +101,7 @@
     </ItemGroup>
   </Target>
 
-  <Target Name="IncludeEditorAssetLicense" BeforeTargets="_GetPackageFiles">
+  <Target Name="IncludeEditorAssetLicense" BeforeTargets="_GetPackageFiles" DependsOnTargets="GenerateEditorAssets">
     <ItemGroup>
       <None Include="$(IntermediateOutputPath)editor-assets/word-engine.LICENSE.txt"
             Pack="true" PackagePath="word-engine.LICENSE.txt" />
