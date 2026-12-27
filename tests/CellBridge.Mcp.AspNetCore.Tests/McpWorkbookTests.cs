@@ -204,7 +204,8 @@ public sealed class McpWorkbookTests
     {
         await using var host = await McpTestHost.StartAsync(configure: options =>
             options.MaxTotalSessionBytes = 13 * options.MaxWorkbookBytes);
-        var document = await host.CreateOfficeDocumentAsync(McpTestHost.WorkbookPath, OfficeDocumentTemplates.CreateWordDocument());
+        var document = await host.CreateOfficeDocumentAsync("/shared/planning.docx", OfficeDocumentTemplates.CreateWordDocument());
+        await host.RenameAsync(document.ResourceId, Path.GetFileName(McpTestHost.WorkbookPath));
         using var http = host.CreateHttp("owner");
         var mcp = new McpHttpSession(http);
         await mcp.InitializeAsync();

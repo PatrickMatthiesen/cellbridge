@@ -14,7 +14,13 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         ExtendedId[] submittedIds = request.SubmittedElementIds.IsDefaultOrEmpty ? [] : request.SubmittedElementIds.Distinct().ToArray();
         SerialId[] mappingSerials = request.MappingSerials.IsDefaultOrEmpty ? [] : request.MappingSerials.Distinct().ToArray();
         var groupIds = bindings.Select(binding => binding.GroupElement).Distinct().ToArray();
-        var currentIds = groupIds.Concat(mappings.Where(mapping => !IsNull(mapping.Target)).Select(mapping => mapping.Target))
+        var objects = ImmutableArray.CreateBuilder<IndexedObjectDefinition>();
+        foreach (var batch in groupIds.Select(ElementKey).Distinct(StringComparer.Ordinal).Chunk(256))
+            objects.AddRange(await ReadObjectDefinitionsAsync(db, scope, batch, cancellationToken));
+        var currentObjects = objects.ToImmutable();
+        var blobIds = currentObjects.Where(o => o.BlobElement is not null).Select(o => o.BlobElement!).Distinct().ToArray();
+        var currentIds = groupIds.Concat(blobIds)
+            .Concat(mappings.Where(mapping => !IsNull(mapping.Target)).Select(mapping => mapping.Target))
             .Distinct().ToArray();
         var allIds = submittedIds.Concat(currentIds).Distinct().ToArray();
         var elements = new Dictionary<ExtendedId, GraphElementState>();
@@ -32,18 +38,34 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             }
         }
 
+        var blobs = ImmutableArray.CreateBuilder<IndexedBlobMetadata>();
+        foreach (var batch in blobIds.Select(ElementKey).Distinct(StringComparer.Ordinal).Chunk(256))
+        {
+            var rows = await db.Set<RepositoryGraphRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId &&
+                row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition &&
+                row.Kind == "blob" && batch.Contains(row.OwnerKey) && row.RecordKey == "")
+                .Select(row => new { row.OwnerKey, row.Json }).ToArrayAsync(cancellationToken);
+            foreach (var row in rows)
+            {
+                var blob = Decode<IndexedBlobMetadata>(row.Json);
+                if (blob.Scope != scope || ElementKey(blob.ElementId) != row.OwnerKey)
+                    throw new StorageCorruptionException("Indexed BLOB metadata disagrees with its key.");
+                blobs.Add(blob);
+            }
+        }
+
         var claims = mappingSerials.Length == 0
             ? ImmutableArray<IndexedStorageMapping>.Empty
             : await MappingClaimsAsync(db, scope, mappingSerials, cancellationToken);
-        var objects = ImmutableArray.CreateBuilder<IndexedObjectDefinition>();
-        foreach (var batch in groupIds.Select(ElementKey).Distinct(StringComparer.Ordinal).Chunk(256))
-            objects.AddRange(await ReadObjectDefinitionsAsync(db, scope, batch, cancellationToken));
 
         return new(
             submittedIds.Where(elements.ContainsKey).Select(id => elements[id]).ToImmutableArray(),
             claims,
             currentIds.Where(elements.ContainsKey).Select(id => elements[id]).ToImmutableArray(),
-            objects.ToImmutable());
+            currentObjects)
+        {
+            CurrentBlobs = blobs.ToImmutable(),
+        };
     }
 
     public ValueTask<IReadOnlyDictionary<ExtendedId, ImmutableArray<IndexedObjectDefinition>>> ReadGroupsAsync(

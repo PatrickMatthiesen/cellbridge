@@ -170,8 +170,8 @@ public sealed partial class PartitionGraphSnapshot
     internal bool ContentEquals(ReadOnlySpan<byte> expected, long maxBytes)
         => SelectedObjectGraph().ContentEquals(_rootObject!, expected, maxBytes);
 
-    internal (long Length, string Sha256) GetContentDigest(long maxBytes)
-        => SelectedObjectGraph().GetContentDigest(_rootObject!, maxBytes);
+    internal (long Length, string PackageDigest) GetPackageDigest(long maxBytes)
+        => SelectedObjectGraph().GetPackageDigest(_rootObject!, maxBytes);
 
     /// <summary>Validates and writes the selected file graph, leaving the destination open.</summary>
     public long MaterializeTo(Stream destination, long maxBytes = int.MaxValue)
@@ -212,7 +212,10 @@ public sealed partial class PartitionGraphSnapshot
     {
         var selfContained = TrySelectedFileObjects();
         if (selfContained is not null) return selfContained;
-        var resolved = GenericPartitionGraphSnapshot.Create(_elements.Values, _storageIndex);
+        // Every ancestor needs its own manifest. Bound this iterative walk by
+        // the admitted elements, as the server does for a file query.
+        var resolved = GenericPartitionGraphSnapshot.Create(_elements.Values, _storageIndex,
+            new(MaxRevisionDepth: _elements.Count));
         return ObjectGroupGraph.FromOpaqueObjects(resolved.GetObjects(_cell));
     }
 

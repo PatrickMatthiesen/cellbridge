@@ -81,14 +81,20 @@ aspire ps --non-interactive
 ```
 
 Aspire starts PostgreSQL with persistent storage, initializes the schema and
-then starts WebDemo.
+then starts WebDemo. This beta requires a fresh document schema or a database
+already initialized with the normalized schema version 1. Setup rejects older
+document migrations and leaves their data in place. See the
+[storage guide](docs/storage-providers.md#updating-a-host).
 [Provision an account](docs/authentication.md#first-setup), then open
 the HTTPS endpoint shown for `webdemo`, followed by `/library`. Sign in, create
 a document and use its Office open link to edit and save it.
 
 Choose **Edit in browser** on a Word document, Excel workbook or PowerPoint
 presentation. Browser editors and desktop Office use the same files, permissions
-and revision history. The editors autosave after a 1.5-second pause. Choose
+and revision history. The server reads embedded pictures on demand and can
+reuse their stored chunks when you edit text. See
+[package reads and validation](docs/storage-providers.md#package-reads-and-validation).
+The editors autosave after a 1.5-second pause. Choose
 **Save** to save immediately. If a panel shows a **Draft**, apply or cancel
 that edit first. **Back** saves pending changes before returning to the
 opening page or the library. If a save fails, the editor keeps your

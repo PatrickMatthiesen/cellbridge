@@ -21,7 +21,9 @@ public sealed class DocumentSessionGraphTests
         random.NextBytes(first);
         random.NextBytes(second);
         byte[] package = [.. first, .. second, .. first];
-        var request = session.CreateSave(new CellId(new(2, indexId.Guid), new(3, indexId.Guid)), package, long.MaxValue);
+        var (request, digest) = session.CreateSave(new CellId(new(2, indexId.Guid), new(3, indexId.Guid)), package, long.MaxValue);
+        Assert.Equal(ChunkTreeDigest.Compute(new[] { first, second, first }.Select(chunk =>
+            (chunk.Length, Convert.ToHexStringLower(SHA256.HashData(chunk))))), digest);
         Array.Clear(package);
 
         var elements = request.DataElementPackage!.DataElements;

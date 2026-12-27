@@ -9,7 +9,6 @@
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <EmbeddedResource Include="Schema.sql" />
     <Compile Include="../SharedStorage/*.cs" Link="Shared/%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

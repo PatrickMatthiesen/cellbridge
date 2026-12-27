@@ -118,12 +118,20 @@ Reconstruction follows graph references rather than choosing a binary object by 
 
 ## Saving a document
 
-The service prepares changed canonical elements and resolved object bindings before
-taking a document lock. It reconstructs the selected package into an exclusive
-temporary file, checks ZIP members against the expanded-byte limit, and records
-its exact length and digest. It deletes the temporary file when preparation ends.
-It persists new canonical elements and the protocol acknowledgement. It does
-not store another complete downloadable package for every change.
+`IndexedPartitionSavePreparer` resolves file bindings through
+`IndexedDocumentGraph`. The current root, object metadata and BLOB descriptors
+determine a seekable chunk map. Ordered leaf lengths and file-byte hashes
+give the package digest. Incoming elements can supply changed bytes directly.
+The verifier starts at the ZIP directory and checks all record boundaries.
+It reuses a parent entry only when the complete local record has identical
+covering slices and matching directory metadata. It expands changed entries
+and counts all entries against the same expanded-size limit.
+
+The browser editor reads requested parts through `RawOfficeZip`. A text edit
+can reference complete parent leaves and provide just the new local records,
+partial boundary leaves and central directory in its fenced `PutChanges`.
+The browser reads pictures separately under the selected document's access
+rules. See [package reads and validation](storage-providers.md#package-reads-and-validation).
 
 Publication then locks the affected document row, reads database time, and checks
 current permission, mapping expectations and lease authority. One transaction
@@ -133,10 +141,9 @@ complete retained history during an ordinary save. PostgreSQL uses row locks and
 SQL Server uses update row locks. Unique path constraints coordinate competing
 names. Different documents can publish independently.
 
-Provider-wide byte and document-count quotas and their reservation buckets were
-removed. Per-document and per-request limits remain. Database migrations preserve
-the old developer data and convert it to the normalized records. Legacy aggregate
-codecs remain only for reading these migration and recovery inputs.
+Per-request and per-document limits include stored ZIP validation metadata.
+The document providers use one normalized schema with separate EF migrations
+for PostgreSQL and SQL Server. Setup rejects older document migration histories.
 
 Cancellation after an established save stops remaining operations and returns an
 incomplete execution with `IsCancelled` and known file receipts. The SOAP
@@ -154,7 +161,7 @@ readers and writers to be stopped; ordinary operations take no collection gate.
 and provider contracts. The [protocol guide](protocol-version-decision.md#synchronization-knowledge)
 explains changed-part selection, graph retention and materialization constraints.
 
-MTOM responses stream one prepared message with matching capture bytes and exact
-content length. Incoming requests and retained graph payloads still occupy memory.
+MTOM responses interleave binary framing with the selected data-element buffers.
+One prepared message supplies matching capture bytes and exact content length. Incoming requests and retained graph payloads still occupy memory.
 See [response serialization](protocol-version-decision.md#response-serialization)
 for buffer ownership and XML precedence.

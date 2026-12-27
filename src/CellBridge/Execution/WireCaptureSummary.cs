@@ -24,17 +24,17 @@ internal static class WireCaptureSummary
                     errorCode = sub.ErrorCode,
                     partition = CellPartitionSelector.TryResolve(request.Requests[index].SubRequests[subIndex].SubRequestDataAttributes,
                         out var kind) ? kind.ToString() : "Unknown",
-                    binary = Decode(sub.SubResponseDataBase64),
+                    binary = Decode(sub),
                 }),
             }),
         }, new JsonSerializerOptions { WriteIndented = true });
 
-    private static object? Decode(byte[]? payload)
+    private static object? Decode(FssHttpSubResponse cell)
     {
-        if (payload is null) return null;
+        if (!cell.HasBinaryData) return null;
         try
         {
-            var response = FsshttpbResponse.Deserialize(new BinaryReaderEx(payload));
+            var response = cell.BinaryResponse ?? FsshttpbResponse.Deserialize(new BinaryReaderEx(cell.SubResponseDataBase64!));
             return new { failed = response.Status, operations = response.SubResponses.Select(sub => new
                 { type = sub.RequestType.ToString(), failed = sub.Status }) };
         }

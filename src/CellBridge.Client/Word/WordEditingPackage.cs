@@ -76,22 +76,22 @@ internal static partial class WordEditingPackage
     {
         var package = RawOfficeZip.EditorInput.Read(input, ProjectionLimits.MaxPackageBytes,
             "The Word document exceeds the browser's file size limit.", projectSavedPackage);
-        return WithDocument(package.Bytes, ProjectionLimits, MaxParagraphs, ProjectionPackageError,
+        return WithDocument(null, ProjectionLimits, MaxParagraphs, ProjectionPackageError,
             action, package.BufferCapacity, layout, package);
     }
 
-    private static T WithDocument<T>(byte[] bytes, OfficePackageLimits limits, int maxBlocks, string packageError,
+    private static T WithDocument<T>(byte[]? bytes, OfficePackageLimits limits, int maxBlocks, string packageError,
         Func<Document, T> action, int inputBufferCapacity = 0, LayoutMode layout = LayoutMode.None,
         RawOfficeZip.EditorInput? editorInput = null, RawOfficeZip.Snapshot? snapshot = null)
     {
-        if ((editorInput?.Length ?? bytes.Length) > limits.MaxPackageBytes)
+        if ((editorInput?.Length ?? bytes!.Length) > limits.MaxPackageBytes)
             throw new InvalidDataException(packageError);
         var budget = new PackageMemoryBudget(limits.MaxSessionBytes);
-        budget.Charge(bytes.LongLength + inputBufferCapacity);
+        budget.Charge((editorInput?.AllocatedBytes ?? bytes!.LongLength) + inputBufferCapacity);
         using var zip = PackageOperation(() => editorInput is null
-            ? (snapshot ?? new RawOfficeZip.Snapshot(bytes)).Open(limits, budget)
+            ? (snapshot ?? new RawOfficeZip.Snapshot(bytes!)).Open(limits, budget)
             : new RawOfficeZip(editorInput, limits, budget), packageError);
-        var document = PackageOperation(() => new Document(bytes, zip, budget, limits, maxBlocks, packageError, layout), packageError);
+        var document = PackageOperation(() => new Document(zip, budget, limits, maxBlocks, packageError, layout), packageError);
         return action(document);
     }
 
@@ -173,17 +173,17 @@ internal static partial class WordEditingPackage
         private bool _displayableDefaults = true;
         private BlockRange[]? _blockRanges;
 
-        internal Document(byte[] bytes, RawOfficeZip zip, PackageMemoryBudget budget, OfficePackageLimits limits,
+        internal Document(RawOfficeZip zip, PackageMemoryBudget budget, OfficePackageLimits limits,
             int maxBlocks, string packageError, LayoutMode layout)
         {
             _zip = zip;
             _budget = budget;
             _limits = limits;
             _packageError = packageError;
-            _types = ReadXml(ContentTypesPath, ContentTypes + "Types");
+            _types = OfficePackageView.ReadManifest(zip, budget, limits.MaxXmlDepth);
             _rootRelationships = ReadXml(RootRelationshipsPath, Relationships + "Relationships");
-            using var stream = new MemoryStream(bytes, 0, zip.PackageBytes, writable: false);
-            using var package = WordprocessingDocument.Open(stream, false, new OpenSettings
+            using var view = OfficePackageView.Open(zip, budget, _types);
+            using var package = WordprocessingDocument.Open(view, new OpenSettings
             {
                 MaxCharactersInPart = limits.MaxPartBytes,
                 MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013)

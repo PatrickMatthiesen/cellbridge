@@ -480,7 +480,7 @@ public sealed class DocumentSessionScenarioTests
         var head = await host.CreateAsync(original);
         var expected = wrongLength
             ? head.Package with { Length = head.Package.Length + 1 }
-            : head.Package with { Sha256 = new string('0', 64) };
+            : head.Package with { PackageDigest = new string('0', 64) };
         var requests = 0;
         var transport = new InterceptRequests(host.Transport, (_, send) =>
         {

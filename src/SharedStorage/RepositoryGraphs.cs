@@ -109,6 +109,14 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             if (manifest.Scope != scope) throw new InvalidDataException("Cross-document storage manifest metadata.");
             metadata = checked(metadata + GraphRecord(db, scope, rows, "manifest", ElementKey(manifest.ElementId), "", manifest));
         }
+        if (!publication.Blobs.IsDefault)
+        {
+            foreach (var blob in publication.Blobs)
+            {
+                if (blob.Scope != scope) throw new InvalidDataException("Cross-document BLOB metadata.");
+                metadata = checked(metadata + GraphRecord(db, scope, rows, "blob", ElementKey(blob.ElementId), "", blob));
+            }
+        }
         long replayBytes = 0;
         foreach (var change in publication.EffectiveChanges.Changes)
         {

@@ -36,8 +36,6 @@ public sealed class DocumentStateJsonAdmissionTests
         }
         admitted.CheckDocument(state);
         Assert.Throws<StorageQuotaExceededException>(() => rejected.CheckDocument(state));
-        Assert.Equal(state.ResourceId, (await LegacyDocumentProjection.PrepareAsync(state, content, admitted)).Current.Head.ResourceId);
-        await Assert.ThrowsAsync<StorageQuotaExceededException>(() => LegacyDocumentProjection.PrepareAsync(state, content, rejected).AsTask());
     }
 
     [Fact]
@@ -150,7 +148,6 @@ public sealed class DocumentStateJsonAdmissionTests
         Assert.Throws<StorageCorruptionException>(() => DocumentStateJson.Serialize(invalid));
         Assert.Throws<StorageCorruptionException>(() => DocumentStateJson.GetSerializedSize(invalid));
         Assert.Throws<StorageCorruptionException>(() => new StorageLimits().CheckDocument(invalid));
-        await Assert.ThrowsAsync<StorageCorruptionException>(() => LegacyDocumentProjection.PrepareAsync(invalid, new InMemoryContentStore(), new()).AsTask());
 
         var historicalDuplicate = state with
         {
@@ -187,7 +184,6 @@ public sealed class DocumentStateJsonAdmissionTests
         Assert.Throws<StorageQuotaExceededException>(() => limits.CheckDocument(invalid));
         foreach (var json in new[] { DocumentStateJson.Serialize(invalid), JsonSerializer.Serialize(invalid) })
             Assert.Throws<StorageQuotaExceededException>(() => DocumentStateJson.Deserialize(json, limits: limits));
-        await Assert.ThrowsAsync<StorageQuotaExceededException>(() => LegacyDocumentProjection.PrepareAsync(invalid, new InMemoryContentStore(), limits).AsTask());
     }
 
     [Fact]

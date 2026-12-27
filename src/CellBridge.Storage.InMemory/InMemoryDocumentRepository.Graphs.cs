@@ -19,6 +19,7 @@ public sealed partial class InMemoryDocumentRepository
             prepared.RetiredElements.Distinct().Count() != prepared.RetiredElements.Length ||
             prepared.Mappings.Any(m => m.Scope != scope) || prepared.Revisions.Any(r => r.Scope != scope) ||
             prepared.Cells.Any(c => c.Scope != scope) || prepared.StorageManifests.Any(s => s.Scope != scope) ||
+            (!prepared.Blobs.IsDefault && prepared.Blobs.Any(b => b.Scope != scope)) ||
             prepared.Objects.Any(o => o.Scope != scope))
             throw new InvalidDataException("Invalid partition publication identity or scope.");
         var activeCount = stored.Head.ElementCount;
@@ -72,6 +73,8 @@ public sealed partial class InMemoryDocumentRepository
         foreach (var revision in prepared.Revisions) CheckImmutable(stored.Revisions, revision.ElementId, revision);
         foreach (var cell in prepared.Cells) CheckImmutable(stored.Cells, cell.ElementId, cell);
         foreach (var storage in prepared.StorageManifests) CheckImmutable(stored.StorageManifests, storage.ElementId, storage);
+        if (!prepared.Blobs.IsDefault)
+            foreach (var blob in prepared.Blobs) CheckImmutable(stored.Blobs, blob.ElementId, blob);
         foreach (var definition in prepared.Objects)
         {
             if (definition.Ordinal < 0 || string.IsNullOrEmpty(definition.DefinitionDigest))
@@ -170,6 +173,8 @@ public sealed partial class InMemoryDocumentRepository
         foreach (var revision in prepared.Revisions) stored.Revisions.TryAdd(revision.ElementId, revision);
         foreach (var cell in prepared.Cells) stored.Cells.TryAdd(cell.ElementId, cell);
         foreach (var storage in prepared.StorageManifests) stored.StorageManifests.TryAdd(storage.ElementId, storage);
+        if (!prepared.Blobs.IsDefault)
+            foreach (var blob in prepared.Blobs) stored.Blobs.TryAdd(blob.ElementId, blob);
         foreach (var definition in prepared.Objects) stored.Objects.TryAdd((definition.GroupElement, definition.Ordinal), definition);
         foreach (var group in prepared.Objects.GroupBy(o => o.GroupElement))
             stored.Groups.TryAdd(group.Key, group.OrderBy(o => o.Ordinal).ToImmutableArray());

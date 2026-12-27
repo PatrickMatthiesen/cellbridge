@@ -1,5 +1,9 @@
 # Measuring active Office user capacity
 
+The capacity measurements below predate chunk-tree digests and incremental ZIP
+validation. See [current operation costs](office-operation-costs.md#work-and-working-memory)
+for the scope of the newer implementation.
+
 The retained candidate reached 11,234 successful saves in a measured
 Windows-host minute with direct PostgreSQL and proxied HTTPS, with no measured HTTP
 failures. All 16,760 acknowledgments passed final historical verification.
@@ -767,9 +771,8 @@ allocation comparison against the retained implementation or earlier traces.
 Binding metadata reads, ordered chunk reads, visibility reads and chunk inserts
 remained leading SQL costs. The evidence does not identify one remaining lock
 as the limiting factor or establish that another storage representation would
-reach the target. Saves still load and validate the current package, including
-whole-package hashing; incremental physical storage does not make that work
-proportional only to changed bytes.
+reach the target. At the time of this experiment, saves still loaded and
+validated the current package, including whole-package hashing.
 
 Iteration stops at this measured plateau. No clean 10,000/minute point has been
 established. Further changes need evidence that reducing verified-content reads,
@@ -841,8 +844,9 @@ Across warm-up, measurement and completion drain, physical object bytes grew by
 99,773,938 bytes, about 32.6 KiB/save. These are different measures: charges
 include metadata and per-document references; physical objects deduplicate
 identical bytes. Allocated table/index space and WAL are separate again. No new
-complete 256 KiB package object is required for each edit. Reconstruction,
-package hashing and ZIP validation still process the complete candidate file.
+complete 256 KiB package object was required for each edit. Reconstruction,
+package hashing and ZIP validation processed the complete candidate file in
+that build.
 
 A diagnostic rerun with canonical payload batching, reuse of prepared mappings,
 three transaction-free immutable lookup APIs and the simpler strict JSON checker

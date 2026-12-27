@@ -83,7 +83,7 @@ public sealed partial class CellBridgeDocumentService
     private async ValueTask<DocumentRevisionPage> ReadRevisionPageAsync(Guid resourceId, int offset, int limit,
         CellBridgeActor actor, ulong? beforeRevision, CancellationToken cancellationToken)
     {
-        DocumentReadModels.ValidatePage(offset, limit);
+        DocumentRevisionPage.ValidatePage(offset, limit);
         actor = await AuthorizeResourceActorAsync(actor, resourceId, DocumentAccess.Read, cancellationToken, fresh: actor.Authorization is null);
         var page = await provider.Documents.ReadRevisionsAsync(resourceId, offset, limit, beforeRevision, cancellationToken) ?? throw MissingDocument();
         Demand(actor, page.Current, DocumentAccess.Read);
@@ -112,7 +112,8 @@ public sealed partial class CellBridgeDocumentService
     // selection. Even a skipped open must pass the final access and lifecycle check.
     internal async ValueTask<(DocumentDownload? Download, DocumentAccess Access)> OpenDocumentIfAsync(
         DocumentIdentity identity, ulong? revisionNumber,
-        CellBridgeActor actor, Func<DocumentHead, DocumentPackage, DateTime, bool> shouldOpen, CancellationToken cancellationToken)
+        CellBridgeActor actor, Func<DocumentHead, DocumentPackage, DateTime, bool> shouldOpen, CancellationToken cancellationToken,
+        Func<Stream, CancellationToken, ValueTask>? prepareTransfer = null, bool includeZipIndex = true)
     {
         var head = await provider.Documents.FindAsync(identity, cancellationToken) ?? throw MissingDocument();
         actor = await AuthorizeActorAsync(actor, head, DocumentAccess.Read, cancellationToken, fresh: actor.Authorization is null);
@@ -136,9 +137,11 @@ public sealed partial class CellBridgeDocumentService
                 throw new StorageCorruptionException("The current package disagrees with the latest revision number.");
         }
         var stream = shouldOpen(head, package, modifiedUtc)
-            ? await provider.OpenSelectedPackageAsync(head, package, cancellationToken) : null;
+            ? await provider.OpenSelectedPackageAsync(head, package, cancellationToken, includeZipIndex) : null;
         try
         {
+            if (stream is not null && prepareTransfer is not null)
+                await prepareTransfer(stream, cancellationToken);
             var current = await CurrentAsync(head.ResourceId, cancellationToken);
             var access = Demand(actor, current, DocumentAccess.Read);
             if (current.LifecycleGeneration != package.LifecycleGeneration) throw new UnauthorizedAccessException("The document lifecycle changed.");

@@ -248,7 +248,7 @@ discovery as described below.
 ## First setup
 
 Start the sample through Aspire. Its `storage-init` job initializes storage
-schema version 11 and authentication schema version 1. The web host checks the
+schema version 1 and authentication schema version 1. The web host checks the
 schema at startup. Creating a document records the signed-in user as its owner.
 
 Retrieve `ConnectionStrings__cellbridge` privately from the web resource's
@@ -553,7 +553,7 @@ snapshot by resource ID and the complete persisted binding:
 ```csharp
 public sealed record DocumentAuthorizationBinding(
     string PolicyDomain, int ContractVersion, long Revision);
-// Stored at DocumentState.Security.AuthorizationPolicy, default null.
+// Stored at DocumentHead.Security.AuthorizationPolicy, default null.
 ```
 
 The external contract supports version `1` and positive, increasing revisions.

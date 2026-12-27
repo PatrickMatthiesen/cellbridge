@@ -29,7 +29,7 @@ public sealed partial class PostgreSqlStateStore
     public bool Durable => repository.Durable;
     public bool Shared => repository.Shared;
     public Task InitializeAsync(CancellationToken cancellationToken = default) =>
-        new PostgreSqlStorageMigrator(options, limits, validationContent).MigrateAsync(cancellationToken);
+        new PostgreSqlStorageMigrator(options, limits).MigrateAsync(cancellationToken);
     internal static Task ConfigureTransactionAsync(CellBridgeDbContext context, CancellationToken cancellationToken) =>
         PostgreSqlDocumentDatabase.ConfigureTransactionAsync(context, cancellationToken);
 }

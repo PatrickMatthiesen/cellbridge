@@ -1,4 +1,5 @@
 using System.Xml;
+using CellBridge.Storage.Abstractions;
 using DocumentFormat.OpenXml.Packaging;
 
 namespace CellBridge.Client.PowerPoint;
@@ -10,14 +11,20 @@ internal static class PowerPointDocumentPackage
         PowerPointDocumentCommand command, string version, bool canEdit, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(input);
-        var (result, updated) = ExecuteCore(() => PowerPointPackage.ReadBytes(input, cancellationToken),
-            command, version, canEdit, cancellationToken);
-        return (result, updated is null ? null : BrowserPackageInput.CreateOwnedStream(updated));
+        if (input is ChunkMapStream { ZipIndex: not null, CanSeek: true, Position: 0 } indexed)
+            return ExecuteCore(() => PowerPointPackage.OpenForEditor(indexed), static package => package.SaveForEditor(),
+                command, version, canEdit, cancellationToken);
+
+        return ExecuteCore(() => new PowerPointPackage(new RawOfficeZip.Snapshot(
+                PowerPointPackage.ReadBytes(input, cancellationToken))),
+            static package => BrowserPackageInput.CreateOwnedStream(package.Save()), command, version, canEdit,
+            cancellationToken);
     }
 
     internal static (PowerPointDocumentResult Result, byte[]? UpdatedPackage) ExecuteSnapshot(PowerPointPresentation input,
         PowerPointDocumentCommand command, string version, bool canEdit, CancellationToken cancellationToken) =>
-        ExecuteCore(() => input.Snapshot.Bytes, command, version, canEdit, cancellationToken, input);
+        ExecuteCore(() => new PowerPointPackage(input.Snapshot), static package => package.Save(),
+            command, version, canEdit, cancellationToken, input);
 
     internal static bool IsRead(PowerPointDocumentOperation operation) =>
         operation is PowerPointDocumentOperation.ListSlides or PowerPointDocumentOperation.ReadSlide;
@@ -58,9 +65,10 @@ internal static class PowerPointDocumentPackage
         return null;
     }
 
-    private static (PowerPointDocumentResult Result, byte[]? UpdatedPackage) ExecuteCore(Func<byte[]> readInput,
+    private static (PowerPointDocumentResult Result, TPackage? UpdatedPackage) ExecuteCore<TPackage>(
+        Func<PowerPointPackage> open, Func<PowerPointPackage, TPackage> save,
         PowerPointDocumentCommand command, string version, bool canEdit, CancellationToken cancellationToken,
-        PowerPointPresentation? presentation = null)
+        PowerPointPresentation? presentation = null) where TPackage : class
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (Validate(command) is { } message)
@@ -83,18 +91,22 @@ internal static class PowerPointDocumentPackage
                     Slides: view.Slides, Slide: view.Slide), null);
             }
 
-            var snapshot = presentation?.Snapshot ?? new RawOfficeZip.Snapshot(readInput());
-            using var package = new PowerPointPackage(snapshot);
+            using var package = open();
             if (presentation is null)
-                PowerPointPresentation.ValidatePackage(snapshot.Bytes, package);
+                package.ValidatePresentation();
             cancellationToken.ThrowIfCancellationRequested();
             canEdit = canEdit && !package.IsReadOnly();
+            cancellationToken.ThrowIfCancellationRequested();
             var result = new PowerPointDocumentResult(PowerPointDocumentStatus.Success, Version: version, CanEdit: canEdit);
 
-            if (command.Operation == PowerPointDocumentOperation.ListSlides)
-                return (result with { Slides = package.ListSlides() }, null);
-            if (command.Operation == PowerPointDocumentOperation.ReadSlide)
-                return (result with { Slide = package.ReadSlide(command.SlideId!.Value) }, null);
+            if (read)
+            {
+                result = command.Operation == PowerPointDocumentOperation.ListSlides
+                    ? result with { Slides = package.ListSlides() }
+                    : result with { Slide = package.ReadSlide(command.SlideId!.Value) };
+                cancellationToken.ThrowIfCancellationRequested();
+                return (result, null);
+            }
             if (!canEdit)
                 return (new(PowerPointDocumentStatus.Unsupported,
                     "Signed or protected presentations cannot be edited.", version, false), null);
@@ -117,7 +129,7 @@ internal static class PowerPointDocumentPackage
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            return (result, package.HasChanges ? package.Save() : null);
+            return (result, package.HasChanges ? save(package) : null);
         }
         catch (KeyNotFoundException)
         {

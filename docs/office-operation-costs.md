@@ -168,9 +168,10 @@ Submitted immutable descriptors, selected mapping serial claims, current binding
 group descriptors and object definitions now share the existing preparation
 snapshot through `SavePreparationRequest.Graph`. This projection loads metadata,
 not every retained payload. Element and owner queries use batches of at most 256
-keys. File reconstruction batches only stored file groups selected by the
-effective file bindings, using the existing verified content reader. Unknown or
-historical references retain their ordinary lookup path.
+keys. Stored file-group and BLOB metadata supply leaf offsets, lengths
+and digests. The ZIP reader fetches only elements containing the directory
+or records that require inspection. Historical and unknown references still
+require scoped lookups.
 `SavePreparationRead.PreparedMappingKeys` preserves which keys the snapshot
 checked, including absent mappings, so graph resolution does not query known
 absence again. Keys outside that set still require a provider lookup.
@@ -187,17 +188,13 @@ other cells individually as needed. Each page still loads the visible element
 catalog and index mappings. Partial responses need to detect ambiguous serial
 numbers across the catalog.
 
-A browser save first queries the current file cell. The temporary session
-checks the package length and digest from the ordered chunks. It skips the
-metadata and editor list queries used by a regular client session. Inherited
-and BLOB-backed files can need a second, unscoped query because general graph
-resolution validates every mapping in the index. Undo and Redo open the target
-revision and use the same commit checks on the current revision.
-
-These changes preserve fresh authorization reads, document-scoped staging,
-payload hash checks and the final locked publication fence. They do not make
-complete saves proportional only to changed bytes or remove history-dependent
-query work.
+A browser ZIP edit starts from an authorized immutable package. The editor
+uses its verified entry index to defer image reads. It passes existing leaf
+and group IDs plus changed records to a one-shot client session. The session
+reads the manifest and cell mappings for its expected storage index. It can
+commit through the regular fenced file save without a full QueryChanges.
+Other operations that supply a contiguous replacement can still synchronize
+a file cell. A full query still pays for the response payload and knowledge.
 
 ### Work and working memory
 
@@ -211,8 +208,8 @@ record bytes still count even where a table uses descriptor counts below.
 | --- | --- | --- |
 | Resource metadata/access | The repository resource lookup uses one indexed head statement and decodes `A` plus current metadata; independent of `H`. Service authorization can reread the head. A path lookup also reads its indexed claim. | Reads do not lock the namespace. Due editor expiry can require a document control update. |
 | Lease/editor control | Read current coordination, editor entries and partition headers, approximately `O(E + A)`. | One affected document row; no application revision or file graph load. |
-| Current package download | Read `L` bindings and their selected immutable graph/payload closure, reconstruct and verify `D` bytes. | No application-history scan. Reconstruction uses a temporary seekable file. |
-| File save | Validate admitted input, read current bindings, resolve changed/selected graph objects, reconstruct/hash `D` and examine up to `U` expanded ZIP bytes. Store new canonical payloads, changed mappings/bindings, revision and receipt. | Matching SQL state/content publish bounded provisional payloads and document ownership in one transaction, taking the document row lock once after inserting the payloads. External or larger saves reserve ownership before staging and take the document lock again for publication. Ownership lookups and inserts depend on the batch's keys, not total history. It stores no additional complete package; reconstruction and validation still cost document-sized work. |
+| Current package download | Resolve `L` bindings and construct the chunk map. A range reads the physical elements covering the requested interval. | Bounded stream cache plus metadata. A full response must transfer `D` bytes. A single physical element can contain several leaves. |
+| File save | Resolve current bindings, compute the chunk-tree digest from leaf metadata and inspect the ZIP directory. Verify new local records and their expanded bytes `U`. | Includes the current graph, directory, entry index and changed content. Rechunking can invalidate reuse for every entry. Matching SQL state and content publish bounded provisional payloads in one transaction. Other writes reserve ownership before staging. |
 | Mapping/binding publication | Insert changed keys and their immutable version records; update current projections. | Checkpoints copy current bindings when the 128-change or 1 MiB replay bound is reached. This costs `O(L)` on that save, outside the document lock. |
 | QueryChanges | Read the selected live catalog and mappings, then process knowledge and select/serialize the response. Working memory includes `G + M + K` and selected response buffers. | The current service still enumerates the catalog and mappings even for warm knowledge. `G` and `M` can grow with protocol history. Indexed storage APIs alone do not make this operation output-sensitive. |
 | Point application revision / recent version page | Indexed revision selection; offset paging also scans the skipped entries. Returned records cost at least `O(h)`. | A full SOAP version list can still return all `H` records. |
@@ -220,8 +217,8 @@ record bytes still count even where a table uses descriptor counts below.
 | Recovery/export/collection | Visit retained records and referenced payloads. Import uses bounded EF flush batches and a private payload spool inside one atomic transaction. | Offline operations require quiescence. The supplied complete archive/snapshot itself is not bounded by the EF batch size. |
 
 Current bindings avoid replaying all application revisions to open the latest
-file. They do not remove the lower bound of reading returned bytes, eliminate
-whole-package validation, or make arbitrary protocol base chains constant time.
+file. Incremental ZIP validation still checks the directory and sums expanded
+sizes for the entire archive. Arbitrary protocol base chains have variable cost.
 No provider-wide counter, bucket pool or namespace publication lock participates
 in normal saves. Request admission limits still bound concurrent resource use.
 
@@ -286,7 +283,7 @@ An individual batch can also contain expensive file operations.
 | Operations | Time / working memory / persistent storage | Current cost driver | Desired per-operation work and space |
 | --- | --- | --- | --- |
 | A1 metadata/discovery | T2 / M3 / W3 | Indexed head and path reads, with current permission and presence checks as needed. | Metadata lookup `O(log N)` plus output; bounded metadata buffers. Discovery should not inspect a graph. |
-| A2 current download | T2 / M1 / W3 | Resolve current bindings, reconstruct and verify a seekable package, then stream the download. | Cached/direct-package path `O(log N + D)` with bounded streaming buffers. Lazy cold generation also resolves the selected graph and reads its payload closure before emitting `D` bytes; no universal bound in `D` alone. |
+| A2 current download | T2 / M1 / W3 | Resolve current bindings, check the tree digest, then verify chunks on demand. | Graph metadata plus bytes in covering elements and response buffers. Full output costs `Omega(D)`. |
 | A3 WhoAmI/ServerTime | T2 / M3 / W3 | Authorize against current metadata and account for any required lease or presence expiry. | Authorized identity/time with metadata lookup only; no `G` or `H` dependence. |
 | A4 QueryAccess | T2 / M3 / W3 | Read current authorization metadata for the binary operation. | Current permission lookup, no graph/history decode; bounded result. |
 | A5 GUID allocation | T3 / M3 / W3 | Check write permission and generate the requested identifier range. | Authorization plus UUID/range generation; no graph/history or global allocation counter. |
@@ -300,13 +297,13 @@ An individual batch can also contain expensive file operations.
 | D2 incremental query | T1 / M2 / W3 | Catalog work plus verified selected payload reads. | `O(K+q log q+q log G+d+R)` only where an index can prove the selection; full-knowledge output can force `O(G)`. |
 | D3 initial/full query | T2 / M1 / W3 | Catalog work plus full selected payload/knowledge assembly. | `O(g+B+K)` plus lookup, bounded streaming where framing permits; no unrelated history. |
 | D4 scoped/metadata query | T2 / M2 / W3 | Read the selected partition catalog and mappings. A scoped file query resolves the selected cell’s binding and revision closure. | Work proportional to selected closure plus knowledge; no unrelated cells/history. Large opaque scopes inherit M1. |
-| E1 delta save | T1 / M1 / W1 | Read current bindings and selected graph records, validate the materialized package and publish new content, mappings and a revision. | Normal current-base append metadata can approach `O(d log G+log H)` plus validation/output. An old-base branch switch can change many more current bindings than the upload's `d`; checkpoints add construction/write work. Current full-file validation remains `Omega(D)` until separately changed and justified. |
+| E1 delta save | T1 / M1 / W1 | Resolve current bindings, check the directory and local-record evidence, expand changed entries and publish new graph data. | Payload work follows affected chunks and entries for aligned deltas. Metadata still covers the selected graph and ZIP directory. Branch changes, checkpoints and new chunk boundaries can increase work. |
 | E2 full replacement | T2 / M1 / W1 | Validate the replacement, insert new graph and package data and publish the revision. | `O(D+g+log H)` or input graph bytes, bounded buffering; unavoidable full input and novel stored bytes. Promote T1 if replacements are common. |
 | E3 metadata publication | T2 / M2 / W1 | Validate the affected graph and publish partition changes. | Changed closure plus index/history publication; opaque full graphs still cost `Omega(B)`. Promote M1 for large graphs. |
 | E4 replay/conflict | T2 / M3 / W3 | Parse the submitted body and check authorization, the current head and the matching receipt. | Indexed receipt/version checks after input validation; no new stored content on exact replay. Input cost is still unavoidable. |
 | F1 metadata/enumeration; F2 property get | T2 / M3 / W3 | Check current metadata and presence. The property builder constructs the property set. | `O(P+R)` enumeration; selected property reads `O(p+R)` with indexed lookup; no graph/history. |
 | F3 version list | T2 / M2 / W3 | The full SOAP response reads revision headers in pages and assigns author IDs by subject in first-seen order. A separate API returns individual pages. | `O(log H+h+R)` recent headers, indexed author mapping; no revision graph materialization. |
-| F4 historical download | T3 / M1 / W3 | History selection and verified content read; selective summary API can avoid full state. | Cached/direct-package path `O(log H+Dhistorical)`. Lazy cold reads add checkpoint decoding, effective-delta replay, graph resolution and payload closure reads. Bound replay records/bytes explicitly; full output still costs `Omega(Dhistorical)`. |
+| F4 historical download | T3 / M1 / W3 | Select the revision, replay its bounded checkpoint tail and read covering chunks. | Includes binding replay, graph metadata and the physical elements needed for the response. Full output costs `Omega(Dhistorical)`. |
 | F5 restore | T2 / M1 / W1 | Historical graph validation/remapping, current-state fencing and publication. | Selected revision lookup/resolution plus graph and payload work, fresh affected protocol identities/serials and publication. A checkpoint representation adds decode/replay; replacing current bindings can change `Theta(L)` rows for `L` current bindings. No unrelated history scan is justified. |
 | G1 rename/move | T2 / M3 / W2 | Check current authority and coordination, then update the path claim and document head atomically. | Unique indexed path reservation `O(log N)` plus bounded lifecycle/coordination update, no content rewrite. |
 | G2 namespace list | T3 / M2 / W3 | Read current heads in pages. Returning an entire namespace still visits all `N` entries. | Page `O(log N+page size)` where contract allows; streaming a full inventory still costs `Omega(N)`. |

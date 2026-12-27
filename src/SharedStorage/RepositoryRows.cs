@@ -179,3 +179,10 @@ internal sealed class RepositoryMappingClaimRow
     public decimal SerialValue { get; set; }
     public required string Json { get; set; }
 }
+internal sealed class RepositoryPackageIndexRow
+{
+    public Guid ResourceId { get; set; }
+    public long Lifecycle { get; set; }
+    public required string PackageDigest { get; set; }
+    public required string Json { get; set; }
+}

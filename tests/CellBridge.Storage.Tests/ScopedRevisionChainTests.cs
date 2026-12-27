@@ -60,6 +60,8 @@ public sealed class ScopedRevisionChainTests
         var graph = GenericPartitionGraphSnapshot.Create(elements, selected,
             new(MaxRevisionDepth: provider.Limits.MaxGraphElements));
         Assert.Equal(fixture.Bytes, Assert.Single(graph.GetObjectPartitions(fixture.Cell, fixture.Child)).Content);
+        if (file)
+            Assert.Equal(fixture.Bytes, PartitionGraphSnapshot.Create(elements, selected).Materialize());
         var current = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(head.ResourceId)))!;
         Assert.Equal(261, current.Counters.SaveReceipts);
         Assert.Equal(262UL, current.LatestRevisionNumber);

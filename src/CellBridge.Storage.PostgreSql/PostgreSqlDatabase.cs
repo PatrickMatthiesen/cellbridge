@@ -16,8 +16,7 @@ internal static class PostgreSqlDatabase
             .UseNpgsql(postgres => postgres.MigrationsHistoryTable(CellBridgeDbContext.MigrationsHistoryTable))
             // Library-owned mutations require tracked rows.
             .UseQueryTrackingBehavior(QueryTrackingBehavior.TrackAll)
-            // Explicit initialization owns one transaction so legacy transforms, EF
-            // migrations and the history record cannot diverge.
+            // Commit the schema and EF migration history in one transaction.
             .ConfigureWarnings(warnings =>
                 warnings.Ignore(RelationalEventId.MigrationsUserTransactionWarning))
             .Options;

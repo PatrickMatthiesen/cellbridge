@@ -9,14 +9,14 @@ namespace CellBridge.SqlServer.Tests;
 public sealed class SqlServerCatalogIndexTests(SqlServerFixture fixture, ITestOutputHelper output)
 {
     [Fact]
-    public async Task Schema5UpgradePreservesNativeCatalogOrder()
+    public async Task ReinitializationPreservesNativeCatalogOrder()
     {
         var options = new DbContextOptionsBuilder<SqlServerDocumentDbContext>().UseSqlServer(await fixture.CreateDatabaseAsync(),
             sql => sql.MigrationsHistoryTable(SqlServerDocumentDbContext.MigrationsHistoryTable, SqlServerDocumentDbContext.Schema)).Options;
         await using var db = new SqlServerDocumentDbContext(options);
         await db.Database.ExecuteSqlRawAsync("ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION ON");
         var store = new SqlServerStateStore(options);
-        await CatalogIndexScenario.UpgradeAsync(db, true, () => store.InitializeAsync(), store);
+        await CatalogIndexScenario.ReinitializeAsync(db, true, () => store.InitializeAsync(), store);
     }
 
     [Fact]

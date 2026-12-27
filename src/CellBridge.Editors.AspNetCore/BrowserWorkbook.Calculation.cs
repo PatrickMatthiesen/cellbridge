@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using CellBridge.Client;
 using CellBridge.Client.Excel;
 using static CellBridge.Editors.AspNetCore.BrowserFormula;
 
@@ -54,10 +55,15 @@ internal static partial class BrowserWorkbook
         // Transfer validated cell calculations to the exact output without retaining the package.
         if (cache is not null && calculator.Snapshot() is { } snapshot)
         {
-            var position = output.Position;
-            output.Position = 0;
-            key = Convert.ToHexString(SHA256.HashData(output));
-            output.Position = position;
+            if (output is CompositePackageStream edit)
+                key = DocumentSessionGraph.ComputeEditDigest(edit);
+            else
+            {
+                var position = output.Position;
+                output.Position = 0;
+                key = Convert.ToHexString(SHA256.HashData(output));
+                output.Position = position;
+            }
             cache.Store(key, snapshot);
         }
         return output;

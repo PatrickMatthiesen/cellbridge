@@ -50,7 +50,7 @@ public sealed class PortabilityTests
         Assert.Equal(receipt, Assert.Single(after.Receipts));
         var service = new CellBridgeDocumentService(destination);
         var restored = await service.RestoreRevisionAsync(document.ResourceId, 3, document.LatestRevisionNumber, "after-recovery", TestActor.Value);
-        Assert.Equal((await source.Documents.ReadRevisionAsync(document.ResourceId, 3))!.Revision!.Package.Sha256, restored.Revision.Package.Sha256);
+        Assert.Equal((await source.Documents.ReadRevisionAsync(document.ResourceId, 3))!.Revision!.Package.PackageDigest, restored.Revision.Package.PackageDigest);
         Assert.Equal(document.LatestRevisionNumber + 1, restored.Revision.RevisionNumber);
         Assert.Equal(receipt, await portable.ImportAsync(destination, files.Path("export.zip"), Context));
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => service.GetRevisionAsync(document.ResourceId, 1,

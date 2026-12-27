@@ -41,11 +41,15 @@ public sealed class DataElementPackage
     public void Serialize(BinaryWriterEx writer) => Serialize(writer, FsshttpbSerializationProfile.Current);
 
     /// <summary>Serializes the package using the selected wire profile.</summary>
-    public void Serialize(BinaryWriterEx writer, FsshttpbSerializationProfile profile)
+    public void Serialize(BinaryWriterEx writer, FsshttpbSerializationProfile profile) =>
+        Serialize(writer, profile, null);
+
+    internal void Serialize(BinaryWriterEx writer, FsshttpbSerializationProfile profile,
+        List<(int Offset, ReadOnlyMemory<byte> Payload)>? borrowed)
     {
         bool legacy = profile.UsesSharePointLegacyDataElementFraming();
 
-        if (writer.Capacity == 0)
+        if (borrowed is null && writer.Capacity == 0)
         {
             long estimate = EstimateCapacity();
             if (estimate <= Array.MaxLength) writer.GetSpan((int)estimate);
@@ -61,7 +65,7 @@ public sealed class DataElementPackage
         writer.WriteByte(0); // Reserved
         foreach (var dataElement in DataElements)
         {
-            dataElement.Serialize(writer, profile);
+            dataElement.Serialize(writer, profile, borrowed);
         }
 
         if (legacy)
@@ -147,11 +151,23 @@ public sealed class DataElement
     public void Serialize(BinaryWriterEx writer) => Serialize(writer, FsshttpbSerializationProfile.Current);
 
     /// <summary>Serializes the data element using the selected wire profile.</summary>
-    public void Serialize(BinaryWriterEx writer, FsshttpbSerializationProfile profile)
+    public void Serialize(BinaryWriterEx writer, FsshttpbSerializationProfile profile) =>
+        Serialize(writer, profile, null);
+
+    internal void Serialize(BinaryWriterEx writer, FsshttpbSerializationProfile profile,
+        List<(int Offset, ReadOnlyMemory<byte> Payload)>? borrowed)
     {
         bool legacy = profile.UsesSharePointLegacyDataElementFraming();
         WritePrefix(writer, legacy);
-        if (Data is not null) writer.WriteBytes(Data);
+        if (Data is { Length: > 0 } payload)
+        {
+            // Inline small values while framing is small. A package containing
+            // many small elements must not force a second payload-sized buffer.
+            if (borrowed is null || payload.Length < 1024 && writer.Length < 16 * 1024)
+                writer.WriteBytes(payload);
+            else
+                borrowed.Add((writer.Length, payload));
+        }
         WriteEnd(writer, legacy);
     }
 

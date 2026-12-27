@@ -101,6 +101,7 @@ public sealed partial class InMemoryDocumentRepository
             create.InitialRevision.Package != head.Package || create.InitialRevision.RevisionNumber != head.LatestRevisionNumber ||
             create.InitialRevision.ContentVersion != head.ContentVersion || head.LatestRevisionNumber == 0 || head.PrunedThroughRevision != 0)
             throw new InvalidDataException("Invalid initial document identity or history.");
+        DocumentPublicationRules.ValidateInitialPackage(create, _limits.MaxDocumentBytes);
         var references = ContentStoreReader.UniqueHandles(create.Partitions.SelectMany(p => p.AddedElements).Select(e => e.Payload));
         foreach (var partition in create.Partitions)
             await DocumentPublicationRules.ValidatePartitionPayloadsAsync(partition, _content, _limits, cancellationToken);
@@ -123,6 +124,8 @@ public sealed partial class InMemoryDocumentRepository
             !EqualMetadata(create.InitialRevision.Partitions.ToArray(), entry.Partitions.Values.Where(p => p.Head.Kind != 2).OrderBy(p => p.Head.Kind).Select(p => p.Head).ToArray()))
             throw new InvalidDataException("The initial revision does not identify the current partition heads.");
         entry.Revisions.Add(create.InitialRevision.RevisionNumber, create.InitialRevision);
+        if (create.ZipIndex is { } zipIndex)
+            entry.PackageIndexes.Add(zipIndex.PackageDigest, zipIndex);
         var counters = new DocumentCounters
         {
             GraphBytes = entry.Partitions.Values.Sum(p => p.Elements.Values.Sum(e => e.Payload.Length)),
@@ -165,7 +168,7 @@ public sealed partial class InMemoryDocumentRepository
         CancellationToken cancellationToken = default)
     {
         EnsureOnline(cancellationToken);
-        DocumentPublicationRules.ValidateShape(publication);
+        DocumentPublicationRules.ValidateShape(publication, _limits.MaxDocumentBytes);
         // Only immutable object I/O runs before entering the publication guard.
         var references = ContentStoreReader.UniqueHandles(publication.NewDocumentReferences
             .Concat(publication.Partitions.SelectMany(p => p.AddedElements).Select(e => e.Payload))
@@ -204,6 +207,9 @@ public sealed partial class InMemoryDocumentRepository
             }
             var fileChanged = publication.Receipt.ContentVersion != entry.Head.ContentVersion;
             var applicationChanged = publication.Revision is not null;
+            if (publication.ZipIndex is { } newIndex && entry.PackageIndexes.TryGetValue(newIndex.PackageDigest, out var existingIndex) &&
+                existingIndex.ComputeDigest() != publication.Package!.ZipIndexSha256)
+                throw new StorageCorruptionException("An immutable package ZIP validation index changed.");
             var acceptedPartition = publication.Partitions.FirstOrDefault(p => p.After.Kind == publication.Receipt.Operation.PartitionKind)?.After
                 ?? entry.Partitions.GetValueOrDefault(publication.Receipt.Operation.PartitionKind)?.Head;
             if (publication.Receipt.Operation.Family == SaveOperationFamily.Protocol && publication.Receipt.Operation.PartitionKind != 0 &&
@@ -284,6 +290,8 @@ public sealed partial class InMemoryDocumentRepository
                 entry.PendingReferences.Remove(reference.Key);
             }
             if (publication.Revision is { } accepted) entry.Revisions.Add(accepted.RevisionNumber, accepted);
+            if (publication.ZipIndex is { } zipIndex)
+                entry.PackageIndexes.TryAdd(zipIndex.PackageDigest, zipIndex);
             entry.AddReceipt(publication.Receipt);
             if (delivery is not null) entry.Deliveries.Add(delivery.Sequence, delivery);
             entry.MetadataBytes = checked(entry.MetadataBytes + metadataBytes);

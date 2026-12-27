@@ -42,19 +42,19 @@ public sealed class ExternalPublicationTests
         var head = (await provider.Documents.ReadNextDeliveryAsync(state.ResourceId))!.Revision;
         Assert.Equal(PublicationAttempt.TransientFailure, await publisher.PublishNextAsync(state.ResourceId));
         Assert.Equal(head, (await peer.Documents.ReadNextDeliveryAsync(state.ResourceId))!.Revision);
-        Assert.Equal(first.State.Package.Sha256, (await destination.ReadAsync()).Hash);
+        Assert.Equal(await DigestAsync(provider, first.State.Package), (await destination.ReadAsync()).Hash);
         // Recreate publisher and destination objects over the shared stores.
         var replay = new ExternalRevisionPublisher(peer, restartedDestination);
         var attempts = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ => replay.PublishNextAsync(state.ResourceId).AsTask()));
         Assert.Contains(PublicationAttempt.Delivered, attempts);
         while ((await provider.Documents.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!.Counters.PendingDeliveries != 0)
             Assert.Equal(PublicationAttempt.Delivered, await replay.PublishNextAsync(state.ResourceId));
-        Assert.Equal(second.State.Package.Sha256, (await destination.ReadAsync()).Hash);
+        Assert.Equal(await DigestAsync(provider, second.State.Package), (await destination.ReadAsync()).Hash);
         // A delayed earlier delivery must return its receipt without changing the newer bytes.
         await using var oldBytes = await provider.Packages.OpenReadAsync(head.Package);
         var old = await destination.CompareExchangeAsync(new(state.Delivery!.BindingId, state.Delivery.Destination, "r0", head), oldBytes);
         Assert.Equal(ExternalDeliveryStatus.Applied, old.Status);
-        Assert.Equal(second.State.Package.Sha256, (await destination.ReadAsync()).Hash);
+        Assert.Equal(await DigestAsync(provider, second.State.Package), (await destination.ReadAsync()).Hash);
         // New local commit followed by a non-CellBridge write must conflict and pin the undelivered local revision.
         var current = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!;
         await RepositoryTestPublications.SaveAsync(new(provider), current, MinimalDocx.Create("third local revision"));
@@ -109,20 +109,31 @@ public sealed class ExternalPublicationTests
         Assert.Null(await provider.Documents.FindAsync(new DocumentIdentity.Resource(state.ResourceId)));
     }
 
-    [Fact]
-    public async Task MissingContentBlocksWithoutCallingDestination()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnavailableContentBlocksWithoutCallingDestination(bool corrupt)
     {
         var provider = Memory();
         var destination = MemoryDestination();
-        var (state, _, _) = await PrepareTwo(provider, destination);
-        var broken = new StorageProvider(provider.Documents, new MissingContent());
-        Assert.Equal(PublicationAttempt.ContentUnavailable, await new ExternalRevisionPublisher(broken, destination).PublishNextAsync(state.ResourceId));
+        var (state, first, _) = await PrepareTwo(provider, destination);
+        var expected = await StorageTestDocuments.PackageAsync(provider, first.State.Package);
+        var content = new FaultableContent(provider.Content, corrupt);
+        var publisher = new ExternalRevisionPublisher(new(provider.Documents, content), destination);
+        Assert.Equal(PublicationAttempt.ContentUnavailable, await publisher.PublishNextAsync(state.ResourceId));
+        Assert.Equal(0, destination.Calls);
         Assert.Equal("initial", (await destination.ReadAsync()).Hash);
         var blocked = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!;
         var pinned = (await provider.Documents.ExportDocumentAsync(state.ResourceId))!.Deliveries[0];
         Assert.Equal(2, blocked.Counters.PendingDeliveries);
-        Assert.True(await new ExternalRevisionPublisher(provider, destination).RetryAsync(state.ResourceId, blocked.Delivery!.BindingId, pinned.OperationId));
-        Assert.Equal(PublicationAttempt.Delivered, await new ExternalRevisionPublisher(provider, destination).PublishNextAsync(state.ResourceId));
+        Assert.Equal("ContentUnavailable", blocked.Delivery!.BlockedReason);
+        Assert.True(await publisher.RetryAsync(state.ResourceId, blocked.Delivery!.BindingId, pinned.OperationId));
+        content.Available = true;
+        // The destination must be able to read the verified bytes even if storage goes offline as it starts.
+        destination.BeforeRead = () => content.Available = false;
+        Assert.Equal(PublicationAttempt.Delivered, await publisher.PublishNextAsync(state.ResourceId));
+        Assert.Equal(1, destination.Calls);
+        Assert.Equal(expected, destination.LastContent);
     }
 
     [Fact]
@@ -154,6 +165,7 @@ public sealed class ExternalPublicationTests
             var destination = new TestDestination(Guid.NewGuid(), source);
             await destination.InitializeAsync();
             var (state, first, _) = await PrepareTwo(provider, destination);
+            var expected = await DigestAsync(provider, first.State.Package);
             var locks = new SharedDocumentLocks(new(provider));
             Assert.True((await locks.ApplyAsync(state.ResourceId, HostLockOperation.Acquire, "maintenance-lease", TestActor.Value)).Success);
             for (var i = 0; i < 5; i++)
@@ -162,11 +174,17 @@ public sealed class ExternalPublicationTests
             Assert.Contains(current.Deliveries, delivery => delivery.Package == first.State.Package);
             await new StorageMaintenance(source).CollectOrphansAsync(apply: true, quiescent: true);
             var bytes = await StorageTestDocuments.PackageAsync(provider, first.State.Package);
-            Assert.Equal(first.State.Package.Sha256, Convert.ToHexStringLower(SHA256.HashData(bytes)));
+            Assert.Equal(expected, Convert.ToHexStringLower(SHA256.HashData(bytes)));
             var restored = (await provider.Documents.ExportDocumentAsync(state.ResourceId))!;
             Assert.Equal(JsonSerializer.Serialize(current.Deliveries), JsonSerializer.Serialize(restored.Deliveries));
             Assert.Equal(current.Current.Head.LifecycleGeneration, restored.Current.Head.LifecycleGeneration);
         });
+
+    private static async Task<string> DigestAsync(StorageProvider provider, DocumentPackage package)
+    {
+        await using var stream = await provider.Packages.OpenReadAsync(package);
+        return Convert.ToHexStringLower(await SHA256.HashDataAsync(stream));
+    }
 
     private static StorageProvider Memory() => StorageTestDocuments.Memory();
     private static TestDestination MemoryDestination() => new(Guid.NewGuid());
@@ -186,12 +204,19 @@ public sealed class ExternalPublicationTests
         Assert.Equal(2, second.State.Counters.PendingDeliveries);
         return (state, first, second);
     }
-    private sealed class MissingContent : IContentStore
+    private sealed class FaultableContent(IContentStore inner, bool corrupt) : IContentStore
     {
-        public bool Durable => false;
-        public bool Shared => false;
-        public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default) => throw new StorageCorruptionException("Unavailable.");
+        public bool Available { get; set; }
+        public bool Durable => inner.Durable;
+        public bool Shared => inner.Shared;
+        public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default) =>
+            inner.WriteAsync(source, cancellationToken);
+        public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default)
+        {
+            if (Available) return inner.OpenReadAsync(handle, cancellationToken);
+            if (!corrupt) throw new StorageCorruptionException("Unavailable.");
+            return ValueTask.FromResult<Stream>(new MemoryStream(new byte[checked((int)handle.Length)], writable: false));
+        }
     }
     private sealed class AfterWriteFailure(IExternalRevisionDestination inner) : IExternalRevisionDestination
     {
@@ -231,6 +256,10 @@ public sealed class ExternalPublicationTests
     private sealed class TestDestination(Guid id, NpgsqlDataSource? source = null) : IExternalRevisionDestination
     {
         public Guid Id => id;
+        public int Calls => Volatile.Read(ref _calls);
+        public byte[]? LastContent { get; private set; }
+        public Action? BeforeRead { get; set; }
+        private int _calls;
         private readonly SemaphoreSlim _gate = new(1);
         private DestinationState _memory = new(0, "initial", []);
         public async Task InitializeAsync()
@@ -247,10 +276,14 @@ public sealed class ExternalPublicationTests
         public Task<bool> RemoteWriteAsync(string hash) => Mutate(s => (s with { Counter = s.Counter + 1, Hash = hash }, true));
         public async ValueTask<ExternalDeliveryResult> CompareExchangeAsync(ExternalDeliveryRequest request, Stream bytes, CancellationToken cancellationToken = default)
         {
+            Interlocked.Increment(ref _calls);
+            BeforeRead?.Invoke();
             using var content = new MemoryStream();
             await bytes.CopyToAsync(content, cancellationToken);
             Assert.Equal(request.Revision.Package.Length, content.Length);
-            Assert.Equal(request.Revision.Package.Sha256, Convert.ToHexStringLower(SHA256.HashData(content.ToArray())));
+            var received = content.ToArray();
+            LastContent = received;
+            var digest = Convert.ToHexStringLower(SHA256.HashData(received));
             var fingerprint = JsonSerializer.Serialize(request);
             return await Mutate(state =>
             {
@@ -261,7 +294,7 @@ public sealed class ExternalPublicationTests
                 }
                 if (request.ExpectedRevision != "r" + state.Counter) return (state, new ExternalDeliveryResult(ExternalDeliveryStatus.Conflict));
                 var revision = "r" + (state.Counter + 1);
-                return (state with { Counter = state.Counter + 1, Hash = request.Revision.Package.Sha256,
+                return (state with { Counter = state.Counter + 1, Hash = digest,
                     Receipts = state.Receipts.Add(request.Revision.OperationId, new(fingerprint, revision)) },
                     new ExternalDeliveryResult(ExternalDeliveryStatus.Applied, revision));
             });

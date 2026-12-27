@@ -10,7 +10,7 @@ namespace CellBridge.AspNetCore;
 /// Builds the two metadata responses that Word requests when the server
 /// advertises FSSHTTP 1.1 or later.
 ///
-/// The DocumentState overload lists versions that can be restored. The legacy
+/// The revision list identifies versions that can be restored. The
 /// detached-document overload reports only current state with versioning disabled.
 /// The host supplies the catalog identity and its versioning settings page.
 /// </summary>
@@ -119,8 +119,6 @@ public static class MetadataVersioningResponseBuilder
                 new XElement("results",
                     new XElement("list", new XAttribute("id", library.Id.ToString("B"))),
                     // This detached-document overload has no revision repository.
-                    // Only the DocumentState overload can advertise retained
-                    // history through the authorized download route.
                     new XElement("versioning", new XAttribute("enabled", "0")),
                     new XElement("settings", new XAttribute("url", library.SettingsUrl)),
                     new XElement("result",

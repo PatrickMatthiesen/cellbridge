@@ -7,15 +7,11 @@ namespace CellBridge.Storage.SqlServer;
 public sealed class SqlServerStorageMigrator
 {
     private readonly DbContextOptions<SqlServerDocumentDbContext> options;
-    private readonly StorageLimits limits;
-    private readonly IContentStore? migrationContent;
 
-    public SqlServerStorageMigrator(DbContextOptions<SqlServerDocumentDbContext> options, StorageLimits? limits = null, IContentStore? migrationContent = null)
+    public SqlServerStorageMigrator(DbContextOptions<SqlServerDocumentDbContext> options, StorageLimits? limits = null)
     {
         this.options = SqlServerDocumentDatabase.Normalize(options);
-        this.migrationContent = migrationContent;
-        this.limits = limits ?? new();
-        this.limits.Validate();
+        (limits ?? new()).Validate();
     }
 
     public async Task MigrateAsync(CancellationToken cancellationToken = default)
@@ -27,16 +23,16 @@ public sealed class SqlServerStorageMigrator
         await SqlServerDocumentDatabase.ConfigureTransactionAsync(db, cancellationToken);
         await SqlServerDocumentDatabase.CheckDurabilityAsync(db, cancellationToken);
         await SqlServerDocumentDatabase.LockAsync(db, SqlServerDocumentDatabase.MigrationGate, cancellationToken);
-        await SqlServerDocumentDatabase.LockAsync(db, "CellBridge.Documents.Migrations", cancellationToken);
-        // Each document migration advances the schema version by one.
         var applied = (await db.Database.GetAppliedMigrationsAsync(cancellationToken)).ToArray();
-        if (!applied.SequenceEqual(db.Database.GetMigrations().Take(applied.Length), StringComparer.Ordinal) ||
+        var hasSchema = await db.Database.SqlQueryRaw<int>(
+            "SELECT CASE WHEN OBJECT_ID(N'cellbridge_documents.schema_version', N'U') IS NULL THEN 0 ELSE 1 END AS Value")
+            .SingleAsync(cancellationToken) == 1;
+        if (hasSchema != (applied.Length > 0) ||
+            !applied.SequenceEqual(db.Database.GetMigrations().Take(applied.Length), StringComparer.Ordinal) ||
             applied.Length > 0 && !(await db.SchemaVersions.AsNoTracking().Select(row => row.Version)
                 .ToArrayAsync(cancellationToken)).SequenceEqual([applied.Length]))
             throw new StorageUnavailableException("Unsupported document migration history; persisted data was not changed.");
         await db.Database.MigrateAsync(cancellationToken);
-        await new RelationalDocumentRepository<SqlServerDocumentDbContext>(new SqlServerRepositoryDatabase(options), limits)
-            .BackfillAsync(db, migrationContent, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
     }
 }

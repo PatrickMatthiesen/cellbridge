@@ -69,6 +69,16 @@ both InMemory and PostgreSQL. They check decoded responses and resulting files,
 partition graphs and receipts. Codec and response-assembly tests keep independent
 binary and reference assertions.
 
+For selective reads and delta saves, `ChunkMapStreamTests` verifies physical
+and leaf digests, including failed retries. `IncrementalZipValidationTests`
+covers moved, changed, overlapping and oversized ZIP records. The HTTP tests
+check the exact handles opened for current and historical byte ranges.
+`BrowserImageResponseTests` tracks reads through editor opens, picture
+requests and saves. Both database suites run
+`DeltaSaveAndRangeReadReusePersistedMediaAcrossStoreInstances` against their
+disposable engines. `SegmentedResponseTests` and `MtomStreamingTests`
+compare the streamed and contiguous binary formats.
+
 Fixtures apply the existing initialization and dispose their own application.
 They do not use the development database or volume. Testing AppHosts skip the
 operator's ignored settings and user secrets. Local-account fixtures explicitly

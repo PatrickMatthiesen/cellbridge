@@ -25,7 +25,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         using (CellBridgeMetrics.Measure(CellBridgePhase.ContentHashing))
             prepared = writer.PrepareWriteBatch(owned, ct);
         var overlay = new ProvisionalPublicationContent(persisted, prepared.Unique);
-        DocumentPublicationRules.ValidateShape(publication);
+        DocumentPublicationRules.ValidateShape(publication, limits.MaxDocumentBytes);
         await ValidatePayloadsAsync(publication.Partitions, ct, provisional: overlay);
         // Reject unrelated provisional bytes. Publication must account for every
         // physical object that this transaction could publish.

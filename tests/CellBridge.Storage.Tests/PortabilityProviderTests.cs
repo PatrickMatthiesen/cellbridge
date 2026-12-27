@@ -49,7 +49,7 @@ public sealed class PortabilityProviderTests
             Assert.NotEmpty(document.Deliveries);
             var restored = await new CellBridgeDocumentService(target).RestoreRevisionAsync(original.ResourceId,
                 3, original.LatestRevisionNumber, "durable-recovery-restore", TestActor.Value);
-            Assert.Equal(document.ApplicationRevisions.Single(revision => revision.RevisionNumber == 3).Package.Sha256, restored.Revision.Package.Sha256);
+            Assert.Equal(document.ApplicationRevisions.Single(revision => revision.RevisionNumber == 3).Package.PackageDigest, restored.Revision.Package.PackageDigest);
             var reopened = new StorageProvider(new PostgreSqlStateStore(restoredDb), new PostgreSqlContentStore(restoredDb));
             Assert.Equal(receipt, await portable.ImportAsync(reopened, files.Path("filesystem.zip"), context));
             await new PostgreSqlStateStore(restoredDb).InitializeAsync();
@@ -119,7 +119,7 @@ public sealed class PortabilityProviderTests
         var state = (await destination.Documents.FindAsync(new DocumentIdentity.Resource(original.ResourceId)))!;
         var exported = (await destination.Documents.ExportDocumentAsync(state.ResourceId))!;
         Assert.All(exported.ContentReferences, reference => Assert.StartsWith("target:", reference.Handle.Key));
-        Assert.Equal(original.Package.Sha256, state.Package.Sha256);
+        Assert.Equal(original.Package.PackageDigest, state.Package.PackageDigest);
         Assert.Equal(await StorageTestDocuments.PackageAsync(source, original.Package), await StorageTestDocuments.PackageAsync(destination, state.Package));
         Assert.Equal(JsonSerializer.Serialize((await source.Documents.ReadControlAsync(original.ResourceId))!.Partitions.Select(p => p.Identity)), JsonSerializer.Serialize((await destination.Documents.ReadControlAsync(state.ResourceId))!.Partitions.Select(p => p.Identity)));
     }
@@ -151,7 +151,7 @@ public sealed class PortabilityProviderTests
         var imported = new CellBridgeDocumentService(destination);
         var revision = Assert.Single(await imported.ListRevisionsAsync(id, TestActor.Value));
         Assert.Equal(3UL, revision.RevisionNumber);
-        Assert.Equal(latest.Package.Sha256, revision.Package.Sha256);
+        Assert.Equal(latest.Package.PackageDigest, revision.Package.PackageDigest);
         await Assert.ThrowsAsync<KeyNotFoundException>(() => imported.GetRevisionAsync(id, 2, TestActor.Value).AsTask());
 
         var snapshot = (await destination.Documents.ExportDocumentAsync(id))!;

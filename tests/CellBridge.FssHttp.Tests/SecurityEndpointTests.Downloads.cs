@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using CellBridge.AspNetCore;
 using CellBridge.Storage.Abstractions;
@@ -7,6 +8,43 @@ namespace CellBridge.FssHttp.Tests;
 
 public sealed partial class SecurityEndpointTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PartialDownloadsOpenOnlyChunksCoveringTheRequestedBytes(bool history)
+    {
+        await using var fixture = await Fixture.Start();
+        using var buffer = new MemoryStream();
+        buffer.Write(fixture.DownloadBytes);
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            var image = new byte[3 * 1024 * 1024];
+            new Random(41).NextBytes(image);
+            using var entry = zip.CreateEntry("word/media/data.bin", CompressionLevel.NoCompression).Open();
+            entry.Write(image);
+        }
+        var bytes = buffer.ToArray();
+        var state = (await fixture.Service.CreateAsync("/shared/large.docx", bytes, TestActor.Value))!;
+        await using var package = await fixture.Service.Provider.Packages.OpenReadAsync(state.Package);
+        var slices = Assert.IsType<ChunkMapStream>(package).ChunkMap.Slices;
+        Assert.True(slices.Length >= 5);
+        int boundary = checked((int)slices[2].StartOffset);
+        using var client = fixture.Client("writer");
+        foreach (var (first, length) in new[] { (boundary, 1), (boundary - 2, 4), (boundary + 5, 128 * 1024), (bytes.Length - 1, 1) })
+        {
+            fixture.Content.Opened.Clear();
+            using var request = new HttpRequestMessage(HttpMethod.Get, DownloadPath(state, history));
+            request.Headers.Range = new(first, first + length - 1);
+            using var response = await client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.PartialContent, response.StatusCode);
+            Assert.Equal(bytes[first..(first + length)], await response.Content.ReadAsByteArrayAsync());
+            var expected = slices.Where(s => s.StartOffset < first + length && s.StartOffset + s.Length > first)
+                .Select(s => s.ElementHandle).Distinct();
+            Assert.Equal(expected, fixture.Content.Opened);
+            Assert.Equal(0, fixture.Content.Active);
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -92,7 +92,8 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         var graphKeys = publication.Revisions.Select(value => new GraphWriteKey("revision", ElementKey(value.ElementId), ""))
             .Concat(publication.Objects.Select(value => new GraphWriteKey("object", ElementKey(value.GroupElement), value.Ordinal.ToString("D10"))))
             .Concat(publication.Cells.Select(value => new GraphWriteKey("cell", ElementKey(value.ElementId), "")))
-            .Concat(publication.StorageManifests.Select(value => new GraphWriteKey("manifest", ElementKey(value.ElementId), "")));
+            .Concat(publication.StorageManifests.Select(value => new GraphWriteKey("manifest", ElementKey(value.ElementId), "")))
+            .Concat((publication.Blobs.IsDefault ? [] : publication.Blobs).Select(value => new GraphWriteKey("blob", ElementKey(value.ElementId), "")));
         var graph = await PrefetchAsync(db, db.Set<RepositoryGraphRow>().AsNoTracking().Where(row => row.ResourceId == scope.ResourceId &&
             row.Lifecycle == scope.LifecycleGeneration && row.Partition == scope.TargetPartition), graphKeys,
             keys => CompositeKeys<RepositoryGraphRow, GraphWriteKey>(keys,

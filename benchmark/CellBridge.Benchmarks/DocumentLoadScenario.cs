@@ -191,7 +191,7 @@ internal sealed partial class DocumentLoadScenario(string backend, LoadResources
                     () => session.Http!.GetByteArrayAsync(view.Document.Initial.Path, cancellationToken));
                 var hash = Convert.ToHexString(SHA256.HashData(bytes));
                 if (bytes.Length != payload.Length ||
-                    !hash.Equals(view.Document.Initial.Package.Sha256, StringComparison.OrdinalIgnoreCase) &&
+                    !hash.Equals(view.Document.Initial.Package.ContentSha256, StringComparison.OrdinalIgnoreCase) &&
                     !httpSessions.SelectMany(s => s.PayloadHashes).Contains(hash))
                     throw new InvalidDataException("HTTP download is not a seeded or generated document payload.");
             }
@@ -500,7 +500,7 @@ internal sealed partial class DocumentLoadScenario(string backend, LoadResources
                 var partition = await provider.Documents.ReadPartitionAsync(state.ResourceId, new(0))
                     ?? throw new InvalidDataException("Final HTTP partition is missing.");
                 var index = StorageIds.Restore(partition.Partition.StorageIndex!);
-                var expectedHash = document.Committed.Count == 0 ? document.Initial.Package.Sha256 :
+                var expectedHash = document.Committed.Count == 0 ? document.Initial.Package.ContentSha256 :
                     document.Committed.TryGetValue(index, out var acceptedHash) ? acceptedHash :
                     throw new InvalidDataException("The final HTTP storage index was not acknowledged as a commit.");
                 await using var package = await provider.Packages.OpenReadAsync(state.Package);
@@ -513,7 +513,7 @@ internal sealed partial class DocumentLoadScenario(string backend, LoadResources
                 var snapshot = await provider.Documents.ExportDocumentAsync(state.ResourceId)
                     ?? throw new InvalidDataException("Final HTTP revision history is missing.");
                 var revisions = snapshot.ApplicationRevisions.OrderBy(revision => revision.RevisionNumber).ToArray();
-                if (revisions.Zip(revisions.Skip(1)).Any(pair => pair.First.Package.Sha256 == pair.Second.Package.Sha256))
+                if (revisions.Zip(revisions.Skip(1)).Any(pair => pair.First.Package.PackageDigest == pair.Second.Package.PackageDigest))
                     throw new InvalidDataException("Consecutive HTTP revisions contain unchanged payloads.");
                 await AcknowledgedRevisionVerifier.VerifyAsync(provider, revisions, document.Initial.LatestRevisionNumber, document.Committed);
             }

@@ -280,7 +280,25 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
         if (!access.HasFlag(required)) throw new UnauthorizedAccessException("Document access denied.");
         return access;
     }
-    private static FileStream OpenSaveStagingStream()
+
+    internal static async ValueTask CopyVerifiedPackageAsync(Stream source, DocumentPackage package,
+        Stream destination, CancellationToken cancellationToken)
+    {
+        // Reading to EOF verifies every backing object and Merkle leaf of the selected package.
+        if (package.ContentSha256 is not { } expected)
+        {
+            await source.CopyToAsync(destination, cancellationToken);
+            if (source.Position != package.Length)
+                throw new StorageCorruptionException("The selected package disagrees with its recorded length.");
+            return;
+        }
+        var (length, sha256) = await DocumentStagingContent.CopyAndHashAsync(source, destination,
+            "document bytes", package.Length, cancellationToken);
+        if (length != package.Length || sha256 != expected)
+            throw new StorageCorruptionException("The selected package bytes disagree with the recorded length or SHA-256.");
+    }
+
+    internal static FileStream OpenSaveStagingStream()
     {
         var options = new FileStreamOptions
         {

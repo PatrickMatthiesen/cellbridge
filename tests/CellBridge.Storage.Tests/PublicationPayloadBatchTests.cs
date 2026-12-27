@@ -57,6 +57,7 @@ public sealed class PublicationPayloadBatchTests
         {
             AddedElements = [new(IndexedDocumentGraph.Capture(manifest.DataElementExtendedGuid), (uint)manifest.DataElementType,
                 new(manifest.SerialNumber.Guid, manifest.SerialNumber.Value), handle) { MappingSerials = [] }],
+            Blobs = [],
             StorageManifests = [metadata.StorageManifest! with { Schema = Guid.NewGuid() }],
         };
         await Assert.ThrowsAsync<InvalidDataException>(() => DocumentPublicationRules.ValidatePartitionPayloadsAsync(mismatch, content, new()).AsTask());
@@ -66,10 +67,13 @@ public sealed class PublicationPayloadBatchTests
     {
         var payloads = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         var elements = ImmutableArray.CreateBuilder<GraphElementState>();
+        var scope = new IndexedGraphScope(Guid.NewGuid(), 1, 0);
+        var blobs = ImmutableArray.CreateBuilder<IndexedBlobMetadata>();
         foreach (var length in lengths)
         {
             var bytes = new byte[length]; BitConverter.GetBytes(elements.Count).AsSpan(0, Math.Min(length, 4)).CopyTo(bytes);
             var blob = StorageManifestBuilder.BuildObjectDataBlobDataElement(new(1, Guid.NewGuid()), new(Guid.NewGuid(), 1), bytes);
+            blobs.Add(IndexedDocumentGraph.ReadMetadata(scope, blob).BlobMetadata!);
             var handle = Handle(blob.Data!); payloads[handle.Key] = blob.Data!;
             elements.Add(new(IndexedDocumentGraph.Capture(blob.DataElementExtendedGuid), (uint)blob.DataElementType,
                 new(blob.SerialNumber.Guid, blob.SerialNumber.Value), handle) { MappingSerials = [] });
@@ -77,8 +81,8 @@ public sealed class PublicationPayloadBatchTests
         var empty = new ExtendedId(0, Guid.Empty);
         var identity = new PartitionIdentity(empty, empty, empty, empty, empty, empty, empty, empty, empty, Guid.Empty);
         var before = new PartitionHead(0, identity, 0, null, 0, []);
-        var scope = new IndexedGraphScope(Guid.NewGuid(), 1, 0);
-        return (new(before, before with { PublicationSequence = 1 }, elements.ToImmutable(), [], [], [], [], new(scope, 0, 1, [], 2)), new(payloads));
+        return (new(before, before with { PublicationSequence = 1 }, elements.ToImmutable(), [], [], [], [], new(scope, 0, 1, [], 2))
+            { Blobs = blobs.ToImmutable() }, new(payloads));
     }
     private static ContentHandle Handle(byte[] bytes)
     { var sha = Convert.ToHexStringLower(SHA256.HashData(bytes)); return new(sha, bytes.LongLength, sha); }

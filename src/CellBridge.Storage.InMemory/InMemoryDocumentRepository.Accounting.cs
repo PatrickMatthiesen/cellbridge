@@ -17,6 +17,8 @@ public sealed partial class InMemoryDocumentRepository
     {
         long bytes = Bytes(publication.Receipt);
         if (publication.Revision is { } revision) bytes = checked(bytes + Bytes(revision));
+        if (publication.ZipIndex is { } zipIndex && !entry.PackageIndexes.ContainsKey(zipIndex.PackageDigest))
+            bytes = checked(bytes + Bytes(zipIndex));
         if (delivery is not null) bytes = checked(bytes + Bytes(delivery));
         foreach (var prepared in publication.Partitions)
         {
@@ -34,6 +36,9 @@ public sealed partial class InMemoryDocumentRepository
                 if (!stored.Cells.ContainsKey(cell.ElementId)) bytes = checked(bytes + Bytes(cell));
             foreach (var manifest in prepared.StorageManifests)
                 if (!stored.StorageManifests.ContainsKey(manifest.ElementId)) bytes = checked(bytes + Bytes(manifest));
+            if (!prepared.Blobs.IsDefault)
+                foreach (var blob in prepared.Blobs)
+                    if (!stored.Blobs.ContainsKey(blob.ElementId)) bytes = checked(bytes + Bytes(blob));
             foreach (var change in prepared.EffectiveChanges.Changes)
             {
                 bytes = checked(bytes + Bytes(change));

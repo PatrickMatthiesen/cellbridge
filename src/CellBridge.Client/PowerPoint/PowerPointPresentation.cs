@@ -1,6 +1,4 @@
 using System.Xml;
-using DocumentFormat.OpenXml;
-using DocumentFormat.OpenXml.Packaging;
 
 namespace CellBridge.Client.PowerPoint;
 
@@ -55,7 +53,7 @@ public sealed class PowerPointPresentation
     {
         var model = new PowerPointPresentation(snapshot);
         using var raw = new PowerPointPackage(model.Snapshot);
-        ValidatePackage(snapshot.Bytes, raw);
+        raw.ValidatePresentation();
         return model;
     }
 
@@ -75,19 +73,6 @@ public sealed class PowerPointPresentation
         foreach (var shape in slide.Shapes)
             bytes += 192L + 2L * (shape.Name.Length + (shape.Text?.Length ?? 0));
         return bytes;
-    }
-
-    internal static void ValidatePackage(byte[] bytes, PowerPointPackage raw)
-    {
-        using var stream = new MemoryStream(bytes, writable: false);
-        using var document = PresentationDocument.Open(stream, false, new OpenSettings
-        {
-            MarkupCompatibilityProcessSettings = new MarkupCompatibilityProcessSettings(
-                MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2007),
-        });
-        if (document.DocumentType != PresentationDocumentType.Presentation ||
-            document.PresentationPart?.Uri.OriginalString != "/" + raw.PresentationPart)
-            throw new InvalidDataException("The package must be a .pptx presentation.");
     }
 
     public byte[] ToArray() => Snapshot.Bytes.ToArray();

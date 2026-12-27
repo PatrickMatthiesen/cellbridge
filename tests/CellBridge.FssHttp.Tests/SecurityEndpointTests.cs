@@ -49,7 +49,13 @@ public sealed partial class SecurityEndpointTests
     public async Task OfficeDownloadsRetainTheirProtocolMimeTypes(string extension, string expectedType)
     {
         await using var fixture = await Fixture.Start();
-        var state = (await fixture.Service.CreateAsync("/shared/office" + extension, MinimalDocx.Create(), TestActor.Value))!;
+        var bytes = extension switch
+        {
+            ".xlsx" => MinimalXlsx.Create(),
+            ".pptx" => MinimalPptx.Create(),
+            _ => MinimalDocx.Create(),
+        };
+        var state = (await fixture.Service.CreateAsync("/shared/office" + extension, bytes, TestActor.Value))!;
         using var client = fixture.Client("writer");
         using var response = await client.GetAsync(state.Path);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -296,7 +302,7 @@ public sealed partial class SecurityEndpointTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task DownloadPermitAndScratchRemainOwnedThroughSlowTransfer(bool history)
+    public async Task DownloadRetainsPermitWithoutScratchThroughSlowTransfer(bool history)
     {
         await using var fixture = await Fixture.Start(options => { options.MaxConcurrentRequests = 1; options.MaxConcurrentRequestsPerSubject = 1; });
         var state = await DownloadDocument(fixture);
@@ -307,26 +313,26 @@ public sealed partial class SecurityEndpointTests
         using var request = DownloadRequest(state, history, "download");
         var pending = writer.SendAsync(request);
         await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var scratch = Assert.Single(PackageFiles().Except(before));
+        Assert.Empty(PackageFiles().Except(before));
         try
         {
             using var same = await writer.GetAsync(DownloadPath(state, !history)); Assert.Equal(HttpStatusCode.TooManyRequests, same.StatusCode);
             using var other = await reader.GetAsync(DownloadPath(state, !history)); Assert.Equal(HttpStatusCode.ServiceUnavailable, other.StatusCode);
             using var soap = await Post(reader); Assert.Equal(HttpStatusCode.ServiceUnavailable, soap.StatusCode);
-            Assert.True(File.Exists(scratch));
+            Assert.Empty(PackageFiles().Except(before));
         }
         finally { gate.Release(); }
         using var completed = await pending;
         Assert.Equal(fixture.DownloadBytes, await completed.Content.ReadAsByteArrayAsync());
         Assert.True(await restored.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.False(File.Exists(scratch)); Assert.Equal(0, fixture.Content.Active);
+        Assert.Empty(PackageFiles().Except(before)); Assert.Equal(0, fixture.Content.Active);
         using var next = await Post(writer); Assert.Equal(HttpStatusCode.BadRequest, next.StatusCode);
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task DownloadReconstructionDeadlineDisposesScratchAndReleasesAdmission(bool history)
+    public async Task DownloadFirstChunkDeadlineReleasesAdmissionWithoutScratch(bool history)
     {
         await using var fixture = await Fixture.Start(DownloadDeadline);
         var state = await DownloadDocument(fixture);
@@ -338,12 +344,12 @@ public sealed partial class SecurityEndpointTests
         request.Headers.Add("X-Test-Complete", "open-deadline");
         var pending = writer.SendAsync(request);
         await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var scratch = Assert.Single(PackageFiles().Except(before));
+        Assert.Empty(PackageFiles().Except(before));
         using var timedOut = await pending.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(HttpStatusCode.RequestTimeout, timedOut.StatusCode);
         Assert.Empty(await timedOut.Content.ReadAsByteArrayAsync());
         Assert.True(await restored.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.False(File.Exists(scratch)); Assert.Equal(0, fixture.Content.Active);
+        Assert.Empty(PackageFiles().Except(before)); Assert.Equal(0, fixture.Content.Active);
         using var next = await Post(writer); Assert.Equal(HttpStatusCode.BadRequest, next.StatusCode);
     }
 
@@ -363,7 +369,7 @@ public sealed partial class SecurityEndpointTests
         using var request = DownloadRequest(state, history, "transfer-deadline");
         var pending = writer.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
         await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var scratch = Assert.Single(PackageFiles().Except(before));
+        Assert.Empty(PackageFiles().Except(before));
         if (started)
         {
             using var response = await pending.WaitAsync(TimeSpan.FromSeconds(5));
@@ -383,7 +389,7 @@ public sealed partial class SecurityEndpointTests
             Assert.True(response.Content.Headers.ContentLength is null or 0);
         }
         Assert.True(await restored.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.False(File.Exists(scratch)); Assert.Equal(0, fixture.Content.Active);
+        Assert.Empty(PackageFiles().Except(before)); Assert.Equal(0, fixture.Content.Active);
         using var next = await Post(writer); Assert.Equal(HttpStatusCode.BadRequest, next.StatusCode);
     }
 
@@ -392,7 +398,7 @@ public sealed partial class SecurityEndpointTests
     [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
-    public async Task DownloadClientAbortOrWriteFailureDisposesScratchAndReleasesAdmission(bool history, bool clientAbort)
+    public async Task DownloadClientAbortOrWriteFailureReleasesAdmissionWithoutScratch(bool history, bool clientAbort)
     {
         await using var fixture = await Fixture.Start(options => { options.MaxConcurrentRequests = 1; options.MaxConcurrentRequestsPerSubject = 1; });
         var state = await DownloadDocument(fixture);
@@ -404,12 +410,12 @@ public sealed partial class SecurityEndpointTests
         using var cancellation = new CancellationTokenSource();
         var pending = writer.SendAsync(request, cancellation.Token);
         await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var scratch = Assert.Single(PackageFiles().Except(before));
+        Assert.Empty(PackageFiles().Except(before));
         if (clientAbort) cancellation.Cancel(); else gate.Release();
         var failure = await Record.ExceptionAsync(async () => { using var response = await pending.WaitAsync(TimeSpan.FromSeconds(5)); });
         Assert.True(failure is IOException or HttpRequestException or OperationCanceledException, failure?.ToString());
         Assert.True(await restored.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.False(File.Exists(scratch)); Assert.Equal(0, fixture.Content.Active);
+        Assert.Empty(PackageFiles().Except(before)); Assert.Equal(0, fixture.Content.Active);
         using var next = await Post(writer); Assert.Equal(HttpStatusCode.BadRequest, next.StatusCode);
     }
 
@@ -417,7 +423,7 @@ public sealed partial class SecurityEndpointTests
     { options.MaxConcurrentRequests = 1; options.MaxConcurrentRequestsPerSubject = 1; options.RequestTimeout = TimeSpan.FromMilliseconds(500); }
     // Other test assemblies reconstruct packages concurrently in the same temp directory.
     private static string[] PackageFiles() =>
-        Directory.GetFiles(Path.GetTempPath(), GraphDocumentPackageReader.ScratchFilePrefix + "*");
+        Directory.GetFiles(Path.GetTempPath(), $"cellbridge-package-{Environment.ProcessId}-*");
     private static async Task<DocumentHead> DownloadDocument(Fixture fixture)
     {
         var head = (await fixture.Service.CreateAsync("/shared/admitted.docx", fixture.DownloadBytes, TestActor.Value))!;
@@ -627,6 +633,7 @@ public sealed partial class SecurityEndpointTests
     {
         private ResponseGate? gate;
         private int reads, active;
+        public ConcurrentQueue<ContentHandle> Opened { get; } = new();
         public int Reads => Volatile.Read(ref reads);
         public int Active => Volatile.Read(ref active);
         public bool Durable => inner.Durable;
@@ -636,6 +643,7 @@ public sealed partial class SecurityEndpointTests
         public async ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken ct = default)
         {
             Interlocked.Increment(ref reads);
+            Opened.Enqueue(handle);
             if (Interlocked.Exchange(ref gate, null) is { } blocked) await blocked.WaitAsync(ct);
             var stream = await inner.OpenReadAsync(handle, ct);
             Interlocked.Increment(ref active);

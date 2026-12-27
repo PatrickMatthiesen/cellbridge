@@ -6,20 +6,17 @@ using System.Xml.Linq;
 using CellBridge.Storage.Abstractions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
-using Microsoft.EntityFrameworkCore.Infrastructure;
-using Microsoft.EntityFrameworkCore.Migrations;
 
 namespace CellBridge.Tests;
 
 internal static class CatalogIndexScenario
 {
-    internal static async Task UpgradeAsync(DbContext db, bool sqlServer, Func<Task> migrate, IDocumentRepository repository)
+    internal static async Task ReinitializeAsync(DbContext db, bool sqlServer, Func<Task> initialize, IDocumentRepository repository)
     {
-        await db.GetService<IMigrator>().MigrateAsync(sqlServer
-            ? "20261029120000_DocumentContentStaging" : "20261029000100_DocumentContentStaging");
         await Assert.ThrowsAsync<StorageUnavailableException>(() => repository.CheckHealthAsync().AsTask());
 
-        // Insert directly into the previous schema. Include paths beyond the index key limit
+        await initialize();
+        // Include paths beyond the index key limit
         // and a surrogate pair straddling the SQL Server prefix boundary.
         var prefix = "/" + new string('a', 382);
         var longPath = prefix + "😀" + new string('東', 4200);
@@ -31,7 +28,7 @@ internal static class CatalogIndexScenario
             var id = Guid.Parse($"{i:x8}-0000-0000-0000-{paths.Length - i:x12}");
             var element = new ExtendedId(1, id);
             var head = new DocumentHead(id, paths[i], paths[i], DateTime.UnixEpoch, DateTime.UnixEpoch, 1, 1, 1, paths[i] == "/hidden",
-                new(id, 1, 1, 1, new(new(id, 1, 0), element, new(element, element), element, element), 0, new string('0', 64)),
+                new(id, 1, 1, DocumentPackage.CurrentReconstructionVersion, new(new(id, 1, 0), element, new(element, element), element, element), 0, new string('0', 64)),
                 DocumentSecurity.Empty, 1, new());
             var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(head.PathKey)));
             var json = JsonSerializer.Serialize(head);
@@ -47,10 +44,10 @@ internal static class CatalogIndexScenario
                     """);
         }
 
-        await migrate();
-        await migrate();
+        await initialize();
+        await initialize();
         await repository.CheckHealthAsync();
-        Assert.Equal(6, (await db.Database.GetAppliedMigrationsAsync()).Count());
+        Assert.Single(await db.Database.GetAppliedMigrationsAsync());
         var expected = await db.Database.SqlQueryRaw<Guid>(sqlServer
             ? "SELECT ResourceId FROM cellbridge_documents.repository_heads WHERE IsDeleted=0 ORDER BY PathKey, ResourceId"
             : """SELECT "ResourceId" FROM cellbridge_repository_heads WHERE NOT "IsDeleted" ORDER BY "PathKey", "ResourceId" """)
@@ -70,9 +67,9 @@ internal static class CatalogIndexScenario
             repository.ListAfterAsync(cursor, 1, new CancellationToken(true)).AsTask());
 
         await db.Database.ExecuteSqlRawAsync(sqlServer
-            ? "DELETE FROM cellbridge_documents.__CellBridgeDocumentMigrationsHistory WHERE MigrationId='20261227000200_DocumentCatalogIndex'"
-            : """DELETE FROM "__CellBridgeDocumentMigrationsHistory" WHERE "MigrationId"='20261227000100_DocumentCatalogIndex'""");
-        await Assert.ThrowsAsync<StorageUnavailableException>(migrate);
+            ? "DELETE FROM cellbridge_documents.__CellBridgeDocumentMigrationsHistory WHERE MigrationId='20261227120000_InitialNormalizedDocumentStorage'"
+            : """DELETE FROM "__CellBridgeDocumentMigrationsHistory" WHERE "MigrationId"='20261227120000_InitialNormalizedDocumentStorage'""");
+        await Assert.ThrowsAsync<StorageUnavailableException>(initialize);
     }
 
     // Replay the actual parameterized command under the engine's plan instrumentation.

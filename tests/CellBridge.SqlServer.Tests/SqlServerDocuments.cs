@@ -40,7 +40,7 @@ internal sealed record SqlServerDocuments(string Admin, string Runtime, StorageL
         await connection.OpenAsync();
         await using (var command = new SqlCommand($"CREATE LOGIN [{name}] WITH PASSWORD='{password}'; CREATE USER [{name}] FOR LOGIN [{name}];", connection))
             await command.ExecuteNonQueryAsync();
-        foreach (var table in new[] { "documents", "snapshots", "metadata", "revisions", "reservations", "recovery_receipts",
+        foreach (var table in new[] { "recovery_receipts", "repository_package_indexes",
             "repository_heads", "repository_coordination", "repository_editors", "repository_partitions",
             "repository_elements", "repository_visibility", "repository_graph", "repository_bindings",
             "repository_binding_changes", "repository_checkpoints", "repository_revisions", "repository_receipts",

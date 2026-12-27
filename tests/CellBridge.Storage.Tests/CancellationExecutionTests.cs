@@ -177,7 +177,7 @@ public sealed class CancellationExecutionTests
 
         Cancelled(result);
         Assert.Empty(result.AcceptedSaves);
-        Assert.Equal(before.Package.Sha256, result.State.Package.Sha256);
+        Assert.Equal(before.Package.PackageDigest, result.State.Package.PackageDigest);
         Assert.Equal(before.ContentVersion, result.State.ContentVersion);
         Assert.NotNull((await test.Provider.Documents.ReadPartitionAsync(before.ResourceId, new(1)))!.Partition.StorageIndex);
         Assert.Equal(1, (await ReceiptAsync(test.Provider, before.ResourceId)).Operation.PartitionKind);
@@ -287,7 +287,7 @@ public sealed class CancellationExecutionTests
         Assert.Equal(1, currentState.Counters.SaveReceipts);
         if (metadata)
         {
-            Assert.Equal(current.Package.Sha256, currentState.Package.Sha256);
+            Assert.Equal(current.Package.PackageDigest, currentState.Package.PackageDigest);
             Assert.Equal(current.ContentVersion, currentState.ContentVersion);
         }
         var writes = content.Writes;
@@ -356,7 +356,7 @@ public sealed class CancellationExecutionTests
         var current = (await test.Provider.Documents.FindAsync(new DocumentIdentity.Resource(before.ResourceId)))!;
         if (metadata)
         {
-            Assert.Equal(before.Package.Sha256, current.Package.Sha256);
+            Assert.Equal(before.Package.PackageDigest, current.Package.PackageDigest);
             Assert.Equal(before.ContentVersion, current.ContentVersion);
             Assert.Equal(1, (await ReceiptAsync(test.Provider, before.ResourceId)).Operation.PartitionKind);
         }
@@ -407,7 +407,7 @@ public sealed class CancellationExecutionTests
         Assert.True(state.UncancelledReadsAfterCancellation > 0);
         Assert.Equal(0, state.Mutations);
         Assert.Equal(0, content.Writes);
-        Assert.Equal(saved.State.Package.Sha256, changed.Package.Sha256);
+        Assert.Equal(saved.State.Package.PackageDigest, changed.Package.PackageDigest);
         await Unchanged(test.Provider, changed);
     }
 

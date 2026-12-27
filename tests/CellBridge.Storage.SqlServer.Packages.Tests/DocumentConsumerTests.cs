@@ -57,7 +57,7 @@ public sealed class DocumentConsumerTests(ITestOutputHelper output)
         var normalizedGrants = string.Join('\n',
             new[] { "heads", "coordination", "editors", "partitions", "bindings", "paths", "deliveries", "references", "mappings" }
                 .Select(table => $"GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.[repository_{table}] TO [runtime];")
-                .Concat(new[] { "elements", "graph", "binding_changes", "checkpoints", "revisions", "receipts", "deltas", "mapping_roots", "mapping_claims" }
+                .Concat(new[] { "elements", "graph", "binding_changes", "checkpoints", "revisions", "receipts", "deltas", "mapping_roots", "mapping_claims", "package_indexes" }
                     .Select(table => $"GRANT SELECT,INSERT ON cellbridge_documents.[repository_{table}] TO [runtime];"))) + """
 
             GRANT SELECT,INSERT ON cellbridge_documents.repository_visibility TO [runtime];
@@ -66,11 +66,6 @@ public sealed class DocumentConsumerTests(ITestOutputHelper output)
             GRANT UPDATE (EndSequence) ON cellbridge_documents.repository_mapping_intervals TO [runtime];
             """;
         var grants = """
-            GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.documents TO [runtime];
-            GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.snapshots TO [runtime];
-            GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.metadata TO [runtime];
-            GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.revisions TO [runtime];
-            GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.reservations TO [runtime];
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.recovery_receipts TO [runtime];
             GRANT SELECT,INSERT ON cellbridge_documents.objects TO [runtime];
             GRANT SELECT,INSERT ON cellbridge_documents.chunks TO [runtime];

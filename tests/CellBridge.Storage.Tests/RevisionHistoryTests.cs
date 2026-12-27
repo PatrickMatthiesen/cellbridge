@@ -1,5 +1,7 @@
+using System.IO.Compression;
 using System.Text.Json;
 using CellBridge.AspNetCore;
+using CellBridge.Client;
 using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage;
@@ -78,7 +80,7 @@ public sealed class RevisionHistoryTests
             var reopenedGraph = GenericPartitionGraphSnapshot.Create(reopened.Response.DataElementPackage!.DataElements,
                 Assert.IsType<QueryChangesSubResponseData>(reopened.Response.SubResponses[0].Data).StorageIndexExtendedGuid);
             Assert.Equal(fixture.Bytes,Assert.Single(reopenedGraph.GetObjectPartitions(fixture.Cell,fixture.Child)).Content);
-            Assert.Equal(restored.Revision.Package.Sha256,(await destination.Documents.FindAsync(new DocumentIdentity.Resource(initial.ResourceId)))!.Package.Sha256);
+            Assert.Equal(restored.Revision.Package.PackageDigest,(await destination.Documents.FindAsync(new DocumentIdentity.Resource(initial.ResourceId)))!.Package.PackageDigest);
         }
         finally { File.Delete(archivePath); }
     }
@@ -112,7 +114,7 @@ public sealed class RevisionHistoryTests
         Assert.NotEqual(before.Partition.StorageIndex, after.Partition.StorageIndex);
         var historical = (await provider.Documents.ExportDocumentAsync(initial.ResourceId))!;
         Assert.All(before.Elements, element => Assert.Contains(historical.Elements, value => value.Scope.TargetPartition == 1 && value.Element == element));
-        Assert.Equal(withEmpty.State.Package.Sha256, after.Current.Package.Sha256);
+        Assert.Equal(withEmpty.State.Package.PackageDigest, after.Current.Package.PackageDigest);
         var archivePath = Path.Combine(Path.GetTempPath(),"cellbridge-empty-metadata-" + Guid.NewGuid().ToString("N") + ".zip");
         try
         {
@@ -154,7 +156,7 @@ public sealed class RevisionHistoryTests
             saved.LatestRevisionNumber, "restore-first", TestActor.Value);
         Assert.False(restored.IsReplay);
         Assert.Equal(saved.ContentVersion + 1, restored.Revision.ContentVersion);
-        Assert.Equal(first.Package.Sha256, restored.Revision.Package.Sha256);
+        Assert.Equal(first.Package.PackageDigest, restored.Revision.Package.PackageDigest);
         var after = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(original.ResourceId)))!;
         Assert.Equal(3, after.Counters.Revisions);
         Assert.Equal(await StorageTestDocuments.PackageAsync(provider, first.Package), (await StorageTestDocuments.GraphAsync(service, after)).Materialize());
@@ -173,6 +175,73 @@ public sealed class RevisionHistoryTests
         var metadata = await Metadata(service, original.ResourceId, InitialMetadata(new GraphFixture([1, 2, 3])));
         Assert.Equal(later.ContentVersion, metadata.State.ContentVersion);
         Assert.Equal(later.LatestRevisionNumber + 1, metadata.State.LatestRevisionNumber);
+    }
+
+    [Fact]
+    public async Task RestoreRequiresAvailableMediaSharedWithCurrentRevision()
+    {
+        const string mediaName = "word/media/picture.bin";
+        var media = new byte[2 * 1024 * 1024];
+        new Random(281).NextBytes(media);
+        var original = MakeDocx("Before");
+        var edited = MakeDocx(new string(new Random(25).GetItems("abcde0123456789".ToCharArray(), 10240)));
+        var provider = StorageTestDocuments.Memory();
+        var service = new CellBridgeDocumentService(provider);
+        var created = (await service.CreateAsync("/shared-media.docx", original, TestActor.Value))!;
+        var transport = new InProcessCellBridgeTransport(new CellBridgeRequestProcessor(service), "https://host.test", TestActor.Value);
+        await using (var session = await CellBridgeDocumentSession.OpenAsync(transport, new Uri("https://host.test/shared-media.docx"),
+            new() { Mode = CellBridgeDocumentSessionMode.EagerWriter, EnableRealTime = false }))
+        {
+            var result = await session.TryCommitAsync(session.Revision, edited);
+            Assert.True(result.Succeeded, result.Status.ToString());
+        }
+
+        var current = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(created.ResourceId)))!;
+        Assert.Equal(2UL, current.LatestRevisionNumber);
+        await using var oldPackage = Assert.IsType<ChunkMapStream>(await provider.Packages.OpenReadAsync(created.Package));
+        await using var currentPackage = Assert.IsType<ChunkMapStream>(await provider.Packages.OpenReadAsync(current.Package));
+        var oldMedia = Assert.Single(oldPackage.ZipIndex!.Entries, entry => entry.FullName == mediaName);
+        var currentMedia = Assert.Single(currentPackage.ZipIndex!.Entries, entry => entry.FullName == mediaName);
+        Assert.Equal(oldMedia.LocalRecordSlices.AsEnumerable(), currentMedia.LocalRecordSlices);
+        var missing = oldPackage.ChunkMap.Slices.First(slice => slice.StartOffset > oldMedia.LocalHeaderOffset &&
+            slice.StartOffset + slice.Length < oldMedia.LocalHeaderOffset + oldMedia.LocalRecordLength).ElementHandle;
+        Assert.Contains(currentPackage.ChunkMap.Slices, slice => slice.ElementHandle == missing);
+
+        var broken = new CellBridgeDocumentService(new(provider.Documents, new MissingChunkContent(provider.Content, missing)));
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => broken.RestoreRevisionAsync(created.ResourceId,
+            created.LatestRevisionNumber, current.LatestRevisionNumber, "restore-media", TestActor.Value).AsTask());
+        Assert.Equal(current, await provider.Documents.FindAsync(new DocumentIdentity.Resource(created.ResourceId)));
+
+        var restored = await service.RestoreRevisionAsync(created.ResourceId, created.LatestRevisionNumber,
+            current.LatestRevisionNumber, "restore-media", TestActor.Value);
+        Assert.False(restored.IsReplay);
+        Assert.Equal(3UL, restored.Revision.RevisionNumber);
+        Assert.Equal(original, await StorageTestDocuments.PackageAsync(provider, restored.Revision.Package));
+
+        byte[] MakeDocx(string content)
+        {
+            using var buffer = new MemoryStream();
+            buffer.Write(MinimalDocx.Create(content));
+            using (var archive = new ZipArchive(buffer, ZipArchiveMode.Update, leaveOpen: true))
+            {
+                var part = archive.CreateEntry(mediaName, CompressionLevel.NoCompression);
+                part.LastWriteTime = new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero);
+                using var output = part.Open();
+                output.Write(media);
+            }
+            return buffer.ToArray();
+        }
+    }
+
+    private sealed class MissingChunkContent(IContentStore inner, ContentHandle unavailable) : IContentStore
+    {
+        public bool Durable => inner.Durable;
+        public bool Shared => inner.Shared;
+        public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default) =>
+            inner.WriteAsync(source, cancellationToken);
+        public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default) =>
+            handle == unavailable ? throw new StorageCorruptionException("Missing shared media chunk.")
+                : inner.OpenReadAsync(handle, cancellationToken);
     }
 
     [Fact]

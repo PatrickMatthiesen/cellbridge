@@ -24,6 +24,7 @@ public sealed class BinaryWriterEx
     public int Length => _buffer.WrittenCount;
     internal int Capacity => _buffer.Capacity;
 
+    internal ReadOnlyMemory<byte> WrittenMemory => _buffer.WrittenMemory;
     internal ReadOnlySpan<byte> WrittenSpan => _buffer.WrittenSpan;
 
     public void WriteByte(byte value)

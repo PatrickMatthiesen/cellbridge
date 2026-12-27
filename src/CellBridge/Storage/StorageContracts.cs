@@ -119,11 +119,12 @@ public sealed class StorageProvider(IDocumentRepository documents, IContentStore
         documents.Shared, content.Shared);
 
     // The caller already selected this exact descriptor from a head, revision or delivery record.
-    internal ValueTask<Stream> OpenSelectedPackageAsync(DocumentHead owner, DocumentPackage package, CancellationToken ct)
+    internal ValueTask<Stream> OpenSelectedPackageAsync(DocumentHead owner, DocumentPackage package, CancellationToken ct,
+        bool includeZipIndex = true)
     {
         if (package.ResourceId != owner.ResourceId || package.LifecycleGeneration != owner.LifecycleGeneration)
             throw new StorageCorruptionException("The selected package belongs to another document incarnation.");
-        return PackageReader(ReadSelectedPackageBindingsAsync).OpenReadAsync(package, ct);
+        return PackageReader(ReadSelectedPackageBindingsAsync, includeZipIndex).OpenReadAsync(package, ct);
     }
 
     private static bool IsPrunedRevision(DocumentRevisionSelection selected, DocumentPackage package) =>
@@ -153,12 +154,16 @@ public sealed class StorageProvider(IDocumentRepository documents, IContentStore
         return partition.Bindings;
     }
 
-    private IDocumentPackageReader PackageReader(Func<DocumentPackage, CancellationToken, ValueTask<IReadOnlyList<IndexedObjectBinding>>> readBindings) =>
+    private IDocumentPackageReader PackageReader(
+        Func<DocumentPackage, CancellationToken, ValueTask<IReadOnlyList<IndexedObjectBinding>>> readBindings,
+        bool includeZipIndex = true) =>
         new GraphDocumentPackageReader(async (package, ct) =>
         {
             var bindings = await readBindings(package, ct);
-            return await IndexedDocumentGraph.LoadPackageFileAsync(package.Root, bindings, Documents, Content, Limits, ct);
-        }, Limits.MaxDocumentBytes);
+            return await IndexedDocumentGraph.LoadPackageChunkMapAsync(package.Root, bindings, Documents, Limits, ct);
+        }, Content, Limits.MaxDocumentBytes, Limits.MaxObjectBytes,
+        includeZipIndex ? (package, ct) => Documents.ReadPackageIndexAsync(
+            package.ResourceId, package.LifecycleGeneration, package.PackageDigest, ct) : null);
 
     public void Require(bool durable, bool multipleInstances)
     {

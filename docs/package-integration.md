@@ -19,10 +19,10 @@ waiting for one subject and 128 waiting for global capacity. A subject wait does
 not reserve global capacity. Set either queue limit to zero for fail-fast
 admission at that boundary. A full subject queue returns 429; a full global queue
 returns 503. Both responses include `Retry-After: 1`.
-A download holds its permit through package reconstruction and response delivery.
+A download holds its permit through chunk reads and response delivery.
 The absolute deadline defaults to two minutes and covers queuing and execution.
-Metadata-only HEAD
-requests and OPTIONS discovery do not reconstruct packages.
+HEAD and OPTIONS discovery skip file payloads. A single HTTP 206 range
+reads only the chunks covering that range.
 Large request bodies spool to private temporary files before parsing. SOAP XML
 is limited to 16 Mi characters, so use MTOM attachments for large binary payloads.
 Binary PutChanges accepts at most 1,024 author logins with 65,536 cumulative

@@ -1,4 +1,3 @@
-using System.Text.Json;
 using CellBridge.Storage.Abstractions;
 using Microsoft.EntityFrameworkCore;
 
@@ -23,38 +22,9 @@ internal sealed class DocumentMaintenance<TContext>(IDocumentDatabase<TContext> 
             await database.ConfigureAsync(db, cancellationToken);
             await database.CheckConfigurationAsync(db, cancellationToken);
             var normalizedIds = await repository.ValidateOfflineInventoryAsync(db, cancellationToken);
-            var pointers = await db.Set<DocumentRow>().AsNoTracking().ToDictionaryAsync(row => row.ResourceId, cancellationToken);
-            var current = new HashSet<Guid>();
-            var references = new Dictionary<string, ContentHandle>(StringComparer.Ordinal);
-            long snapshots = 0, snapshotBytes = 0;
-            await foreach (var row in db.Set<StateRow>().AsNoTracking().AsAsyncEnumerable().WithCancellation(cancellationToken))
-            {
-                var state = ReadLegacySnapshot(row.StateJson);
-                if (state.ResourceId != row.ResourceId || state.StateVersion != row.StateVersion ||
-                    !pointers.TryGetValue(row.ResourceId, out var pointer) || row.StateVersion > pointer.StateVersion)
-                    throw new StorageCorruptionException("Maintenance snapshot identity disagrees with its pointer.");
-                if (row.StateVersion == pointer.StateVersion)
-                {
-                    if (state.ResourceId != pointer.ResourceId || state.StateVersion != pointer.StateVersion || state.PathKey != pointer.PathKey || state.IsDeleted != pointer.IsDeleted)
-                        throw new StorageCorruptionException("Snapshot identity disagrees with its current pointer.");
-                    database.ValidateNamespaceFields(pointer, DocumentNamespaceState.From(state));
-                    current.Add(row.ResourceId);
-                }
-                snapshots = checked(snapshots + 1);
-                snapshotBytes = checked(snapshotBytes + System.Text.Encoding.UTF8.GetByteCount(row.StateJson));
-                foreach (var handle in StorageReferences.Handles(state))
-                {
-                    if (references.TryGetValue(handle.Key, out var other) && handle != other)
-                        throw new StorageCorruptionException("Conflicting metadata for a referenced content key.");
-                    references[handle.Key] = handle;
-                }
-            }
-            if (current.Count != pointers.Count)
-                throw new StorageCorruptionException("A current snapshot is missing from the maintenance inventory.");
-            // Normalized documents own canonical graph references independently
-            // of the retained legacy recovery snapshots.
             var normalizedOwners = normalizedIds.ToHashSet();
-            var descriptors = new Dictionary<string, ContentHandle>(references, StringComparer.Ordinal);
+            var references = new Dictionary<string, ContentHandle>(StringComparer.Ordinal);
+            var descriptors = new Dictionary<string, ContentHandle>(StringComparer.Ordinal);
             await foreach (var row in db.Set<RepositoryReferenceRow>().AsNoTracking().AsAsyncEnumerable().WithCancellation(cancellationToken))
             {
                 if (!normalizedOwners.Contains(row.ResourceId)) throw new StorageCorruptionException("A normalized content reference has no document owner.");
@@ -79,8 +49,6 @@ internal sealed class DocumentMaintenance<TContext>(IDocumentDatabase<TContext> 
             }
             if (references.Count != 0)
                 throw new StorageCorruptionException("Referenced objects are absent from the object inventory.");
-            // Recovery receipts have no content handles. Preserve their rows and
-            // include their bytes together with every retained snapshot and object.
             var receiptBytes = await db.Set<RecoveryReceiptRow>().SumAsync(row => (long?)DocumentSql.ByteLength(row.ReceiptJson), cancellationToken) ?? 0;
             var orphanBytes = orphans.Sum(handle => handle.Length);
             if (apply)
@@ -101,32 +69,11 @@ internal sealed class DocumentMaintenance<TContext>(IDocumentDatabase<TContext> 
             }
             var normalizedBytes = await RepositoryInventory.JsonBytesAsync(db, cancellationToken);
             await transaction.CommitAsync(CancellationToken.None);
-            return new(checked(objectBytes + snapshotBytes + receiptBytes + normalizedBytes - (apply ? orphanBytes : 0)), pointers.Keys.Union(normalizedIds).LongCount(), snapshots, objectCount - orphans.Count,
-                orphans.Count, orphanBytes, apply);
+            return new(checked(objectBytes + receiptBytes + normalizedBytes - (apply ? orphanBytes : 0)),
+                normalizedIds.LongLength, 0, objectCount - orphans.Count, orphans.Count, orphanBytes, apply);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex) when (database.IsDatabaseException(ex))
         { throw new StorageUnavailableException("Maintenance failed or its commit outcome is unknown. Inspect the store before retrying.", ex); }
-    }
-
-    private DocumentState ReadLegacySnapshot(string json)
-    {
-        if (limits?.RetainLatestRevisions is null)
-            return DocumentStateJson.Deserialize(json, strict: true, limits);
-
-        // Legacy snapshots retain their roots even after normalized history is pruned.
-        // Use the stored array length for the history budget, then validate the entire snapshot.
-        var snapshotLimits = limits;
-        try
-        {
-            using var document = JsonDocument.Parse(json);
-            var root = document.RootElement;
-            if (root.ValueKind == JsonValueKind.Object &&
-                root.TryGetProperty(nameof(DocumentState.Revisions), out var revisions) &&
-                revisions.ValueKind == JsonValueKind.Array)
-                snapshotLimits = limits.AllowExistingHistory(revisions.GetArrayLength());
-        }
-        catch (JsonException ex) { throw new StorageCorruptionException("Invalid persisted document state.", ex); }
-        return DocumentStateJson.Deserialize(json, strict: true, snapshotLimits);
     }
 }

@@ -10,12 +10,12 @@ namespace CellBridge.Storage.Tests;
 public sealed class PackageBatchReadTests
 {
     [Fact]
-    public async Task DownloadsSelectedGroupsThenOnlyBoundBlobsInBatches()
+    public async Task OpensMetadataThenDownloadsOnlySelectedLeafPayloads()
     {
         var store = new PackageStore();
         await store.CheckDownloadAsync();
         Assert.Equal([[6u, 7, 100, 101, 102, 103], [500u, 501]], store.Descriptors);
-        Assert.Equal([[6u, 7, 100, 101, 102, 103], [500u, 501]], store.Payloads);
+        Assert.Equal([[100u, 500, 501]], store.Payloads);
     }
 
     [Fact]
@@ -23,8 +23,8 @@ public sealed class PackageBatchReadTests
     {
         var store = new PackageStore(130);
         await store.CheckDownloadAsync();
-        Assert.Equal([64, 64, 4, 64, 64], store.Descriptors.Select(batch => batch.Length));
-        Assert.Equal([64, 64, 4, 64, 64], store.Payloads.Select(batch => batch.Length));
+        Assert.Equal([132, 128], store.Descriptors.Select(batch => batch.Length));
+        Assert.Equal([64, 64, 1], store.Payloads.Select(batch => batch.Length));
     }
 
     [Fact]
@@ -33,7 +33,7 @@ public sealed class PackageBatchReadTests
         var store = new PackageStore(leafSize: 600 * 1024);
         await store.CheckDownloadAsync();
         Assert.Equal([6, 2], store.Descriptors.Select(batch => batch.Length));
-        Assert.Equal([6, 1, 1], store.Payloads.Select(batch => batch.Length));
+        Assert.Equal([1, 1, 1], store.Payloads.Select(batch => batch.Length));
     }
 
     [Theory]
@@ -54,7 +54,7 @@ public sealed class PackageBatchReadTests
     [InlineData(2)]
     public async Task FailedVerificationDoesNotCachePartialResults(int batch)
     {
-        var store = new PackageStore { CorruptBatch = batch };
+        var store = new PackageStore(66) { CorruptBatch = batch };
         await Assert.ThrowsAsync<StorageCorruptionException>(store.CheckDownloadAsync);
         Assert.Equal(batch, store.Payloads.Count);
         await store.CheckDownloadAsync();
@@ -71,8 +71,11 @@ public sealed class PackageBatchReadTests
         if (duringDescriptors) store.OnDescriptors = cts.Cancel;
         else store.OnPayloads = cts.Cancel;
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
-            await store.Reader.OpenReadAsync(store.Package, cts.Token));
-        Assert.Single(store.Descriptors);
+        {
+            await using var stream = await store.Reader.OpenReadAsync(store.Package, cts.Token);
+            await stream.ReadExactlyAsync(new byte[store.Expected.Length], cts.Token);
+        });
+        Assert.Equal(duringDescriptors ? 1 : 2, store.Descriptors.Count);
         Assert.Equal(duringDescriptors ? 0 : 1, store.Payloads.Count);
     }
 
@@ -138,8 +141,8 @@ public sealed class PackageBatchReadTests
             Elements.Add(Id(6), fixture.Elements.Single(e => e.DataElementExtendedGuid.Equals(fixture.CurrentGroup)));
             Bindings = bindings.ToImmutable();
             Expected = expected.ToArray();
-            Package = new(Scope.ResourceId, 1, 1, 1, new(Scope, Id(1), cell, Id(20), Id(30)),
-                Expected.Length, Digest(Expected));
+            Package = new(Scope.ResourceId, 1, 1, DocumentPackage.CurrentReconstructionVersion, new(Scope, Id(1), cell, Id(20), Id(30)),
+                Expected.Length, ChunkTreeDigest.Compute(Expected.Chunk(leafSize).Select(bytes => (bytes.Length, Digest(bytes)))));
             head = new(Scope.ResourceId, "/a", "/A", default, default, 1, 1, 1, false, Package, DocumentSecurity.Empty, 1, new());
             partition = new(0, new(Id(2), Id(3), Id(4), Id(6), Id(8), Id(30), Id(20), Id(40), Id(41), Guid.NewGuid()),
                 1, Id(1), 1, []);
@@ -161,6 +164,17 @@ public sealed class PackageBatchReadTests
 
         public override ValueTask<PartitionRead?> ReadPartitionAsync(Guid id, PartitionReadRequest request, CancellationToken ct = default) =>
             ValueTask.FromResult<PartitionRead?>(new(head, partition, [], Bindings));
+
+        public override ValueTask<ImmutableArray<IndexedObjectDefinition>> ReadGroupAsync(IndexedGraphScope scope,
+            ExtendedId group, CancellationToken ct = default) =>
+            ValueTask.FromResult(IndexedDocumentGraph.ReadMetadata(scope, Elements[group]).Objects);
+
+        public override ValueTask<ImmutableArray<IndexedBlobMetadata>> ReadBlobMetadataAsync(IndexedGraphScope scope,
+            IReadOnlyCollection<ExtendedId> ids, CancellationToken ct = default) =>
+            ValueTask.FromResult(ids.Select(id => IndexedDocumentGraph.ReadMetadata(scope, Elements[id]).BlobMetadata!).ToImmutableArray());
+
+        public override ValueTask<ValidatedZipIndex?> ReadPackageIndexAsync(Guid id, long lifecycleGeneration,
+            string packageDigest, CancellationToken ct = default) => ValueTask.FromResult<ValidatedZipIndex?>(null);
 
         public override ValueTask<ImmutableArray<GraphElementState>> ReadElementsAsync(IndexedGraphScope scope,
             IReadOnlyCollection<ExtendedId> ids, CancellationToken ct = default)

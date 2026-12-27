@@ -1,6 +1,9 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Xml.Linq;
+using CellBridge.Storage.Abstractions;
+using DocumentFormat.OpenXml;
+using DocumentFormat.OpenXml.Packaging;
 
 namespace CellBridge.Client.PowerPoint;
 
@@ -22,6 +25,7 @@ internal sealed partial class PowerPointPackage : IDisposable
     private readonly RawOfficeZip _zip;
     private readonly int _maxXmlDepth;
     private readonly bool _ownsZip;
+    private readonly bool _usePackageView;
     private readonly Dictionary<string, XDocument> _loaded = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, XDocument> _changed = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _removed = new(StringComparer.OrdinalIgnoreCase);
@@ -40,6 +44,12 @@ internal sealed partial class PowerPointPackage : IDisposable
     private PowerPointPackage(RawOfficeZip.Snapshot snapshot, PackageMemoryBudget budget)
         : this(OpenZip(snapshot, budget), budget, Limits.MaxXmlDepth, ownsZip: true)
     {
+    }
+
+    private PowerPointPackage(RawOfficeZip.EditorInput input, PackageMemoryBudget budget)
+        : this(new RawOfficeZip(input, Limits, budget), budget, Limits.MaxXmlDepth, ownsZip: true)
+    {
+        _usePackageView = true;
     }
 
     internal PowerPointPackage(RawOfficeZip zip, PackageMemoryBudget budget, int maxXmlDepth, bool ownsZip = false)
@@ -82,6 +92,14 @@ internal sealed partial class PowerPointPackage : IDisposable
 
     private const string SizeError = "The presentation exceeds the package size limit.";
 
+    internal static PowerPointPackage OpenForEditor(ChunkMapStream input)
+    {
+        var editorInput = RawOfficeZip.EditorInput.Read(input, Limits.MaxPackageBytes, SizeError);
+        var budget = new PackageMemoryBudget(Limits.MaxSessionBytes);
+        budget.Charge(editorInput.AllocatedBytes + editorInput.BufferCapacity);
+        return new PowerPointPackage(editorInput, budget);
+    }
+
     internal static byte[] ReadBytes(Stream input, CancellationToken cancellationToken) =>
         BrowserPackageInput.Read(input, Limits.MaxPackageBytes, SizeError, cancellationToken).Bytes;
 
@@ -89,6 +107,34 @@ internal sealed partial class PowerPointPackage : IDisposable
     {
         if (bytes.LongLength > Limits.MaxPackageBytes)
             throw new InvalidDataException(SizeError);
+    }
+
+    internal void ValidatePresentation()
+    {
+        var settings = new OpenSettings
+        {
+            MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2007),
+        };
+        if (_usePackageView)
+        {
+            var manifest = OfficePackageView.ReadManifest(_zip, _budget, _maxXmlDepth);
+            using var view = OfficePackageView.Open(_zip, _budget, manifest);
+            using var document = PresentationDocument.Open(view, settings);
+            ValidatePresentationPart(document);
+            _loaded.Add(ContentTypes, manifest);
+            return;
+        }
+
+        using var stream = _zip.OpenPackageStream();
+        using var snapshot = PresentationDocument.Open(stream, false, settings);
+        ValidatePresentationPart(snapshot);
+    }
+
+    private void ValidatePresentationPart(PresentationDocument document)
+    {
+        if (document.DocumentType != PresentationDocumentType.Presentation ||
+            document.PresentationPart?.Uri.OriginalString != "/" + PresentationPart)
+            throw new InvalidDataException("The package must be a .pptx presentation.");
     }
 
     internal bool IsReadOnly()
@@ -287,6 +333,8 @@ internal sealed partial class PowerPointPackage : IDisposable
     }
 
     internal byte[] Save() => _zip.Rewrite(_changed, _removed, Limits, _budget);
+
+    internal MemoryStream SaveForEditor() => _zip.RewriteForEditor(_changed, _removed, Limits, _budget);
 
     private static string RelationshipsPath(string source)
     {

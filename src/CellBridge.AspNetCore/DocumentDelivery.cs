@@ -13,10 +13,12 @@ internal static class DocumentDelivery
     {
         context.Response.Headers.CacheControl = "private, no-store";
         Selection? selection = null;
+        byte[] prefix = [];
         DocumentDownload? download;
         try
         {
-            (download, _) = await service.OpenDocumentIfAsync(identity, revision, actor, ShouldOpen, context.RequestAborted);
+            (download, _) = await service.OpenDocumentIfAsync(identity, revision, actor, ShouldOpen, context.RequestAborted,
+                PrepareTransferAsync, includeZipIndex: false);
         }
         catch (UnauthorizedAccessException)
         {
@@ -31,14 +33,26 @@ internal static class DocumentDelivery
             context.RequestAborted.ThrowIfCancellationRequested();
             if (selection is null) return Results.NotFound();
             selection.Apply(context);
-            if (download is not null)
+            if (download is not null && prefix.Length != 0)
             {
-                if (selection.Range?.From is { } offset) download.Content.Position = offset;
-                await StreamCopyOperation.CopyToAsync(download.Content, context.Response.Body,
-                    context.Response.ContentLength, context.RequestAborted);
+                await context.Response.Body.WriteAsync(prefix, context.RequestAborted);
+                if (context.Response.ContentLength > prefix.Length)
+                    await StreamCopyOperation.CopyToAsync(download.Content, context.Response.Body,
+                        context.Response.ContentLength - prefix.Length, context.RequestAborted);
             }
         }
         return Results.Empty;
+
+        // The first physical read can block. Recheck access after it completes and
+        // before sending either the selected headers or any bytes to the client.
+        async ValueTask PrepareTransferAsync(Stream content, CancellationToken ct)
+        {
+            var start = selection!.Range?.From ?? 0;
+            var length = selection.Range?.To is { } end ? end - start + 1 : selection.Length;
+            content.Position = start;
+            prefix = GC.AllocateUninitializedArray<byte>((int)Math.Min(length, 64 * 1024));
+            await content.ReadExactlyAsync(prefix, ct);
+        }
 
         bool ShouldOpen(DocumentHead head, DocumentPackage package, DateTime modifiedUtc)
         {

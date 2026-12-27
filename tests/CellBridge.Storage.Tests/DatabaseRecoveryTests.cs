@@ -198,7 +198,7 @@ public sealed class DatabaseRecoveryTests
                 var restoredService = new CellBridgeDocumentService(restored);
                 var revision = await restoredService.RestoreRevisionAsync(original.ResourceId, 3,
                     original.LatestRevisionNumber, "after-logical-backup", TestActor.Value);
-                Assert.Equal(before.Snapshot.Snapshots.Single(document => document.Current.Head.ResourceId == original.ResourceId).ApplicationRevisions.Single(record => record.RevisionNumber == 3).Package.Sha256, revision.Revision.Package.Sha256);
+                Assert.Equal(before.Snapshot.Snapshots.Single(document => document.Current.Head.ResourceId == original.ResourceId).ApplicationRevisions.Single(record => record.RevisionNumber == 3).Package.PackageDigest, revision.Revision.Package.PackageDigest);
                 var published = await Capture(restored);
                 var retry = await restoredService.RestoreRevisionAsync(original.ResourceId, 3,
                     original.LatestRevisionNumber, "after-logical-backup", TestActor.Value);
@@ -316,7 +316,12 @@ public sealed class DatabaseRecoveryTests
     {
         var bytes = await StorageTestDocuments.PackageAsync(provider, package);
         Assert.Equal(package.Length, bytes.LongLength);
-        Assert.Equal(package.Sha256, Convert.ToHexStringLower(SHA256.HashData(bytes)));
+        if (package.ContentSha256 is { } flatDigest)
+            Assert.Equal(flatDigest, Convert.ToHexStringLower(SHA256.HashData(bytes)));
+        await using var stream = await provider.Packages.OpenReadAsync(package);
+        var map = Assert.IsType<ChunkMapStream>(stream).ChunkMap;
+        Assert.Equal(package.PackageDigest, ChunkTreeDigest.Compute(map.Slices.Select(slice =>
+            (slice.Length, Convert.ToHexStringLower(SHA256.HashData(bytes.AsSpan((int)slice.StartOffset, slice.Length)))))));
     }
 
     private static void VerifyIndependentReply(byte[] bytes)

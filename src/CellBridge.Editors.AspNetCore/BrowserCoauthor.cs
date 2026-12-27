@@ -22,7 +22,7 @@ internal static class BrowserCoauthor
     private static readonly ConditionalWeakTable<CellBridgeInProcessHost, HostParticipants> Participants = new();
 
     internal static async Task<DocumentPackage> CommitAsync(HttpContext context, CellBridgeActor actor,
-        DocumentPackage expected, ReadOnlyMemory<byte> updated, CancellationToken cancellationToken)
+        DocumentPackage expected, MemoryStream updated, CancellationToken cancellationToken)
     {
         var (subject, expiresAt) = GetRequestIdentity(context, actor);
         if (actor.AccessLimit is { } limit && (limit.ResourceId != expected.ResourceId ||
@@ -73,7 +73,11 @@ internal static class BrowserCoauthor
                 if (document.ResourceId != expected.ResourceId || document.LifecycleGeneration != expected.LifecycleGeneration)
                     throw Failure(HttpStatusCode.Conflict);
 
-                await using var session = await CellBridgeDocumentSession.OpenAsync(transport, new Uri(document.CanonicalUrl),
+                var delta = updated as CompositePackageStream;
+                if (delta is not null && delta.ParentPackage != expected)
+                    throw Failure(HttpStatusCode.Conflict);
+
+                await using var session = await CellBridgeDocumentSession.OpenCoreAsync(transport, new Uri(document.CanonicalUrl),
                     new()
                     {
                         Mode = CellBridgeDocumentSessionMode.EagerWriter,
@@ -82,25 +86,29 @@ internal static class BrowserCoauthor
                         MaxPackageBytes = MaxPackageBytes,
                         MaxGraphBytes = 128L * 1024 * 1024,
                         HostManagedCommit = (clientId, expected),
-                    }, deadline.Token);
+                    }, synchronize: delta is null, deadline.Token);
                 var storageIndex = expected.Root.StorageIndex;
                 var expectedRevision = new ExGuid(storageIndex.Value, storageIndex.Guid).ToString();
-                var digest = Hash(updated.Span);
                 CellBridgeCommitResult? result = null;
                 try
                 {
-                    result = await session.TryCommitAsync(expectedRevision, updated, deadline.Token);
+                    result = delta is null
+                        ? await session.TryCommitAsync(expectedRevision, BrowserPackageInput.GetCommitBytes(updated), deadline.Token)
+                        : await session.CommitHostDeltaAsync(delta, services.GetRequiredService<CellBridgeDocumentService>().Provider.Documents,
+                            deadline.Token);
                 }
                 catch (Exception error) when (transport.Accepted is not null && IsOperationalFailure(error))
                 {
                     // Cancellation or a failed response check can follow publication. Use the exact receipt below.
                 }
                 if (result?.Status == CellBridgeCommitStatus.Conflict) throw Failure(HttpStatusCode.Conflict);
+                var expectedDigest = session.LastSubmittedPackageDigest;
                 if (transport.Accepted is not { } accepted || accepted.ResourceId != expected.ResourceId ||
                     accepted.LifecycleGeneration != expected.LifecycleGeneration ||
                     accepted.Package.ResourceId != expected.ResourceId || accepted.Package.LifecycleGeneration != expected.LifecycleGeneration ||
                     accepted.Package.RevisionNumber != expected.RevisionNumber + 1 ||
-                    accepted.Package.Length != updated.Length || accepted.Package.Sha256 != digest)
+                    accepted.Package.Length != updated.Length ||
+                    expectedDigest is null || accepted.Package.PackageDigest != expectedDigest)
                     throw Failure(HttpStatusCode.ServiceUnavailable, outcomeUnknown: true);
                 if (!accepted.IsReplay)
                     await session.NotifySavedAsync(deadline.Token);
@@ -182,7 +190,6 @@ internal static class BrowserCoauthor
         }
     }
 
-    private static string Hash(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
     private static bool IsOperationalFailure(Exception error) => error is HttpRequestException or CellBridgeProtocolException or
         IOException or InvalidDataException or OperationCanceledException or TimeoutException or UnauthorizedAccessException or

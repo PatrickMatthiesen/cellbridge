@@ -164,11 +164,16 @@ public sealed class StreamedSaveTests
             new Dictionary<string,string>(),TestActor.Value)).State;
         var current = await StorageTestDocuments.GraphAsync(service,state);
         var request = corpus.CreateSave(current,2).Request;
-        var referenced = (await provider.Documents.ReadPartitionAsync(state.ResourceId,new(0) { IncludeBindings = true }))!.Bindings
-            .Select(b => b.GroupElement).Distinct().ToArray();
+        // A changed central CRC invalidates reuse of the first unchanged local
+        // record. The validator must read and verify its original chunk before staging.
+        var tail = request.DataElementPackage!.DataElements.Single(element =>
+            element.DataElementType == DataElementType.ObjectGroupDataElementData &&
+            element.Data.AsSpan().IndexOf("PK\u0001\u0002"u8) >= 0);
+        tail.Data![tail.Data.AsSpan().IndexOf("PK\u0001\u0002"u8) + 16] ^= 1;
+        await using var opened = await provider.Packages.OpenReadAsync(state.Package);
+        var map = Assert.IsType<ChunkMapStream>(opened).ChunkMap;
         tracking.Reset();
-        tracking.DamagedReadKey = (await provider.Documents.ReadPartitionAsync(state.ResourceId,new(0) { IncludeCatalog = true }))!.Elements
-            .First(element => element.Type == (uint)DataElementType.ObjectGroupDataElementData && referenced.Contains(element.Id)).Payload.Key;
+        tracking.DamagedReadKey = map.Slices[0].ElementHandle.Key;
         await Assert.ThrowsAsync<StorageCorruptionException>(() => service.ExecuteAsync(state.ResourceId,
             DocumentPartitionKind.FileContents,request,new Dictionary<string,string>(),TestActor.Value).AsTask());
         Assert.Equal(state, await provider.Documents.FindAsync(new DocumentIdentity.Resource(state.ResourceId)));

@@ -120,6 +120,9 @@ internal sealed class McpTestHost(WebApplication app, StorageProvider storage) :
         Assert.IsType<DocumentHead>(await app.Services.GetRequiredService<CellBridgeDocumentService>()
             .CreateAsync(path, package, Owner));
 
+    public ValueTask<DocumentHead> RenameAsync(Guid resourceId, string name) =>
+        app.Services.GetRequiredService<CellBridgeDocumentService>().RenameDocumentAsync(resourceId, name, Owner);
+
     public async Task<DocumentControlRead> ReadControlAsync(Guid resourceId) =>
         Assert.IsType<DocumentControlRead>(await storage.Documents.ReadControlAsync(resourceId));
 

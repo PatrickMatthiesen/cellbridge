@@ -17,10 +17,11 @@ public static class DocumentPublicationRules
         var cells = partition.Cells.ToLookup(c => c.ElementId);
         var storageManifests = partition.StorageManifests.ToLookup(s => s.ElementId);
         var objects = partition.Objects.ToLookup(o => o.GroupElement);
+        var blobs = (partition.Blobs.IsDefault ? ImmutableArray<IndexedBlobMetadata>.Empty : partition.Blobs).ToLookup(b => b.ElementId);
         var owners = partition.AddedElements.Select(e => e.Id).ToHashSet();
         if (revisions.Any(g => !owners.Contains(g.Key)) ||
             cells.Any(g => !owners.Contains(g.Key)) || storageManifests.Any(g => !owners.Contains(g.Key)) ||
-            objects.Any(g => !owners.Contains(g.Key)))
+            objects.Any(g => !owners.Contains(g.Key)) || blobs.Any(g => !owners.Contains(g.Key)))
             throw new InvalidDataException("Prepared indexes must describe admitted immutable elements.");
         // Check aliases and every per-object bound before issuing any content I/O.
         // Only the small handles/metadata span the publication; payload buffers do not.
@@ -49,6 +50,7 @@ public static class DocumentPublicationRules
                 Compare(metadata.CellManifest is { } cell ? [cell] : [], cells[element.Id], c => c.ElementId);
                 Compare(metadata.StorageManifest is { } storage ? [storage] : [], storageManifests[element.Id], s => s.ElementId);
                 Compare(metadata.Objects, objects[element.Id], o => o.Ordinal);
+                Compare(metadata.BlobMetadata is { } blob ? [blob] : [], blobs[element.Id], b => b.ElementId);
             }
             payloads = null!; // Do not retain the preceding batch across the next read.
         }
@@ -86,7 +88,18 @@ public static class DocumentPublicationRules
         }
     }
 
-    public static void ValidateShape(PreparedDocumentPublication value)
+    public static void ValidateInitialPackage(PreparedDocumentCreate create, long maxDocumentBytes)
+    {
+        var package = create.Head.Package;
+        var file = create.InitialRevision.Partitions.SingleOrDefault(p => p.Kind == 0)
+            ?? throw new InvalidDataException("Missing initial file partition.");
+        package.ValidateStoredDescriptor(maxDocumentBytes, file.PublicationSequence);
+        if (package.ZipIndexSha256 is not null && create.ZipIndex is null)
+            throw new InvalidDataException("Missing initial ZIP validation index.");
+        create.ZipIndex?.ValidateFor(package, maxDocumentBytes);
+    }
+
+    public static void ValidateShape(PreparedDocumentPublication value, long maxDocumentBytes)
     {
         if (value.ResourceId == Guid.Empty || value.Admission.ResourceId != value.ResourceId ||
             value.Admission.LifecycleGeneration != value.Fence.LifecycleGeneration ||
@@ -115,6 +128,7 @@ public static class DocumentPublicationRules
                 part.Mappings.Any(m => m.Scope != scope) || part.Revisions.Any(r => r.Scope != scope) ||
                 part.Objects.Any(o => o.Scope != scope) || part.Cells.Any(c => c.Scope != scope) ||
                 part.StorageManifests.Any(s => s.Scope != scope) ||
+                (!part.Blobs.IsDefault && part.Blobs.Any(b => b.Scope != scope)) ||
                 part.EffectiveChanges.Changes.Any(c => c.Key.Scope != scope || c.Value is { } binding && binding.Key != c.Key))
                 throw new InvalidDataException("Invalid or cross-scope partition publication.");
             var claims = part.Mappings.Select(claim => (claim.Key, claim.Target, claim.Serial)).ToHashSet();
@@ -126,10 +140,20 @@ public static class DocumentPublicationRules
         if (value.Package is { } package && (package.ResourceId != value.ResourceId ||
             package.LifecycleGeneration != value.Fence.LifecycleGeneration || package.Root.Scope.ResourceId != value.ResourceId ||
             package.Root.Scope.LifecycleGeneration != value.Fence.LifecycleGeneration || package.Root.Scope.TargetPartition != 0 ||
-            package.RevisionNumber != value.Receipt.RevisionNumber || package.Length < 0 || package.Sha256.Length != 64 ||
-            package.Sha256.Any(c => !(c is >= '0' and <= '9' or >= 'a' and <= 'f')) ||
+            package.RevisionNumber != value.Receipt.RevisionNumber || package.Length < 0 ||
+            !package.HasValidDigests() || (package.IsOpaqueHostContent
+                ? value.Partitions.Any(p => p.After.Kind == 0 && p.After.StorageIndex != p.Before.StorageIndex)
+                : package.ZipIndexSha256 is null) ||
             package.ReconstructionVersion != DocumentPackage.CurrentReconstructionVersion))
             throw new InvalidDataException("Invalid package identity.");
+        if (value.ZipIndex is { } index)
+        {
+            if (value.Package is null)
+                throw new InvalidDataException("A ZIP validation index requires a package.");
+            index.ValidateFor(value.Package, maxDocumentBytes);
+        }
+        else if (value.Receipt.ContentVersion != value.Fence.PreparedContentVersion && value.Package?.ZipIndexSha256 is not null)
+            throw new InvalidDataException("Missing ZIP validation index for the new file revision.");
         if (value.Revision is { } revision && (revision.ResourceId != value.ResourceId ||
             revision.LifecycleGeneration != value.Fence.LifecycleGeneration || revision.Package != value.Package ||
             revision.RevisionNumber != value.Receipt.RevisionNumber || revision.ContentVersion != value.Receipt.ContentVersion))

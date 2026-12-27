@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using CellBridge.AspNetCore;
+using CellBridge.Client;
 using CellBridge.Storage.Abstractions;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
@@ -146,6 +147,28 @@ public sealed class BrowserFormulaIncrementalTests : IDisposable
     }
 
     [Fact]
+    public async Task ChunkedSaveCachesTheProjectedCalculationsUnderThePublishedTreeDigest()
+    {
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        using var workbook = CreateWorkbook();
+        var head = Assert.IsType<DocumentHead>(await fixture.Service.CreateAsync("/shared/Formula.xlsx", workbook.ToArray(), actor));
+        await using var input = await fixture.Service.Provider.Packages.OpenReadAsync(head.Package);
+        using var evaluations = new Evaluations();
+        Read(input);
+        Assert.Equal(7, evaluations.Take().Length);
+        BrowserChange[] changes = [new("Inputs", "A1", "3")];
+        Preview(input, changes);
+        Assert.Equal(["2:A1", "2:B1", "2:C1"], evaluations.Take());
+        input.Position = 0;
+        using var output = BrowserWorkbook.Apply(input, changes, _cache);
+        var edit = Assert.IsType<CompositePackageStream>(output);
+        Assert.Equal(7, _cache.Find(DocumentSessionGraph.ComputeEditDigest(edit))?.Entries.Count);
+        Assert.Contains(("Results", "B1", "6", "number"), Read(output));
+        Assert.Empty(evaluations.Take());
+    }
+
+    [Fact]
     public async Task HostedProjectionPrimesOnlyItsOwnCacheAndDisposalClearsIt()
     {
         var first = await BrowserEditorFixture.StartAsync();
@@ -155,6 +178,7 @@ public sealed class BrowserFormulaIncrementalTests : IDisposable
         var bytes = workbook.ToArray();
         var key = Convert.ToHexString(SHA256.HashData(bytes));
         BrowserFormula.CalculationCache firstCache;
+        string hostedKey;
         await using (first)
         {
             firstCache = first.Services.GetRequiredService<BrowserFormula.CalculationCache>();
@@ -164,10 +188,11 @@ public sealed class BrowserFormulaIncrementalTests : IDisposable
             using var response = await client.GetAsync($"/api/workbooks/{head.ResourceId:D}");
             response.EnsureSuccessStatusCode();
 
-            Assert.Equal(7, firstCache.Find(key)?.Entries.Count);
-            Assert.Null(secondCache.Find(key));
+            hostedKey = head.Package.PackageDigest;
+            Assert.Equal(7, firstCache.Find(hostedKey)?.Entries.Count);
+            Assert.Null(secondCache.Find(hostedKey));
         }
-        Assert.Null(firstCache.Find(key));
+        Assert.Null(firstCache.Find(hostedKey));
 
         using var evaluations = new Evaluations();
         workbook.Position = 0;

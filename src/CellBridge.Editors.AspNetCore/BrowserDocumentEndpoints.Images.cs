@@ -56,10 +56,17 @@ internal static partial class BrowserDocumentEndpoints
         var scoped = ScopeVersionActor(actor, current, DocumentAccess.Read);
         if (!documents.UsesStoredGrants)
             await RequireAccessAsync(documents, scoped, current, DocumentAccess.Read, ct);
-        var (image, loaded) = await cache.GetAsync(documents, selectedPackage, format.Extension, digest, ReadAsync, ct);
+        // A matching validator needs an authorized image in this revision, but
+        // no image bytes. Leave combined preconditions to the file result.
+        var tag = new EntityTagHeaderValue($"\"{digest}\"");
+        var headers = context.Request.GetTypedHeaders();
+        bool unchanged = headers.IfMatch is not { Count: > 0 } && headers.IfNoneMatch?.Any(
+            item => item.Equals(EntityTagHeaderValue.Any) || item.Compare(tag, useStrongComparison: false)) == true;
+        var (image, loaded) = await cache.GetAsync(documents, selectedPackage, format.Extension, digest, ReadAsync, ct,
+            metadataOnly: unchanged);
         if (loaded)
             await RequireAccessAsync(documents, scoped, current, DocumentAccess.Read, ct);
-        return new ImageResult(image ?? throw new KeyNotFoundException());
+        return new ImageResult(image ?? throw new KeyNotFoundException(), tag, unchanged);
 
         async Task<IEnumerable<BrowserImage>> ReadAsync(CancellationToken cancellationToken)
         {
@@ -69,7 +76,7 @@ internal static partial class BrowserDocumentEndpoints
         }
     }
 
-    private sealed class ImageResult(BrowserImage image) : IResult
+    private sealed class ImageResult(BrowserImage image, EntityTagHeaderValue tag, bool unchanged) : IResult
     {
         public Task ExecuteAsync(HttpContext context)
         {
@@ -77,8 +84,13 @@ internal static partial class BrowserDocumentEndpoints
             headers.CacheControl = "private, no-cache";
             headers.XContentTypeOptions = "nosniff";
             headers.ContentSecurityPolicy = "sandbox; default-src 'none'";
-            return Results.File(image.Bytes, image.ContentType, entityTag: new EntityTagHeaderValue($"\"{image.Digest}\""))
-                .ExecuteAsync(context);
+            if (unchanged)
+            {
+                headers.ETag = tag.ToString();
+                context.Response.StatusCode = StatusCodes.Status304NotModified;
+                return Task.CompletedTask;
+            }
+            return Results.File(image.Bytes, image.ContentType, entityTag: tag).ExecuteAsync(context);
         }
     }
 
@@ -145,8 +157,7 @@ internal static partial class BrowserDocumentEndpoints
         return Convert.ToHexString(hash.GetHashAndReset());
     }
 
-    private static BrowserImage[] SlideImages(BrowserDeck deck) =>
-        Array.ConvertAll(deck.Pictures ?? [], picture => new BrowserImage(picture.Bytes, picture.ContentType));
+    private static BrowserImage[] SlideImages(BrowserDeck deck) => deck.Pictures ?? [];
 
     private static IEnumerable<BrowserImage> WordImages(WordLayout layout)
     {

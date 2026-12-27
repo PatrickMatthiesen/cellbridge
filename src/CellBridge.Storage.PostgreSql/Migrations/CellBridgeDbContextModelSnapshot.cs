@@ -16,13 +16,13 @@ partial class CellBridgeDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261029000100_DocumentContentStaging";
+    public override string LastMigrationId => "20261227120000_InitialNormalizedDocumentStorage";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
 #pragma warning disable 612, 618
         modelBuilder
-            .HasAnnotation("ProductVersion", "11.0.0-rc.2.26504.105")
+            .HasAnnotation("ProductVersion", "11.0.1")
             .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
         NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -48,39 +48,6 @@ partial class CellBridgeDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("cellbridge_chunks");
             });
 
-        modelBuilder.Entity("CellBridge.Storage.Shared.DocumentRow", b =>
-            {
-                b.Property<Guid>("ResourceId")
-                    .HasColumnType("uuid")
-                    .HasColumnName("resource_id");
-
-                b.Property<bool>("IsDeleted")
-                    .ValueGeneratedOnAdd()
-                    .HasColumnType("boolean")
-                    .HasDefaultValue(false)
-                    .HasColumnName("is_deleted");
-
-                b.Property<string>("PathKey")
-                    .IsRequired()
-                    .HasColumnType("text")
-                    .HasColumnName("path_key")
-                    .UseCollation("C");
-
-                b.Property<long>("StateVersion")
-                    .HasColumnType("bigint")
-                    .HasColumnName("state_version");
-
-                b.HasKey("ResourceId")
-                    .HasName("cellbridge_documents_pkey");
-
-                b.HasIndex("PathKey")
-                    .IsUnique()
-                    .HasDatabaseName("cellbridge_live_paths")
-                    .HasFilter("NOT is_deleted");
-
-                b.ToTable("cellbridge_documents");
-            });
-
         modelBuilder.Entity("CellBridge.Storage.Shared.ObjectRow", b =>
             {
                 b.Property<string>("ObjectKey")
@@ -102,38 +69,6 @@ partial class CellBridgeDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("cellbridge_objects", t =>
                     {
                         t.HasCheckConstraint("cellbridge_objects_length_check", "length >= 0");
-                    });
-            });
-
-        modelBuilder.Entity("CellBridge.Storage.Shared.ReadHeadRow", b =>
-            {
-                b.Property<Guid>("ResourceId")
-                    .HasColumnType("uuid")
-                    .HasColumnName("resource_id");
-
-                b.Property<long>("LifecycleGeneration")
-                    .HasColumnType("bigint")
-                    .HasColumnName("lifecycle_generation");
-
-                b.Property<string>("MetadataJson")
-                    .IsRequired()
-                    .HasColumnType("text")
-                    .HasColumnName("metadata_json");
-
-                b.Property<int>("RevisionCount")
-                    .HasColumnType("integer")
-                    .HasColumnName("revision_count");
-
-                b.Property<long>("StateVersion")
-                    .HasColumnType("bigint")
-                    .HasColumnName("state_version");
-
-                b.HasKey("ResourceId")
-                    .HasName("cellbridge_read_heads_pkey");
-
-                b.ToTable("cellbridge_read_heads", t =>
-                    {
-                        t.HasCheckConstraint("cellbridge_read_heads_revision_count_check", "revision_count > 0");
                     });
             });
 
@@ -593,6 +528,29 @@ partial class CellBridgeDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("cellbridge_repository_mappings");
             });
 
+        modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryPackageIndexRow", b =>
+            {
+                b.Property<Guid>("ResourceId")
+                    .HasColumnType("uuid");
+
+                b.Property<long>("Lifecycle")
+                    .HasColumnType("bigint");
+
+                b.Property<string>("PackageDigest")
+                    .HasMaxLength(64)
+                    .IsUnicode(false)
+                    .HasColumnType("character varying(64)");
+
+                b.Property<string>("Json")
+                    .IsRequired()
+                    .HasColumnType("text");
+
+                b.HasKey("ResourceId", "Lifecycle", "PackageDigest")
+                    .HasName("PK_repository_package_indexes");
+
+                b.ToTable("cellbridge_repository_package_indexes");
+            });
+
         modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryPartitionRow", b =>
             {
                 b.Property<Guid>("ResourceId")
@@ -681,6 +639,14 @@ partial class CellBridgeDbContextModelSnapshot : ModelSnapshot
 
         modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryReferenceRow", b =>
             {
+                b.Property<Guid>("ResourceId")
+                    .HasColumnType("uuid");
+
+                b.Property<string>("ObjectKey")
+                    .HasMaxLength(64)
+                    .IsUnicode(false)
+                    .HasColumnType("character varying(64)");
+
                 b.Property<long>("AdmissionBytes")
                     .ValueGeneratedOnAdd()
                     .HasColumnType("bigint")
@@ -690,14 +656,6 @@ partial class CellBridgeDbContextModelSnapshot : ModelSnapshot
                     .ValueGeneratedOnAdd()
                     .HasColumnType("boolean")
                     .HasDefaultValue(false);
-
-                b.Property<Guid>("ResourceId")
-                    .HasColumnType("uuid");
-
-                b.Property<string>("ObjectKey")
-                    .HasMaxLength(64)
-                    .IsUnicode(false)
-                    .HasColumnType("character varying(64)");
 
                 b.Property<long>("Length")
                     .HasColumnType("bigint");
@@ -773,35 +731,6 @@ partial class CellBridgeDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("cellbridge_repository_visibility");
             });
 
-        modelBuilder.Entity("CellBridge.Storage.Shared.RevisionSummaryRow", b =>
-            {
-                b.Property<Guid>("ResourceId")
-                    .HasColumnType("uuid")
-                    .HasColumnName("resource_id");
-
-                b.Property<long>("LifecycleGeneration")
-                    .HasColumnType("bigint")
-                    .HasColumnName("lifecycle_generation");
-
-                b.Property<decimal>("RevisionNumber")
-                    .HasPrecision(20)
-                    .HasColumnType("numeric(20,0)")
-                    .HasColumnName("revision_number");
-
-                b.Property<string>("SummaryJson")
-                    .IsRequired()
-                    .HasColumnType("text")
-                    .HasColumnName("summary_json");
-
-                b.HasKey("ResourceId", "LifecycleGeneration", "RevisionNumber")
-                    .HasName("cellbridge_revision_summaries_pkey");
-
-                b.ToTable("cellbridge_revision_summaries", t =>
-                    {
-                        t.HasCheckConstraint("cellbridge_revision_summaries_revision_number_check", "revision_number BETWEEN 1 AND 18446744073709551615");
-                    });
-            });
-
         modelBuilder.Entity("CellBridge.Storage.Shared.SchemaVersionRow", b =>
             {
                 b.Property<int>("Version")
@@ -812,27 +741,6 @@ partial class CellBridgeDbContextModelSnapshot : ModelSnapshot
                     .HasName("cellbridge_schema_pkey");
 
                 b.ToTable("cellbridge_schema");
-            });
-
-        modelBuilder.Entity("CellBridge.Storage.Shared.StateRow", b =>
-            {
-                b.Property<Guid>("ResourceId")
-                    .HasColumnType("uuid")
-                    .HasColumnName("resource_id");
-
-                b.Property<long>("StateVersion")
-                    .HasColumnType("bigint")
-                    .HasColumnName("state_version");
-
-                b.Property<string>("StateJson")
-                    .IsRequired()
-                    .HasColumnType("text")
-                    .HasColumnName("state_json");
-
-                b.HasKey("ResourceId", "StateVersion")
-                    .HasName("cellbridge_states_pkey");
-
-                b.ToTable("cellbridge_states");
             });
 
         modelBuilder.Entity("CellBridge.Storage.Shared.ChunkRow", b =>

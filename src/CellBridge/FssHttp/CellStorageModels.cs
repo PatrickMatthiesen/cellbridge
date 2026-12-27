@@ -251,7 +251,7 @@ public sealed class CellStorageResponse
     /// <summary>Serializes this response to a SOAP envelope string.</summary>
     public string ToSoapEnvelope() => SerializeSoapEnvelope(null);
 
-    private string SerializeSoapEnvelope(List<ReadOnlyMemory<byte>>? binaryParts)
+    private string SerializeSoapEnvelope(List<IReadOnlyList<ReadOnlyMemory<byte>>>? binaryParts)
     {
         var sb = new StringBuilder();
         var normalize = SoapNamespace is not (CellStorageRequest.Soap11Namespace or CellStorageRequest.Soap12Namespace);
@@ -352,7 +352,7 @@ public sealed class CellStorageResponse
                     sb.Append(subResponse.SubResponseXml);
                 }
                 else if (subResponse.SubResponseDataXml is not null ||
-                    subResponse.SubResponseDataBase64 is not null ||
+                    subResponse.HasBinaryData ||
                     subResponse.SubResponseDataAttributes.Count > 0 ||
                     subResponse.EmitEmptySubResponseData)
                 {
@@ -370,17 +370,17 @@ public sealed class CellStorageResponse
                         normalize = true;
                         sb.Append('>').Append(subResponse.SubResponseDataXml).Append("</SubResponseData>");
                     }
-                    else if (subResponse.SubResponseDataBase64 is { } binary)
+                    else if (subResponse.HasBinaryData)
                     {
                         sb.Append('>');
-                        if (binaryParts is not null && binary.Length > 0)
+                        if (binaryParts is not null && subResponse.BinaryLength > 0)
                         {
                             var contentId = MtomResponseMessage.ContentId(binaryParts.Count + 1);
-                            binaryParts.Add(binary);
+                            binaryParts.Add(subResponse.BinarySegments);
                             sb.Append("<xop:Include href=\"cid:").Append(contentId).Append("\" />");
                         }
                         else
-                            sb.Append(Convert.ToBase64String(binary));
+                            sb.Append(Convert.ToBase64String(subResponse.SubResponseDataBase64!));
                         sb.Append("</SubResponseData>");
                     }
                     else
@@ -423,9 +423,9 @@ public sealed class CellStorageResponse
     /// </summary>
     public MtomResponseMessage PrepareMtomMessage()
     {
-        var binaryParts = new List<ReadOnlyMemory<byte>>();
+        var binaryParts = new List<IReadOnlyList<ReadOnlyMemory<byte>>>();
         var xml = SerializeSoapEnvelope(binaryParts);
-        return MtomResponseMessage.Create(xml, SoapNamespace, binaryParts);
+        return MtomResponseMessage.CreateSegmented(xml, SoapNamespace, binaryParts);
     }
 
     private static string XmlEscape(string value) => value
@@ -511,12 +511,48 @@ public sealed class FssHttpSubResponse
     /// </summary>
     public string? SubResponseDataXml { get; set; }
 
-    /// <summary>
-    /// Raw binary payload carried by SubResponseData as base64 or XOP.
-    /// </summary>
-    public byte[]? SubResponseDataBase64 { get; set; }
+    private byte[]? _binary;
+    private IReadOnlyList<ReadOnlyMemory<byte>>? _segments;
 
-    /// <summary>The typed FSSHTTPB response decoded by the SOAP parser.</summary>
+    internal bool HasBinaryData => _binary is not null || _segments is not null;
+    internal long BinaryLength => _binary?.LongLength ?? _segments?.Sum(segment => (long)segment.Length) ?? 0;
+    internal IReadOnlyList<ReadOnlyMemory<byte>> BinarySegments => _segments ?? [_binary!];
+
+    /// <summary>Prepares a Cell response for MTOM. Keep its element buffers unchanged until transmission completes.</summary>
+    public void SetBinaryResponse(FsshttpbResponse response,
+        FsshttpbSerializationProfile profile = FsshttpbSerializationProfile.SharePoint13_11)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+        _segments = response.PrepareSegments(profile);
+        _binary = null;
+        BinaryResponse = response;
+    }
+
+    /// <summary>Accessing contiguous binary data explicitly materializes a segmented Cell response.</summary>
+    public byte[]? SubResponseDataBase64
+    {
+        get
+        {
+            if (_segments is null) return _binary;
+            var bytes = GC.AllocateUninitializedArray<byte>(checked((int)BinaryLength));
+            int offset = 0;
+            foreach (var segment in _segments)
+            {
+                segment.Span.CopyTo(bytes.AsSpan(offset));
+                offset += segment.Length;
+            }
+            _segments = null;
+            return _binary = bytes;
+        }
+        set
+        {
+            _binary = value;
+            _segments = null;
+            BinaryResponse = null;
+        }
+    }
+
+    /// <summary>The typed FSSHTTPB response selected by the server or decoded by the SOAP parser.</summary>
     public FsshttpbResponse? BinaryResponse { get; internal set; }
 
     /// <summary>Whether the server marked the Cell stream invalid.</summary>

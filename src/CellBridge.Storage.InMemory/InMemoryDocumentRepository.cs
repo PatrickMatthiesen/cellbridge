@@ -48,6 +48,7 @@ public sealed partial class InMemoryDocumentRepository : IDocumentRepository, II
         public readonly HashSet<string> PendingReferences = new(StringComparer.Ordinal);
         public readonly HashSet<string> RetiredPaths = new(StringComparer.Ordinal);
         public readonly SortedList<long, DocumentDelivery> Deliveries = [];
+        public readonly Dictionary<string, ValidatedZipIndex> PackageIndexes = new(StringComparer.Ordinal);
         public readonly HashSet<string> OwnedPaths = new(StringComparer.Ordinal) { head.PathKey };
         public long MetadataBytes;
         public long PhysicalBytes;
@@ -75,6 +76,7 @@ public sealed partial class InMemoryDocumentRepository : IDocumentRepository, II
         public readonly Dictionary<ExtendedId, IndexedRevisionManifest> Revisions = [];
         public readonly Dictionary<ExtendedId, IndexedCellManifest> Cells = [];
         public readonly Dictionary<ExtendedId, IndexedStorageManifest> StorageManifests = [];
+        public readonly Dictionary<ExtendedId, IndexedBlobMetadata> Blobs = [];
         public readonly Dictionary<(ExtendedId Group, int Ordinal), IndexedObjectDefinition> Objects = [];
         public readonly Dictionary<ExtendedId, ImmutableArray<IndexedObjectDefinition>> Groups = [];
         public readonly Dictionary<IndexedBindingKey, IndexedObjectBinding> Bindings = [];
@@ -165,7 +167,7 @@ public sealed partial class InMemoryDocumentRepository : IDocumentRepository, II
     public async ValueTask<DocumentRevisionPage?> ReadRevisionsAsync(Guid id, int offset, int limit,
         ulong? beforeRevision = null, CancellationToken cancellationToken = default)
     {
-        DocumentReadModels.ValidatePage(offset, limit);
+        DocumentRevisionPage.ValidatePage(offset, limit);
         if (!TryDocument(id, cancellationToken, out var entry)) return null;
         await entry.Guard.WaitAsync(cancellationToken);
         try
@@ -219,6 +221,19 @@ public sealed partial class InMemoryDocumentRepository : IDocumentRepository, II
         finally { entry.Guard.Release(); }
     }
 
+    public async ValueTask<ValidatedZipIndex?> ReadPackageIndexAsync(Guid id, long lifecycleGeneration,
+        string packageDigest, CancellationToken cancellationToken = default)
+    {
+        if (!TryDocument(id, cancellationToken, out var entry)) return null;
+        await entry.Guard.WaitAsync(cancellationToken);
+        try
+        {
+            return entry.Head.LifecycleGeneration == lifecycleGeneration
+                ? entry.PackageIndexes.GetValueOrDefault(packageDigest) : null;
+        }
+        finally { entry.Guard.Release(); }
+    }
+
     public async ValueTask<SavePreparationRead?> PrepareSaveAsync(Guid id, SavePreparationRequest request,
         CancellationToken cancellationToken = default)
     {
@@ -241,6 +256,8 @@ public sealed partial class InMemoryDocumentRepository : IDocumentRepository, II
                     ReplayPosition = entry.Partitions[request.PartitionKind].ReplayPosition,
                     Graph = graph,
                     PreparedMappingKeys = requestedMappings,
+                    CurrentZipIndex = request.PartitionKind == 0
+                        ? entry.PackageIndexes.GetValueOrDefault(entry.Head.Package.PackageDigest) : null,
                 };
         }
         finally { entry.Guard.Release(); }
@@ -252,15 +269,22 @@ public sealed partial class InMemoryDocumentRepository : IDocumentRepository, II
         ExtendedId[] submittedIds = request.SubmittedElementIds.IsDefaultOrEmpty ? [] : request.SubmittedElementIds.Distinct().ToArray();
         SerialId[] mappingSerials = request.MappingSerials.IsDefaultOrEmpty ? [] : request.MappingSerials.Distinct().ToArray();
         var groupIds = partition.Bindings.Select(binding => binding.GroupElement).Distinct().ToArray();
-        var currentIds = groupIds.Concat(partition.Mappings.Where(mapping => !IsNull(mapping.Target)).Select(mapping => mapping.Target))
-            .Distinct().ToArray();
         var selectedPartition = entry.Partitions[partition.Partition.Kind];
+        var currentObjects = groupIds.Where(selectedPartition.Groups.ContainsKey)
+            .SelectMany(group => selectedPartition.Groups[group]).ToImmutableArray();
+        var blobIds = currentObjects.Where(o => o.BlobElement is not null).Select(o => o.BlobElement!).Distinct().ToArray();
+        var currentIds = groupIds.Concat(blobIds)
+            .Concat(partition.Mappings.Where(mapping => !IsNull(mapping.Target)).Select(mapping => mapping.Target))
+            .Distinct().ToArray();
         return new(
             submittedIds.Where(selectedPartition.Elements.ContainsKey).Select(id => selectedPartition.Elements[id]).ToImmutableArray(),
             mappingSerials.Where(selectedPartition.MappingClaims.ContainsKey)
                 .SelectMany(serial => selectedPartition.MappingClaims[serial].Values).ToImmutableArray(),
             currentIds.Where(selectedPartition.Elements.ContainsKey).Select(id => selectedPartition.Elements[id]).ToImmutableArray(),
-            groupIds.Where(selectedPartition.Groups.ContainsKey).SelectMany(group => selectedPartition.Groups[group]).ToImmutableArray());
+            currentObjects)
+        {
+            CurrentBlobs = blobIds.Where(selectedPartition.Blobs.ContainsKey).Select(id => selectedPartition.Blobs[id]).ToImmutableArray(),
+        };
     }
 
     private static bool IsNull(ExtendedId id) => id.Guid == Guid.Empty && id.Value == 0;
@@ -384,6 +408,16 @@ public sealed partial class InMemoryDocumentRepository : IDocumentRepository, II
         await entry.Guard.WaitAsync(cancellationToken);
         try { return entry.Head.LifecycleGeneration == scope.LifecycleGeneration && entry.Partitions.TryGetValue(scope.TargetPartition, out var part)
             ? ids.Distinct().Where(part.Elements.ContainsKey).Select(id => part.Elements[id]).ToImmutableArray() : []; }
+        finally { entry.Guard.Release(); }
+    }
+
+    public async ValueTask<ImmutableArray<IndexedBlobMetadata>> ReadBlobMetadataAsync(IndexedGraphScope scope,
+        IReadOnlyCollection<ExtendedId> ids, CancellationToken cancellationToken = default)
+    {
+        if (!TryDocument(scope.ResourceId, cancellationToken, out var entry)) return [];
+        await entry.Guard.WaitAsync(cancellationToken);
+        try { return entry.Head.LifecycleGeneration == scope.LifecycleGeneration && entry.Partitions.TryGetValue(scope.TargetPartition, out var part)
+            ? ids.Distinct().Where(part.Blobs.ContainsKey).Select(id => part.Blobs[id]).ToImmutableArray() : []; }
         finally { entry.Guard.Release(); }
     }
 

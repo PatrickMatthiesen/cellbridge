@@ -44,7 +44,11 @@ public sealed partial class InMemoryDocumentRepository
             entry.Revisions.Values.ToImmutableArray(), entry.Receipts.Values.ToImmutableArray(), entry.Deliveries.Values.ToImmutableArray(),
             entry.OwnedPaths.Order(StringComparer.Ordinal).ToImmutableArray(), entry.References.Values.Select(handle =>
                 new NormalizedContentReference(handle, entry.ReferenceCounts[handle.Key])
-                { IsPending = entry.PendingReferences.Contains(handle.Key), AdmissionBytes = entry.AdmissionBytes.GetValueOrDefault(handle.Key) }).ToImmutableArray());
+                { IsPending = entry.PendingReferences.Contains(handle.Key), AdmissionBytes = entry.AdmissionBytes.GetValueOrDefault(handle.Key) }).ToImmutableArray())
+        {
+            Blobs = parts.SelectMany(partition => partition.Blobs.Values).ToImmutableArray(),
+            PackageIndexes = entry.PackageIndexes.Values.OrderBy(index => index.PackageDigest, StringComparer.Ordinal).ToImmutableArray(),
+        };
     }
 
     public async ValueTask<NormalizedDocumentSnapshot?> ExportDocumentAsync(Guid resourceId, CancellationToken cancellationToken = default)
@@ -180,6 +184,7 @@ public sealed partial class InMemoryDocumentRepository
                 part.Groups.TryAdd(element.Id, []);
             foreach (var cell in snapshot.Cells.Where(value => value.Scope == scope)) part.Cells.Add(cell.ElementId, cell);
             foreach (var manifest in snapshot.StorageManifests.Where(value => value.Scope == scope)) part.StorageManifests.Add(manifest.ElementId, manifest);
+            foreach (var blob in snapshot.Blobs.Where(value => value.Scope == scope)) part.Blobs.Add(blob.ElementId, blob);
             foreach (var binding in snapshot.CurrentBindings.Where(value => value.Key.Scope == scope)) part.Bindings.Add(binding.Key, binding);
             foreach (var delta in snapshot.BindingDeltas.Where(value => value.Scope == scope).OrderBy(value => value.Sequence)) part.Changes.Add(delta.Sequence, delta);
             foreach (var checkpoint in snapshot.Checkpoints.Where(value => value.Scope == scope).OrderBy(value => value.Sequence)) part.Checkpoints.Add(checkpoint.Sequence, checkpoint);
@@ -193,13 +198,15 @@ public sealed partial class InMemoryDocumentRepository
             RebuildMappingRoots(snapshot, scope, part);
             var physical = new PreparedPartitionPublication(root.Head, root.Head, part.Elements.Values.ToImmutableArray(), [], [],
                 part.Revisions.Values.ToImmutableArray(), part.Objects.Values.ToImmutableArray(), IndexedDocumentGraph.Difference(scope, 0, 1, [], []))
-            { Cells = part.Cells.Values.ToImmutableArray(), StorageManifests = part.StorageManifests.Values.ToImmutableArray() };
+            { Cells = part.Cells.Values.ToImmutableArray(), StorageManifests = part.StorageManifests.Values.ToImmutableArray(), Blobs = part.Blobs.Values.ToImmutableArray() };
             await DocumentPublicationRules.ValidatePartitionPayloadsAsync(physical, _content, _limits, cancellationToken);
             entry.Partitions.Add(root.Head.Kind, part);
         }
+        await new NormalizedSnapshotGraphSource(snapshot, _content, _limits, _checkpointPolicy).VerifyPackagesAsync(cancellationToken);
         var elementKeys = snapshot.Elements.Select(value => value.Element.Payload.Key).ToHashSet(StringComparer.Ordinal);
         await VerifyReferencesAsync(snapshot.ContentReferences.Where(value => !value.IsPending && !elementKeys.Contains(value.Handle.Key)).Select(value => value.Handle), cancellationToken);
         foreach (var revision in snapshot.ApplicationRevisions.OrderBy(value => value.RevisionNumber)) entry.Revisions.Add(revision.RevisionNumber, revision);
+        foreach (var index in snapshot.PackageIndexes) entry.PackageIndexes.Add(index.PackageDigest, index);
         foreach (var value in snapshot.Receipts) entry.AddReceipt(value);
         foreach (var delivery in snapshot.Deliveries.OrderBy(value => value.Sequence)) entry.Deliveries.Add(delivery.Sequence, delivery);
         entry.PhysicalBytes = snapshot.ContentReferences.Sum(reference => reference.Handle.Length);

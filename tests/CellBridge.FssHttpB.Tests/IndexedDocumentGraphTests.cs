@@ -43,12 +43,18 @@ public sealed class IndexedDocumentGraphTests
     public async Task ColdPackageReaderVerifiesExactBytesAndRejectsWrongDigest()
     {
         var fixture = new GraphFixture("package bytes with fixed layout"u8.ToArray(), blob: true);
-        var source = new Source(fixture);
         var cell = IndexedDocumentGraph.Capture(fixture.Cell);
-        var resolved = await IndexedDocumentGraph.ResolveFileCellAsync(Scope, Id(1), cell, Id(20), source);
-        var descriptor = new DocumentPackage(Scope.ResourceId, 1, 7, 1,
+        var content = new TestContent();
+        var blob = fixture.Elements.Single(e => e.DataElementExtendedGuid.Equals(fixture.Blob));
+        var metadata = IndexedDocumentGraph.ReadMetadata(Scope, blob).BlobMetadata!;
+        var handle = await content.WriteAsync(new MemoryStream(blob.Data!));
+        var map = new FileChunkMap(fixture.Bytes.Length, [
+            new(0, metadata.DataLength, handle, metadata.DataOffset, metadata.DataSha256,
+                IndexedDocumentGraph.Capture(fixture.Child), IndexedDocumentGraph.Capture(fixture.BaseGroup)),
+        ]);
+        var descriptor = new DocumentPackage(Scope.ResourceId, 1, 7, DocumentPackage.CurrentReconstructionVersion,
             new(Scope, Id(1), cell, Id(20), Id(30)), fixture.Bytes.Length,
-            Convert.ToHexStringLower(SHA256.HashData(fixture.Bytes)));
+            ChunkTreeDigest.ComputeSingleChunk(fixture.Bytes));
         for (var attempt = 0; attempt < 2; attempt++)
         {
             var reader = Reader();
@@ -60,14 +66,11 @@ public sealed class IndexedDocumentGraphTests
             Assert.Equal(fixture.Bytes, actual.ToArray());
         }
         await Assert.ThrowsAsync<StorageCorruptionException>(async () =>
-            await Reader().OpenReadAsync(descriptor with { Sha256 = new string('0', 64) }));
+            await Reader().OpenReadAsync(descriptor with { PackageDigest = new string('0', 64) }));
         await Assert.ThrowsAsync<StorageCorruptionException>(async () =>
             await Reader().OpenReadAsync(descriptor with { Length = descriptor.Length + 1 }));
 
-        GraphDocumentPackageReader Reader() => new(
-            (_, _) => ValueTask.FromResult<IReadOnlyList<IndexedObjectBinding>>(resolved.Bindings),
-            (_, id, _) => ValueTask.FromResult(fixture.Elements.Single(element => IndexedDocumentGraph.Capture(element.DataElementExtendedGuid) == id)),
-            1024);
+        GraphDocumentPackageReader Reader() => new((_, _) => ValueTask.FromResult(map), content, 1024, 1024);
     }
 
     [Fact]
@@ -192,65 +195,6 @@ public sealed class IndexedDocumentGraphTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task MigrationPreservesHistoryReceiptsDeliveriesAndCurrentIdentityWithoutWritingContent(bool renameBack)
-    {
-        var fixture = new GraphFixture("migrated exact bytes"u8.ToArray(), blob: true);
-        var content = new TestContent();
-        var package = await content.WriteAsync(new MemoryStream(fixture.Bytes));
-        var empty = await content.WriteAsync(new MemoryStream([]));
-        var response = await content.WriteAsync(new MemoryStream([9, 8, 7]));
-        var elements = ImmutableArray.CreateBuilder<GraphElementState>();
-        foreach (var element in fixture.Elements)
-            elements.Add(new(IndexedDocumentGraph.Capture(element.DataElementExtendedGuid), (uint)element.DataElementType,
-                new(element.SerialNumber.Guid, element.SerialNumber.Value), await content.WriteAsync(new MemoryStream(element.Data!)))
-            {
-                MappingSerials = element.DataElementType == DataElementType.StorageIndexDataElementData
-                    ? StorageIndexMappingSerials.Read(element.Data!).Select(serial => new SerialId(serial.Guid, serial.Value)).ToImmutableArray() : [],
-            });
-        var identity = new PartitionIdentity(Id(2), Id(3), Id(4), Id(6), Id(8), Id(30), Id(20), Id(40), Id(41), Guid.NewGuid());
-        var file = new PartitionState(0, identity, 2000, package, Id(1), elements.ToImmutable(), []);
-        var metadata = new PartitionState(1, identity, 2001, empty, null, [], [1]);
-        var editors = new PartitionState(2, identity, 2002, empty, null, [], [2]);
-        var author = new SubjectIdentity("owner", "owner", "Owner");
-        var now = DateTime.UtcNow;
-        var state = new DocumentState(2, Scope.ResourceId, "/file.docx", "/FILE.DOCX", now, now, 2, 25,
-            package, [file, metadata, editors], [], CoordinationState.Empty,
-            [new("save", "digest", 1, response, author.Subject)])
-        {
-            Security = DocumentSecurity.Create(author),
-            RetiredPathKeys = renameBack ? ["/FILE.DOCX", "/RETIRED.DOCX"] : ["/RETIRED.DOCX"],
-            Revisions = [new(Scope.ResourceId, 1, 1, 1, now, author, package, [file, metadata]),
-                new(Scope.ResourceId, 1, 2, 2, now, author, package, [file, metadata])],
-            RestoreReceipts = [new(1, author.Subject, "restore", "restore-digest", 2)],
-            WholeFileSaveReceipts = [new(1, author.Subject, "whole", "whole-digest", 2)],
-            Publication = new(Guid.NewGuid(), "destination", "external-version", 2,
-                [new(Guid.NewGuid(), Scope.ResourceId, 1, 1, 1, package)]),
-        };
-        var writes = content.Writes;
-        var result = await LegacyDocumentProjection.PrepareAsync(state, content, new());
-        Assert.Equal(writes, content.Writes);
-        Assert.Equal(2, result.Revisions.Length);
-        Assert.Equal(3, result.Receipts.Length);
-        Assert.Equal(25, result.Current.Head.StateVersion);
-        Assert.Equal<string>(["/RETIRED.DOCX"], result.RetiredPathKeys);
-        Assert.Equal(1, result.Current.Head.Counters.RetiredPaths);
-        Assert.Equal(1UL, Assert.Single(result.Deliveries).Package.RevisionNumber);
-        Assert.Equal(3, result.Current.Partitions.Length);
-        Assert.All(result.Revisions.SelectMany(revision => revision.Partitions), partition => Assert.NotNull(partition.Checkpoint));
-        Assert.Single(result.LegacyPackageReferences);
-        Assert.Contains(response, result.PhysicalReferences);
-        Assert.Equal(package.Sha256, result.Current.Head.Package.Sha256);
-        Assert.DoesNotContain(result.Current.Partitions.SelectMany(partition => partition.AddedElements), element => element.Type == (uint)DataElementType.StorageIndexDataElementData);
-        Assert.Equal(result.Revisions[^1].Revision.Package, result.Current.Head.Package);
-        Assert.Equal(3, result.Revisions.Select(revision => revision.Revision.Package.Root.StorageIndex)
-            .Append(result.Current.Partitions.Single(partition => partition.After.Kind == 0).After.StorageIndex!).Distinct().Count());
-        await Assert.ThrowsAsync<StorageCorruptionException>(async () =>
-            await LegacyDocumentProjection.PrepareAsync(state with { Content = package with { Sha256 = new string('0', 64) } }, content, new()));
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
     public async Task CreateStoresOnlyCanonicalElementsAndAnEmptyMappingPatchPreservesTheFile(bool restore)
     {
         var content = new TestContent();
@@ -273,12 +217,13 @@ public sealed class IndexedDocumentGraphTests
         var source = new SaveSource(file);
         var read = new SavePreparationRead(new(created.Head, DateTime.UtcNow, CoordinationState.Empty, [],
                 created.Partitions.Select(partition => partition.After).ToImmutableArray()),
-            new(created.Head, file.After, [], file.Checkpoint!.Bindings), null) { ReplayPosition = new(1, 0, 0) };
+            new(created.Head, file.After, [], file.Checkpoint!.Bindings), null) { ReplayPosition = new(1, 0, 0), CurrentZipIndex = created.ZipIndex };
         var index = new ExGuid(1, Guid.NewGuid());
         var request = new FsshttpbCellSubRequest(RequestTypes.PutChanges) { RequestId = 7,
             Data = new PutChangesSubRequestData { StorageIndex = index, AdditionalFlagsBits = 1 } };
         var upload = new DataElementPackage();
         upload.DataElements.Add(new(DataElementType.StorageIndexDataElementData, index, SerialNumber.Null) { Data = [] });
+        content.ResetBatchCounts();
         var writes = content.Writes;
         var prepared = await IndexedPartitionSavePreparer.PrepareAsync(read, request, upload,
             new(owner, Scope.ResourceId, 1, null, DocumentAccess.Read | DocumentAccess.Write)
@@ -296,14 +241,14 @@ public sealed class IndexedDocumentGraphTests
         var acceptedKnowledge = ClientKnowledge.Deserialize(new(responseData.KnowledgeBytes!));
         Assert.All(file.AddedElements, element => Assert.False(acceptedKnowledge.Contains(new(element.Serial.Guid, element.Serial.Value))));
         Assert.True(acceptedKnowledge.Contains(new(changed.After.StorageIndexSerial!.Guid, changed.After.StorageIndexSerial.Value)));
-        Assert.Equal(created.Head.Package.Sha256, publication.Package!.Sha256);
+        Assert.Equal(created.Head.Package.PackageDigest, publication.Package!.PackageDigest);
         Assert.Equal(created.Head.Package.Length, publication.Package.Length);
         Assert.Equal(writes + (restore ? 0 : 1), content.Writes); // Only protocol saves store a binary retry response.
         Assert.Equal(file.After.StorageIndex, source.RequestedIndexes.Distinct().Single());
         Assert.NotEqual(IndexedDocumentGraph.Capture(index), changed.After.StorageIndex);
         Assert.Equal(changed.After.StorageIndex, IndexedDocumentGraph.Capture(Assert.Single(prepared.Response.DataElementPackage!.DataElements).DataElementExtendedGuid));
         Assert.Equal(changed.After.StorageIndex, IndexedDocumentGraph.Capture(responseData.PutChangesResponse!.AppliedStorageIndexID));
-        Assert.DoesNotContain(publication.NewDocumentReferences, handle => handle.Sha256 == created.Head.Package.Sha256);
+        Assert.DoesNotContain(publication.NewDocumentReferences, handle => handle.Sha256 == created.Head.Package.ContentSha256);
         Assert.NotEmpty(source.RequestedGroups);
         Assert.NotEmpty(source.RequestedRevisions);
         Assert.All(source.RequestedGroups.Select(value => (Kind: "group", Read: value))
@@ -327,6 +272,7 @@ public sealed class IndexedDocumentGraphTests
             Data = new PutChangesSubRequestData { StorageIndex = index } };
         var upload = new DataElementPackage();
         upload.DataElements.Add(new(DataElementType.StorageIndexDataElementData, index, SerialNumber.Null) { Data = [] });
+        content.ResetBatchCounts();
         var writes = content.Writes;
         var error = await Assert.ThrowsAsync<StorageQuotaExceededException>(async () =>
             await IndexedPartitionSavePreparer.PrepareAsync(read, request, upload,
@@ -349,6 +295,8 @@ public sealed class IndexedDocumentGraphTests
     [InlineData(false, "whole-file")]
     [InlineData(false, "restore")]
     [InlineData(false, "bad-modified")]
+    [InlineData(false, "missing-index")]
+    [InlineData(false, "corrupt-index")]
     public async Task ChangedFileStagesCanonicalDeltaAndRejectsStaleExpectedMappingsBeforeWrites(bool stale, string? batchMode)
     {
         var content = new TestContent();
@@ -366,7 +314,7 @@ public sealed class IndexedDocumentGraphTests
                 Mappings = file.Mappings.Where(mapping => mapping.Key.Kind == IndexedMappingKind.Manifest).ToImmutableArray()
                     .Add(file.Mappings.Single(mapping => mapping.Key.Kind == IndexedMappingKind.Cell) with
                     { Scope = file.EffectiveChanges.Scope with { LifecycleGeneration = 2 } }),
-            }, null) { ReplayPosition = new(1, 0, 0) };
+            }, null) { ReplayPosition = new(1, 0, 0), CurrentZipIndex = created.ZipIndex };
         ExGuid Fresh() => new(1, Guid.NewGuid());
         var graph = FileContentPartitionBuilder.BuildQueryChangesResponse(1, updatedBytes,
             new(Fresh(), Fresh(), Fresh(), Fresh(), Fresh(), Fresh(), Fresh(),
@@ -388,6 +336,7 @@ public sealed class IndexedDocumentGraphTests
         var reused = file.AddedElements.First();
         upload.DataElements.Add(new((DataElementType)reused.Type, IndexedDocumentGraph.Restore(reused.Id),
             new(reused.Serial.Guid, reused.Serial.Value)) { Data = await content.ReadVerifiedAsync(reused.Payload, new StorageLimits().MaxObjectBytes) });
+        content.ResetBatchCounts();
         var writes = content.Writes;
         using var cancellation = new CancellationTokenSource();
         content.BeforeBatch = () =>
@@ -411,6 +360,16 @@ public sealed class IndexedDocumentGraphTests
             new(owner, Scope.ResourceId, 1, null, DocumentAccess.Read | DocumentAccess.Write)
                 { AuthorityGeneration = created.Head.AuthorityGeneration, StateVersion = created.Head.StateVersion },
             attributes, source, content, new(), cancellation.Token, writeContext);
+        if (batchMode is "missing-index" or "corrupt-index")
+        {
+            var parent = Assert.IsType<ValidatedZipIndex>(created.ZipIndex);
+            read = read with { CurrentZipIndex = batchMode == "missing-index" ? null :
+                parent with { Entries = parent.Entries.SetItem(0, parent.Entries[0] with { Crc32 = parent.Entries[0].Crc32 ^ 1 }) } };
+            await Assert.ThrowsAsync<StorageCorruptionException>(Prepare);
+            Assert.Equal(0, content.Batches);
+            Assert.Equal(writes, content.Writes);
+            return;
+        }
         if (batchMode is "failure" or "cancel" or "cancel-after-write" or "invalid-handles")
         {
             if (batchMode == "failure") await Assert.ThrowsAsync<IOException>(Prepare);
@@ -459,24 +418,21 @@ public sealed class IndexedDocumentGraphTests
         Assert.DoesNotContain(source.RequestedKeys, key => key.Kind == IndexedMappingKind.Manifest);
         Assert.Contains(source.RequestedKeys, key => key.Kind == IndexedMappingKind.Cell);
         Assert.All(source.RequestedKeys.GroupBy(key => key), group => Assert.Single(group));
-        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(updatedBytes)), publication.Package!.Sha256);
+        Assert.Null(publication.Package!.ContentSha256);
         Assert.Contains(part.EffectiveChanges.Changes, change => change.Value is null);
         Assert.Contains(part.EffectiveChanges.Changes, change => change.Value is not null);
         Assert.DoesNotContain(part.MappingChanges, change => change.Key.Kind == IndexedMappingKind.Revision &&
             file.Mappings.Any(old => old.Key == change.Key));
         var bindings = IndexedDocumentGraph.Replay(file.Checkpoint!, [part.EffectiveChanges], part.After.PublicationSequence, new());
         var descriptors = file.AddedElements.Concat(part.AddedElements).DistinctBy(element => element.Id).ToDictionary(element => element.Id);
-        var reader = new GraphDocumentPackageReader((_, _) => ValueTask.FromResult<IReadOnlyList<IndexedObjectBinding>>(bindings),
+        var acceptedGraph = await IndexedDocumentGraph.LoadFileAsync(publication.Package.Root, bindings,
             async (_, id, ct) =>
             {
                 var descriptor = descriptors[id];
                 return new((DataElementType)descriptor.Type, IndexedDocumentGraph.Restore(id), new(descriptor.Serial.Guid, descriptor.Serial.Value))
                     { Data = await content.ReadVerifiedAsync(descriptor.Payload, new StorageLimits().MaxObjectBytes, ct) };
-            }, new StorageLimits().MaxDocumentBytes);
-        await using var materialized = await reader.OpenReadAsync(publication.Package);
-        using var bytes = new MemoryStream();
-        await materialized.CopyToAsync(bytes);
-        Assert.Equal(updatedBytes, bytes.ToArray());
+            });
+        Assert.Equal(updatedBytes, acceptedGraph.Materialize());
 
         static byte[] Package(string text)
         {
@@ -521,7 +477,7 @@ public sealed class IndexedDocumentGraphTests
         Assert.DoesNotContain(partition.EffectiveChanges.Changes, change => change.Key.Cell == otherCell);
         Assert.Equal(2, partition.MappingChanges.Length);
         Assert.DoesNotContain(partition.MappingChanges, change => change.Key.Kind == IndexedMappingKind.Manifest);
-        Assert.Equal(created.Head.Package.Sha256, second.Package!.Sha256);
+        Assert.Equal(created.Head.Package.PackageDigest, second.Package!.PackageDigest);
         Assert.Equal(created.Head.ContentVersion, second.Receipt.ContentVersion);
         var replayed = IndexedDocumentGraph.Replay(IndexedDocumentGraph.Checkpoint(Scope with { TargetPartition = 1 },
             baseline.After.PublicationSequence, currentBindings), [partition.EffectiveChanges], partition.After.PublicationSequence, new());
@@ -564,6 +520,9 @@ public sealed class IndexedDocumentGraphTests
 
     private sealed class SaveSource(PreparedPartitionPublication file) : IIndexedSaveSource
     {
+        public ValueTask<ImmutableArray<IndexedBlobMetadata>> ReadBlobMetadataAsync(IndexedGraphScope scope,
+            IReadOnlyCollection<ExtendedId> ids, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(file.Blobs.Where(blob => blob.Scope == scope && ids.Contains(blob.ElementId)).ToImmutableArray());
         public List<ExtendedId> RequestedIndexes { get; } = [];
         public List<IndexedMappingKey> RequestedKeys { get; } = [];
         public List<(IndexedGraphScope Scope, ExtendedId Id)> RequestedGroups { get; } = [];
@@ -608,6 +567,7 @@ public sealed class IndexedDocumentGraphTests
     {
         private readonly Dictionary<string, byte[]> values = [];
         public int Writes { get; private set; }
+        public void ResetBatchCounts() => Batches = BatchedObjects = 0;
         public int Batches { get; private set; }
         public int BatchedObjects { get; private set; }
         public Action? BeforeBatch { get; set; }

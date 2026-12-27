@@ -1,6 +1,4 @@
-using System.Buffers;
 using System.Collections.Immutable;
-using System.IO.Compression;
 using System.Text.Json;
 using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
@@ -70,9 +68,8 @@ public sealed partial class PortableArchive
                             root.Sequence == partition.PublicationSequence && root.Serial == partition.StorageIndexSerial))
                             throw new StorageCorruptionException("An application revision selects another graph publication.");
                     }
-                    await using var package = await source.PackageReader().OpenReadAsync(revision.Package, ct);
-                    await ValidatePackageAsync(package, snapshot.Current.Head.Path, ct);
                 }
+                await source.VerifyPackagesAsync(ct, _archive.MaxEntries);
                 foreach (var receipt in snapshot.Receipts)
                 {
                     if (receipt.Response is null) continue;
@@ -108,6 +105,7 @@ public sealed partial class PortableArchive
         var revisions = snapshot.GraphRevisions.ToDictionary(value => (value.Scope, value.ElementId));
         var cells = snapshot.Cells.ToDictionary(value => (value.Scope, value.ElementId));
         var manifests = snapshot.StorageManifests.ToDictionary(value => (value.Scope, value.ElementId));
+        var blobs = snapshot.Blobs.ToDictionary(value => (value.Scope, value.ElementId));
         var objects = snapshot.Objects.ToDictionary(value => (value.Scope, value.GroupElement, value.Ordinal));
         var elements = snapshot.Elements.ToDictionary(value => (value.Scope, value.Element.Id), value => value.Element);
         foreach (var item in snapshot.Elements)
@@ -130,6 +128,12 @@ public sealed partial class PortableArchive
             { if (!cells.Remove((item.Scope, cell.ElementId), out var actual)) throw new StorageCorruptionException("Missing cell index."); Equal(cell, actual); }
             if (parsed.StorageManifest is { } manifest)
             { if (!manifests.Remove((item.Scope, manifest.ElementId), out var actual)) throw new StorageCorruptionException("Missing manifest index."); Equal(manifest, actual); }
+            if (parsed.BlobMetadata is { } metadata)
+            {
+                if (!blobs.Remove((item.Scope, metadata.ElementId), out var actual))
+                    throw new StorageCorruptionException("Missing BLOB index.");
+                Equal(metadata, actual);
+            }
             foreach (var obj in parsed.Objects)
             {
                 if (!objects.Remove((item.Scope, obj.GroupElement, obj.Ordinal), out var actual)) throw new StorageCorruptionException("Missing object index.");
@@ -139,7 +143,7 @@ public sealed partial class PortableArchive
                     throw new StorageCorruptionException("An object references a missing BLOB.");
             }
         }
-        if (revisions.Count + cells.Count + manifests.Count + objects.Count != 0)
+        if (revisions.Count + cells.Count + manifests.Count + objects.Count + blobs.Count != 0)
             throw new StorageCorruptionException("Graph indexes are absent from physical graph bytes.");
         var claims = snapshot.MappingClaims.ToDictionary(value => (value.Scope, value.Serial));
         foreach (var interval in snapshot.MappingIntervals)
@@ -202,41 +206,6 @@ public sealed partial class PortableArchive
 
     private static bool CanonicalPath(string path) => !string.IsNullOrWhiteSpace(path) && path.StartsWith('/') &&
         !path.Contains('\\') && !path.Any(char.IsControl) && path.Split('/').Skip(1).All(segment => segment.Length > 0 && segment is not "." and not "..");
-
-    private async ValueTask ValidatePackageAsync(Stream source, string path, CancellationToken cancellationToken)
-    {
-        string main = Path.GetExtension(path).ToLowerInvariant() switch
-        {
-            ".docx" => "word/document.xml", ".xlsx" => "xl/workbook.xml", ".pptx" => "ppt/presentation.xml",
-            _ => throw new NotSupportedException("Portable file recovery supports DOCX, XLSX and PPTX packages."),
-        };
-        CheckZipDirectory(source, portable: false);
-        using var zip = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true);
-        if (zip.GetEntry("[Content_Types].xml") is null || zip.GetEntry(main) is null)
-            throw new StorageCorruptionException("Recovered package lacks required Office members.");
-        const int blockSize = 64 * 1024;
-        var buffer = ArrayPool<byte>.Shared.Rent(blockSize);
-        try
-        {
-            long expanded = 0;
-            foreach (var entry in zip.Entries)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                StorageLimits.Check("expanded package bytes", checked(expanded + entry.Length), _storage.MaxDocumentBytes);
-                await using var bytes = entry.Open();
-                long actual = 0;
-                int read;
-                while ((read = await bytes.ReadAsync(buffer.AsMemory(0, blockSize), cancellationToken)) != 0)
-                {
-                    actual += read;
-                    expanded = checked(expanded + read);
-                    StorageLimits.Check("expanded package bytes", expanded, _storage.MaxDocumentBytes);
-                }
-                if (actual != entry.Length) throw new StorageCorruptionException("Recovered package member length mismatch.");
-            }
-        }
-        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
-    }
 
     private static void CheckNamespace(ProviderSnapshot snapshot)
     {

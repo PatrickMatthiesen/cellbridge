@@ -60,7 +60,7 @@ public sealed class CombinedPublicationTests
             file.State.LatestRevisionNumber, "combined-restore", TestActor.Value);
         Assert.False(restore.IsReplay);
         var restored = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(initial.ResourceId)))!;
-        Assert.Equal(initial.Package.Sha256, restored.Package.Sha256);
+        Assert.Equal(initial.Package.PackageDigest, restored.Package.PackageDigest);
         Assert.Equal(file.State.ContentVersion + 1, restored.ContentVersion);
         Assert.Equal(4, restored.Counters.Revisions);
         Assert.Equal(2, restored.Counters.PendingDeliveries);

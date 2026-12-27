@@ -20,10 +20,9 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
     public async Task CheckConfigurationAsync(CellBridgeDbContext db, CancellationToken ct)
     {
         if (!await ValidateDatabaseConfigurationAsync(db, ct))
-            throw new StorageUnavailableException("Storage requires fsync=on and exactly schema version 11.");
+            throw new StorageUnavailableException("Storage requires fsync=on and exactly schema version 1.");
     }
     public bool IsDatabaseException(Exception ex) => PostgreSqlDatabase.IsDatabaseException(ex);
-    public void ValidateNamespaceFields(DocumentRow row, DocumentNamespaceState state) { }
     // INSERT ON CONFLICT waits on the exact unique object key. No advisory creation lock is needed.
     public Task ContentAsync(CellBridgeDbContext db, string key, CancellationToken ct) => Task.CompletedTask;
     public async Task<bool> InsertObjectAsync(CellBridgeDbContext db, ContentHandle handle, CancellationToken ct)
@@ -39,8 +38,19 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
     {
         var valid = await ValidateDatabaseConfigurationAsync(context, cancellationToken);
         if (!valid)
-            throw new StorageUnavailableException("Storage requires fsync=on and exactly schema version 11.");
+            throw new StorageUnavailableException("Storage requires fsync=on and exactly schema version 1.");
         await ConfigureSettingsAsync(context, cancellationToken);
+    }
+
+    internal static async Task ValidateRecoverySchemaAsync(NpgsqlConnection connection,
+        NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT count(*) = 1 AND min(version) = 1 AND max(version) = 1
+            FROM cellbridge_recovery_schema
+            """, connection, transaction);
+        if (await command.ExecuteScalarAsync(cancellationToken) is not true)
+            throw new StorageUnavailableException("Unsupported recovery schema; version 1 is required.");
     }
 
     private static Task ConfigureSettingsAsync(CellBridgeDbContext context, CancellationToken cancellationToken)
@@ -53,7 +63,7 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
 
     private static Task<bool> ValidateDatabaseConfigurationAsync(CellBridgeDbContext context,
         CancellationToken cancellationToken) => context.Database.SqlQueryRaw<bool>("""
-            SELECT count(*) = 1 AND min(version) = 11 AND max(version) = 11
+            SELECT count(*) = 1 AND min(version) = 1 AND max(version) = 1
                 AND current_setting('fsync') = 'on' AS "Value"
             FROM cellbridge_schema
             """).SingleAsync(cancellationToken);

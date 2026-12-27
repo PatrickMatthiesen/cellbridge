@@ -33,11 +33,16 @@ public sealed class ExternalRevisionPublisher(StorageProvider provider, IExterna
         ExternalDeliveryResult result;
         try
         {
-            Stream stream;
-            try { stream = await provider.OpenSelectedPackageAsync(read.Current, read.Revision.Package, timeout.Token); }
+            await using var staged = CellBridgeDocumentService.OpenSaveStagingStream();
+            Stream source;
+            try { source = await provider.OpenSelectedPackageAsync(read.Current, read.Revision.Package, timeout.Token); }
             catch (KeyNotFoundException) { return PublicationAttempt.Superseded; }
-            await using (stream)
-                result = await destination.CompareExchangeAsync(request, stream, timeout.Token);
+            await using (source)
+                await CellBridgeDocumentService.CopyVerifiedPackageAsync(source, read.Revision.Package, staged, timeout.Token);
+            await staged.FlushAsync(timeout.Token);
+            staged.Position = 0;
+            timeout.Token.ThrowIfCancellationRequested();
+            result = await destination.CompareExchangeAsync(request, staged, timeout.Token);
         }
         catch (StorageCorruptionException)
         {

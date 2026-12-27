@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using CellBridge.AspNetCore;
 using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
@@ -39,9 +38,7 @@ public sealed class SavePayloadOwnershipTests
             (_, id, _) => admitted ? throw new InvalidOperationException("Admitted elements were read twice.")
                 : ValueTask.FromResult(elements[id]), parsed, default);
         using var scratch = new RecordingStream();
-        var result = await IndexedDocumentGraph.WritePackageAsync(file, scratch, bytes.Length, default);
-        Assert.Equal(bytes.Length, result.Length);
-        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(bytes)), result.Sha256);
+        Assert.Equal(bytes.Length, await file.MaterializeToAsync(scratch, bytes.Length));
         Assert.True(MemoryMarshal.TryGetArray(Assert.Single(scratch.Chunks), out var segment));
         Assert.Same(payload, segment.Array);
         Assert.True(segment.AsSpan().SequenceEqual(bytes));

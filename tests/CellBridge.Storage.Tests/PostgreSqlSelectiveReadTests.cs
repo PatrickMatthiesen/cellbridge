@@ -19,7 +19,7 @@ public sealed class PostgreSqlSelectiveReadTests
             new(new PostgreSqlStateStore(source), new PostgreSqlContentStore(source))));
 
     [PostgreSqlFact]
-    public Task UnsignedRevisionReadsUseNormalizedRowsAndIgnoreUnrelatedLegacySnapshots() =>
+    public Task UnsignedRevisionReadsUseNormalizedRows() =>
         BudgetAndQueryTests.WithDatabase(new(), async source =>
         {
             var content = new PostgreSqlContentStore(source); var memory = new InMemoryDocumentRepository(content);
@@ -39,8 +39,6 @@ public sealed class PostgreSqlSelectiveReadTests
                 { StoredBytes = NormalizedDocumentRecovery.StoredBytes(snapshot) } } } };
             IDocumentRepository store = new PostgreSqlStateStore(source);
             await store.ImportRecoveryAsync(new([snapshot], []), new(Guid.NewGuid(), new string('a', 64), 1, 1));
-            await using (var corrupt = source.CreateCommand("INSERT INTO cellbridge_states VALUES ($1,0,'not JSON')"))
-            { corrupt.Parameters.AddWithValue(Guid.NewGuid()); await corrupt.ExecuteNonQueryAsync(); }
             Assert.NotNull(await store.FindAsync(new DocumentIdentity.Resource(head.ResourceId)));
             var page = (await store.ReadRevisionsAsync(head.ResourceId, 0, 1))!;
             Assert.Equal(ulong.MaxValue, Assert.Single(page.Revisions).RevisionNumber); Assert.Equal(1, page.NextOffset);
@@ -103,33 +101,4 @@ public sealed class PostgreSqlSelectiveReadTests
                     Assert.Equal(PortabilityTests.CanonicalSnapshots([snapshot]), PortabilityTests.CanonicalSnapshots([(await repository.ExportDocumentAsync(head.ResourceId))!]));
                 });
         });
-    [PostgreSqlFact]
-    public Task Schema5MigrationPreservesLegacySnapshotsAndBuildsNormalizedReads() =>
-        EfPostgreSqlMigrationTests.WithEmptyDatabase(async source =>
-        {
-            var content = new InMemoryContentStore(); var state = await LegacyStorageFixture.CreateAsync(content, "/schema5.docx", MinimalDocx.Create());
-            state = (await LegacyStorageFixture.SaveAsync(state, content, MinimalDocx.Create("second"))).State;
-            await LegacyPostgreSqlFixture.SeedAsync(source, content, [state], 5, expandedJson: false);
-            await using (var remove = source.CreateCommand("DROP TABLE cellbridge_read_heads,cellbridge_revision_summaries")) await remove.ExecuteNonQueryAsync();
-            var before = await SnapshotJson(source); var store = new PostgreSqlStateStore(source); await store.InitializeAsync();
-            Assert.Equal(before, await SnapshotJson(source));
-            var repository = (IDocumentRepository)store; Assert.Equal(2, (await repository.ReadRevisionsAsync(state.ResourceId, 0, 10))!.Revisions.Length);
-            Assert.Equal(state.Content.Sha256, (await repository.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!.Package.Sha256);
-        });
-    [PostgreSqlFact]
-    public Task FailedSchema5MigrationRollsBackVersionTablesAndOriginalJson() =>
-        EfPostgreSqlMigrationTests.WithEmptyDatabase(async source =>
-        {
-            var content = new InMemoryContentStore(); var state = await LegacyStorageFixture.CreateAsync(content, "/schema5-invalid.docx", MinimalDocx.Create());
-            await LegacyPostgreSqlFixture.SeedAsync(source, content, [state], 5, expandedJson: false);
-            await using (var corrupt = source.CreateCommand("DROP TABLE cellbridge_read_heads,cellbridge_revision_summaries; UPDATE cellbridge_states SET state_json='not JSON'")) await corrupt.ExecuteNonQueryAsync();
-            await Assert.ThrowsAsync<StorageCorruptionException>(() => new PostgreSqlStateStore(source).InitializeAsync());
-            await using var check = source.CreateCommand("SELECT version=5 AND to_regclass('cellbridge_repository_heads') IS NULL AND to_regclass('cellbridge_read_heads') IS NULL FROM cellbridge_schema");
-            Assert.Equal(true, await check.ExecuteScalarAsync()); Assert.Equal("not JSON", Assert.Single(await SnapshotJson(source)));
-        });
-    private static async Task<string[]> SnapshotJson(NpgsqlDataSource source)
-    {
-        var rows = new List<string>(); await using var command = source.CreateCommand("SELECT state_json FROM cellbridge_states ORDER BY resource_id,state_version");
-        await using var reader = await command.ExecuteReaderAsync(); while (await reader.ReadAsync()) rows.Add(reader.GetString(0)); return rows.ToArray();
-    }
 }

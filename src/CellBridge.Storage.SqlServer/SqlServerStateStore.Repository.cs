@@ -30,6 +30,8 @@ public sealed partial class SqlServerStateStore : IDocumentRepository, IIndexedS
         repository.ReadPartitionAsync(id, request, ct);
     ValueTask<SavePreparationRead?> IDocumentRepository.PrepareSaveAsync(Guid id, SavePreparationRequest request, CancellationToken ct) =>
         repository.PrepareSaveAsync(id, request, ct);
+    ValueTask<ValidatedZipIndex?> IDocumentRepository.ReadPackageIndexAsync(Guid id, long lifecycleGeneration, string packageDigest, CancellationToken ct) =>
+        repository.ReadPackageIndexAsync(id, lifecycleGeneration, packageDigest, ct);
     ValueTask<CreateResult> IDocumentRepository.CreateAsync(PreparedDocumentCreate create, CancellationToken ct) =>
         repository.CreateAsync(create, ct);
     ValueTask<ControlResult> IDocumentRepository.ExecuteControlAsync(DocumentControlCommand command, CancellationToken ct) =>
@@ -65,6 +67,8 @@ public sealed partial class SqlServerStateStore : IDocumentRepository, IIndexedS
         repository.ReadMappingClaimsAsync(scope, serials, ct);
     ValueTask<ImmutableArray<IndexedStorageMapping>> IIndexedSaveSource.ReadMappingsAsync(IndexedGraphScope scope, long sequence, CancellationToken ct) =>
         repository.ReadMappingsAsync(scope, sequence, ct);
+    ValueTask<ImmutableArray<IndexedBlobMetadata>> IIndexedSaveSource.ReadBlobMetadataAsync(IndexedGraphScope scope, IReadOnlyCollection<ExtendedId> ids, CancellationToken ct) =>
+        repository.ReadBlobMetadataAsync(scope, ids, ct);
     ValueTask<NormalizedDocumentSnapshot?> IIndexedRepositoryRecovery.ExportDocumentAsync(Guid resourceId, CancellationToken ct) =>
         repository.ExportDocumentAsync(resourceId, ct);
     ValueTask IProviderRecoveryStore.CheckRecoveryAsync(CancellationToken ct) => repository.CheckRecoveryAsync(ct);

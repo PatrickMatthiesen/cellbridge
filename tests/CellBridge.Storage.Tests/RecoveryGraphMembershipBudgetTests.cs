@@ -26,7 +26,11 @@ public sealed class RecoveryGraphMembershipBudgetTests
     {
         var provider = StorageTestDocuments.Memory();
         var service = new CellBridgeDocumentService(provider);
-        var initialBytes = MinimalDocx.Create(new string('a', 20000));
+        // Pad the archive comment so this test isolates the compressed package limit.
+        var archive = MinimalDocx.Create("original");
+        var initialBytes = new byte[archive.Length + 4096];
+        archive.CopyTo(initialBytes, 0);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(initialBytes.AsSpan(archive.Length - 2), 4096);
         var first = (await service.CreateAsync("/history.docx", initialBytes, TestActor.Value))!;
         var smaller = MinimalDocx.Create("small");
         Assert.True(initialBytes.Length > smaller.Length);

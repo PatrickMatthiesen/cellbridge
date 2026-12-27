@@ -50,8 +50,8 @@ Stored receipts are scoped by partition and owner. Metadata retry identity uses
 the uploaded index ID plus a normalized operation digest. Exact retries reproduce
 the stored acknowledgement after provider recreation. Reusing an accepted identity
 for different changes fails; superseded metadata receipts fail coherency. File and
-metadata publication retain each other's current receipts. Legacy receipt JSON
-defaults to file semantics without changing its positional public constructor.
+metadata publication retain each other's current receipts. Each stored
+operation identity includes its lifecycle generation, family and partition.
 
 Publication checks access and lock authority at provider time before preparation,
 then rechecks current access, lifecycle generation, the original coordination epoch,

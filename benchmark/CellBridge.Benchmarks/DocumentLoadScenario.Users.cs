@@ -272,7 +272,7 @@ internal sealed partial class DocumentLoadScenario
             var initialIndex = document.Initial.Package.Root.StorageIndex;
             if (!view.Wire.Index.Equals(StorageIds.Restore(initialIndex)))
                 throw new InvalidDataException("The opened file has no acknowledged content hash.");
-            expected = document.Initial.Package.Sha256;
+            expected = document.Initial.Package.ContentSha256 ?? throw new InvalidDataException("Missing initial content digest.");
         }
         var bytes = await session.Transport.Http!.GetByteArrayAsync(document.Initial.Path, cancellationToken);
         if (bytes.Length != payload.Length || !Convert.ToHexString(SHA256.HashData(bytes)).Equals(expected, StringComparison.OrdinalIgnoreCase))

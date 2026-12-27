@@ -16,14 +16,14 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261029120000_DocumentContentStaging";
+    public override string LastMigrationId => "20261227120000_InitialNormalizedDocumentStorage";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
 #pragma warning disable 612, 618
         modelBuilder
             .HasDefaultSchema("cellbridge_documents")
-            .HasAnnotation("ProductVersion", "11.0.0-rc.2.26504.105")
+            .HasAnnotation("ProductVersion", "11.0.1")
             .HasAnnotation("Relational:MaxIdentifierLength", 128);
 
         SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
@@ -52,39 +52,6 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                     });
             });
 
-        modelBuilder.Entity("CellBridge.Storage.Shared.DocumentRow", b =>
-            {
-                b.Property<Guid>("ResourceId")
-                    .HasColumnType("uniqueidentifier");
-
-                b.Property<bool>("IsDeleted")
-                    .HasColumnType("bit");
-
-                b.Property<byte[]>("PathHash")
-                    .IsRequired()
-                    .HasColumnType("binary(32)");
-
-                b.Property<byte[]>("PathKey")
-                    .IsRequired()
-                    .HasColumnType("varbinary(max)");
-
-                b.Property<int>("RetiredPathCount")
-                    .HasColumnType("int");
-
-                b.Property<long>("StateVersion")
-                    .IsConcurrencyToken()
-                    .HasColumnType("bigint");
-
-                b.HasKey("ResourceId");
-
-                b.HasIndex("PathHash");
-
-                b.ToTable("documents", "cellbridge_documents", t =>
-                    {
-                        t.HasCheckConstraint("documents_version", "[StateVersion] >= 0");
-                    });
-            });
-
         modelBuilder.Entity("CellBridge.Storage.Shared.ObjectRow", b =>
             {
                 b.Property<string>("ObjectKey")
@@ -105,33 +72,6 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("objects", "cellbridge_documents", t =>
                     {
                         t.HasCheckConstraint("objects_length", "[Length] >= 0");
-                    });
-            });
-
-        modelBuilder.Entity("CellBridge.Storage.Shared.ReadHeadRow", b =>
-            {
-                b.Property<Guid>("ResourceId")
-                    .HasColumnType("uniqueidentifier");
-
-                b.Property<long>("LifecycleGeneration")
-                    .HasColumnType("bigint");
-
-                b.Property<byte[]>("MetadataJson")
-                    .IsRequired()
-                    .HasColumnType("varbinary(max)")
-                    .HasColumnName("Data");
-
-                b.Property<int>("RevisionCount")
-                    .HasColumnType("int");
-
-                b.Property<long>("StateVersion")
-                    .HasColumnType("bigint");
-
-                b.HasKey("ResourceId");
-
-                b.ToTable("metadata", "cellbridge_documents", t =>
-                    {
-                        t.HasCheckConstraint("metadata_revisions", "[RevisionCount] > 0 AND [LifecycleGeneration] > 0");
                     });
             });
 
@@ -432,8 +372,8 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                     .IsRequired()
                     .ValueGeneratedOnAddOrUpdate()
                     .HasColumnType("nvarchar(384)")
-                    .UseCollation("Latin1_General_100_BIN2")
-                    .HasComputedColumnSql("ISNULL(CONVERT(nvarchar(384), [PathKey]), N'') COLLATE Latin1_General_100_BIN2");
+                    .HasComputedColumnSql("ISNULL(CONVERT(nvarchar(384), [PathKey]), N'') COLLATE Latin1_General_100_BIN2")
+                    .UseCollation("Latin1_General_100_BIN2");
 
                 b.Property<int>("PendingDeliveries")
                     .HasColumnType("int");
@@ -447,12 +387,12 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.HasIndex("IsDeleted", "PathHash")
                     .HasDatabaseName("IX_repository_heads_0");
 
-                b.HasIndex("IsDeleted", "DeliveryBlocked", "PendingDeliveries", "ResourceId")
-                    .HasDatabaseName("IX_repository_heads_1");
-
                 b.HasIndex("PathPrefix", "ResourceId")
                     .HasDatabaseName("IX_repository_heads_catalog")
                     .HasFilter("[IsDeleted] = 0");
+
+                b.HasIndex("IsDeleted", "DeliveryBlocked", "PendingDeliveries", "ResourceId")
+                    .HasDatabaseName("IX_repository_heads_1");
 
                 b.ToTable("repository_heads", "cellbridge_documents");
             });
@@ -588,6 +528,29 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("repository_mappings", "cellbridge_documents");
             });
 
+        modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryPackageIndexRow", b =>
+            {
+                b.Property<Guid>("ResourceId")
+                    .HasColumnType("uniqueidentifier");
+
+                b.Property<long>("Lifecycle")
+                    .HasColumnType("bigint");
+
+                b.Property<string>("PackageDigest")
+                    .HasMaxLength(64)
+                    .IsUnicode(false)
+                    .HasColumnType("varchar(64)");
+
+                b.Property<byte[]>("Json")
+                    .IsRequired()
+                    .HasColumnType("varbinary(max)");
+
+                b.HasKey("ResourceId", "Lifecycle", "PackageDigest")
+                    .HasName("PK_repository_package_indexes");
+
+                b.ToTable("repository_package_indexes", "cellbridge_documents");
+            });
+
         modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryPartitionRow", b =>
             {
                 b.Property<Guid>("ResourceId")
@@ -676,6 +639,14 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
 
         modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryReferenceRow", b =>
             {
+                b.Property<Guid>("ResourceId")
+                    .HasColumnType("uniqueidentifier");
+
+                b.Property<string>("ObjectKey")
+                    .HasMaxLength(64)
+                    .IsUnicode(false)
+                    .HasColumnType("varchar(64)");
+
                 b.Property<long>("AdmissionBytes")
                     .ValueGeneratedOnAdd()
                     .HasColumnType("bigint")
@@ -685,14 +656,6 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                     .ValueGeneratedOnAdd()
                     .HasColumnType("bit")
                     .HasDefaultValue(false);
-
-                b.Property<Guid>("ResourceId")
-                    .HasColumnType("uniqueidentifier");
-
-                b.Property<string>("ObjectKey")
-                    .HasMaxLength(64)
-                    .IsUnicode(false)
-                    .HasColumnType("varchar(64)");
 
                 b.Property<long>("Length")
                     .HasColumnType("bigint");
@@ -768,52 +731,6 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("repository_visibility", "cellbridge_documents");
             });
 
-        modelBuilder.Entity("CellBridge.Storage.Shared.RevisionSummaryRow", b =>
-            {
-                b.Property<Guid>("ResourceId")
-                    .HasColumnType("uniqueidentifier");
-
-                b.Property<long>("LifecycleGeneration")
-                    .HasColumnType("bigint");
-
-                b.Property<decimal>("RevisionNumber")
-                    .HasPrecision(20)
-                    .HasColumnType("decimal(20,0)");
-
-                b.Property<byte[]>("SummaryJson")
-                    .IsRequired()
-                    .HasColumnType("varbinary(max)")
-                    .HasColumnName("Data");
-
-                b.HasKey("ResourceId", "LifecycleGeneration", "RevisionNumber");
-
-                b.ToTable("revisions", "cellbridge_documents", t =>
-                    {
-                        t.HasCheckConstraint("revisions_number", "[RevisionNumber] BETWEEN 1 AND 18446744073709551615 AND [LifecycleGeneration] > 0");
-                    });
-            });
-
-        modelBuilder.Entity("CellBridge.Storage.Shared.StateRow", b =>
-            {
-                b.Property<Guid>("ResourceId")
-                    .HasColumnType("uniqueidentifier");
-
-                b.Property<long>("StateVersion")
-                    .HasColumnType("bigint");
-
-                b.Property<byte[]>("StateJson")
-                    .IsRequired()
-                    .HasColumnType("varbinary(max)")
-                    .HasColumnName("Data");
-
-                b.HasKey("ResourceId", "StateVersion");
-
-                b.ToTable("snapshots", "cellbridge_documents", t =>
-                    {
-                        t.HasCheckConstraint("snapshots_version", "[StateVersion] >= 0");
-                    });
-            });
-
         modelBuilder.Entity("CellBridge.Storage.SqlServer.DocumentSchema", b =>
             {
                 b.Property<int>("Id")
@@ -833,31 +750,8 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                     new
                     {
                         Id = 1,
-                        Version = 6
+                        Version = 1
                     });
-            });
-
-        modelBuilder.Entity("CellBridge.Storage.SqlServer.PathReservation", b =>
-            {
-                b.Property<Guid>("ResourceId")
-                    .HasColumnType("uniqueidentifier");
-
-                b.Property<int>("Ordinal")
-                    .HasColumnType("int");
-
-                b.Property<byte[]>("PathHash")
-                    .IsRequired()
-                    .HasColumnType("binary(32)");
-
-                b.Property<byte[]>("PathKey")
-                    .IsRequired()
-                    .HasColumnType("varbinary(max)");
-
-                b.HasKey("ResourceId", "Ordinal");
-
-                b.HasIndex("PathHash");
-
-                b.ToTable("reservations", "cellbridge_documents");
             });
 
         modelBuilder.Entity("CellBridge.Storage.Shared.ChunkRow", b =>

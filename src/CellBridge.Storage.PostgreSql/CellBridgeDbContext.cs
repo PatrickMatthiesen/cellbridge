@@ -7,19 +7,13 @@ public sealed class CellBridgeDbContext(DbContextOptions<CellBridgeDbContext> op
 {
     internal const string MigrationsHistoryTable = "__CellBridgeDocumentMigrationsHistory";
     internal DbSet<SchemaVersionRow> SchemaVersions => Set<SchemaVersionRow>();
-    internal DbSet<DocumentRow> Documents => Set<DocumentRow>();
-    internal DbSet<StateRow> States => Set<StateRow>();
-    internal DbSet<ReadHeadRow> ReadHeads => Set<ReadHeadRow>();
-    internal DbSet<RevisionSummaryRow> RevisionSummaries => Set<RevisionSummaryRow>();
     internal DbSet<ObjectRow> Objects => Set<ObjectRow>();
     internal DbSet<ChunkRow> Chunks => Set<ChunkRow>();
     internal DbSet<RecoverySchemaRow> RecoverySchema => Set<RecoverySchemaRow>();
     internal DbSet<RecoveryReceiptRow> RecoveryReceipts => Set<RecoveryReceiptRow>();
     internal static int OctetLength(string value) => throw new InvalidOperationException("Database translation only.");
 
-    protected override void OnModelCreating(ModelBuilder modelBuilder) => ConfigureModel(modelBuilder);
-
-    internal static void ConfigureModel(ModelBuilder modelBuilder)
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         RepositoryModel.Configure(modelBuilder, true);
         modelBuilder.HasDbFunction(() => DocumentSql.ClockUtc())
@@ -32,50 +26,6 @@ public sealed class CellBridgeDbContext(DbContextOptions<CellBridgeDbContext> op
             entity.ToTable("cellbridge_schema");
             entity.HasKey(row => row.Version).HasName("cellbridge_schema_pkey");
             entity.Property(row => row.Version).HasColumnName("version").ValueGeneratedNever();
-        });
-        modelBuilder.Entity<DocumentRow>(entity =>
-        {
-            entity.ToTable("cellbridge_documents");
-            entity.Ignore(row => row.PathHash);
-            entity.Ignore(row => row.RetiredPathCount);
-            entity.HasKey(row => row.ResourceId).HasName("cellbridge_documents_pkey");
-            entity.Property(row => row.ResourceId).HasColumnName("resource_id").ValueGeneratedNever();
-            entity.Property(row => row.PathKey).HasColumnName("path_key").UseCollation("C");
-            entity.Property(row => row.StateVersion).HasColumnName("state_version");
-            entity.Property(row => row.IsDeleted).HasColumnName("is_deleted").HasDefaultValue(false);
-            entity.HasIndex(row => row.PathKey).IsUnique().HasDatabaseName("cellbridge_live_paths")
-                .HasFilter("NOT is_deleted");
-        });
-        modelBuilder.Entity<StateRow>(entity =>
-        {
-            entity.ToTable("cellbridge_states");
-            entity.HasKey(row => new { row.ResourceId, row.StateVersion }).HasName("cellbridge_states_pkey");
-            entity.Property(row => row.ResourceId).HasColumnName("resource_id").ValueGeneratedNever();
-            entity.Property(row => row.StateVersion).HasColumnName("state_version");
-            entity.Property(row => row.StateJson).HasColumnName("state_json");
-        });
-        modelBuilder.Entity<ReadHeadRow>(entity =>
-        {
-            entity.ToTable("cellbridge_read_heads", table => table.HasCheckConstraint(
-                "cellbridge_read_heads_revision_count_check", "revision_count > 0"));
-            entity.HasKey(row => row.ResourceId).HasName("cellbridge_read_heads_pkey");
-            entity.Property(row => row.ResourceId).HasColumnName("resource_id").ValueGeneratedNever();
-            entity.Property(row => row.StateVersion).HasColumnName("state_version");
-            entity.Property(row => row.LifecycleGeneration).HasColumnName("lifecycle_generation");
-            entity.Property(row => row.RevisionCount).HasColumnName("revision_count");
-            entity.Property(row => row.MetadataJson).HasColumnName("metadata_json");
-        });
-        modelBuilder.Entity<RevisionSummaryRow>(entity =>
-        {
-            entity.ToTable("cellbridge_revision_summaries", table => table.HasCheckConstraint(
-                "cellbridge_revision_summaries_revision_number_check",
-                "revision_number BETWEEN 1 AND 18446744073709551615"));
-            entity.HasKey(row => new { row.ResourceId, row.LifecycleGeneration, row.RevisionNumber })
-                .HasName("cellbridge_revision_summaries_pkey");
-            entity.Property(row => row.ResourceId).HasColumnName("resource_id");
-            entity.Property(row => row.LifecycleGeneration).HasColumnName("lifecycle_generation");
-            entity.Property(row => row.RevisionNumber).HasColumnName("revision_number").HasPrecision(20, 0);
-            entity.Property(row => row.SummaryJson).HasColumnName("summary_json");
         });
         modelBuilder.Entity<ObjectRow>(entity =>
         {
@@ -96,8 +46,6 @@ public sealed class CellBridgeDbContext(DbContextOptions<CellBridgeDbContext> op
             entity.HasOne<ObjectRow>().WithMany().HasForeignKey(row => row.ObjectKey)
                 .OnDelete(DeleteBehavior.NoAction).HasConstraintName("cellbridge_chunks_object_key_fkey");
         });
-
-
         modelBuilder.Entity<RecoverySchemaRow>(entity =>
         {
             entity.ToTable("cellbridge_recovery_schema");

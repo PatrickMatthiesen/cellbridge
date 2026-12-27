@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using CellBridge.FssHttpB;
+using CellBridge.Storage.Abstractions;
 using FileObject = CellBridge.FssHttpB.FileObjectGroupSerializer.FileObject;
 
 namespace CellBridge.Client;
@@ -82,7 +83,73 @@ internal sealed class DocumentSessionGraph
         }
     }
 
-    internal FsshttpbCellRequest CreateSave(CellId cell, byte[] package, long maxBytes)
+    private readonly record struct SaveChunk(ReadOnlyMemory<byte> Content, FileChunkSlice? Retained = null)
+    {
+        public (int Length, string Sha256) Digest => Retained is { } slice
+            ? (slice.Length, slice.DataSha256)
+            : (Content.Length, Convert.ToHexStringLower(SHA256.HashData(Content.Span)));
+    }
+
+    private readonly record struct EditChunk(ZipSegment Segment, FileChunkSlice? Retained = null)
+    {
+        internal SaveChunk Read(ChunkMapStream parent, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Retained is { } slice)
+                return new(default, slice);
+            if (!Segment.IsSource)
+                return new(Segment.Literal);
+
+            var edge = new byte[Segment.Length];
+            parent.Position = Segment.SourceOffset;
+            parent.ReadExactly(edge);
+            return new(edge);
+        }
+    }
+
+    private sealed record RetainedChunks(ExGuid BaseRevision, HashSet<Guid> Namespaces,
+        Dictionary<(int Length, string Sha256), FileChunkSlice> ByDigest);
+
+    // Formula results must use the exact same cache key before and after the
+    // save is published, without hashing the unchanged portions of the ZIP.
+    internal static string ComputeEditDigest(CompositePackageStream edit) =>
+        ChunkTreeDigest.Compute(PlanEditChunks(edit, default).Select(chunk => chunk.Read(edit.ParentStream, default).Digest));
+
+    internal (FsshttpbCellRequest Request, string PackageDigest) CreateSave(CellId cell, byte[] package, long maxBytes) =>
+        BuildSave(Index, cell, package.Length, ChunkPackage(package), maxBytes, this);
+
+    internal static (FsshttpbCellRequest Request, string PackageDigest) CreateDeltaSave(DataElement index, CellId cell,
+        CompositePackageStream edit, long maxBytes, CancellationToken cancellationToken)
+    {
+        // Inspect the retained bindings before reading any cut edges or assigning IDs.
+        var plan = PlanEditChunks(edit, cancellationToken);
+        var baseRevision = ExGuid.Null;
+        var namespaces = new HashSet<Guid>();
+        var byDigest = new Dictionary<(int Length, string Sha256), FileChunkSlice>();
+        foreach (var chunk in plan)
+        {
+            if (chunk.Retained is not { LeafNodeObjectId: { } leaf } slice)
+                continue;
+            if (!slice.CanReuseObjectGroup && baseRevision.IsNull)
+            {
+                // Other declarations in a retained group can depend on groups we are
+                // replacing, or be shadowed in the parent revision. Inherit those
+                // effective bindings without relisting their groups.
+                if (edit.ParentPackage?.Root.Revision is not { } parent || IndexedDocumentGraph.IsNull(parent))
+                    throw new InvalidDataException("A mixed object group requires a selected parent revision.");
+                baseRevision = IndexedDocumentGraph.Restore(parent);
+            }
+            namespaces.Add(slice.DataGroupElement.Guid);
+            namespaces.Add(slice.DataObjectId.Guid);
+            namespaces.Add(leaf.Guid);
+            byDigest.TryAdd((slice.Length, slice.DataSha256), slice);
+        }
+        return BuildSave(index, cell, edit.Length, plan.Select(chunk => chunk.Read(edit.ParentStream, cancellationToken)),
+            maxBytes, null, new(baseRevision, namespaces, byDigest));
+    }
+
+    private static (FsshttpbCellRequest Request, string PackageDigest) BuildSave(DataElement index, CellId cell, long length,
+        IEnumerable<SaveChunk> chunks, long maxBytes, DocumentSessionGraph? current, RetainedChunks? reuse = null)
     {
         var updateId = Guid.NewGuid();
         var indexId = new ExGuid(1, updateId);
@@ -91,7 +158,7 @@ internal sealed class DocumentSessionGraph
         var revisionManifest = new ExGuid(4, updateId);
         var rootGroup = new ExGuid(5, updateId);
         var rootObject = new ExGuid(6, updateId);
-        var mappings = StorageIndexPatch.Read(Index);
+        var mappings = StorageIndexPatch.Read(index);
         var manifest = mappings.Single(mapping => mapping.Type == StreamObjectTypeHeaderStart.StorageIndexManifestMapping);
         var updates = new StorageIndexMapping[]
         {
@@ -103,47 +170,57 @@ internal sealed class DocumentSessionGraph
         var elements = new DataElementPackage();
         var groups = new HashSet<ExGuid>();
         var leaves = new List<ExGuid>();
+        var merkleLeaves = new List<(int Length, string Sha256)>();
+        var baseRevision = reuse?.BaseRevision ?? ExGuid.Null;
+        var renamedChunks = new Dictionary<Guid, Guid>();
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        Span<byte> digest = stackalloc byte[32];
-        foreach (var chunk in ChunkPackage(package))
+        foreach (var part in chunks)
         {
-            // The group identity includes a format domain so it identifies the framed
-            // objects as well as the bytes they represent.
-            hash.AppendData("CellBridge client chunk v1"u8);
-            hash.AppendData(chunk.Span);
-            hash.GetHashAndReset(digest);
-            var chunkId = new Guid(digest[..16]);
-            var group = new ExGuid(1, chunkId);
-            var leaf = new ExGuid(2, chunkId);
-            leaves.Add(leaf);
-            if (groups.Add(group) && !_elements.ContainsKey(group))
+            var digest = part.Digest;
+            merkleLeaves.Add(digest);
+            var retained = part.Retained;
+            if (retained is null && reuse is not null && reuse.ByDigest.TryGetValue(digest, out var matching))
+                retained = matching;
+            if (retained is { LeafNodeObjectId: { } leafId, LeafNodeGroupElement: { } groupId })
             {
-                var bytes = new ExGuid(3, chunkId);
-                var signature = SHA1.HashData(chunk.Span);
-                elements.DataElements.Add(BuildGroup(group,
-                    new(leaf, FsshttpdNodeSerializer.SerializeSimpleLeaf((ulong)chunk.Length, signature), [bytes]),
-                    new(bytes, chunk, [])));
+                leaves.Add(IndexedDocumentGraph.Restore(leafId));
+                if (baseRevision.IsNull)
+                    groups.Add(IndexedDocumentGraph.Restore(groupId));
+                continue;
             }
+            var chunk = FileContentPartitionBuilder.IdentifyChunk(hash, part.Content.Span);
+            if (!baseRevision.IsNull || reuse?.Namespaces.Contains(chunk.Id) == true)
+            {
+                // A fresh namespace keeps new definitions from shadowing an inherited
+                // object or colliding with a declaration in a relisted group.
+                if (!renamedChunks.TryGetValue(chunk.Id, out var id))
+                    renamedChunks.Add(chunk.Id, id = Guid.NewGuid());
+                chunk = new(id);
+            }
+            leaves.Add(chunk.Leaf);
+            if (groups.Add(chunk.Group) && current?._elements.ContainsKey(chunk.Group) != true)
+                elements.DataElements.Add(chunk.CreateGroup(part.Content, SerialNumber.Null));
         }
+        var packageDigest = ChunkTreeDigest.Compute(merkleLeaves);
         elements.DataElements.Add(BuildGroup(rootGroup,
-            new FileObject(rootObject, FsshttpdNodeSerializer.SerializeSimpleRoot((ulong)package.Length), leaves)));
+            new FileObject(rootObject, FsshttpdNodeSerializer.SerializeSimpleRoot((ulong)length), leaves)));
         elements.DataElements.Add(StorageManifestBuilder.BuildCellManifestDataElement(cellManifest, SerialNumber.Null, revision));
         elements.DataElements.Add(StorageManifestBuilder.BuildRevisionManifestDataElement(revisionManifest, SerialNumber.Null,
-            revision, ExGuid.Null, new(2, StorageManifestBuilder.RootExtendedGuid), rootObject, groups.Prepend(rootGroup)));
+            revision, baseRevision, new(2, StorageManifestBuilder.RootExtendedGuid), rootObject, groups.Prepend(rootGroup)));
         var applied = new DataElement(DataElementType.StorageIndexDataElementData, indexId, new(updateId, 1))
         {
             Data = StorageIndexPatch.Merge(mappings, updates),
         };
         // A server-assigned serial takes 24 more bytes than a null serial.
-        CheckSize(Size - ElementSize(Index) + ElementSize(applied) +
+        CheckSize((current is null ? 0 : current.Size - ElementSize(index)) + ElementSize(applied) +
             elements.DataElements.Sum(element => ElementSize(element) + 24), maxBytes);
         elements.DataElements.Add(new(DataElementType.StorageIndexDataElementData, indexId, SerialNumber.Null)
         {
             Data = StorageIndexPatch.Serialize(updates),
         });
-        elements.DataElements.Add(Index);
+        elements.DataElements.Add(index);
 
-        return new()
+        return (new()
         {
             DataElementPackage = elements,
             SubRequests =
@@ -154,32 +231,54 @@ internal sealed class DocumentSessionGraph
                     Data = new PutChangesSubRequestData
                     {
                         StorageIndex = indexId,
-                        ExpectedStorageIndex = Index.DataElementExtendedGuid,
+                        ExpectedStorageIndex = index.DataElementExtendedGuid,
                         HasAdditionalFlags = true,
                         AdditionalFlagsBits = 1,
                     },
                 },
             },
-        };
+        }, packageDigest);
     }
 
-    private static IEnumerable<ReadOnlyMemory<byte>> ChunkPackage(ReadOnlyMemory<byte> package)
+    private static IEnumerable<SaveChunk> ChunkPackage(ReadOnlyMemory<byte> package)
     {
-        // Keep the chunks of each large local ZIP record stable when an earlier
-        // record changes size. Pack the small records together.
-        const int chunkSize = FsshttpdChunker.DefaultChunkSize;
-        int start = 0;
-        foreach (int end in RawOfficeZip.LargeRecordBoundaries(package.Span, chunkSize).Append(package.Length))
+        foreach (var (offset, length) in ZipChunking.PlanChunks(package.Span))
+            yield return new(package.Slice(offset, length));
+    }
+
+    private static IEnumerable<EditChunk> PlanEditChunks(CompositePackageStream edit, CancellationToken cancellationToken)
+    {
+        var map = edit.ParentChunkMap;
+        foreach (var segment in edit.Segments)
         {
-            while (start < end)
+            int consumed = 0;
+            while (consumed < segment.Length)
             {
-                int length = Math.Min(chunkSize, end - start);
-                yield return package.Slice(start, length);
-                start += length;
+                cancellationToken.ThrowIfCancellationRequested();
+                int count = Math.Min(segment.Length - consumed, FsshttpdChunker.DefaultChunkSize);
+                if (!segment.IsSource)
+                {
+                    yield return new(ZipSegment.FromBytes(segment.Literal.Slice(consumed, count)));
+                    consumed += count;
+                    continue;
+                }
+
+                long start = segment.SourceOffset + consumed;
+                var slice = map.Slices[map.FindSliceIndex(start)];
+                if (start == slice.StartOffset && slice.Length <= segment.Length - consumed &&
+                    slice.LeafNodeObjectId is not null && slice.LeafNodeGroupElement is not null)
+                {
+                    yield return new(ZipSegment.FromParent(start, slice.Length), slice);
+                    consumed += slice.Length;
+                    continue;
+                }
+
+                // At a cut through an existing leaf, only the surviving edge needs new framing.
+                count = (int)Math.Min(count, slice.StartOffset + slice.Length - start);
+                yield return new(ZipSegment.FromParent(start, count));
+                consumed += count;
             }
         }
-        if (package.IsEmpty)
-            yield return package;
     }
 
     internal DocumentSessionGraph ApplySave(FsshttpbCellRequest request, FsshttpbResponse response,

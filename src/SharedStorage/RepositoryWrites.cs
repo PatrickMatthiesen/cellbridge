@@ -77,7 +77,8 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         if (package.ResourceId != head.ResourceId || package.LifecycleGeneration != head.LifecycleGeneration || package.RevisionNumber == 0 ||
             package.Root.Scope.ResourceId != head.ResourceId || package.Root.Scope.LifecycleGeneration != head.LifecycleGeneration ||
             package.Root.Scope.TargetPartition != 0 || package.ReconstructionVersion != DocumentPackage.CurrentReconstructionVersion ||
-            package.Length < 0 || package.Sha256.Length != 64 || package.Sha256.Any(c => !(c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+            package.Length < 0 || !DocumentPackage.IsValidSha256(package.PackageDigest) ||
+            (package.ContentSha256 is not null && !DocumentPackage.IsValidSha256(package.ContentSha256)))
             throw new StorageCorruptionException("Invalid immutable package descriptor.");
     }
     private async Task<long> AddReferencesAsync(TContext db, Guid id, IEnumerable<ContentHandle> handles, CancellationToken ct)
@@ -233,6 +234,20 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             RevisionNumber = revision.RevisionNumber, Json = json });
         return Encoding.UTF8.GetByteCount(json);
     }
+    private async Task<long> AddPackageIndexAsync(TContext db, DocumentHead head, ValidatedZipIndex? zipIndex, CancellationToken ct)
+    {
+        if (zipIndex is null) return 0;
+        var json = Encode(zipIndex);
+        var existing = await db.Set<RepositoryPackageIndexRow>().FindAsync([head.ResourceId, head.LifecycleGeneration, zipIndex.PackageDigest], ct);
+        if (existing is not null)
+        {
+            if (existing.Json != json) throw new StorageCorruptionException("An immutable package ZIP validation index changed.");
+            return 0;
+        }
+        db.Set<RepositoryPackageIndexRow>().Add(new() { ResourceId = head.ResourceId, Lifecycle = head.LifecycleGeneration,
+            PackageDigest = zipIndex.PackageDigest, Json = json });
+        return Encoding.UTF8.GetByteCount(json);
+    }
     private static async Task<long> WriteControlAsync(TContext db, DocumentControlRead control, CancellationToken ct)
     {
         var id = control.Head.ResourceId;
@@ -290,12 +305,13 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             Encode(create.Partitions.Select(partition => partition.After).Where(partition => partition.Kind != 2).OrderBy(partition => partition.Kind)))
             throw new InvalidDataException("The initial application revision must select the prepared file and metadata partition heads.");
         ValidatePackage(head, head.Package);
-        StorageLimits.Check("document bytes", head.Package.Length, limits.MaxDocumentBytes);
+        DocumentPublicationRules.ValidateInitialPackage(create, limits.MaxDocumentBytes);
         var row = new RepositoryHeadRow { ResourceId = head.ResourceId, PathKey = head.PathKey, PathHash = Hash(head.PathKey), Json = "" };
         db.Set<RepositoryHeadRow>().Add(row);
         long metadataBytes = Encoding.UTF8.GetByteCount(head.PathKey) + await WriteControlAsync(db, new(head, head.CreatedUtc, create.Coordination, create.Editors, create.Partitions.Select(p => p.After).ToImmutableArray()), ct);
         foreach (var partition in create.Partitions) metadataBytes = checked(metadataBytes + (await WritePartitionAsync(db, head, partition, initial: true, ct)).MetadataBytes);
         metadataBytes = checked(metadataBytes + await AddRevisionAsync(db, head, create.InitialRevision, ct));
+        metadataBytes = checked(metadataBytes + await AddPackageIndexAsync(db, head, create.ZipIndex, ct));
         var contentBytes = await AddReferencesAsync(db, head.ResourceId, create.Partitions.SelectMany(p => p.AddedElements).Select(e => e.Payload), ct);
         var counters = new DocumentCounters
         {
@@ -361,7 +377,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
     }
     public async ValueTask<PublicationResult> PublishAsync(PreparedDocumentPublication publication, CancellationToken cancellationToken = default)
     {
-        DocumentPublicationRules.ValidateShape(publication);
+        DocumentPublicationRules.ValidateShape(publication, limits.MaxDocumentBytes);
         await ValidatePayloadsAsync(publication.Partitions, cancellationToken);
         return await PublishCoreAsync(publication, cancellationToken);
     }
@@ -414,6 +430,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             else StorageLimits.Check("document bytes", head.Package.Length, limits.MaxDocumentBytes);
             var pruning = await PruneRevisionsAsync(db, head, publication.Revision, cancellationToken);
             metadata = checked(metadata - pruning.MetadataBytes);
+            metadata = checked(metadata + await AddPackageIndexAsync(db, head, publication.ZipIndex, cancellationToken));
             metadata = checked(metadata + await AddReceiptAsync(db, head.ResourceId, publication.Receipt, cancellationToken));
             var references = publication.NewDocumentReferences.Concat(publication.Partitions.SelectMany(p => p.AddedElements).Select(e => e.Payload));
             if (publication.Receipt.Response is { } response) references = references.Append(response);
@@ -426,7 +443,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                 publication.Revision is null || !publication.Partitions.Any(partition => partition.After.Kind == 0)))
                 throw new InvalidOperationException("A file publication must advance the file version and publish its canonical root and application revision.");
             if (!filePublication && publication.Package is { } metadataPackage &&
-                (metadataPackage.Root != head.Package.Root || metadataPackage.Length != head.Package.Length || metadataPackage.Sha256 != head.Package.Sha256))
+                metadataPackage with { RevisionNumber = head.Package.RevisionNumber } != head.Package)
                 throw new InvalidOperationException("A metadata publication cannot change the selected file root or bytes.");
             var next = publishedControl.Current.Head with { StateVersion = checked(head.StateVersion + 1), ModifiedUtc = filePublication ? publication.RequestedModifiedUtc ?? now : head.ModifiedUtc,
                 ContentVersion = publication.Receipt.ContentVersion, Package = publication.Package ?? head.Package,

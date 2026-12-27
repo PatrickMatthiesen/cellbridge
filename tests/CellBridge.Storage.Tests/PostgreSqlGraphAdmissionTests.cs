@@ -12,29 +12,6 @@ namespace CellBridge.Storage.Tests;
 public sealed class PostgreSqlGraphAdmissionTests
 {
     [PostgreSqlFact]
-    public Task LegacyMembershipBudgetFailureRollsBackAndExactBudgetPreservesHistory() =>
-        EfPostgreSqlMigrationTests.WithEmptyDatabase(async source =>
-        {
-            var oldContent = new InMemoryContentStore();
-            var state = await LegacyStorageFixture.CreateAsync(oldContent, "/membership-migration.docx", MinimalDocx.Create("original"));
-            for (var index = 0; index < 3; index++) state = (await LegacyStorageFixture.SaveAsync(state, oldContent, MinimalDocx.Create("revision " + index))).State;
-            await LegacyPostgreSqlFixture.SeedAsync(source, oldContent, [state], 5, expandedJson: false);
-            var before = await AuthoritativeRows(source); var exact = StorageLimits.GetDecodedGraphMembershipBytes(state);
-            var rejected = new PostgreSqlStorageMigrator(source, new() { MaxDecodedGraphMembershipBytes = exact - 1 });
-            var error = await Assert.ThrowsAsync<StorageQuotaExceededException>(() => rejected.MigrateAsync());
-            Assert.Equal("decoded graph membership bytes", error.Budget); Assert.Equal(before, await AuthoritativeRows(source));
-            await using (var check = source.CreateCommand("SELECT version=5 AND to_regclass('cellbridge_repository_heads') IS NULL FROM cellbridge_schema")) Assert.Equal(true, await check.ExecuteScalarAsync());
-            var limits = new StorageLimits { MaxDecodedGraphMembershipBytes = exact };
-            await new PostgreSqlStorageMigrator(source, limits).MigrateAsync();
-            IDocumentRepository store = new PostgreSqlStateStore(source, limits); var content = new PostgreSqlContentStore(source);
-            var snapshot = (await store.ExportDocumentAsync(state.ResourceId))!; Assert.Equal(state.Revisions.Length, snapshot.ApplicationRevisions.Length);
-            var provider = new StorageProvider(store, content, limits);
-            foreach (var revision in snapshot.ApplicationRevisions)
-                Assert.Equal(await oldContent.ReadVerifiedAsync(state.Revisions.Single(old => old.RevisionNumber == revision.RevisionNumber).Content),
-                    await StorageTestDocuments.PackageAsync(provider, revision.Package));
-            Assert.Equal(before, await AuthoritativeRows(source));
-        });
-    [PostgreSqlFact]
     public Task InvalidAndOverQuotaTypedPlansPreserveAllNormalizedPublicationRows() =>
         BudgetAndQueryTests.WithDatabase(new(), async source =>
         {
@@ -55,11 +32,6 @@ public sealed class PostgreSqlGraphAdmissionTests
             await Assert.ThrowsAsync<StorageQuotaExceededException>(() => restricted.PublishAsync(publication).AsTask());
             Assert.Equal(before, await PublicationRows(source));
         });
-    private static async Task<string> AuthoritativeRows(NpgsqlDataSource source)
-    {
-        await using var command = source.CreateCommand("SELECT jsonb_build_object('documents',(SELECT jsonb_agg(to_jsonb(d) ORDER BY resource_id) FROM cellbridge_documents d),'snapshots',(SELECT jsonb_agg(to_jsonb(s) ORDER BY resource_id,state_version) FROM cellbridge_states s))::text");
-        return (string)(await command.ExecuteScalarAsync())!;
-    }
     private static async Task<string> PublicationRows(NpgsqlDataSource source)
     {
         var tables = new List<string>();

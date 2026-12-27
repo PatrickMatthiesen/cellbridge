@@ -83,18 +83,22 @@ internal static partial class BrowserWorkbook
                     return AddWorksheet(workbook, target.SheetId, edit.Name);
             }
 
-            var updated = workbook.CopyForAuthoring();
+            var parts = workbook.CreatePartEdit();
+            MemoryStream? updated = parts is null ? workbook.CopyForAuthoring() : null;
             try
             {
                 IReadOnlyList<BrowserWorkbookVisuals.ShiftedChart> shiftedCharts = [];
-                using (var document = SpreadsheetDocument.Open(updated, isEditable: true, new OpenSettings
+                var settings = new OpenSettings
                 {
                     // The chart editor writes the chart part directly. Reserializing the
                     // worksheet just because we read its drawing would change other parts.
                     AutoSave = edit.Kind != "updateChart",
                     MaxCharactersInPart = Limits.MaxPartBytes,
                     MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013)
-                }))
+                };
+                using (var package = parts?.Open())
+                using (var document = package is null ? SpreadsheetDocument.Open(updated!, isEditable: true, settings)
+                    : SpreadsheetDocument.Open(package, settings))
                 {
                     if (document.DocumentType != SpreadsheetDocumentType.Workbook ||
                         document.WorkbookPart is not { } book ||
@@ -106,21 +110,25 @@ internal static partial class BrowserWorkbook
                     else
                         shiftedCharts = ApplyAuthoringEdit(workbook, target.SheetId, book, sheet, edit);
                 }
+                updated ??= parts!.Save();
                 if (updated.Length > Limits.MaxPackageBytes)
                     throw InputError("The edited workbook exceeds the browser's file size limit.");
-                if (shiftedCharts.Count > 0)
-                    CompleteShiftedChartCaches(updated, shiftedCharts);
+                if (shiftedCharts.Count > 0 && CompleteShiftedChartCaches(updated, shiftedCharts, parts) && parts is not null)
+                {
+                    updated.Dispose();
+                    updated = parts.Save();
+                }
                 updated.Position = 0;
                 return updated;
             }
             catch (OpenXmlPackageException error)
             {
-                updated.Dispose();
+                updated?.Dispose();
                 throw new InvalidDataException("Open a valid, unencrypted .xlsx workbook in the browser.", error);
             }
             catch
             {
-                updated.Dispose();
+                updated?.Dispose();
                 throw;
             }
         });

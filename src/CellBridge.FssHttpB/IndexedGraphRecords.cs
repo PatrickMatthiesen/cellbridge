@@ -75,13 +75,19 @@ public static class IndexedGraphRecords
 
     public static byte[] ReadBlob(DataElement element) => ReadBlobView(element).ToArray();
 
-    internal static ReadOnlyMemory<byte> ReadBlobView(DataElement element)
+    internal static ReadOnlyMemory<byte> ReadBlobView(DataElement element) => ReadBlobSlice(element).Bytes;
+
+    internal static (int DataOffset, ReadOnlyMemory<byte> Bytes) ReadBlobSlice(DataElement element)
     {
         var reader = Reader(element, DataElementType.ObjectDataBLOBDataElementData);
-        var body = Body(reader, StreamObjectTypeHeaderStart.ObjectDataBLOB);
-        var bytes = body.ReadMemory(body.Remaining);
+        var header = StreamObjectHeaderStart.Parse(reader);
+        if (header.Type != StreamObjectTypeHeaderStart.ObjectDataBLOB)
+            throw new InvalidDataException($"Expected {StreamObjectTypeHeaderStart.ObjectDataBLOB}, got {header.Type}.");
+        if (header.Compound != 0) throw new InvalidDataException("Graph record must not be compound.");
+        int offset = reader.Position;
+        var bytes = reader.ReadMemory(header.Length);
         Empty(reader);
-        return bytes;
+        return (offset, bytes);
     }
 
     private static BinaryReaderEx Reader(DataElement element, DataElementType kind)

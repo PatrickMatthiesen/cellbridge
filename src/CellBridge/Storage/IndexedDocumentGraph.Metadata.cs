@@ -40,17 +40,52 @@ public static partial class IndexedDocumentGraph
                     revision.ObjectGroups.Select(Capture).ToImmutableArray()) };
             case DataElementType.ObjectGroupDataElementData:
                 var objects = parsed?.ReadGroup(id, element) ?? ObjectGroupDataElement.ParseOpaqueViews(element);
-                return new() { ObjectGroupElement = id, Objects = objects.Select((obj, ordinal) => new IndexedObjectDefinition(scope, id,
-                    ordinal, Capture(obj.Declaration.ObjectGuid), obj.Declaration.PartitionId,
-                    obj.ObjectReferences.Select(Capture).ToImmutableArray(), obj.CellReferences.Select(Capture).ToImmutableArray(),
-                    obj.Declaration.BlobReference is { } blob ? Capture(blob) : null)
-                    { DefinitionDigest = ObjectDigest(obj) }).ToImmutableArray() };
+                return new() { ObjectGroupElement = id, Objects = objects.Select((obj, ordinal) => BuildObjectDefinition(scope, id, ordinal, obj)).ToImmutableArray() };
             case DataElementType.ObjectDataBLOBDataElementData:
-                _ = parsed?.ReadBlob(id, element) ?? IndexedGraphRecords.ReadBlobView(element);
-                return new();
+                var (blobOffset, blobBytes) = IndexedGraphRecords.ReadBlobSlice(element);
+                if (parsed is not null) parsed.Blobs.TryAdd(id, blobBytes);
+                if (scope.TargetPartition != 0)
+                    return new();
+                _ = ObjectGroupDataElement.TryParseNode(blobBytes, out var blobNode, out var blobMalformed);
+                return new()
+                {
+                    BlobMetadata = new IndexedBlobMetadata(scope, id, blobOffset, blobBytes.Length,
+                        Convert.ToHexStringLower(SHA256.HashData(blobBytes.Span)))
+                    {
+                        NodeRepresentedDataSize = blobNode?.RepresentedDataSize,
+                        NodeKind = blobNode?.Kind,
+                        NodeMalformed = blobMalformed,
+                    }
+                };
             default:
                 return new();
         }
+    }
+
+    private static IndexedObjectDefinition BuildObjectDefinition(IndexedGraphScope scope, ExtendedId groupId,
+        int ordinal, ObjectGroupObjectView obj)
+    {
+        var definition = new IndexedObjectDefinition(scope, groupId, ordinal, Capture(obj.Declaration.ObjectGuid),
+            obj.Declaration.PartitionId, obj.ObjectReferences.Select(Capture).ToImmutableArray(),
+            obj.CellReferences.Select(Capture).ToImmutableArray(),
+            obj.Declaration.BlobReference is { } blob ? Capture(blob) : null)
+        {
+            DefinitionDigest = ObjectDigest(obj),
+        };
+        if (scope.TargetPartition == 0 && obj.Declaration.PartitionId == 1 && obj.Declaration.BlobReference is null)
+        {
+            _ = ObjectGroupDataElement.TryParseNode(obj.Content, out var node, out var malformed);
+            definition = definition with
+            {
+                NodeRepresentedDataSize = node?.RepresentedDataSize,
+                NodeKind = node?.Kind,
+                NodeMalformed = malformed,
+                InlineContentOffset = obj.ContentOffset,
+                InlineContentLength = obj.Content.Length,
+                InlineContentSha256 = Convert.ToHexStringLower(SHA256.HashData(obj.Content.Span)),
+            };
+        }
+        return definition;
     }
 
     /// <summary>Immutable protocol identities include type, element serial, mapping serials and payload integrity.</summary>

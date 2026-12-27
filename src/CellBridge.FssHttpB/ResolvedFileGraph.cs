@@ -23,8 +23,7 @@ public sealed class ResolvedFileGraph
         foreach (var obj in objects)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var (_, node) = ObjectGroupDataElement.ParseNode(obj.Content);
-            if (!file.TryAdd(obj.Declaration.ObjectGuid, new(obj.ObjectReferences, obj.Content, node)))
+            if (!file.TryAdd(obj.Declaration.ObjectGuid, new(obj.ObjectReferences, obj.CellReferences.Count, obj.Content)))
                 throw new InvalidDataException("Duplicate resolved file object.");
         }
         return new(id => file.TryGetValue(id, out var obj) ? obj :

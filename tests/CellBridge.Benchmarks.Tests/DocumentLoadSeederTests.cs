@@ -86,7 +86,7 @@ public sealed class DocumentLoadSeederTests
 
     internal static async Task<NormalizedDocumentSnapshot> TemplateAsync(StorageProvider destination)
     {
-        // Only state is ephemeral. All graph and package handles are written to the real destination content store.
+        // Only the repository is ephemeral. Immutable graph elements go to the destination content store.
         var source = new StorageProvider(new InMemoryDocumentRepository(destination.Content), destination.Content);
         var actor = new CellBridgeActor(new("template-owner", "template", "Template owner"), CanCreate: true);
         var service = new CellBridgeDocumentService(source);
