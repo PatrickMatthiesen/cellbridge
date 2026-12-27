@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { apiUrl, collaborative, openWord, paragraph, run, textNode, typeText } from './word.fixture.mjs';
+import { apiUrl, collaborative, openWord, paragraph, run, saveShortcut, textNode, typeText } from './word.fixture.mjs';
 import { openEditor, presenceRevision } from './slides-merge.fixture.mjs';
 
 const imageDigest = 'A'.repeat(64);
@@ -129,9 +129,16 @@ for (const historyPreview of [false, true]) {
                 picture.dataUrl = versionApi + picture.dataUrl.slice(apiUrl.length);
             }
         }
-        const { byId, window } = await openWord(t, { data });
-        // The fixture uses a fixed endpoint for loading the mock response.
-        if (historyPreview) window.document.body.dataset.apiUrl = versionApi;
+        const fixture = await openWord(t, { data, conflict: !historyPreview });
+        const { byId, document, editor, window } = fixture;
+        if (historyPreview) {
+            // The fixture uses a fixed endpoint for loading the mock response.
+            document.body.dataset.apiUrl = versionApi;
+        } else {
+            await typeText(fixture, textNode(fixture, editor, 'Title'), 5, ' edits');
+            await saveShortcut(fixture);
+            assert.equal(fixture.status(), 'error');
+        }
         const calls = [];
         window.fetch = async url => {
             calls.push(url);
@@ -143,12 +150,16 @@ for (const historyPreview of [false, true]) {
         byId('word-export-html').click();
         const parsed = await exportHtml(window, file);
         assert.deepEqual(calls, ['A', 'B'].map(letter => versionApi + '/images/' + letter.repeat(64)));
-        assert.equal(parsed.querySelector('p').textContent, 'Title');
+        assert.equal(parsed.querySelector('p').textContent, historyPreview ? 'Title' : 'Title edits');
         assert.deepEqual([...parsed.images].map(img => img.src), ['data:image/png;base64,' + btoa('B')]);
         assert.equal(parsed.body.textContent.match(/\[Picture unavailable: Photo\]/g)?.length, 2);
         assert.match(parsed.body.textContent, /External photo/);
         assert.doesNotMatch(parsed.body.innerHTML, /\/images\/|other\.test/);
-        assert.match(byId('notice-text').textContent, /placeholders for unavailable pictures/);
+        if (!historyPreview) {
+            assert.match(byId('notice-text').textContent, /The document has changed.*copy/i);
+            assert.equal(byId('copy-text').hidden, false);
+        }
+        assert.match(document.querySelector('.editor-file-status').textContent, /placeholders for unavailable pictures/);
     });
 }
 
@@ -173,7 +184,7 @@ for (const cancel of ['deadline', 'pagehide']) {
         assert.equal(signals.length, 4);
         assert.equal(downloaded, false);
         assert.equal(byId('word-export-html').disabled, false);
-        assert.match(byId('notice-text').textContent, /Could not export/);
+        assert.match(window.document.querySelector('.editor-file-status').textContent, /Could not export/);
     });
 }
 
@@ -194,5 +205,5 @@ test('Word HTML export cancels the download when access to a picture is denied',
     assert.equal(cancelled, true);
     assert.equal(downloaded, false);
     assert.equal(byId('word-export-html').disabled, false);
-    assert.match(byId('notice-text').textContent, /Could not export/);
+    assert.match(window.document.querySelector('.editor-file-status').textContent, /Could not export/);
 });

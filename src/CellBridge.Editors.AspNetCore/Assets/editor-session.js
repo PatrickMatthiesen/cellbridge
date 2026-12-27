@@ -990,7 +990,7 @@ import { createPresence } from './editor-presence.js';
             } }));
         }
         return {
-            changed, flush, post, collaborate, setRecoveryNeeded, setDraftDirty, resumeAutomatic,
+            changed, flush, post, collaborate, setRecoveryNeeded, setDraftDirty, resumeAutomatic, reportFileAction,
             get draftDirty() { return draftDirty; },
             isSaveUnavailable: error => error instanceof SaveUnavailableError,
             get saveBlock() { return saveBlock(); },

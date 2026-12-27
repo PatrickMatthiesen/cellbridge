@@ -1,9 +1,8 @@
 import { isDocumentImage } from '../../editor-images.js';
-import { showNotice } from '../save/notice.js';
 import { DOMSerializer } from '../../word-engine.js';
 import { drafts, editing } from '../access.js';
 import { byId, controls } from '../controls.js';
-import { sync, view } from '../session.js';
+import { session, sync, view } from '../session.js';
 import { validLink } from './format.js';
 import { blockDOM, noteBody, noteMarker } from './preview.js';
 import { schema } from './schema.js';
@@ -195,9 +194,9 @@ export function bindExport() {
             link.download = name + '.html';
             link.click();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
-            if (missingPictures) showNotice('Exported this document with placeholders for unavailable pictures.');
+            session.reportFileAction(missingPictures ? 'Exported this document with placeholders for unavailable pictures.' : '');
         } catch {
-            showNotice('Could not export this document with its pictures. Check your connection and try again.');
+            session.reportFileAction('Could not export this document with its pictures. Check your connection and try again.');
         } finally {
             exporting = false;
             updateExport();
