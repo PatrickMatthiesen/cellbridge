@@ -53,7 +53,8 @@ internal readonly record struct ObjectGroupObjectView(
     ObjectGroupObjectDeclaration Declaration,
     IReadOnlyList<ExGuid> ObjectReferences,
     IReadOnlyList<CellId> CellReferences,
-    ReadOnlyMemory<byte> Content);
+    ReadOnlyMemory<byte> Content,
+    int ContentOffset = 0);
 
 /// <summary>One parsed ObjectGroupDataElementData payload.</summary>
 public sealed class ObjectGroupDataElement
@@ -175,6 +176,7 @@ public sealed class ObjectGroupDataElement
             if (objects.Count == declarations.Count)
                 throw new InvalidDataException("Object group contains more data records than declarations.");
 
+            int bodyStart = reader.Position;
             var body = ReadBody(reader, header, "object data");
             var bodyReader = new BinaryReaderEx(body);
             var objectReferences = ReadExtendedGuids(bodyReader, "object references", budget);
@@ -186,6 +188,7 @@ public sealed class ObjectGroupDataElement
                 declaration.CellReferencesCount != (ulong)cellReferences.Count)
                 throw new InvalidDataException("Object reference counts do not match the declaration.");
             ReadOnlyMemory<byte> content;
+            int contentOffset = 0;
             if (blobData)
             {
                 budget?.References(1);
@@ -199,11 +202,12 @@ public sealed class ObjectGroupDataElement
                 var dataSize = Compact64bitInt.ReadValue(bodyReader);
                 if (dataSize > int.MaxValue)
                     throw new InvalidDataException($"Object data size {dataSize} exceeds the supported buffer size.");
+                contentOffset = bodyStart + bodyReader.Position;
                 content = dataSize == 0 ? default : bodyReader.ReadMemory((int)dataSize);
             }
             RequireEmpty(bodyReader, "object data");
 
-            objects.Add(create(new(declaration, objectReferences, cellReferences, content), interpretFileNodes));
+            objects.Add(create(new(declaration, objectReferences, cellReferences, content, contentOffset), interpretFileNodes));
         }
 
         RequireEnd(reader, StreamObjectTypeHeaderEnd.ObjectGroupData);
@@ -259,6 +263,22 @@ public sealed class ObjectGroupDataElement
 
     internal static (ObjectGroupPayloadKind Kind, ObjectGroupNode? Node) ParseNode(byte[] content) =>
         ParseNode(content.AsMemory());
+
+    internal static bool TryParseNode(ReadOnlyMemory<byte> content, out ObjectGroupNode? node, out bool malformed)
+    {
+        try
+        {
+            (_, node) = ParseNode(content);
+            malformed = false;
+            return node is not null;
+        }
+        catch (Exception error) when (error is InvalidDataException or EndOfStreamException)
+        {
+            node = null;
+            malformed = true;
+            return false;
+        }
+    }
 
     internal static (ObjectGroupPayloadKind Kind, ObjectGroupNode? Node) ParseNode(ReadOnlyMemory<byte> content)
     {
@@ -440,6 +460,13 @@ public sealed class ObjectGroupGraph
         foreach (var chunk in plan.Chunks)
             hash.AppendData(chunk.Span);
         return (plan.Length, Convert.ToHexStringLower(hash.GetHashAndReset()));
+    }
+
+    internal (long Length, string PackageDigest) GetPackageDigest(ExGuid rootObjectGuid, long maxBytes)
+    {
+        var plan = PlanMaterialization(rootObjectGuid, Math.Min(maxBytes, Array.MaxLength));
+        return (plan.Length, ChunkTreeDigest.Compute(plan.Chunks.Select(chunk =>
+            (chunk.Length, Convert.ToHexStringLower(SHA256.HashData(chunk.Span))))));
     }
 
     /// <summary>

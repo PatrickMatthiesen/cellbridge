@@ -504,7 +504,7 @@ public static class StorageManifestBuilder
 
     // File nodes and opaque objects share the same manifest and index. Build only the selected group.
     internal static FsshttpbResponse BuildResponse(ulong requestId, StableIdentity identity,
-        ulong knowledgeSequence, byte[] objectGroupData)
+        ulong knowledgeSequence, byte[] objectGroupData, IReadOnlyList<DataElement>? additionalGroups = null)
     {
         var (storageManifest, cellManifest, revisionManifest, objectGroup, objectDataBlob, objectIdentifier,
             revision, cell, serial) = identity;
@@ -520,7 +520,7 @@ public static class StorageManifestBuilder
         var cellManifestSerial = new SerialNumber(serial, 2);
         var revisionManifestSerial = new SerialNumber(serial, 3);
         var objectGroupSerial = new SerialNumber(serial, 4);
-        var objectDataBlobSerial = new SerialNumber(serial, 5);
+        var objectDataBlobSerial = new SerialNumber(serial, 5UL + (ulong)(additionalGroups?.Count ?? 0));
 
         var storageManifestElement = BuildStorageManifestDataElement(
             storageManifest, storageManifestSerial, manifestRoot, cell);
@@ -531,7 +531,8 @@ public static class StorageManifestBuilder
         var revisionManifestElement = BuildRevisionManifestDataElement(
             revisionManifest, revisionManifestSerial,
             revision, ExGuid.Null,
-            manifestRoot, objectIdentifier, objectGroup);
+            manifestRoot, objectIdentifier, additionalGroups is null ? [objectGroup]
+                : additionalGroups.Select(g => g.DataElementExtendedGuid).Prepend(objectGroup));
 
         var objectGroupElement = new DataElement(DataElementType.ObjectGroupDataElementData, objectGroup, objectGroupSerial)
         {
@@ -563,9 +564,10 @@ public static class StorageManifestBuilder
                 cellManifestElement,
                 revisionManifestElement,
                 objectGroupElement,
-                storageIndexElement,
             },
         };
+        if (additionalGroups is not null) package.DataElements.AddRange(additionalGroups);
+        package.DataElements.Add(storageIndexElement);
 
         // Build the sub-response.
         var subResponse = new FsshttpbSubResponse
