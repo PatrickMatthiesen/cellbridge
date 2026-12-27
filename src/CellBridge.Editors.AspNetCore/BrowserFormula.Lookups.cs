@@ -74,37 +74,14 @@ internal static partial class BrowserFormula
                 return null;
 
             var keys = FindRange(_currentCell, arguments[1])!.Value;
-            var count = Math.Max(RowCount(keys.Cells), ColumnCount(keys.Cells));
             if (isMatch && approximate)
-                return EvaluateApproximateMatch(keys, count, key.Number, ascending: matchMode == 1, depth);
+                return EvaluateApproximateMatch(keys, VectorLength(keys.Cells), key.Number, ascending: matchMode == 1, depth);
 
             var usesPattern = (isMatch || matchMode == 2) && key.Type == ExcelCellType.String &&
                 key.RawValue!.AsSpan().IndexOfAny('*', '?', '~') >= 0;
-            var step = !isMatch && LookupMode(arguments, 5, 1) == -1 ? -1 : 1;
-            var bestIndex = -1;
-            var bestNumber = 0d;
-            for (var index = step == 1 ? 0 : count - 1; index >= 0 && index < count; index += step)
-            {
-                if (ResolveVectorOffset(keys, index, depth) is not { } candidate)
-                    return null;
-                if (IsExactMatch(key, candidate, usesPattern, depth))
-                {
-                    bestIndex = index;
-                    break;
-                }
-                if (!approximate || candidate.Type != ExcelCellType.Number)
-                    continue;
-
-                // Equal candidates keep the first position in search order.
-                var closer = matchMode == -1
-                    ? candidate.Number < key.Number && (bestIndex < 0 || candidate.Number > bestNumber)
-                    : candidate.Number > key.Number && (bestIndex < 0 || candidate.Number < bestNumber);
-                if (closer)
-                {
-                    bestIndex = index;
-                    bestNumber = candidate.Number;
-                }
-            }
+            var reverse = !isMatch && LookupMode(arguments, 5, 1) == -1;
+            if (FindLookupOffset(keys, key, usesPattern, reverse, depth, approximate ? matchMode : null) is not { } bestIndex)
+                return null;
 
             if (isMatch)
                 return bestIndex < 0 ? NotAvailableError : CalculationValue.Numeric(bestIndex + 1);
@@ -235,13 +212,14 @@ internal static partial class BrowserFormula
             }
         }
 
-        private CalculationValue? ResolveVectorOffset(WorkbookRange reference, int index, int depth) =>
-            RowCount(reference.Cells) == 1 ? ResolveOffset(reference, 0, index, depth) : ResolveOffset(reference, index, 0, depth);
+        private CalculationValue? ResolveVectorOffset(WorkbookRange reference, int index, int depth, bool trackCell = true) =>
+            Resolve(new FormulaCell(reference.Sheet, VectorAddress(reference.Cells, index)), depth, trackCell);
 
         private CalculationValue? ResolveOffset(WorkbookRange reference, int row, int column, int depth) =>
             Resolve(new FormulaCell(reference.Sheet,
                 new CellAddress(reference.Cells.Start.Row + row, reference.Cells.Start.Column + column)), depth);
 
+        private static int VectorLength(CellRange cells) => Math.Max(RowCount(cells), ColumnCount(cells));
         private static bool IsVector(CellRange cells) => RowCount(cells) == 1 || ColumnCount(cells) == 1;
         private static int RowCount(CellRange cells) => cells.End.Row - cells.Start.Row + 1;
         private static int ColumnCount(CellRange cells) => cells.End.Column - cells.Start.Column + 1;

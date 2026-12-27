@@ -33,6 +33,10 @@ public sealed class ExcelWorkbookTests
         Assert.Equal(["Z80000", "AA80000", "AA90000"], cells.Select(cell => cell.Reference));
         Assert.Equal([1u, 0u, 0u], cells.Select(cell => cell.Style));
         Assert.Equal(sheet.Addresses(bounds), cells.Select(cell => cell.Address));
+        Assert.Equal(sheet.Addresses(bounds).Reverse(), sheet.AddressesInReverse(bounds));
+        Assert.Empty(sheet.AddressesInReverse(CellRange.Parse("B80000:Y80000")));
+        Assert.Empty(sheet.AddressesInReverse(CellRange.Parse("A80001:XFD89999")));
+        Assert.Equal(sheet.Addresses().Reverse(), sheet.AddressesInReverse(CellRange.Parse("A1:XFD1048576")));
         Assert.Empty(sheet.GridCells(CellRange.Parse("B80000:Y80000")));
         Assert.Empty(sheet.GridCells(CellRange.Parse("A80001:XFD89999")));
         Assert.Equal("XFD1048576", Assert.Single(sheet.GridCells(CellRange.Parse("XFD1048576"))).Reference);

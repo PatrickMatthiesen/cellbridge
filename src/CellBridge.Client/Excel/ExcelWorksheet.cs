@@ -125,6 +125,24 @@ internal sealed partial class ExcelWorksheet
         }
     }
 
+    internal IEnumerable<CellAddress> AddressesInReverse(CellRange bounds)
+    {
+        for (var index = LowerBound(_rows, bounds.End.Row + 1) - 1; index >= 0; index--)
+        {
+            var row = _rows.GetKeyAtIndex(index);
+            if (row < bounds.Start.Row)
+                yield break;
+            var cells = _rows.GetValueAtIndex(index).Cells;
+            for (var offset = LowerBound(cells, bounds.End.Column + 1) - 1; offset >= 0; offset--)
+            {
+                var column = cells.GetKeyAtIndex(offset);
+                if (column < bounds.Start.Column)
+                    break;
+                yield return new CellAddress(row, column);
+            }
+        }
+    }
+
     private static int LowerBound<T>(SortedList<int, T> positions, int target)
     {
         if (target == 1)
