@@ -1,9 +1,11 @@
 using System.Data;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.SqlServer.Infrastructure.Internal;
 
 namespace CellBridge.Storage.SqlServer;
 
@@ -22,15 +24,23 @@ internal sealed partial class SqlServerDocumentDatabase
     {
         if (!UsesDefaultModel(db) || keys.Length == 0) return db.Chunks.AsNoTracking().Where(row => keys.Contains(row.ObjectKey));
         // Avoid scans over unrelated uncommitted chunk inserts in concurrent publications.
-        var parameters = keys.Select((key, index) => new SqlParameter("@key" + index, SqlDbType.Char, 64)
-            { Value = key }).ToArray();
-        var names = string.Join(",", parameters.Select(parameter => parameter.ParameterName));
-        var query = $"""
-            SELECT [Key], [Ordinal], [Bytes]
-            FROM [cellbridge_documents].[chunks] WITH (FORCESEEK)
-            WHERE [Key] IN ({names})
+        const string seek = """
+            SELECT c.[Key], c.[Ordinal], c.[Bytes]
+            FROM [cellbridge_documents].[chunks] AS c WITH (FORCESEEK)
             """;
-        return db.Chunks.FromSqlRaw(query, parameters).AsNoTracking();
+#pragma warning disable EF1001 // The pinned provider's options expose the configured SQL compatibility level.
+        if (db.GetService<ISqlServerSingletonOptions>().SqlServerCompatibilityLevel < 130)
+#pragma warning restore EF1001
+            return db.Chunks.FromSqlRaw(seek).AsNoTracking().Where(row => keys.Contains(row.ObjectKey));
+
+        const string query = seek + "\n" + """
+            INNER JOIN (
+                SELECT DISTINCT [ObjectKey] COLLATE Latin1_General_100_BIN2 AS [ObjectKey]
+                FROM OPENJSON(@keys) WITH ([ObjectKey] char(64) '$')
+            ) AS requested ON c.[Key] = requested.[ObjectKey]
+            """;
+        var parameter = new SqlParameter("@keys", SqlDbType.NVarChar, -1) { Value = JsonSerializer.Serialize(keys) };
+        return db.Chunks.FromSqlRaw(query, parameter).AsNoTracking();
     }
 
     public async Task<bool> TryInsertChunksAsync(SqlServerDocumentDbContext db, IReadOnlyList<ChunkRow> chunks, CancellationToken ct)

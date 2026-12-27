@@ -1,3 +1,4 @@
+using System.Data;
 using System.Security.Cryptography;
 using System.Data.Common;
 using CellBridge.Storage.Abstractions;
@@ -210,9 +211,56 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
         await Assert.ThrowsAsync<StorageCorruptionException>(() => store.WriteManyAsync([ReadOnlyMemory<byte>.Empty]).AsTask());
     }
 
+    [Fact]
+    public async Task BatchChunkLookupUsesOneTypedKeySetAcrossBatchSizesAndRetainsLowCompatibilityFallback()
+    {
+        var runtime = await CreateRuntimeAsync();
+        var handles = await new SqlServerContentStore(Options(runtime)).WriteManyAsync([new byte[65537], new byte[] { 1 }]);
+        var capture = new CountBatchMetadataReads();
+        var options = new DbContextOptionsBuilder<SqlServerDocumentDbContext>(Options(runtime)).AddInterceptors(capture).Options;
+        var provider = new SqlServerDocumentDatabase(options);
+        var upper = handles[0].Key.ToUpperInvariant();
+        Assert.NotEqual(handles[0].Key, upper);
+        await using (var context = provider.CreateContext())
+        {
+            var one = await provider.ChunksAtKeys(context, [handles[0].Key]).OrderBy(row => row.Ordinal).ToArrayAsync();
+            Assert.Equal([0, 1], one.Select(row => row.Ordinal));
+            var keys = Enumerable.Range(0, 60).Select(index => index.ToString("x64"))
+                .Concat([upper, handles[0].Key, handles[0].Key, handles[1].Key]).ToArray();
+            var many = await provider.ChunksAtKeys(context, keys).OrderBy(row => row.Ordinal).ToArrayAsync();
+            Assert.Equal(3, many.Length);
+            Assert.Equal([0, 1], many.Where(row => row.ObjectKey == handles[0].Key).Select(row => row.Ordinal));
+            Assert.Single(many, row => row.ObjectKey == handles[1].Key && row.Ordinal == 0);
+            var command = Assert.Single(capture.ChunkQueries.Distinct());
+            Assert.Equal(2, capture.ChunkQueries.Count);
+            Assert.Contains("FORCESEEK", command);
+            Assert.Contains("OPENJSON(@keys)", command);
+            Assert.All(capture.ChunkParameters, parameters =>
+            {
+                var parameter = Assert.Single(parameters);
+                Assert.Equal(SqlDbType.NVarChar, parameter.SqlDbType);
+                Assert.Equal(-1, parameter.Size);
+            });
+        }
+
+        await using (var admin = new SqlServerDocumentDbContext(Options()))
+            await admin.Database.ExecuteSqlRawAsync("ALTER DATABASE CURRENT SET COMPATIBILITY_LEVEL = 120");
+        var legacyOptions = new DbContextOptionsBuilder<SqlServerDocumentDbContext>(options)
+            .UseSqlServer(sql => sql.UseCompatibilityLevel(120)).Options;
+        var legacy = new SqlServerDocumentDatabase(legacyOptions);
+        await using var legacyContext = legacy.CreateContext();
+        var fallback = await legacy.ChunksAtKeys(legacyContext, [upper, handles[0].Key, handles[0].Key])
+            .OrderBy(row => row.Ordinal).ToArrayAsync();
+        Assert.Equal([0, 1], fallback.Select(row => row.Ordinal));
+        Assert.Contains("FORCESEEK", capture.ChunkQueries[^1]);
+        Assert.DoesNotContain("OPENJSON", capture.ChunkQueries[^1]);
+    }
+
     private sealed class CountBatchMetadataReads : DbCommandInterceptor
     {
         public int Reads, ChunkReads;
+        public List<string> ChunkQueries { get; } = [];
+        public List<SqlParameter[]> ChunkParameters { get; } = [];
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
             CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
         {
@@ -220,7 +268,12 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
                 command.CommandText.Contains("[cellbridge_documents].[objects]", StringComparison.Ordinal) &&
                 command.CommandText.Contains("[Length]", StringComparison.Ordinal) &&
                 command.CommandText.Contains("[Sha256]", StringComparison.Ordinal)) Reads++;
-            if (command.CommandText.Contains("[cellbridge_documents].[chunks]", StringComparison.Ordinal)) ChunkReads++;
+            if (command.CommandText.Contains("[cellbridge_documents].[chunks]", StringComparison.Ordinal))
+            {
+                ChunkReads++;
+                ChunkQueries.Add(command.CommandText);
+                ChunkParameters.Add(command.Parameters.Cast<SqlParameter>().ToArray());
+            }
             return ValueTask.FromResult(result);
         }
     }
