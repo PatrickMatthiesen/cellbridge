@@ -5,11 +5,39 @@ using System.Text;
 using System.Text.Json;
 using CellBridge.Storage.Abstractions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace CellBridge.Tests;
 
 public static class NormalizedLegacyDatabase
 {
+    public sealed class BackfillReads(bool sqlServer) : DbCommandInterceptor
+    {
+        private readonly List<string> reads = [];
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            var sql = command.CommandText;
+            if (sql.TrimStart().StartsWith("SELECT", StringComparison.Ordinal) &&
+                (sql.Contains(sqlServer ? "[cellbridge_documents].[documents]" : "cellbridge_documents", StringComparison.Ordinal) ||
+                 sql.Contains(sqlServer ? "[cellbridge_documents].[snapshots]" : "cellbridge_states", StringComparison.Ordinal)))
+            {
+                Assert.NotNull(command.Transaction);
+                reads.Add(sql);
+            }
+            return ValueTask.FromResult(result);
+        }
+
+        public void AssertSingleQuery()
+        {
+            var sql = Assert.Single(reads);
+            Assert.Contains("NOT EXISTS", sql);
+            Assert.Contains("LEFT JOIN", sql);
+            reads.Clear();
+        }
+    }
+
     public static readonly RecoveryReceipt OldReceipt = new(Guid.Parse("09ce460d-2c56-474c-baff-c9249af521fd"), new string('b', 64), 5, 36);
     public static async Task SeedAsync(DbContext db, bool sqlServer, ImmutableArray<DocumentState> snapshots, IContentStore content, bool storeChunks = true)
     {

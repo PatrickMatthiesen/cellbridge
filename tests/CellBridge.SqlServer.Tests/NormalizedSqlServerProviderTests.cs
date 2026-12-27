@@ -104,13 +104,18 @@ public sealed class NormalizedSqlServerProviderTests(SqlServerFixture fixture)
         await Assert.ThrowsAsync<StorageQuotaExceededException>(() => new SqlServerStorageMigrator(options, new() { MaxDocumentBytes = 1 }).MigrateAsync());
         await using (var context = new SqlServerDocumentDbContext(options))
             Assert.Equal(1, await context.Database.SqlQueryRaw<int>("SELECT CASE WHEN Version=3 AND OBJECT_ID('cellbridge_documents.repository_heads') IS NULL THEN 1 ELSE 0 END AS Value FROM cellbridge_documents.schema_version").SingleAsync());
-        await new SqlServerStorageMigrator(options).MigrateAsync();
+        var reads = new NormalizedLegacyDatabase.BackfillReads(sqlServer: true);
+        var migrationOptions = new DbContextOptionsBuilder<SqlServerDocumentDbContext>(options).AddInterceptors(reads).Options;
+        var migrator = new SqlServerStorageMigrator(migrationOptions);
+        await migrator.MigrateAsync();
+        reads.AssertSingleQuery();
         var content = new SqlServerContentStore(options);
         IDocumentRepository repository = new SqlServerStateStore(options, validationContent: content);
         await NormalizedLegacyFixture.VerifyAsync(new(repository, content), oldContent, legacy);
         Assert.Equal(NormalizedLegacyDatabase.OldReceipt, await repository.FindRecoveryReceiptAsync(NormalizedLegacyDatabase.OldReceipt.OperationId));
         await using (var context = new SqlServerDocumentDbContext(options))
             Assert.Equal(original, await NormalizedLegacyDatabase.LegacyRowsAsync(context, true));
-        await new SqlServerStorageMigrator(options).MigrateAsync();
+        await migrator.MigrateAsync();
+        reads.AssertSingleQuery();
     }
 }

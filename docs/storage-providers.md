@@ -453,8 +453,11 @@ process, retain matching content and never replace missing objects by reseeding.
 4. Run explicit initialization. PostgreSQL schema 8 and SQL Server schema 3 remove
    the old global quota tables. PostgreSQL schema 9 and SQL Server schema 4 create
    normalized records and backfill current controls and retained application
-   revisions from validated legacy data. Filesystem upgrades require the matching
-   content reader/root. PostgreSQL schema 10 and SQL Server schema 5 add charged
+   revisions from validated legacy data. The backfill stores pending snapshot
+   JSON in a private temporary file to process one document at a time in
+   lifecycle order. Allow space for those snapshots in the migration process's
+   temporary directory. The file is deleted on close. Filesystem upgrades require
+   the matching content reader/root. PostgreSQL schema 10 and SQL Server schema 5 add charged
    staging reservations to document content ownership. PostgreSQL schema 11 and
    SQL Server schema 6 index live catalog paths for paging. Documents with long
    paths keep their full names and sort by the complete path key and resource ID.

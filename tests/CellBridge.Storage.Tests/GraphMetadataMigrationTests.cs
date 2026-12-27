@@ -4,12 +4,64 @@ using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
 using CellBridge.Storage.PostgreSql;
 using CellBridge.TestFixtures;
+using CellBridge.Tests;
+using Microsoft.EntityFrameworkCore;
 
 namespace CellBridge.Storage.Tests;
 
 [Collection("PostgreSQL")]
 public sealed class GraphMetadataMigrationTests
 {
+    [PostgreSqlFact]
+    public Task BackfillOrdersRecreatedPathsAndRejectsDuplicateSnapshotProperties() =>
+        EfPostgreSqlMigrationTests.WithEmptyDatabase(async source =>
+        {
+            var content = new InMemoryContentStore();
+            var original = await LegacyStorageFixture.CreateAsync(content, "/recreated.docx", MinimalDocx.Create());
+            var replacement = original with
+            {
+                ResourceId = Guid.Parse("00000000-0000-0000-0000-000000000001"), LifecycleGeneration = 2, Revisions = []
+            };
+            var retired = original with
+            {
+                ResourceId = Guid.Parse("ffffffff-ffff-ffff-ffff-ffffffffffff"), IsDeleted = true,
+                DeletedFromStateVersion = original.StateVersion, StateVersion = original.StateVersion + 1,
+                ReplacedBy = replacement.ResourceId, Revisions = []
+            };
+            await LegacyPostgreSqlFixture.SeedAsync(source, content, [replacement, retired], 6, expandedJson: false);
+
+            var reads = new NormalizedLegacyDatabase.BackfillReads(sqlServer: false);
+            var options = new DbContextOptionsBuilder<CellBridgeDbContext>().UseNpgsql(source).AddInterceptors(reads).Options;
+            var migrator = new PostgreSqlStorageMigrator(options);
+            var valid = DocumentStateJson.Serialize(replacement);
+            await SetReplacementJsonAsync("{\"LifecycleGeneration\":1," + valid[1..]);
+            var error = await Assert.ThrowsAsync<StorageCorruptionException>(() => migrator.MigrateAsync());
+            Assert.Contains("Duplicate state property", error.InnerException?.Message ?? "");
+            reads.AssertSingleQuery();
+            await using (var rollback = source.CreateCommand("SELECT to_regclass('cellbridge_repository_heads') IS NULL"))
+                Assert.Equal(true, await rollback.ExecuteScalarAsync());
+
+            await SetReplacementJsonAsync(valid);
+            await migrator.MigrateAsync();
+            reads.AssertSingleQuery();
+            IDocumentRepository repository = new PostgreSqlStateStore(source);
+            var live = Assert.Single(await repository.ListAsync(0, 10));
+            Assert.Equal(replacement.ResourceId, live.ResourceId);
+            Assert.Equal(2, live.LifecycleGeneration);
+
+            await SetReplacementJsonAsync("invalid obsolete JSON");
+            await migrator.MigrateAsync();
+            reads.AssertSingleQuery();
+
+            async Task SetReplacementJsonAsync(string json)
+            {
+                await using var update = source.CreateCommand("UPDATE cellbridge_states SET state_json=$1 WHERE resource_id=$2");
+                update.Parameters.AddWithValue(json);
+                update.Parameters.AddWithValue(replacement.ResourceId);
+                Assert.Equal(1, await update.ExecuteNonQueryAsync());
+            }
+        });
+
     [PostgreSqlFact]
     public Task Schema4MigrationPreservesEverySnapshotHistoryAndReceipt() =>
         EfPostgreSqlMigrationTests.WithEmptyDatabase(async source =>
