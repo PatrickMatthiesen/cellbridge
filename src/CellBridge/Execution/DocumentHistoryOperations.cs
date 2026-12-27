@@ -67,8 +67,8 @@ public sealed partial class CellBridgeDocumentService
             if (await RestoreReplayAsync(cancellationToken) is { } racedReplay) return racedReplay;
             throw;
         }
-        // Verify the selected canonical file before any publication. The stream is temporary.
-        await using (var verified = await provider.OpenSelectedPackageAsync(head, selected.Package, cancellationToken)) { }
+        await using (var source = await provider.OpenSelectedPackageAsync(head, selected.Package, cancellationToken))
+            await CopyVerifiedPackageAsync(source, selected.Package, Stream.Null, cancellationToken);
         CoordinationState? originalAuthority = null;
         for (var attempt = 0; attempt < 4; attempt++)
         {

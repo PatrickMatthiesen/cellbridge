@@ -109,20 +109,31 @@ public sealed class ExternalPublicationTests
         Assert.Null(await provider.Documents.FindAsync(new DocumentIdentity.Resource(state.ResourceId)));
     }
 
-    [Fact]
-    public async Task MissingContentBlocksWithoutCallingDestination()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnavailableContentBlocksWithoutCallingDestination(bool corrupt)
     {
         var provider = Memory();
         var destination = MemoryDestination();
-        var (state, _, _) = await PrepareTwo(provider, destination);
-        var broken = new StorageProvider(provider.Documents, new MissingContent());
-        Assert.Equal(PublicationAttempt.ContentUnavailable, await new ExternalRevisionPublisher(broken, destination).PublishNextAsync(state.ResourceId));
+        var (state, first, _) = await PrepareTwo(provider, destination);
+        var expected = await StorageTestDocuments.PackageAsync(provider, first.State.Package);
+        var content = new FaultableContent(provider.Content, corrupt);
+        var publisher = new ExternalRevisionPublisher(new(provider.Documents, content), destination);
+        Assert.Equal(PublicationAttempt.ContentUnavailable, await publisher.PublishNextAsync(state.ResourceId));
+        Assert.Equal(0, destination.Calls);
         Assert.Equal("initial", (await destination.ReadAsync()).Hash);
         var blocked = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!;
         var pinned = (await provider.Documents.ExportDocumentAsync(state.ResourceId))!.Deliveries[0];
         Assert.Equal(2, blocked.Counters.PendingDeliveries);
-        Assert.True(await new ExternalRevisionPublisher(provider, destination).RetryAsync(state.ResourceId, blocked.Delivery!.BindingId, pinned.OperationId));
-        Assert.Equal(PublicationAttempt.Delivered, await new ExternalRevisionPublisher(provider, destination).PublishNextAsync(state.ResourceId));
+        Assert.Equal("ContentUnavailable", blocked.Delivery!.BlockedReason);
+        Assert.True(await publisher.RetryAsync(state.ResourceId, blocked.Delivery!.BindingId, pinned.OperationId));
+        content.Available = true;
+        // The destination must be able to read the verified bytes even if storage goes offline as it starts.
+        destination.BeforeRead = () => content.Available = false;
+        Assert.Equal(PublicationAttempt.Delivered, await publisher.PublishNextAsync(state.ResourceId));
+        Assert.Equal(1, destination.Calls);
+        Assert.Equal(expected, destination.LastContent);
     }
 
     [Fact]
@@ -193,12 +204,19 @@ public sealed class ExternalPublicationTests
         Assert.Equal(2, second.State.Counters.PendingDeliveries);
         return (state, first, second);
     }
-    private sealed class MissingContent : IContentStore
+    private sealed class FaultableContent(IContentStore inner, bool corrupt) : IContentStore
     {
-        public bool Durable => false;
-        public bool Shared => false;
-        public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default) => throw new StorageCorruptionException("Unavailable.");
+        public bool Available { get; set; }
+        public bool Durable => inner.Durable;
+        public bool Shared => inner.Shared;
+        public ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default) =>
+            inner.WriteAsync(source, cancellationToken);
+        public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default)
+        {
+            if (Available) return inner.OpenReadAsync(handle, cancellationToken);
+            if (!corrupt) throw new StorageCorruptionException("Unavailable.");
+            return ValueTask.FromResult<Stream>(new MemoryStream(new byte[checked((int)handle.Length)], writable: false));
+        }
     }
     private sealed class AfterWriteFailure(IExternalRevisionDestination inner) : IExternalRevisionDestination
     {
@@ -238,6 +256,10 @@ public sealed class ExternalPublicationTests
     private sealed class TestDestination(Guid id, NpgsqlDataSource? source = null) : IExternalRevisionDestination
     {
         public Guid Id => id;
+        public int Calls => Volatile.Read(ref _calls);
+        public byte[]? LastContent { get; private set; }
+        public Action? BeforeRead { get; set; }
+        private int _calls;
         private readonly SemaphoreSlim _gate = new(1);
         private DestinationState _memory = new(0, "initial", []);
         public async Task InitializeAsync()
@@ -254,10 +276,14 @@ public sealed class ExternalPublicationTests
         public Task<bool> RemoteWriteAsync(string hash) => Mutate(s => (s with { Counter = s.Counter + 1, Hash = hash }, true));
         public async ValueTask<ExternalDeliveryResult> CompareExchangeAsync(ExternalDeliveryRequest request, Stream bytes, CancellationToken cancellationToken = default)
         {
+            Interlocked.Increment(ref _calls);
+            BeforeRead?.Invoke();
             using var content = new MemoryStream();
             await bytes.CopyToAsync(content, cancellationToken);
             Assert.Equal(request.Revision.Package.Length, content.Length);
-            var digest = Convert.ToHexStringLower(SHA256.HashData(content.ToArray()));
+            var received = content.ToArray();
+            LastContent = received;
+            var digest = Convert.ToHexStringLower(SHA256.HashData(received));
             var fingerprint = JsonSerializer.Serialize(request);
             return await Mutate(state =>
             {

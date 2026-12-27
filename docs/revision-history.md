@@ -54,10 +54,10 @@ The legacy `BuildGetVersions(StoredDocument, ...)` API still describes current-o
 storage with versioning disabled. The request processor supplies retained
 `DocumentRevisionRecord` values from the repository.
 
-Restore stages and verifies both historical content and graphs before an atomic
-publication. It creates fresh cell manifests, revision wrappers, storage index
-identities and serials above retained mapping watermarks. Wrappers inherit the
-selected historical objects and repeat their roots. The new index selects historical
+Restore reads and verifies the entire historical file before preparing the graph
+for atomic publication. It creates fresh cell manifests, revision wrappers, storage
+index identities and serials above retained mapping watermarks. Wrappers inherit
+the selected historical objects and repeat their roots. The new index selects historical
 cells; cells added in later revisions are not selected. Retained current and inherited
 records remain available. Restore preserves live security, editors and coordination,
 advances the file content version, appends a new history record and queues external
