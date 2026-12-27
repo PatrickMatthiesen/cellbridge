@@ -1,9 +1,12 @@
 # Browser Notes
 
 Browser Notes opens UTF-8 `.md` and `.txt` documents up to 256 KiB. Markdown
-notes have a source editor and a preview with tables and checklists. Edit
-checklists in the source. Plain-text notes use a text editor. Readers can
-open both formats and view their saved revisions.
+notes have a source editor and a preview with tables and checklists. With
+write access, select a checkbox in the current preview to update its task
+marker in the source. This works for nested tasks and tasks with identical
+labels. Checkboxes in saved history and read-only views are disabled.
+Plain-text notes use a text editor. Readers can open both formats and view
+their saved revisions.
 Edits preserve uniform line endings and convert mixed line endings to LF.
 
 Notes use the host's CellBridge document store, permissions and retained
@@ -13,10 +16,22 @@ revisions. Native OneNote uses its own Office integration.
 
 Notes autosave after a one-second pause. **Save now** saves immediately.
 The status shows pending edits, saves in progress and failed saves. If a
-save fails, **Retry save** sends it again. When a different writer has saved
-first, **Copy local edits** or **Download local edits** preserves your text.
-Use **Reopen saved note** to load the current revision after saving your
-local copy. Closing or reloading the tab clears unsaved edits from memory.
+save fails, **Retry save** sends it again.
+
+When a different writer saves first, **Review saved changes** compares the
+revision you edited, your current draft and the latest saved revision you have
+access to. The comparison works by lines. Changes to different lines can be
+combined, and identical edits are included once. Preview the merged text, then
+select **Apply to editor**. Notes checks the saved revision and your write
+access again. Select **Save now** to publish the merged draft. If another
+revision appeared in the meantime, review the new comparison first.
+
+For overlapping changes, the review shows the original lines, your edits and
+the saved edits. You can revise your draft and run the review again. If Notes
+cannot offer a merge, you can still inspect the saved text when you have read
+access. **Copy local edits** and **Download local edits** preserve your draft.
+**Reopen saved note** loads the current revision and clears the draft after
+confirmation. Closing or reloading the tab clears unsaved edits from memory.
 
 Open **Version history** to preview a saved revision. If you have write
 access and your edits are saved, **Restore this revision** saves the
@@ -28,10 +43,25 @@ changes to document metadata or permissions about every five seconds while the
 tab is visible. It slows down after failures and checks again when you return
 to the tab. A clean note refreshes in place. Close version history to let Notes
 refresh the current note. If you have local edits when the note changes, Notes
-keeps your text and pauses autosave. Copy or download your edits before choosing
-**Reopen saved note**. If the server has yet to confirm a save or restore, retry
-that operation to check its outcome. If you lose read access, Notes hides the
-saved view and keeps any local edits available to copy or download.
+keeps your text and pauses autosave so you can review saved changes. If the
+server has yet to confirm a save or restore, retry that operation to check its
+outcome. If you lose read access, Notes hides the saved view and keeps any local
+edits available to copy or download.
+
+## Import and download
+
+**Download saved note** fetches the latest saved revision with your read access
+and downloads it with the note's `.md` or `.txt` filename. Use **Download local
+edits** to download the draft in the editor.
+
+With write access, **Import text** opens a UTF-8 `.md` or `.txt` file from your
+device. Confirm to replace the editor text, including any unsaved edits. The
+import keeps the note's filename and format and follows its current line endings.
+The browser rejects unsupported file types, invalid UTF-8, unsupported control
+characters and text over the 256 KiB limit. Imported text autosaves during
+normal editing. If you have applied a merge, use **Save now**.
+
+## Markdown preview
 
 The Markdown renderer treats embedded HTML as text and displays image
 descriptions without fetching images. Links to web pages and relative

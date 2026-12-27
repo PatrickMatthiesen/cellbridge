@@ -15,16 +15,30 @@
             <div class="note-actions">
                 <p id="note-status" role="status">Opening note…</p>
                 <button id="note-save" type="button" hidden>Save now</button>
+                <button id="note-download-saved" type="button" hidden>Download saved note</button>
+                <button id="note-import" type="button" hidden>Import text…</button>
+                <input id="note-import-file" type="file" accept=".md,.txt" aria-label="Import text file" hidden>
             </div>
+            <p id="note-file-status" role="status"></p>
             <p id="note-sync-status" role="status" hidden></p>
             <div class="note-actions" id="note-recovery" hidden>
                 <button id="note-copy" type="button">Copy local edits</button>
                 <button id="note-download" type="button">Download local edits</button>
+                <button id="note-review" type="button" hidden>Review saved changes</button>
                 <button id="note-reopen" type="button" hidden>Reopen saved note</button>
                 <span id="note-copy-status" role="status"></span>
             </div>
         </header>
         <noscript><p>Enable JavaScript to open this note in the browser.</p></noscript>
+        <section id="note-comparison" aria-labelledby="note-comparison-heading" hidden>
+            <h2 id="note-comparison-heading" tabindex="-1">Review saved changes</h2>
+            <p id="note-comparison-status" role="status"></p>
+            <div class="note-actions">
+                <button id="note-apply" type="button" hidden>Apply to editor</button>
+                <button id="note-review-close" type="button">Close review</button>
+            </div>
+            <div id="note-comparison-results"></div>
+        </section>
         <div class="note-workspace" id="note-workspace" hidden>
             <section id="note-source" hidden>
                 <h2><label for="note-text" id="note-label">Note text</label></h2>

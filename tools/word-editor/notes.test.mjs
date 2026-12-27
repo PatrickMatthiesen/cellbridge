@@ -4,6 +4,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
 import { closeAfterTest } from './test-assets.mjs';
+import { mergeNote } from '../../src/CellBridge.Editors.AspNetCore/Assets/notes-merge.js';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
 const template = await readFile(new URL('Notes.html', assets), 'utf8');
@@ -29,6 +30,7 @@ function setup(t, api = '/api/notes/test', changeFeed = false) {
     const unexpected = [];
     closeAfterTest(t, window, unexpected);
     window.TextEncoder = TextEncoder;
+    window.TextDecoder = TextDecoder;
     window.confirm = () => true;
     const get = id => window.document.getElementById(id);
     const edit = text => {
@@ -41,11 +43,15 @@ function setup(t, api = '/api/notes/test', changeFeed = false) {
 async function start(t, initial, reply = () => undefined) {
     const { window, get, edit, unexpected } = setup(t);
     const requests = [];
+    let opening = true;
     Object.defineProperty(window.document, 'hidden', { value: false });
     window.fetch = async (url, options) => {
         const { pathname, search } = new URL(url, window.location.href);
         const path = pathname.replace('/api/notes/test', '') + search;
-        if (path === '' && !options.method) return response(initial);
+        if (opening && path === '' && !options.method) {
+            opening = false;
+            return response(initial);
+        }
         const command = options.body ? JSON.parse(options.body) : null;
         requests.push({ path, command, csrf: options.headers['X-CellBridge-CSRF'] });
         const result = await reply(path, command);
@@ -164,7 +170,7 @@ test('a failed save keeps edits and retries the same command before saving newer
 });
 
 test('history previews separate content and restores against the current revision', async t => {
-    const older = { ...saved, revision: '9007199254740992', text: '# History', canWrite: false };
+    const older = { ...saved, revision: '9007199254740992', text: '# History\n\n- [ ] Historical task', canWrite: false };
     const { get, requests } = await start(t, saved, (path, command) => {
         if (path === '/versions') return response({
             revision: saved.revision, lifecycleGeneration: saved.lifecycleGeneration, nextOffset: null,
@@ -179,6 +185,7 @@ test('history previews separate content and restores against the current revisio
     get('history-versions').querySelector('button').click();
     await until(() => !get('history-preview-pane').hidden, 'Historical preview loaded');
     assert.equal(get('history-preview').querySelector('h1').textContent, 'History');
+    assert.equal(get('history-preview').querySelector('input').disabled, true);
     assert.equal(get('note-text').value, saved.text);
     get('history-restore').click();
     await until(() => get('note-text').value === older.text && get('note-status').textContent === 'Saved', 'Restore completed');
@@ -289,7 +296,7 @@ test('a draft created during a refresh is kept, with copy and reopen actions', a
     await client.scheduled(5000);
     assert.equal(client.get('note-text').value, 'Draft typed during the read');
     assert.equal(client.get('note-status').dataset.state, 'dirty');
-    assert.match(client.get('note-sync-status').textContent, /out of date.*Copy or download/);
+    assert.match(client.get('note-sync-status').textContent, /out of date.*Review saved changes/);
     assert.equal(client.get('note-save').disabled, true);
     assert.equal(client.get('note-copy').hidden, false);
     assert.equal(client.get('note-reopen').hidden, false);
@@ -384,6 +391,7 @@ test('a feed event during an ambiguous save still allows retrying the same opera
     first.reply({ error: 'Response unavailable' }, 503);
     await until(() => client.get('note-status').dataset.state === 'failed', 'The save outcome is unknown');
     assert.match(client.get('note-sync-status').textContent, /Retry the pending change/);
+    assert.equal(client.get('note-review').hidden, true);
     client.edit('Newer draft');
     client.get('note-save').click();
     const retry = await client.next(apiPath, { method: 'POST' });
@@ -494,4 +502,193 @@ test('an unavailable feed backs off before opening the note', async t => {
     await client.scheduled(5000);
     assert.equal(client.get('note-text').value, saved.text);
     assert.equal(client.get('note-sync-status').hidden, true);
+});
+
+test('three-way recovery combines disjoint line edits and detects overlapping replacements and insertions', () => {
+    assert.deepEqual(mergeNote('A\nB\nC\nD\nE', 'A\nlocal\nC\nD\nend', 'start\nA\nB\nC\nremote\nE'), {
+        text: 'start\nA\nlocal\nC\nremote\nend',
+    });
+    assert.deepEqual(mergeNote('A\nB\nC\n', 'A\nL\nC\n', 'A\nR\nC\n'), {
+        conflicts: [{ start: 1, end: 2, base: 'B\n', local: 'L\n', saved: 'R\n' }],
+    });
+    assert.deepEqual(mergeNote('A\nB\n', 'A\nnew\nB\n', 'A\nother\nB\n'), {
+        conflicts: [{ start: 1, end: 1, base: '', local: 'new\n', saved: 'other\n' }],
+    });
+    assert.deepEqual(mergeNote('A\nA\nB\nC\n', 'A\nB\nC\nlocal\n', 'A\nB\nremote\n'), {
+        text: 'A\nB\nremote\nlocal\n',
+    });
+    assert.deepEqual(mergeNote('A\nB\nC\n', 'A\nB\ninserted\nC\n', 'A\nC\n'), { text: 'A\ninserted\nC\n' });
+    assert.deepEqual(mergeNote('A\nB\nC\n', 'A\nC\n', 'A\nX\nB\nC\n'), { text: 'A\nX\nC\n' });
+    assert.deepEqual(mergeNote('A\nB\nC\nD\nE\n', 'A\nlocal\nD\nE\n', 'A\nB\nremote\nE\n'), {
+        conflicts: [{ start: 1, end: 4, base: 'B\nC\nD\n', local: 'local\nD\n', saved: 'B\nremote\n' }],
+    });
+    assert.deepEqual(mergeNote('A\n'.repeat(800), 'B\n'.repeat(800), 'C\n'.repeat(800)), { tooComplex: true });
+});
+
+test('reviewing and applying a merge leaves it unsaved until explicitly saved against the fresh head', async t => {
+    const original = { ...saved, text: 'Original\nKeep\nClosing' };
+    const fresh = { ...original, revision: nextRevision, text: 'Original\r\nKeep\r\nNew closing', csrfToken: 'fresh' };
+    const { get, edit, requests } = await start(t, original, (_, command) => {
+        if (!command) return response(fresh);
+        if (command.revision === saved.revision) return response({ error: 'Stale note' }, 409);
+        return response({ revision: laterRevision, lifecycleGeneration: saved.lifecycleGeneration });
+    });
+    edit('My opening\nKeep\nClosing');
+    get('note-save').click();
+    await until(() => !get('note-review').hidden, 'Stale note can be reviewed');
+    get('note-review').click();
+    await until(() => !get('note-apply').hidden, 'Merged text can be applied');
+    assert.equal(get('note-comparison-results').querySelector('pre').textContent, 'My opening\nKeep\nNew closing');
+    assert.equal(get('note-text').value, 'My opening\nKeep\nClosing');
+    assert.equal(requests.filter(item => item.command).length, 1);
+    get('note-apply').click();
+    await until(() => get('note-comparison').hidden, 'Merge applied to the editor');
+    assert.equal(get('note-text').value, 'My opening\nKeep\nNew closing');
+    await delay(1100);
+    assert.equal(requests.filter(item => item.command).length, 1);
+    get('note-save').click();
+    await until(() => get('note-status').textContent === 'Saved', 'Merged note saved');
+    assert.equal(requests.length, 4);
+    assert.equal(requests[3].command.revision, nextRevision);
+    assert.equal(requests[3].command.text, 'My opening\r\nKeep\r\nNew closing');
+    assert.equal(requests[3].csrf, 'fresh');
+});
+
+test('apply rechecks authorization and the saved revision before touching the draft', async t => {
+    const original = { ...saved, text: 'A\nB\nC\n' };
+    let remote = { ...original, revision: nextRevision, text: 'A\nB\nSaved\n' };
+    const { get, edit, requests } = await start(t, original, (_, command) => command
+        ? response({ error: 'Stale note' }, 409)
+        : remote ? response(remote) : response({}, 403));
+    edit('Local\nB\nC\n');
+    get('note-save').click();
+    await until(() => !get('note-review').hidden, 'Stale note can be reviewed');
+    get('note-review').click();
+    await until(() => !get('note-apply').hidden, 'First merge is ready');
+    remote = { ...remote, revision: laterRevision, text: '<img src="https://example.test/track">\nB\nSaved\n' };
+    get('note-apply').click();
+    await until(() => /overlaps/.test(get('note-comparison-status').textContent), 'The newer overlap is displayed');
+    assert.deepEqual([...get('note-comparison-results').querySelectorAll('.note-conflict pre')].map(pre => pre.textContent),
+        ['A\n', 'Local\n', '<img src="https://example.test/track">\n']);
+    assert.equal(get('note-comparison-results').querySelector('img'), null);
+    assert.equal(get('note-apply').hidden, true);
+    assert.equal(get('note-text').value, 'Local\nB\nC\n');
+    edit('New local\nB\nC\n');
+    assert.equal(get('note-comparison-results').textContent, '');
+    remote = null;
+    get('note-review').click();
+    await until(() => get('note-status').dataset.state === 'unavailable', 'Access loss is displayed');
+    assert.equal(get('note-comparison').hidden, true);
+    assert.equal(get('note-download-saved').hidden, true);
+    assert.equal(get('note-download').hidden, false);
+    assert.equal(get('note-text').value, 'New local\nB\nC\n');
+    assert.equal(requests.filter(item => item.command).length, 1);
+});
+
+test('a change-feed recovery preserves the draft when the note has been replaced or write access removed', async t => {
+    const client = startSync(t);
+    const check = await openSync(client);
+    client.edit('Draft remains');
+    check.reply(feed('invalidated', [{ kind: 'invalidated', revision: null }]));
+    await until(() => !client.get('note-review').hidden, 'Metadata invalidation enables review');
+    client.get('note-review').click();
+    (await client.next(apiPath)).reply({ ...saved, canWrite: false, csrfToken: null });
+    await until(() => /read access only/.test(client.get('note-comparison-status').textContent), 'Read-only review');
+    assert.equal(client.get('note-apply').hidden, true);
+    client.get('note-review').click();
+    (await client.next(apiPath)).reply({ ...nextNote, lifecycleGeneration: '3', revision: '1' });
+    await until(() => /replaced/.test(client.get('note-comparison-status').textContent), 'Replacement review');
+    assert.equal(client.get('note-apply').hidden, true);
+    assert.equal(client.get('note-text').value, 'Draft remains');
+});
+
+test('checklists toggle the exact nested or duplicate source marker while Markdown lookalikes stay literal', async t => {
+    const text = '\uFEFF- [ ] Same\r\n  - [ ] Same\r\n\r\n> 2. [X] Same\r\n\r\n' +
+        '- [ ] Literal [ ] and `- [ ] code`\r\n\r\n```md\r\n- [ ] Code\r\n```\r\n\r\n' +
+        '<script>\r\n- [ ] Raw HTML\r\n</script>\r\n\r\n> -\t[ ] With tab\r\n';
+    const { get, edit, requests } = await start(t, { ...saved, text }, (_, command) =>
+        response({ revision: nextRevision, lifecycleGeneration: command.lifecycleGeneration }));
+    const checkboxes = () => [...get('note-preview').querySelectorAll('input')];
+    assert.equal(checkboxes().length, 5);
+    assert.ok(checkboxes().every(input => !input.disabled && input.labels[0].textContent.trim()));
+    assert.equal(get('note-preview').querySelector('script'), null);
+    const original = text.replaceAll('\r\n', '\n');
+    checkboxes()[1].focus();
+    checkboxes()[1].click();
+    assert.equal(get('note-text').value, original.replace('  - [ ] Same', '  - [x] Same'));
+    assert.equal(checkboxes()[1].ownerDocument.activeElement, checkboxes()[1]);
+    checkboxes()[2].click();
+    checkboxes()[4].click();
+    const expected = original.replace('  - [ ] Same', '  - [x] Same')
+        .replace('2. [X]', '2. [ ]').replace('-\t[ ]', '-\t[x]');
+    assert.equal(get('note-text').value, expected);
+
+    const stale = checkboxes()[0];
+    edit('New first line\n' + expected);
+    assert.equal(stale.disabled, true);
+    stale.click();
+    assert.equal(get('note-text').value, 'New first line\n' + expected);
+    get('note-save').click();
+    await until(() => get('note-status').textContent === 'Saved', 'Checkbox edits saved');
+    assert.equal(requests[0].command.text, ('New first line\n' + expected).replaceAll('\n', '\r\n'));
+});
+
+test('downloading saved text reads the current revision for a reader and preserves its file format and bytes', async t => {
+    const current = { ...nextNote, canWrite: false, name: 'Memo.txt', format: 'text', text: '\uFEFFone\r\ntwo' };
+    const { window, get, requests } = await start(t, { ...saved, canWrite: false }, () => response(current));
+    window.Blob = Blob;
+    let download;
+    let name;
+    window.URL.createObjectURL = blob => {
+        download = blob;
+        return 'blob:https://notes.example/test';
+    };
+    window.URL.revokeObjectURL = () => {};
+    window.HTMLAnchorElement.prototype.click = function () { name = this.download; };
+    assert.equal(get('note-import').hidden, true);
+    assert.equal(get('note-download-saved').hidden, false);
+    get('note-download-saved').click();
+    await until(() => download, 'Saved note downloaded');
+    assert.equal(requests.length, 1);
+    assert.equal(name, 'Memo.txt');
+    assert.equal(download.type, 'text/plain;charset=utf-8');
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), Buffer.from(current.text));
+});
+
+test('import validates the file and UTF-8 bytes before confirming replacement of the current draft', async t => {
+    const { window, get, edit, requests } = await start(t, { ...saved, text: 'Original\r\nText', maxBytes: 32 },
+        (_, command) => response({ revision: nextRevision, lifecycleGeneration: command.lifecycleGeneration }));
+    const prompts = [];
+    let allow = false;
+    window.confirm = prompt => {
+        prompts.push(prompt);
+        return allow;
+    };
+    const input = get('note-import-file');
+    let file;
+    Object.defineProperty(input, 'files', { get: () => [file] });
+    async function importFile(name, bytes, message, type = '') {
+        file = { name, size: bytes.length, type, arrayBuffer: async () => Uint8Array.from(bytes).buffer };
+        input.dispatchEvent(new window.Event('change'));
+        await until(() => message.test(get('note-file-status').textContent), 'Expected import result');
+    }
+
+    edit('My existing draft');
+    await importFile('note.png', Buffer.from('Text'), /Choose a Markdown/);
+    await importFile('note.txt', Buffer.from('Text'), /Choose a Markdown/, 'image/png');
+    await importFile('note.txt', [0xff], /encoded as UTF-8/);
+    await importFile('note.md', [0x00], /control characters/);
+    await importFile('note.md', Buffer.alloc(33, 97), /file exceeds/);
+    await importFile('note.md', Buffer.from('x\n'.repeat(16)), /this note’s line endings/);
+    assert.deepEqual(prompts, []);
+    await importFile('new.txt', Buffer.from('\uFEFFCafé\r\nNew'), /canceled/);
+    assert.equal(get('note-text').value, 'My existing draft');
+    assert.match(prompts[0], /unsaved changes/);
+    allow = true;
+    await importFile('new.txt', Buffer.from('\uFEFFCafé\r\nNew'), /Imported new.txt/);
+    assert.equal(get('note-text').value, 'Café\nNew');
+    assert.equal(get('note-name').textContent, saved.name);
+    get('note-save').click();
+    await until(() => get('note-status').textContent === 'Saved', 'Import saved');
+    assert.equal(requests[0].command.text, 'Café\r\nNew');
 });

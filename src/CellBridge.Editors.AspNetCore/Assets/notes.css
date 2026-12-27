@@ -28,7 +28,30 @@ main { max-width: 90rem; margin: 0 auto; padding: clamp(1rem, 3vw, 2.5rem); }
 #note-status[data-state="conflict"], #note-status[data-state="failed"],
 #note-status[data-state="unavailable"] { color: #8c281c; }
 #note-sync-status { color: #754718; margin: .35rem 0 0; }
+#note-file-status { margin: .35rem 0 0; }
+#note-file-status:empty { margin: 0; }
 #note-recovery { margin-top: .65rem; }
+#note-comparison {
+    margin-top: 1.2rem;
+    padding: 1rem;
+    border: 1px solid #b1b8ae;
+    border-radius: .45rem;
+}
+#note-comparison-status { margin: 0 0 .55rem; }
+#note-comparison-results > * { margin-top: .75rem; }
+.note-conflict { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .55rem; }
+.note-conflict > div { min-width: 0; }
+.note-conflict h4 { margin: 0 0 .25rem; }
+.note-comparison-text {
+    max-height: 22rem;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    margin: .3rem 0 .55rem;
+    padding: .65rem;
+    background: #fff;
+    border-radius: .35rem;
+}
 
 .note-workspace {
     display: grid;
@@ -72,6 +95,7 @@ h2 { font-size: 1rem; margin: 0 0 .45rem; }
 .note-content [data-align="center"] { text-align: center; }
 .note-content .task-list-item { list-style-type: none; }
 .task-list-item-checkbox { margin-inline: 0 .4em; }
+.task-list-item-label:has(input:enabled) { cursor: pointer; }
 .note-content[data-format="text"] { white-space: pre-wrap; font: .9375rem/1.6 ui-monospace, monospace; }
 
 #note-history { border-block: 1px solid #b1b8ae; padding: .6rem 0; }
@@ -83,5 +107,6 @@ summary { cursor: pointer; font-weight: 600; }
 
 @media (max-width: 50rem) {
     .note-workspace[data-split="true"] { grid-template-columns: minmax(0, 1fr); }
+    .note-conflict { grid-template-columns: minmax(0, 1fr); }
     #note-text { min-height: 15rem; }
 }

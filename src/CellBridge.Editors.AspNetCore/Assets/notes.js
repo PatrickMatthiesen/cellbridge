@@ -1,4 +1,5 @@
 import { renderNote } from './notes-preview.js';
+import { mergeNote } from './notes-merge.js';
 
 const api = new URL(document.body.dataset.notesApi, window.location.href);
 // The document feed is a sibling of the Notes API within the same route group and PathBase.
@@ -16,6 +17,15 @@ const syncStatus = element('note-sync-status');
 const save = element('note-save');
 const recovery = element('note-recovery');
 const reopen = element('note-reopen');
+const reviewButton = element('note-review');
+const comparison = element('note-comparison');
+const comparisonStatus = element('note-comparison-status');
+const comparisonResults = element('note-comparison-results');
+const apply = element('note-apply');
+const downloadSaved = element('note-download-saved');
+const importButton = element('note-import');
+const importFile = element('note-import-file');
+const fileStatus = element('note-file-status');
 const history = element('note-history');
 const historyStatus = element('history-status');
 const versions = element('history-versions');
@@ -31,12 +41,15 @@ const newOperation = () => Array.from(crypto.getRandomValues(new Uint8Array(16))
     byte => byte.toString(16).padStart(2, '0')).join('');
 const lineBreaks = /\r\n?/gu;
 const isRevision = value => typeof value === 'string' && /^[1-9][0-9]*$/u.test(value);
+const normalized = text => text.replace(lineBreaks, '\n');
 
 let note;
 let savedText = '';
 let lineEnding = '\n';
 let saveTimer;
 let previewTimer;
+let renderedDraft;
+let tasksEnabled = false;
 let writing = false;
 let composing = false;
 let activity = 0;
@@ -45,6 +58,12 @@ let failure = '';
 let unavailable = '';
 let pendingSave = null;
 let pendingRestore = null;
+let manualSave = false;
+let review = null;
+let reviewRequest = 0;
+let reviewing = false;
+let downloading = false;
+let importing = false;
 let selectedRevision = null;
 let nextOffset;
 let listVersion;
@@ -95,17 +114,49 @@ function refreshNeeded() {
     return refreshMetadata || (note !== undefined && observedRevision > BigInt(note.revision));
 }
 
+function endingOf(text) {
+    const ending = text.match(lineBreaks)?.[0] ?? '\n';
+    if (ending === '\r' && text.includes('\n')) return '\n';
+    if (ending === '\r\n' && /[\r\n]/u.test(text.replaceAll('\r\n', ''))) return '\n';
+    return ending;
+}
+
 function localText() {
     return textarea.value.replaceAll('\n', lineEnding);
 }
 
+function exceedsLimit(text, ending, maxBytes) {
+    return text.length > maxBytes || encoder.encode(text.replaceAll('\n', ending)).length > maxBytes;
+}
+
 function oversized() {
-    return textarea.value.length > note.maxBytes || encoder.encode(localText()).length > note.maxBytes;
+    return exceedsLimit(textarea.value, lineEnding, note.maxBytes);
 }
 
 function beforeUnload(event) {
     event.preventDefault();
     event.returnValue = '';
+}
+
+function canReview() {
+    return dirty() && (conflict || refreshNeeded()) && !unavailable && !writing && !composing &&
+        !pendingSave && !pendingRestore;
+}
+
+function canImport() {
+    return note?.canWrite && !unavailable && !writing && !composing && !conflict && !refreshNeeded() &&
+        !pendingSave && !pendingRestore;
+}
+
+function canToggleTask() {
+    return note?.canWrite && !unavailable && !composing && !conflict && !refreshNeeded() && !pendingRestore;
+}
+
+function updateTaskControls() {
+    const enabled = Boolean(canToggleTask() && textarea.value === renderedDraft);
+    if (enabled === tasksEnabled) return;
+    tasksEnabled = enabled;
+    for (const checkbox of preview.querySelectorAll('input[data-note-task]')) checkbox.disabled = !enabled;
 }
 
 function updateControls() {
@@ -117,12 +168,21 @@ function updateControls() {
     save.disabled = !canWrite || !unsaved || writing || composing || conflict || pendingRestore !== null ||
         (!pendingSave && (tooLarge || outdated));
     save.textContent = failure ? 'Retry save' : 'Save now';
+    downloadSaved.hidden = !note || Boolean(unavailable);
+    downloadSaved.disabled = downloading;
+    importButton.hidden = !canWrite;
+    importButton.disabled = importing || !canImport();
     textarea.readOnly = Boolean(unavailable || pendingRestore);
     recovery.hidden = !unsaved && !conflict && !outdated && !unavailable;
     element('note-copy').hidden = !unsaved;
     element('note-download').hidden = !unsaved;
     reopen.hidden = !conflict && !outdated && !unavailable;
     reopen.disabled = writing;
+    reviewButton.hidden = !canReview();
+    reviewButton.disabled = reviewing;
+    apply.hidden = review?.text === undefined;
+    apply.disabled = reviewing || !canReview();
+    updateTaskControls();
     if (unsaved || pendingRestore || composing) window.addEventListener('beforeunload', beforeUnload);
     else window.removeEventListener('beforeunload', beforeUnload);
     restore.hidden = !canWrite || !selectedRevision || selectedRevision.revision === note.revision;
@@ -136,11 +196,12 @@ function updateControls() {
         : unavailable);
     else if (!note) setStatus('opening', 'Opening note…');
     else if (conflict) setStatus('conflict', unsaved
-        ? 'The note changed. Your edits are still here. Copy or download them before reopening.'
+        ? 'The note changed. Review saved changes or copy or download your local edits.'
         : 'The note changed. Reopen it before making more changes.');
     else if (writing) setStatus('saving', pendingRestore ? 'Restoring revision…' : 'Saving changes…');
     else if (tooLarge) setStatus('failed', 'Changes are unsaved. Reduce the note to 256 KiB or download your edits.');
     else if (failure) setStatus('failed', unsaved ? `Changes are unsaved. ${failure}` : failure);
+    else if (unsaved && manualSave) setStatus('dirty', 'Merged edits are unsaved. Select Save now to publish them.');
     else if (unsaved) setStatus('dirty', 'Unsaved changes');
     else setStatus('ready', note.canWrite ? 'Saved' : 'Read only');
 
@@ -149,7 +210,7 @@ function updateControls() {
         if (pendingSave || pendingRestore)
             message = 'The note is out of date. Retry the pending change to confirm whether it was saved.';
         else if (unsaved || composing)
-            message = 'The note is out of date. Copy or download your local edits before reopening.';
+            message = 'The note is out of date. Review saved changes or copy or download your local edits.';
         else if (failure)
             message = 'The note is out of date. Reopen it to load the saved note.';
         else if (history.open)
@@ -169,21 +230,23 @@ function setStatus(state, message) {
 }
 
 function renderCurrent() {
+    renderedDraft = undefined;
+    tasksEnabled = false;
     if (!unavailable && !previewPane.hidden) {
         if (note.canWrite && oversized()) {
             preview.textContent = 'Preview is available for notes up to 256 KiB.';
         } else {
-            renderNote(preview, note.canWrite ? textarea.value : note.text, note.format);
+            if (note.canWrite) renderedDraft = textarea.value;
+            renderNote(preview, renderedDraft ?? note.text, note.format, note.canWrite);
+            updateTaskControls();
         }
     }
 }
 
 function adoptText(text) {
     note.text = text;
-    lineEnding = text.match(lineBreaks)?.[0] ?? '\n';
-    if (lineEnding === '\r' && text.includes('\n')) lineEnding = '\n';
-    if (lineEnding === '\r\n' && text.replaceAll('\r\n', '').match(/[\r\n]/u)) lineEnding = '\n';
-    savedText = text.replace(lineBreaks, '\n');
+    lineEnding = endingOf(text);
+    savedText = normalized(text);
     if (textarea.value !== savedText) textarea.value = savedText;
     renderCurrent();
 }
@@ -191,7 +254,7 @@ function adoptText(text) {
 function scheduleSave() {
     clearTimeout(saveTimer);
     if (note?.canWrite && dirty() && !writing && !composing && !conflict && !failure && !unavailable &&
-        !pendingRestore && !refreshNeeded() && !oversized())
+        !pendingRestore && !manualSave && !refreshNeeded() && !oversized())
         saveTimer = setTimeout(saveNow, autosaveDelay);
 }
 
@@ -223,6 +286,7 @@ async function saveNow() {
 
     const retrying = pendingSave !== null;
     pendingSave ??= { local: textarea.value, command: fence({ text: localText() }) };
+    manualSave = false;
     failure = '';
     ++activity;
     writing = true;
@@ -361,15 +425,216 @@ async function restoreRevision() {
     }
 }
 
+function clearReview(message = '') {
+    ++reviewRequest;
+    reviewing = false;
+    review = null;
+    comparisonResults.replaceChildren();
+    comparisonStatus.textContent = message;
+    comparison.hidden = !message;
+}
+
+function comparisonText(text, label) {
+    const block = document.createElement('pre');
+    block.className = 'note-comparison-text';
+    block.tabIndex = 0;
+    block.setAttribute('aria-label', label);
+    block.textContent = text || '(Empty)';
+    return block;
+}
+
+function showReview(view, headChanged) {
+    review = { view };
+    comparisonResults.replaceChildren();
+    const remote = normalized(view.text);
+    const savedDetails = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = `Saved text (revision ${view.revision})`;
+    savedDetails.append(summary, comparisonText(remote, 'Saved text'));
+
+    const updatedEnding = endingOf(view.text);
+    let message;
+    if (!view.canWrite) {
+        message = 'You have read access only. Copy or download your local edits to keep them.';
+    } else if (view.lifecycleGeneration !== note.lifecycleGeneration || view.format !== note.format) {
+        message = 'The saved note was replaced or its format changed. Copy or download your local edits before reopening.';
+    } else if (exceedsLimit(textarea.value, updatedEnding, view.maxBytes)) {
+        message = 'The draft exceeds 256 KiB. Shorten it or download your local edits.';
+    } else {
+        const result = mergeNote(savedText, textarea.value, remote);
+        if (result.tooComplex) {
+            message = 'The changes are too extensive to compare automatically. Review the saved text and keep a copy of your local edits.';
+        } else if (result.conflicts) {
+            const count = result.conflicts.length;
+            message = count === 1 ? 'One group of edits overlaps.' : `${count} groups of edits overlap.`;
+            message += ' Compare the original, local and saved text before editing your draft.';
+            for (const { start, end, base, local, saved } of result.conflicts.slice(0, 20)) {
+                const heading = document.createElement('h3');
+                heading.textContent = start === end
+                    ? start === 0 ? 'Insertion at the start' : `Insertions after original line ${start}`
+                    : start + 1 === end ? `Original line ${end}` : `Original lines ${start + 1}–${end}`;
+                const group = document.createElement('div');
+                group.className = 'note-conflict';
+                for (const [label, text] of [['Original', base], ['Local edits', local], ['Saved edits', saved]]) {
+                    const column = document.createElement('div');
+                    const title = document.createElement('h4');
+                    title.textContent = label;
+                    column.append(title, comparisonText(text, `${label}, ${heading.textContent}`));
+                    group.append(column);
+                }
+                comparisonResults.append(heading, group);
+            }
+            if (count > 20) message += ' The first 20 groups are shown.';
+        } else {
+            comparisonResults.append(comparisonText(result.text, 'Merged text'));
+            if (exceedsLimit(result.text, updatedEnding, view.maxBytes)) {
+                message = 'The merged text exceeds 256 KiB. Shorten your draft and review saved changes again.';
+            } else {
+                review.text = result.text;
+                message = 'Review the merged text and apply it to the editor. Use Save now to publish it.';
+            }
+        }
+    }
+    comparisonResults.append(savedDetails);
+    comparisonStatus.textContent = (headChanged ? 'The saved note changed again. ' : '') + message;
+}
+
+async function reviewSavedNote(applying = false) {
+    if (!canReview() || reviewing || (applying && review?.text === undefined)) return;
+    const previous = review;
+    const requestId = ++reviewRequest;
+    reviewing = true;
+    comparison.hidden = false;
+    comparisonStatus.textContent = 'Checking the latest saved note…';
+    updateControls();
+    element('note-comparison-heading').focus();
+    try {
+        const view = await request();
+        if (requestId !== reviewRequest) return;
+        if (!canReview()) {
+            clearReview('Review saved changes again when you finish editing.');
+            return;
+        }
+        validateCurrentNote(view);
+        if (applying && view.canWrite && view.revision === previous.view.revision &&
+            view.lifecycleGeneration === previous.view.lifecycleGeneration &&
+            view.format === previous.view.format && view.text === previous.view.text &&
+            view.maxBytes === previous.view.maxBytes) {
+            invalidateHistory();
+            conflict = false;
+            failure = '';
+            refreshMetadata = false;
+            showNote(view, previous.text);
+            textarea.focus();
+        } else {
+            showReview(view, applying);
+        }
+    } catch (error) {
+        if (requestId !== reviewRequest) return;
+        if (!stopAfterReadError(error)) clearReview(error.message || 'The saved note could not be opened.');
+    } finally {
+        if (requestId === reviewRequest) reviewing = false;
+        updateControls();
+    }
+}
+
+function downloadText(text, name, format) {
+    const type = format === 'markdown' ? 'text/markdown' : 'text/plain';
+    const url = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function downloadCurrentNote() {
+    if (!note || unavailable || downloading) return;
+    downloading = true;
+    fileStatus.textContent = 'Fetching saved note…';
+    updateControls();
+    try {
+        const view = await request();
+        if (unavailable) return;
+        validateCurrentNote(view);
+        downloadText(view.text, view.name, view.format);
+        fileStatus.textContent = `Downloaded revision ${view.revision}.`;
+    } catch (error) {
+        if (!unavailable && !stopAfterReadError(error))
+            fileStatus.textContent = error.message || 'Could not download the saved note.';
+    } finally {
+        downloading = false;
+        updateControls();
+    }
+}
+
+async function importNoteText() {
+    const file = importFile.files[0];
+    importFile.value = '';
+    if (!file || importing || !canImport()) return;
+    const target = note;
+    importing = true;
+    updateControls();
+    try {
+        if (!/\.(md|txt)$/iu.test(file.name) ||
+            !['', 'text/plain', 'text/markdown', 'text/x-markdown', 'application/octet-stream'].includes(file.type))
+            throw new Error('Choose a Markdown (.md) or plain-text (.txt) file.');
+        if (file.size > note.maxBytes) throw new Error('The imported file exceeds 256 KiB.');
+
+        const bytes = await file.arrayBuffer();
+        if (unavailable) return;
+        if (target !== note || !canImport()) throw new Error('The note changed. Open the current note before importing.');
+        let text;
+        try {
+            text = normalized(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+        } catch {
+            throw new Error('Choose a file encoded as UTF-8.');
+        }
+        if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/u.test(text))
+            throw new Error('The file contains unsupported control characters.');
+        if (exceedsLimit(text, lineEnding, note.maxBytes))
+            throw new Error('The imported text exceeds 256 KiB with this note’s line endings.');
+        if (!window.confirm(dirty() ? 'Replace the editor text, including your unsaved changes, with this file?' :
+            'Replace the editor text with this file?')) {
+            fileStatus.textContent = 'Import canceled.';
+            return;
+        }
+        textarea.value = text;
+        textarea.dispatchEvent(new Event('input'));
+        textarea.focus();
+        fileStatus.textContent = `Imported ${file.name} into the editor.`;
+    } catch (error) {
+        if (!unavailable) fileStatus.textContent = error.message || 'Could not read the file.';
+    } finally {
+        importing = false;
+        updateControls();
+    }
+}
+
 save.addEventListener('click', saveNow);
 textarea.addEventListener('input', () => {
     ++activity;
+    if (!dirty()) manualSave = false;
+    if (!comparison.hidden) clearReview(canReview() ? 'The draft changed. Review saved changes again.' : '');
     if (!pendingSave && !pendingRestore) failure = '';
     element('note-copy-status').textContent = '';
     clearTimeout(previewTimer);
     previewTimer = setTimeout(renderCurrent, 120);
     updateControls();
     scheduleSave();
+});
+preview.addEventListener('change', event => {
+    const checkbox = event.target;
+    const position = Number(checkbox.dataset.noteTask);
+    if (!Number.isSafeInteger(position) || checkbox.disabled || !canToggleTask() || textarea.value !== renderedDraft) return;
+    const marker = textarea.value.slice(position - 1, position + 2);
+    if (!/^\[[ xX]\]$/u.test(marker)) return;
+    const focusTask = document.activeElement === checkbox;
+    textarea.setRangeText(checkbox.checked ? 'x' : ' ', position, position + 1, 'preserve');
+    textarea.dispatchEvent(new Event('input'));
+    clearTimeout(previewTimer);
+    renderCurrent();
+    if (focusTask) preview.querySelector(`input[data-note-task="${position}"]`)?.focus();
 });
 textarea.addEventListener('compositionstart', () => {
     ++activity;
@@ -405,13 +670,20 @@ element('note-copy').addEventListener('click', async () => {
     }
 });
 element('note-download').addEventListener('click', () => {
-    const url = URL.createObjectURL(new Blob([localText()], { type: 'text/plain;charset=utf-8' }));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = note.name.replace(/(\.[^.]+)$/u, '-local$1');
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (dirty()) downloadText(localText(), note.name.replace(/(\.[^.]+)$/u, '-local$1'), note.format);
 });
+reviewButton.addEventListener('click', () => reviewSavedNote());
+apply.addEventListener('click', () => reviewSavedNote(true));
+element('note-review-close').addEventListener('click', () => {
+    clearReview();
+    updateControls();
+    (reviewButton.hidden ? textarea : reviewButton).focus();
+});
+downloadSaved.addEventListener('click', downloadCurrentNote);
+importButton.addEventListener('click', () => {
+    if (canImport()) importFile.click();
+});
+importFile.addEventListener('change', importNoteText);
 history.addEventListener('toggle', () => {
     ++activity;
     if (history.open && listVersion === undefined && !historyLoading) void loadHistory();
@@ -422,7 +694,8 @@ element('history-refresh').addEventListener('click', () => loadHistory());
 more.addEventListener('click', () => loadHistory(true));
 restore.addEventListener('click', restoreRevision);
 
-function showNote(view) {
+function showNote(view, mergedText) {
+    clearReview();
     note = view;
     element('note-name').textContent = note.name;
     document.title = `${note.name} | CellBridge Notes`;
@@ -433,6 +706,11 @@ function showNote(view) {
     previewPane.hidden = note.canWrite && !markdown;
     workspace.dataset.split = String(note.canWrite && markdown);
     adoptText(note.text);
+    manualSave = mergedText !== undefined && mergedText !== savedText;
+    if (manualSave) {
+        textarea.value = mergedText;
+        renderCurrent();
+    }
     workspace.hidden = false;
     history.hidden = false;
     updateControls();
@@ -453,6 +731,10 @@ function stopSync(message) {
     unavailable = message;
     clearTimeout(saveTimer);
     clearTimeout(previewTimer);
+    clearTimeout(pollTimer);
+    pollRequest?.abort();
+    clearReview();
+    fileStatus.textContent = '';
     invalidateHistory();
     history.hidden = true;
     previewPane.hidden = true;
@@ -467,6 +749,18 @@ function stopSync(message) {
     updateControls();
 }
 
+function stopAfterReadError(error) {
+    if ([401, 403, 404].includes(error.status)) {
+        stopSync('This note is no longer available to you.');
+        return true;
+    }
+    if ([413, 415, 422].includes(error.status)) {
+        stopSync(error.message);
+        return true;
+    }
+    return false;
+}
+
 function schedulePoll(delay = pollInterval) {
     if (!changeFeed || pollRequest || unavailable || document.hidden) return;
     clearTimeout(pollTimer);
@@ -476,6 +770,7 @@ function schedulePoll(delay = pollInterval) {
 function resetCursor() {
     cursor = null;
     refreshMetadata = true;
+    if (!comparison.hidden) clearReview('The note changed. Review saved changes again.');
 }
 
 async function pollFeed(signal) {
@@ -505,6 +800,9 @@ async function pollFeed(signal) {
         if (change.kind === 'invalidated') refreshMetadata = true;
         else if (BigInt(change.revision) > observedRevision) observedRevision = BigInt(change.revision);
     }
+    if (!comparison.hidden && page.changes.some(change => change.kind === 'invalidated' ||
+        (review && BigInt(change.revision) > BigInt(review.view.revision))))
+        clearReview('The note changed. Review saved changes again.');
     cursor = page.cursor;
     return page.hasMore;
 }
@@ -514,24 +812,31 @@ function canRefresh() {
         !failure && !pendingRestore && !unavailable;
 }
 
+function validateCurrentNote(view) {
+    if (!isRevision(view.revision) || !isRevision(view.lifecycleGeneration) || typeof view.text !== 'string' ||
+        typeof view.name !== 'string' || typeof view.canWrite !== 'boolean' ||
+        (view.format !== 'text' && view.format !== 'markdown') || !Number.isSafeInteger(view.maxBytes) ||
+        view.maxBytes <= 0 ||
+        (view.canWrite && (typeof view.csrfToken !== 'string' || !view.csrfToken)))
+        throw new Error('The server did not return a valid note.');
+
+    if (note) {
+        if (BigInt(view.lifecycleGeneration) < BigInt(note.lifecycleGeneration) ||
+            (view.lifecycleGeneration === note.lifecycleGeneration &&
+                (BigInt(view.revision) < BigInt(note.revision) || BigInt(view.revision) < observedRevision)))
+            throw new Error('The saved note has not caught up to the change feed.');
+    }
+}
+
 async function readCurrentNote(signal) {
     const before = activity;
     const view = await request('', undefined, signal);
     signal?.throwIfAborted();
     if (signal && document.hidden) return;
     if (note && (!canRefresh() || before !== activity)) return;
-    if (!isRevision(view.revision) || !isRevision(view.lifecycleGeneration) || typeof view.text !== 'string' ||
-        typeof view.name !== 'string' || typeof view.canWrite !== 'boolean' ||
-        (view.format !== 'text' && view.format !== 'markdown') || !Number.isSafeInteger(view.maxBytes) ||
-        (view.canWrite && (typeof view.csrfToken !== 'string' || !view.csrfToken)))
-        throw new Error('The server did not return a valid note.');
-
+    validateCurrentNote(view);
     if (note) {
-        const sameLifecycle = view.lifecycleGeneration === note.lifecycleGeneration;
-        if (BigInt(view.lifecycleGeneration) < BigInt(note.lifecycleGeneration) ||
-            (sameLifecycle && (BigInt(view.revision) < BigInt(note.revision) || BigInt(view.revision) < observedRevision)))
-            throw new Error('The saved note has not caught up to the change feed.');
-        if (!sameLifecycle) observedRevision = 0n;
+        if (view.lifecycleGeneration !== note.lifecycleGeneration) observedRevision = 0n;
         invalidateHistory();
     }
     refreshMetadata = false;
@@ -558,11 +863,7 @@ async function pollChanges() {
         retryDelay = pollInterval;
     } catch (error) {
         if (signal.aborted) delay = 0;
-        else if ([401, 403, 404].includes(error.status)) {
-            stopSync('This note is no longer available to you.');
-        } else if ([413, 415, 422].includes(error.status)) {
-            stopSync(error.message);
-        } else {
+        else if (!stopAfterReadError(error)) {
             syncFailed = true;
             retryDelay = Math.min(retryDelay * 2, maxPollInterval);
             delay = retryDelay;
