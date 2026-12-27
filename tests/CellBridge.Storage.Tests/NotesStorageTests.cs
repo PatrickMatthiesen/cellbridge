@@ -23,10 +23,10 @@ public sealed class NotesStorageTests
         var source = StorageTestDocuments.Memory();
         var service = new CellBridgeDocumentService(source);
         bool text = extension is ".txt" or ".md";
-        var originalBytes = text ? [] : OneNoteHeaderFixture(extension);
+        var originalBytes = text ? [] : OneNoteFixture.Create(extension);
         // Split a multibyte character across the validator's buffer and span graph chunks.
         var replacement = text ? Encoding.UTF8.GetBytes(new string('a', 16383) + "æ\r\n" + new string('b', 128 * 1024))
-            : OneNoteHeaderFixture(extension, 1);
+            : OneNoteFixture.Create(extension, 1);
         var initial = Assert.IsType<DocumentHead>(await service.CreateAsync("/note" + extension.ToUpperInvariant(),
             originalBytes, TestActor.Value));
         Assert.Equal(extension, initial.Package.HostFileExtension);
@@ -209,7 +209,7 @@ public sealed class NotesStorageTests
         var provider = StorageTestDocuments.Memory();
         var service = new CellBridgeDocumentService(provider);
         var note = Assert.IsType<DocumentHead>(await service.CreateAsync("/note.txt", [], TestActor.Value));
-        var section = Assert.IsType<DocumentHead>(await service.CreateAsync("/section.one", OneNoteHeaderFixture(".one"), TestActor.Value));
+        var section = Assert.IsType<DocumentHead>(await service.CreateAsync("/section.one", OneNoteFixture.Create(".one"), TestActor.Value));
         await AcquireAsync(service, note);
         await AcquireAsync(service, section);
         foreach (byte[] bytes in new byte[][] { [0x61, 0x00], [0xc0, 0x80], [0xe2, 0x82], [0xff] })
@@ -217,21 +217,21 @@ public sealed class NotesStorageTests
             await Assert.ThrowsAsync<InvalidDataException>(() => SaveAsync(service, note, bytes, "invalid"));
             await Assert.ThrowsAsync<InvalidDataException>(() => service.CreateAsync("/invalid.md", bytes, TestActor.Value).AsTask());
         }
-        var overflow = OneNoteHeaderFixture(".one");
+        var overflow = OneNoteFixture.Create(".one");
         WriteUInt64LittleEndian(overflow.AsSpan(0xac), ulong.MaxValue - 1);
-        var wrongLength = OneNoteHeaderFixture(".one");
+        var wrongLength = OneNoteFixture.Create(".one");
         WriteUInt64LittleEndian(wrongLength.AsSpan(0xc4), (ulong)wrongLength.Length - 1);
-        var requiredChunkMissing = OneNoteHeaderFixture(".one");
+        var requiredChunkMissing = OneNoteFixture.Create(".one");
         requiredChunkMissing.AsSpan(0xa0, 12).Clear();
-        var wrongVersion = OneNoteHeaderFixture(".one");
+        var wrongVersion = OneNoteFixture.Create(".one");
         WriteUInt32LittleEndian(wrongVersion.AsSpan(0x44), 0x1b);
-        var nestedZip = OneNoteHeaderFixture(".one").Concat(MinimalXlsx.Create()).ToArray();
+        var nestedZip = OneNoteFixture.Create(".one").Concat(MinimalXlsx.Create()).ToArray();
         WriteUInt64LittleEndian(nestedZip.AsSpan(0xc4), (ulong)nestedZip.Length);
-        foreach (var bytes in new[] { OneNoteHeaderFixture(".onetoc2"), OneNoteHeaderFixture(".one")[..1023],
+        foreach (var bytes in new[] { OneNoteFixture.Create(".onetoc2"), OneNoteFixture.Create(".one")[..1023],
                      overflow, wrongLength, requiredChunkMissing, wrongVersion, nestedZip })
             await Assert.ThrowsAsync<InvalidDataException>(() => SaveAsync(service, section, bytes, "invalid"));
         await Assert.ThrowsAsync<InvalidDataException>(() =>
-            service.CreateAsync("/hidden.bin", OneNoteHeaderFixture(".one"), TestActor.Value).AsTask());
+            service.CreateAsync("/hidden.bin", OneNoteFixture.Create(".one"), TestActor.Value).AsTask());
         Assert.Equal(1UL, (await provider.Documents.ReadControlAsync(section.ResourceId))!.Head.LatestRevisionNumber);
         Assert.Empty((await provider.Documents.ExportDocumentAsync(note.ResourceId))!.Receipts);
 
@@ -267,28 +267,6 @@ public sealed class NotesStorageTests
         using var input = new MemoryStream(bytes);
         return await service.SaveWholeFileIfCurrentAsync(initial.ResourceId, input, key, TestActor.Value,
             lifecycle ?? initial.LifecycleGeneration, revision ?? initial.LatestRevisionNumber, token);
-    }
-
-    // Synthetic headers exercise file-kind and bounds validation. The body is opaque.
-    private static byte[] OneNoteHeaderFixture(string extension, byte marker = 0)
-    {
-        var bytes = new byte[3072];
-        bool section = extension == ".one";
-        new Guid(section ? "7B5C52E4-D88C-4DA7-AEB1-5378D02996D3" : "43FF2FA1-EFD9-4C76-9EE2-10EA5722765F")
-            .TryWriteBytes(bytes);
-        new Guid("109ADD3F-911B-49F5-A5D0-1791EDC8AED8").TryWriteBytes(bytes.AsSpan(0x30));
-        for (int field = 0x40; field <= 0x4c; field += 4)
-            WriteUInt32LittleEndian(bytes.AsSpan(field), section ? 0x2aU : 0x1bU);
-        WriteUInt32LittleEndian(bytes.AsSpan(0x58), uint.MaxValue);
-        WriteUInt32LittleEndian(bytes.AsSpan(0x60), 1);
-        WriteUInt32LittleEndian(bytes.AsSpan(0x70), uint.MaxValue);
-        WriteUInt64LittleEndian(bytes.AsSpan(0xa0), 1024);
-        WriteUInt32LittleEndian(bytes.AsSpan(0xa8), 1024);
-        WriteUInt64LittleEndian(bytes.AsSpan(0xac), 2048);
-        WriteUInt32LittleEndian(bytes.AsSpan(0xb4), 1024);
-        WriteUInt64LittleEndian(bytes.AsSpan(0xc4), (ulong)bytes.Length);
-        bytes[^1] = marker;
-        return bytes;
     }
 
     private sealed class PausedPublication(IDocumentRepository inner) : RepositoryTestProxy(inner)

@@ -4,6 +4,7 @@ using System.Xml.Linq;
 using CellBridge.AspNetCore;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
+using CellBridge.TestFixtures;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
@@ -15,6 +16,68 @@ namespace CellBridge.FssHttp.Tests;
 public sealed class OfficeDocumentDiscoveryTests
 {
     private static readonly XNamespace Dav = "DAV:";
+    private const string AllProperties = "<D:propfind xmlns:D='DAV:'><D:allprop/></D:propfind>";
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task NotebookDiscoveryReturnsOnlyAuthorizedImmediateSections(bool mounted, bool rtc)
+    {
+        await using var fixture = await Fixture.Start(enabled: rtc, mounted: mounted, notebooks: true);
+        const string prefix = "/shared/Team notes/";
+        var service = fixture.Service;
+        var other = new CellBridgeActor(new("tests:other", "other", "Other"), CanCreate: true);
+        await service.CreateAsync(prefix + "Open Notebook.onetoc2", OneNoteFixture.Create(".onetoc2"), TestActor.Value);
+        await service.CreateAsync(prefix + "Minutes #1.one", OneNoteFixture.Create(".one"), TestActor.Value);
+        await service.CreateAsync(prefix + "Private.one", OneNoteFixture.Create(".one"), other);
+        await service.CreateAsync(prefix + "Nested/Inside.one", OneNoteFixture.Create(".one"), TestActor.Value);
+        await service.CreateAsync(prefix + "Other.onetoc2", OneNoteFixture.Create(".onetoc2"), TestActor.Value);
+        await service.CreateAsync(prefix + "Extra.txt", "else"u8.ToArray(), TestActor.Value);
+        await service.CreateAsync("/shared/Team notes 2/Sibling.one", OneNoteFixture.Create(".one"), TestActor.Value);
+        using var client = fixture.Client("writer");
+        var path = (mounted ? "/mounted" : "") + prefix.ToLowerInvariant();
+        using var head = await client.SendAsync(new(HttpMethod.Head, path));
+        Assert.Equal(HttpStatusCode.OK, head.StatusCode);
+        Assert.True(head.Headers.CacheControl?.NoStore);
+        using var response = await fixture.PropFind(client, prefix.ToLowerInvariant(), AllProperties, "1");
+        Assert.Equal(HttpStatusCode.MultiStatus, response.StatusCode);
+        var xml = XDocument.Parse(await response.Content.ReadAsStringAsync());
+        var address = "https://office.example" + (mounted ? "/mounted" : "") + "/shared/Team%20notes/";
+        Assert.Equal(new[] { address, address + "Minutes%20%231.one", address + "Open%20Notebook.onetoc2" },
+            xml.Descendants(Dav + "href").Select(element => element.Value));
+        Assert.Single(xml.Descendants(Dav + "collection"));
+        Assert.Equal("Team notes", xml.Descendants(Dav + "displayname").First().Value);
+        using var shallow = await fixture.PropFind(client, prefix, AllProperties);
+        Assert.Single(XDocument.Parse(await shallow.Content.ReadAsStringAsync()).Descendants(Dav + "href"));
+        using var deep = await fixture.PropFind(client, prefix, AllProperties, "infinity");
+        Assert.Equal(HttpStatusCode.BadRequest, deep.StatusCode);
+        using var file = await fixture.PropFind(client, prefix + "Minutes%20%231.one", AllProperties);
+        Assert.Equal(HttpStatusCode.MultiStatus, file.StatusCode);
+        using var ordinary = await fixture.PropFind(client, fixture.Head.Path, AllProperties);
+        Assert.Equal(rtc ? HttpStatusCode.MultiStatus : HttpStatusCode.MethodNotAllowed, ordinary.StatusCode);
+        using var denied = fixture.Client("other");
+        using var deniedHead = await denied.SendAsync(new(HttpMethod.Head, path));
+        Assert.Equal(HttpStatusCode.NotFound, deniedHead.StatusCode);
+        using var deniedMetadata = await fixture.PropFind(denied, prefix, AllProperties, "1");
+        Assert.Equal(HttpStatusCode.NotFound, deniedMetadata.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task NotebookFolderRequiresOptInAndIndex(bool notebooks, bool indexed)
+    {
+        await using var fixture = await Fixture.Start(enabled: false, notebooks: notebooks);
+        const string prefix = "/shared/Notes/";
+        await fixture.Service.CreateAsync(prefix + "Notes.one", OneNoteFixture.Create(".one"), TestActor.Value);
+        if (indexed)
+            await fixture.Service.CreateAsync(prefix + "Open Notebook.onetoc2", OneNoteFixture.Create(".onetoc2"), TestActor.Value);
+        using var client = fixture.Client("writer");
+        using var head = await client.SendAsync(new(HttpMethod.Head, prefix));
+        Assert.Equal(HttpStatusCode.NotFound, head.StatusCode);
+        using var response = await fixture.PropFind(client, prefix, AllProperties, "1");
+        Assert.Equal(notebooks ? HttpStatusCode.NotFound : HttpStatusCode.MethodNotAllowed, response.StatusCode);
+    }
 
     [Theory]
     [InlineData(false)]
@@ -172,7 +235,7 @@ public sealed class OfficeDocumentDiscoveryTests
         internal bool Mounted { get; init; }
         public async ValueTask DisposeAsync() { client.Dispose(); await app.DisposeAsync(); }
 
-        internal static async Task<Fixture> Start(bool enabled = true, bool mounted = false)
+        internal static async Task<Fixture> Start(bool enabled = true, bool mounted = false, bool notebooks = false)
         {
             var content = new InMemoryContentStore();
             var provider = new StorageProvider(new InMemoryDocumentRepository(content), content);
@@ -183,6 +246,7 @@ public sealed class OfficeDocumentDiscoveryTests
             builder.Services.AddCellBridge(provider, requireDurability: false, configure: options =>
             {
                 options.EnableOfficeRealTime = enabled;
+                options.EnableOneNoteDiscovery = notebooks;
                 options.PublicOrigin = "https://office.example";
             });
             var app = builder.Build();

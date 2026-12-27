@@ -6,6 +6,9 @@ public sealed class CellBridgeOptions
     /// <remarks>Requires stored grants or an immutable versioned policy, without an ordinary async provider or legacy access evaluator.</remarks>
     public bool EnableOfficeRealTime { get; set; } = true;
 
+    /// <summary>Recognize a OneNote notebook folder by its readable Open Notebook.onetoc2 document.</summary>
+    public bool EnableOneNoteDiscovery { get; set; }
+
     /// <summary>Redis primary connection configuration required for RTC when registering multiple instances.</summary>
     public string? OfficeRealTimeRedisConnectionString { get; set; }
 

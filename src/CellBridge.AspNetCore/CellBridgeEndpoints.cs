@@ -149,8 +149,9 @@ public static class CellBridgeEndpoints
             HttpDocumentPath.TryRequestPath(context, out _) ? Discovery(context, serviceEndpoint: true) : Results.BadRequest())
             .WithMetadata(new OfficeDiscoveryEndpointMetadata(ServiceEndpoint: true));
         routes.MapPost("/_vti_bin/cellstorage.svc/{**suffix}", (HttpContext context, CellBridgeDocumentService service) => HandleCellStoragePost(context, service));
+        var options = app.ServiceProvider.GetRequiredService<CellBridgeOptions>();
         routes.MapMethods("/shared/{**documentPath}",
-            app.ServiceProvider.GetRequiredService<CellBridgeOptions>().EnableOfficeRealTime
+            options.EnableOfficeRealTime || options.EnableOneNoteDiscovery
                 ? ["GET", "HEAD", "OPTIONS", "POST", "PROPFIND"]
                 : ["GET", "HEAD", "OPTIONS", "POST"], HandleSharedRequest)
             .WithMetadata(new OfficeDiscoveryEndpointMetadata(ServiceEndpoint: false));
@@ -224,9 +225,20 @@ private static async Task<IResult> HandleSharedRequest(HttpContext context, Cell
     if (HttpMethods.IsPost(context.Request.Method)) return Results.NotFound();
     var actor = CellBridgeActor.FromPrincipal(context.User);
     if (actor is null) return Results.Unauthorized();
-    if (context.Request.Method.Equals("PROPFIND", StringComparison.OrdinalIgnoreCase))
+    var options = context.RequestServices.GetRequiredService<CellBridgeOptions>();
+    bool folder = options.EnableOneNoteDiscovery && context.Request.Path.Value!.EndsWith('/') &&
+        path.StartsWith("/shared/", StringComparison.OrdinalIgnoreCase);
+    if (folder && HttpMethods.IsHead(context.Request.Method))
         return await HandleAdmittedRequest(context, actor,
-            () => OfficeDocumentDiscovery.PropFindAsync(context, service, path, actor));
+            () => OfficeDocumentDiscovery.NotebookHeadAsync(context, service, path, actor));
+    if (context.Request.Method.Equals("PROPFIND", StringComparison.OrdinalIgnoreCase))
+    {
+        if (!options.EnableOfficeRealTime && !folder && !OfficeDocumentDiscovery.IsOneNoteFile(path))
+            return Results.StatusCode(StatusCodes.Status405MethodNotAllowed);
+        return await HandleAdmittedRequest(context, actor,
+            () => OfficeDocumentDiscovery.PropFindAsync(context, service, path, actor, folder));
+    }
+    if (folder) return Results.NotFound();
     return await HandleAdmittedRequest(context, actor, () => DocumentDelivery.SendAsync(context, service, actor,
         new DocumentIdentity.Path(StorageIds.PathKey(path))));
 }
