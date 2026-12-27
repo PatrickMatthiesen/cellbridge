@@ -8,13 +8,18 @@ public static partial class CellBridgeEditorExtensions
 
     /// <summary>Maps the opt-in browser editor for UTF-8 Markdown and plain-text notes.</summary>
     /// <remarks>Register antiforgery with AddAntiforgery or AddCellBridgeEditors before mapping the routes.</remarks>
-    public static IEndpointRouteBuilder MapCellBridgeNotes(this IEndpointRouteBuilder app, string libraryPath = "/")
+    /// <param name="app">The application or route group that exposes Notes.</param>
+    /// <param name="libraryPath">The library path relative to the application root.</param>
+    /// <param name="enableChangeFeed">Poll document changes. Map the change feed on the same application or route group.</param>
+    public static IEndpointRouteBuilder MapCellBridgeNotes(this IEndpointRouteBuilder app, string libraryPath = "/",
+        bool enableChangeFeed = false)
     {
         ArgumentNullException.ThrowIfNull(app);
         var library = ValidateLibraryPath(libraryPath);
         using var stream = OpenResource("Notes.html") ?? throw new InvalidOperationException("Missing Notes template.");
         using var reader = new StreamReader(stream);
-        var template = new PageTemplate(reader.ReadToEnd());
+        var template = new PageTemplate(reader.ReadToEnd().Replace("{{enableChangeFeed}}",
+            enableChangeFeed ? "true" : "false", StringComparison.Ordinal));
 
         app.MapGet("/notes/{id:guid}", (HttpContext context, Guid id, CellBridgeDocumentService documents) =>
             BrowserNoteEndpoints.RunAsync(context, id, async actor =>

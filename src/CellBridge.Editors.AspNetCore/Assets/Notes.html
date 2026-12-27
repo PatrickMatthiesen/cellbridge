@@ -7,7 +7,7 @@
     <link rel="stylesheet" href="{{assets}}/notes.css">
     <script defer src="{{assets}}/notes.js"></script>
 </head>
-<body data-notes-api="{{apiUrl}}">
+<body data-notes-api="{{apiUrl}}" data-notes-change-feed="{{enableChangeFeed}}">
     <main>
         <header class="note-header">
             <a href="{{libraryUrl}}">Back to library</a>
@@ -16,6 +16,7 @@
                 <p id="note-status" role="status">Opening note…</p>
                 <button id="note-save" type="button" hidden>Save now</button>
             </div>
+            <p id="note-sync-status" role="status" hidden></p>
             <div class="note-actions" id="note-recovery" hidden>
                 <button id="note-copy" type="button">Copy local edits</button>
                 <button id="note-download" type="button">Download local edits</button>

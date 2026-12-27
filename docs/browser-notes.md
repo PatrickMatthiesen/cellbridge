@@ -23,6 +23,16 @@ access and your edits are saved, **Restore this revision** saves the
 previewed text as the current note. Restoration checks the current revision
 again before publishing.
 
+When the host enables shared refresh, Notes checks for saved revisions and
+changes to document metadata or permissions about every five seconds while the
+tab is visible. It slows down after failures and checks again when you return
+to the tab. A clean note refreshes in place. Close version history to let Notes
+refresh the current note. If you have local edits when the note changes, Notes
+keeps your text and pauses autosave. Copy or download your edits before choosing
+**Reopen saved note**. If the server has yet to confirm a save or restore, retry
+that operation to check its outcome. If you lose read access, Notes hides the
+saved view and keeps any local edits available to copy or download.
+
 The Markdown renderer treats embedded HTML as text and displays image
 descriptions without fetching images. Links to web pages and relative
 paths open separately from the note. All preview assets are bundled with
@@ -46,6 +56,20 @@ Notes route URLs include the host route group or `PathBase`. The library
 path is relative to the application root. The host can create new notes by
 creating regular CellBridge documents with empty UTF-8 content and a
 `.md` or `.txt` filename.
+
+For shared refresh, register ASP.NET Core Data Protection and map the
+[document change feed](document-changes.md) alongside Notes on the same origin
+and route group. The browser establishes a feed baseline before reading the
+note so it can observe saves that overlap the read. The default Notes mapping
+opens the note directly and does not poll.
+
+```csharp
+using CellBridge.AspNetCore;
+using CellBridge.Editors.AspNetCore;
+
+app.MapCellBridgeNotes(libraryPath: "/library", enableChangeFeed: true);
+app.MapCellBridgeDocumentChanges();
+```
 
 | Method | Path | Purpose |
 | --- | --- | --- |

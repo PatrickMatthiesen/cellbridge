@@ -25,7 +25,9 @@ main { max-width: 90rem; margin: 0 auto; padding: clamp(1rem, 3vw, 2.5rem); }
 .note-header h1 { margin: .55rem 0; font-size: clamp(1.7rem, 4vw, 2.6rem); overflow-wrap: anywhere; }
 .note-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
 .note-actions p { margin: 0; }
-#note-status[data-state="conflict"], #note-status[data-state="failed"] { color: #8c281c; }
+#note-status[data-state="conflict"], #note-status[data-state="failed"],
+#note-status[data-state="unavailable"] { color: #8c281c; }
+#note-sync-status { color: #754718; margin: .35rem 0 0; }
 #note-recovery { margin-top: .65rem; }
 
 .note-workspace {
