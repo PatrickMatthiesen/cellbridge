@@ -84,6 +84,25 @@ public sealed class OneNoteOnlineStoreTests
     }
 
     [Fact]
+    public void OnlineSectionCanWaitForAChildCellButNeverForItsOwnRoot()
+    {
+        var fixture = new Fixture();
+        var index = fixture.Elements.Single(e => e.DataElementExtendedGuid.Equals(fixture.Index));
+        var mappings = StorageIndexPatch.Read(index);
+        index.Data = StorageIndexPatch.Serialize(mappings.Where(m => !PageCell.Equals(m.Cell)));
+        Assert.Throws<InvalidDataException>(() => fixture.Graph());
+        var pending = GenericPartitionGraphSnapshot.CreateOnline(fixture.Elements, fixture.Index);
+        Assert.Throws<InvalidDataException>(() => OneNoteOnlineStore.Read(pending));
+        var store = OneNoteOnlineStore.Read(pending, OneNoteOnlineReadProfile.OneDrive);
+        Assert.Equal(PageCell, Assert.Single(store.PendingCells));
+        Assert.Equal(SectionCell, Assert.Single(store.DataCells));
+        Assert.DoesNotContain(Blob, pending.GetRequiredElements(SectionCell));
+        index.Data = StorageIndexPatch.Serialize(mappings.Where(m => !SectionCell.Equals(m.Cell)));
+        Assert.Throws<InvalidDataException>(() =>
+            GenericPartitionGraphSnapshot.CreateOnline(fixture.Elements, fixture.Index));
+    }
+
+    [Fact]
     public void ReadsSameSpaceContextsEvenWhenTheyLinkBackToTheDefaultContext()
     {
         var fixture = new Fixture(fault: "contexts");

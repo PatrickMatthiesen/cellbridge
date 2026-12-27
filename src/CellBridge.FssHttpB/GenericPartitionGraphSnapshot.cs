@@ -22,6 +22,7 @@ public sealed class GenericPartitionGraphSnapshot
     private readonly Dictionary<ExGuid, byte[]> _blobs = new();
     private readonly HashSet<ExGuid> _required = new();
     private readonly List<StorageRootReference> _roots = new();
+    private readonly HashSet<CellId> _pendingCells = [];
     private readonly ExGuid _storageIndex;
     private ExGuid _storageManifest = ExGuid.Null;
     private readonly GenericGraphLimits _limits;
@@ -30,7 +31,7 @@ public sealed class GenericPartitionGraphSnapshot
     private int _referenceVisits;
 
     private GenericPartitionGraphSnapshot(IEnumerable<DataElement> elements, ExGuid storageIndex, GenericGraphLimits limits,
-        CellId? onlyRoot = null)
+        CellId? onlyRoot = null, bool online = false)
     {
         if (limits.MaxElements <= 0 || limits.MaxPayloadBytes < 0 || limits.MaxRevisionDepth <= 0 ||
             limits.MaxObjectVisits <= 0 || limits.MaxReferenceVisits <= 0)
@@ -69,7 +70,7 @@ public sealed class GenericPartitionGraphSnapshot
         // revisions. Objects are interpreted only in their selected cell scope.
         foreach (var revision in _revisionMappings.Keys) ReadRevision(revision);
         ValidateRevisionChains();
-        ValidateReferences();
+        ValidateReferences(online);
     }
 
     public static GenericPartitionGraphSnapshot Create(IEnumerable<DataElement> elements, ExGuid storageIndex,
@@ -79,6 +80,14 @@ public sealed class GenericPartitionGraphSnapshot
         ArgumentNullException.ThrowIfNull(storageIndex);
         return new(elements, storageIndex, limits ?? new());
     }
+
+    // Desktop OneNote writes the parent section before the new page cell.
+    // Both storage roots, every mapped cell, revision and object must resolve.
+    internal static GenericPartitionGraphSnapshot CreateOnline(IEnumerable<DataElement> elements, ExGuid storageIndex,
+        GenericGraphLimits? limits = null) => new(elements, storageIndex, limits ?? new(), online: true);
+
+    internal bool IsPending(CellId cell) => _pendingCells.Contains(cell);
+    internal IReadOnlyList<CellId> PendingCells => _pendingCells.Select(Copy).ToArray();
 
     // Never return a partial graph to callers as a complete storage snapshot.
     internal static GenericPartitionGraphSnapshot ReadSingleRoot(IEnumerable<DataElement> elements, ExGuid storageIndex,
@@ -145,7 +154,7 @@ public sealed class GenericPartitionGraphSnapshot
                 foreach (var reference in obj.CellReferences)
                 {
                     Visit();
-                    if (!IsNullCellSlot(reference)) pending.Enqueue(reference);
+                    if (!IsNullCellSlot(reference) && !IsPending(reference)) pending.Enqueue(reference);
                 }
             }
         }
@@ -317,7 +326,7 @@ public sealed class GenericPartitionGraphSnapshot
         }
     }
 
-    private void ValidateReferences()
+    private void ValidateReferences(bool online)
     {
         foreach (var (cell, info) in _cells)
         {
@@ -339,8 +348,11 @@ public sealed class GenericPartitionGraphSnapshot
                 foreach (var reference in obj.CellReferences)
                 {
                     VisitReference();
-                    if (!_cells.ContainsKey(reference) && !IsNullCellSlot(reference))
+                    if (_cells.ContainsKey(reference) || IsNullCellSlot(reference)) continue;
+                    if (!online || SchemaGuid != OneNoteOnlineStore.SectionSchema ||
+                        !OneNoteOnlineStore.CanDeferChild(cell, reference))
                         throw new InvalidDataException("Unresolved object cell reference.");
+                    _pendingCells.Add(reference);
                 }
             }
             // Opaque object/cell cycles are permitted. Validation visits each

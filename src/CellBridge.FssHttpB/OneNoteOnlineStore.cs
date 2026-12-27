@@ -63,6 +63,13 @@ public sealed class OneNoteOnlineStore
     public ExGuid ContentRoot => new(_contentRoot.Value, _contentRoot.Guid);
     /// <summary>The root data cell and any cells reached through its effective cell references.</summary>
     public IReadOnlyList<CellId> DataCells => _dataCells.Select(Copy).ToArray();
+    /// <summary>Referenced child spaces whose data has not arrived yet. An export
+    /// must wait for these cells instead of dropping their content.</summary>
+    public IReadOnlyList<CellId> PendingCells => Graph.PendingCells;
+
+    internal static bool CanDeferChild(CellId parent, CellId child) =>
+        child.LongId.Equals(DefaultContext) && !child.ShortId.IsNull && !parent.ShortId.Equals(child.ShortId) &&
+        !HeaderCell.Equals(child) && !HeaderCell.Equals(parent);
 
     public static bool IsOneNoteSchema(Guid schema) => schema == SectionSchema || schema == TableOfContentsSchema;
 
@@ -73,6 +80,8 @@ public sealed class OneNoteOnlineStore
         OneNoteOnlineReadProfile profile = OneNoteOnlineReadProfile.Standard)
     {
         ArgumentNullException.ThrowIfNull(graph);
+        if (profile == OneNoteOnlineReadProfile.Standard && graph.PendingCells.Count != 0)
+            throw new InvalidDataException("The section is waiting for referenced child cells.");
         var (kind, dataCell) = ValidateManifest(graph);
         int remainingProperties = graph.Limits.MaxObjectVisits;
         try
@@ -186,6 +195,7 @@ public sealed class OneNoteOnlineStore
                     if (reference.LongId.IsNull) continue; // An explicit null slot.
                     if (HeaderCell.Equals(reference))
                         throw new InvalidDataException("OneNote object data cannot reference the header cell.");
+                    if (graph.IsPending(reference)) continue;
                     if (!reference.ShortId.Equals(cell.ShortId)) targets.Add(reference);
                     if (visitedCells.Add(reference)) pendingCells.Enqueue(reference);
                 }
