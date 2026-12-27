@@ -43,6 +43,21 @@ main { max-width: 90rem; margin: 0 auto; padding: clamp(1rem, 3vw, 2.5rem); }
 #note-file-status { margin: .35rem 0 0; }
 #note-file-status:empty { margin: 0; }
 #note-recovery { margin-top: .65rem; }
+.editor-recovery {
+    width: min(45rem, calc(100% - 2rem));
+    max-height: calc(100% - 2rem);
+    padding: 1rem;
+    border: 1px solid var(--cb-border-subtle);
+    border-radius: .45rem;
+    background: var(--cb-bg-surface);
+    color: inherit;
+    box-shadow: var(--cb-shadow-pane);
+    overflow-wrap: anywhere;
+}
+.editor-recovery::backdrop { background: rgb(0 0 0 / 35%); }
+.editor-recovery textarea { display: block; width: 100%; margin-top: .35rem; resize: vertical; }
+.editor-recovery select { font: inherit; }
+.editor-recovery-buttons { display: flex; flex-wrap: wrap; gap: .55rem; }
 #note-comparison {
     margin-top: 1.2rem;
     padding: 1rem;

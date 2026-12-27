@@ -2,9 +2,11 @@ using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using CellBridge.AspNetCore;
 using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.DataProtection;
 
 namespace CellBridge.Editors.AspNetCore;
 
@@ -22,6 +24,11 @@ internal static class BrowserNoteEndpoints
             RunAsync(context, id, actor => ReadAsync(context, id, actor, documents, antiforgery, null, discussions)));
         routes.MapPost("", (HttpContext context, Guid id, CellBridgeDocumentService documents, IAntiforgery antiforgery) =>
             RunAsync(context, id, actor => WriteAsync(context, id, actor, documents, antiforgery, null, discussions)));
+        routes.MapPost(BrowserDocumentEndpoints.DraftKeySuffix, (HttpContext context, Guid id,
+            CellBridgeDocumentService documents, IAntiforgery antiforgery, IDataProtectionProvider protection) =>
+            RunAsync(context, id, actor => BrowserDocumentEndpoints.DraftKeyAsync(context, id, documents, antiforgery,
+                protection, actor, "note", head => CheckFormat(head) ?? (head.Package.Length > MaxNoteBytes ? TooLarge() : null),
+                head => RevisionText(head.LatestRevisionNumber))));
         routes.MapGet("/versions", (HttpContext context, Guid id, CellBridgeDocumentService documents) =>
             RunAsync(context, id, actor => ListAsync(context, id, actor, documents)));
         routes.MapGet("/versions/{revision}", (HttpContext context, Guid id, string revision,
@@ -45,18 +52,12 @@ internal static class BrowserNoteEndpoints
         if (!access.HasFlag(DocumentAccess.Read)) throw new UnauthorizedAccessException();
 
         var canWrite = revision is null && access.HasFlag(EditAccess);
-        return Results.Json(new
-        {
-            name = Path.GetFileName(note.Current.Path),
-            format = Format(note.Current),
-            text,
-            canWrite,
-            revision = RevisionText(note.Package.RevisionNumber),
-            lifecycleGeneration = GenerationText(note.Package.LifecycleGeneration),
-            maxBytes = MaxNoteBytes,
-            csrfToken = canWrite || discussions ? antiforgery.GetAndStoreTokens(context).RequestToken : null,
-            discussionVersion = discussions ? BrowserDocumentEndpoints.Version(note.Package) : null,
-        }, JsonSerializerOptions.Web);
+        return Results.Json(new NoteView(Path.GetFileName(note.Current.Path), Format(note.Current), text, canWrite,
+            RevisionText(note.Package.RevisionNumber), GenerationText(note.Package.LifecycleGeneration), MaxNoteBytes,
+            canWrite || discussions ? antiforgery.GetAndStoreTokens(context).RequestToken : null,
+            discussions ? BrowserDocumentEndpoints.Version(note.Package) : null,
+            canWrite ? BrowserDocumentEndpoints.DraftScope(context.Request, actor, note.Package) : null),
+            JsonSerializerOptions.Web);
     }
 
     private static async Task<IResult> ListAsync(HttpContext context, Guid id, CellBridgeActor actor,
@@ -270,5 +271,8 @@ internal static class BrowserNoteEndpoints
     private static IResult Error(int status, string message) =>
         Results.Json(new { error = message }, JsonSerializerOptions.Web, statusCode: status);
 
+    private sealed record NoteView(string Name, string? Format, string Text, bool CanWrite, string Revision,
+        string LifecycleGeneration, int MaxBytes, string? CsrfToken, string? DiscussionVersion,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DraftScope);
     private sealed record NoteCommand(string? OperationId, string? LifecycleGeneration, string? Revision, string? Text);
 }

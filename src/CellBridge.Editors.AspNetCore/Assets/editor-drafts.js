@@ -2,7 +2,7 @@ import { draftKey, draftLifetime, openDraft, openDraftStore, sealDraft } from '.
 
 const unavailable = 'Private browser draft storage is unavailable. Keep this tab open or export your local edits.';
 
-export function startDraftRecovery({ endpoint, status, snapshot, capture, describe, canRestore, restore, busy }) {
+export function startDraftRecovery({ endpoint, status, snapshot, capture, describe, canRestore, restore, busy, stage = false }) {
     const scope = snapshot()?.draftScope;
     if (!status || !/^[\w-]{43}$/.test(scope ?? '') || !window.crypto?.subtle || !window.crypto.randomUUID) return;
     const crypto = window.crypto;
@@ -23,7 +23,7 @@ export function startDraftRecovery({ endpoint, status, snapshot, capture, descri
         <label data-review-text hidden>Draft edits<textarea readonly rows="10" spellcheck="false"></textarea></label>
         <p role="status" data-review-status></p>
         <div class="editor-recovery-buttons">
-            <button type="button" data-restore hidden>Recover and save</button>
+            <button type="button" data-restore hidden>${stage ? 'Recover to editor' : 'Recover and save'}</button>
             <button type="button" data-export hidden>Export as text</button>
             <form method="dialog"><button>Close</button></form>
         </div>`;
@@ -52,6 +52,7 @@ export function startDraftRecovery({ endpoint, status, snapshot, capture, descri
     let records = [];
     let opened;
     let writer;
+    let stagedRecord;
     let timer;
     let writing;
     let pending = false;
@@ -64,7 +65,8 @@ export function startDraftRecovery({ endpoint, status, snapshot, capture, descri
         throw new Error(unavailable);
     });
     const selected = () => records.find(record => record.id === select.value);
-    const eligible = version => !blocked && snapshot()?.draftScope === scope && canRestore(version);
+    const eligible = (version, currentVersion) => !blocked && snapshot()?.draftScope === scope &&
+        (stage || version === currentVersion) && canRestore(version, currentVersion);
 
     function clearReview() {
         opened = undefined;
@@ -99,7 +101,7 @@ export function startDraftRecovery({ endpoint, status, snapshot, capture, descri
             body: JSON.stringify({ scope, envelope }),
         });
         if (response.status === 410) throw Object.assign(new Error('This draft expired or its key is unavailable.'), { expired: true });
-        if (response.type === 'opaqueredirect' || [400, 401, 403, 404, 409].includes(response.status)) {
+        if (response.type === 'opaqueredirect' || [400, 401, 403, 404, 409, 413, 415].includes(response.status)) {
             clearReview();
             throw new Error('Reopen the file with the same account and editing access to review drafts.');
         }
@@ -245,9 +247,11 @@ export function startDraftRecovery({ endpoint, status, snapshot, capture, descri
         opened = record.stamp;
         text.value = describe(draft.changes);
         text.parentElement.hidden = download.hidden = recover.hidden = false;
-        recover.disabled = draft.version !== currentVersion || !eligible(draft.version);
-        feedback.textContent = draft.version !== currentVersion ? 'The file changed after this draft. Export the edits to use them manually.'
+        recover.disabled = !eligible(draft.version, currentVersion);
+        feedback.textContent = !stage && draft.version !== currentVersion ? 'The file changed after this draft. Export the edits to use them manually.'
             : recover.disabled ? 'Finish or save your current edits, then review the draft again.'
+            : stage && draft.version !== currentVersion ? 'The saved revision changed. Recover to editor to review against saved changes.'
+            : stage ? 'Recover to editor loads these edits for review before you save them.'
             : 'Recover and save writes these edits to the file.';
     }));
 
@@ -284,13 +288,18 @@ export function startDraftRecovery({ endpoint, status, snapshot, capture, descri
         if (!record || record.stamp !== opened) return;
         const { draft, currentVersion } = await read(record);
         if (cycle !== opening || record.stamp !== opened || blocked) return;
-        if (draft.version !== currentVersion || !eligible(draft.version)) {
+        if (!eligible(draft.version, currentVersion)) {
             recover.disabled = true;
             feedback.textContent = 'The file or editor changed. Review this draft again before recovering it.';
             return;
         }
-        const message = await restore(draft.changes, draft.version, () => cycle === opening && !blocked);
+        const message = await restore(draft.changes, draft.version, () => cycle === opening && !blocked, currentVersion);
         clearReview();
+        if (stage) {
+            stagedRecord = record;
+            dialog.close();
+            return;
+        }
         feedback.textContent = message;
         try {
             if (!await (await storage()).replace(record.id, record.stamp, null)) {
@@ -303,30 +312,58 @@ export function startDraftRecovery({ endpoint, status, snapshot, capture, descri
     }));
 
     function setAccessBlocked(value) {
+        if (blocked === value) return;
         blocked = value;
         entry.disabled = blocked;
         if (blocked) {
+            opening++;
             clearReview();
             if (dialog.open) dialog.close();
         }
     }
 
+    async function confirmStagedSave() {
+        const record = stagedRecord;
+        if (!record) return;
+        stagedRecord = undefined;
+        try {
+            await (await storage()).replace(record.id, record.stamp, null);
+            await refresh();
+        } catch {
+            entry.dataset.storageError = 'true';
+            entry.textContent = 'Draft recovery needs attention';
+            storageStatus.textContent = 'Could not remove the saved draft from browser storage.';
+        }
+    }
+
+    const listeners = new AbortController();
     window.addEventListener('pagehide', () => {
         if (dialog.open) dialog.close();
         clearReview();
         checkpoint(true);
-    });
+    }, { signal: listeners.signal });
     document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden') {
             if (dialog.open) dialog.close();
             clearReview();
             checkpoint(true);
         } else void refresh().catch(() => {});
-    });
-    window.setInterval(() => {
+    }, { signal: listeners.signal });
+    const upkeep = window.setInterval(() => {
         if (writer && Date.now() >= writer.expiresAt) checkpoint(true);
         else void refresh().catch(() => {});
     }, 60 * 60 * 1000);
     void refresh().catch(() => { storageStatus.textContent = unavailable; });
-    return { checkpoint, setAccessBlocked };
+    return {
+        checkpoint, setAccessBlocked, confirmStagedSave,
+        destroy() {
+            setAccessBlocked(true);
+            writer = undefined;
+            listeners.abort();
+            window.clearTimeout(timer);
+            window.clearInterval(upkeep);
+            entry.remove();
+            dialog.remove();
+        },
+    };
 }

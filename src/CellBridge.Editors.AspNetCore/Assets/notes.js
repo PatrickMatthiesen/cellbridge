@@ -1,6 +1,7 @@
 import { renderNote } from './notes-preview.js';
 import { mergeNote } from './notes-merge.js';
 import { mountDiscussions } from './discussions.js';
+import { startDraftRecovery } from './editor-drafts.js';
 
 const api = new URL(document.body.dataset.notesApi, window.location.href);
 // The document feed is a sibling of the Notes API within the same route group and PathBase.
@@ -46,6 +47,10 @@ const normalized = text => text.replace(lineBreaks, '\n');
 
 let note;
 let discussions;
+let storedDrafts;
+let draftAccessChanged = false;
+let recoveredDraft = false;
+let recoveredBase;
 let sourceFocused = false;
 let savedText = '';
 let lineEnding = '\n';
@@ -216,6 +221,7 @@ function updateControls() {
     const tooLarge = unsaved && oversized();
     const outdated = refreshNeeded();
     const canWrite = note?.canWrite && !unavailable;
+    storedDrafts?.setAccessBlocked(!canWrite || refreshMetadata || draftAccessChanged);
     save.hidden = !canWrite;
     save.disabled = !canWrite || !unsaved || writing || composing || conflict || pendingRestore !== null ||
         (!pendingSave && (tooLarge || outdated));
@@ -254,7 +260,7 @@ function updateControls() {
     else if (writing) setStatus('saving', pendingRestore ? 'Restoring revision…' : 'Saving changes…');
     else if (tooLarge) setStatus('failed', 'Changes are unsaved. Reduce the note to 256 KiB or download your edits.');
     else if (failure) setStatus('failed', unsaved ? `Changes are unsaved. ${failure}` : failure);
-    else if (unsaved && manualSave) setStatus('dirty', 'Merged edits are unsaved. Select Save now to publish them.');
+    else if (unsaved && manualSave) setStatus('dirty', 'Edits are unsaved. Select Save now to publish them.');
     else if (unsaved) setStatus('dirty', 'Unsaved changes');
     else setStatus('ready', note.canWrite ? 'Saved' : 'Read only');
 
@@ -328,6 +334,7 @@ function acceptVersion(version) {
 }
 
 function writeFailed(error) {
+    if ([401, 403, 404].includes(error.status)) draftAccessChanged = true;
     conflict = error.status === 409;
     failure = error instanceof RequestError ? error.message : 'The server did not confirm the change. Try again.';
 }
@@ -356,6 +363,11 @@ async function saveNow() {
         note.text = pendingSave.command.text;
         savedText = pendingSave.local;
         pendingSave = null;
+        if (recoveredDraft) {
+            recoveredDraft = false;
+            void storedDrafts?.confirmStagedSave();
+        }
+        storedDrafts?.checkpoint(true);
     } catch (error) {
         if (unavailable) return;
         writeFailed(error);
@@ -529,7 +541,7 @@ function showReview(view, headChanged) {
     } else if (exceedsLimit(textarea.value, updatedEnding, view.maxBytes)) {
         message = 'The draft exceeds 256 KiB. Shorten it or download your local edits.';
     } else {
-        const result = mergeNote(savedText, textarea.value, remote);
+        const result = mergeNote(recoveredBase?.text ?? savedText, textarea.value, remote);
         if (result.tooComplex) {
             message = 'The changes are too extensive to compare automatically. Review the saved text and keep a copy of your local edits.';
         } else if (result.conflicts) {
@@ -584,6 +596,7 @@ async function reviewSavedNote(applying = false) {
             return;
         }
         validateCurrentNote(view);
+        if (!view.canWrite || view.draftScope !== note.draftScope) draftAccessChanged = true;
         if (applying && view.canWrite && view.revision === previous.view.revision &&
             view.lifecycleGeneration === previous.view.lifecycleGeneration &&
             view.format === previous.view.format && view.text === previous.view.text &&
@@ -593,6 +606,7 @@ async function reviewSavedNote(applying = false) {
             failure = '';
             refreshMetadata = false;
             showNote(view, previous.text);
+            storedDrafts?.checkpoint(true);
             textarea.focus();
         } else {
             showReview(view, applying);
@@ -683,7 +697,14 @@ save.addEventListener('click', saveNow);
 textarea.addEventListener('focus', () => { sourceFocused = true; });
 textarea.addEventListener('input', () => {
     ++activity;
-    if (!dirty()) manualSave = false;
+    if (!dirty()) {
+        manualSave = false;
+        recoveredDraft = false;
+        if (recoveredBase) {
+            recoveredBase = undefined;
+            conflict = false;
+        }
+    }
     if (!comparison.hidden) clearReview(canReview() ? 'The draft changed. Review saved changes again.' : '');
     if (!pendingSave && !pendingRestore) failure = '';
     element('note-copy-status').textContent = '';
@@ -691,6 +712,7 @@ textarea.addEventListener('input', () => {
     previewTimer = setTimeout(renderCurrent, 120);
     updateControls();
     scheduleSave();
+    storedDrafts?.checkpoint();
 });
 preview.addEventListener('change', event => {
     const checkbox = event.target;
@@ -716,6 +738,7 @@ textarea.addEventListener('compositionend', () => {
     composing = false;
     updateControls();
     scheduleSave();
+    storedDrafts?.checkpoint();
 });
 document.addEventListener('keydown', event => {
     if (note?.canWrite && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
@@ -763,14 +786,97 @@ element('history-refresh').addEventListener('click', () => loadHistory());
 more.addEventListener('click', () => loadHistory(true));
 restore.addEventListener('click', restoreRevision);
 
-function showNote(view, mergedText) {
+function canStageDraft(version, currentVersion) {
+    return note?.canWrite && !dirty() && !writing && !composing && !conflict && !failure &&
+        !pendingRestore && !unavailable && !refreshMetadata && !draftAccessChanged && !importing && isRevision(version) &&
+        isRevision(currentVersion) && BigInt(currentVersion) >= BigInt(note.revision) &&
+        BigInt(version) <= BigInt(currentVersion);
+}
+
+function draftText(changes) {
+    if (typeof changes.text !== 'string') throw new Error('The saved draft does not contain note text.');
+    return changes.text;
+}
+
+async function stageDraft(changes, version, stillOpen, currentVersion) {
+    const text = normalized(draftText(changes));
+    const before = activity;
+    const original = note;
+    const ready = () => original === note && before === activity && stillOpen() && canStageDraft(version, currentVersion);
+    if (!ready()) throw new Error('The editor changed. Review the draft again.');
+
+    let view = note;
+    let base;
+    if (version !== note.revision || version !== currentVersion || refreshNeeded()) {
+        if (version === note.revision) {
+            base = { revision: version, text: savedText };
+        } else {
+            const previous = await request('/versions/' + encodeURIComponent(version)).catch(error => {
+                if ([404, 413, 415, 422].includes(error.status))
+                    throw new Error('The original revision is unavailable. Export the draft to keep a copy.');
+                if (ready()) stopAfterReadError(error);
+                throw error;
+            });
+            if (previous.lifecycleGeneration !== original.lifecycleGeneration || previous.format !== original.format ||
+                previous.revision !== version || typeof previous.text !== 'string')
+                throw new Error('The original revision is unavailable. Export the draft to keep a copy.');
+            base = { revision: version, text: normalized(previous.text) };
+        }
+        try {
+            view = await request();
+        } catch (error) {
+            if (ready()) stopAfterReadError(error);
+            throw error;
+        }
+        if (!ready()) throw new Error('The editor changed. Review the draft again.');
+        validateCurrentNote(view);
+        if (!view.canWrite || view.draftScope !== original.draftScope) {
+            draftAccessChanged = true;
+            updateControls();
+            throw new Error('Editing access changed. Reopen the note.');
+        }
+        if (BigInt(view.revision) < BigInt(currentVersion))
+            throw new Error('The saved note has not caught up. Review the draft again.');
+    }
+
+    if (text === normalized(view.text)) throw new Error('These edits already match the saved note. You can discard the draft.');
+    const stale = version !== view.revision;
+    ++activity;
+    if (view !== note) invalidateHistory();
+    conflict = stale;
+    recoveredDraft = true;
+    showNote(view, text, stale ? base : undefined);
+    storedDrafts?.checkpoint();
+}
+
+function mountDraftRecovery() {
+    if (!note.canWrite || !note.draftScope || storedDrafts) return;
+    storedDrafts = startDraftRecovery({
+        endpoint: api.href + '/draft-key', status, stage: true,
+        snapshot: () => ({ csrfToken: note.csrfToken, draftScope: note.draftScope,
+            version: recoveredBase?.revision ?? note.revision }),
+        capture: () => textarea.value !== savedText ? { text: localText() } : undefined,
+        describe: draftText,
+        busy: () => writing || composing || pendingSave !== null,
+        canRestore: canStageDraft,
+        restore: stageDraft,
+    });
+}
+
+function showNote(view, localDraft, base) {
     clearReview();
+    if (note?.draftScope !== view.draftScope) {
+        storedDrafts?.destroy();
+        storedDrafts = undefined;
+    }
     if (note?.lifecycleGeneration !== view.lifecycleGeneration && discussions) {
         discussions.destroy();
         discussions = undefined;
         sourceFocused = false;
     }
     note = view;
+    draftAccessChanged = false;
+    recoveredBase = base;
     element('note-name').textContent = note.name;
     document.title = `${note.name} | CellBridge Notes`;
     const markdown = note.format === 'markdown';
@@ -781,13 +887,14 @@ function showNote(view, mergedText) {
     previewPane.hidden = showSource && !markdown;
     workspace.dataset.split = String(showSource && markdown);
     adoptText(note.text);
-    manualSave = mergedText !== undefined && mergedText !== savedText;
+    manualSave = localDraft !== undefined && localDraft !== savedText;
     if (manualSave) {
-        textarea.value = mergedText;
+        textarea.value = localDraft;
         renderCurrent();
-    }
+    } else recoveredDraft = false;
     workspace.hidden = false;
     history.hidden = false;
+    mountDraftRecovery();
     updateControls();
     if (!discussions && note.discussionVersion) {
         discussions = mountDiscussions({

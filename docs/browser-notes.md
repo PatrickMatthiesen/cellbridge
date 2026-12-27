@@ -31,7 +31,21 @@ the saved edits. You can revise your draft and run the review again. If Notes
 cannot offer a merge, you can still inspect the saved text when you have read
 access. **Copy local edits** and **Download local edits** preserve your draft.
 **Reopen saved note** loads the current revision and clears the draft after
-confirmation. Closing or reloading the tab clears unsaved edits from memory.
+confirmation.
+
+To keep unsaved edits through a reload, open **Draft recovery** and select
+**Keep recovery drafts from this tab** while signed in and connected. Notes
+stores encrypted checkpoints in this browser. After reopening the same
+editable note, choose a checkpoint and select **Review draft**. Use
+**Recover to editor** to load the edits into a clean editor. Select **Save now**
+to publish them.
+
+If a newer revision exists, recovering the draft pauses saving and offers
+**Review saved changes**. Notes uses the draft's original revision for the
+three-way comparison. If that revision is no longer available, select
+**Export as text** to keep a copy. **Discard draft** removes the selected
+checkpoint. See the [draft recovery guide](editor-draft-recovery.md) for access
+requirements and retention limits.
 
 Open **Version history** to preview a saved revision. If you have write
 access and your edits are saved, **Restore this revision** saves the
@@ -128,6 +142,7 @@ a store serves the Notes page and file API with no discussion endpoint.
 | --- | --- | --- |
 | GET | `/api/notes/{id}` | Read current text, revision, lifecycle and edit capability |
 | POST | `/api/notes/{id}` | Save UTF-8 note text against the supplied revision and lifecycle |
+| POST | `/api/notes/{id}/draft-key` | Issue or reopen a browser draft key for an authorized writer |
 | GET | `/api/notes/{id}/versions?offset=0` | List a page of saved revisions |
 | GET | `/api/notes/{id}/versions/{revision}` | Read a saved revision |
 | POST | `/api/notes/{id}/versions/{revision}/restore` | Save a historical revision's text against the current revision and lifecycle |
@@ -139,6 +154,11 @@ also takes `text`. Send the current note's `csrfToken` in the
 `X-CellBridge-CSRF` header. Keep the operation ID if retrying the same
 request after a lost response. An outdated revision or lifecycle returns
 HTTP 409.
+
+Editable current note responses include `draftScope`. Draft key requests
+send that scope, the current `X-CellBridge-CSRF` header and the sealed envelope
+when opening an existing checkpoint. The response includes the current
+saved revision as `version`.
 
 When discussions are enabled, the current note response includes
 `discussionVersion` and issues `csrfToken` to readers as well as writers.

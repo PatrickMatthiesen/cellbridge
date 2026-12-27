@@ -74,6 +74,46 @@ public sealed class BrowserNotesEndpointTests
         Assert.Equal(HttpStatusCode.Forbidden, deniedRestore.StatusCode);
     }
 
+    [Fact]
+    public async Task DraftKeyMatchesTheNotesMountAndCurrentRevisionWithoutSaving()
+    {
+        await using var fixture = await StartAsync();
+        var head = (await fixture.Service.CreateAsync("/Draft.md", "Original"u8.ToArray(), Owner))!;
+        using var owner = await fixture.SignInAsync(Owner.Identity.Subject);
+        var api = Api(head.ResourceId);
+        var initial = await owner.GetFromJsonAsync<JsonElement>(api);
+        var scope = initial.GetProperty("draftScope").GetString();
+        var token = initial.GetProperty("csrfToken").GetString();
+        var keyPath = api + "/draft-key";
+        using var issued = await SendAsync(owner, keyPath, new { scope }, token);
+        Assert.Equal(HttpStatusCode.OK, issued.StatusCode);
+        Assert.True(issued.Headers.CacheControl!.NoStore);
+        var key = await issued.Content.ReadFromJsonAsync<JsonElement>();
+        var envelope = key.GetProperty("envelope").GetString();
+        Assert.Equal("1", key.GetProperty("version").GetString());
+        Assert.Equal(initial.GetProperty("revision").GetString(),
+            (await owner.GetFromJsonAsync<JsonElement>(api)).GetProperty("revision").GetString());
+
+        using var wrongMount = await SendAsync(owner, $"/api/notes/{head.ResourceId:D}/draft-key", new { scope, envelope }, token);
+        Assert.Equal(HttpStatusCode.Conflict, wrongMount.StatusCode);
+        using var written = await SendAsync(owner, api, Command(initial, "Newer saved text"), token);
+        Assert.Equal(HttpStatusCode.OK, written.StatusCode);
+        using var reopened = await SendAsync(owner, keyPath, new { scope, envelope }, token);
+        Assert.Equal(HttpStatusCode.OK, reopened.StatusCode);
+        var unsealed = await reopened.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("2", unsealed.GetProperty("version").GetString());
+        Assert.Equal(key.GetProperty("key").GetString(), unsealed.GetProperty("key").GetString());
+
+        using var stale = await SendAsync(owner, api, Command(initial, "Recovered"), token);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.Equal("Newer saved text", (await owner.GetFromJsonAsync<JsonElement>(api)).GetProperty("text").GetString());
+
+        using var oversized = await SendAsync(owner, keyPath, new { scope, envelope = new string('x', 2048) }, token);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, oversized.StatusCode);
+        using var invalidCommand = await SendAsync(owner, keyPath, new { scope, text = "Must stay in the browser" }, token);
+        Assert.Equal(HttpStatusCode.BadRequest, invalidCommand.StatusCode);
+    }
+
     [Theory]
     [InlineData("MD")]
     [InlineData("txt")]

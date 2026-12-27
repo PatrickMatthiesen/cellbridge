@@ -314,18 +314,24 @@ internal static partial class BrowserDocumentEndpoints
         }, JsonSerializerOptions.Web);
     }
 
-    private static async Task<(TCommand? Command, IResult? Error)> ReadJsonCommandAsync<TCommand>(HttpContext context,
+    private static Task<(TCommand? Command, IResult? Error)> ReadJsonCommandAsync<TCommand>(HttpContext context,
         IAntiforgery antiforgery, DocumentFormat format, JsonSerializerOptions options, string contentTypeError)
+        where TCommand : class =>
+        ReadJsonCommandAsync<TCommand>(context, antiforgery, format.MaxRequestBytes, () => RequestTooLarge(format),
+            options, contentTypeError);
+
+    private static async Task<(TCommand? Command, IResult? Error)> ReadJsonCommandAsync<TCommand>(HttpContext context,
+        IAntiforgery antiforgery, int maxRequestBytes, Func<IResult> tooLarge, JsonSerializerOptions options, string contentTypeError)
         where TCommand : class
     {
         var request = context.Request;
         if (!request.HasJsonContentType())
             return (null, Error(StatusCodes.Status415UnsupportedMediaType, contentTypeError));
-        if (request.ContentLength > format.MaxRequestBytes) return (null, RequestTooLarge(format));
+        if (request.ContentLength > maxRequestBytes) return (null, tooLarge());
         await ValidateAntiforgeryAsync(context, antiforgery);
 
         var cancellationToken = context.RequestAborted;
-        var capacity = (int)(request.ContentLength ?? format.MaxRequestBytes) + 1;
+        var capacity = (int)(request.ContentLength ?? maxRequestBytes) + 1;
         var buffer = ArrayPool<byte>.Shared.Rent(request.ContentLength.HasValue ? capacity : Math.Min(capacity, 8192));
         try
         {
@@ -343,7 +349,7 @@ internal static partial class BrowserDocumentEndpoints
                 ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
                 buffer = expanded;
             }
-            if (length > format.MaxRequestBytes) return (null, RequestTooLarge(format));
+            if (length > maxRequestBytes) return (null, tooLarge());
             if (request.ContentLength is long expected && length != expected)
                 return (null, Error(StatusCodes.Status400BadRequest, "The request length does not match the document data."));
             return (JsonSerializer.Deserialize<TCommand>(buffer.AsSpan(0, length), options), null);

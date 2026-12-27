@@ -18,6 +18,8 @@ public sealed class BrowserDraftRecoveryTests
     [InlineData("word", "docx")]
     [InlineData("workbooks", "xlsx")]
     [InlineData("slides", "pptx")]
+    [InlineData("notes", "md")]
+    [InlineData("notes", "txt")]
     public async Task KeySurvivesSignInAndEarlierRevisionsCannotUnlockDrafts(string editor, string type)
     {
         await using var fixture = await BrowserEditorFixture.StartAsync();
@@ -33,7 +35,7 @@ public sealed class BrowserDraftRecoveryTests
         var sealedKey = Field(envelope, "envelope");
         Assert.Equal(43, key.Length);
         Assert.DoesNotContain(key, sealedKey);
-        Assert.Equal(Field(initial, "version"), Field(envelope, "version"));
+        Assert.Equal(Field(initial, editor == "notes" ? "revision" : "version"), Field(envelope, "version"));
         var expiry = DateTimeOffset.FromUnixTimeMilliseconds(envelope.GetProperty("expiresAt").GetInt64());
         Assert.InRange(expiry, DateTimeOffset.UtcNow.AddHours(23), DateTimeOffset.UtcNow.AddHours(24));
 
@@ -54,15 +56,17 @@ public sealed class BrowserDraftRecoveryTests
         Assert.Equal(HttpStatusCode.NotFound, previewKey.StatusCode);
     }
 
-    [Fact]
-    public async Task DraftKeyChecksSubjectHostResourceRevocationDeletionAndExpiry()
+    [Theory]
+    [InlineData("workbooks", "xlsx")]
+    [InlineData("notes", "txt")]
+    public async Task DraftKeyChecksSubjectHostResourceRevocationDeletionAndExpiry(string editorPath, string type)
     {
         await using var fixture = await BrowserEditorFixture.StartAsync();
         using var owner = await fixture.SignInAsync(Owner);
         const string editorSubject = "draft-editor";
         using var editor = await fixture.SignInAsync(editorSubject, canCreate: false);
-        var (id, _) = await BrowserEditorFixture.CreateDocumentAsync(owner, "Draft.xlsx", "xlsx");
-        var path = $"/api/workbooks/{id:D}";
+        var (id, _) = await BrowserEditorFixture.CreateDocumentAsync(owner, $"Draft.{type}", type);
+        var path = $"/api/{editorPath}/{id:D}";
         await GrantAsync(DocumentAccess.Read | DocumentAccess.Write);
         var editorView = await editor.GetFromJsonAsync<JsonElement>(path);
         var editorScope = Field(editorView, "draftScope");
@@ -90,15 +94,18 @@ public sealed class BrowserDraftRecoveryTests
         using var revoked = await PostAsync(editor, path + "/draft-key", new { scope = editorScope, envelope = sealedKey }, editorCsrf);
         Assert.Equal(HttpStatusCode.Forbidden, revoked.StatusCode);
         Assert.False((await editor.GetFromJsonAsync<JsonElement>(path)).TryGetProperty("draftScope", out _));
+        await GrantAsync(DocumentAccess.None);
+        using var removed = await PostAsync(editor, path + "/draft-key", new { scope = editorScope, envelope = sealedKey }, editorCsrf);
+        Assert.Equal(HttpStatusCode.Forbidden, removed.StatusCode);
 
         var head = await fixture.Service.GetDocumentMetadataAsync(id, OwnerActor);
         Assert.Equal(DocumentDeletionStatus.Deleted,
             await fixture.Service.DeleteDocumentAsync(id, head.LifecycleGeneration, head.StateVersion, OwnerActor));
         using var deleted = await PostAsync(owner, path + "/draft-key", new { scope = ownerScope }, ownerCsrf);
         Assert.Equal(HttpStatusCode.NotFound, deleted.StatusCode);
-        var (replacementId, _) = await BrowserEditorFixture.CreateDocumentAsync(owner, "Replacement.xlsx", "xlsx");
+        var (replacementId, _) = await BrowserEditorFixture.CreateDocumentAsync(owner, $"Replacement.{type}", type);
         Assert.NotEqual(id, replacementId);
-        using var replaced = await PostAsync(owner, $"/api/workbooks/{replacementId:D}/draft-key", new { scope = ownerScope }, ownerCsrf);
+        using var replaced = await PostAsync(owner, $"/api/{editorPath}/{replacementId:D}/draft-key", new { scope = ownerScope }, ownerCsrf);
         Assert.Equal(HttpStatusCode.Conflict, replaced.StatusCode);
 
         async Task GrantAsync(DocumentAccess access)

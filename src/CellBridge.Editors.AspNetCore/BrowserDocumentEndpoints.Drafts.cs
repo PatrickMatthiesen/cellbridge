@@ -11,53 +11,69 @@ namespace CellBridge.Editors.AspNetCore;
 
 internal static partial class BrowserDocumentEndpoints
 {
-    private const string DraftKeySuffix = "/draft-key";
+    internal const string DraftKeySuffix = "/draft-key";
     private static readonly TimeSpan DraftLifetime = TimeSpan.FromHours(24);
 
-    private static void MapDraftKeys(RouteGroupBuilder routes, string pattern, DocumentFormat format)
-    {
-        var requestFormat = format with { MaxRequestBytes = 2048, RequestLimit = "2 KiB" };
+    private static void MapDraftKeys(RouteGroupBuilder routes, string pattern, DocumentFormat format) =>
         routes.MapPost(pattern + DraftKeySuffix, (Guid id, HttpContext context, CellBridgeDocumentService documents,
-            IAntiforgery antiforgery, IDataProtectionProvider protection) => RunAsync(context, id, requestFormat, async actor =>
+            IAntiforgery antiforgery, IDataProtectionProvider protection) => RunAsync(context, id, format, actor =>
+            DraftKeyAsync(context, id, documents, antiforgery, protection, actor, format.Kind,
+                head => CheckDocument(head, format), head => Version(head.Package))));
+
+    internal static async Task<IResult> DraftKeyAsync(HttpContext context, Guid id, CellBridgeDocumentService documents,
+        IAntiforgery antiforgery, IDataProtectionProvider protection, CellBridgeActor actor, string kind,
+        Func<DocumentHead, IResult?> checkDocument, Func<DocumentHead, string> currentVersion)
+    {
+        var (command, error) = await ReadJsonCommandAsync<DraftKeyRequest>(context, antiforgery, 2048,
+            () => Error(StatusCodes.Status413PayloadTooLarge, $"The {kind} change request exceeds 2 KiB."),
+            SaveJson, "Send a draft key request as JSON.");
+        if (error is not null) return error;
+        if (command?.Scope is not { Length: 43 } || command.Envelope is { Length: > 1024 or 0 })
+            return Error(StatusCodes.Status400BadRequest, "Send a valid draft key request.");
+
+        var ct = context.RequestAborted;
+        var head = await documents.GetDocumentMetadataAsync(id, actor, ct);
+        const DocumentAccess edit = DocumentAccess.Read | DocumentAccess.Write;
+        var scoped = actor with
         {
-            var (command, error) = await ReadJsonCommandAsync<DraftKeyRequest>(context, antiforgery, requestFormat,
-                SaveJson, "Send a draft key request as JSON.");
-            if (error is not null) return error;
-            if (command?.Scope is not { Length: 43 } || command.Envelope is { Length: > 1024 or 0 })
-                return Error(StatusCodes.Status400BadRequest, "Send a valid draft key request.");
+            AccessLimit = new(id, actor.AccessLimit?.Access ?? edit) { LifecycleGeneration = head.LifecycleGeneration },
+        };
+        await RequireAccessAsync(documents, scoped, head, edit, ct);
+        if (checkDocument(head) is { } invalid) return invalid;
 
-            var ct = context.RequestAborted;
-            var head = await documents.GetDocumentMetadataAsync(id, actor, ct);
-            await RequireAccessAsync(documents, actor, head, DocumentAccess.Read | DocumentAccess.Write, ct);
-            if (CheckDocument(head, format) is { } invalid) return invalid;
+        var request = context.Request;
+        var path = DraftPath(request);
+        var scope = DraftScope(request, actor, head.Package, path[..^DraftKeySuffix.Length]);
+        if (scope != command.Scope)
+            return Error(StatusCodes.Status409Conflict, $"The {kind} changed. Reload it before saving.");
+        var protector = protection.CreateProtector("CellBridge.BrowserDraft.Key.v1", actor.Identity.Subject, scope)
+            .ToTimeLimitedDataProtector();
+        var version = currentVersion(head);
 
-            var request = context.Request;
-            var path = request.PathBase.Add(request.Path).ToUriComponent().TrimEnd('/');
-            var scope = DraftScope(request, actor, head.Package, path[..^DraftKeySuffix.Length]);
-            if (scope != command.Scope) return Stale(format);
-            var protector = protection.CreateProtector("CellBridge.BrowserDraft.Key.v1", actor.Identity.Subject, scope)
-                .ToTimeLimitedDataProtector();
-            var version = Version(head.Package);
+        if (command.Envelope is null)
+        {
+            var expires = DateTimeOffset.UtcNow + DraftLifetime;
+            var key = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
+            return Results.Json(new { key, envelope = protector.Protect(key, expires), version,
+                expiresAt = expires.ToUnixTimeMilliseconds() }, JsonSerializerOptions.Web);
+        }
 
-            if (command.Envelope is null)
-            {
-                var expires = DateTimeOffset.UtcNow + DraftLifetime;
-                var key = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
-                return Results.Json(new { key, envelope = protector.Protect(key, expires), version,
-                    expiresAt = expires.ToUnixTimeMilliseconds() }, JsonSerializerOptions.Web);
-            }
-
-            try
-            {
-                var key = protector.Unprotect(command.Envelope, out var expires);
-                return Results.Json(new { key, version, expiresAt = expires.ToUnixTimeMilliseconds() }, JsonSerializerOptions.Web);
-            }
-            catch (Exception exception) when (exception is CryptographicException or FormatException)
-            {
-                return Error(StatusCodes.Status410Gone, "The draft key expired or is no longer available.");
-            }
-        }));
+        try
+        {
+            var key = protector.Unprotect(command.Envelope, out var expires);
+            return Results.Json(new { key, version, expiresAt = expires.ToUnixTimeMilliseconds() }, JsonSerializerOptions.Web);
+        }
+        catch (Exception exception) when (exception is CryptographicException or FormatException)
+        {
+            return Error(StatusCodes.Status410Gone, "The draft key expired or is no longer available.");
+        }
     }
+
+    internal static string DraftScope(HttpRequest request, CellBridgeActor actor, DocumentPackage package) =>
+        DraftScope(request, actor, package, DraftPath(request));
+
+    private static string DraftPath(HttpRequest request) =>
+        request.PathBase.Add(request.Path).ToUriComponent().TrimEnd('/');
 
     private static string DraftScope(HttpRequest request, CellBridgeActor actor, DocumentPackage package, string path) =>
         WebEncoders.Base64UrlEncode(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new

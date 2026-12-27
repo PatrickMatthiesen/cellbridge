@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
 import { closeAfterTest } from './test-assets.mjs';
+import { draftIndex } from './editor-draft-index.fixture.mjs';
 import { mergeNote } from '../../src/CellBridge.Editors.AspNetCore/Assets/notes-merge.js';
 
 const assets = new URL('../../src/CellBridge.Editors.AspNetCore/Assets/', import.meta.url);
@@ -22,7 +24,7 @@ async function until(predicate, message) {
     assert.ok(predicate(), message);
 }
 
-function setup(t, api = '/api/notes/test', changeFeed = false, { discussions = false, deepLink = '' } = {}) {
+function setup(t, api = '/api/notes/test', changeFeed = false, { discussions = false, deepLink = '', drafts, disableCrypto } = {}) {
     const html = template.replaceAll('{{assets}}', '/assets').replace('{{apiUrl}}', api)
         .replace('{{enableChangeFeed}}', String(changeFeed))
         .replace('{{discussionUrl}}', discussions ? api + '/discussions' : '')
@@ -32,6 +34,10 @@ function setup(t, api = '/api/notes/test', changeFeed = false, { discussions = f
     closeAfterTest(t, window, unexpected);
     window.TextEncoder = TextEncoder;
     window.TextDecoder = TextDecoder;
+    if (drafts) {
+        window.indexedDB = drafts.index;
+        if (!disableCrypto) Object.defineProperty(window, 'crypto', { value: webcrypto });
+    }
     window.confirm = () => true;
     window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
     window.HTMLDialogElement.prototype.close = function () {
@@ -349,8 +355,8 @@ const nextNote = { ...saved, revision: nextRevision, text: '# From another tab' 
 const change = revision => ({ kind: 'saved', revision, createdUtc: '2026-03-01T10:00:00Z' });
 const feed = (cursor, changes = [], hasMore = false) => ({ cursor, changes, hasMore, resetRequired: false });
 
-function startSync(t, hidden = false) {
-    const { window, get, edit } = setup(t, apiPath, true);
+function startSync(t, hidden = false, options) {
+    const { window, get, edit } = setup(t, apiPath, true, options);
     const requests = [];
     const timers = new Map();
     let timerId = 0;
@@ -409,6 +415,212 @@ async function openSync(client, view = saved) {
     await client.tick(0);
     return client.next(syncPath, { cursor: 'baseline+/%?' });
 }
+
+const draftNote = { ...saved, draftScope: 'n'.repeat(43), text: 'first\r\nsecond' };
+const editedNote = 'local first\nsecond';
+
+function draftFixture() {
+    const { index, records } = draftIndex();
+    const expiresAt = Date.now() + 60 * 60 * 1000;
+    const key = Buffer.from(webcrypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+    const envelope = 'opaque-test-envelope';
+    const result = { key, envelope, expiresAt };
+    return {
+        index, records, result,
+        reply(command, version = draftNote.revision) {
+            assert.equal(command.scope, draftNote.draftScope);
+            assert.ok(command.envelope === undefined || command.envelope === envelope);
+            return response({ ...result, version });
+        },
+    };
+}
+
+function openDrafts({ window, get }) {
+    window.document.querySelector('.editor-draft-button').click();
+    const dialog = get('editor-stored-drafts');
+    return selector => dialog.querySelector(selector);
+}
+
+async function checkpoint(t, drafts) {
+    const client = await start(t, draftNote, (path, command) => {
+        if (path === '/draft-key') return drafts.reply(command);
+    }, { drafts });
+    const query = openDrafts(client);
+    query('[data-opt-in]').click();
+    await until(() => query('[data-storage-status]').textContent.includes(' is on '), 'Draft storage was enabled');
+    client.get('editor-stored-drafts').close();
+    client.edit(editedNote);
+    await until(() => drafts.records.size === 1, 'The edit was checkpointed');
+    assert.deepEqual(client.requests.map(({ path }) => path), ['/draft-key']);
+    assert.equal(client.window.localStorage.length, 0);
+    assert.equal(client.window.sessionStorage.length, 0);
+    const [record] = drafts.records.values();
+    assert.ok(record.ciphertext.byteLength > 16);
+    assert.equal(Buffer.from(record.ciphertext).includes('local first'), false);
+    assert.equal(JSON.stringify(record).includes(draftNote.csrfToken), false);
+    client.window.close();
+}
+
+async function reviewDraft(client) {
+    const query = openDrafts(client);
+    await until(() => query('select').options.length === 1, 'The encrypted draft was listed');
+    query('[data-review]').click();
+    await until(() => query('textarea').value === editedNote, 'The draft was decrypted for review');
+    return query;
+}
+
+test('Notes recovers with renewed credentials, holds autosave and removes the draft only after a confirmed save', async t => {
+    const drafts = draftFixture();
+    await checkpoint(t, drafts);
+    const renewed = { ...draftNote, csrfToken: 'renewed-note-token' };
+    let attempts = 0;
+    const client = await start(t, renewed, (path, command) => {
+        if (path === '/draft-key') return drafts.reply(command);
+        if (path === '' && command) return ++attempts === 1 ? response({ error: 'Unavailable' }, 503)
+            : response({ revision: nextRevision, lifecycleGeneration: renewed.lifecycleGeneration });
+    }, { drafts });
+    const { get, requests } = client;
+    assert.equal(get('note-text').value, 'first\nsecond');
+    assert.deepEqual(requests, []);
+    const query = await reviewDraft(client);
+    assert.equal(query('[data-opt-in]').checked, false);
+    assert.equal(get('note-text').value, 'first\nsecond');
+    assert.equal(requests[0].csrf, renewed.csrfToken);
+    query('[data-restore]').click();
+    await until(() => get('note-text').value === editedNote, 'Recovered text is in the editor');
+    await delay(1100);
+    assert.deepEqual(requests.map(({ path }) => path), ['/draft-key', '/draft-key']);
+    assert.equal(drafts.records.size, 1);
+    get('note-save').click();
+    await until(() => get('note-save').textContent === 'Retry save', 'The unconfirmed save can be retried');
+    assert.equal(drafts.records.size, 1);
+    get('note-save').click();
+    await until(() => drafts.records.size === 0, 'Confirmed save removed the checkpoint');
+    assert.equal(get('note-status').textContent, 'Saved');
+    const [, , first, retry] = requests;
+    assert.deepEqual(first, retry);
+    assert.equal(first.command.text, 'local first\r\nsecond');
+    assert.equal(first.command.revision, renewed.revision);
+    assert.equal(first.command.lifecycleGeneration, renewed.lifecycleGeneration);
+});
+
+test('Notes recovers a stale draft against its original revision and saves only the applied merge', async t => {
+    const drafts = draftFixture();
+    await checkpoint(t, drafts);
+    const head = { ...draftNote, text: 'first\r\nremote second', revision: nextRevision };
+    const client = await start(t, head, (path, command) => {
+        if (path === '/draft-key') return drafts.reply(command, head.revision);
+        if (path === '/versions/' + draftNote.revision) return response({ ...draftNote, canWrite: false });
+        if (path === '' && !command) return response(head);
+        if (path === '' && command) return response({ revision: laterRevision, lifecycleGeneration: head.lifecycleGeneration });
+    }, { drafts });
+    const { get, requests } = client;
+    const query = await reviewDraft(client);
+    assert.match(query('[data-review-status]').textContent, /saved revision changed/);
+    query('[data-restore]').click();
+    await until(() => get('note-text').value === editedNote, 'The old draft opened for a merge');
+    assert.equal(get('note-save').disabled, true);
+    assert.equal(drafts.records.size, 1);
+    get('note-review').click();
+    await until(() => !get('note-apply').disabled, 'The two disjoint edits could be merged');
+    assert.match(get('note-comparison-results').textContent, /local first\nremote second/);
+    get('note-apply').click();
+    await until(() => get('note-text').value === 'local first\nremote second', 'The reviewed merge was applied');
+    assert.equal(requests.some(({ path, command }) => path === '' && command), false);
+    get('note-save').click();
+    await until(() => drafts.records.size === 0, 'The saved merge cleared the checkpoint');
+    assert.equal(requests.at(-1).command.revision, head.revision);
+    assert.equal(requests.at(-1).command.text, 'local first\r\nremote second');
+});
+
+test('Notes preserves live edits and offers export when the original revision is unavailable', async t => {
+    const drafts = draftFixture();
+    await checkpoint(t, drafts);
+    const head = { ...draftNote, text: 'Current head', revision: nextRevision };
+    const client = await start(t, head, (path, command) => {
+        if (path === '/draft-key') return drafts.reply(command, head.revision);
+        if (path === '/versions/' + draftNote.revision) return response({}, 404);
+    }, { drafts });
+    const { get, edit, requests } = client;
+    const query = await reviewDraft(client);
+    edit('Edit in this tab');
+    query('[data-restore]').click();
+    await until(() => query('[data-restore]').disabled, 'Recovery rechecked that the editor is clean');
+    assert.equal(get('note-text').value, 'Edit in this tab');
+    assert.equal(requests.some(({ path }) => path.startsWith('/versions')), false);
+    edit(head.text);
+    query('[data-review]').click();
+    await until(() => !query('[data-restore]').disabled, 'A clean editor can try recovery');
+    query('[data-restore]').click();
+    await until(() => query('[data-review-status]').textContent.includes('original revision is unavailable'),
+        'The missing original revision was reported');
+    assert.equal(query('[data-export]').hidden, false);
+    assert.equal(get('note-text').value, head.text);
+    assert.equal(drafts.records.size, 1);
+});
+
+test('Notes keeps the recovered text when the shared feed reports a newer saved revision', async t => {
+    const drafts = draftFixture();
+    await checkpoint(t, drafts);
+    const client = startSync(t, false, { drafts });
+    const poll = await openSync(client, draftNote);
+    const query = openDrafts(client);
+    await until(() => query('select').options.length === 1, 'The encrypted draft was listed');
+    const keyPath = apiPath + '/draft-key';
+    const release = { ...drafts.result, version: draftNote.revision };
+    query('[data-review]').click();
+    (await client.next(keyPath, { method: 'POST' })).reply(release);
+    await until(() => !query('[data-restore]').hidden, 'The draft could be recovered');
+    query('[data-restore]').click();
+    (await client.next(keyPath, { method: 'POST' })).reply(release);
+    await until(() => client.get('note-text').value === editedNote, 'The draft was recovered');
+    poll.reply(feed('new-head', [change(nextRevision)]));
+    await client.scheduled(5000);
+    assert.equal(client.get('note-text').value, editedNote);
+    assert.equal(client.get('note-save').disabled, true);
+    assert.equal(client.get('note-review').hidden, false);
+    assert.equal(client.requests.length, 0);
+    assert.equal(drafts.records.size, 1);
+});
+
+test('Notes hides draft recovery without write access or Web Crypto and rechecks access before export or discard', async t => {
+    const drafts = draftFixture();
+    await checkpoint(t, drafts);
+    for (const [view, disableCrypto] of [[{ ...draftNote, canWrite: false }, false], [draftNote, true]]) {
+        const client = await start(t, view, undefined, { drafts, disableCrypto });
+        assert.equal(client.get('editor-stored-drafts'), null);
+        assert.deepEqual(client.requests, []);
+    }
+    let status = 200;
+    const client = await start(t, draftNote, (path, command) => {
+        if (path === '/draft-key') return status === 200 ? drafts.reply(command) : response({}, status);
+    }, { drafts });
+    const { window } = client;
+    const exported = [];
+    window.Blob = Blob;
+    window.URL.createObjectURL = blob => { exported.push(blob); return 'blob:note-draft'; };
+    window.URL.revokeObjectURL = () => {};
+    window.HTMLAnchorElement.prototype.click = () => {};
+    const query = await reviewDraft(client);
+    status = 403;
+    query('[data-export]').click();
+    await until(() => query('[data-review-status]').textContent.includes('same account'), 'Revocation was checked again');
+    assert.equal(query('textarea').value, '');
+    assert.deepEqual(exported, []);
+    status = 409;
+    query('[data-review]').click();
+    await until(() => query('[data-review-status]').textContent.includes('same account'), 'The stale scope was refused');
+    assert.equal(query('textarea').value, '');
+    status = 200;
+    query('[data-review]').click();
+    await until(() => query('textarea').value === editedNote, 'The draft was reviewed under the original scope');
+    query('[data-export]').click();
+    await until(() => exported.length === 1, 'Export was explicitly requested');
+    assert.equal(await exported[0].text(), 'local first\r\nsecond');
+    query('[data-discard]').click();
+    await until(() => drafts.records.size === 0, 'The selected draft was discarded');
+    assert.equal(client.get('note-text').value, 'first\nsecond');
+});
 
 test('a baseline precedes the note read and the client drains pages before adopting a fresh head', async t => {
     const client = startSync(t);
