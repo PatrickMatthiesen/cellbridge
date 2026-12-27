@@ -61,6 +61,8 @@ webdemo.WithEnvironment("Authentication__ApplicationName", builder.AddParameter(
 // Optional Entra configuration stays in operator settings or environment, not source.
 if (!isTesting)
 {
+    if (builder.Configuration["Parameters:EnablePasswordLogin"] is { Length: > 0 } passwordLogin)
+        webdemo.WithEnvironment("Authentication__EnablePasswordLogin", passwordLogin);
     foreach (var setting in new[] { "Enabled", "TenantId", "ClientId", "DiscoverAccountTypes" })
         if (builder.Configuration["Parameters:Entra:" + setting] is { Length: > 0 } value)
             webdemo.WithEnvironment("Authentication__Entra__" + setting, value);

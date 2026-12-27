@@ -15,7 +15,17 @@ document requests.
 
 `CellBridge.AspNetCore` supplies native Office Entra token validation, discovery
 and token-to-cookie exchange. WebDemo uses that packaged implementation and
-adds OpenID Connect for browser sign-in. Local browser login remains available.
+adds OpenID Connect for browser sign-in. Local browser login remains available
+by default.
+
+To require Microsoft sign-in in WebDemo, first link an enabled local account
+and configure Entra. Set `Parameters__EnablePasswordLogin=false` in the
+development AppHost or `Authentication:EnablePasswordLogin=false` in WebDemo.
+The host rejects this setting if Entra is disabled. Browser login then redirects
+to Microsoft, the password submission route is absent, and signing out shows a
+link to start a new sign-in. Disabling password login does not revoke existing
+sessions. Leave `Authentication:AllowOAuthToFormsFallback` disabled when
+testing native OAuth.
 
 Direct personal Microsoft account sign-in without tenant invitations is currently
 unsupported in CellBridge's native Office integration. Our investigation found
@@ -64,6 +74,12 @@ broker redirect URI to the server registration. The server validates the API
 application GUID as the v2 token audience, issuer and signing-key issuer, expiry,
 `tid`, `oid` and `ver=2.0`, delegated scope and native Office client ID. The
 registration must have `requestedAccessTokenVersion=2`.
+
+Configure the origin alone in `Parameters__PublicOrigin`. The browser
+callback on that origin is `/signin-oidc`. WebDemo has no `/auth/callback`
+route. Desktop OneNote uses the native exchange described below. An existing
+browser login does not prove that the desktop exchange works. For a fixed
+proxy port, follow the [reverse proxy setup](demo-library.md#connect-another-computer).
 
 In Entra mode, HTTP OPTIONS on the marked protocol discovery routes returns
 generic protocol capabilities without a cookie when no authentication probe is

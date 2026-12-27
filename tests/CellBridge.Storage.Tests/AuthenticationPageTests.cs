@@ -2,9 +2,12 @@ using System.Net;
 using System.Text.Encodings.Web;
 using System.Text.RegularExpressions;
 using System.Threading.RateLimiting;
+using CellBridge.AspNetCore;
 using CellBridge.Authentication;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.RateLimiting;
@@ -61,6 +64,34 @@ public sealed class AuthenticationPageTests
     public async Task BlankApplicationNameIsRejectedAtStartup()
     {
         await Assert.ThrowsAsync<OptionsValidationException>(() => Start(" "));
+    }
+
+    [Fact]
+    public async Task DisablingTheOnlySignInMethodIsRejected()
+    {
+        await Assert.ThrowsAsync<OptionsValidationException>(() => Start("Example", passwords: false));
+    }
+
+    [Theory]
+    [InlineData("/library?name=work&view=1", "/library?name=work&view=1")]
+    [InlineData("//other.example/", "/auth/complete")]
+    public async Task EntraOnlyLoginPreservesLocalDestinationsAndDoesNotMapPasswordPost(string requested, string expected)
+    {
+        await using var app = await Start("Example", _ => throw new InvalidOperationException("Unexpected form"),
+            passwords: false, entra: true);
+        using var client = app.GetTestClient();
+        client.BaseAddress = new("https://localhost");
+        using var response = await client.GetAsync("/auth/login?returnUrl=" + Uri.EscapeDataString(requested));
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Equal("/auth/entra?returnUrl=" + Uri.EscapeDataString(expected), response.Headers.Location?.OriginalString);
+        Assert.True(response.Headers.CacheControl!.NoStore);
+        Assert.False(response.Headers.Contains("Set-Cookie"));
+        using var post = await client.PostAsync("/auth/login", new FormUrlEncodedContent(
+            new Dictionary<string, string> { ["login"] = "unused" }));
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, post.StatusCode);
+        var oidc = app.Services.GetRequiredService<IOptionsMonitor<OpenIdConnectOptions>>()
+            .Get(BrowserEntraAuthentication.OidcScheme);
+        Assert.Equal("/signin-oidc", oidc.CallbackPath.Value);
     }
 
     [Fact]
@@ -243,7 +274,7 @@ public sealed class AuthenticationPageTests
     }
 
     private static async Task<WebApplication> Start(string applicationName,
-        Func<LoginPageContext, string>? renderer = null)
+        Func<LoginPageContext, string>? renderer = null, bool passwords = true, bool entra = false)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -253,12 +284,25 @@ public sealed class AuthenticationPageTests
             ["ConnectionStrings:cellbridge"] = "Host=localhost;Database=unused",
             ["Authentication:PublicOrigin"] = "https://localhost",
             ["Authentication:ApplicationName"] = applicationName,
+            ["Authentication:EnablePasswordLogin"] = passwords.ToString(),
+            ["Authentication:Entra:Enabled"] = entra.ToString(),
+            ["Authentication:Entra:DiscoverAccountTypes"] = "false",
+            ["Authentication:Entra:TenantId"] = Guid.NewGuid().ToString(),
+            ["Authentication:Entra:ClientId"] = Guid.NewGuid().ToString(),
+            ["Authentication:Entra:ClientSecret"] = "test-only",
         });
+        if (entra)
+            builder.Services.AddCellBridge(StorageTestDocuments.Memory(), requireDurability: false,
+                configure: options => options.PublicOrigin = "https://localhost",
+                configureHosting: hosting => AuthenticationServices.ConfigureCellBridgeOffice(hosting, builder.Configuration));
         builder.Services.AddCellBridgeAuthentication(builder.Configuration);
         var keyValidationService = builder.Services.Single(descriptor =>
             descriptor.ServiceType == typeof(IHostedService) &&
             descriptor.ImplementationType == typeof(AuthenticationKeyValidationService));
         builder.Services.Remove(keyValidationService);
+        // The key ring warmup service also reads the configured repository at startup.
+        builder.Services.PostConfigure<KeyManagementOptions>(o =>
+            o.XmlRepository = new AuthenticationKeyProtectionTests.MemoryKeyRepository());
         builder.Services.AddSingleton<IDataProtectionProvider>(new EphemeralDataProtectionProvider());
         var app = builder.Build();
         app.UseAuthentication();
