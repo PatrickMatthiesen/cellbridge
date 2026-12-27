@@ -132,7 +132,11 @@ public sealed class GenericPartitionGraphSnapshot
             foreach (var obj in info.Objects.Values)
             {
                 Visit();
-                foreach (var reference in obj.CellReferences) { Visit(); pending.Enqueue(reference); }
+                foreach (var reference in obj.CellReferences)
+                {
+                    Visit();
+                    if (!IsNullCellSlot(reference)) pending.Enqueue(reference);
+                }
             }
         }
         return required.Select(Copy).ToArray();
@@ -156,6 +160,19 @@ public sealed class GenericPartitionGraphSnapshot
     public IReadOnlyCollection<ObjectGroupObject> GetObjectPartitions(CellId cell, ExGuid objectId) =>
         Cell(cell).Objects.Where(p => p.Key.Value == objectId.Value && p.Key.Guid == objectId.Guid)
             .Select(p => Detach(p.Value)).ToArray();
+
+    // Schema adapters may validate the graph-owned values, but must detach anything they expose.
+    internal GenericGraphLimits Limits => _limits;
+    internal IEnumerable<ObjectGroupObject> ReadCurrentObjects(CellId cell) => Cell(cell).Objects.Values;
+    internal ProtocolRevisionRecord ReadRevisionMetadata(ExGuid revision)
+    {
+        var info = _revisions[revision];
+        return new(info.Revision, info.BaseRevision, info.Roots, info.Groups);
+    }
+    internal IReadOnlyList<ObjectGroupObject> ReadObjectGroup(ExGuid group) => _groups[group];
+
+    private bool IsNullCellSlot(CellId cell) => cell.LongId.IsNull && cell.ShortId.IsNull &&
+        OneNoteOnlineStore.IsOneNoteSchema(SchemaGuid);
 
     private CellInfo Cell(CellId cell) => _cells.TryGetValue(cell, out var result) ? result
         : throw new InvalidDataException("Cell is not mapped by the selected storage index.");
@@ -305,13 +322,15 @@ public sealed class GenericPartitionGraphSnapshot
                 foreach (var reference in obj.ObjectReferences)
                 {
                     VisitReference();
-                    if (!ids.Contains((reference.Value, reference.Guid)))
+                    if (!ids.Contains((reference.Value, reference.Guid)) &&
+                        !(reference.IsNull && OneNoteOnlineStore.IsOneNoteSchema(SchemaGuid)))
                         throw new InvalidDataException("Unresolved object reference in its cell/revision scope.");
                 }
                 foreach (var reference in obj.CellReferences)
                 {
                     VisitReference();
-                    if (!_cells.ContainsKey(reference)) throw new InvalidDataException("Unresolved object cell reference.");
+                    if (!_cells.ContainsKey(reference) && !IsNullCellSlot(reference))
+                        throw new InvalidDataException("Unresolved object cell reference.");
                 }
             }
             // Opaque object/cell cycles are permitted. Validation visits each

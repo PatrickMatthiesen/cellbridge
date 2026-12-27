@@ -258,6 +258,8 @@ public static class IndexedPartitionSavePreparer
             ProtocolStorageManifestRecord? storageManifest = null;
             if (manifestMapping is not null && !IsNull(manifestMapping.Target))
                 storageManifest = IndexedGraphRecords.ReadStorageManifest(await loader.ReadAsync(manifestMapping.Target, cancellationToken));
+            if (storageManifest is not null && OneNoteOnlineStore.IsOneNoteSchema(storageManifest.Schema))
+                return Reject(operation.RequestId, CellErrorCode.RequestNotSupported, "OneNote revision store publication is unsupported.");
             if (storageManifest is null)
             {
                 if (before.Kind == 0) throw new InvalidDataException("Missing storage manifest.");
