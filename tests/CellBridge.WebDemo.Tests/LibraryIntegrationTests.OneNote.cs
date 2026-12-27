@@ -81,6 +81,9 @@ public sealed partial class LibraryIntegrationTests
         Assert.Equal(onlineSection, html.Contains("OneNote section", StringComparison.Ordinal));
         Assert.Equal(onlineSection, html.Contains("Check Saved history for downloads", StringComparison.Ordinal));
         Assert.Contains($"/library/history/{section.ResourceId:D}", html);
+        var history = await owner.GetStringAsync(HistoryPage(section));
+        Assert.Equal(onlineSection, history.Contains("Check download", StringComparison.Ordinal));
+        Assert.Equal(onlineSection, history.Contains("previous page versions can sync", StringComparison.Ordinal));
     }
 
     [Fact]

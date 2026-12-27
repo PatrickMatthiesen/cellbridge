@@ -18,8 +18,12 @@
         @if (Model.IsOneNoteSection)
         {
             <p>Each download contains a whole OneNote section. To review a single page in OneNote, select <strong>History</strong> and then <strong>Page Versions</strong>.</p>
-            <p>Sections with previous page versions can sync even when CellBridge cannot export a .one file. To save the current section, use <strong>File</strong> and then <strong>Export</strong> in OneNote for Windows.</p>
-            <p>For an earlier copy, use <strong>Check download</strong> on a saved revision. If it is incomplete or unavailable, try an older revision. Open the download as a separate copy and keep the shared section in place.</p>
+            @if (Model.Revisions.Any(revision => revision.CheckExport))
+            {
+                <p>Sections with previous page versions can sync even when CellBridge cannot export a .one file. To save the current section, use <strong>File</strong> and then <strong>Export</strong> in OneNote for Windows.</p>
+                <p>For an earlier copy, use <strong>Check download</strong> on a saved revision. If it is incomplete or unavailable, try an older revision.</p>
+            }
+            <p>Open the download as a separate copy and keep the original section in place.</p>
         }
         else if (Model.IsOneNoteIndex)
         {
