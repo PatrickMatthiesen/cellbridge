@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
@@ -9,7 +10,7 @@ using CellBridge.Storage.Abstractions;
 namespace CellBridge.AspNetCore;
 
 /// <summary>Request-owned storage for verified MTOM QueryChanges payloads.</summary>
-internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 * 1024,
+internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
     Func<FileStream>? openFile = null) : IAsyncDisposable
 {
     internal const int BatchBytes = 1024 * 1024;
@@ -23,16 +24,50 @@ internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 *
     internal const int OpenFileLimit = 32;
 
     // Keep verified files and immutable memory separate from temporary payloads.
-    private sealed record Extent(long Offset, int Length, ReadOnlyMemory<byte> Borrowed = default, Stream? File = null);
+    private sealed record Extent(long Offset, int Length, ReadOnlyMemory<byte> Borrowed = default, Stream? File = null,
+        ReadOnlyMemory<byte> Prefix = default)
+    {
+        internal int WireLength => checked(Length + Prefix.Length);
+    }
+
     private readonly ConditionalWeakTable<DataElement, Extent> _elements = new();
     private readonly Dictionary<string, (ContentHandle Handle, Extent Extent)> _verified = new(StringComparer.Ordinal);
+    private readonly List<string> _verifiedKeys = [];
     private readonly Dictionary<Guid, DocumentHead> _observedQueries = new();
-    private readonly QueryPayloadBuffer _stream = new(maximumMemoryBytes, openFile);
+    private readonly QueryPayloadBuffer _stream = new(maximumBytes, openFile);
     private readonly List<Stream> _files = [];
     private byte[]? _copyBuffer;
 
     internal IReadOnlyDictionary<Guid, DocumentHead> ObservedQueries => _observedQueries;
     internal bool IsOnDisk => _stream.IsOnDisk;
+
+    internal readonly record struct Checkpoint(long Length, int VerifiedCount, int FileCount);
+
+    internal Checkpoint Mark() => new(_stream.Length, _verifiedKeys.Count, _files.Count);
+
+    // Discarded packages no longer own their element keys. Later queries can
+    // only reuse handles still in the verified cache. Keep observed identities
+    // even when a query failed after reading storage.
+    internal void Rewind(Checkpoint mark)
+    {
+        for (int i = _verifiedKeys.Count - 1; i >= mark.VerifiedCount; i--)
+        {
+            _verified.Remove(_verifiedKeys[i]);
+            _verifiedKeys.RemoveAt(i);
+        }
+        for (int i = _files.Count - 1; i >= mark.FileCount; i--)
+        {
+            _files[i].Dispose();
+            _files.RemoveAt(i);
+        }
+        _stream.Rewind(mark.Length);
+    }
+
+    private void KeepVerified(ContentHandle handle, Extent extent)
+    {
+        _verified.Add(handle.Key, (handle, extent));
+        _verifiedKeys.Add(handle.Key);
+    }
 
     internal void Observe(DocumentHead state)
     {
@@ -94,6 +129,7 @@ internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 *
         async ValueTask StageBatchAsync()
         {
             if (batch.Count == 0) return;
+            _stream.CheckAppend(bytes);
             if (stager is not null)
             {
                 var start = _stream.PrepareAppend(bytes);
@@ -104,7 +140,7 @@ internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 *
                 if (_stream.Position - start != bytes)
                     throw new StorageCorruptionException("Staged content batch length disagrees with its handles.");
                 foreach (var handle in batch)
-                    _verified.Add(handle.Key, (handle, new(staging.OffsetOf(handle), (int)handle.Length)));
+                    KeepVerified(handle, new(staging.OffsetOf(handle), (int)handle.Length));
                 return;
             }
             var payloads = await content.ReadManyVerifiedAsync(batch, maxObjectBytes, cancellationToken);
@@ -118,7 +154,7 @@ internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 *
         var bytes = content.BorrowForVerification(handle, ct);
         ContentStoreReader.Verify(handle, bytes.Span);
         var extent = new Extent(-1, bytes.Length, bytes);
-        _verified.Add(handle.Key, (handle, extent));
+        KeepVerified(handle, extent);
         return extent;
     }
 
@@ -136,7 +172,7 @@ internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 *
         }
         if (replay is not null) _files.Add(replay);
         var extent = new Extent(0, (int)handle.Length, File: replay);
-        _verified.Add(handle.Key, (handle, extent));
+        KeepVerified(handle, extent);
         return extent;
 
         static Stream MapFile(FileStream verified, long length)
@@ -152,7 +188,7 @@ internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 *
         long offset = _stream.PrepareAppend(handle.Length);
         await _stream.WriteAsync(payload, ct);
         var extent = new Extent(offset, payload.Length);
-        _verified.Add(handle.Key, (handle, extent));
+        KeepVerified(handle, extent);
         return extent;
     }
 
@@ -182,6 +218,7 @@ internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 *
         }
         // Graph traversal needs this wrapper immediately. Keep its verified
         // bytes for the parser and stage a copy for later wire output.
+        _stream.CheckAppend(handle.Length);
         var bytes = await content.ReadVerifiedAsync(handle, maxObjectBytes, cancellationToken);
         _elements.Add(element, await AppendVerifiedAsync(handle, bytes, cancellationToken));
         return new(element.DataElementType, element.DataElementExtendedGuid, element.SerialNumber) { Data = bytes };
@@ -190,23 +227,29 @@ internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 *
     internal DataElement Materialize(DataElement element)
     {
         if (!_elements.TryGetValue(element, out var extent)) return element;
-        var bytes = GC.AllocateUninitializedArray<byte>(extent.Length);
+        var bytes = GC.AllocateUninitializedArray<byte>(extent.WireLength);
         Read(extent, 0, bytes);
         return new(element.DataElementType, element.DataElementExtendedGuid, element.SerialNumber) { Data = bytes };
     }
 
-    internal void StageInline(DataElement element, CancellationToken cancellationToken)
+    internal DataElement ReadForHash(DataElement element)
     {
-        if (element.Data is not { } payload) return;
-        cancellationToken.ThrowIfCancellationRequested();
-        long offset = _stream.PrepareAppend(payload.LongLength);
-        _stream.Write(payload.AsSpan());
-        _elements.Add(element, new(offset, payload.Length));
-        element.Data = null;
+        if (_elements.TryGetValue(element, out var extent) && extent.Prefix.IsEmpty &&
+            MemoryMarshal.TryGetArray(extent.Borrowed, out var bytes) &&
+            bytes.Array is { } array && bytes.Count == array.Length && bytes.Count == extent.Length)
+            return new(element.DataElementType, element.DataElementExtendedGuid, element.SerialNumber) { Data = array };
+        return Materialize(element);
+    }
+
+    internal void PrependPayload(DataElement element, DataElement projected, byte[] prefix)
+    {
+        if (!_elements.TryGetValue(element, out var extent))
+            extent = new(-1, element.Data!.Length, element.Data);
+        _elements.Add(projected, extent with { Prefix = prefix });
     }
 
     internal long PayloadLength(DataElement element) =>
-        _elements.TryGetValue(element, out var extent) ? extent.Length : element.Data?.LongLength ?? 0;
+        _elements.TryGetValue(element, out var extent) ? extent.WireLength : element.Data?.LongLength ?? 0;
 
     internal bool PayloadEquals(DataElement left, DataElement right, CancellationToken cancellationToken)
     {
@@ -256,10 +299,10 @@ internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 *
             await destination.WriteAsync(element.Data!, token);
             return;
         }
-        for (int position = 0; position < extent.Length;)
+        for (int position = 0; position < extent.WireLength;)
         {
             token.ThrowIfCancellationRequested();
-            var block = NextBlock(extent, position, extent.Length - position);
+            var block = NextBlock(extent, position, extent.WireLength - position);
             if (block.Source is null)
                 await destination.WriteAsync(block.Memory, token);
             else if (destination is MtomPipeStream pipe && block.Source is FileStream file)
@@ -286,6 +329,9 @@ internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 *
 
     private QueryPayloadBuffer.Block NextBlock(Extent extent, int position, int remaining)
     {
+        if (position < extent.Prefix.Length)
+            return new(extent.Prefix.Slice(position, Math.Min(remaining, extent.Prefix.Length - position)));
+        position -= extent.Prefix.Length;
         if (extent.Offset < 0) return new(extent.Borrowed.Slice(position, remaining));
         if (extent.File is not null) return new(extent.File, position, remaining);
         return _stream.NextBlock(extent.Offset + position, remaining);
@@ -310,7 +356,7 @@ internal sealed class QueryResponseSpool(long maximumMemoryBytes = 512L * 1024 *
         await content.StageVerifiedAsync(handle, staging, cancellationToken);
         await staging.CompleteAsync(cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        _verified.Add(handle.Key, (handle, new(staging.OffsetOf(handle), (int)handle.Length)));
+        KeepVerified(handle, new(staging.OffsetOf(handle), (int)handle.Length));
     }
 
     private Memory<byte> CopyBuffer => (_copyBuffer ??= ArrayPool<byte>.Shared.Rent(2 * CopyBytes)).AsMemory(0, 2 * CopyBytes);

@@ -7,24 +7,39 @@ public static class ObjectGroupWireHash
 {
     public static DataElement Project(DataElement element, RequestHashOptions? negotiation, ProtocolHashingOptions configuration)
     {
+        var payload = ProjectPayload(element, negotiation, configuration);
+        if (payload is null) return element;
+        if (!negotiation!.HashesInsteadOfData)
+        {
+            int prefixLength = payload.Length;
+            Array.Resize(ref payload, checked(prefixLength + element.Data!.Length));
+            element.Data.CopyTo(payload, prefixLength);
+        }
+        return new(element.DataElementType, new ExGuid(element.DataElementExtendedGuid.Value, element.DataElementExtendedGuid.Guid),
+            new SerialNumber(element.SerialNumber.Guid, element.SerialNumber.Value)) { Data = payload };
+    }
+
+    // IncludeHashes needs only this prefix when the response writer can replay
+    // the original payload. HashesInsteadOfData returns the full replacement.
+    internal static byte[]? ProjectPayload(DataElement element, RequestHashOptions? negotiation, ProtocolHashingOptions configuration)
+    {
         if (negotiation is { Schema: not 1 }) throw new InvalidDataException("Unsupported request hashing schema.");
         if (!configuration.Enabled || negotiation?.Requested != true ||
             element.DataElementType != DataElementType.ObjectGroupDataElementData)
-            return element;
-        var group = ObjectGroupDataElement.ParseOpaque(element);
+            return null;
+        var objects = ObjectGroupDataElement.ParseOpaqueViews(element);
         // BLOB/cache-injection forms have no inline Object Data binary item to hash.
         // A zero-length concatenation cannot represent an MS-PCCRC content range.
-        if (group.Objects.Any(o => o.Declaration.BlobReference is not null) ||
-            group.Objects.All(o => o.Content.Length == 0)) return element;
-        if (group.Objects.Any(o => o.ObjectGuid.IsNull || o.Declaration.DataSize != (ulong)o.Content.Length) ||
-            group.Objects.Select(o => (o.ObjectGuid, o.Declaration.PartitionId)).Distinct().Count() != group.Objects.Count)
+        if (objects.Any(o => o.Declaration.BlobReference is not null) ||
+            objects.All(o => o.Content.Length == 0)) return null;
+        if (objects.Any(o => o.Declaration.ObjectGuid.IsNull || o.Declaration.DataSize != (ulong)o.Content.Length) ||
+            objects.Select(o => (o.Declaration.ObjectGuid, o.Declaration.PartitionId)).Distinct().Count() != objects.Count)
             throw new InvalidDataException("Hashing requires unique object/partition identities and exact declared sizes.");
-        var ordered = group.Objects.OrderBy(o => o, ObjectOrder.Instance).Select(o => (ReadOnlyMemory<byte>)o.Content).ToArray();
+        var ordered = objects.OrderBy(o => o, ObjectOrder.Instance).Select(o => o.Content).ToArray();
         var hash = PccrcContentInformation.Create(ordered, configuration.ServerSecret);
         var writer = new BinaryWriterEx();
         new DataElementWireHash(1, hash).Serialize(writer);
-        if (!negotiation.HashesInsteadOfData) writer.WriteBytes(element.Data!);
-        else
+        if (negotiation.HashesInsteadOfData)
         {
             // Preserve the declaration and optional metadata bytes exactly. Only data records change.
             var reader = new BinaryReaderEx(element.Data!);
@@ -40,12 +55,11 @@ public static class ObjectGroupWireHash
             if (header.Type != StreamObjectTypeHeaderStart.ObjectGroupData || header.Compound != 1 || header.Length != 0)
                 throw new InvalidDataException("Invalid object-group data header.");
             writer.WriteBytes(element.Data!.AsSpan(0, reader.Position));
-            foreach (var obj in group.Objects)
+            foreach (var obj in objects)
                 new ObjectGroupExcludedData(obj.ObjectReferences, obj.CellReferences, (ulong)obj.Content.Length).Serialize(writer);
             new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.ObjectGroupData).Serialize(writer);
         }
-        return new(element.DataElementType, new ExGuid(element.DataElementExtendedGuid.Value, element.DataElementExtendedGuid.Guid),
-            new SerialNumber(element.SerialNumber.Guid, element.SerialNumber.Value)) { Data = writer.ToArray() };
+        return writer.ToArray();
     }
 
     private static void SkipCompound(BinaryReaderEx reader, StreamObjectTypeHeaderStart type, StreamObjectTypeHeaderEnd endType)
@@ -61,15 +75,17 @@ public static class ObjectGroupWireHash
         if (StreamObjectHeaderEnd.Parse(reader).Type != endType) throw new InvalidDataException("Invalid group end.");
     }
 
-    private sealed class ObjectOrder : IComparer<ObjectGroupObject>
+    private sealed class ObjectOrder : IComparer<ObjectGroupObjectView>
     {
         public static ObjectOrder Instance { get; } = new();
-        public int Compare(ObjectGroupObject? a, ObjectGroupObject? b)
+        public int Compare(ObjectGroupObjectView a, ObjectGroupObjectView b)
         {
-            int compare = a!.ObjectGuid.Value.CompareTo(b!.ObjectGuid.Value);
+            var leftId = a.Declaration.ObjectGuid;
+            var rightId = b.Declaration.ObjectGuid;
+            int compare = leftId.Value.CompareTo(rightId.Value);
             if (compare != 0) return compare;
             Span<byte> left = stackalloc byte[16], right = stackalloc byte[16];
-            a.ObjectGuid.Guid.TryWriteBytes(left); b.ObjectGuid.Guid.TryWriteBytes(right);
+            leftId.Guid.TryWriteBytes(left); rightId.Guid.TryWriteBytes(right);
             compare = BinaryPrimitives.ReadUInt32LittleEndian(left).CompareTo(BinaryPrimitives.ReadUInt32LittleEndian(right));
             if (compare != 0) return compare;
             compare = BinaryPrimitives.ReadUInt16LittleEndian(left[4..]).CompareTo(BinaryPrimitives.ReadUInt16LittleEndian(right[4..]));

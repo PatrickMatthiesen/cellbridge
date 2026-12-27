@@ -3,10 +3,9 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
 
-// Append only. Assembly can read back any verified range without moving the
-// write cursor. A file error keeps the committed prefix intact and redirects
-// the failed write and all subsequent bytes to cleared, bounded memory pages.
-internal sealed class QueryPayloadBuffer(long maximumMemoryBytes, Func<FileStream>? openFile = null) : Stream
+// Assembly can replay any retained range independently of the write cursor.
+// A file error keeps the verified prefix and redirects writes to pooled pages.
+internal sealed class QueryPayloadBuffer(long maximumBytes, Func<FileStream>? openFile = null) : Stream
 {
     // A page holds a full in-memory batch. Renting one array per 64 KiB
     // database chunk quickly exhausts the shared pool on small hosts.
@@ -21,10 +20,14 @@ internal sealed class QueryPayloadBuffer(long maximumMemoryBytes, Func<FileStrea
     public override long Length => _prefix.Length + _fileLength + _pageBytes;
     public override long Position { get => Length; set => throw new NotSupportedException(); }
 
+    internal void CheckAppend(long bytes) =>
+        StorageLimits.Check("query scratch bytes", checked(Length + bytes), maximumBytes);
+
     internal long PrepareAppend(long bytes)
     {
+        CheckAppend(bytes);
         long offset = Length;
-        if (_file is null && _pages is null && bytes > Math.Min(maximumMemoryBytes, QueryResponseSpool.MemoryBytes) - offset)
+        if (_file is null && _pages is null && bytes > Math.Min(maximumBytes, QueryResponseSpool.MemoryBytes) - offset)
         {
             try
             {
@@ -42,9 +45,39 @@ internal sealed class QueryPayloadBuffer(long maximumMemoryBytes, Func<FileStrea
         return offset;
     }
 
+    internal void Rewind(long length)
+    {
+        long prefixLength = Math.Min(length, _prefix.Length);
+        long fileLength = Math.Min(length - prefixLength, _fileLength);
+        long pageBytes = length - prefixLength - fileLength;
+        if (_file is not null)
+        {
+            if (fileLength == 0)
+            {
+                _file.Dispose();
+                _file = null;
+            }
+            else if (_file.Length != fileLength)
+                _file.SetLength(fileLength);
+        }
+        _fileLength = fileLength;
+        if (prefixLength < _prefix.Length) _prefix.SetLength(prefixLength);
+        if (_pages is not null)
+        {
+            int keep = pageBytes == 0 ? 0 : checked((int)((pageBytes - 1) / PageSize + 1));
+            for (int i = _pages.Count - 1; i >= keep; i--)
+            {
+                ArrayPool<byte>.Shared.Return(_pages[i], clearArray: true);
+                _pages.RemoveAt(i);
+            }
+        }
+        _pageBytes = pageBytes;
+    }
+
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        CheckAppend(bytes.Length);
         if (_pages is not null || _file is null)
         {
             AppendMemory(bytes.Span);
@@ -59,33 +92,20 @@ internal sealed class QueryPayloadBuffer(long maximumMemoryBytes, Func<FileStrea
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             ct.ThrowIfCancellationRequested();
-            _pages = [];
+            FallBackToMemory();
             AppendMemory(bytes.Span);
         }
     }
 
-    public override void Write(ReadOnlySpan<byte> bytes)
+    private void FallBackToMemory()
     {
-        if (_pages is null && _file is not null)
-        {
-            try
-            {
-                if (_file.Position != _fileLength) _file.Position = _fileLength;
-                _file.Write(bytes);
-                _fileLength += bytes.Length;
-                return;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                _pages = [];
-            }
-        }
-        AppendMemory(bytes);
+        // A failed write can leave a partial block on disk.
+        if (_file!.Length != _fileLength) _file.SetLength(_fileLength);
+        _pages = [];
     }
 
     private void AppendMemory(ReadOnlySpan<byte> bytes)
     {
-        StorageLimits.Check("query memory bytes", checked(_prefix.Length + _pageBytes + bytes.Length), maximumMemoryBytes);
         if (_pages is null)
         {
             _prefix.Write(bytes);
@@ -96,7 +116,7 @@ internal sealed class QueryPayloadBuffer(long maximumMemoryBytes, Func<FileStrea
             int position = (int)(_pageBytes % PageSize);
             if (position == 0)
             {
-                long remaining = maximumMemoryBytes - _prefix.Length - _pageBytes;
+                long remaining = maximumBytes - Length;
                 _pages.Add(ArrayPool<byte>.Shared.Rent((int)Math.Min(remaining, PageSize)));
             }
             int count = Math.Min(bytes.Length, PageSize - position);
@@ -137,7 +157,7 @@ internal sealed class QueryPayloadBuffer(long maximumMemoryBytes, Func<FileStrea
     public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
     public override void SetLength(long value) => throw new NotSupportedException();
-    public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
     protected override void Dispose(bool disposing)
     {

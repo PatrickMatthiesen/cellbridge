@@ -12,7 +12,6 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
     private readonly List<QueryBudget> _queryBudgets = [];
     private readonly Dictionary<ExGuid, DataElement> _projections = new();
     private readonly ProtocolHashingOptions _hashing = hashing ?? ProtocolHashingOptions.Default;
-    private bool _hasQueryPackage;
 
     private sealed record QueryBudget(HashSet<ExGuid> Ids, ulong Maximum);
 
@@ -29,25 +28,22 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
         if (!TryCombine(save.DataElementPackage, true, CancellationToken.None,
             out var proposed, out var projected, out var saveIds, out var error))
             throw new InvalidOperationException($"A published save response failed its preflight: {error}");
-        CommitPackage(save.DataElementPackage, proposed, projected, saveIds, CancellationToken.None);
+        CommitPackage(save.DataElementPackage, proposed, projected, saveIds);
         response.SubResponses.AddRange(save.SubResponses);
     }
 
-    public void Append(FsshttpbResponse query, QueryChangesSubRequestData? controls = null,
+    // Returns whether the admitted package may reference staged query bytes.
+    public bool Append(FsshttpbResponse query, QueryChangesSubRequestData? controls = null,
         CancellationToken cancellationToken = default)
     {
-        if (spool is not null && query.DataElementPackage is { } incoming)
-            foreach (var element in incoming.DataElements)
-                spool.StageInline(element, cancellationToken);
         if (!TryCombine(query.DataElementPackage, false, cancellationToken,
             out var proposed, out var projected, out var saveIds, out var error))
         {
             Reject(query, error!);
             response.SubResponses.AddRange(query.SubResponses);
-            return;
+            return false;
         }
-        _hasQueryPackage |= query.DataElementPackage is not null;
-        CommitPackage(query.DataElementPackage, proposed, projected, saveIds, cancellationToken);
+        CommitPackage(query.DataElementPackage, proposed, projected, saveIds);
         // Selection can finish an element beyond the client threshold, and
         // hashing can enlarge it. Freeze the admitted projected page's allowance
         // for later merges and save preflight. TryCombine enforces previous
@@ -59,6 +55,7 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
                 checked((ulong)ids.Sum(id => Size(projected[id]))))));
         }
         response.SubResponses.AddRange(query.SubResponses);
+        return query.DataElementPackage is { DataElements.Count: > 0 };
     }
 
     private bool TryCombine(DataElementPackage? package, bool save, CancellationToken ct,
@@ -79,7 +76,11 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
                 if (previous.DataElementType == DataElementType.StorageIndexDataElementData &&
                     element.DataElementType == previous.DataElementType)
                 {
-                    try { proposed[element.DataElementExtendedGuid] = CombineIndexes(previous, element); }
+                    try
+                    {
+                        proposed[element.DataElementExtendedGuid] = CombineIndexes(previous, element,
+                            generated: !saveIds.Contains(element.DataElementExtendedGuid), ct);
+                    }
                     catch (InvalidDataException ex) { error = ex.Message; return false; }
                     continue;
                 }
@@ -148,19 +149,30 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
 
     private DataElement Project(DataElement element, CancellationToken ct)
     {
-        var source = spool is not null && _hashing.Enabled && hashOptions?.Requested == true &&
+        if (spool is null) return ObjectGroupWireHash.Project(element, hashOptions, _hashing);
+        var source = _hashing.Enabled && hashOptions?.Requested == true &&
             element.DataElementType == DataElementType.ObjectGroupDataElementData
-                ? spool.Materialize(element) : element;
-        var result = ObjectGroupWireHash.Project(source, hashOptions, _hashing);
-        if (ReferenceEquals(result, source)) return element;
-        spool?.StageInline(result, ct);
+                ? spool.ReadForHash(element) : element;
+        var payload = ObjectGroupWireHash.ProjectPayload(source, hashOptions, _hashing);
+        ct.ThrowIfCancellationRequested();
+        if (payload is null) return element;
+        var result = new DataElement(element.DataElementType,
+            new(element.DataElementExtendedGuid.Value, element.DataElementExtendedGuid.Guid),
+            new(element.SerialNumber.Guid, element.SerialNumber.Value));
+        if (hashOptions!.HashesInsteadOfData)
+            result.Data = payload;
+        else
+            spool.PrependPayload(element, result, payload);
         return result;
     }
 
-    private DataElement CombineIndexes(DataElement previous, DataElement next)
+    private DataElement CombineIndexes(DataElement previous, DataElement next, bool generated, CancellationToken ct)
     {
         if (!previous.SerialNumber.IsNull && !next.SerialNumber.IsNull && !previous.SerialNumber.Equals(next.SerialNumber))
             throw new InvalidDataException("Response results contain conflicting storage-index serials.");
+        // Generated indexes already use the canonical mapping encoding.
+        if (generated && PayloadEquals(previous, next, ct))
+            return previous.SerialNumber.IsNull && !next.SerialNumber.IsNull ? next : previous;
         var mappings = StorageIndexPatch.Read(spool?.Materialize(previous) ?? previous)
             .ToDictionary(mapping => (mapping.Type, mapping.Revision, mapping.Cell));
         foreach (var mapping in StorageIndexPatch.Read(spool?.Materialize(next) ?? next))
@@ -177,15 +189,10 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
     }
 
     private void CommitPackage(DataElementPackage? package, Dictionary<ExGuid, DataElement> proposed,
-        Dictionary<ExGuid, DataElement> projected, HashSet<ExGuid> saveIds, CancellationToken ct)
+        Dictionary<ExGuid, DataElement> projected, HashSet<ExGuid> saveIds)
     {
         if (package is not null)
         {
-            // Index merges and saves can introduce new inline bytes after query
-            // staging. Keep those in the same spool for a combined response.
-            if (spool is not null && _hasQueryPackage)
-                foreach (var element in projected.Values)
-                    spool.StageInline(element, ct);
             response.DataElementPackage ??= new();
             response.DataElementPackage.DataElements.Clear();
             response.DataElementPackage.DataElements.AddRange(projected.Values);

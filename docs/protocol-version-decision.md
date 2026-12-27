@@ -153,10 +153,17 @@ materialize up to 1 MiB per batch and stream larger elements individually.
 The server keeps up to 256 KiB of staged data in memory and writes larger
 batches to a private temporary file. If it cannot create or extend the file,
 it keeps the remaining bytes in pooled pages of up to 1 MiB and clears
-them before returning them to the pool. The request's memory limit for
-staged data is `MaxGraphBytes`. Negotiated hashing can require a
-complete object group in memory. The request releases the file and pages
-when it ends.
+them before returning them to the pool. `MaxGraphBytes` bounds all staged
+bytes in the request, across the temporary file and memory. A rejected
+query releases provisional bytes and verified handles. Queries that
+exceed the budget return `RequestNotSupported`.
+
+The response writer uses generated storage indexes and published save
+acknowledgments directly in memory. Negotiated hashing can require a
+complete object group in memory during parsing. `IncludeHashes` writes
+the hash prefix followed by the original verified bytes.
+`HashesInsteadOfData` writes the replacement directly from memory. The
+request releases the remaining scratch file and pages when it ends.
 
 After verification the server rechecks access and the document lifecycle
 before capture or HTTP output. Capture and HTTP use the same

@@ -6,6 +6,7 @@ using System.Xml.Linq;
 using CellBridge.AspNetCore;
 using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
+using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
 using Microsoft.AspNetCore.Builder;
@@ -123,9 +124,10 @@ public sealed class MtomQueryResponseTests
         Assert.False(spool.IsOnDisk);
 
         // A later file in the request can spill without invalidating either view.
-        spool.StageInline(copy, default);
+        var staged = Element(3);
+        await StagePayloadAsync(new BatchContent(), spool, staged, copy.Data!);
         Assert.True(spool.IsOnDisk);
-        Assert.False(spool.PayloadEquals(second, copy, default));
+        Assert.False(spool.PayloadEquals(second, staged, default));
         using var replay = new MemoryStream();
         await part.WriteToAsync(replay, default);
         Assert.True(capture.GetBuffer().AsSpan(0, (int)capture.Length).SequenceEqual(replay.ToArray()));
@@ -134,6 +136,166 @@ public sealed class MtomQueryResponseTests
         static DataElement Element(uint id) =>
             new(DataElementType.ObjectDataBLOBDataElementData, new(id, Guid.NewGuid()), new(Guid.NewGuid(), 1));
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DuplicateIndexesLeaveRoomForThePublishedSaveResponse(bool writableScratch)
+    {
+        var index = new DataElement(DataElementType.StorageIndexDataElementData, new(1, Guid.NewGuid()), SerialNumber.Null)
+        {
+            Data = StorageIndexPatch.Serialize(Enumerable.Range(1, 2300).Select(i => new StorageIndexMapping(
+                StreamObjectTypeHeaderStart.StorageIndexRevisionMapping, new(1, Guid.NewGuid()), null,
+                new(2, Guid.NewGuid()), new(Guid.NewGuid(), (ulong)i)))),
+        };
+        var ack = Payload(2);
+        ack.Data = new byte[80];
+        using var scratch = new CaptureDirectory();
+        Directory.CreateDirectory(scratch.Path);
+        string path = Path.Combine(scratch.Path, "test");
+        long limit = 3L * index.Data.Length;
+        await using var spool = new QueryResponseSpool(limit, () => OpenScratch(path, writableScratch));
+        var response = new FsshttpbResponse();
+        var assembler = new QueryChangesResponseAssembler(response, limit, spool: spool);
+
+        for (ulong i = 1; i <= 2; i++)
+            AppendQuery(i);
+        var save = Result(ack, RequestTypes.PutChanges, 3);
+        Assert.True(assembler.CanAppend(save.DataElementPackage));
+        assembler.AppendSave(save);
+        for (ulong i = 4; i <= 8; i++)
+            AppendQuery(i);
+
+        Assert.Equal(8, response.SubResponses.Count);
+        Assert.All(response.SubResponses, sub => Assert.False(sub.Status));
+        Assert.Equal(2, response.DataElementPackage!.DataElements.Count);
+        Assert.False(File.Exists(path));
+        Assert.Equal(index.Data, response.DataElementPackage.DataElements[0].Data);
+        Assert.Same(ack.Data, response.DataElementPackage.DataElements[1].Data);
+
+        void AppendQuery(ulong id) => assembler.Append(Result(new(index.DataElementType, index.DataElementExtendedGuid,
+            index.SerialNumber) { Data = index.Data }, RequestTypes.QueryChanges, id));
+
+        static FsshttpbResponse Result(DataElement element, RequestTypes type, ulong id) => new()
+        {
+            DataElementPackage = new() { DataElements = { element } },
+            SubResponses = { new() { RequestId = id, RequestType = type } },
+        };
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RejectedLargeQueriesReleaseScratchForLaterResponses(bool writableScratch)
+    {
+        using var scratch = new CaptureDirectory();
+        Directory.CreateDirectory(scratch.Path);
+        var content = new BatchContent();
+        await using var app = BuildApp(content, scratch.Path);
+        var service = app.Services.GetRequiredService<CellBridgeDocumentService>();
+        var oversized = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/oversized.bin",
+            DocumentBytes(seed: 42, chunks: 3), TestActor.Value));
+        var first = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/first.bin",
+            DocumentBytes(seed: 44, chunks: 1), TestActor.Value));
+        var valid = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/valid.bin",
+            DocumentBytes(seed: 43, chunks: 1), TestActor.Value));
+        content.TrackReads = true;
+        string path = Path.Combine(scratch.Path, "spool");
+        long limit = 2L * QueryResponseSpool.BatchBytes + 65536;
+        await using var spool = new QueryResponseSpool(limit, () => OpenScratch(path, writableScratch));
+
+        var initial = await Execute(first, spool, Query(1));
+        Assert.False(Assert.Single(initial.Response.SubResponses).Status);
+        var initialPart = Assert.IsType<MtomResponseMessage.Part>(spool.PrepareAttachment(initial.Response, default));
+        using var initialWire = new MemoryStream();
+        await initialPart.WriteToAsync(initialWire, default);
+        long fileLength = writableScratch ? new FileInfo(path).Length : 0;
+        int firstReads = content.StreamReads.Count;
+
+        var small = Query(4);
+        small.TargetPartitionId = StoredDocument.MetadataPartitionId;
+        var overBudget = await Execute(oversized, spool, Query(1), Query(2), Query(3), small);
+        Assert.Equal(4, overBudget.Response.SubResponses.Count);
+        foreach (var rejected in overBudget.Response.SubResponses.Take(3))
+        {
+            Assert.True(rejected.Status);
+            Assert.Equal((ulong)CellErrorCode.RequestNotSupported, rejected.Error!.ErrorCode);
+        }
+        Assert.False(overBudget.Response.SubResponses[3].Status);
+        Assert.All(overBudget.Response.DataElementPackage!.DataElements, element => Assert.NotNull(element.Data));
+        Assert.True(spool.ObservedQueries.ContainsKey(oversized.ResourceId));
+        Assert.Contains(content.StreamReads.Skip(firstReads).GroupBy(handle => handle.Key), attempts => attempts.Count() == 3);
+        if (writableScratch) Assert.Equal(fileLength, new FileInfo(path).Length);
+
+        var later = await Execute(valid, spool, Query(1));
+        Assert.False(Assert.Single(later.Response.SubResponses).Status);
+        var part = Assert.IsType<MtomResponseMessage.Part>(spool.PrepareAttachment(later.Response, default));
+        int reads = content.Batches.Count + content.StreamReads.Count;
+        using var wire = new MemoryStream();
+        await part.WriteToAsync(wire, default);
+        using var capture = new MemoryStream();
+        await part.WriteToAsync(capture, default);
+        Assert.Equal(wire.ToArray(), capture.ToArray());
+        Assert.Equal(part.Length, wire.Length);
+        using var initialReplay = new MemoryStream();
+        await initialPart.WriteToAsync(initialReplay, default);
+        Assert.Equal(initialWire.ToArray(), initialReplay.ToArray());
+        Assert.Equal(reads, content.Batches.Count + content.StreamReads.Count);
+        var direct = await Execute(valid, null, Query(1));
+        Assert.Equal(direct.Response.ToByteArray(FsshttpbSerializationProfile.SharePoint13_11), wire.ToArray());
+        if (writableScratch) Assert.InRange(new FileInfo(path).Length, 1, limit);
+
+        ValueTask<CellExecution> Execute(DocumentHead head, QueryResponseSpool? scratchSpool, params FsshttpbCellSubRequest[] operations) =>
+            service.ExecuteAsync(head.ResourceId, DocumentPartitionKind.FileContents, new() { SubRequests = operations.ToList() },
+                new Dictionary<string, string>(), TestActor.Value, null, default, head, ownsPackage: false, scratchSpool);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NegotiatedHashProjectionFitsWithReadOnlyScratch(bool hashesInsteadOfData)
+    {
+        var content = new BatchContent { TrackReads = true };
+        var raw = Assert.Single(StorageManifestBuilder.BuildQueryChangesResponse(1,
+            new byte[QueryResponseSpool.MemoryBytes + 10000]).DataElementPackage!.DataElements,
+            element => element.DataElementType == DataElementType.ObjectGroupDataElementData);
+        var options = new RequestHashOptions(IncludeHashes: true, HashesInsteadOfData: hashesInsteadOfData);
+        var hashing = new ProtocolHashingOptions(new byte[32]);
+        var expected = ObjectGroupWireHash.Project(raw, options, hashing);
+        long limit = Math.Max(raw.Data!.LongLength, expected.GetSerializedLength());
+        var handle = await content.WriteAsync(new MemoryStream(raw.Data));
+        var staged = new DataElement(raw.DataElementType, raw.DataElementExtendedGuid, raw.SerialNumber);
+        await using var spool = new QueryResponseSpool(limit, () => throw new UnauthorizedAccessException());
+        await spool.StageAsync(content, [(staged, handle)], int.MaxValue, default);
+        var query = new FsshttpbResponse
+        {
+            DataElementPackage = new() { DataElements = { staged } },
+            SubResponses = { new() { RequestId = 1, RequestType = RequestTypes.QueryChanges } },
+        };
+        var response = new FsshttpbResponse();
+        new QueryChangesResponseAssembler(response, limit, options, hashing, spool).Append(query);
+        Assert.False(Assert.Single(response.SubResponses).Status);
+        var projected = Assert.Single(response.DataElementPackage!.DataElements);
+        Assert.Equal(expected.Data, spool.Materialize(projected).Data);
+        var part = spool.PrepareAttachment(response, default);
+        var expectedWire = new FsshttpbResponse
+        {
+            DataElementPackage = new() { DataElements = { expected } },
+            SubResponses = { Assert.Single(query.SubResponses) },
+        }.ToByteArray(FsshttpbSerializationProfile.SharePoint13_11);
+        using var wire = new MemoryStream();
+        if (part is null)
+            await response.WriteToAsync(wire, FsshttpbSerializationProfile.SharePoint13_11);
+        else
+            await part.WriteToAsync(wire, default);
+        Assert.Equal(expectedWire, wire.ToArray());
+        Assert.Single(content.Batches);
+        Assert.Empty(content.StreamReads);
+    }
+
+    private static FileStream OpenScratch(string path, bool writable) => writable
+        ? new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose)
+        : throw new UnauthorizedAccessException();
 
     [Fact]
     public async Task ImmutableWrappersBorrowOnlyTheVerifiedBufferAndDetachTheParserCopy()
@@ -183,17 +345,11 @@ public sealed class MtomQueryResponseTests
         var prefix = Payload(1);
         var body = Payload(2);
         var suffix = Payload(3);
-        prefix.Data = [1, 2, 3];
-        spool.StageInline(prefix, default);
+        await StagePayloadAsync(content, spool, prefix, [1, 2, 3]);
         await spool.StageAsync(content, [(body, handle)], int.MaxValue, default);
-        suffix.Data = [4, 5];
-        spool.StageInline(suffix, default);
+        await StagePayloadAsync(content, spool, suffix, [4, 5]);
         if (failure != "full")
-        {
-            var extra = Payload(4);
-            extra.Data = [6];
-            Assert.Throws<StorageQuotaExceededException>(() => spool.StageInline(extra, default));
-        }
+            await Assert.ThrowsAsync<StorageQuotaExceededException>(() => StagePayloadAsync(content, spool, Payload(4), [6]));
         await spool.FlushAsync(default);
         Assert.Equal(1, opened);
         Assert.Equal(failure == "full", spool.IsOnDisk);
@@ -234,6 +390,14 @@ public sealed class MtomQueryResponseTests
 
     private static DataElement Payload(uint id) =>
         new(DataElementType.ObjectDataBLOBDataElementData, new(id, Guid.NewGuid()), new(Guid.NewGuid(), 1));
+
+    private static async Task StagePayloadAsync(IContentStore content, QueryResponseSpool spool,
+        DataElement element, byte[] bytes)
+    {
+        using var source = new MemoryStream(bytes);
+        var handle = await content.WriteAsync(source);
+        await spool.StageAsync(content, [(element, handle)], int.MaxValue, default);
+    }
 
     private sealed class FullFile(string path) :
         FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.Asynchronous)
@@ -301,12 +465,11 @@ public sealed class MtomQueryResponseTests
             Assert.Equal(entry.Handle.Length, spool.PayloadLength(entry.Element));
         });
 
-        // A later subrequest can read an early wrapper and then add more
-        // generated data. The read must not move the append position.
+        // A later subrequest can read an early wrapper and then stage more data.
+        // The read must not move the append position.
         Assert.Equal(130, BitConverter.ToInt32(spool.Materialize(elements[130].Element).Data!));
         var indexElement = Payload(133);
-        indexElement.Data = [1, 2, 3];
-        spool.StageInline(indexElement, default);
+        await StagePayloadAsync(content, spool, indexElement, [1, 2, 3]);
         Assert.Equal(131, BitConverter.ToInt32(spool.Materialize(elements[131].Element).Data!));
         Assert.Equal(new byte[] { 1, 2, 3 }, spool.Materialize(indexElement).Data);
     }

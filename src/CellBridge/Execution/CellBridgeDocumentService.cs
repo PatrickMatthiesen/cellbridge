@@ -142,6 +142,8 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
             return new(response, state, "InvalidArgument");
         if (!request.SubRequests.Any(x => x.RequestType == RequestTypes.PutChanges) && !MatchesEtag(attributes, state))
             return new(response, state, "CellRequestFail");
+        var spoolStart = querySpool?.Mark();
+        bool retainPayloads = false;
         try
         {
             // Each operation has its own publication boundary. Queries keep
@@ -216,10 +218,25 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                 if (operation.RequestType == RequestTypes.QueryChanges)
                 {
                     querySpool?.Observe(state);
-                    var query = await QueryPartitionAsync(id, selectedKind, operation, operationActor,
-                        selectedKind == DocumentPartitionKind.FileContents ? expectedPackage : null, cancellationToken, querySpool);
-                    state = query.State;
-                    queries.Append(query.Response, operation.Data as QueryChangesSubRequestData, cancellationToken);
+                    var queryStart = querySpool?.Mark();
+                    bool retainQueryPayloads = false;
+                    try
+                    {
+                        var query = await QueryPartitionAsync(id, selectedKind, operation, operationActor,
+                            selectedKind == DocumentPartitionKind.FileContents ? expectedPackage : null, cancellationToken, querySpool);
+                        state = query.State;
+                        retainQueryPayloads = queries.Append(query.Response, operation.Data as QueryChangesSubRequestData, cancellationToken);
+                    }
+                    catch (StorageQuotaExceededException ex) when (querySpool is not null)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        response.SubResponses.Add(Failure(operation.RequestId, CellErrorCode.RequestNotSupported,
+                            ex.Message, RequestTypes.QueryChanges));
+                    }
+                    finally
+                    {
+                        if (!retainQueryPayloads && queryStart is { } mark) querySpool!.Rewind(mark);
+                    }
                     continue;
                 }
                 switch (operation.RequestType)
@@ -238,6 +255,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
             cancellationToken.ThrowIfCancellationRequested();
             // MS-FSSHTTP GetFileProps describes the updated version after the Cell
             // operations. Capture its metadata here; the SOAP adapter never rereads it.
+            retainPayloads = true;
             return new(response, state) { AcceptedSaves = accepted.ToImmutable(), ResponseActor = operationActor };
         }
         catch (OperationCanceledException) when (hasAcceptedSave && cancellationToken.IsCancellationRequested)
@@ -248,6 +266,10 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
             querySpool?.ObservedQueries.ContainsKey(id) == true && ex is (UnauthorizedAccessException or InvalidDataException)))
         {
             throw AcceptedSaveException.Wrap(accepted.ToImmutable(), ex);
+        }
+        finally
+        {
+            if (!retainPayloads && spoolStart is { } mark) querySpool!.Rewind(mark);
         }
 
         CellExecution Cancelled()

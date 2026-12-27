@@ -1,6 +1,7 @@
 using CellBridge.AspNetCore;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
+using CellBridge.Storage.InMemory;
 
 namespace CellBridge.FssHttp.Tests;
 
@@ -22,7 +23,8 @@ public sealed class NegotiatedHashExecutionTests
         var expected = raw.Data!;
         var save = Result(new(raw.DataElementType, raw.DataElementExtendedGuid, raw.SerialNumber) { Data = expected },
             RequestTypes.PutChanges, 2);
-        assembler.Append(Result(raw, RequestTypes.QueryChanges, 1), cancellationToken: cancellation.Token);
+        assembler.Append(Result(await StageQueryAsync(raw, spool), RequestTypes.QueryChanges, 1),
+            cancellationToken: cancellation.Token);
         cancellation.Cancel();
         Assert.True(assembler.CanAppend(save.DataElementPackage));
         assembler.AppendSave(save);
@@ -33,15 +35,17 @@ public sealed class NegotiatedHashExecutionTests
     }
 
     [Theory]
-    [InlineData(true, false)] [InlineData(false, false)]
-    [InlineData(true, true)] [InlineData(false, true)]
-    public async Task SaveSharedGroupsStayFullRegardlessOfOperationOrder(bool saveFirst, bool stageQuery)
+    [InlineData(true, false, false)] [InlineData(false, false, false)]
+    [InlineData(true, true, false)] [InlineData(false, true, false)]
+    [InlineData(true, true, true)] [InlineData(false, true, true)]
+    public async Task SaveSharedGroupsStayFullRegardlessOfOperationOrder(bool saveFirst, bool stageQuery, bool includeHashes)
     {
         var raw = RawGroup(1024);
         var response = new FsshttpbResponse();
         await using var spool = stageQuery ? new QueryResponseSpool() : null;
-        var assembler = new QueryChangesResponseAssembler(response, 10000, new(HashesInsteadOfData: true), Configuration, spool);
-        var query = Result(Clone(raw), RequestTypes.QueryChanges, 1);
+        var assembler = new QueryChangesResponseAssembler(response, 10000,
+            new(IncludeHashes: includeHashes, HashesInsteadOfData: !includeHashes), Configuration, spool);
+        var query = Result(await StageQueryAsync(Clone(raw), spool), RequestTypes.QueryChanges, 1);
         var save = Result(Clone(raw), RequestTypes.PutChanges, 2);
         if (saveFirst) { Assert.True(assembler.CanAppend(save.DataElementPackage)); assembler.AppendSave(save); assembler.Append(query); }
         else { assembler.Append(query); Assert.True(IsHash(Output()));
@@ -113,6 +117,18 @@ public sealed class NegotiatedHashExecutionTests
             element => element.DataElementType == DataElementType.ObjectGroupDataElementData);
         return new(element.DataElementType, element.DataElementExtendedGuid, SerialNumber.Null) { Data = element.Data };
     }
+
+    private static async Task<DataElement> StageQueryAsync(DataElement raw, QueryResponseSpool? spool)
+    {
+        if (spool is null) return raw;
+        var content = new InMemoryContentStore();
+        using var source = new MemoryStream(raw.Data!);
+        var handle = await content.WriteAsync(source);
+        var staged = new DataElement(raw.DataElementType, raw.DataElementExtendedGuid, raw.SerialNumber);
+        await spool.StageAsync(content, [(staged, handle)], int.MaxValue, default);
+        return staged;
+    }
+
     private static FsshttpbResponse Result(DataElement element, RequestTypes type, ulong id) => new()
     { DataElementPackage = new() { DataElements = { element } }, SubResponses = { new() { RequestId = id, RequestType = type } } };
     private static long Size(DataElement element) { var writer = new BinaryWriterEx(); element.Serialize(writer); return writer.Length; }
