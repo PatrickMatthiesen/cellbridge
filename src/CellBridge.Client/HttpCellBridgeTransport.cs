@@ -163,11 +163,13 @@ public sealed class HttpCellBridgeTransport : ICellBridgeClientTransport
             // with the original endpoint before trusting or retaining its capability.
             var target = response.RequestMessage?.RequestUri;
             bool denied = response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden;
+            bool transient = response.StatusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests ||
+                (int)response.StatusCode >= 500;
             if (documents is null && target == endpoint &&
                 response.IsSuccessStatusCode && response.Headers.TryGetValues("X-CellBridge-Review", out var capabilities) &&
                 capabilities.SequenceEqual(["conditional-v1"]))
                 _conditionalReview = ConditionalReview.Supported;
-            else if ((denied || (int)response.StatusCode >= 500) && _conditionalReview != ConditionalReview.Unsupported &&
+            else if ((denied || transient) && _conditionalReview != ConditionalReview.Unsupported &&
                 (target ?? message.RequestUri) == endpoint)
                 _conditionalReview = ConditionalReview.RetryOnly;
             else

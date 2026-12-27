@@ -85,6 +85,10 @@ public sealed class HttpSaveDispatchTests
     [Theory]
     [InlineData(true, HttpStatusCode.ServiceUnavailable)]
     [InlineData(false, HttpStatusCode.ServiceUnavailable)]
+    [InlineData(true, HttpStatusCode.RequestTimeout)]
+    [InlineData(false, HttpStatusCode.RequestTimeout)]
+    [InlineData(true, HttpStatusCode.TooManyRequests)]
+    [InlineData(false, HttpStatusCode.TooManyRequests)]
     [InlineData(true, HttpStatusCode.Unauthorized)]
     [InlineData(false, HttpStatusCode.Unauthorized)]
     [InlineData(true, HttpStatusCode.Forbidden)]
@@ -135,8 +139,10 @@ public sealed class HttpSaveDispatchTests
     [Theory]
     [InlineData(HttpStatusCode.Unauthorized)]
     [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.RequestTimeout)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
     [InlineData(HttpStatusCode.TemporaryRedirect)]
-    public async Task WordReviewRetriesAfterSignInButRefusesRedirect(HttpStatusCode failure)
+    public async Task WordReviewRetriesAfterDenialOrTransientFailureButRefusesRedirect(HttpStatusCode failure)
     {
         await using var host = await ScenarioHost.StartAsync(true, documentPath: "/shared/retry.docx");
         var head = await host.CreateAsync(WordReviewSessionTests.CreatePackage());
