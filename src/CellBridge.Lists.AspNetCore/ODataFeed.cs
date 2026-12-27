@@ -1,15 +1,22 @@
+using System.Buffers;
 using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using CellBridge.Lists;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace CellBridge.Lists.AspNetCore;
 
-internal static class ODataFeed
+internal static partial class ODataFeed
 {
-    private static readonly Regex Predicate = new(@"\G\s*(f_[0-9a-f]{32})\s+(eq|ne|gt|ge|lt|le)\s+('(?:[^']|'')*'|null|true|false|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?|-?\d+(?:\.\d+)?)\s*(and\s+|$)", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+    [GeneratedRegex(@"\G\s*(f_[0-9a-f]{32})\s+(eq|ne|gt|ge|lt|le)\s+('(?:[^']|'')*'|null|true|false|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?|-?\d+(?:\.\d+)?)\s*(and\s+|$)", RegexOptions.CultureInvariant, 100)]
+    private static partial Regex Predicate();
+
     internal static string FieldName(ListField field) => "f_" + field.Id.ToString("N");
     private static void Enabled(HttpState s)
     {
@@ -84,30 +91,84 @@ internal static class ODataFeed
             : await s.Engine.QueryAsync(s.Actor, s.Workspace, s.List, applied, s.Ct);
         s.CheckSchema(definition, page);
         var ieee754 = Ieee754Compatible(s);
-        var rows = page.Records.Select(record =>
-        {
-            var row = new JsonObject();
-            if (selectedNames is null || selectedNames.Contains("Id")) row["Id"] = record.Id.ToString();
-            if (selectedNames is null || selectedNames.Contains("Number")) row["Number"] = ieee754 ? JsonValue.Create(record.Number.ToString(CultureInfo.InvariantCulture)) : JsonValue.Create(record.Number);
-            if (selectedNames is null || selectedNames.Contains("Revision")) row["Revision"] = ieee754 ? JsonValue.Create(record.Revision.ToString(CultureInfo.InvariantCulture)) : JsonValue.Create(record.Revision);
-            foreach (var field in fields)
-            {
-                var value = record.Values[field.Id.ToString()];
-                row[FieldName(field)] = ieee754 && value is not null && field.Type is ListFieldType.Integer or ListFieldType.Decimal
-                    ? JsonValue.Create(ListExtract.Text(value)) : value?.DeepClone();
-            }
-            return row;
-        }).ToArray();
-        var response = new Dictionary<string, object?> { ["@odata.context"] = Base(s) + "/$metadata#Records" + (selectedNames is null ? "" : "(" + string.Join(',', selectedNames) + ")"), ["value"] = rows };
+        var json = s.Context.RequestServices.GetService<IOptions<JsonOptions>>()?.Value.SerializerOptions
+            ?? new JsonOptions().SerializerOptions;
+        var projection = new RecordProjection(
+            selectedNames is null || selectedNames.Contains("Id"),
+            selectedNames is null || selectedNames.Contains("Number"),
+            selectedNames is null || selectedNames.Contains("Revision"),
+            fields.Select(field => new Column(field.Id.ToString(), JsonEncodedText.Encode(FieldName(field), json.Encoder),
+                ieee754 && field.Type is ListFieldType.Integer or ListFieldType.Decimal)).ToArray());
+        var basePath = Base(s);
+        var contextUrl = basePath + "/$metadata#Records" + (selectedNames is null ? "" : "(" + string.Join(',', selectedNames) + ")");
+        string? nextLink = null;
         // $top limits the entire result, not each server page. Explicit bounded
         // requests fit one query; only requests without $top use server paging.
         if (topText is null && s.Cursor(query, definition, page.NextRecordId, purpose) is { } token)
         {
             var args = s.Context.Request.Query.Where(x => x.Key != "$skiptoken").ToDictionary(x => x.Key, x => (string?)x.Value.ToString());
             args["$skiptoken"] = token;
-            response["@odata.nextLink"] = Base(s) + "/Records" + QueryString.Create(args);
+            nextLink = basePath + "/Records" + QueryString.Create(args);
         }
-        return Results.Json(response, contentType: "application/json;IEEE754Compatible=" + (ieee754 ? "true" : "false"));
+        return Results.Stream(stream => WriteRecords(stream, page.Records, projection, contextUrl, nextLink, ieee754, json, s.Ct),
+            "application/json;IEEE754Compatible=" + (ieee754 ? "true" : "false"));
+    }
+
+    private readonly record struct Column(string Key, JsonEncodedText Name, bool WriteAsString);
+    private readonly record struct RecordProjection(bool Id, bool Number, bool Revision, Column[] Columns);
+
+    private static async Task WriteRecords(Stream stream, IReadOnlyList<ListRecord> records, RecordProjection projection,
+        string contextUrl, string? nextLink, bool ieee754, JsonSerializerOptions json, CancellationToken ct)
+    {
+        const int flushThreshold = 16 * 1024;
+        var buffer = new ArrayBufferWriter<byte>();
+        using var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
+        {
+            Encoder = json.Encoder,
+            Indented = json.WriteIndented,
+            IndentCharacter = json.IndentCharacter,
+            IndentSize = json.IndentSize,
+            MaxDepth = json.MaxDepth,
+            NewLine = json.NewLine
+        });
+        writer.WriteStartObject();
+        writer.WriteString("@odata.context", contextUrl);
+        writer.WriteStartArray("value");
+        foreach (var record in records)
+        {
+            ct.ThrowIfCancellationRequested();
+            writer.WriteStartObject();
+            if (projection.Id) writer.WriteString("Id", record.Id);
+            if (projection.Number) WriteInt64("Number", record.Number);
+            if (projection.Revision) WriteInt64("Revision", record.Revision);
+            foreach (var column in projection.Columns)
+            {
+                var value = record.Values[column.Key];
+                writer.WritePropertyName(column.Name);
+                if (value is null) writer.WriteNullValue();
+                else if (column.WriteAsString) writer.WriteStringValue(ListExtract.Text(value));
+                else value.WriteTo(writer, json);
+            }
+            writer.WriteEndObject();
+            if (buffer.WrittenCount + writer.BytesPending >= flushThreshold) await Flush();
+        }
+        writer.WriteEndArray();
+        if (nextLink is not null) writer.WriteString("@odata.nextLink", nextLink);
+        writer.WriteEndObject();
+        await Flush();
+
+        void WriteInt64(string name, long value)
+        {
+            if (ieee754) writer.WriteString(name, value.ToString(CultureInfo.InvariantCulture));
+            else writer.WriteNumber(name, value);
+        }
+
+        async ValueTask Flush()
+        {
+            writer.Flush();
+            await stream.WriteAsync(buffer.WrittenMemory, ct);
+            buffer.ResetWrittenCount();
+        }
     }
 
     private static bool Ieee754Compatible(HttpState s)
@@ -148,7 +209,9 @@ internal static class ODataFeed
         var filters = new List<RecordFilter>(); var offset = 0;
         while (offset < expression.Length)
         {
-            var match = Predicate.Match(expression, offset);
+            Match match;
+            try { match = Predicate().Match(expression, offset); }
+            catch (RegexMatchTimeoutException) { throw HttpState.Invalid(); }
             if (!match.Success || match.Index != offset || !fields.TryGetValue(match.Groups[1].Value, out var field)) throw HttpState.Invalid();
             var literal = match.Groups[3].Value;
             JsonNode? value;
