@@ -31,7 +31,7 @@ public static class WebDemoEndpoints
         app.MapGet("/", () => Results.LocalRedirect("/library")).AllowAnonymous();
         app.MapRazorPages();
         app.MapCellBridgeEditors(options => options.LibraryPath = "/library");
-        app.MapCellBridgeNotes(libraryPath: "/library");
+        app.MapCellBridgeNotes(libraryPath: "/library", enableChangeFeed: true);
         app.MapCellBridgeDocumentDeletion();
         app.MapCellBridgeDocumentChanges("webdemo");
         app.MapGet("/api/documents", async (HttpContext context, DocumentWorkspace workspace) =>

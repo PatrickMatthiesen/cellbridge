@@ -33,6 +33,7 @@ public sealed class BrowserNotesEndpointTests
         var markup = await html.Content.ReadAsStringAsync();
         Assert.Contains($"data-notes-api=\"{api}\"", markup);
         Assert.Contains("/workspace/_cellbridge/notes/", markup);
+        Assert.Contains("data-notes-change-feed=\"false\"", markup);
         Assert.Contains("href=\"/workspace/library\"", markup);
 
         using var response = await reader.GetAsync(api);
@@ -177,9 +178,20 @@ public sealed class BrowserNotesEndpointTests
         Assert.Contains($"download=\"Our plan.{type}\"", library);
         var page = await owner.GetStringAsync($"/notes/{id}");
         Assert.Contains($"data-notes-api=\"/api/notes/{id}\"", page);
+        Assert.Contains("data-notes-change-feed=\"true\"", page);
+        var feed = $"/api/documents/{id}/changes";
+        var baseline = await owner.GetFromJsonAsync<JsonElement>(feed);
         var note = await owner.GetFromJsonAsync<JsonElement>($"/api/notes/{id}");
         Assert.Equal(format, note.GetProperty("format").GetString());
         Assert.Equal("", note.GetProperty("text").GetString());
+        using var save = await SendAsync(owner, $"/api/notes/{id}", Command(note, "Meeting notes"),
+            note.GetProperty("csrfToken").GetString());
+        Assert.Equal(HttpStatusCode.OK, save.StatusCode);
+        var cursor = Uri.EscapeDataString(baseline.GetProperty("cursor").GetString()!);
+        var next = await owner.GetFromJsonAsync<JsonElement>(feed + "?cursor=" + cursor);
+        var change = Assert.Single(next.GetProperty("changes").EnumerateArray());
+        Assert.Equal("saved", change.GetProperty("kind").GetString());
+        Assert.Equal("2", change.GetProperty("revision").GetString());
     }
 
     private static Task<BrowserEditorFixture> StartAsync() => BrowserEditorFixture.StartAsync(
