@@ -93,6 +93,15 @@ while keeping the ribbon and footer accessible. One-time edits and confirmations
 use a focused dialog or anchored popover. Preserve drafts and return focus
 to the editor on close.
 
+## Word pagination
+
+The Word editor measures content in natural flow with page gaps hidden. A
+local text edit can reuse unchanged block and table-row bounds when the
+edited paragraph accounts for the height change. For two or three columns,
+the editor measures the paragraph at column width and lets the browser
+rebalance the content between page breaks. Structural edits, page size and
+zoom changes, and newly loaded fonts or pictures trigger fresh measurements.
+
 ## Appearance
 
 The shell stores layout and theme per signed-in user in local browser
