@@ -182,10 +182,18 @@ public sealed class OneNoteSynchronizationTests
             service.CreateOneNoteFileAsync("/notes.md", section, TestActor.Value).AsTask());
         // Even an unreferenced BLOB can be returned by an unscoped query.
         var malformed = new DataElement(DataElementType.ObjectDataBLOBDataElementData, NewId(), SerialNumber.Null)
-            { Data = [0, 0, 0, 0] };
+        {
+            Data = section.Elements.Single(e => e.DataElementType == DataElementType.StorageManifestDataElementData).Data,
+        };
         var badGraph = GenericPartitionGraphSnapshot.Create(section.Elements.Append(malformed), section.StorageIndex);
         await Assert.ThrowsAsync<InvalidDataException>(() =>
             service.CreateOneNoteFileAsync("/invalid.one", badGraph, TestActor.Value).AsTask());
+        var legacy = new BinaryWriterEx();
+        legacy.WriteBytes("CellBridge\0ONESTORE\x01"u8);
+        badGraph.StorageIndex.Serialize(legacy);
+        new DataElementPackage { DataElements = [.. badGraph.Elements] }.Serialize(legacy);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            service.CreateAsync("/invalid-v1.one", legacy.ToArray(), TestActor.Value).AsTask());
         var bytes = OneNoteOnlinePackage.Encode(section);
         await Assert.ThrowsAsync<InvalidDataException>(() =>
             service.CreateAsync("/wrong.one", [..bytes, 1], TestActor.Value).AsTask());

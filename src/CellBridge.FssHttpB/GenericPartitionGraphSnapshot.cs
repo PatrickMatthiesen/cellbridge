@@ -55,6 +55,10 @@ public sealed class GenericPartitionGraphSnapshot
             var stored = copyElements ? Copy(element) : element;
             if (!_elements.TryAdd(stored.DataElementExtendedGuid, stored))
                 throw new InvalidDataException("Generic graph contains duplicate data-element identifiers.");
+            // Unscoped OneNote queries may return inline BLOBs outside the cell
+            // closure. Validate their framing without marking them as referenced.
+            if (online && stored.DataElementType == DataElementType.ObjectDataBLOBDataElementData)
+                _blobs.Add(stored.DataElementExtendedGuid, IndexedGraphRecords.ReadBlobView(stored));
         }
         if (deferredBlobs is not null)
         {
@@ -389,8 +393,7 @@ public sealed class GenericPartitionGraphSnapshot
 
     private void ReadBlob(ExGuid id)
     {
-        if (_blobs.ContainsKey(id)) return;
-        if (_deferredBlobs.ContainsKey(id))
+        if (_blobs.ContainsKey(id) || _deferredBlobs.ContainsKey(id))
         {
             _required.Add(id);
             return;
