@@ -51,16 +51,22 @@ static class OfficeCommands
 
         using var scriptFile = script is not (null or "-") ? File.OpenText(script) : null;
         using var connection = await EmulatorConnection.ConnectAsync(origin, mount, ct, account, wam);
-        await using var documentSession = await CellBridgeDocumentSession.OpenAsync(connection.Transport, document,
+        var documentSession = await CellBridgeDocumentSession.OpenAsync(connection.Transport, document,
             new() { Mode = editor ? CellBridgeDocumentSessionMode.EagerWriter : CellBridgeDocumentSessionMode.LazyWriter }, ct);
-        var input = scriptFile ?? Console.In;
+        try { return await RunSessionAsync(documentSession, application, scriptFile ?? Console.In, script, ct); }
+        finally { await EmulatorCommands.LeaveSessionAsync(documentSession); }
+    }
+
+    private static Task<int> RunSessionAsync(CellBridgeDocumentSession documentSession, string application,
+        TextReader input, string? script, CancellationToken ct)
+    {
         if (application == "word")
         {
             var word = new WordDocumentSession(documentSession);
             var session = new OfficeSession<WordEdit>(() => word.Revision, () => word.HasPendingCommit,
                 word.SyncAsync, word.RetryPendingCommitAsync, (before, after, max) => word.ComputeDiff(before, after, max),
                 word.ApplyAsync, ParseWordEdit, (command, arguments) => ReadWord(word, command, arguments), WordHelp);
-            return await RunLinesAsync(documentSession, session, input, script, ct);
+            return RunLinesAsync(documentSession, session, input, script, ct);
         }
 
         var presentation = new PowerPointPresentationSession(documentSession);
@@ -69,7 +75,7 @@ static class OfficeCommands
             (before, after, max) => presentation.ComputeDiff(before, after, max),
             presentation.ApplyAsync, ParsePowerPointEdit,
             (command, arguments) => ReadPowerPoint(presentation, command, arguments), PowerPointHelp);
-        return await RunLinesAsync(documentSession, powerpoint, input, script, ct);
+        return RunLinesAsync(documentSession, powerpoint, input, script, ct);
     }
 
     private static async Task<int> RunLinesAsync<TEdit>(CellBridgeDocumentSession document, OfficeSession<TEdit> session,
@@ -131,7 +137,7 @@ static class OfficeCommands
                     var result = edit is not null
                         ? await session.Apply(edit, pinnedBase ?? session.Revision(), ct)
                         : await session.Retry(ct);
-                    PrintWrite(result);
+                    PrintWrite(result, session.HasPendingCommit());
                     if ((expected ?? (script is null ? null : OfficeWriteStatus.Success)) is { } required &&
                         result.Status != required)
                         throw new InvalidOperationException($"Expected {required}. Received {result.Status}.");
@@ -294,10 +300,12 @@ static class OfficeCommands
         }
     }
 
-    private static void PrintWrite(OfficeWriteResult result)
+    private static void PrintWrite(OfficeWriteResult result, bool pending)
     {
         Console.WriteLine($"{result.Status} {result.Revision}");
-        if (result.Detail is not null)
+        if (result.Status == OfficeWriteStatus.OutcomeUnknown && pending)
+            Console.WriteLine(EmulatorCommands.PendingSaveMessage);
+        else if (result.Detail is not null)
             Console.WriteLine(result.Detail);
         if (result.AddedSlideId is { } slideId)
             Console.WriteLine($"Added slide {slideId}");

@@ -46,7 +46,7 @@ static class EmulatorCommands
             PrintWrite(result, workbook, interactive: false);
             return result.Status == ExcelWriteStatus.Success ? 0 : 1;
         }
-        finally { await LeaveWorkbookAsync(session); }
+        finally { await LeaveSessionAsync(session); }
     }
 
     internal static async Task InteractiveAsync(ICellBridgeClientTransport transport, Uri document, CancellationToken ct)
@@ -54,10 +54,11 @@ static class EmulatorCommands
         var session = await CellBridgeDocumentSession.OpenAsync(transport, document,
             new() { Mode = CellBridgeDocumentSessionMode.LazyWriter }, ct);
         try { await RunInteractiveAsync(session, ct); }
-        finally { await LeaveWorkbookAsync(session); }
+        finally { await LeaveSessionAsync(session); }
     }
 
-    private static async Task LeaveWorkbookAsync(CellBridgeDocumentSession session)
+    // A failed departure cannot change the edit result or the script's exit code.
+    internal static async Task LeaveSessionAsync(CellBridgeDocumentSession session)
     {
         try { await session.DisposeAsync(); }
         catch (AggregateException)
@@ -191,13 +192,16 @@ static class EmulatorCommands
     internal static void PrintEditors(CellBridgeDocumentSession session) =>
         Console.WriteLine($"EditorsTable {JsonSerializer.Serialize(session.GetEditors())}");
 
+    internal const string PendingSaveMessage =
+        "The upload may have succeeded. Use retry in this session to resend the original proposal. " +
+        "If the session ends, reopen the file and inspect it before editing again.";
+
     private static void PrintWrite(ExcelWriteResult result, ExcelWorkbookSession workbook, bool interactive = true)
     {
         Console.WriteLine($"{result.Status} {result.Revision}");
         if (result.Status == ExcelWriteStatus.OutcomeUnknown && workbook.HasPendingCommit)
             Console.WriteLine(interactive
-                ? "The upload may have succeeded. Use retry in this session to resend the original proposal. " +
-                    "If you quit, reopen the workbook and inspect it before editing again."
+                ? PendingSaveMessage
                 : "The upload may have succeeded. Reopen the workbook and inspect the cell before submitting another edit.");
         else if (result.Detail is not null)
             Console.WriteLine(result.Detail);

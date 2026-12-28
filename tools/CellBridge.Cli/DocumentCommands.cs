@@ -113,15 +113,7 @@ static class DocumentCommands
         {
             return await officeSession(document)(command, ct);
         }
-        finally
-        {
-            // A departure failure cannot change the operation's outcome.
-            try { await document.DisposeAsync(); }
-            catch (AggregateException)
-            {
-                Console.Error.WriteLine("Office session cleanup failed. Membership may remain until expiry.");
-            }
-        }
+        finally { await EmulatorCommands.LeaveSessionAsync(document); }
     }
 
     private static Func<PowerPointDocumentCommand, CancellationToken, Task<PowerPointDocumentResult>>
