@@ -541,6 +541,28 @@ public sealed class OfficeRealTimeHubTests
     }
 
     [Fact]
+    public async Task Excel_collaboration_save_reports_require_opt_in_and_write_access_and_stay_local()
+    {
+        const string report = """{"Id":"{1CD3F263-C528-40EB-923A-12E70A96D984}","OnBehalfOfOcs":true}""";
+        foreach (bool enabled in new[] { false, true })
+        {
+            Fixture f = new(options: new CellBridgeOptions { EnableExperimentalOfficeCollaboration = enabled });
+            using var store = f.Store;
+            var sender = await f.Connect(Guid.NewGuid(), 1, "sender");
+            await f.Connect(sender.Ticket.ResourceId, 1, "peer");
+            Task<bool> Send(string body) => store.SendUpdateNotificationAsync(sender.Ticket, sender.Context.ConnectionId,
+                4, body, CancellationToken.None);
+            Assert.Equal(enabled, await Send(report));
+            Assert.False(await Send(report.Replace("true", "false")));
+            Assert.False(await Send(report.Replace("true", "true,\"TD\":10")));
+            Assert.False(await Send(report.Replace("1CD3F263", "invalid")));
+            f.Authorizer.DeniedWriteSubjects.Add("sender");
+            Assert.False(await Send(report));
+            Assert.Empty(f.Clients.Calls);
+        }
+    }
+
+    [Fact]
     public async Task Native_latency_reports_are_authorized_locally_and_never_relayed()
     {
         Fixture f = new();
@@ -844,8 +866,8 @@ public sealed class OfficeRealTimeHubTests
         internal ManualClock Clock { get; } = new();
         internal OfficeRealTimeSessionStore Store { get; }
 
-        internal Fixture(ProtocolCaptureStore? captures = null) =>
-            Store = new(Authorizer, new FakeHubContext(Clients), Clock, captures);
+        internal Fixture(ProtocolCaptureStore? captures = null, CellBridgeOptions? options = null) =>
+            Store = new(Authorizer, new FakeHubContext(Clients), Clock, captures, options: options);
 
         internal async Task<Connected> Connect(Guid resource, long generation, string subject,
             Guid? clientId = null, bool expectSuccess = true, TimeSpan? lifetime = null)

@@ -260,6 +260,51 @@ MS-SHDACCWS `IsOnlyClient` operation reports pending coauthor transitions;
 it is not the RTC transport. See [protocol profiles](office-protocol-profiles.md)
 for the service boundaries and reference protocols.
 
+## Experimental Excel collaboration
+
+The [single-host OCS option](package-integration.md#experimental-excel-collaboration)
+enables Excel `revStream` discovery. RTC still handles presence and client
+notifications. A channel 4 report with a valid `Id` and `OnBehalfOfOcs=true`
+requires write access. It does not publish a file or advance the room revision.
+
+On Windows, two Excel 16.0.20729.20116 processes joined the same test workbook
+through two loopback HTTPS endpoints with different CellBridge writers.
+Excel omitted the port on a local RTC WebSocket handshake. The test host
+matched the listener to the origin from session discovery. Configure
+`PublicOrigin` with the public port for a single-origin deployment.
+Both clients opened RTC WebSockets and displayed four edits before the host file
+advanced from version 1 to 2. A second trial started from the saved workbook
+and exchanged text, a number, a boolean and a clear. Reopening in a fresh
+process showed the saved values. Two other trials with the same workbook on
+different local ports ended in Office process crashes between join and the
+first revision request. The cause remains unresolved. The successful trials
+do not establish reliable startup across desktops or Office builds.
+
+In a two-process PostgreSQL run, both Excel writers submitted changes
+against the same room sequence. One writer received the intervening edit
+and retried at the new sequence. Both clients displayed both changes before
+the next file save. A fresh Excel process reopened the combined result.
+After a host and database restart, the browser editor showed the same four
+cell values and the downloaded workbook matched the pre-restart bytes.
+
+In a separate single-host PostgreSQL test, Excel and an in-process editor
+shared a workbook. Excel supplied the first checkpoint. The server applied
+a later plain cell edit from the revision stream without a second workbook
+upload. After both PostgreSQL and the host restarted, a fresh Excel process,
+the editor API and the downloaded file showed the same values. The workbook
+bytes before and after the restart matched.
+
+With a 95-second test ticket, Excel requested a new access token about three
+seconds before expiry. It kept the same session token and continued polling
+without another join. A cell entered after the original expiry reached the
+downloaded workbook. Recovery after a missed refresh remains unverified.
+
+Word offered WPMv11, WPMv10 and `ocsb2` during an isolated negotiation test.
+Word rejected a dictionary made only from the package members. PowerPoint
+did not request an OCS session in the local trial. CellBridge omits OCS
+discovery for both formats. Their saved changes and fresh-process reopens
+were checked through the existing MS-FSSHTTP path.
+
 ## Remaining collaboration work
 
 This inventory separates missing implementation from observed defects and missing
@@ -268,7 +313,7 @@ test coverage. It is not an exhaustive Office conformance audit.
 | Area | Current gap |
 | --- | --- |
 | Participant names | Native Windows Excel cursor labels and the Word coauthor gallery resolved names in a same-account, two-desktop test after fixing EditorsTable storage-index mappings. Distinct-account labels and mobile clients remain unqualified. |
-| OCS | Missing service: the frame codec does not implement session state, WPM merging, revision clocks or saving merged content to the file host. RTC can operate without OCS. |
+| OCS | Excel support is experimental and limited to a single host. Pending room changes can be lost before a checkpoint. Other Excel operations, Word WPM merging and PowerPoint revision formats remain unsupported. |
 | Publication notifications | Missing integration: the RTC hub relays client notifications, but persisted file publication does not generate a server notification. |
 | Multiple RTC hosts | Redis coordinates rooms and presence across hosts. Native Office behavior across multiple hosts remains unqualified; see [multi-host RTC](multi-host-rtc.md). |
 | Ticket renewal and reconnect | RTC tickets last 20 minutes. Native Word proactively renewed tickets in a short-lifetime test. Recovery after missed renewal, disconnect and presence loss needs coverage. |

@@ -120,12 +120,19 @@ public sealed partial class CellBridgeDocumentService
         {
             staged.Position = 0;
             if (hostExtension is null)
-                validatedDoc = await OfficePackageValidation.ValidateWholeFileAsync(staged, before.Head.Path, provider.Limits.MaxDocumentBytes, cancellationToken);
+            {
+                var collaborationIndexBuilder = sha256 != before.Head.Package.ContentSha256 ? CollaborationIndexBuilder : null;
+                validatedDoc = await OfficePackageValidation.ValidateWholeFileAsync(staged, before.Head.Path,
+                    provider.Limits.MaxDocumentBytes, cancellationToken, collaborationIndexBuilder);
+            }
             else if (before.Head.Package.IsOneNoteOnline)
                 await OneNoteOnlinePackage.ReadAsync(staged, hostExtension, provider.Limits, cancellationToken);
             else
                 await HostFileValidation.ValidateAsync(staged, hostExtension, provider.Limits.MaxDocumentBytes, cancellationToken);
         }
+        using var stagingContent = new DocumentStagingContent(provider.Documents, provider.Content, Admission(actor, before.Head), provider.Limits);
+        bool unchanged = online is { Plan: null };
+        if (staged is not null && before.Head.Package.Length == length && before.Head.Package.HostFileExtension == hostExtension)
         using var stagingContent = new DocumentStagingContent(provider.Documents, provider.Content, Admission(actor, before.Head), provider.Limits);
         bool unchanged = online is { Plan: null };
         if (staged is not null && before.Head.Package.Length == length && before.Head.Package.HostFileExtension == hostExtension)
@@ -218,7 +225,7 @@ public sealed partial class CellBridgeDocumentService
         }
 
         PublicationResult result;
-        try { result = await stagingContent.PublishAsync(publication, cancellationToken); }
+        try { result = await PublishWithCollaborationFenceAsync(before.Head, actor, stagingContent, publication, cancellationToken); }
         catch (Exception error) when (error is StorageUnavailableException || error is OperationCanceledException && cancellationToken.IsCancellationRequested)
         {
             if (await ReplayAsync(CancellationToken.None) is { } accepted) return accepted;

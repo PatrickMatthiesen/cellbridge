@@ -179,7 +179,8 @@ public sealed class OfficeDocumentDiscoveryTests
         Assert.Equal(head.Package.Length.ToString(), properties[1].Value);
         Assert.Equal(head.Etag, properties[2].Value);
         Assert.Equal(head.ModifiedUtc.ToUniversalTime().ToString("R"), properties[3].Value);
-        Assert.Equal(head.CreatedUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"), properties[4].Value);
+        Assert.Equal(head.CreatedUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'",
+            System.Globalization.CultureInfo.InvariantCulture), properties[4].Value);
         Assert.Empty(properties[5].Elements());
         Assert.Equal($"{{{head.ResourceId:D}}}", properties[6].Value);
         Assert.Equal(XName.Get("resourceId", "http://schemas.microsoft.com/clouddocuments"), properties[7].Name);

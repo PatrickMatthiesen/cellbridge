@@ -12,7 +12,9 @@ public sealed class ChunkMapStream : Stream
 {
     private const long DefaultCacheBudgetBytes = 4L * 1024 * 1024;
     private readonly FileChunkMap _map;
+    private readonly bool _requirePrefetchedReads;
     private SharedReader? _reader;
+    private BatchPlan? _plan;
     private long _position;
     private int _lastSliceIndex = -1;
 
@@ -35,10 +37,11 @@ public sealed class ChunkMapStream : Stream
         _reader = new SharedReader(map, content, maxObjectBytes, inMemoryElements, cacheBudgetBytes);
     }
 
-    private ChunkMapStream(ChunkMapStream source, SharedReader reader)
+    private ChunkMapStream(ChunkMapStream source, SharedReader reader, bool requirePrefetchedReads)
     {
         _map = source._map;
         _reader = reader;
+        _requirePrefetchedReads = requirePrefetchedReads;
         Package = source.Package;
         ZipIndex = source.ZipIndex;
         MaxRetainedCacheBytes = source.MaxRetainedCacheBytes;
@@ -101,7 +104,7 @@ public sealed class ChunkMapStream : Stream
         {
             int sliceIndex = LocateSlice(_position);
             var slice = _map.Slices[sliceIndex];
-            var sliceBytes = reader.ReadSlice(sliceIndex, ReadEnd(buffer.Length));
+            var sliceBytes = reader.ReadSlice(sliceIndex, ReadEnd(buffer.Length), _requirePrefetchedReads);
             int offsetInSlice = checked((int)(_position - slice.StartOffset));
             int available = sliceBytes.Length - offsetInSlice;
             int toCopy = Math.Min(buffer.Length, available);
@@ -132,7 +135,10 @@ public sealed class ChunkMapStream : Stream
             cancellationToken.ThrowIfCancellationRequested();
             int sliceIndex = LocateSlice(_position);
             var slice = _map.Slices[sliceIndex];
-            var sliceBytes = await reader.ReadSliceAsync(sliceIndex, ReadEnd(buffer.Length), cancellationToken)
+            // A seek outside the announced order cancels read-ahead for this cursor.
+            if (_plan is { } plan && !plan.Select(sliceIndex)) _plan = null;
+            var sliceBytes = await reader.ReadSliceAsync(sliceIndex, ReadEnd(buffer.Length), cancellationToken,
+                    _plan?.Slices, _plan?.Index ?? 0)
                 .ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             int offsetInSlice = checked((int)(_position - slice.StartOffset));
@@ -147,7 +153,10 @@ public sealed class ChunkMapStream : Stream
     }
 
     /// <summary>Creates an independent cursor over the same map and verified content cache.</summary>
-    internal ChunkMapStream CreateIndependentView() => new(this, GetReader());
+    internal ChunkMapStream CreateIndependentView() => new(this, GetReader(), _requirePrefetchedReads);
+
+    /// <summary>Creates an independent cursor whose synchronous reads require cached content.</summary>
+    internal ChunkMapStream CreatePrefetchedView() => new(this, GetReader(), requirePrefetchedReads: true);
 
     internal long CacheBudgetBytes => GetReader().CacheBudgetBytes;
 
@@ -158,6 +167,51 @@ public sealed class ChunkMapStream : Stream
     internal void ObserveElementLoads(Action observer) => GetReader().ElementLoading = observer;
 
     internal void ClearElementCache() => GetReader().ClearElementCache();
+
+    // The cursor will read just these ranges, in order. Supply the next group of
+    // slice indices to the existing bounded batch reader on a cache miss. Unlike
+    // WarmRangesAsync this never pulls a large response into cache up front.
+    internal void PlanBatchReads(IReadOnlyList<(long Offset, long Length)> ranges)
+    {
+        ThrowIfDisposed();
+        foreach (var (offset, length) in ranges)
+            if (offset < 0 || length < 0 || offset > _map.TotalLength || length > _map.TotalLength - offset)
+                throw new ArgumentOutOfRangeException(nameof(ranges), "Requested range is outside the chunk map.");
+        _plan = new BatchPlan(_map, ranges);
+    }
+
+    private sealed class BatchPlan(FileChunkMap map, IReadOnlyList<(long Offset, long Length)> ranges)
+    {
+        private int nextRange;
+        private int nextSlice;
+        private int lastSlice = -1;
+        private long end;
+        internal List<int> Slices { get; } = new(64);
+        internal int Index { get; private set; }
+
+        internal bool Select(int slice)
+        {
+            if (Index < Slices.Count && Slices[Index] == slice) return true;
+            if (++Index < Slices.Count) return Slices[Index] == slice;
+
+            Index = 0;
+            Slices.Clear();
+            while (Slices.Count < 64)
+            {
+                if (nextSlice >= map.Slices.Length || map.Slices[nextSlice].StartOffset >= end)
+                {
+                    if (nextRange == ranges.Count) break;
+                    var (offset, length) = ranges[nextRange++];
+                    if (length == 0) continue;
+                    nextSlice = map.FindSliceIndex(offset);
+                    end = offset + length;
+                }
+                if (nextSlice != lastSlice) Slices.Add(nextSlice);
+                lastSlice = nextSlice++;
+            }
+            return Slices.Count > 0 && Slices[0] == slice;
+        }
+    }
 
     internal async ValueTask WarmRangesAsync(IReadOnlyList<(long Offset, long Length)> ranges,
         CancellationToken cancellationToken)
@@ -254,11 +308,13 @@ public sealed class ChunkMapStream : Stream
             }
         }
 
-        internal ReadOnlyMemory<byte> ReadSlice(int index, long end)
+        internal ReadOnlyMemory<byte> ReadSlice(int index, long end, bool requirePrefetchedReads)
         {
             var slice = map.Slices[index];
             if (TryGetElement(slice.ElementHandle, out var cached))
                 return ExtractAndVerifySlice(index, slice, cached);
+            if (requirePrefetchedReads)
+                throw new InvalidDataException("The requested chunk was not prefetched.");
 
             // A synchronous caller may have a single-threaded synchronization context.
             // Start the fallback read without capturing that context in the store.

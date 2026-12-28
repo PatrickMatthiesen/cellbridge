@@ -36,13 +36,16 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
 
     internal bool UsesStoredGrants => _externalAuthorization is null && _access is null && _policy is StoredGrantAuthorizationPolicy;
 
+    // Called after ZIP validation binds workbook entries to their graph slices during preparation.
+    internal OfficeCollaborationIndexBuilder? CollaborationIndexBuilder { get; set; }
+
     private void LogAuthorizationFailure(Guid resourceId, string operation, Exception error) =>
         logger?.LogWarning("Document authorization failed during {Operation} for resource {ResourceId} ({ErrorType}). Access denied.",
             operation, resourceId, error.GetType().Name);
 
     public DocumentAccess Access(CellBridgeActor actor, DocumentHead state)
     {
-        if (state.IsDeleted ||
+        if (state.IsDeleted || actor.CollaborationScope is { } scope && !scope.Permits(state, _authorizationTime.GetUtcNow()) ||
             actor.AccessLimit is { } limit && !limit.Matches(state.ResourceId, state.LifecycleGeneration)) return DocumentAccess.None;
         var access = _externalAuthorization is null ? SubjectAccess(actor, state) : AdmittedAccess(actor, state);
         return actor.AccessLimit is { } ceiling ? access & ceiling.Access : access;
@@ -109,7 +112,8 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
         var binding = externalBinding ?? (_externalAuthorization is null ? _policy.BindNewDocument(id) :
             throw new InvalidOperationException("External documents require an explicit trusted scope."));
         security = security with { AuthorizationPolicy = binding };
-        var prepared = await IndexedDocumentPublicationBuilder.CreateAsync(id, path, bytes, security, provider.Content, provider.Limits, cancellationToken);
+        var prepared = await IndexedDocumentPublicationBuilder.CreateAsync(id, path, bytes, security,
+            provider.Content, provider.Limits, cancellationToken, CollaborationIndexBuilder);
         if (externalBinding is null && ResolvePolicy(prepared.Head) is null)
             throw new UnauthorizedAccessException("Document authorization could not be initialized.");
         var result = await provider.Documents.CreateAsync(prepared, cancellationToken);

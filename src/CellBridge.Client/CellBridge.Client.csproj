@@ -6,6 +6,7 @@
     <PackageDescription>Stateful CellBridge client with editing and coauthoring for Excel, Word and PowerPoint files.</PackageDescription>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="CellBridge.AspNetCore" />
     <InternalsVisibleTo Include="CellBridge.Editors.AspNetCore" />
     <InternalsVisibleTo Include="CellBridge.Mcp.AspNetCore" />
     <InternalsVisibleTo Include="CellBridge.Client.Tests" />

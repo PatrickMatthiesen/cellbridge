@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Xml;
 using System.Xml.Linq;
 using CellBridge.AspNetCore;
+using CellBridge.Storage.Abstractions;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 
@@ -10,16 +11,22 @@ namespace CellBridge.Client.Excel;
 internal sealed class ExcelPackage : IDisposable
 {
     internal static readonly XNamespace S = ExcelWorkbookPart.WorkbookNamespace;
-    private static readonly XName RevisionUid = XName.Get("uid", "http://schemas.microsoft.com/office/spreadsheetml/2014/revision");
+    private static readonly XNamespace Revision = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision";
+    private static readonly XName RevisionUid = Revision + "uid";
+    private static readonly XName RevisionPointer = Revision + "revisionPtr";
+    private static readonly XNamespace Revision10 = "http://schemas.microsoft.com/office/spreadsheetml/2016/revision10";
+    private static readonly XNamespace MarkupCompatibility = "http://schemas.openxmlformats.org/markup-compatibility/2006";
     private static readonly XName TableColumnUid = XName.Get("uid", "http://schemas.microsoft.com/office/spreadsheetml/2016/revision3");
     private static readonly XNamespace R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     private static readonly XNamespace P = "http://schemas.openxmlformats.org/package/2006/relationships";
     private static readonly XNamespace Ct = "http://schemas.openxmlformats.org/package/2006/content-types";
     private const string RootRelationships = ExcelWorkbookPart.RootRelationships;
     private const string ContentTypes = ExcelWorkbookPart.ContentTypes;
+    internal const string CheckpointWorkbookPart = "xl/workbook.xml";
     private readonly RawOfficeZip _zip;
     private readonly PackageMemoryBudget _budget;
     private readonly ExcelWorkbookLimits _limits;
+    private readonly CancellationToken _readCancellation;
     private readonly Dictionary<string, XDocument> _loaded = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, XDocument> _changes = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _removed = new(StringComparer.OrdinalIgnoreCase);
@@ -49,8 +56,9 @@ internal sealed class ExcelPackage : IDisposable
     {
     }
 
-    internal ExcelPackage(RawOfficeZip.EditorInput input, ExcelWorkbookLimits limits, PackageMemoryBudget budget)
-        : this(null, limits, budget, requireStandardWorkbook: true, input)
+    internal ExcelPackage(RawOfficeZip.EditorInput input, ExcelWorkbookLimits limits, PackageMemoryBudget budget,
+        bool checkpointOnly = false, CancellationToken ct = default)
+        : this(null, limits, budget, requireStandardWorkbook: true, input, checkpointOnly, ct)
     {
         _editorInput = input;
     }
@@ -62,10 +70,12 @@ internal sealed class ExcelPackage : IDisposable
     }
 
     private ExcelPackage(RawOfficeZip.Snapshot? snapshot, ExcelWorkbookLimits limits, PackageMemoryBudget budget,
-        bool requireStandardWorkbook, RawOfficeZip.EditorInput? editorInput)
+        bool requireStandardWorkbook, RawOfficeZip.EditorInput? editorInput, bool checkpointOnly = false,
+        CancellationToken ct = default)
     {
         _limits = limits;
         _budget = budget;
+        _readCancellation = ct;
         _requireStandardWorkbook = requireStandardWorkbook;
         if ((editorInput?.Length ?? snapshot!.Length) > limits.MaxPackageBytes)
             throw new InvalidDataException("The workbook exceeds the package size limit.");
@@ -78,6 +88,8 @@ internal sealed class ExcelPackage : IDisposable
             var format = DetectWorkbookFormat();
             _workbookPart = format.Path;
             MacroEnabled = format.Format?.MacroEnabled == true;
+            if (checkpointOnly && (_workbookPart != CheckpointWorkbookPart || MacroEnabled))
+                throw new NotSupportedException("The workbook is outside the collaboration checkpoint format.");
             if (MacroEnabled)
             {
                 _macroReadOnly = OfficeMacroPackage.RequiresReadOnly(_zip.PartPaths, part => LoadPart(part).CreateReader());
@@ -118,7 +130,7 @@ internal sealed class ExcelPackage : IDisposable
         {
             const string conventional = "xl/workbook.xml";
             if (requireStandardWorkbook || !_zip.Contains(conventional))
-                return ExcelWorkbookPart.Find(part => LoadPart(part).CreateReader());
+                return ExcelWorkbookPart.Find(part => LoadPart(part).CreateReader(), _readCancellation);
             if (!_zip.Contains(ContentTypes))
                 return (conventional, null);
             using var manifest = LoadPart(ContentTypes).CreateReader();
@@ -241,6 +253,190 @@ internal sealed class ExcelPackage : IDisposable
             _relationships.Elements(P + "Relationship").Any(relationship =>
                 (string?)relationship.Attribute("Type") == R.NamespaceName + "/revisionHeaders");
     }
+
+    internal uint? CollaborationCheckpointSheet()
+    {
+        // The UID is on the worksheet root. Resolve the sole workbook sheet
+        // using metadata before opening any worksheet payload.
+        if (_workbookPart != CheckpointWorkbookPart || MacroEnabled || _sheets.Count != 1 || BlocksPlainEdits() ||
+            WorkbookRoot.Descendants(S + "sheets").Take(2).Count() != 1 ||
+            WorkbookRoot.Descendants(MarkupCompatibility + "AlternateContent").Any(alternate =>
+                alternate.Descendants().Any(element => element.Name == S + "sheet" ||
+                    element.Name == S + "workbookProtection" || element.Name == S + "fileSharing")) ||
+            _sheetList.Elements().Any(element => element.Name != S + "sheet"))
+            return null;
+
+        return Worksheets() is [var sheet] ? sheet.SheetId : null;
+    }
+
+    internal bool SupportsCollaborationCheckpointTarget(uint sheetId, Guid sheetUid)
+    {
+        var path = SheetPath(sheetId);
+        if (!HasSpreadsheetPartType(path, "worksheet"))
+            return false;
+
+        var root = Root(path, S + "worksheet");
+        var uid = SheetUid(sheetId);
+        if (uid is null ? sheetUid != Guid.Empty : !Guid.TryParseExact(uid, "B", out var actual) || actual != sheetUid)
+            return false;
+
+        // Cell operations alone cannot maintain filter visibility or table and
+        // pivot state. Alternate worksheet content can hide competing targets.
+        var data = root.Elements(S + "sheetData").Take(2).ToArray();
+        return data is [var sheetData] &&
+            sheetData.Elements().All(row => row.Name == S + "row" &&
+                row.Elements().All(child => child.Name == S + "c" || child.Name == S + "extLst")) &&
+            !root.Elements().Any(element => element.Name.Namespace != S || element.Name.LocalName is
+                "autoFilter" or "sortState" or "tableParts" or "pivotTableParts" or "customSheetViews") &&
+            !root.Elements(S + "sheetPr").Any(properties =>
+                (string?)properties.Attribute("filterMode") is not (null or "0" or "false")) &&
+            !WorksheetRelationships(path).Any(relationship => ((string?)relationship.Attribute("Type")) is
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" or
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" or
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/queryTable" or
+                "http://schemas.microsoft.com/office/2019/04/relationships/namedSheetView");
+    }
+
+    internal async ValueTask<bool> CanCheckpointWorksheetAsync(ExcelCollaborationCheckpoint.Source source, uint sheetId, Guid sheetUid,
+        CancellationToken ct)
+    {
+        var path = SheetPath(sheetId);
+        if (!HasSpreadsheetPartType(path, "worksheet"))
+            return false;
+        ReadCollaborationRevisionPointer();
+        await source.WarmAsync(ct, path, RelationshipsPath(path)).ConfigureAwait(false);
+        if (!SupportsCollaborationCheckpointTarget(sheetId, sheetUid))
+            return false;
+
+        var root = Root(path, S + "worksheet");
+        if (root.Elements().Any(element => element.Name.LocalName is
+                "sheetProtection" or "protectedRanges" or "mergeCells") ||
+            root.Descendants(MarkupCompatibility + "AlternateContent").Any())
+            return false;
+
+        var sharedStringsPart = OptionalWorkbookPart("sharedStrings");
+        var calcChainPart = OptionalWorkbookPart("calcChain");
+        if ((sharedStringsPart is not null && !HasSpreadsheetPartType(sharedStringsPart, "sharedStrings")) ||
+            (calcChainPart is not null && !HasSpreadsheetPartType(calcChainPart, "calcChain")))
+            return false;
+        if (sharedStringsPart is not null || calcChainPart is not null)
+            await source.WarmAsync(ct, sharedStringsPart ?? "", calcChainPart ?? "")
+                .ConfigureAwait(false);
+
+        // These parts can be touched by changing an ordinary string or by pruning a
+        // changed cell from the calculation chain.
+        if (sharedStringsPart is not null)
+        {
+            var strings = Root(sharedStringsPart, S + "sst");
+            if (strings.Attribute("count") is not null || strings.Attribute("uniqueCount") is not null)
+                ChargeRewritePart(_loaded[sharedStringsPart], ct);
+        }
+        if (calcChainPart is not null)
+        {
+            var chain = Root(calcChainPart, S + "calcChain");
+            uint? currentSheet = null;
+            foreach (var cell in chain.Elements())
+            {
+                ct.ThrowIfCancellationRequested();
+                currentSheet = (uint?)cell.Attribute("i") ?? currentSheet;
+                if (cell.Name != S + "c" || currentSheet != sheetId)
+                    return false;
+                _ = CellAddress.Parse(Required(cell, "r"));
+            }
+            ChargeRewritePart(_loaded[calcChainPart], ct);
+        }
+
+        if (!SupportsPlainCheckpointCells(root, ct))
+            return false;
+
+        ChargeRewritePart(_loaded[_workbookPart], ct);
+        ChargeRewritePart(_loaded[path], ct);
+        return true;
+    }
+
+    private bool SupportsPlainCheckpointCells(XElement root, CancellationToken ct)
+    {
+        foreach (var column in root.Elements(S + "cols").Elements(S + "col"))
+        {
+            ct.ThrowIfCancellationRequested();
+            var min = (int?)column.Attribute("min") ?? 0;
+            var max = (int?)column.Attribute("max") ?? 0;
+            _ = (uint?)column.Attribute("style");
+            if (min < 1 || max < min || max > CellAddress.LastColumn)
+                return false;
+        }
+
+        // Match the worksheet editor's coordinate validation and index budget in a
+        // forward pass. Check ranges and metadata anywhere on the sheet because the
+        // next batch can target an address that has no stored cell.
+        var previousRow = 0;
+        foreach (var row in root.Element(S + "sheetData")!.Elements(S + "row"))
+        {
+            ct.ThrowIfCancellationRequested();
+            var rowIndex = (int?)row.Attribute("r") ?? previousRow + 1;
+            if (rowIndex <= previousRow || rowIndex > CellAddress.LastRow)
+                return false;
+            previousRow = rowIndex;
+            _ = (uint?)row.Attribute("s");
+            Charge(128);
+            var previousColumn = 0;
+            foreach (var cell in row.Elements(S + "c"))
+            {
+                ct.ThrowIfCancellationRequested();
+                var address = (string?)cell.Attribute("r") is { } reference
+                    ? CellAddress.Parse(reference) : new CellAddress(rowIndex, previousColumn + 1);
+                if (address.Row != rowIndex || address.Column <= previousColumn || address.Column > CellAddress.LastColumn ||
+                    !IsPlainCheckpointCell(cell))
+                    return false;
+                previousColumn = address.Column;
+                Charge(40);
+            }
+        }
+        return true;
+    }
+
+    private bool IsPlainCheckpointCell(XElement cell)
+    {
+        if (cell.Attribute("cm") is not null || cell.Attribute("vm") is not null)
+            return false;
+        _ = (uint?)cell.Attribute("s");
+        var formula = cell.Element(S + "f");
+        var value = cell.Element(S + "v");
+        var inline = cell.Element(S + "is");
+        if (cell.Elements().Count() != (formula is null ? 0 : 1) + (value is null ? 0 : 1) + (inline is null ? 0 : 1) ||
+            formula is not null && (formula.HasElements || formula.Attribute("ref") is not null ||
+                formula.Attribute("si") is not null || (string?)formula.Attribute("t") is not (null or "normal")) ||
+            value?.HasElements == true)
+            return false;
+
+        var raw = value?.Value;
+        switch ((string?)cell.Attribute("t"))
+        {
+            case "inlineStr":
+                return inline is not null && formula is null && value is null;
+            case "s":
+                if (inline is not null || formula is not null || raw is null)
+                    return false;
+                _ = SharedString(raw);
+                return true;
+            case null:
+            case "n":
+                return inline is null && (string.IsNullOrEmpty(raw) ||
+                    double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && double.IsFinite(number));
+            case "b":
+                return inline is null && (raw is null or "0" or "1" or "true" or "false");
+            case "e":
+            case "d":
+            case "str":
+                return inline is null;
+            default:
+                return false;
+        }
+    }
+
+    private bool HasSpreadsheetPartType(string path, string type) =>
+        PartContentType(Root(ContentTypes, Ct + "Types"), path) ==
+        $"application/vnd.openxmlformats-officedocument.spreadsheetml.{type}+xml";
 
     internal bool CalculationIncomplete =>
         (string?)_sheetList.Parent?.Element(S + "calcPr")?.Attribute("calcCompleted") is "0" or "false";
@@ -771,7 +967,7 @@ internal sealed class ExcelPackage : IDisposable
         return _tablesByName = tables;
     }
 
-    private static string RelationshipsPath(string part)
+    internal static string RelationshipsPath(string part)
     {
         var separator = part.LastIndexOf('/');
         return part[..(separator + 1)] + "_rels/" + part[(separator + 1)..] + ".rels";
@@ -787,6 +983,49 @@ internal sealed class ExcelPackage : IDisposable
     {
         PrepareSave();
         return _zip.RewriteForEditor(_changes, _removed, _limits.PackageLimits, _budget);
+    }
+
+    internal CompositePackageStream SaveCollaborationCheckpoint(string documentId, long savedRevision, Guid revisionId)
+    {
+        var workbook = WorkbookRoot;
+        var pointer = ReadCollaborationRevisionPointer() ?? new XElement(RevisionPointer);
+        if (pointer.Parent is not null)
+            pointer.Remove();
+        (workbook.Element(S + "bookViews") ?? _sheetList).AddBeforeSelf(pointer);
+        pointer.SetAttributeValue("revIDLastSave", savedRevision);
+        pointer.SetAttributeValue("documentId", XmlConvert.VerifyXmlChars(documentId));
+        pointer.SetAttributeValue(Revision10 + "uidLastSave", revisionId.ToString("B").ToUpperInvariant());
+
+        var ignorable = workbook.Attribute(MarkupCompatibility + "Ignorable");
+        var prefixes = ((string?)ignorable ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).ToList();
+        IncludeNamespace(Revision, "xr");
+        IncludeNamespace(Revision10, "xr10");
+        workbook.SetAttributeValue(MarkupCompatibility + "Ignorable", string.Join(' ', prefixes));
+        MarkChanged(_workbookPart);
+        ChargeRewrite(materializesPackage: false);
+        return (CompositePackageStream)_zip.RewriteForEditor(_changes, _removed, _limits.PackageLimits, _budget);
+
+        void IncludeNamespace(XNamespace ns, string preferred)
+        {
+            var prefix = workbook.GetPrefixOfNamespace(ns);
+            if (string.IsNullOrEmpty(prefix))
+            {
+                prefix = preferred;
+                for (int suffix = 2; workbook.GetNamespaceOfPrefix(prefix) is not null; suffix++)
+                    prefix = preferred + suffix.ToString(CultureInfo.InvariantCulture);
+                workbook.SetAttributeValue(XNamespace.Xmlns + prefix, ns.NamespaceName);
+            }
+            if (!prefixes.Contains(prefix, StringComparer.Ordinal))
+                prefixes.Add(prefix);
+        }
+    }
+
+    private XElement? ReadCollaborationRevisionPointer()
+    {
+        var pointers = WorkbookRoot.Descendants(RevisionPointer).Take(2).ToArray();
+        if (pointers.Length > 1 || pointers is [var existing] && (existing.Parent != WorkbookRoot || existing.HasElements))
+            throw new InvalidDataException("The workbook has an ambiguous revision pointer.");
+        return pointers.Length == 0 ? null : pointers[0];
     }
 
     internal OfficePackageUpdate SaveForSession()
@@ -930,7 +1169,7 @@ internal sealed class ExcelPackage : IDisposable
         if (MacroEnabled && BlocksPlainEdits())
             throw new NotSupportedException("The macro-enabled workbook is read-only.");
         var workbook = Root(_workbookPart, S + "workbook");
-        if (!MacroEnabled && workbook.Element(RevisionUid.Namespace + "revisionPtr") is { } revisionPointer)
+        if (!MacroEnabled && workbook.Element(RevisionPointer) is { } revisionPointer)
         {
             // MS-XLSX 2.4.72 reserves this runtime metadata for Excel.
             revisionPointer.Remove();
@@ -939,34 +1178,38 @@ internal sealed class ExcelPackage : IDisposable
         ChargeRewrite();
     }
 
-    private void ChargeRewrite()
+    private void ChargeRewrite(bool materializesPackage = true)
     {
-        // Account for replacement ZIP, output stream growth and returned buffer.
-        _budget.Charge(_zip.PackageBytes * 3L);
-        foreach (var (path, document) in _changes)
+        if (materializesPackage)
+            _budget.Charge(_zip.PackageBytes * 3L);
+        foreach (var document in _changes.Values)
+            ChargeRewritePart(document);
+    }
+
+    private void ChargeRewritePart(XDocument document, CancellationToken ct = default)
+    {
+        long growthBound = 0;
+        foreach (var element in document.Descendants())
         {
-            long growthBound = 0;
-            foreach (var element in document.Descendants())
+            ct.ThrowIfCancellationRequested();
+            long attributeBound = 0;
+            for (var attribute = element.FirstAttribute; attribute is not null; attribute = attribute.NextAttribute)
             {
-                long attributeBound = 0;
-                for (var attribute = element.FirstAttribute; attribute is not null; attribute = attribute.NextAttribute)
-                {
-                    var contribution = 12L + (attribute.Name.LocalName.Length + attribute.Value.Length) * 6L;
-                    attributeBound = checked(attributeBound + contribution);
-                }
-
-                long textBound = 0;
-                for (var node = element.FirstNode; node is not null; node = node.NextNode)
-                {
-                    if (node is XText text)
-                        textBound = checked(textBound + text.Value.Length * 6L);
-                }
-
-                var elementBound = 24L + element.Name.LocalName.Length * 4 + attributeBound + textBound;
-                growthBound = checked(growthBound + elementBound);
+                var contribution = 12L + (attribute.Name.LocalName.Length + attribute.Value.Length) * 6L;
+                attributeBound = checked(attributeBound + contribution);
             }
-            _budget.Charge(growthBound * 3);
+
+            long textBound = 0;
+            for (var node = element.FirstNode; node is not null; node = node.NextNode)
+            {
+                if (node is XText text)
+                    textBound = checked(textBound + text.Value.Length * 6L);
+            }
+
+            var elementBound = 24L + element.Name.LocalName.Length * 4 + attributeBound + textBound;
+            growthBound = checked(growthBound + elementBound);
         }
+        _budget.Charge(growthBound * 3);
     }
 
     internal void Charge(long bytes) => _budget.Charge(bytes);
@@ -1000,7 +1243,8 @@ internal sealed class ExcelPackage : IDisposable
     {
         if (!_loaded.TryGetValue(part, out var document))
         {
-            document = _zip.ReadXml(part, _budget, _limits.MaxXmlDepth);
+            document = _zip.ReadXml(part, _budget, _limits.MaxXmlDepth,
+                _readCancellation.CanBeCanceled ? _ => _readCancellation.ThrowIfCancellationRequested() : null);
             _loaded.Add(part, document);
         }
         return document;

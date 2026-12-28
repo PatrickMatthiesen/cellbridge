@@ -1,0 +1,32 @@
+using System.Buffers.Binary;
+
+namespace CellBridge.FssHttpB.OfficeCollaboration;
+
+/// <summary>Version 1 of Excel's per-member ZIP attributes in a revStream value.</summary>
+internal readonly record struct OcsZipAttributes(ushort Method, uint Crc32, uint UncompressedBytes, uint CompressedBytes)
+{
+    internal string Encode()
+    {
+        Span<byte> data = stackalloc byte[16];
+        BinaryPrimitives.WriteUInt16LittleEndian(data, 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(data[2..], Method);
+        BinaryPrimitives.WriteUInt32LittleEndian(data[4..], Crc32);
+        BinaryPrimitives.WriteUInt32LittleEndian(data[8..], UncompressedBytes);
+        BinaryPrimitives.WriteUInt32LittleEndian(data[12..], CompressedBytes);
+        return Convert.ToBase64String(data);
+    }
+
+    internal static OcsZipAttributes Decode(string value)
+    {
+        Span<byte> data = stackalloc byte[16];
+        if (value.Length != 24 || !Convert.TryFromBase64String(value, data, out int size) ||
+            size != data.Length || BinaryPrimitives.ReadUInt16LittleEndian(data) != 1)
+            throw new InvalidDataException("Invalid OCS ZIP attributes.");
+        var result = new OcsZipAttributes(BinaryPrimitives.ReadUInt16LittleEndian(data[2..]),
+            BinaryPrimitives.ReadUInt32LittleEndian(data[4..]), BinaryPrimitives.ReadUInt32LittleEndian(data[8..]),
+            BinaryPrimitives.ReadUInt32LittleEndian(data[12..]));
+        if (result.Method is not (0 or 8) || result.Method == 0 && result.CompressedBytes != result.UncompressedBytes ||
+            value != result.Encode()) throw new InvalidDataException("Unsupported OCS ZIP attributes.");
+        return result;
+    }
+}

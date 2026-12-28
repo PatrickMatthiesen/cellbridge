@@ -455,13 +455,67 @@ immutable versioned authorization policy.
 RTC tickets expire after 20 minutes. Ticket issuance logs include resource,
 lifecycle and expiry time, without the ticket itself.
 
-Cookie schemes using `CookieAuthenticationOptions.EventsType` are unsupported here;
-use an `Events` instance. `IsRequestAllowed` gates every packaged GET and POST before
+Cookie schemes using `CookieAuthenticationOptions.EventsType` are unsupported here.
+Use an `Events` instance. `IsRequestAllowed` gates every packaged GET and POST before
 credential or token processing. The example uses a private-development request gate.
 Account policy belongs to the account system.
 
-CellBridge and
-its storage/authentication dependencies have not been qualified under Native AOT.
+CellBridge and its storage and authentication dependencies have not been qualified
+under Native AOT.
+
+### Experimental Excel collaboration
+
+The Office Collaboration Service is off by default. Use one host and stored
+grants or an immutable versioned authorization policy. The Redis RTC backplane
+does not coordinate OCS rooms. Configure a stable, externally reachable HTTPS
+origin including any nonstandard port. Keep the host's Data Protection keys
+across restarts.
+
+```csharp
+builder.Services.AddCellBridge(provider, requireDurability: true, configure: options =>
+{
+    options.PublicOrigin = "https://office.example";
+    options.EnableExperimentalOfficeCollaboration = true;
+});
+```
+
+WebDemo reads `Protocol:EnableExperimentalOfficeCollaboration`. Set
+`Parameters__EnableExperimentalOfficeCollaboration=true` in the environment
+before starting the AppHost to enable the same option through Aspire.
+Keep RTC enabled for the tested Excel workflow. Native Office chooses when
+to join a session. Opening a workbook alone may use only MS-FSSHTTP.
+
+OCS advertises indexed `.xlsx` files only to writers. Use an unprotected
+single-sheet workbook for pending edits. Excel can send plain text, numbers,
+booleans and clears. The host rejects unsupported revision records, including
+formula changes. Tables, filters, merged ranges and protected or ambiguous
+worksheets can prevent the server from applying pending cell changes.
+Word and PowerPoint continue to use their existing file synchronization paths.
+
+Accepted edits first live in a bounded in-memory room. Other OCS participants
+can read them immediately. Downloads, version history and other editors see
+the last published package. A competing file save or restore receives a
+conflict until the pending changes reach storage. The host publishes Excel's
+compressed changes or attempts a checkpoint after one minute, on a host-save
+request, when the pending writer or last participant leaves and during orderly
+shutdown. Publication requires a current write grant, Excel schema lease and
+matching document head. A crash, expired authority or failed checkpoint can
+lose pending edits. A new host starts with the last committed revision.
+
+The endpoint has its own request admission pool. Each room supports 32 clients
+and retains up to 64 changes with 4,096 changed names in total. The host allows
+256 active rooms. Uploads and staged blobs are limited to 1,024 blobs and
+16 MiB per request or room. Pooled blob pages have a shared 128 MiB limit.
+Control JSON is limited to 64 KiB on requests and 4 MiB on responses.
+The Excel revision log can contain up to 64 parts and 10,000 revisions.
+Both its compressed and expanded sizes must fit in 4 MiB, with up to 1 MiB
+per part. A workbook and its revision log can have up to 4,094 entries in total.
+OCS tickets expire after 20 minutes. In the last minute, Excel can obtain a
+fresh `WopiAccessToken` and keep the session headers. CellBridge checks the
+same identity, access limit, policy, document generation and URLs and requires
+current write access. The previous ticket stops working for that participant
+after the switch. An expired participant must join again.
+See the [protocol details](office-protocol-profiles.md#experimental-excel-revision-stream).
 
 ## Manage named-user document access
 

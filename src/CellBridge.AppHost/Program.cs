@@ -86,6 +86,8 @@ webdemo.WithEnvironment("Protocol__CaptureDirectory", builder.Configuration["Par
 if (builder.Configuration["Parameters:MaxCaptureBytes"] is { Length: > 0 } captureBytes)
     webdemo.WithEnvironment("Protocol__MaxCaptureBytes", captureBytes);
 webdemo.WithEnvironment("Protocol__EnableOfficeRealTime", builder.Configuration["Parameters:EnableOfficeRealTime"] ?? "true");
+webdemo.WithEnvironment("Protocol__EnableExperimentalOfficeCollaboration",
+    builder.Configuration["Parameters:EnableExperimentalOfficeCollaboration"] ?? "false");
 webdemo.WithEnvironment("Protocol__EnableOneNoteDiscovery", builder.Configuration["Parameters:EnableOneNoteDiscovery"] ?? "false");
 webdemo.WithEnvironment("Protocol__ConcealUnauthorizedDownloads", builder.Configuration["Parameters:ConcealUnauthorizedDownloads"] ?? "true");
 if (builder.Configuration["Parameters:DocumentLibraryId"] is { Length: > 0 } libraryId)

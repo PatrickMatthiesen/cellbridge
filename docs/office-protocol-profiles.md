@@ -19,7 +19,7 @@ SharePoint Online tenant or Office Online Server.
 | FSSHTTP request/response version | Versions the outer request collection. | `RequestVersion` and `ResponseVersion` are distinct from both SOAP's version and the HTTP discovery value. |
 | FSSHTTPB | Synchronizes file graphs, application metadata and editor information. | CellBridge accepts request versions 12, 13 and 14 with minimum 11, using its implemented common subset. The HTTP processor writes the `SharePoint13_11` response profile. |
 | RTC | Transfers transient typing, presence and notifications. | The observed service uses SignalR over a WebSocket. CellBridge's relay is enabled by default and implements a bounded observed subset. Multiple hosts require explicit Redis coordination. RTC does not publish file revisions. |
-| OCS | Maintains and merges an active collaboration session and periodically saves to the host. | Observed in the Word reference flow. CellBridge does not implement OCS. |
+| OCS | Maintains an active collaboration session and periodically saves to the host. | The experimental single-host endpoint supports Excel `revStream`. Word's WPM formats remain unsupported. |
 | WOPI | Connects an Office client/service to a host's file, identity and lock operations. | CellBridge supplies execution and shared-authority integration APIs, rather than WOPI HTTP endpoints. |
 
 Examined personal OneDrive exchanges used SOAP 1.1, binary requests with
@@ -41,15 +41,19 @@ SharePoint reference farm and also cannot establish the current cloud profile.
 
 ### Observed OCS envelope
 
-The captured Word client offers WPMv10, WPMv11 and `ocsb2`; the service selects
-WPMv11. These are separate negotiated formats from FSSHTTPB 13/11. The first
+The captured Word client offers WPMv10, WPMv11 and `ocsb2`. The reference
+service selects WPMv11. These formats are separate from FSSHTTPB 13/11. The first
 successful Join is followed by Execute requests carrying revision dictionaries,
 client clocks and binary blob frames.
 
-The observed envelope has a 16-byte big-endian header containing frame type,
-UTF-8 name length, a reserved value and payload length. Type 1 ends the message,
-type 2 carries an opaque blob and type 3 carries JSON. A type-2 name contains a
-JSON `BlobId` using padded standard Base64; the dictionary's `BlobReference`
+The HTTP media type must be exactly `ocs/framejson` without parameters.
+Each message starts with a JSON frame with no metadata. It can contain blob
+frames before the final terminator. The 16-byte big-endian frame header
+contains a 32-bit type, 32-bit metadata length and 64-bit payload length.
+Metadata precedes the payload. Type 1 ends the message with both lengths zero
+and no trailing bytes. Type 2 carries a blob and type 3 carries UTF-8 JSON.
+The type-2 metadata contains a JSON `BlobId` using padded standard Base64.
+The dictionary's `BlobReference`
 encodes the same 16-byte identifier. Numeric `BlobSize` values
 match the associated payload lengths in the examined exchanges.
 
@@ -64,6 +68,77 @@ to that operation. Initial full state used `RevisionContentFormat=2`; the
 examined updates and poll deltas used format 1. There is no captured format-2
 update establishing its semantics.
 
+### Experimental Excel revision stream
+
+On an opted-in host, `PropertyGet` at `/_vti_bin/cellstorage.svc` supplies
+`OfficeCollaborationServiceEndpointUrl`, `WopiSrc`, `WopiAccessToken` and
+`DocumentAccessTokenTtl` for authorized Excel writers. The TTL is an absolute
+UTC Unix timestamp in milliseconds. The source is the canonical document URL.
+CellBridge binds the protected ticket to that URL, the endpoint, document,
+lifecycle, policy, identity, access limit and expiry. The server checks current
+write access again on each operation. Avoid recording the discovery response
+or `MOCSI-AccessToken` and `MOCSI-SessionToken` headers.
+
+Office posts to `/_cellbridge/ocs` with `MOCSI-Override`, `MOCSI-WopiSrc`,
+`MOCSI-AccessToken` and `MOCSI-ClientID`. After joining, it also sends
+the three session headers returned by the host.
+
+1. `JOIN_SESSION` or `JOIN_EXISTING_SESSION` negotiates `revStream`.
+   The response supplies `MOCSI-SessionID`, `MOCSI-ClientSessionID` and
+   `MOCSI-SessionToken` headers. `RequiredRequestHeaders` is a flat array
+   of alternating names and values. This endpoint returns an empty array.
+2. `GET_REVISION` checks the optional `RequiredHostVersion` against the file
+   partition's Cobalt knowledge serial. `RevisionContent.Items` contains
+   `Key` and optional `Value` fields. A value is a one-element array with
+   `BlobReference`, `BlobSize` and `Attributes`. A key alone means deletion.
+   `NewRevisionId` contains `SequenceNumber`, `OCSSessionId` and
+   `RevisionStreamType`. A full dictionary uses format 2. A change since an
+   available `BaseRevisionId` uses format 1. An idle poll returns an empty
+   overlay at the same sequence. `GET_BLOBS` fetches named payloads.
+3. `PUT_BLOBS` stages checked blobs for one participant. `UPDATE` can also
+   carry blob frames directly. A writer must hold the matching Excel schema
+   lease. The server checks the session, base, optional clock, request ID
+   and revision stream. If a stale writer requests the latest content, the
+   response sets `ChangeAccepted=false` and returns the intervening changes.
+   Excel can submit a new update that includes those changes. An accepted
+   replay returns the prior sequence without applying the edit twice.
+   An idle `UPDATE` at the current base returns `{}`.
+4. `main/` refers to ZIP members in the host file. `alt/` contains Excel's
+   revision log. Excel can upload a workbook that covers only the first
+   part of the log. The host checks the saved revision ID and the final
+   value of each covered cell against the proposed workbook. It publishes
+   the compressed members through the file partition graph and retains later
+   edits in the room. `LastKnownHostState` tracks the last checkpoint
+   independently of the current room sequence.
+   `LEAVE_SESSION` removes the participant. See [checkpoint conditions and
+   limits](package-integration.md#experimental-excel-collaboration).
+
+Excel uses different JSON shapes for a read and an update. `GET_REVISION`
+returns `RevisionContent` and `LastKnownHostState` as objects. For an accepted
+`UPDATE`, `ChangeAccepted` is `true`, `ContainsChangeOnlyFromThisUpdate` is
+`[true]` and `NewRevisionContent` is a one-element array containing the
+accepted format-1 dictionary. The update also wraps `LastKnownHostState` in
+a one-element array. Both responses use an object for `NewRevisionId`.
+Within the host state, `VersionToken` encodes the file partition's knowledge
+serial. The storage index serial can differ after a save. `OCSRevisionId` and
+the one-element `LastHostFullSaveRevisionId` array identify the saved sequence.
+
+Blob IDs encode the 16-byte little-endian SpookyHash V2 result over the
+original ZIP member payload, including its compression. IDs identify bytes
+for Office and confer no access rights. The 16-byte little-endian ZIP
+attributes contain version 1 and compression method as 16-bit integers,
+followed by CRC32, expanded length and compressed length as 32-bit integers.
+The server validates uploaded content before publishing it.
+
+The host computes IDs during ZIP validation and protects a copy with the
+package digest and block position. A host with the same Data Protection keys
+can reuse these IDs after a restart. Older indexes or a missing key can
+require reading the compressed payloads once to rebuild the in-memory cache.
+`AlreadyKnownBlobs` and `NoBlobsInResponse` suppress unnecessary transfers.
+CellBridge recognizes the observed Excel exclusion filter without executing
+client-supplied regular expressions. With a batch content store, the host
+groups the remaining payload ranges as it streams the response.
+
 ## Native synchronization and modern collaboration
 
 The common synchronization engine remains responsible for document identity,
@@ -74,9 +149,8 @@ RTC adds immediate communication between clients. Microsoft documents its use
 for typing, presence, cursor positions and the coauthor gallery. The
 [SignalR Hub Protocol](https://github.com/dotnet/aspnetcore/blob/main/src/SignalR/docs/specs/HubProtocol.md)
 defines the outer message framing, not Office's payloads or document authorization.
-OCS performs
-different work: it holds active document state, merges edits and accumulates
-changes before writing them to the host. Microsoft explicitly permits
+OCS holds active document state and accumulates changes before writing
+them to the host. Microsoft explicitly permits
 coauthoring without OCS and describes transitions between OCS and direct host
 collaboration. See [CSPP supporting services](https://learn.microsoft.com/en-us/microsoft-365/cloud-storage-partner-program/plus/services).
 
@@ -97,12 +171,12 @@ to bound the retained replay state. A new shared session resets the keys. This
 is a local storage limit, rather than a limit defined by MS-FSSHTTP.
 
 RTC is enabled by default. Hosts can set `EnableOfficeRealTime = false` to disable
-RTC discovery and endpoints. OCS remains unimplemented and is not advertised.
+RTC discovery and endpoints. Excel OCS has a separate option and is off by default.
 
 Remaining modern-collaboration work includes reliable native startup, resolved
 participant identity, token recovery after interruption, server-generated notifications
-after publication, measured delivery latency and any OCS behavior actually
-required by the supported client workflow. Multiple hosts require explicit
+after publication, measured delivery latency and additional revision formats.
+Multiple RTC hosts require explicit
 [Redis room coordination](multi-host-rtc.md). Native discovery must describe capabilities the
 host actually provides, with its own identity and endpoints.
 

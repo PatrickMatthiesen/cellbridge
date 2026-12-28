@@ -15,6 +15,7 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
     private readonly TimeProvider time;
     private readonly ProtocolCaptureStore? captures;
     private readonly ILogger<OfficeRealTimeSessionStore>? logger;
+    private readonly bool collaborationEnabled;
     private readonly OfficeRealTimeExpiryTimer _expiry;
     private const int SendGroupSize = 4;
     private readonly SemaphoreSlim _sendSlots = new(16, 16);
@@ -38,13 +39,15 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
 
     public OfficeRealTimeSessionStore(IOfficeRealTimeAuthorizer authorizer,
         IHubContext<OfficeRealTimeHub> hubContext, TimeProvider? timeProvider = null,
-        ProtocolCaptureStore? captures = null, ILogger<OfficeRealTimeSessionStore>? logger = null)
+        ProtocolCaptureStore? captures = null, ILogger<OfficeRealTimeSessionStore>? logger = null,
+        CellBridgeOptions? options = null)
     {
         this.authorizer = authorizer;
         this.hubContext = hubContext;
         time = timeProvider ?? TimeProvider.System;
         this.captures = captures;
         this.logger = logger;
+        collaborationEnabled = options?.EnableExperimentalOfficeCollaboration == true;
         _expiry = new(time, () => _ = ExpireIdleConnectionsAsync());
     }
 
@@ -297,8 +300,13 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
             {
                 if (root.EnumerateObject().Count() != 2 ||
                     !root.TryGetProperty("Id", out var reportId) || reportId.ValueKind != JsonValueKind.String ||
-                    !Guid.TryParse(reportId.GetString(), out _) ||
-                    !root.TryGetProperty("TD", out var delay) || delay.ValueKind != JsonValueKind.Number ||
+                    !Guid.TryParse(reportId.GetString(), out var id)) return false;
+                // Excel also reports a completed OCS save here. Only the file
+                // graph commit can advance the document, never a client report.
+                if (collaborationEnabled && id != Guid.Empty &&
+                    root.TryGetProperty("OnBehalfOfOcs", out var ocs) && ocs.ValueKind == JsonValueKind.True)
+                    return await AuthorizeSenderAsync(ticket, connectionId, DocumentAccess.Write, cancellationToken).ConfigureAwait(false);
+                if (!root.TryGetProperty("TD", out var delay) || delay.ValueKind != JsonValueKind.Number ||
                     !delay.TryGetInt32(out var milliseconds) || milliseconds < 0)
                     return false;
                 if (!await AuthorizeAsync(ticket, DocumentAccess.Read, true, cancellationToken).ConfigureAwait(false))

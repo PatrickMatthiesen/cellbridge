@@ -113,7 +113,7 @@ internal static class ExcelDocumentPackage
         }
     }
 
-    private static bool Apply(ExcelPackage workbook, IEnumerable<(uint SheetId, IEnumerable<ExcelCellEdit> Edits)> groups,
+    internal static bool Apply(ExcelPackage workbook, IEnumerable<(uint SheetId, IEnumerable<ExcelCellEdit> Edits)> groups,
         ExcelWorkbookLimits limits, PackageMemoryBudget budget, CancellationToken cancellationToken)
     {
         var targets = new Dictionary<uint, (ExcelWorksheet Sheet, Dictionary<CellAddress, ExcelCellValue> Edits)>();

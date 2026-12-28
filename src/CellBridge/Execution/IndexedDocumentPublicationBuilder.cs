@@ -9,14 +9,19 @@ namespace CellBridge.AspNetCore;
 /// <summary>Creates canonical Office graph records without storing a second whole-file projection.</summary>
 public static class IndexedDocumentPublicationBuilder
 {
-    public static async ValueTask<PreparedDocumentCreate> CreateAsync(Guid resourceId, string path, byte[] bytes,
+    public static ValueTask<PreparedDocumentCreate> CreateAsync(Guid resourceId, string path, byte[] bytes,
         DocumentSecurity security, IContentStore content, StorageLimits limits, CancellationToken cancellationToken = default,
-        long lifecycleGeneration = 1)
+        long lifecycleGeneration = 1) =>
+        CreateAsync(resourceId, path, bytes, security, content, limits, cancellationToken, null, lifecycleGeneration);
+
+    internal static async ValueTask<PreparedDocumentCreate> CreateAsync(Guid resourceId, string path, byte[] bytes,
+        DocumentSecurity security, IContentStore content, StorageLimits limits, CancellationToken cancellationToken,
+        OfficeCollaborationIndexBuilder? collaborationIndexBuilder, long lifecycleGeneration = 1)
     {
         if (resourceId == Guid.Empty) throw new ArgumentException("A nonempty resource identity is required.", nameof(resourceId));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(lifecycleGeneration);
         var document = new StoredDocument(path);
-        var input = await PrepareInputAsync(bytes, document.Url, limits, cancellationToken);
+        var input = await PrepareInputAsync(bytes, document.Url, limits, cancellationToken, collaborationIndexBuilder);
         // Initialize the version and metadata. The file bytes live in the graph below.
         document.SetContent([]);
         var filePartition = document.FilePartition;
@@ -47,7 +52,8 @@ public static class IndexedDocumentPublicationBuilder
         string? HostExtension, bool IsOneNoteOnline, int[]? OneNoteBoundaries = null);
 
     private static async ValueTask<PreparedInput> PrepareInputAsync(
-        byte[] bytes, string path, StorageLimits limits, CancellationToken cancellationToken)
+        byte[] bytes, string path, StorageLimits limits, CancellationToken cancellationToken,
+        OfficeCollaborationIndexBuilder? collaborationIndexBuilder = null)
     {
         ArgumentNullException.ThrowIfNull(bytes);
         StorageLimits.Check("document bytes", bytes.LongLength, limits.MaxDocumentBytes);
@@ -73,7 +79,8 @@ public static class IndexedDocumentPublicationBuilder
             (format.MacroEnabled || bytes.AsSpan().StartsWith("PK"u8) || OfficePackageValidation.FindEnd(bytes) >= 0))
         {
             using var input = new MemoryStream(bytes, writable: false);
-            validation = await OfficePackageValidation.ValidateWholeFileAsync(input, path, limits.MaxDocumentBytes, cancellationToken);
+            validation = await OfficePackageValidation.ValidateWholeFileAsync(input, path, limits.MaxDocumentBytes,
+                cancellationToken, collaborationIndexBuilder);
         }
         return new(bytes, validation, hostExtension, online, oneNoteBoundaries);
     }

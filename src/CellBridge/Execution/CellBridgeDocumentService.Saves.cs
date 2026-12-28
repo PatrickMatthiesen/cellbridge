@@ -94,7 +94,7 @@ public sealed partial class CellBridgeDocumentService
             try
             {
                 prepared = await owned.PrepareAsync(preparation, admission, attributes, provider.Documents,
-                    stagingContent, provider.Limits, cancellationToken, canAppend);
+                    stagingContent, provider.Limits, cancellationToken, canAppend, CollaborationIndexBuilder);
             }
             catch (StagingAdmissionChangedException) { continue; }
             if (prepared.ErrorCode is { } preparationError) return new(prepared.Response, head, preparationError);
@@ -111,7 +111,7 @@ public sealed partial class CellBridgeDocumentService
             if (!canAppend(prepared.Response.DataElementPackage))
                 return Wrap(Failure(requestId, CellErrorCode.RequestNotSupported, "The save response exceeds the combined response budget."), head);
             PublicationResult result;
-            try { result = await stagingContent.PublishAsync(publication, cancellationToken); }
+            try { result = await PublishWithCollaborationFenceAsync(head, actor, stagingContent, publication, cancellationToken); }
             catch (Exception error) when (error is StorageUnavailableException || error is OperationCanceledException && cancellationToken.IsCancellationRequested)
             {
                 var receipt = await provider.Documents.ReadReceiptAsync(id, identity, CancellationToken.None);

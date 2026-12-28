@@ -1,0 +1,343 @@
+using System.Globalization;
+using System.Xml.Linq;
+using CellBridge.AspNetCore;
+using CellBridge.FssHttp;
+using CellBridge.Storage;
+using CellBridge.Storage.Abstractions;
+using CellBridge.TestFixtures;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace CellBridge.FssHttp.Tests;
+
+public sealed class OcsAccessTests
+{
+    private const string Origin = "https://office.example";
+    private const string Mount = "/mounted";
+    private const string Endpoint = "OfficeCollaborationServiceEndpointUrl";
+    private const string Source = "WopiSrc";
+    private const string Token = "WopiAccessToken";
+    private const string Ttl = "DocumentAccessTokenTtl";
+    private const string RtcToken = "DocumentAccessToken";
+
+    [Fact]
+    public async Task Discovery_requires_opt_in_and_https_without_affecting_other_properties()
+    {
+        using var fixture = new Fixture();
+        var head = await fixture.CreateAsync("/shared/Report%20%25.xlsx", MinimalXlsx.Create());
+        var actor = TestActor.Value;
+        var ids = new[] { Endpoint, Source, Token, Ttl, "vti_filesize" };
+
+        var get = await fixture.ReadPropertiesAsync(head, actor, ids);
+        Assert.Equal(Origin + Mount + OcsAccess.Path, get[Endpoint]);
+        Assert.Equal(Origin + Mount + "/shared/Report%20%25.xlsx", get[Source]);
+        Assert.Equal(fixture.Clock.GetUtcNow().AddMinutes(20).ToUnixTimeMilliseconds(),
+            long.Parse(get[Ttl], CultureInfo.InvariantCulture));
+        Assert.NotEmpty(get[Token]);
+
+        var enumerate = await fixture.ReadPropertiesAsync(head, actor);
+        Assert.All(ids, id => Assert.Contains(id, enumerate.Keys));
+        Assert.All(enumerate.Values, value => Assert.Equal("", value));
+
+        Assert.Equal(new[] { "vti_filesize" }, (await fixture.ReadPropertiesAsync(head, actor, ids,
+            origin: "http://office.example")).Keys);
+        Assert.Equal(new[] { "vti_filesize" }, (await fixture.ReadPropertiesAsync(head, actor, ids,
+            allowOfficeCollaboration: false)).Keys);
+        fixture.Options.EnableExperimentalOfficeCollaboration = false;
+        Assert.Equal(new[] { "vti_filesize" }, (await fixture.ReadPropertiesAsync(head, actor, ids)).Keys);
+        Assert.False(new CellBridgeOptions().EnableExperimentalOfficeCollaboration);
+        fixture.Options.EnableExperimentalOfficeCollaboration = true;
+        Assert.Throws<ArgumentException>(() => fixture.Options.Validate(multipleInstances: true));
+    }
+
+    [Fact]
+    public async Task Unrelated_and_rtc_only_gets_do_not_request_ocs_and_mixed_get_uses_safe_ttl()
+    {
+        using var fixture = new Fixture();
+        var head = await fixture.CreateAsync("/test.xlsx", MinimalXlsx.Create());
+        var actor = TestActor.Value;
+
+        await fixture.ReadPropertiesAsync(head, actor, ["vti_author", "wopiaccesstoken"], rtc: true);
+        var rtcOnly = await fixture.ReadPropertiesAsync(head, actor, [RtcToken, Ttl], rtc: true);
+        Assert.Contains(RtcToken, rtcOnly.Keys);
+        Assert.Equal(0, fixture.OcsProperties.GetCalls);
+
+        var enumerate = await fixture.ReadPropertiesAsync(head, actor, rtc: true);
+        Assert.Contains(Token, enumerate.Keys);
+        Assert.Contains(RtcToken, enumerate.Keys);
+        Assert.Equal(0, fixture.OcsProperties.GetCalls);
+
+        var endpointOnly = await fixture.ReadPropertiesAsync(head, actor, [Endpoint, Source]);
+        Assert.Contains(Endpoint, endpointOnly.Keys);
+        Assert.Equal(0, fixture.OcsProperties.TicketRequests);
+        Assert.Contains(Ttl, (await fixture.ReadPropertiesAsync(head, actor, [Ttl])).Keys);
+
+        var mixed = await fixture.ReadPropertiesAsync(head, actor, [Token, RtcToken, Ttl], rtc: true);
+        var rtcQuery = QueryHelpers.ParseQuery(mixed[RtcToken]);
+        var ocsTicket = fixture.ReadTicket(new() { [Token] = mixed[Token], [Source] = endpointOnly[Source] });
+        Assert.Equal(ocsTicket.ExpiresUtc.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture), mixed[Ttl]);
+        Assert.True(long.Parse(mixed[Ttl], CultureInfo.InvariantCulture) <=
+            long.Parse(rtcQuery["access_token_ttl"].ToString(), CultureInfo.InvariantCulture));
+        Assert.Equal(1, fixture.OcsProperties.TicketRequests);
+    }
+
+    [Fact]
+    public async Task Discovery_omits_ocs_for_readers_and_unsupported_documents()
+    {
+        using var fixture = new Fixture();
+        var head = await fixture.CreateAsync("/test.xlsx", MinimalXlsx.Create());
+        var reader = new CellBridgeActor(new("ocs:reader", "reader", "Reader"));
+        await TestStorage.SetPermissionsAsync(fixture.Service.Provider, head.ResourceId, head.Security with
+        {
+            Grants = head.Security.Grants.Add(reader.Identity.Subject, DocumentAccess.Read),
+        });
+
+        var get = await fixture.ReadPropertiesAsync(head, reader, [Endpoint, Source, Token, Ttl, RtcToken, "vti_author"], rtc: true);
+        Assert.Equal(new[] { Ttl, RtcToken, "vti_author" }, get.Keys);
+        Assert.DoesNotContain(Endpoint, (await fixture.ReadPropertiesAsync(head, reader, rtc: true)).Keys);
+
+        var restricted = TestActor.Value with { AccessLimit = new(head.ResourceId, DocumentAccess.Read) };
+        Assert.Empty(await fixture.ReadPropertiesAsync(head, restricted, [Endpoint, Token, Ttl]));
+        Assert.Equal("FileUnauthorizedAccess", (await fixture.ExecutePropertiesAsync(head,
+            new(new("ocs:denied", "outsider", "Outsider")), [Endpoint, Token])).ErrorCode);
+
+        var macro = await fixture.CreateAsync("/test.xlsm", InertMacroOfficePackage.Create());
+        Assert.Empty(await fixture.ReadPropertiesAsync(macro, TestActor.Value, [Endpoint, Token, Ttl]));
+        var word = await fixture.CreateAsync("/test.docx", MinimalDocx.Create());
+        var slides = await fixture.CreateAsync("/test.pptx", MinimalPptx.Create());
+        foreach (var unsupported in new[] { word, slides })
+            Assert.Empty(await fixture.ReadPropertiesAsync(unsupported, TestActor.Value, [Endpoint, Source, Token, Ttl]));
+        var notes = await fixture.CreateAsync("/test.md", "notes"u8.ToArray());
+        Assert.Empty(await fixture.ReadPropertiesAsync(notes, TestActor.Value, [Endpoint, Token, Ttl]));
+        Assert.Contains(Token, (await fixture.ReadPropertiesAsync(head, TestActor.Value, [Token])).Keys);
+    }
+
+    [Fact]
+    public async Task Ticket_and_session_tokens_enforce_endpoint_source_identity_and_expiry()
+    {
+        using var fixture = new Fixture();
+        var head = await fixture.CreateAsync("/test.xlsx", MinimalXlsx.Create());
+        var actor = TestActor.Value with
+        {
+            AccessLimit = new(head.ResourceId, DocumentAccess.Write) { LifecycleGeneration = head.LifecycleGeneration },
+        };
+        var properties = await fixture.ReadPropertiesAsync(head, actor, [Token, Source, Endpoint]);
+        var ticket = fixture.ReadTicket(properties);
+        Assert.Equal(actor.Identity, ticket.Actor.Identity);
+        Assert.False(ticket.Actor.CanCreate);
+        Assert.Equal(actor.AccessLimit.Access, ticket.Actor.AccessLimit?.Access);
+        Assert.Equal(head.LifecycleGeneration, ticket.Actor.AccessLimit?.LifecycleGeneration);
+        Assert.Equal(head.ResourceId, ticket.ResourceId);
+        Assert.Empty((await fixture.Ocs.AuthorizeAsync(ticket, CancellationToken.None))!.Control.Coordination.SchemaOwners);
+        Assert.Null(await fixture.Service.AuthorizeOfficeRealTimeAsync(head.ResourceId, head.LifecycleGeneration,
+            actor, null, DocumentAccess.Write, requireOwnedClient: false, CancellationToken.None));
+
+        var request = fixture.TicketRequest(properties);
+        request.Request.Scheme = "http";
+        Assert.False(fixture.Ocs.TryReadTicket(request, out _));
+        request.Request.Scheme = "https";
+        request.Request.PathBase = "/different";
+        Assert.False(fixture.Ocs.TryReadTicket(request, out _));
+        request.Request.PathBase = Mount;
+        fixture.Options.PublicOrigin = "https://different.example";
+        Assert.False(fixture.Ocs.TryReadTicket(request, out _));
+        fixture.Options.PublicOrigin = Origin;
+        request.Request.Headers["MOCSI-WopiSrc"] = Origin + Mount + "/another.xlsx";
+        Assert.False(fixture.Ocs.TryReadTicket(request, out _));
+        request.Request.Headers["MOCSI-WopiSrc"] = new[] { ticket.Source, ticket.Source };
+        Assert.False(fixture.Ocs.TryReadTicket(request, out _));
+        request.Request.Headers["MOCSI-WopiSrc"] = ticket.Source;
+        request.Request.Headers["MOCSI-AccessToken"] = new[] { properties[Token], properties[Token] };
+        Assert.False(fixture.Ocs.TryReadTicket(request, out _));
+        request.Request.Headers["MOCSI-AccessToken"] = "invalid";
+        Assert.False(fixture.Ocs.TryReadTicket(request, out _));
+
+        var session = fixture.Ocs.IssueSession(ticket, "client", "session", "client-session");
+        Assert.True(fixture.Ocs.ValidateSession(ticket, "client", "session", "client-session", session));
+        Assert.False(fixture.Ocs.ValidateSession(ticket, "other", "session", "client-session", session));
+        Assert.False(fixture.Ocs.ValidateSession(ticket, "client", "other", "client-session", session));
+        Assert.False(fixture.Ocs.ValidateSession(ticket, "client", "session", "other", session));
+        Assert.False(fixture.Ocs.ValidateSession(ticket, "client", "session", "client-session", properties[Token]));
+        var otherTicket = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, actor, [Token, Source]));
+        Assert.False(fixture.Ocs.ValidateSession(otherTicket, "client", "session", "client-session", session));
+
+        fixture.Clock.Advance(TimeSpan.FromMinutes(19));
+        var noCeiling = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, TestActor.Value, [Token, Source]));
+        Assert.False(fixture.Ocs.ValidateSession(noCeiling, "client", "session", "client-session", session));
+        var refreshed = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, actor, [Token, Source]));
+        Assert.True(fixture.Ocs.ValidateSession(refreshed, "client", "session", "client-session", session));
+        Assert.False(fixture.Ocs.ValidateSession(refreshed, "other", "session", "client-session", session));
+
+        fixture.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.False(fixture.Ocs.TryReadTicket(fixture.TicketRequest(properties), out _));
+        Assert.Null(await fixture.Ocs.AuthorizeAsync(ticket, CancellationToken.None));
+        Assert.False(fixture.Ocs.ValidateSession(ticket, "client", "session", "client-session", session));
+    }
+
+    [Fact]
+    public async Task Fresh_authorization_fences_revocation_policy_changes_renames_and_deletion()
+    {
+        var authority = new ExternalAuthority();
+        using var fixture = new Fixture(authority);
+        var actor = TestActor.Value;
+        var head = (await fixture.Service.CreateExternalAsync(Guid.NewGuid(), "/test.xlsx", MinimalXlsx.Create(),
+            new("tenant", "work"), actor))!;
+        var first = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, actor, [Token, Source]));
+        Assert.NotNull(await fixture.Ocs.AuthorizeAsync(first, CancellationToken.None));
+        Assert.Equal(DocumentAction.Write, authority.LastRequest!.Action);
+
+        authority.CanWrite = false;
+        Assert.Null(await fixture.Ocs.AuthorizeAsync(first, CancellationToken.None));
+        Assert.Empty(await fixture.ReadPropertiesAsync(head, actor, [Token]));
+        authority.CanWrite = true;
+        Assert.True(await fixture.Service.BindExternalAuthorizationAsync(head.ResourceId, head.StateVersion,
+            head.Security.AuthorizationPolicy, new("tenant", "different")));
+        var lastRequest = authority.LastRequest;
+        Assert.Null(await fixture.Ocs.AuthorizeAsync(first, CancellationToken.None));
+        Assert.Same(lastRequest, authority.LastRequest);
+        var rebound = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, actor, [Token, Source]));
+        Assert.NotNull(await fixture.Ocs.AuthorizeAsync(rebound, CancellationToken.None));
+
+        var moved = await fixture.Service.MoveDocumentAsync(head.ResourceId, "/moved.xlsx", actor);
+        Assert.Null(await fixture.Ocs.AuthorizeAsync(rebound, CancellationToken.None));
+        var renamed = fixture.ReadTicket(await fixture.ReadPropertiesAsync(moved, actor, [Token, Source]));
+        Assert.NotNull(await fixture.Ocs.AuthorizeAsync(renamed, CancellationToken.None));
+
+        Assert.Equal(DocumentDeletionStatus.Deleted, await fixture.Service.DeleteDocumentAsync(moved.ResourceId,
+            moved.LifecycleGeneration, moved.StateVersion, actor));
+        Assert.Null(await fixture.Ocs.AuthorizeAsync(renamed, CancellationToken.None));
+
+        var storage = fixture.Service.Provider;
+        var retired = (await storage.Documents.FindAsync(new DocumentIdentity.Resource(moved.ResourceId, IncludeDeleted: true)))!;
+        var replacement = await IndexedDocumentPublicationBuilder.CreateAsync(Guid.NewGuid(), retired.Path,
+            MinimalXlsx.Create(), retired.Security, storage.Content, storage.Limits,
+            lifecycleGeneration: retired.LifecycleGeneration + 1);
+        Assert.True((await storage.Documents.ChangeLifecycleAsync(new DocumentLifecycleCommand.Recreate(
+            retired.ResourceId, retired.LifecycleGeneration, retired.StateVersion, replacement))).Applied);
+        Assert.Null(await fixture.Ocs.AuthorizeAsync(renamed, CancellationToken.None));
+    }
+
+    private sealed class Fixture : IDisposable
+    {
+        private readonly ServiceProvider _requestServices;
+        internal CellBridgeOptions Options { get; } = new()
+        {
+            EnableExperimentalOfficeCollaboration = true,
+            EnableOfficeRealTime = false,
+            PublicOrigin = Origin,
+        };
+        internal ManualClock Clock { get; } = new();
+        internal CellBridgeDocumentService Service { get; }
+        internal OcsAccess Ocs { get; }
+        internal ObservedProperties OcsProperties { get; }
+        private readonly OfficeRealTimeAccess _rtc;
+
+        internal Fixture(IDocumentAuthorizationProvider? authority = null)
+        {
+            _requestServices = new ServiceCollection().AddSingleton(Options).BuildServiceProvider();
+            Service = new(TestStorage.Memory(), documentAuthorizationProvider: authority, authorizationTimeProvider: Clock);
+            var protection = new EphemeralDataProtectionProvider();
+            Ocs = new(Service, protection, Clock, Options);
+            OcsProperties = new(Ocs);
+            _rtc = new(Service, protection, Clock, Options);
+        }
+
+        internal async Task<DocumentHead> CreateAsync(string path, byte[] bytes) =>
+            (await Service.CreateAsync(path, bytes, TestActor.Value))!;
+
+        internal async Task<Dictionary<string, string>> ReadPropertiesAsync(DocumentHead head, CellBridgeActor actor,
+            string[]? ids = null, bool rtc = false, string origin = Origin, bool allowOfficeCollaboration = true)
+        {
+            var response = await ExecutePropertiesAsync(head, actor, ids, rtc, origin, allowOfficeCollaboration);
+            Assert.Equal("Success", response.ErrorCode);
+            return XElement.Parse(response.SubResponseDataXml!).Elements().ToDictionary(
+                element => (string)element.Attribute("id")!, element => (string?)element.Attribute("value") ?? "");
+        }
+
+        internal async Task<FssHttpSubResponse> ExecutePropertiesAsync(DocumentHead head, CellBridgeActor actor,
+            string[]? ids, bool rtc = false, string origin = Origin, bool allowOfficeCollaboration = true)
+        {
+            var request = new FssHttpSubRequest { Type = SubRequestType.Properties, SubRequestToken = 1 };
+            request.SubRequestDataAttributes.Add("Properties", ids is null ? "PropertyEnumerate" : "PropertyGet");
+            if (ids is not null)
+                request.SubRequestDataXml = new XElement("SubRequestData", new XElement("PropertyIds",
+                    ids.Select(id => new XElement("PropertyId", new XAttribute("id", id))))).ToString();
+            var file = new FssHttpRequest
+            {
+                Url = DocumentRequestResolver.CanonicalUrl(head, origin + Mount),
+                ResourceId = head.ResourceId.ToString("N"),
+                UseResourceId = true,
+                SubRequests = [request],
+            };
+            var processor = new CellBridgeRequestProcessor(Service, options: Options,
+                realTimeProperties: rtc ? _rtc : null, collaborationProperties: OcsProperties);
+            var execution = await processor.ExecuteAsync(new() { Requests = [file] }, origin, actor,
+                CancellationToken.None, Mount, null, allowOfficeCollaboration);
+            return Assert.Single(Assert.Single(execution.Response.Responses).SubResponses);
+        }
+
+        internal HttpContext TicketRequest(Dictionary<string, string> properties)
+        {
+            var context = new DefaultHttpContext { RequestServices = _requestServices };
+            context.Request.Scheme = "https";
+            context.Request.PathBase = Mount;
+            context.Request.Headers["MOCSI-AccessToken"] = properties[Token];
+            context.Request.Headers["MOCSI-WopiSrc"] = properties[Source];
+            return context;
+        }
+
+        internal OcsTicket ReadTicket(Dictionary<string, string> properties)
+        {
+            Assert.True(Ocs.TryReadTicket(TicketRequest(properties), out var ticket));
+            return ticket;
+        }
+
+        public void Dispose()
+        {
+            Ocs.Dispose();
+            _rtc.Dispose();
+            _requestServices.Dispose();
+        }
+    }
+
+    private sealed class ObservedProperties(OcsAccess inner) : IOfficeCollaborationPropertiesProvider
+    {
+        internal int GetCalls { get; private set; }
+        internal int TicketRequests { get; private set; }
+        public IReadOnlyCollection<string> PropertyNames => inner.PropertyNames;
+
+        public ValueTask<bool> CanDiscoverAsync(DocumentHead document, CellBridgeActor actor, string publicBase,
+            CancellationToken cancellationToken) => inner.CanDiscoverAsync(document, actor, publicBase, cancellationToken);
+
+        public ValueTask<IReadOnlyDictionary<string, string>> GetPropertiesAsync(DocumentHead document, CellBridgeActor actor,
+            string publicBase, bool includeAccessToken, CancellationToken cancellationToken)
+        {
+            GetCalls++;
+            if (includeAccessToken) TicketRequests++;
+            return inner.GetPropertiesAsync(document, actor, publicBase, includeAccessToken, cancellationToken);
+        }
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        private DateTimeOffset _now = new(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
+        public override DateTimeOffset GetUtcNow() => _now;
+        internal void Advance(TimeSpan by) => _now += by;
+    }
+
+    private sealed class ExternalAuthority : IDocumentAuthorizationProvider
+    {
+        public string PolicyDomain => "tests:ocs";
+        internal bool CanWrite { get; set; } = true;
+        internal DocumentAuthorizationRequest? LastRequest { get; private set; }
+
+        public ValueTask<DocumentAuthorizationDecision> AuthorizeAsync(DocumentAuthorizationRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            LastRequest = request;
+            return ValueTask.FromResult(new DocumentAuthorizationDecision(request.Action != DocumentAction.Write || CanWrite));
+        }
+    }
+}

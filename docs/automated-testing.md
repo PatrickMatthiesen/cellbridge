@@ -69,6 +69,25 @@ both InMemory and PostgreSQL. They check decoded responses and resulting files,
 partition graphs and receipts. Codec and response-assembly tests keep independent
 binary and reference assertions.
 
+For the [experimental Excel endpoint](package-integration.md#experimental-excel-collaboration),
+run the following checks after building. The performance cases print allocated
+bytes and the content handles read and written for each operation. They count
+media reads separately from ZIP metadata and changed XML parts.
+
+```sh
+dotnet test tests/CellBridge.FssHttpB.Tests --filter FullyQualifiedName~Ocs
+dotnet test tests/CellBridge.FssHttp.Tests --filter FullyQualifiedName~Ocs -c Release --logger "console;verbosity=detailed"
+dotnet test tests/CellBridge.Client.Tests --filter "FullyQualifiedName~ExcelCollaborationCheckpoint|FullyQualifiedName~CompressedPackageEdit"
+dotnet test tests/CellBridge.Storage.Tests --filter FullyQualifiedName~OfficeCollaborationValidation
+```
+
+These are synthetic checks. For a live test use two authenticated Excel
+writers on a new single-sheet `.xlsx` file with AutoSave on. Check for OCS
+`JOIN_SESSION`, `GET_REVISION` and `UPDATE` requests. Confirm the peer shows
+the first cell change before the file revision advances. Save, download the
+workbook and verify the same cells after reopening in a new Excel process.
+Keep discovery responses, request headers and workbook payloads private.
+
 For selective reads and delta saves, `ChunkMapStreamTests` verifies physical
 and leaf digests, including failed retries. `IncrementalZipValidationTests`
 covers moved, changed, overlapping and oversized ZIP records. The HTTP tests

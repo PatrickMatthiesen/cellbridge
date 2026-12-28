@@ -88,9 +88,9 @@ public static class IndexedPartitionSavePreparer
         internal ValueTask<IndexedPreparedSave> PrepareAsync(SavePreparationRead preparation,
             DocumentActorAdmission admission, IReadOnlyDictionary<string, string> attributes, IIndexedSaveSource source,
             IContentStore content, StorageLimits limits, CancellationToken cancellationToken,
-            Func<DataElementPackage?, bool> canAppend) =>
+            Func<DataElementPackage?, bool> canAppend, OfficeCollaborationIndexBuilder? collaborationIndexBuilder = null) =>
             PrepareCoreAsync(preparation, operation, null, admission, attributes, source, content, limits,
-                cancellationToken, null, canAppend, snapshot);
+                cancellationToken, null, canAppend, snapshot, collaborationIndexBuilder: collaborationIndexBuilder);
     }
 
     private sealed record ProtocolSnapshot(IndexedGraphScope Scope, IReadOnlyDictionary<ExtendedId, DataElement> Elements,
@@ -134,7 +134,7 @@ public static class IndexedPartitionSavePreparer
         IReadOnlyDictionary<string, string> attributes, IIndexedSaveSource source, IContentStore content,
         StorageLimits limits, CancellationToken cancellationToken, DocumentWriteContext? writeContext,
         Func<DataElementPackage?, bool>? canAppend, ProtocolSnapshot? snapshot, ValidatedWholeFile? validatedFile = null,
-        DocumentPackage? historicalPackage = null)
+        DocumentPackage? historicalPackage = null, OfficeCollaborationIndexBuilder? collaborationIndexBuilder = null)
     {
         using var timing = CellBridgeMetrics.Measure(CellBridgePhase.GraphPreparation);
         var control = preparation.Control;
@@ -439,7 +439,8 @@ public static class IndexedPartitionSavePreparer
                     if (hostExtension is null)
                     {
                         zipIndex = await OfficePackageValidation.ValidateChunkedDocumentAsync(
-                            chunkStream, head.Path, limits.MaxDocumentBytes, preparation.CurrentZipIndex, cancellationToken);
+                            chunkStream, head.Path, limits.MaxDocumentBytes, preparation.CurrentZipIndex,
+                            cancellationToken, collaborationIndexBuilder);
                         await using var preserved = await PreservedMacroFile.PrepareAsync(preparation, chunkStream,
                             zipIndex.MacroPackage, head.Package.PackageDigest != packageDigest, source, content, limits, cancellationToken,
                             candidateIndex: zipIndex);
@@ -501,7 +502,7 @@ public static class IndexedPartitionSavePreparer
                         }
                         if (Convert.ToHexStringLower(flatHash.GetHashAndReset()) != expectedFlatSha256)
                             throw new StorageCorruptionException("The resolved graph disagrees with the validated whole-file upload.");
-                        zipIndex = validatedFile.Value.ValidatedZip?.ToIndex(chunkMap);
+                        zipIndex = validatedFile.Value.ValidatedZip?.ToIndex(chunkMap, preparation.CurrentZipIndex);
                         if ((zipIndex is null) != (hostExtension is not null))
                             throw new StorageCorruptionException("The whole-file validation does not match the document format.");
                     }
@@ -538,6 +539,9 @@ public static class IndexedPartitionSavePreparer
                     }
                     if (recordedDigest is not null)
                         zipIndex = zipIndex.ForRecordedDigest(recordedDigest);
+                }
+                packageDescriptor = new(head.ResourceId, head.LifecycleGeneration,
+                    checked(head.LatestRevisionNumber + 1), DocumentPackage.CurrentReconstructionVersion,
                 }
                 packageDescriptor = new(head.ResourceId, head.LifecycleGeneration,
                     checked(head.LatestRevisionNumber + 1), DocumentPackage.CurrentReconstructionVersion,

@@ -7,6 +7,12 @@ namespace CellBridge.FssHttpB.Tests;
 public sealed class OcsFrameCodecTests
 {
     [Fact]
+    public void HostVersionMatchesTheCobaltKnowledgeSerialAdvertisedToExcel()
+    {
+        Assert.Equal("KgnhZnsBN0y8qh354QbmegUkAAMFZABM+QgAAA==", OcsHostVersion.Encode(73513));
+    }
+
+    [Fact]
     public void ReadsAndWritesJsonAndOpaqueBlobFramesWithTerminator()
     {
         byte[] blobId = Enumerable.Repeat((byte)0xfb, 16).ToArray();
@@ -35,8 +41,7 @@ public sealed class OcsFrameCodecTests
         Assert.Equal((uint)OcsFrameType.Terminator,
             BinaryPrimitives.ReadUInt32BigEndian(encoded.AsSpan(encoded.Length - 16, 4)));
         Assert.Equal(0u, BinaryPrimitives.ReadUInt32BigEndian(encoded.AsSpan(encoded.Length - 12, 4)));
-        Assert.Equal(0u, BinaryPrimitives.ReadUInt32BigEndian(encoded.AsSpan(encoded.Length - 8, 4)));
-        Assert.Equal(0u, BinaryPrimitives.ReadUInt32BigEndian(encoded.AsSpan(encoded.Length - 4, 4)));
+        Assert.Equal(0UL, BinaryPrimitives.ReadUInt64BigEndian(encoded.AsSpan(encoded.Length - 8, 8)));
     }
 
     [Fact]
@@ -92,19 +97,20 @@ public sealed class OcsFrameCodecTests
     [Fact]
     public void RejectsTruncatedFramePayload()
     {
-        byte[] message = [..Header((uint)OcsFrameType.Json, 0, 0, 1)];
+        byte[] message = Header((uint)OcsFrameType.Json, 0, 1);
 
         Assert.Throws<InvalidDataException>(() => OcsFrameCodec.Read(message));
     }
 
     [Fact]
-    public void RejectsUnknownFrameTypeAndNonzeroReservedField()
+    public void RejectsUnknownFrameTypeAndChecksTheFullPayloadLength()
     {
-        byte[] unknownType = [..Header(4, 0, 0, 0), ..Terminator()];
-        byte[] nonzeroReserved = [..Header((uint)OcsFrameType.Json, 0, 1, 0), ..Terminator()];
+        byte[] unknownType = [..Header(4, 0, 0), ..Terminator()];
+        byte[] oversizedPayload = [..Header((uint)OcsFrameType.Json, 0, 1UL << 32), ..Terminator()];
 
         Assert.Throws<InvalidDataException>(() => OcsFrameCodec.Read(unknownType));
-        Assert.Throws<InvalidDataException>(() => OcsFrameCodec.Read(nonzeroReserved));
+        var error = Assert.Throws<InvalidDataException>(() => OcsFrameCodec.Read(oversizedPayload));
+        Assert.Contains("payload exceeds", error.Message);
     }
 
     [Fact]
@@ -112,7 +118,7 @@ public sealed class OcsFrameCodecTests
     {
         byte[] message =
         [
-            ..Header((uint)OcsFrameType.Blob, 1, 0, 0),
+            ..Header((uint)OcsFrameType.Blob, 1, 0),
             0xff,
             ..Terminator(),
         ];
@@ -125,7 +131,7 @@ public sealed class OcsFrameCodecTests
     [Fact]
     public void RequiresOneFinalTerminator()
     {
-        byte[] frame = Header((uint)OcsFrameType.Json, 0, 0, 0);
+        byte[] frame = Header((uint)OcsFrameType.Json, 0, 0);
         byte[] trailingBytes = [..Terminator(), 0];
         byte[] twoTerminators = [..Terminator(), ..Terminator()];
 
@@ -140,6 +146,11 @@ public sealed class OcsFrameCodecTests
         Assert.Throws<FormatException>(() => OcsFrameCodec.BlobReferenceToFrameName("AQID"));
         Assert.Throws<FormatException>(() => OcsFrameCodec.BlobReferenceToFrameName(
             " AAECAwQFBgcICQoLDA0ODw=="));
+        // The last four bits precede padding and must be zero.
+        Assert.Throws<FormatException>(() => OcsFrameCodec.BlobReferenceToFrameName(
+            "AAECAwQFBgcICQoLDA0ODx=="));
+        Assert.Throws<FormatException>(() => OcsFrameCodec.FrameNameToBlobReference(
+            """{"BlobId":"AAECAwQFBgcICQoLDA0ODx=="}"""));
         Assert.Throws<FormatException>(() => OcsFrameCodec.FrameNameToBlobReference(
             "{\"BlobId\":\"-_v7-_v7-_v7-_v7-_v7-w==\"}"));
         Assert.Throws<FormatException>(() => OcsFrameCodec.FrameNameToBlobReference(
@@ -155,11 +166,11 @@ public sealed class OcsFrameCodecTests
             maxNameBytes: 4,
             maxPayloadBytes: 8);
         byte[] oversizedName =
-        [..Header((uint)OcsFrameType.Json, 5, 0, 0), ..Encoding.UTF8.GetBytes("12345"), ..Terminator()];
+        [..Header((uint)OcsFrameType.Json, 5, 0), ..Encoding.UTF8.GetBytes("12345"), ..Terminator()];
         byte[] oversizedPayload =
-        [..Header((uint)OcsFrameType.Json, 0, 0, 9), ..new byte[9], ..Terminator()];
+        [..Header((uint)OcsFrameType.Json, 0, 9), ..new byte[9], ..Terminator()];
         byte[] tooManyFrames =
-        [..Header((uint)OcsFrameType.Json, 0, 0, 0), ..Header((uint)OcsFrameType.Json, 0, 0, 0), ..Terminator()];
+        [..Header((uint)OcsFrameType.Json, 0, 0), ..Header((uint)OcsFrameType.Json, 0, 0), ..Terminator()];
 
         Assert.Throws<InvalidDataException>(() => OcsFrameCodec.Read(new byte[129], limits));
         Assert.Throws<InvalidDataException>(() => OcsFrameCodec.Read(oversizedName, limits));
@@ -179,15 +190,14 @@ public sealed class OcsFrameCodecTests
             [new(OcsFrameType.Json, string.Empty, new byte[17])], bodyLimits));
     }
 
-    private static byte[] Header(uint type, uint nameLength, uint reserved, uint payloadLength)
+    private static byte[] Header(uint type, uint nameLength, ulong payloadLength)
     {
         byte[] header = new byte[16];
         BinaryPrimitives.WriteUInt32BigEndian(header, type);
         BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(4), nameLength);
-        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(8), reserved);
-        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(12), payloadLength);
+        BinaryPrimitives.WriteUInt64BigEndian(header.AsSpan(8), payloadLength);
         return header;
     }
 
-    private static byte[] Terminator() => Header((uint)OcsFrameType.Terminator, 0, 0, 0);
+    private static byte[] Terminator() => Header((uint)OcsFrameType.Terminator, 0, 0);
 }

@@ -93,13 +93,20 @@ public sealed record ValidatedZipIndex(
     internal const int MacroMainIdBudget = 4 * 1024;
     internal const int MacroOfficeDocumentTargetLimit = 1024;
 
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonPropertyName("ocs")]
+    internal ImmutableArray<string>? ProtectedCollaborationIds { get; init; }
+
+    public string ComputeDigest()
+    {
+
     public string ComputeDigest()
     {
         // Hash canonical UTF-8 directly. A large directory can have thousands
         // of entries even when the changed part is small.
         using var sha256 = SHA256.Create();
         using var sink = new CryptoStream(Stream.Null, sha256, CryptoStreamMode.Write);
-        JsonSerializer.Serialize(sink, this);
+        // The collaboration cache is authenticated separately and may be absent.
+        JsonSerializer.Serialize(sink, ProtectedCollaborationIds is null ? this : this with { ProtectedCollaborationIds = null });
         sink.FlushFinalBlock();
         return Convert.ToHexStringLower(sha256.Hash!);
     }
