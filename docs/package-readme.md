@@ -59,8 +59,9 @@ A confirmed `Conflict` means the server rejected the proposal.
 
 If a response was lost and the original proposal is still pending,
 keep the same session and retry that proposal. The raw `TryCommitAsync()`
-reports this in an `IOException`. Call it again with the original revision
-and package. For typed edits, use `RetryPendingCommitAsync()` for a pending
+returns `OutcomeUnknown` with `HasPendingCommit` set to true.
+Call it again with the original revision and package. For typed edits,
+use `RetryPendingCommitAsync()` for a pending
 package edit or `RetryPendingOperationAsync()` for an Excel or PowerPoint
 operation. If a retry reports HTTP 401 or 403, restore the original user's
 access first. Submitting a new edit can duplicate a change that the server
@@ -81,6 +82,11 @@ whether the edit is already present before submitting it again.
 For Word, a full query can verify a change from ZIP writer version 2.0 to
 4.5 on `word/document.xml` when every other byte matches. After a successful
 save, `GetSnapshot()` returns the verified bytes.
+
+If a binary stream header fails to parse during a query, report
+`CellBridgeQueryException.Context`. It identifies the query stage, partition,
+page index, reader buffer length and position without including the file URL
+or contents. The inner exception retains the parser call stack.
 
 `ExcelWorkbookSession` reads and edits `.xlsx` cells
 and reports conflicts when edits overlap. Automatic refresh in desktop Excel

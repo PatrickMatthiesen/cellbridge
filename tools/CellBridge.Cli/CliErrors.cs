@@ -35,6 +35,7 @@ internal static class CliErrors
         CellBridgeProtocolException { ErrorCode: "FileNotExistsOrCannotBeCreated" or "FileNotFound" } =>
             "The server could not find the document.",
         CellBridgeProtocolException => "The server rejected the Office request. Check the document URL and permissions.",
+        CellBridgeQueryException query => query.Context,
         JsonException => "Invalid JSON. Check the command syntax and quote strings with double quotes.",
         XmlException or InvalidDataException or OpenXmlPackageException => "Invalid document or server response. Check the URL, file format and sign-in settings.",
         FileNotFoundException or DirectoryNotFoundException => "Script file not found. Check --script.",

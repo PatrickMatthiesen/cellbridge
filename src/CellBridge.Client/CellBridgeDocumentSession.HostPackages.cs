@@ -106,11 +106,6 @@ public sealed partial class CellBridgeDocumentSession
                     HostEdit = new(update, expected, digest, operationKey),
                 };
             }
-            else if (!_joinedAsWriter)
-            {
-                await JoinWriterAsync(cancellationToken);
-            }
-
             var result = await ExecuteSaveAsync(current, pending, cancellationToken);
             if (result.Succeeded)
                 await NotifySavedAsync(CancellationToken.None);

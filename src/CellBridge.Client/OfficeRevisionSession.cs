@@ -192,27 +192,24 @@ internal sealed class OfficeRevisionSession<T> where T : class
         {
             (result, committed) = await _document.CommitOfficeUpdateAsync(proposal.Revision, proposal.Package, cancellationToken).ConfigureAwait(false);
         }
-        catch (IOException error) when (!cancellationToken.IsCancellationRequested)
-        {
-            if (!RememberPending(proposal))
-                throw;
-            return new(OfficeWriteStatus.OutcomeUnknown, Current.Revision, [],
-                Detail: CellBridgeDocumentSession.DescribePendingOfficeSave(error));
-        }
         catch
         {
-            RememberPending(proposal);
+            bool pending = _document.HasPendingOfficeUpdate(proposal.Revision, proposal.Package);
+            Volatile.Write(ref _pending, pending ? proposal : null);
+            if (!pending)
+                UpdateCacheBudget(0);
             throw;
         }
 
-        Volatile.Write(ref _pending, null);
+        Volatile.Write(ref _pending, result.HasPendingCommit ? proposal : null);
         if (committed is not null)
         {
             Remember(committed);
             return new(OfficeWriteStatus.Success, result.Revision, [], proposal.AddedSlideId);
         }
 
-        UpdateCacheBudget(0);
+        if (!result.HasPendingCommit)
+            UpdateCacheBudget(0);
         if (result.Status == CellBridgeCommitStatus.Conflict)
             return null;
         var status = result.Status switch
@@ -222,16 +219,7 @@ internal sealed class OfficeRevisionSession<T> where T : class
             CellBridgeCommitStatus.ContentMismatch => OfficeWriteStatus.ContentMismatch,
             _ => throw new InvalidOperationException("The document session did not return a committed package."),
         };
-        return new(status, result.Revision, [], Detail: result.Detail);
-    }
-
-    private bool RememberPending(Proposal proposal)
-    {
-        var pending = _document.HasPendingOfficeUpdate(proposal.Revision, proposal.Package);
-        Volatile.Write(ref _pending, pending ? proposal : null);
-        if (!pending)
-            UpdateCacheBudget(0);
-        return pending;
+        return new(status, result.Revision, [], Detail: result.OfficeDetail);
     }
 
     private async Task SyncForEditAsync(CancellationToken cancellationToken, OfficePackageRevision? keep = null)

@@ -101,7 +101,7 @@ public sealed partial class ExcelWorkbookSession
             return PendingOperationOutcome();
         }
 
-        return OperationCommitResult(commit, proposal.AddedSheetId);
+        return commit.HasPendingCommit ? PendingOperationOutcome() : OperationCommitResult(commit, proposal.AddedSheetId);
     }
 
     private ExcelDocumentResult OperationCommitResult(CellBridgeCommitResult commit, uint? addedSheetId = null) => commit.Status switch

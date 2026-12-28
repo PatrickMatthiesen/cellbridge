@@ -241,14 +241,20 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
     }
 
     /// <summary>Attempts to commit one package against the supplied revision.</summary>
-    /// <remarks>If an <see cref="IOException"/> reports a pending save, retry on this session with the same
-    /// revision and package. For any failure other than <see cref="CellBridgeCommitStatus.Conflict"/>, read
+    /// <remarks>If <see cref="CellBridgeCommitResult.HasPendingCommit"/> is true, retry on this session with
+    /// the original revision and package. For other failures except <see cref="CellBridgeCommitStatus.Conflict"/>, read
     /// <see cref="CellBridgeCommitResult.Detail"/> and sync and inspect the document before resubmitting.
     /// A verified Word save can have a normalized ZIP writer version. Use <see cref="GetSnapshot"/> for
     /// the accepted bytes.</remarks>
     public async Task<CellBridgeCommitResult> TryCommitAsync(string expectedRevision, ReadOnlyMemory<byte> package,
-        CancellationToken cancellationToken = default) =>
-        (await TryCommitAsync(expectedRevision, package, _options.HostManagedCommit.HasValue, cancellationToken)).Result;
+        CancellationToken cancellationToken = default)
+    {
+        var (result, _) = await TryCommitAsync(expectedRevision, package, _options.HostManagedCommit.HasValue, cancellationToken);
+        return result.HasPendingCommit
+            ? result with { Detail = result.Detail + " Retry on this session with the original revision and package. " +
+                "Submitting a new edit could duplicate the change." }
+            : result;
+    }
 
     private async Task<(CellBridgeCommitResult Result, OfficePackageRevision? Committed)> TryCommitAsync(
         string expectedRevision, ReadOnlyMemory<byte> package,
@@ -306,11 +312,6 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
                 request.ExpectedPackage = _options.HostManagedCommit?.ExpectedPackage;
                 _pending = pending = new(expectedRevision, bytes, binary, request);
             }
-            else if (!_joinedAsWriter)
-            {
-                await JoinWriterAsync(cancellationToken);
-            }
-
             var result = await ExecuteSaveAsync(current, pending, cancellationToken);
             if (result.Succeeded && !_options.HostManagedCommit.HasValue)
                 await NotifySavedAsync(CancellationToken.None);
@@ -387,6 +388,8 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (!_joinedAsWriter)
+                    await JoinWriterAsync(cancellationToken);
                 outer = await SendSingleAsync(pending.Request, cancellationToken, pending);
                 if (outer.FailedCoalesceHResult is { } hresult)
                 {
@@ -420,7 +423,7 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
                 if (!pending.HadAmbiguousResponse)
                     _pending = null;
                 else if (error is not (OperationCanceledException or OutOfMemoryException))
-                    throw UnknownSaveOutcome(error);
+                    return UnknownSaveOutcome(current.Revision, error);
                 throw;
             }
             catch (HttpRequestException error) when (error.StatusCode is HttpStatusCode.RequestEntityTooLarge
@@ -429,7 +432,7 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
                 // CellStorage checks authorization and body size before executing subrequests.
                 // A rejection on retry cannot tell us whether the original upload committed.
                 if (pending.HadAmbiguousResponse)
-                    throw UnknownSaveOutcome(error);
+                    return UnknownSaveOutcome(current.Revision, error);
                 _pending = null;
                 throw;
             }
@@ -438,7 +441,7 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
                 if (error.ErrorCode == "InvalidCoauthSession")
                     _joinedAsWriter = false;
                 if (pending.HadAmbiguousResponse)
-                    throw UnknownSaveOutcome(error);
+                    return UnknownSaveOutcome(current.Revision, error);
                 _pending = null;
                 throw;
             }
@@ -450,7 +453,7 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
                     error is OperationCanceledException && cancellationToken.IsCancellationRequested)
                     throw;
                 if (attempt != 0 || _options.HostManagedCommit.HasValue || cancellationToken.IsCancellationRequested)
-                    throw UnknownSaveOutcome(error);
+                    return UnknownSaveOutcome(current.Revision, error);
                 // Resubmit the original request object, including its proposal ID and binary payload.
             }
         }
@@ -1261,9 +1264,10 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
             ? $"reported CoalesceHResult {code.ToString(CultureInfo.InvariantCulture)}."
             : "reported a malformed CoalesceHResult.";
 
-    internal static string DescribeSaveFailure(Exception error) => error switch
+    private static string DescribeSaveFailure(Exception error) => error switch
     {
         SaveVerificationException verification => verification.Message,
+        CellBridgeQueryException query => query.Context,
         HttpRequestException { StatusCode: { } status } => $"The Office service returned HTTP {(int)status}.",
         TimeoutException or HttpRequestException { InnerException: OperationCanceledException or TimeoutException } =>
             "The Office request timed out.",
@@ -1277,13 +1281,12 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
         _ => "The request failed before a usable response was available.",
     };
 
-    internal static string DescribePendingOfficeSave(IOException error) =>
-        $"The original upload may have been applied. {DescribeSaveFailure(error.InnerException ?? error)} " +
-        "The proposal is still pending. Use RetryPendingCommitAsync() to retry it. A new edit could duplicate the change.";
-
-    private static IOException UnknownSaveOutcome(Exception error) =>
-        new($"The original upload may have been applied. {DescribeSaveFailure(error)} The proposal is still pending. " +
-            "Retry on this session with the original revision and package. Submitting a new edit could duplicate the change.", error);
+    private static CellBridgeCommitResult UnknownSaveOutcome(string revision, Exception error) =>
+        new(CellBridgeCommitStatus.OutcomeUnknown, revision)
+        {
+            HasPendingCommit = true,
+            Detail = $"The original upload may have been applied. {DescribeSaveFailure(error)} The proposal is still pending.",
+        };
 
     private class SaveVerificationException(string message) : IOException(message);
     private sealed class ContentMismatchException(string message) : SaveVerificationException(message);

@@ -196,18 +196,15 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
         {
             (result, committed) = await _document.CommitOfficeUpdateAsync(proposal.Revision, proposal.Package, cancellationToken);
         }
-        catch (Exception error)
+        catch
         {
             _unresolved = _document.HasPendingOfficeUpdate(proposal.Revision, proposal.Package) ? proposal : null;
-            if (_unresolved is { IsTyped: false } && error is IOException lost && !cancellationToken.IsCancellationRequested)
-                return new(CellBridgeCommitStatus.OutcomeUnknown, proposal.Revision)
-                {
-                    Detail = CellBridgeDocumentSession.DescribePendingOfficeSave(lost),
-                };
             throw;
         }
 
-        _unresolved = null;
+        _unresolved = result.HasPendingCommit ? proposal : null;
+        if (result.HasPendingCommit)
+            return result;
         _commitRequiringSync = result.Status is CellBridgeCommitStatus.Committed or CellBridgeCommitStatus.Conflict
             ? null : result;
         if (committed is not null)
@@ -270,7 +267,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
         CellBridgeCommitStatus.AcknowledgedButUnverified => new(ExcelWriteStatus.AcknowledgedButUnverified,
             result.Revision, [], result.Detail),
         CellBridgeCommitStatus.ContentMismatch => new(ExcelWriteStatus.ContentMismatch, result.Revision, [], result.Detail),
-        CellBridgeCommitStatus.OutcomeUnknown => new(ExcelWriteStatus.OutcomeUnknown, result.Revision, [], result.Detail),
+        CellBridgeCommitStatus.OutcomeUnknown => new(ExcelWriteStatus.OutcomeUnknown, result.Revision, [], result.OfficeDetail),
         _ => throw new InvalidOperationException("The Office provider returned an unexpected commit status."),
     };
 

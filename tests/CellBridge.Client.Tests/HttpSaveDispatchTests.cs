@@ -55,7 +55,12 @@ public sealed class HttpSaveDispatchTests
         if (cancel)
             await Assert.ThrowsAnyAsync<OperationCanceledException>(SaveAsync);
         else if (lostResponse)
-            await Assert.ThrowsAsync<IOException>(SaveAsync);
+        {
+            var result = await SaveAsync();
+            Assert.Equal(CellBridgeCommitStatus.OutcomeUnknown, result.Status);
+            Assert.True(result.HasPendingCommit);
+            Assert.DoesNotContain("private token failure", result.Detail);
+        }
         else
             await Assert.ThrowsAsync<HttpRequestException>(SaveAsync);
         Assert.True(failed);
@@ -67,7 +72,7 @@ public sealed class HttpSaveDispatchTests
             if (!cancel)
             {
                 failed = false;
-                await Assert.ThrowsAsync<IOException>(SaveAsync);
+                Assert.True((await SaveAsync()).HasPendingCommit);
                 Assert.Single(handler.Uploads);
             }
             await Assert.ThrowsAsync<InvalidOperationException>(() => session.SyncRevisionAsync());

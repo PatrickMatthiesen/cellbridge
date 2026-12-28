@@ -33,7 +33,7 @@ public enum CellBridgeCommitStatus
 {
     Committed,
     Conflict,
-    /// <summary>A retry conflicted after a lost response. The original upload may have succeeded.</summary>
+    /// <summary>The original upload may have succeeded. Check <see cref="CellBridgeCommitResult.HasPendingCommit"/>.</summary>
     OutcomeUnknown,
     /// <summary>The server acknowledged the upload, but persistence could not be verified.</summary>
     AcknowledgedButUnverified,
@@ -44,8 +44,24 @@ public enum CellBridgeCommitStatus
 public sealed record CellBridgeCommitResult(CellBridgeCommitStatus Status, string Revision)
 {
     public bool Succeeded => Status == CellBridgeCommitStatus.Committed;
+    /// <summary>The session retained the original proposal for an identical retry.</summary>
+    public bool HasPendingCommit { get; init; }
     /// <summary>Further information about an indeterminate save, when available.</summary>
     public string? Detail { get; init; }
+
+    internal string? OfficeDetail => HasPendingCommit
+        ? Detail + " Use RetryPendingCommitAsync() to retry it. A new edit could duplicate the change."
+        : Detail;
+}
+
+/// <summary>A binary reader failed while processing a QueryChanges response.</summary>
+public sealed class CellBridgeQueryException : IOException
+{
+    internal CellBridgeQueryException(string context, Exception cause) : base($"{context} {cause.Message}", cause) =>
+        Context = context;
+
+    /// <summary>The query stage, partition, page and reader bounds, without payload or server text.</summary>
+    public string Context { get; }
 }
 
 public sealed class CellBridgeProtocolException(string errorCode, string? detail = null)

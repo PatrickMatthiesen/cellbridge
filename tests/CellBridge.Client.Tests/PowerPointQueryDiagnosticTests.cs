@@ -40,7 +40,7 @@ public sealed class PowerPointQueryDiagnosticTests
             outer.SubResponseDataBase64 = bytes;
         }, decodeInTransport);
 
-        var failure = await Assert.ThrowsAsync<InvalidDataException>(() =>
+        var failure = await Assert.ThrowsAsync<CellBridgeQueryException>(() =>
             CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, Reader));
 
         AssertContext(failure, "FSSHTTPB response parsing", "file", 1, bufferLength, headerOffset,
@@ -63,7 +63,7 @@ public sealed class PowerPointQueryDiagnosticTests
             outer.SetBinaryResponse(binary);
         });
 
-        var failure = await Assert.ThrowsAsync<InvalidDataException>(() =>
+        var failure = await Assert.ThrowsAsync<CellBridgeQueryException>(() =>
             CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, Reader));
 
         AssertContext(failure, "client knowledge parsing", "metadata", 0, knowledge.Length, 0,
@@ -86,18 +86,18 @@ public sealed class PowerPointQueryDiagnosticTests
             outer.SetBinaryResponse(binary);
         });
 
-        var failure = await Assert.ThrowsAsync<InvalidDataException>(() =>
+        var failure = await Assert.ThrowsAsync<CellBridgeQueryException>(() =>
             CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, Reader));
 
         AssertContext(failure, "partition graph resolution after the final response", "file", 0, malformed.Length, 0, parser);
         Assert.Equal(1, transport.PageCount);
     }
 
-    private static void AssertContext(InvalidDataException failure, string stage, string partition, int page,
+    private static void AssertContext(CellBridgeQueryException failure, string stage, string partition, int page,
         int bufferLength, int position, string parser)
     {
-        Assert.Contains($"QueryChanges failed in {stage} ({partition} partition, page index {page}).", failure.Message);
-        Assert.Contains($"reader buffer length {bufferLength}, position {position}.", failure.Message);
+        Assert.Contains($"QueryChanges failed in {stage} ({partition} partition, page index {page}).", failure.Context);
+        Assert.Contains($"reader buffer length {bufferLength}, position {position}.", failure.Context);
         Assert.Contains("Invalid stream object header start type 3", failure.Message);
         var cause = Assert.IsType<InvalidDataException>(failure.InnerException);
         Assert.Contains("Invalid stream object header start type 3", cause.Message);

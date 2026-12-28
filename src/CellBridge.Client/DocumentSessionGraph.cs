@@ -31,15 +31,9 @@ internal sealed class DocumentSessionGraph
 
     internal readonly record struct QueryPageContext(string Partition, int Index)
     {
-        internal Exception WrapReadFailure(string stage, StreamObjectHeaderStart.ReadFailure failure, Exception error)
-        {
-            string message = $"QueryChanges failed in {stage} ({Partition} partition, page index {Index}). " +
-                $"Stream object header start reader buffer length {failure.BufferLength}, position {failure.Position}. " +
-                error.Message;
-            return error is EndOfStreamException
-                ? new EndOfStreamException(message, error)
-                : new InvalidDataException(message, error);
-        }
+        internal CellBridgeQueryException WrapReadFailure(string stage, StreamObjectHeaderStart.ReadFailure failure, Exception error) =>
+            new($"QueryChanges failed in {stage} ({Partition} partition, page index {Index}). " +
+                $"Stream object header start reader buffer length {failure.BufferLength}, position {failure.Position}.", error);
     }
 
     internal sealed class QueryPages(DocumentSessionGraph? current, long maxBytes)

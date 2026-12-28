@@ -571,7 +571,7 @@ public sealed class DocumentSessionScenarioTests
         await using (peer = await CellBridgeDocumentSession.OpenAsync(host.PeerTransport, host.DocumentUrl,
             new() { Mode = CellBridgeDocumentSessionMode.EagerWriter }))
         {
-            await Assert.ThrowsAsync<IOException>(() => first.TryCommitAsync(revision, secondEdit));
+            Assert.True((await first.TryCommitAsync(revision, secondEdit)).HasPendingCommit);
             Assert.Single((await host.ReadControlAsync(document.ResourceId)).Coordination.SchemaOwners);
             Assert.True((await first.TryCommitAsync(revision, secondEdit)).Succeeded);
         }
@@ -1354,12 +1354,14 @@ public sealed class DocumentSessionScenarioTests
         await using var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
             new() { Mode = CellBridgeDocumentSessionMode.EagerWriter });
         var revision = session.GetSnapshot().Revision;
-        var error = await Assert.ThrowsAsync<IOException>(() => session.TryCommitAsync(revision, changed));
-        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, Assert.IsType<HttpRequestException>(error.InnerException).StatusCode);
-        Assert.Contains("The original upload may have been applied. The Office service returned HTTP 413.", error.Message);
-        Assert.Contains("Retry on this session with the original revision and package.", error.Message);
-        Assert.Contains("Submitting a new edit could duplicate the change.", error.Message);
-        Assert.DoesNotContain("Request rejected before execution.", error.Message);
+        var result = await session.TryCommitAsync(revision, changed);
+        Assert.Equal(CellBridgeCommitStatus.OutcomeUnknown, result.Status);
+        Assert.True(result.HasPendingCommit);
+        Assert.Equal(revision, result.Revision);
+        Assert.Contains("The original upload may have been applied. The Office service returned HTTP 413.", result.Detail);
+        Assert.Contains("Retry on this session with the original revision and package.", result.Detail);
+        Assert.Contains("Submitting a new edit could duplicate the change.", result.Detail);
+        Assert.DoesNotContain("Request rejected before execution.", result.Detail);
         await Assert.ThrowsAsync<InvalidOperationException>(() => session.SyncAsync());
         Assert.True((await session.TryCommitAsync(revision, changed)).Succeeded);
         Assert.Equal(3, transport.Payloads.Count);
