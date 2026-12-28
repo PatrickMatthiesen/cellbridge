@@ -256,6 +256,9 @@ public sealed partial class InMemoryDocumentRepository
                 prunedBytes = checked(prunedBytes + Bytes(expired));
                 prunedThrough = Math.Max(prunedThrough, expired.RevisionNumber);
             }
+            var prunedIndexes = PlanPackageIndexPruning(entry, publication.Package ?? entry.Head.Package, pruning, cancellationToken);
+            foreach (var digest in prunedIndexes)
+                prunedBytes = checked(prunedBytes + Bytes(entry.PackageIndexes[digest]));
             var metadataBytes = checked(PublicationMetadataDelta(entry, publication, delivery) + controlMetadata - prunedBytes);
             var charged = publication with { CounterChange = publication.CounterChange with { StoredBytes = metadataBytes } };
             var counters = DocumentPublicationRules.NextCounters(entry.Head.Counters with
@@ -297,10 +300,28 @@ public sealed partial class InMemoryDocumentRepository
             entry.MetadataBytes = checked(entry.MetadataBytes + metadataBytes);
             entry.PhysicalBytes = checked(entry.PhysicalBytes + newPhysicalBytes);
             for (var i = pruning.Count - 1; i >= 0; i--) entry.Revisions.RemoveAt(pruning[i]);
+            foreach (var digest in prunedIndexes) entry.PackageIndexes.Remove(digest);
             Volatile.Write(ref entry.Head, next);
             return new(PublicationStatus.Accepted, next) { Receipt = publication.Receipt };
         }
         finally { entry.Guard.Release(); }
+    }
+
+    private static string[] PlanPackageIndexPruning(Entry entry, DocumentPackage nextPackage, IReadOnlyList<int> pruning,
+        CancellationToken ct)
+    {
+        if (pruning.Count == 0) return [];
+
+        var liveDigests = new HashSet<string>(StringComparer.Ordinal) { nextPackage.PackageDigest };
+        foreach (var delivery in entry.Deliveries.Values)
+            liveDigests.Add(delivery.Package.PackageDigest);
+        var expired = pruning.ToHashSet();
+        for (var i = 0; i < entry.Revisions.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!expired.Contains(i)) liveDigests.Add(entry.Revisions.Values[i].Package.PackageDigest);
+        }
+        return entry.PackageIndexes.Keys.Where(digest => !liveDigests.Contains(digest)).ToArray();
     }
 
     private IReadOnlyList<int> PlanRevisionPruning(Entry entry, CancellationToken ct)

@@ -20,7 +20,8 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         }
         // The public input may still belong to its caller. Keep validation and
         // insertion bound to this owned copy, including across database awaits.
-        var owned = contents.Select(item => (ReadOnlyMemory<byte>)item.ToArray()).ToArray();
+        var owned = contents is PreparedContentBatch
+            ? contents : contents.Select(item => (ReadOnlyMemory<byte>)item.ToArray()).ToArray();
         DocumentContent<TContext>.PreparedWriteBatch prepared;
         using (CellBridgeMetrics.Measure(CellBridgePhase.ContentHashing))
             prepared = writer.PrepareWriteBatch(owned, ct);

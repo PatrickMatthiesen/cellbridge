@@ -11,6 +11,7 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="CellBridge.FssHttp.Tests" />
+    <InternalsVisibleTo Include="CellBridge.Mcp.AspNetCore" />
     <InternalsVisibleTo Include="CellBridge.Storage.Tests" />
   </ItemGroup>
 </Project>

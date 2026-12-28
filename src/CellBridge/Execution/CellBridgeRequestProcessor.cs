@@ -28,12 +28,17 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
         ExecuteAsync(request, publicOrigin, actor, cancellationToken, "");
 
     /// <summary>Executes using application-relative state paths beneath a decoded HTTP mount path.</summary>
-    public async Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request, string publicOrigin,
-        CellBridgeActor actor, CancellationToken cancellationToken, string applicationPathBase)
+    public Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request, string publicOrigin,
+        CellBridgeActor actor, CancellationToken cancellationToken, string applicationPathBase) =>
+        ExecuteAsync(request, publicOrigin, actor, cancellationToken, applicationPathBase, null);
+
+    internal async Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request, string publicOrigin,
+        CellBridgeActor actor, CancellationToken cancellationToken, string applicationPathBase, QueryResponseSpool? querySpool)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(actor);
         var expectedPackage = request.ExpectedPackage;
+        var expectedHostPackage = request.ExpectedHostPackage;
         if (!Uri.TryCreate(publicOrigin, UriKind.Absolute, out var origin) ||
             origin.Scheme is not ("http" or "https") || origin.UserInfo.Length != 0 ||
             origin.Query.Length != 0 || origin.Fragment.Length != 0 || origin.AbsolutePath != "/" ||
@@ -46,6 +51,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
         var accepted = ImmutableArray.CreateBuilder<AcceptedSave>();
         bool hasAcceptedSave = false;
         FssHttpResponse? currentResponse = null;
+        var files = querySpool is null ? null : new List<(Guid Id, string RequestUrl, FssHttpResponse Response)>();
         // WebUrl must be same-origin with the request ([MS-FSSHTTP] 2.2.3.6).
         var response = new CellStorageResponse
         {
@@ -97,6 +103,7 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                 var currentIdentity = await service.RevalidateAfterAuthorizationAsync(initial!, cancellationToken);
                 var canRead = currentIdentity is not null && service.Access(fileActor, currentIdentity).HasFlag(DocumentAccess.Read);
                 if (currentIdentity is not null) doc = currentIdentity;
+                files?.Add((doc.ResourceId, fileRequest.Url, fileResponse));
                 fileResponse.Url = canRead ? DocumentRequestResolver.CanonicalUrl(doc, publicBase) : fileRequest.Url;
                 fileResponse.IntervalOverride = 0;
                 fileResponse.ResourceId = canRead ? doc.ResourceId.ToString("N") : null;
@@ -143,7 +150,8 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                         else if (subRequest.Type == SubRequestType.Cell)
                         {
                             var cell = await HandleCellSubRequest(service, doc.ResourceId, subRequest, subResponse, log,
-                                operationActor, accepted, expectedPackage, cancellationToken, singleOperation ? doc : null);
+                                operationActor, accepted, expectedPackage, expectedHostPackage, cancellationToken, singleOperation ? doc : null,
+                                querySpool);
                             executedHead = cell?.State;
                             hasAcceptedSave |= cell?.HasAcceptedSave ?? false;
                             if (cell?.IsCancelled == true)
@@ -169,7 +177,9 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                             }
                         }
                     }
-                    catch (Exception ex) when (ex is IOException or InvalidOperationException or KeyNotFoundException)
+                    catch (Exception ex) when (ex is IOException or InvalidOperationException or KeyNotFoundException ||
+                        ex is (UnauthorizedAccessException or InvalidDataException) && subRequest.Type == SubRequestType.Cell &&
+                        querySpool?.ObservedQueries.ContainsKey(doc.ResourceId) == true)
                     {
                         if (ex is AcceptedSaveException partial) accepted.AddRange(partial.AcceptedSaves);
                         log.LogError(ex, "Storage operation failed for resource {ResourceId}", doc.ResourceId);
@@ -201,6 +211,34 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
                     fileResponse.Url = DocumentRequestResolver.CanonicalUrl(latest, publicBase);
             }
 
+            if (querySpool is not null)
+            {
+                await querySpool.FlushAsync(cancellationToken);
+                // Later subrequests can perform more storage reads, including
+                // ones that failed. Recheck all staged query resources after them.
+                var denied = new HashSet<Guid>();
+                foreach (var (id, observed) in querySpool.ObservedQueries)
+                {
+                    if (!await service.RevalidateDocumentReadAsync(actor, observed, cancellationToken))
+                        denied.Add(id);
+                }
+                foreach (var (id, requestUrl, file) in files!)
+                {
+                    if (!denied.Contains(id)) continue;
+                    file.Url = requestUrl;
+                    file.ResourceId = null;
+                    for (int i = 0; i < file.SubResponses.Count; i++)
+                    {
+                        var sub = file.SubResponses[i];
+                        file.SubResponses[i] = new()
+                        {
+                            Type = sub.Type, SubRequestToken = sub.SubRequestToken,
+                            ErrorCode = "FileUnauthorizedAccess",
+                            HResult = CellBridgeAuthorization.AccessDeniedHResult.ToString(),
+                        };
+                    }
+                }
+            }
             cancellationToken.ThrowIfCancellationRequested();
             return new(response, accepted.ToImmutable());
         }
@@ -299,7 +337,8 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
         FssHttpSubRequest subRequest,
         FssHttpSubResponse subResponse,
         ILogger log, CellBridgeActor actor, ImmutableArray<AcceptedSave>.Builder accepted,
-        DocumentPackage? expectedPackage, CancellationToken cancellationToken, DocumentHead? resolved)
+        DocumentPackage? expectedPackage, DocumentPackage? expectedHostPackage, CancellationToken cancellationToken, DocumentHead? resolved,
+        QueryResponseSpool? querySpool)
     {
 
         if (!TryResolvePartition(subRequest, out var partitionKind))
@@ -357,7 +396,8 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
         // DataElement.Deserialize detached each payload from the caller's SOAP/MTOM
         // bytes. The decoded graph stays private to this operation, including retries.
         var execution = await service.ExecuteAsync(resourceId, partitionKind, fsshttpbRequest,
-            subRequest.SubRequestDataAttributes, actor, expectedPackage, cancellationToken, resolved, ownsPackage: true);
+            subRequest.SubRequestDataAttributes, actor, expectedPackage, cancellationToken, resolved, ownsPackage: true,
+            querySpool: querySpool, expectedHostPackage: expectedHostPackage);
         accepted.AddRange(execution.AcceptedSaves);
         if (execution.IsCancelled)
         {
@@ -379,11 +419,16 @@ public sealed class CellBridgeRequestProcessor(CellBridgeDocumentService service
             subResponse.SubResponseDataAttributes["LastModifiedTime"] = execution.State.ModifiedUtc.ToFileTimeUtc().ToString();
             subResponse.SubResponseDataAttributes["ModifiedBy"] = execution.State.Security.ModifiedBy?.Login ?? "unknown";
         }
-        subResponse.SetBinaryResponse(fsshttpbResponse);
+        if (querySpool?.PrepareAttachment(fsshttpbResponse, cancellationToken) is { } attachment)
+            subResponse.SetStreamedBinaryResponse(fsshttpbResponse, attachment);
+        else
+            subResponse.SetBinaryResponse(fsshttpbResponse);
         var length = subResponse.BinaryLength;
-        if (log.IsEnabled(LogLevel.Debug) && length <= 64 * 1024)
+        if (!(querySpool?.ObservedQueries.ContainsKey(resourceId) ?? false) &&
+            log.IsEnabled(LogLevel.Debug) && length <= 64 * 1024)
         {
-            var inspection = FsshttpbResponseInspector.Inspect(subResponse.SubResponseDataBase64!);
+            var inspection = FsshttpbResponseInspector.Inspect(
+                fsshttpbResponse.ToByteArray(FsshttpbSerializationProfile.SharePoint13_11));
             log.LogDebug(
                 "Cell response dump token={Token} partition={Partition}:{NewLine}{Dump}",
                 subRequest.SubRequestToken,

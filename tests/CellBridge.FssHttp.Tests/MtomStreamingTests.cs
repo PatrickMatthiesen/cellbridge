@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.IO.Pipelines;
 using System.Text;
 using System.Xml.Linq;
 using CellBridge.FssHttp;
@@ -133,6 +135,63 @@ public sealed class MtomStreamingTests
         Assert.Equal("", data[2].Value);
         Assert.Equal("AQID", data[3].Value);
         Assert.Single(xml.Descendants(), e => e.Name.LocalName == "Results");
+    }
+
+    [Fact]
+    public async Task HttpWritesCoalesceFramingAndObserveBackpressureAtTheBlockLimit()
+    {
+        var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        using var output = new MtomPipeStream(pipe.Writer);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var payload = new byte[MtomPipeStream.FlushBytes + 29];
+        new Random(7).NextBytes(payload);
+        for (int i = 0; i < 30; i++) await output.WriteAsync(payload.AsMemory(i, 1), deadline.Token);
+        Assert.False(pipe.Reader.TryRead(out _));
+
+        var write = output.WriteAsync(payload.AsMemory(30), deadline.Token).AsTask();
+        var block = await pipe.Reader.ReadAsync(deadline.Token);
+        Assert.False(write.IsCompleted);
+        Assert.True(payload.AsSpan(0, MtomPipeStream.FlushBytes).SequenceEqual(block.Buffer.ToArray()));
+        // The small framing writes can share one segment. The payload should
+        // fit in at most one more, even when the first segment is nearly full.
+        int segments = 0;
+        foreach (var segment in block.Buffer)
+            if (!segment.IsEmpty) segments++;
+        Assert.InRange(segments, 1, 2);
+        pipe.Reader.AdvanceTo(block.Buffer.End);
+        await write;
+
+        var flush = output.FlushAsync(deadline.Token);
+        var tail = await pipe.Reader.ReadAsync(deadline.Token);
+        Assert.True(payload.AsSpan(MtomPipeStream.FlushBytes).SequenceEqual(tail.Buffer.ToArray()));
+        pipe.Reader.AdvanceTo(tail.Buffer.End);
+        await flush;
+        await pipe.Writer.CompleteAsync();
+        await pipe.Reader.CompleteAsync();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HttpWritesStopOnCancellationOrReaderCompletion(bool cancel)
+    {
+        var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        using var output = new MtomPipeStream(pipe.Writer);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var write = output.WriteAsync(new byte[MtomPipeStream.FlushBytes + 1], deadline.Token).AsTask();
+        Assert.False(write.IsCompleted);
+        if (cancel)
+        {
+            pipe.Writer.CancelPendingFlush();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write);
+            await pipe.Reader.CompleteAsync();
+        }
+        else
+        {
+            await pipe.Reader.CompleteAsync();
+            await Assert.ThrowsAsync<IOException>(() => write);
+        }
+        await pipe.Writer.CompleteAsync();
     }
 
     [Fact]

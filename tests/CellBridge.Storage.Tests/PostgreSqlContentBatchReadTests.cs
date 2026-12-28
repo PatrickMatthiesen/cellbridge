@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Security.Cryptography;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.PostgreSql;
+using CellBridge.Tests;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 
@@ -43,9 +44,10 @@ public sealed class PostgreSqlContentBatchReadTests
                 handles.Add(handle);
                 expected.Add(handle.Key, bytes);
             }
+            var options = new DbContextOptionsBuilder<CellBridgeDbContext>().UseNpgsql(source).Options;
             var commands = new ReadCommands();
-            var store = new PostgreSqlContentStore(new DbContextOptionsBuilder<CellBridgeDbContext>()
-                .UseNpgsql(source).AddInterceptors(commands).Options);
+            var store = new PostgreSqlContentStore(new DbContextOptionsBuilder<CellBridgeDbContext>(options)
+                .AddInterceptors(commands).Options);
             // Call the provider directly to verify it also bounds requests that bypass the extension.
             var result = await store.ReadManyAsync(handles.Concat(handles).ToArray());
             Assert.Equal(4, commands.Sql.Count);
@@ -55,6 +57,14 @@ public sealed class PostgreSqlContentBatchReadTests
             commands.Sql.Clear();
             Assert.Empty(await store.ReadManyAsync([]));
             Assert.Empty(commands.Sql);
+            var efCommands = new List<string>();
+            var sequential = new PostgreSqlContentStore(new DbContextOptionsBuilder<CellBridgeDbContext>(options)
+                .LogTo((id, _) => id == RelationalEventId.CommandExecuted,
+                    data => efCommands.Add(((CommandExecutedEventData)data).Command.CommandText)).Options);
+            // EF executes both queries with an interceptor and only the
+            // metadata query per batch when the chunks use sequential access.
+            await RelationalQueryStagingScenario.VerifyAsync(writer, expected, handles,
+                (store, commands.Sql, 4), (sequential, efCommands, 2));
             Assert.Empty(await store.ReadVerifiedAsync(handles[0]));
         });
 
@@ -63,7 +73,13 @@ public sealed class PostgreSqlContentBatchReadTests
         BudgetAndQueryTests.WithDatabase(new(), async source =>
         {
             var store = new PostgreSqlContentStore(source);
-            var handles = new List<ContentHandle>();
+            var fallback = new PostgreSqlContentStore(new DbContextOptionsBuilder<CellBridgeDbContext>()
+                .UseNpgsql(source).AddInterceptors(new ReadCommands()).Options);
+            // The fresh schema rejects empty and oversized chunks. Simulate damage
+            // in this disposable database to exercise the reader's independent check.
+            await using (var damage = source.CreateCommand(
+                "ALTER TABLE cellbridge_chunks DROP CONSTRAINT cellbridge_chunks_length_check"))
+                await damage.ExecuteNonQueryAsync();
             var mutations = new[]
             {
                 "UPDATE cellbridge_objects SET length=length+1 WHERE object_key=$1",
@@ -78,12 +94,12 @@ public sealed class PostgreSqlContentBatchReadTests
             for (var index = 0; index < mutations.Length; index++)
             {
                 var handle = await store.WriteAsync(new MemoryStream([(byte)(index + 10), 2, 3]));
-                handles.Add(handle);
                 Assert.Single(await store.ReadManyAsync([handle]));
                 await using var mutate = source.CreateCommand(mutations[index]);
                 mutate.Parameters.AddWithValue(handle.Key);
                 await mutate.ExecuteNonQueryAsync();
                 await Assert.ThrowsAsync<StorageCorruptionException>(() => store.ReadManyAsync([handle]).AsTask());
+                await RelationalQueryStagingScenario.RejectCorruptionAsync(handle, store, fallback);
             }
             var empty = await store.WriteAsync(new MemoryStream());
             Assert.Empty((await store.ReadManyAsync([empty]))[empty.Key]);
@@ -93,8 +109,10 @@ public sealed class PostgreSqlContentBatchReadTests
                 await corrupt.ExecuteNonQueryAsync();
             }
             await Assert.ThrowsAsync<StorageCorruptionException>(() => store.ReadManyAsync([empty]).AsTask());
+            await RelationalQueryStagingScenario.RejectCorruptionAsync(empty, store, fallback);
             var missing = new ContentHandle(new string('0', 64), 0, new string('0', 64));
             await Assert.ThrowsAsync<StorageCorruptionException>(() => store.ReadManyAsync([missing]).AsTask());
+            await RelationalQueryStagingScenario.RejectCorruptionAsync(missing, store, fallback);
         });
 
     [PostgreSqlFact]

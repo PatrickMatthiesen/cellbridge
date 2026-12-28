@@ -445,15 +445,17 @@ static async Task<IResult> HandleAdmittedCellStoragePost(HttpContext ctx, CellBr
         }
     }
 
+    await using var querySpool = parts is null ? null : new QueryResponseSpool(service.Provider.Limits.MaxGraphBytes);
     var execution = await ctx.RequestServices.GetRequiredService<CellBridgeRequestProcessor>()
-        .ExecuteAsync(request, PublicOrigin(ctx), actor, ctx.RequestAborted, ctx.Request.PathBase.Value ?? "");
+        .ExecuteAsync(request, PublicOrigin(ctx), actor, ctx.RequestAborted, ctx.Request.PathBase.Value ?? "", querySpool);
+    ctx.RequestAborted.ThrowIfCancellationRequested();
     var response = execution.Response;
 
     if (options.CaptureDirectory is not null)
         await captures.WriteTextAsync(captureId, ".summary.json",
             WireCaptureSummary.Create(request, response), ctx.RequestAborted);
 
-    if (ctx.Request.ContentType?.StartsWith("multipart/", StringComparison.OrdinalIgnoreCase) == true)
+    if (querySpool is not null)
     {
         var mtom = response.PrepareMtomMessage();
         if (options.CaptureDirectory is not null)
@@ -462,10 +464,13 @@ static async Task<IResult> HandleAdmittedCellStoragePost(HttpContext ctx, CellBr
                 stream => mtom.WriteToAsync(stream, ctx.RequestAborted).AsTask(), ctx.RequestAborted);
             await captures.WriteTextAsync(captureId, ".response.content-type.txt", mtom.ContentType, ctx.RequestAborted);
         }
+        ctx.RequestAborted.ThrowIfCancellationRequested();
         ctx.Response.ContentType = mtom.ContentType;
         ctx.Response.ContentLength = mtom.ContentLength;
         log.LogInformation("FSSHTTP response id={CaptureId} bytes={Length}", captureId, mtom.ContentLength);
-        await mtom.WriteToAsync(ctx.Response.Body, ctx.RequestAborted);
+        var destination = new MtomPipeStream(ctx.Response.BodyWriter);
+        await mtom.WriteToAsync(destination, ctx.RequestAborted);
+        await destination.FlushAsync(ctx.RequestAborted);
         return Results.Empty;
     }
 

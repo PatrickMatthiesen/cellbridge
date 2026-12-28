@@ -27,12 +27,12 @@ internal static partial class WordEditingPackage
     private const int MaxTrackedText = 8 * 1024 * 1024;
 
     internal static WordTrackedChange[] ListTrackedChanges(RawOfficeZip.Snapshot snapshot) =>
-        WithDocument(snapshot.Bytes, ReviewLimits, MaxReviewBlocks, ReviewPackageError,
+        WithDocument(null, ReviewLimits, MaxReviewBlocks, ReviewPackageError,
             static document => document.ReadRevisions(MaxTrackedChanges, MaxTrackedText,
                 "The document exceeds the Word review limits."), snapshot: snapshot);
 
-    internal static byte[]? TryReview(RawOfficeZip.Snapshot snapshot, int source, string id, WordReviewDecision decision) =>
-        WithDocument(snapshot.Bytes, ReviewLimits, MaxReviewBlocks, ReviewPackageError,
+    internal static OfficePackageUpdate? TryReview(RawOfficeZip.Snapshot snapshot, int source, string id, WordReviewDecision decision) =>
+        WithDocument(null, ReviewLimits, MaxReviewBlocks, ReviewPackageError,
             document => document.TryReview(source, id, decision), snapshot: snapshot);
 
     private sealed partial class Document
@@ -65,13 +65,14 @@ internal static partial class WordEditingPackage
             }
         }
 
-        internal byte[]? TryReview(int source, string id, WordReviewDecision decision)
+        internal OfficePackageUpdate? TryReview(int source, string id, WordReviewDecision decision)
         {
             if (!IsReviewableParagraph(source) || FindRevision(source, id) is not { } target || !target.View.CanReview)
                 return null;
 
             ApplyDecision(source, target, decision);
-            return SaveDocument();
+            _changes[_documentPath] = _document;
+            return PackageOperation(() => _zip.RewriteForSession(_changes, new HashSet<string>(), _limits, _budget), _packageError);
         }
 
         internal MemoryStream Review(WordReviewAction action, string author)
@@ -115,10 +116,5 @@ internal static partial class WordEditingPackage
         private MemoryStream SavePartsForEditor() =>
             PackageOperation(() => _zip.RewriteForEditor(_changes, new HashSet<string>(), _limits, _budget), _packageError);
 
-        private byte[] SaveDocument()
-        {
-            _changes[_documentPath] = _document;
-            return PackageOperation(() => _zip.Rewrite(_changes, new HashSet<string>(), _limits, _budget), _packageError);
-        }
     }
 }

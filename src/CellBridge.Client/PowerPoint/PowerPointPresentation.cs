@@ -45,7 +45,7 @@ public sealed class PowerPointPresentation
     public static PowerPointPresentation Open(byte[] package)
     {
         ArgumentNullException.ThrowIfNull(package);
-        PowerPointPackage.CheckSize(package);
+        PowerPointPackage.CheckSize(package.LongLength);
         return OpenSnapshot(new(package.ToArray()));
     }
 
@@ -193,13 +193,26 @@ public sealed class PowerPointPresentation
     public static PowerPointMergeResult Merge(
         PowerPointPresentation original, PowerPointPresentation latest, PowerPointEdit edit)
     {
+        var (presentation, addedSlideId, conflict) = MergeCore(original, latest, edit, current =>
+            new PowerPointPresentation(current.HasChanges ? new(current.Save()) : latest.Snapshot));
+        return new(presentation, addedSlideId, conflict);
+    }
+
+    internal static (OfficePackageUpdate? Package, uint? AddedSlideId, string? Conflict) MergeForSession(
+        PowerPointPresentation original, PowerPointPresentation latest, PowerPointEdit edit) =>
+        MergeCore(original, latest, edit, static current => current.SaveForSession());
+
+    private static (TPackage? Package, uint? AddedSlideId, string? Conflict) MergeCore<TPackage>(
+        PowerPointPresentation original, PowerPointPresentation latest, PowerPointEdit edit,
+        Func<PowerPointPackage, TPackage> save) where TPackage : class
+    {
         ArgumentNullException.ThrowIfNull(original);
         ArgumentNullException.ThrowIfNull(latest);
         ArgumentNullException.ThrowIfNull(edit);
         var currentSnapshot = latest.Snapshot;
         var originalSnapshot = original.Snapshot;
         using var current = new PowerPointPackage(currentSnapshot);
-        var samePackage = ReferenceEquals(original, latest) || originalSnapshot.Bytes.AsSpan().SequenceEqual(currentSnapshot.Bytes);
+        var samePackage = originalSnapshot.ContentEquals(currentSnapshot);
         using var baseline = samePackage ? null : new PowerPointPackage(originalSnapshot);
         uint? addedSlideId = null;
         try
@@ -211,7 +224,7 @@ public sealed class PowerPointPresentation
                     var currentShape = current.ShapeTarget(shape.SlideId, shape.ShapeId);
                     if (baseline is not null &&
                         !CanUpdate(baseline.ShapeTarget(shape.SlideId, shape.ShapeId), currentShape, shapeText))
-                        return Conflict("The shape was replaced or its text changed.");
+                        return (null, null, "The shape was replaced or its text changed.");
                     current.SetShapeText(shape.SlideId, shape.ShapeId, shapeText);
                     break;
 
@@ -220,7 +233,7 @@ public sealed class PowerPointPresentation
                     var currentNotes = current.NotesTarget(notes.SlideId);
                     if (baseline is not null &&
                         !CanUpdate(baseline.NotesTarget(notes.SlideId), currentNotes, notesText))
-                        return Conflict("The slide or its speaker notes changed.");
+                        return (null, null, "The slide or its speaker notes changed.");
                     current.SetSlideNotes(notes.SlideId, notesText);
                     break;
 
@@ -231,14 +244,14 @@ public sealed class PowerPointPresentation
                          (add.LayoutFromSlideId is uint template &&
                           (current.SelectLayout(template) != layout ||
                            baseline.SlideIdentity(template) != current.SlideIdentity(template)))))
-                        return Conflict("The selected slide layout changed or was removed.");
+                        return (null, null, "The selected slide layout changed or was removed.");
                     addedSlideId = current.AddSlide(layout);
                     break;
 
                 case PowerPointDeleteSlide delete:
                     if (baseline is not null &&
                         baseline.SlideFingerprint(delete.SlideId) != current.SlideFingerprint(delete.SlideId))
-                        return Conflict("The slide or a part it references changed.");
+                        return (null, null, "The slide or a part it references changed.");
                     current.DeleteSlide(delete.SlideId);
                     break;
 
@@ -246,11 +259,11 @@ public sealed class PowerPointPresentation
                     throw new ArgumentException("Unknown PowerPoint edit.", nameof(edit));
             }
 
-            return new(new PowerPointPresentation(current.HasChanges ? new(current.Save()) : currentSnapshot), addedSlideId, null);
+            return (save(current), addedSlideId, null);
         }
         catch (Exception error) when (error is KeyNotFoundException or InvalidOperationException)
         {
-            return Conflict(error.Message);
+            return (null, null, error.Message);
         }
     }
 
@@ -262,8 +275,6 @@ public sealed class PowerPointPresentation
             return false;
         return current.Text == text || original.Markup == current.Markup;
     }
-
-    private static PowerPointMergeResult Conflict(string detail) => new(null, null, detail);
 
     internal static string NormalizeText(string text)
     {

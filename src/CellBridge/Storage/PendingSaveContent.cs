@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Security.Cryptography;
 using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.Storage;
@@ -8,13 +7,13 @@ namespace CellBridge.Storage;
 internal sealed class PendingSaveContent(long maxObjectBytes) : IContentStore, IContentBatchWriter, IDisposable
 {
     internal const long MaxBytes = 8L * 1024 * 1024;
-    private readonly Dictionary<string, byte[]> objects = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PreparedContent> objects = new(StringComparer.Ordinal);
     private long bytes;
     public bool Durable => false;
     public bool Shared => false;
-    internal IReadOnlyList<ReadOnlyMemory<byte>> ContentsAt(HashSet<string> keys) => objects.Where(item => keys.Contains(item.Key)).Select(item => (ReadOnlyMemory<byte>)item.Value).ToArray();
+    internal PreparedContent[] ContentsAt(HashSet<string> keys) => objects.Values.Where(item => keys.Contains(item.Handle.Key)).ToArray();
     internal bool Contains(string key) => objects.ContainsKey(key);
-    internal IReadOnlyList<ReadOnlyMemory<byte>> Contents => objects.Values.Select(value => (ReadOnlyMemory<byte>)value).ToArray();
+    internal IReadOnlyCollection<PreparedContent> Contents => objects.Values;
 
     public async ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken cancellationToken = default)
     {
@@ -44,12 +43,13 @@ internal sealed class PendingSaveContent(long maxObjectBytes) : IContentStore, I
         }
         else value = await ReadUnknownLengthAsync(source, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        var handle = Handle(value);
+        var item = new PreparedContent(value);
+        var handle = item.Handle;
         cancellationToken.ThrowIfCancellationRequested();
         if (!objects.ContainsKey(handle.Key))
         {
             CheckAdmission(bytes + value.Length, objects.Count + 1);
-            objects.Add(handle.Key, value);
+            objects.Add(handle.Key, item);
             bytes += value.Length;
         }
         return handle;
@@ -80,27 +80,40 @@ internal sealed class PendingSaveContent(long maxObjectBytes) : IContentStore, I
         if (contents.Count > IContentBatchWriter.MaxBatchObjects)
             throw new ArgumentOutOfRangeException(nameof(contents), "A content batch admits at most 64 inputs.");
         var handles = new ContentHandle[contents.Count];
-        var added = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        AddPrepared(CopyInputs(), cancellationToken);
+        return ValueTask.FromResult<IReadOnlyList<ContentHandle>>(handles);
+
+        IEnumerable<PreparedContent> CopyInputs()
+        {
+            for (int i = 0; i < handles.Length; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var content = contents[i];
+                CheckObjectLength(content.Length);
+                var item = new PreparedContent(content.ToArray());
+                handles[i] = item.Handle;
+                yield return item;
+            }
+        }
+    }
+
+    internal void AddPrepared(IEnumerable<PreparedContent> batch, CancellationToken cancellationToken)
+    {
+        var added = new Dictionary<string, PreparedContent>(StringComparer.Ordinal);
         long addedBytes = 0;
-        long inputBytes = 0;
-        for (var index = 0; index < contents.Count; index++)
+        foreach (var item in batch)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var content = contents[index];
-            CheckObjectLength(content.Length);
-            inputBytes += content.Length;
-            StorageLimits.Check("batch content bytes", inputBytes, IContentBatchWriter.MaxBatchBytes);
-            var handle = handles[index] = Handle(content.Span);
+            var handle = item.Handle;
+            CheckObjectLength(handle.Length);
             if (objects.ContainsKey(handle.Key) || added.ContainsKey(handle.Key)) continue;
-            CheckAdmission(bytes + addedBytes + content.Length, objects.Count + added.Count + 1);
-            cancellationToken.ThrowIfCancellationRequested();
-            added.Add(handle.Key, content.ToArray());
-            addedBytes += content.Length;
+            CheckAdmission(bytes + addedBytes + handle.Length, objects.Count + added.Count + 1);
+            added.Add(handle.Key, item);
+            addedBytes += handle.Length;
         }
         cancellationToken.ThrowIfCancellationRequested();
         foreach (var (key, value) in added) objects.Add(key, value);
         bytes += addedBytes;
-        return ValueTask.FromResult<IReadOnlyList<ContentHandle>>(handles);
     }
 
     private void CheckObjectLength(long length)
@@ -115,18 +128,12 @@ internal sealed class PendingSaveContent(long maxObjectBytes) : IContentStore, I
         StorageLimits.Check("pending save objects", count, IContentBatchWriter.MaxBatchObjects);
     }
 
-    private static ContentHandle Handle(ReadOnlySpan<byte> value)
-    {
-        var hash = Convert.ToHexStringLower(SHA256.HashData(value));
-        return new(hash, value.Length, hash);
-    }
-
     public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!objects.TryGetValue(handle.Key, out var value) || value.Length != handle.Length || handle.Key != handle.Sha256)
+        if (!objects.TryGetValue(handle.Key, out var value) || value.Handle != handle)
             throw new StorageCorruptionException("The provisional content handle is missing or inconsistent.");
-        return ValueTask.FromResult<Stream>(new MemoryStream(value, writable: false));
+        return ValueTask.FromResult<Stream>(new MemoryStream(value.Bytes, writable: false));
     }
 
     public void Dispose() => objects.Clear();

@@ -55,19 +55,26 @@ public sealed class DataElementPackage
             if (estimate <= Array.MaxLength) writer.GetSpan((int)estimate);
         }
 
-        // Length covers this compound object's immediate preamble only. Its
-        // nested DataElements follow the reserved byte and precede the end
-        // header; they are not part of the declared length.
+        WritePrefix(writer, legacy);
+        foreach (var dataElement in DataElements)
+        {
+            dataElement.Serialize(writer, profile, borrowed);
+        }
+        WriteEnd(writer, legacy);
+    }
+
+    internal static void WritePrefix(BinaryWriterEx writer, bool legacy)
+    {
+        // The compound length covers the reserved byte only.
         if (legacy)
             StreamObjectHeaderStart.WriteStart16Bit(writer, StreamObjectTypeHeaderStart.DataElementPackage, 1);
         else
             StreamObjectHeaderStart.WriteStart32Bit(writer, StreamObjectTypeHeaderStart.DataElementPackage, 1);
         writer.WriteByte(0); // Reserved
-        foreach (var dataElement in DataElements)
-        {
-            dataElement.Serialize(writer, profile, borrowed);
-        }
+    }
 
+    internal static void WriteEnd(BinaryWriterEx writer, bool legacy)
+    {
         if (legacy)
             StreamObjectHeaderEnd.WriteEnd8Bit(writer, StreamObjectTypeHeaderEnd.DataElementPackage);
         else
@@ -175,7 +182,10 @@ public sealed class DataElement
     public long GetSerializedLength() => GetSerializedLength(FsshttpbSerializationProfile.Current);
 
     /// <summary>Measures the wire length for the selected framing profile.</summary>
-    public long GetSerializedLength(FsshttpbSerializationProfile profile)
+    public long GetSerializedLength(FsshttpbSerializationProfile profile) =>
+        GetSerializedLength(profile, Data?.LongLength ?? 0);
+
+    internal long GetSerializedLength(FsshttpbSerializationProfile profile, long payloadLength)
     {
         bool legacy = profile.UsesSharePointLegacyDataElementFraming();
         int metadataLength = GetMetadataLength();
@@ -183,7 +193,7 @@ public sealed class DataElement
             ? 2
             : StreamObjectHeaderStart.Get32BitHeaderSize(metadataLength);
         int endHeaderSize = legacy ? 1 : 2;
-        return checked((long)startHeaderSize + metadataLength + (Data?.LongLength ?? 0) + endHeaderSize);
+        return checked((long)startHeaderSize + metadataLength + payloadLength + endHeaderSize);
     }
 
     private int GetMetadataLength() =>
@@ -191,7 +201,7 @@ public sealed class DataElement
         SerialNumber.GetSerializedLength() +
         Compact64bitInt.GetSerializedLength((ulong)DataElementType);
 
-    private void WritePrefix(BinaryWriterEx writer, bool legacy)
+    internal void WritePrefix(BinaryWriterEx writer, bool legacy)
     {
         int metadataLength = GetMetadataLength();
 
@@ -208,7 +218,7 @@ public sealed class DataElement
         Compact64bitInt.Write(writer, (ulong)DataElementType);
     }
 
-    private static void WriteEnd(BinaryWriterEx writer, bool legacy)
+    internal static void WriteEnd(BinaryWriterEx writer, bool legacy)
     {
         if (legacy)
             StreamObjectHeaderEnd.WriteEnd8Bit(writer, StreamObjectTypeHeaderEnd.DataElement);

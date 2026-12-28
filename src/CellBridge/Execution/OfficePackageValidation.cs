@@ -2,9 +2,11 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Immutable;
 using System.IO.Compression;
+using System.IO.Hashing;
 using System.Security.Cryptography;
 using System.Text;
 using System.Xml;
+using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
@@ -28,8 +30,6 @@ internal static class OfficePackageValidation
     private const string WordMainPart = "word/document.xml";
     private const string WorkbookMainPart = "xl/workbook.xml";
     private const string PresentationMainPart = "ppt/presentation.xml";
-
-    private static readonly uint[] Crc32Table = BuildCrc32Table();
 
     internal static async ValueTask ValidateDocumentAsync(Stream content, string documentUrl,
         long maxExpandedBytes, CancellationToken cancellationToken)
@@ -72,8 +72,11 @@ internal static class OfficePackageValidation
 
     // Whole-file uploads are validated before the FSSHTTPD graph is built.
     // Bind new records to their final leaf slices only after resolving the graph.
-    internal sealed class ValidatedDocumentResult(long totalExpandedBytes, List<ValidatedZipEntry> entries)
+    internal sealed class ValidatedDocumentResult(long totalExpandedBytes, List<ValidatedZipEntry> entries,
+        IReadOnlyList<int> chunkBoundaries)
     {
+        internal IReadOnlyList<int> ChunkBoundaries => chunkBoundaries;
+
         internal ValidatedZipIndex ToIndex(FileChunkMap chunkMap)
         {
             var builder = ImmutableArray.CreateBuilder<ValidatedZipEntry>(entries.Count);
@@ -137,13 +140,18 @@ internal static class OfficePackageValidation
             _ => throw new InvalidDataException("The proposed file type is not supported."),
         };
 
-        var (cdOffset, cdSize, entryCount) = await ReadCentralDirectoryBoundsAsync(content, totalLength, maxExpandedBytes, cancellationToken);
+        var (cdOffset, cdSize, entryCount, zip64) =
+            await ReadCentralDirectoryBoundsAsync(content, totalLength, maxExpandedBytes, cancellationToken);
         if (entryCount > MaxZipEntries)
             throw new InvalidDataException("The proposed ZIP archive exceeds the maximum entry count.");
 
         var cdBytes = new byte[checked((int)cdSize)];
         await ReadExactAtAsync(content, cdOffset, cdBytes, cancellationToken);
-        var cdEntries = ParseCentralDirectory(cdBytes, entryCount, cdOffset, maxExpandedBytes);
+        var cdEntries = ParseCentralDirectory(cdBytes, entryCount, cdOffset, maxExpandedBytes, out bool zip64Offsets);
+        // Match the byte-array planner. ZIP64 directory records and offsets
+        // use regular fixed-size chunks. Existing graphs keep their own leaves.
+        var boundaries = chunkMap is null && totalLength <= int.MaxValue && !zip64 && !zip64Offsets
+            ? new ZipChunking.RecordBoundaries() : null;
 
         // Internal recovery can include packages from before an extension-changing rename.
         mainPart ??= cdEntries.Any(entry => entry.FullName == WordMainPart) ? WordMainPart
@@ -176,6 +184,7 @@ internal static class OfficePackageValidation
         long totalExpanded = 0;
         var validated = new List<ValidatedZipEntry>(byLocal.Length);
         var localHeaderFixed = new byte[30];
+        var crc = new Crc32();
         var copyBuffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
         try
         {
@@ -187,6 +196,7 @@ internal static class OfficePackageValidation
                 long availableSpace = nextBoundary - entry.LocalHeaderOffset;
                 if (availableSpace < 30)
                     throw new InvalidDataException("ZIP local record overlaps the next entry or central directory.");
+                boundaries?.Add((int)entry.LocalHeaderOffset, (int)nextBoundary, entry.RawName);
 
                 if (entry.UncompressedSize > maxExpandedBytes - totalExpanded)
                     throw new StorageQuotaExceededException("expanded package bytes",
@@ -251,7 +261,7 @@ internal static class OfficePackageValidation
                 int localRecordLength = checked((int)(localHeaderLength + entry.CompressedSize + descriptorLength));
 
                 var (uncompressedBytes, sha256, imageInfo) = await InflateAndVerifyEntryAsync(
-                    content, payloadOffset, entry, maxExpandedBytes, totalExpanded, copyBuffer, cancellationToken);
+                    content, payloadOffset, entry, maxExpandedBytes, totalExpanded, copyBuffer, crc, cancellationToken);
                 totalExpanded = checked(totalExpanded + uncompressedBytes);
 
                 validated.Add(new ValidatedZipEntry(
@@ -276,10 +286,10 @@ internal static class OfficePackageValidation
         if (findWorkbook)
             ValidateRelocatedWorkbook(content, validated, maxExpandedBytes, cancellationToken);
 
-        return new ValidatedDocumentResult(totalExpanded, validated);
+        return new ValidatedDocumentResult(totalExpanded, validated, boundaries?.Finish((int)cdOffset, (int)totalLength) ?? []);
     }
 
-    private static async ValueTask<(long CdOffset, long CdSize, int EntryCount)> ReadCentralDirectoryBoundsAsync(
+    private static async ValueTask<(long CdOffset, long CdSize, int EntryCount, bool Zip64)> ReadCentralDirectoryBoundsAsync(
         Stream content, long totalLength, long maxExpandedBytes, CancellationToken ct)
     {
         // Most Office archives have no comment. A fixed 64 KiB probe would
@@ -381,11 +391,13 @@ internal static class OfficePackageValidation
             cdOffset > cdLimit || cdSize != cdLimit - cdOffset || entryCount > cdSize / 46)
             throw new InvalidDataException("ZIP Central Directory bounds are invalid.");
 
-        return (cdOffset, cdSize, checked((int)entryCount));
+        return (cdOffset, cdSize, checked((int)entryCount), hasZip64Locator);
     }
 
-    private static List<CdEntry> ParseCentralDirectory(byte[] cd, int expectedCount, long cdOffset, long maxExpandedBytes)
+    private static List<CdEntry> ParseCentralDirectory(byte[] cd, int expectedCount, long cdOffset, long maxExpandedBytes,
+        out bool zip64Offsets)
     {
+        zip64Offsets = false;
         var entries = new List<CdEntry>(expectedCount);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var encoding = new UTF8Encoding(false, throwOnInvalidBytes: true);
@@ -404,6 +416,7 @@ internal static class OfficePackageValidation
             int commentLen = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(pos + 32));
             int diskStart = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(pos + 34));
             long localOffset = BinaryPrimitives.ReadUInt32LittleEndian(cd.AsSpan(pos + 42));
+            zip64Offsets |= localOffset == uint.MaxValue;
 
             if ((flags & ~0x080E) != 0)
                 throw new InvalidDataException("Encrypted or unsupported ZIP entry flags.");
@@ -519,7 +532,7 @@ internal static class OfficePackageValidation
 
     private static async ValueTask<(long UncompressedBytes, string Sha256, ValidatedImageInfo? Image)> InflateAndVerifyEntryAsync(
         Stream content, long payloadOffset, CdEntry entry, long maxExpandedBytes, long alreadyExpanded,
-        byte[] buffer, CancellationToken ct)
+        byte[] buffer, Crc32 crc, CancellationToken ct)
     {
         using var subStream = new BoundedSubStream(content, payloadOffset, entry.CompressedSize, requireDeflateEnd: entry.CompressionMethod == 8);
         using Stream reader = entry.CompressionMethod == 8
@@ -528,7 +541,7 @@ internal static class OfficePackageValidation
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
         byte[]? picture = null;
-        uint crc = 0xFFFFFFFFu;
+        crc.Reset();
         long inflated = 0;
         try
         {
@@ -542,7 +555,7 @@ internal static class OfficePackageValidation
                     throw new InvalidDataException("ZIP entry expanded past its declared uncompressed size.");
 
                 var span = buffer.AsSpan(0, read);
-                crc = UpdateCrc32(crc, span);
+                crc.Append(span);
                 sha.AppendData(span);
                 // Inspect by signature. OPC picture parts need not have an image extension.
                 if (inflated == 0 && span[0] is 0x89 or 0xFF && entry.UncompressedSize <= OfficeImageMetadata.MaxBytes)
@@ -562,7 +575,7 @@ internal static class OfficePackageValidation
             }
             if (inflated != entry.UncompressedSize)
                 throw new InvalidDataException("ZIP entry expanded size disagrees with its header.");
-            if (~crc != entry.Crc32)
+            if (crc.GetCurrentHashAsUInt32() != entry.Crc32)
                 throw new InvalidDataException("ZIP entry CRC-32 checksum is invalid.");
 
             var imageInfo = picture is null ? null : OfficeImageMetadata.Inspect(picture.AsSpan(0, (int)inflated));
@@ -647,27 +660,6 @@ internal static class OfficePackageValidation
                 throw new InvalidDataException("Unexpected end of ZIP archive.");
             total += read;
         }
-    }
-
-    private static uint[] BuildCrc32Table()
-    {
-        var table = new uint[256];
-        for (uint i = 0; i < 256; i++)
-        {
-            uint c = i;
-            for (int bit = 0; bit < 8; bit++)
-                c = (c & 1) != 0 ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
-        }
-        return table;
-    }
-
-    private static uint UpdateCrc32(uint crc, ReadOnlySpan<byte> data)
-    {
-        var table = Crc32Table;
-        foreach (byte b in data)
-            crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8);
-        return crc;
     }
 
     internal sealed class BoundedSubStream(Stream source, long start, long length, bool requireDeflateEnd = false) : Stream

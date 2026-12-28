@@ -46,12 +46,24 @@ internal sealed partial class EfListEngine
 
     private static Expression? FilterEquality(ListField field, RecordFilter filter, Expression row)
     {
-        if (field.Type is not (ListFieldType.Text or ListFieldType.Choice or ListFieldType.Reference or
-            ListFieldType.Date or ListFieldType.Timestamp)) return null;
-        // These representations are canonical, so equality needs no sort key.
-        var text = (string?)ListValidation.Scalar(field, filter.Value);
+        var scalar = JsonScalar(field, row);
+        var value = ListValidation.Scalar(field, filter.Value);
+        return value switch
+        {
+            long number => Substitute<Func<string?, bool>>(text => (long?)Convert.ToInt64(text) == number, scalar),
+            decimal number => Substitute<Func<string?, bool>>(text => (decimal?)Convert.ToDecimal(text) == number, scalar),
+            bool boolean => Substitute<Func<string?, bool>>(text => (bool?)Convert.ToBoolean(text) == boolean, scalar),
+            string text => OrdinalEquality(scalar, text),
+            _ => null
+        };
+    }
+
+    private static Expression OrdinalEquality(Expression scalar, string text)
+    {
+        // C compares UTF-8 bytes exactly. The UTF-16 key is needed for order only.
+        // Dates, references and timestamps also have a single accepted spelling.
         return Substitute<Func<string?, bool>>(value => EF.Functions.Collate(value!, "C") == text,
-            JsonScalar(field, row));
+            scalar);
     }
 
     private static Expression FilterComparison(ListField field, RecordFilter filter, Expression row)
@@ -69,15 +81,6 @@ internal sealed partial class EfListEngine
             var number = (decimal)value!;
             return NumericComparison(Substitute<Func<string?,decimal?>>(text => (decimal?)Convert.ToDecimal(text), scalar),
                 Substitute<Func<decimal?>>(() => number));
-        }
-        if (field.Type == ListFieldType.Boolean)
-        {
-            var boolean = (bool)value!;
-            var left = Substitute<Func<string?, bool?>>(text => (bool?)Convert.ToBoolean(text), scalar);
-            var right = Substitute<Func<bool?>>(() => boolean);
-            // Booleans permit only equality. Null remains distinct from false.
-            return Expression.Condition(Expression.Equal(left, Expression.Constant(null, typeof(bool?))), Expression.Constant(null, typeof(int?)),
-                Expression.Condition(Expression.Equal(left,right), Expression.Constant((int?)0, typeof(int?)), Expression.Constant((int?)1, typeof(int?))));
         }
         var text = (string?)value;
         return CompareScalars(field, scalar, Substitute<Func<string?>>(() => text));

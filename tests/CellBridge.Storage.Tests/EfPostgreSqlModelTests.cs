@@ -92,6 +92,33 @@ public sealed class EfPostgreSqlModelTests
     });
 
     [PostgreSqlFact]
+    public Task SchemaRejectsInvalidSingletonObjectsAndChunks() => WithEmptyDatabase(async source =>
+    {
+        await new PostgreSqlStorageMigrator(source).MigrateAsync();
+        await RejectAsync("INSERT INTO cellbridge_schema (version) VALUES (2)", PostgresErrorCodes.UniqueViolation);
+        await RejectAsync("INSERT INTO cellbridge_schema (singleton, version) VALUES (false, 2)", PostgresErrorCodes.CheckViolation);
+        await RejectAsync("INSERT INTO cellbridge_objects VALUES (repeat('a', 63), 0, repeat('a', 64))", PostgresErrorCodes.CheckViolation);
+        await RejectAsync("INSERT INTO cellbridge_objects VALUES (repeat('a', 64), 0, repeat('x', 64))", PostgresErrorCodes.CheckViolation);
+        await RejectAsync("INSERT INTO cellbridge_objects VALUES (repeat('a', 65), 0, repeat('a', 64))", PostgresErrorCodes.StringDataRightTruncation);
+
+        await using (var seed = source.CreateCommand("""
+            INSERT INTO cellbridge_objects VALUES (repeat('a', 64), 65536, repeat('a', 64));
+            INSERT INTO cellbridge_chunks VALUES (repeat('a', 64), 0, decode(repeat('00', 65536), 'hex'));
+            """))
+            await seed.ExecuteNonQueryAsync();
+        await RejectAsync("INSERT INTO cellbridge_chunks VALUES (repeat('a', 64), -1, decode('00', 'hex'))", PostgresErrorCodes.CheckViolation);
+        await RejectAsync("INSERT INTO cellbridge_chunks VALUES (repeat('a', 64), 1, decode('', 'hex'))", PostgresErrorCodes.CheckViolation);
+        await RejectAsync("INSERT INTO cellbridge_chunks VALUES (repeat('a', 64), 1, decode(repeat('00', 65537), 'hex'))", PostgresErrorCodes.CheckViolation);
+
+        async Task RejectAsync(string sql, string sqlState)
+        {
+            await using var command = source.CreateCommand(sql);
+            var error = await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteNonQueryAsync());
+            Assert.Equal(sqlState, error.SqlState);
+        }
+    });
+
+    [PostgreSqlFact]
     public Task FreshInitializationRollsBackEverythingWhenCommitIsCancelled() => WithEmptyDatabase(async source =>
     {
         using var cancellation = new CancellationTokenSource();

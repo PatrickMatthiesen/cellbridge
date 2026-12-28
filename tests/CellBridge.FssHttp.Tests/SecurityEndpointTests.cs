@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -302,6 +303,60 @@ public sealed partial class SecurityEndpointTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task RtcDiscoveryRemainsAvailableWhileTheSameActorUploadsAndDownloads(bool history)
+    {
+        const string origin = "https://office.example";
+        await using var fixture = await Fixture.Start(options =>
+        {
+            options.PublicOrigin = origin;
+            options.MaxConcurrentRequests = options.MaxConcurrentRequestsPerSubject = 2;
+        });
+        var head = await DownloadDocument(fixture);
+        Guid clientId = Guid.NewGuid();
+        var joined = await fixture.Service.ExecuteControlAsync(head.ResourceId, new FssHttpSubRequest
+        {
+            Type = SubRequestType.EditorsTable,
+            SubRequestDataAttributes = { ["EditorsTableRequestType"] = "JoinEditingSession",
+                ["ClientID"] = clientId.ToString("D"), ["Timeout"] = "3600", ["AsEditor"] = "false" },
+        }, TestActor.Value, CancellationToken.None);
+        Assert.Null(joined.ErrorCode);
+        var properties = await fixture.RtcProperties.GetPropertiesAsync(
+            head.ResourceId, TestActor.Value, origin, CancellationToken.None);
+        var discoveryPath = QueryHelpers.AddQueryString("/_cellbridge/rtc/FindSession",
+            new Dictionary<string, string?> { ["qs"] = properties["DocumentAccessToken"], ["ClientId"] = clientId.ToString("D") });
+
+        using var writer = fixture.Client("writer");
+        using var reader = fixture.Client("reader");
+        using var uploadGate = fixture.BlockBody("rtc-upload");
+        using var downloadGate = fixture.BlockResponse("rtc-download");
+        using var request = DownloadRequest(head, history, "rtc-download");
+        var upload = Post(writer, "rtc-upload");
+        var download = writer.SendAsync(request);
+        try
+        {
+            await Task.WhenAll(uploadGate.Entered.Task, downloadGate.Entered.Task).WaitAsync(TimeSpan.FromSeconds(5));
+            using var subjectOverflow = await Post(writer);
+            Assert.Equal(HttpStatusCode.TooManyRequests, subjectOverflow.StatusCode);
+            using var globalOverflow = await reader.GetAsync(head.Path);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, globalOverflow.StatusCode);
+
+            using var discovery = await writer.GetAsync(discoveryPath);
+            Assert.Equal(HttpStatusCode.OK, discovery.StatusCode);
+        }
+        finally
+        {
+            uploadGate.Release();
+            downloadGate.Release();
+            using var uploadResponse = await upload.WaitAsync(TimeSpan.FromSeconds(5));
+            using var downloadResponse = await download.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(HttpStatusCode.BadRequest, uploadResponse.StatusCode);
+            Assert.Equal(fixture.DownloadBytes, await downloadResponse.Content.ReadAsByteArrayAsync());
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task DownloadRetainsPermitWithoutScratchThroughSlowTransfer(bool history)
     {
         await using var fixture = await Fixture.Start(options => { options.MaxConcurrentRequests = 1; options.MaxConcurrentRequestsPerSubject = 1; });
@@ -522,6 +577,7 @@ public sealed partial class SecurityEndpointTests
             Assert.True(completions.TryAdd(id, completion)); return completion.Task;
         }
         public CellBridgeDocumentService Service => app.Services.GetRequiredService<CellBridgeDocumentService>();
+        public IOfficeRealTimePropertiesProvider RtcProperties => app.Services.GetRequiredService<IOfficeRealTimePropertiesProvider>();
         public ProtocolRequestAdmission Admission => app.Services.GetRequiredService<ProtocolRequestAdmission>();
         public HttpClient Client(string subject) => TestActor.CreateClient(app.GetTestServer(), subject);
         public BlockingBody BlockBody(string id)

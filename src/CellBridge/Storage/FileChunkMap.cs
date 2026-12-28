@@ -37,9 +37,15 @@ public sealed class FileChunkMap
                 slice.ElementHandle?.Key is null || !DocumentPackage.IsValidSha256(slice.DataSha256) ||
                 !DocumentPackage.IsValidSha256(slice.ElementHandle.Sha256) || slice.OffsetInElement + (long)slice.Length > slice.ElementHandle.Length)
                 throw new StorageCorruptionException("Invalid file chunk offset table.");
-            if (handles.TryGetValue(slice.ElementHandle.Key, out var existing) && existing != slice.ElementHandle)
+            if (handles.TryAdd(slice.ElementHandle.Key, slice.ElementHandle))
+            {
+                if (slice.ElementHandle.Length > long.MaxValue - PhysicalBytes)
+                    throw new StorageCorruptionException("The selected physical content length exceeds the supported range.");
+                PhysicalBytes += slice.ElementHandle.Length;
+                LargestElementBytes = Math.Max(LargestElementBytes, slice.ElementHandle.Length);
+            }
+            else if (handles[slice.ElementHandle.Key] != slice.ElementHandle)
                 throw new StorageCorruptionException("Conflicting content handles share the same key.");
-            handles[slice.ElementHandle.Key] = slice.ElementHandle;
             cursor = checked(cursor + slice.Length);
         }
         if (cursor != totalLength)
@@ -52,6 +58,8 @@ public sealed class FileChunkMap
     public long TotalLength { get; }
     public ImmutableArray<FileChunkSlice> Slices { get; }
     public string PackageDigest { get; }
+    internal long PhysicalBytes { get; }
+    internal long LargestElementBytes { get; }
 
     public int FindSliceIndex(long fileOffset)
     {

@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using CellBridge.AspNetCore;
 using CellBridge.PackageChecks;
 using CellBridge.Storage.Abstractions;
@@ -70,8 +71,10 @@ public sealed class DocumentConsumerTests(ITestOutputHelper output)
             GRANT SELECT,INSERT ON cellbridge_documents.objects TO [runtime];
             GRANT SELECT,INSERT ON cellbridge_documents.chunks TO [runtime];
             GRANT SELECT ON cellbridge_documents.schema_version TO [runtime];
+            GRANT VIEW DEFINITION ON OBJECT::cellbridge_documents.repository_references TO [runtime];
             """ + normalizedGrants;
         var runtime = await database.RuntimeAsync(grants);
+        Assert.False(await CanDeletePackageIndexesAsync(runtime));
         var options = Options(runtime);
         var provider = Provider(options);
         await provider.CheckHealthAsync();
@@ -103,15 +106,32 @@ public sealed class DocumentConsumerTests(ITestOutputHelper output)
         Assert.Equal(0, await database.ScalarAsync<int>("SELECT COUNT(*) FROM sys.schemas WHERE name='cellbridge_lists'"));
         output.WriteLine("Explicit empty initialization, restricted runtime create, rename and fresh-provider content/state continuation passed.");
 
-        var retentionRuntime = await database.RuntimeAsync(grants +
-            "\nGRANT DELETE ON cellbridge_documents.repository_revisions TO [runtime];");
+        var retentionRuntime = await database.RuntimeAsync(grants + """
+
+            GRANT DELETE ON cellbridge_documents.repository_revisions TO [runtime];
+            GRANT DELETE ON cellbridge_documents.repository_package_indexes TO [runtime];
+            """);
+        Assert.True(await CanDeletePackageIndexesAsync(retentionRuntime));
         var limits = new StorageLimits { RetainLatestRevisions = 1, MaxHistoryRevisions = 1 };
         var retentionProvider = Provider(Options(retentionRuntime), limits);
+        await retentionProvider.CheckHealthAsync();
         var retentionService = new CellBridgeDocumentService(retentionProvider);
-        var initial = (await retentionService.CreateAsync("/shared/retained.docx", [], actor))!;
-        var replacement = OfficeDocumentTemplates.CreateWordDocument();
-        using var input = new MemoryStream(replacement);
-        var saved = await retentionService.SaveWholeFileAsync(initial.ResourceId, input, "first-save", actor);
+        var bytesWithIndex = OfficeDocumentTemplates.CreateWordDocument();
+        var initial = (await retentionService.CreateAsync("/shared/retained.docx", bytesWithIndex, actor))!;
+        Assert.NotNull(await retentionProvider.Documents.ReadPackageIndexAsync(initial.ResourceId,
+            initial.LifecycleGeneration, initial.Package.PackageDigest));
+        using var input = new MemoryStream();
+        input.Write(bytesWithIndex);
+        input.Position = 0;
+        using (var zip = new ZipArchive(input, ZipArchiveMode.Update, leaveOpen: true))
+        using (var part = new StreamWriter(zip.CreateEntry("word/replacement.xml").Open()))
+            part.Write("<replacement/>");
+        input.Position = 0;
+        var locks = new SharedDocumentLocks(retentionService);
+        const string token = "retention-lock";
+        Assert.True((await locks.ApplyAsync(initial.ResourceId, HostLockOperation.Acquire, token, actor)).Success);
+        var saved = await retentionService.SaveWholeFileAsync(initial.ResourceId, input, "first-save", actor, token);
+        Assert.True((await locks.ApplyAsync(initial.ResourceId, HostLockOperation.Release, token, actor)).Success);
         Assert.False(saved.IsReplay);
         Assert.Equal(2UL, saved.Revision.RevisionNumber);
 
@@ -120,5 +140,19 @@ public sealed class DocumentConsumerTests(ITestOutputHelper output)
         Assert.Equal(1, history.Current.Counters.Revisions);
         Assert.Null((await retentionProvider.Documents.ReadRevisionAsync(initial.ResourceId, 1))!.Revision);
         Assert.Equal(2, await database.ScalarAsync<int>("SELECT COUNT(*) FROM cellbridge_documents.repository_revisions"));
+        Assert.Null(await retentionProvider.Documents.ReadPackageIndexAsync(initial.ResourceId,
+            initial.LifecycleGeneration, initial.Package.PackageDigest));
+        var snapshot = (await retentionProvider.Documents.ExportDocumentAsync(initial.ResourceId))!;
+        Assert.Equal(history.Current.Package.PackageDigest, Assert.Single(snapshot.PackageIndexes).PackageDigest);
+        Assert.Equal(NormalizedDocumentRecovery.StoredBytes(snapshot), history.Current.Counters.StoredBytes);
+    }
+
+    private static async Task<bool> CanDeletePackageIndexesAsync(string connectionString)
+    {
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand(
+            "SELECT HAS_PERMS_BY_NAME('cellbridge_documents.repository_package_indexes', 'OBJECT', 'DELETE')", connection);
+        return (int)(await command.ExecuteScalarAsync())! == 1;
     }
 }

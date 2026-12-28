@@ -49,7 +49,8 @@ internal sealed class PostgreSqlRepositoryDatabase(DbContextOptions<CellBridgeDb
         db.Database.ExecuteSqlRawAsync("SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'", ct);
     public async Task CheckHealthAsync(CellBridgeDbContext db, CancellationToken ct)
     {
-        await new PostgreSqlDocumentDatabase(options).CheckConfigurationAsync(db, ct);
+        await PostgreSqlDocumentDatabase.CheckSchemaLayoutAsync(db, ct);
+        await PostgreSqlDocumentDatabase.CheckConfigurationAsync(db, ct);
         var (connection, transaction) = PostgreSqlDatabase.GetTransaction(db);
         await PostgreSqlDocumentDatabase.ValidateRecoverySchemaAsync(connection, transaction, ct);
     }

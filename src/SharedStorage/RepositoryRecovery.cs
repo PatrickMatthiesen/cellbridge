@@ -110,7 +110,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         var headersById = await GroupAsync(Rows<RepositoryDeltaRow>(), row => row.ResourceId);
         var changesById = await GroupAsync(Rows<RepositoryBindingChangeRow>(), row => row.ResourceId);
         var checkpointsById = await GroupAsync(Rows<RepositoryCheckpointRow>(), row => row.ResourceId);
-        var revisionsById = await JsonAsync(Rows<RepositoryRevisionRow>().OrderBy(row => row.RevisionNumber));
+        var revisionsById = await GroupAsync(Rows<RepositoryRevisionRow>().OrderBy(row => row.RevisionNumber), row => row.ResourceId);
         var receiptsById = await JsonAsync(Rows<RepositoryReceiptRow>());
         var deliveriesById = await JsonAsync(Rows<RepositoryDeliveryRow>().OrderBy(row => row.Sequence));
         var pathsById = (await Rows<RepositoryPathRow>().OrderBy(row => row.PathKey).Select(row => new { row.ResourceId, row.PathKey })
@@ -184,7 +184,10 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                 intervals.Select(row => new NormalizedMappingInterval(Decode<IndexedStorageMapping>(row.Json), row.StartSequence, row.EndSequence)).ToImmutableArray(),
                 rootsById[id].Select(row => new NormalizedMappingRoot(RowScope(id, row.Lifecycle, row.Partition), ParseElementKey(row.IndexKey), new(row.SerialGuid, (ulong)row.SerialValue), row.Sequence) { Head = Decode<PartitionHead>(row.Json) }).ToImmutableArray(),
                 claimsById[id].Select(Decode<IndexedStorageMapping>).ToImmutableArray(), bindingsById[id].Select(Decode<IndexedObjectBinding>).ToImmutableArray(), deltaRecords.ToImmutable(), checkpointRecords.ToImmutable(),
-                revisionsById[id].Select(Decode<DocumentRevisionRecord>).ToImmutableArray(), receiptsById[id].Select(Decode<DocumentOperationReceipt>).ToImmutableArray(),
+                revisionsById[id].Select(row => row.Lifecycle == head.LifecycleGeneration
+                    ? ReadRevisionRecord(head, row.RevisionNumber, row.PackageDigest, row.PackageIdentityHash, row.Json)
+                    : throw new StorageCorruptionException("An application revision disagrees with its stored lifecycle.")).ToImmutableArray(),
+                receiptsById[id].Select(Decode<DocumentOperationReceipt>).ToImmutableArray(),
                 deliveriesById[id].Select(Decode<DocumentDelivery>).ToImmutableArray(), pathsById[id].ToImmutableArray(), referencesById[id].Select(row => new NormalizedContentReference(new(row.ObjectKey, row.Length, row.Sha256), row.ReferenceCount)
                     { IsPending = row.IsPending, AdmissionBytes = row.AdmissionBytes }).ToImmutableArray())
             {
@@ -348,8 +351,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         {
             if (value.Package.RevisionNumber != value.RevisionNumber)
                 throw new StorageCorruptionException("Application revision identity disagrees with its package.");
-            yield return new RepositoryRevisionRow { ResourceId = id, Lifecycle = head.LifecycleGeneration,
-                RevisionNumber = value.RevisionNumber, Json = Encode(value) };
+            yield return RevisionRow(value);
         }
         foreach (var value in snapshot.Receipts)
         {

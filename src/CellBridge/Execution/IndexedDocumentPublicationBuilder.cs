@@ -15,26 +15,41 @@ public static class IndexedDocumentPublicationBuilder
     {
         if (resourceId == Guid.Empty) throw new ArgumentException("A nonempty resource identity is required.", nameof(resourceId));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(lifecycleGeneration);
-        StorageLimits.Check("document bytes", bytes.LongLength, limits.MaxDocumentBytes);
         var document = new StoredDocument(path);
-        document.SetContent(bytes);
+        var (owned, validation) = await PrepareInputAsync(bytes, document.Url, limits, cancellationToken);
+        // Initialize the version and metadata. The file bytes live in the graph below.
+        document.SetContent([]);
         var filePartition = document.FilePartition;
         var built = FileContentPartitionBuilder.BuildChunkedQueryChangesResponse(
-            1, bytes, filePartition.FssHttpBIdentity, filePartition.KnowledgeSequence);
+            1, owned, filePartition.FssHttpBIdentity, filePartition.KnowledgeSequence,
+            validatedBoundaries: validation?.ChunkBoundaries);
         var queryData = (QueryChangesSubResponseData)built.SubResponses[0].Data!;
         var knowledge = filePartition.KnowledgeSequence;
-        foreach (var element in built.DataElementPackage!.DataElements)
+        var elements = built.DataElementPackage!.DataElements;
+        foreach (var element in elements)
             element.SerialNumber = new SerialNumber(filePartition.ProtocolIdentity.SerialGuid, checked(++knowledge));
-        var graph = PartitionGraphSnapshot.Create(built.DataElementPackage.DataElements, queryData.StorageIndexExtendedGuid);
-        return await CreateFromGraphAsync(resourceId, lifecycleGeneration, document, bytes, graph, knowledge,
-            security, content, limits, cancellationToken);
+        var graph = PartitionGraphSnapshot.FromOwnedElements(elements.ToDictionary(element => element.DataElementExtendedGuid),
+            queryData.StorageIndexExtendedGuid);
+        return await CreateFromOwnedGraphAsync(resourceId, lifecycleGeneration, document, owned, validation, graph,
+            elements, knowledge, security, content, limits, cancellationToken);
     }
 
     internal static async ValueTask<PreparedDocumentCreate> CreateFromGraphAsync(Guid resourceId, long lifecycleGeneration,
         StoredDocument document, byte[] bytes, PartitionGraphSnapshot graph, ulong knowledge,
         DocumentSecurity security, IContentStore content, StorageLimits limits, CancellationToken cancellationToken = default)
     {
-        var path = document.Url;
+        var (owned, validation) = await PrepareInputAsync(bytes, document.Url, limits, cancellationToken);
+        return await CreateFromOwnedGraphAsync(resourceId, lifecycleGeneration, document, owned, validation, graph,
+            graph.Elements, knowledge, security, content, limits, cancellationToken);
+    }
+
+    private static async ValueTask<(byte[] Bytes, OfficePackageValidation.ValidatedDocumentResult? Validation)> PrepareInputAsync(
+        byte[] bytes, string path, StorageLimits limits, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(bytes);
+        StorageLimits.Check("document bytes", bytes.LongLength, limits.MaxDocumentBytes);
+        cancellationToken.ThrowIfCancellationRequested();
+        bytes = bytes.ToArray();
         OfficePackageValidation.ValidatedDocumentResult? validation = null;
         // Creation also supports opaque host content. Detect ZIPs with a prefix
         // by their end record so they receive the same checks as ordinary ZIPs.
@@ -44,25 +59,44 @@ public static class IndexedDocumentPublicationBuilder
             using var input = new MemoryStream(bytes, writable: false);
             validation = await OfficePackageValidation.ValidateWholeFileAsync(input, path, limits.MaxDocumentBytes, cancellationToken);
         }
-        var elements = graph.Elements;
+        return (bytes, validation);
+    }
+
+    private static async ValueTask<PreparedDocumentCreate> CreateFromOwnedGraphAsync(Guid resourceId, long lifecycleGeneration,
+        StoredDocument document, byte[] bytes, OfficePackageValidation.ValidatedDocumentResult? validation, PartitionGraphSnapshot graph,
+        IReadOnlyCollection<DataElement> elements, ulong knowledge, DocumentSecurity security, IContentStore content,
+        StorageLimits limits, CancellationToken cancellationToken)
+    {
         var indexSerial = elements.Single(element => element.DataElementType == DataElementType.StorageIndexDataElementData).SerialNumber;
         StorageLimits.Check("graph elements", elements.Count, limits.MaxGraphElements);
         StorageLimits.Check("graph bytes", elements.Sum(element => (long)element.Data!.Length), limits.MaxGraphBytes);
         var scope = new IndexedGraphScope(resourceId, lifecycleGeneration, 0);
-        var records = elements.Select(element => IndexedDocumentGraph.ReadMetadata(scope, element)).ToArray();
+        var records = new List<IndexedElementMetadata>(elements.Count);
+        foreach (var element in elements)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            records.Add(IndexedDocumentGraph.ReadMetadata(scope, element));
+        }
         var nonIndexElements = elements.Where(element => element.DataElementType != DataElementType.StorageIndexDataElementData).ToArray();
         foreach (var element in nonIndexElements)
             StorageLimits.Check("graph object bytes", element.Data!.LongLength, limits.MaxObjectBytes);
-        var writtenHandles = await content.WriteManyAsync(
-            nonIndexElements.Select(element => (ReadOnlyMemory<byte>)element.Data!).ToArray(), cancellationToken);
+        var payloads = new PreparedContent[nonIndexElements.Length];
+        for (int i = 0; i < payloads.Length; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            payloads[i] = new(nonIndexElements[i].Data!);
+        }
+        var writtenHandles = await content.WritePreparedCreateAsync(payloads, cancellationToken);
         var descriptors = ImmutableArray.CreateBuilder<GraphElementState>(nonIndexElements.Length);
         var handlesById = new Dictionary<ExtendedId, ContentHandle>(nonIndexElements.Length);
+        var payloadsByHandle = new Dictionary<ContentHandle, byte[]>(nonIndexElements.Length);
         for (int i = 0; i < nonIndexElements.Length; i++)
         {
             var element = nonIndexElements[i];
             var id = IndexedDocumentGraph.Capture(element.DataElementExtendedGuid);
             var handle = writtenHandles[i];
             handlesById[id] = handle;
+            payloadsByHandle.TryAdd(handle, payloads[i].Bytes);
             descriptors.Add(new(id, (uint)element.DataElementType,
                 new(element.SerialNumber.Guid, element.SerialNumber.Value), handle) { MappingSerials = [] });
         }
@@ -86,11 +120,12 @@ public static class IndexedDocumentPublicationBuilder
         {
             cancellationToken.ThrowIfCancellationRequested();
             var source = bytes.AsSpan(checked((int)slice.StartOffset), slice.Length);
-            if (Convert.ToHexStringLower(SHA256.HashData(source)) != slice.DataSha256)
+            if (!source.SequenceEqual(payloadsByHandle[slice.ElementHandle].AsSpan(slice.OffsetInElement, slice.Length)))
                 throw new StorageCorruptionException("The initial graph disagrees with the submitted file bytes.");
         }
         var zipIndex = validation?.ToIndex(chunkMap);
-        var flatSha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        var flatSha256 = chunkMap.Slices.Length == 1 ? chunkMap.Slices[0].DataSha256 :
+            Convert.ToHexStringLower(SHA256.HashData(bytes));
         var package = new DocumentPackage(resourceId, lifecycleGeneration, 1, DocumentPackage.CurrentReconstructionVersion, root,
             bytes.LongLength, chunkMap.PackageDigest)
         {

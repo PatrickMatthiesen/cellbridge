@@ -68,15 +68,13 @@ public sealed partial class CellBridgeDocumentService
         }
         else
         {
-            staged.Position = 0;
-            var bytes = new byte[checked((int)length)];
-            await staged.ReadExactlyAsync(bytes, cancellationToken);
             var file = before.Partitions.Single(p => p.Kind == 0);
             var cell = IndexedDocumentGraph.Restore(before.Head.Package.Root.Cell);
             ExGuid Fresh() => new(1, Guid.NewGuid());
             var graphIdentity = new StorageManifestBuilder.StableIdentity(Fresh(), Fresh(), Fresh(), Fresh(),
                 Fresh(), Fresh(), Fresh(), cell, Guid.NewGuid());
-            var imported = FileContentPartitionBuilder.BuildChunkedQueryChangesResponse(1, bytes, graphIdentity, file.Knowledge);
+            var imported = await FileContentPartitionBuilder.BuildChunkedQueryChangesResponseAsync(
+                1, staged, graphIdentity, file.Knowledge, validatedDoc.ChunkBoundaries, cancellationToken);
             var index = ((QueryChangesSubResponseData)imported.SubResponses[0].Data!).StorageIndexExtendedGuid;
             var package = imported.DataElementPackage!;
             var scope = new IndexedGraphScope(resourceId, before.Head.LifecycleGeneration, 0);

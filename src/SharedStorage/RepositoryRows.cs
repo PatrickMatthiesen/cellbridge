@@ -96,6 +96,8 @@ internal sealed class RepositoryRevisionRow
     public Guid ResourceId { get; set; }
     public long Lifecycle { get; set; }
     public decimal RevisionNumber { get; set; }
+    public required string PackageDigest { get; set; }
+    public required string PackageIdentityHash { get; set; }
     public required string Json { get; set; }
 }
 internal sealed class RepositoryReceiptRow

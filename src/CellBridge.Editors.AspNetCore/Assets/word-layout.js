@@ -291,9 +291,9 @@ function measureMergedRows(first, end, rows, bounds, zoom, budget) {
     return boundaries.length ? { rows: measured, boundaries } : null;
 }
 
-function measureTable(table, block, offset, zoom, bodyHeight, candidates, unsafe) {
+function measureTable(table, block, offset, zoom, bodyHeight) {
     const rows = sourceRows(table);
-    if (!rows.length || rows.length === 1 && block.bottom - block.top <= bodyHeight + geometryTolerance) return [block];
+    if (!rows.length || rows.length === 1 && block.bottom - block.top <= bodyHeight + geometryTolerance) return [{ ...block }];
     const headerRows = table.tHead ? sourceRows(table.tHead) : [];
     const headers = headerRows.length;
     const bounds = [];
@@ -326,17 +326,21 @@ function measureTable(table, block, offset, zoom, bodyHeight, candidates, unsafe
         const group = groups.at(-1);
         const row = rows[first];
         if (bodyHeight <= 0 || group.bottom - group.top <= bodyHeight + geometryTolerance) continue;
+        const rowOffset = rowTop(first) - group.top;
         if (end === first + 1 && !row.hasAttribute('data-word-cant-split')) {
-            candidates.add(row);
+            group.splitCandidate = row;
             group.measureSplit = budget => {
                 const top = row.getBoundingClientRect().top;
                 const cells = measureRow(row, top, zoom, bodyHeight - (group.headerHeight || 0), bodyHeight, budget);
-                if (cells) group.split = { table, row, index: first, top: (top - offset) / zoom, cells };
+                if (cells) return { table, row, index: first, top: group.top + rowOffset, cells };
             };
-        } else if (end > first + 1 && first >= headers && unsafe && !unsafe.has(row)) {
-            group.measureSplit = budget => {
-                const merged = measureMergedRows(first, end, rows, rowRect, zoom, budget);
-                if (merged) group.split = { table, row, index: first, top: rowTop(first), merged };
+        } else if (end > first + 1 && first >= headers) {
+            group.measureSplit = (budget, unsafe) => {
+                if (!unsafe || unsafe.has(row)) return;
+                const current = [];
+                const bounds = index => current[index] ??= rows[index].getBoundingClientRect();
+                const merged = measureMergedRows(first, end, rows, bounds, zoom, budget);
+                if (merged) return { table, row, index: first, top: group.top + rowOffset, merged };
             };
         }
     }
@@ -353,19 +357,15 @@ function pageGeometry(root, page) {
     };
 }
 
-function measureBlocks(root, eachBlock, zoom, { height, top, bottom, columns }, textBounds, unsafe) {
-    const bodyHeight = height - top - bottom;
-    const { top: origin, width } = root.getBoundingClientRect();
+function measureBlocks(eachBlock, zoom, bounds) {
     const blocks = [];
     const tables = [];
-    const candidates = new Set();
-    const flow = { blocks, tables, width, candidates, reusable: columns === 1 };
     const viewing = document.body.dataset.mode === 'viewing';
     eachBlock((node, pos, dom) => {
         const rect = dom.getBoundingClientRect();
-        if (node.isTextblock) textBounds.set(dom, rect);
         const block = {
-            pos, top: (rect.top - origin) / zoom, bottom: (rect.bottom - origin) / zoom,
+            dom, pos, width: rect.width, height: rect.height,
+            top: (rect.top - bounds.top) / zoom, bottom: (rect.bottom - bounds.top) / zoom,
             forced: explicitBreak(node, pos), marker: Boolean(node.attrs.layout?.pageBreak),
             // Body paragraphs are already measured as whole blocks. An explicit
             // keepNext switch also overrides the fallback for built-in headings.
@@ -375,44 +375,64 @@ function measureBlocks(root, eachBlock, zoom, { height, top, bottom, columns }, 
         const table = node.attrs.layout?.table && dom.firstElementChild;
         if (table?.classList.contains('word-table')) {
             tables.push(table);
-            // Row spacers span the width of a table, so they cannot separate
-            // column sets. Keep tables intact and clear any old row spacers.
-            if (columns > 1) {
-                blocks.push(block);
-                return;
-            }
-            const groups = () => {
-                flow.reusable = false;
-                return measureTable(table, block, origin, zoom, bodyHeight, candidates, unsafe);
-            };
-            // Defer row reads for intact tables until we know how much page space
-            // remains. Remeasure existing breaks and split rows in natural flow.
-            if (block.bottom - block.top <= bodyHeight + geometryTolerance &&
-                !tableBreaks.has(table) && !tableSplits.has(table) && !block.keepNext) {
-                blocks.push({ ...block, groups });
-            } else {
-                for (const group of groups()) blocks.push(group);
-            }
-        } else blocks.push(block);
+            block.tableElement = table;
+        }
+        blocks.push(block);
     });
-    // Top-align every candidate before measuring any cell content. Alternating
-    // the class change and the paragraph reads forces layout once per tall row.
-    for (const row of candidates) {
-        if (!row.classList.contains('word-split-row')) row.classList.add('word-split-row');
-    }
-    return flow;
+    return { blocks, tables, width: bounds.width, height: bounds.height };
 }
 
-// Inline edits leave paragraph margins and break rules intact. When the editor
-// grew or shrank by exactly the edited paragraph's height change, the remaining
-// blocks move together. Refresh positions even before the edit, since earlier
-// typing that didn't wrap may have changed document offsets without paginating.
+function paginateFlow(flow, geometry, origin, zoom, unsafe) {
+    const bodyHeight = geometry.height - geometry.top - geometry.bottom;
+    const blocks = [];
+    const candidates = new Set();
+    for (const block of flow.blocks) {
+        const table = block.tableElement;
+        // Row spacers cannot separate column sets. Keep tables intact there.
+        if (!table || geometry.columns > 1) {
+            blocks.push(block);
+            continue;
+        }
+        const groups = () => {
+            if (!block.rows && origin !== undefined) block.rows = measureTable(table, block, origin, zoom, bodyHeight);
+            return block.rows;
+        };
+        if (block.bottom - block.top <= bodyHeight + geometryTolerance &&
+            !tableBreaks.has(table) && !tableSplits.has(table) && !block.keepNext) {
+            // An intact table only needs row bounds if it crosses a page.
+            blocks.push({ ...block, groups });
+        } else {
+            const rows = groups();
+            if (!rows || origin === undefined && rows.some(row => row.measureSplit)) return null;
+            for (const row of rows) {
+                if (row.splitCandidate) candidates.add(row.splitCandidate);
+                blocks.push(row);
+            }
+        }
+    }
+    // Top-align every candidate before measuring any cell content. Alternating
+    // the class change and the paragraph reads forces layout once per tall row.
+    for (const row of candidates) row.classList.add('word-split-row');
+    const layout = paginate(blocks, geometry, unsafe);
+    for (const split of layout?.splits ?? []) candidates.delete(split.row);
+    for (const row of candidates) row.classList.remove('word-split-row');
+    return layout;
+}
+
+// Text edits leave margins and break rules intact. In natural flow a verified
+// height change translates the suffix, including any measured table rows.
+// Remap the prefix too, since earlier typing may have changed document offsets.
 function shiftBlocks(blocks, doc, editedPos, delta) {
     let shift = 0;
     doc.forEach((node, pos, index) => {
         const block = blocks[index];
         block.pos = pos;
         block.top += shift;
+        for (const row of block.rows ?? []) {
+            row.pos = pos;
+            row.top += shift;
+            row.bottom += shift;
+        }
         if (pos === editedPos) shift = delta;
         block.bottom += shift;
     });
@@ -482,8 +502,9 @@ export function contentsPageNumbers(view, page, targets, existing, proposed, hea
     try {
         const geometry = pageGeometry(root, page);
         const eachBlock = callback => rows.forEach(({ node, dom }, index) => callback(node, index, dom));
-        const measured = measureBlocks(root, eachBlock, 1, geometry, new WeakMap(), new Set());
-        const { gaps, splits } = paginate(measured.blocks, geometry);
+        const bounds = root.getBoundingClientRect();
+        const measured = measureBlocks(eachBlock, 1, bounds);
+        const { gaps, splits } = paginateFlow(measured, geometry, bounds.top, 1, new Set());
         const breaks = new Map();
         const advance = (index, count) => breaks.set(index, (breaks.get(index) ?? 0) + count);
         for (const gap of gaps) advance(gap.block.pos, 1);
@@ -564,7 +585,7 @@ function planMergedRows(block, available, height, margins, headerBudget, continu
     return { cuts, rows, extra, headerBudget };
 }
 
-function paginate(blocks, { height, top, bottom, columns }, reusing = false) {
+function paginate(blocks, { height, top, bottom, columns }, unsafe) {
     // Measure the flow as one long column. The browser balances each page
     // between its spanning gaps, so only page boundaries need decorations.
     if (columns > 1) height += (columns - 1) * Math.max(0, height - top - bottom);
@@ -609,28 +630,29 @@ function paginate(blocks, { height, top, bottom, columns }, reusing = false) {
             row = blocks.pop();
         }
         if (row.groups && (row !== first || row.bottom + shift + bottom > start + height + geometryTolerance)) {
-            // An intact table now crosses a page. Its rows must be measured
-            // in natural flow, with the old page gaps hidden.
-            if (reusing) return null;
+            // An intact table now crosses a page. Its first row measurement
+            // needs natural flow with the old page gaps hidden.
             const groups = row.groups();
+            if (!groups) return null;
             for (let index = groups.length - 1; index > 0; index--) blocks.push(groups[index]);
             row = groups[0];
         }
         groupEnd = Math.max(groupEnd, row.bottom);
-        if (remainingContinuations && budget.measurements > 0) row.measureSplit?.(budget);
-        if (row.split && remainingContinuations) {
+        const split = remainingContinuations && budget.measurements > 0 && row.measureSplit?.(budget, unsafe);
+        if (split) {
             const body = height - top - bottom;
-            const available = start + height - bottom - row.split.top - shift;
-            const planSplit = row.split.merged ? planMergedRows : planRow;
+            const available = start + height - bottom - split.top - shift;
+            const planSplit = split.merged ? planMergedRows : planRow;
+            const source = { ...row, split };
             const trySplit = (space, budget) =>
-                planSplit(row, space, height, top + bottom, budget, remainingContinuations, true) ??
+                planSplit(source, space, height, top + bottom, budget, remainingContinuations, true) ??
                 (row.headerHeight > 0 && row.headerCost <= budget
-                    ? planSplit(row, space, height, top + bottom, budget, remainingContinuations, false) : null);
+                    ? planSplit(source, space, height, top + bottom, budget, remainingContinuations, false) : null);
             let plan = first.forced ? null : trySplit(available, remainingHeaders);
             let freshPage = false;
             let repeat = false;
             if (!plan && (hasContent || first.forced)) {
-                const space = body - (row.split.top - first.top);
+                const space = body - (split.top - first.top);
                 repeat = first.headerHeight > 0 && first.headerCost <= remainingHeaders;
                 if (repeat) plan = trySplit(space - first.headerHeight, remainingHeaders - first.headerCost);
                 if (!plan) {
@@ -642,7 +664,7 @@ function paginate(blocks, { height, top, bottom, columns }, reusing = false) {
             if (plan) {
                 if (freshPage) advancePage(first, repeat);
                 for (const _ of plan.cuts) start = finishPage() + pageGutter;
-                splits.push({ ...row.split, plan });
+                splits.push({ ...split, plan });
                 remainingContinuations -= plan.cuts.length;
                 remainingHeaders = plan.headerBudget;
                 splitShift += plan.extra;
@@ -1035,8 +1057,9 @@ function positionGaps(editor, gaps, zoom, previous) {
     if (!gaps.length) return;
     // A wrap on the last page often leaves every earlier break untouched. The
     // cached blocks survive offset remapping, but a replaced widget needs sizing.
-    if (previous?.length === gaps.length && gaps.every(({ block, space }, index) =>
+    if (previous?.length === gaps.length && gaps.every(({ block, space, splitShift }, index) =>
         previous[index].block === block && previous[index].space === space &&
+        previous[index].splitShift === splitShift &&
         previous[index].element === editor.nodeDOM(block.pos).previousElementSibling)) return previous;
     const origin = editor.dom.getBoundingClientRect().top;
     const sizes = [];
@@ -1102,23 +1125,25 @@ export function pagePlugin(currentPage) {
             let previousZoom;
             let cachedFlow;
             let hasTableFurniture = false;
-            const textBounds = new WeakMap();
             const frames = [];
             const currentZoom = () => editor.dom.currentCSSZoom ?? (parseFloat(getComputedStyle(paper).zoom) || 1);
-            function measureEdit(columns) {
-                const bounds = editor.dom.getBoundingClientRect();
-                if (bounds.width !== editorBounds.width || currentZoom() !== previousZoom) return;
-                const block = editor.nodeDOM(editedPos);
-                const previous = textBounds.get(block);
-                if (previous === undefined) return;
-                const rect = block.getBoundingClientRect();
-                const delta = rect.height - previous.height;
-                if (delta !== bounds.height - editorBounds.height) return;
-                // A fragment spanning columns can keep the same bounding box
-                // after wrapping. Only trust an intact paragraph at natural width.
-                if (columns > 1 && (rect.width !== previous.width || block.getClientRects().length !== 1)) return;
-                if (delta && (!cachedFlow || !rect.height || !previous.height)) return;
+            function measureEdit(bounds, zoom, natural) {
+                const index = editor.state.doc.resolve(editedPos).index();
+                const block = cachedFlow.blocks[index];
+                const dom = editor.nodeDOM(editedPos);
+                if (bounds.width !== cachedFlow.width || dom !== block?.dom || block.marker) return;
+                const rect = dom.getBoundingClientRect();
+                const delta = rect.height - block.height;
+                const previous = natural ? cachedFlow : editorBounds;
+                if (rect.width !== block.width || delta !== bounds.height - previous.height ||
+                    !rect.height || !block.height) return;
+                if (natural && Math.abs((rect.top - bounds.top) / zoom - block.top) > geometryTolerance) return;
                 return { block, rect, delta };
+            }
+            function updateFlow({ block, rect, delta }, zoom) {
+                block.height = rect.height;
+                cachedFlow.height += delta;
+                shiftBlocks(cachedFlow.blocks, editor.state.doc, editedPos, delta / zoom);
             }
             function applyPagination({ pages, gaps, splits }, tables, zoom, geometry) {
                 const blockGaps = new Map();
@@ -1162,11 +1187,20 @@ export function pagePlugin(currentPage) {
                 const page = currentPage();
                 const columns = columnCount(page);
                 const pageChanged = page !== previousPage;
-                const reuse = !needsLayout && !pageChanged && edited && measureEdit(columns);
-                if (reuse?.delta === 0) {
+                const zoom = currentZoom();
+                const canReuse = !needsLayout && !pageChanged && edited && cachedFlow && zoom === previousZoom &&
+                    cachedFlow.tables.every(table => table.parentElement?.firstElementChild === table &&
+                        table.parentElement.parentElement === editor.dom);
+                // In one column a paragraph can be checked at its visible
+                // width. After a wrap, use natural flow if table furniture is
+                // present. Balanced columns always need the natural bounds.
+                const natural = columns > 1 || hasTableFurniture;
+                const visible = canReuse && columns === 1 && measureEdit(editor.dom.getBoundingClientRect(), zoom, false);
+                if (visible?.delta === 0) {
                     edited = false;
                     return;
                 }
+                const visibleEdit = !natural && visible;
                 const { selection } = editor.state;
                 const keepCaret = edited && editor.editable && editor.hasFocus() && selection.empty;
                 edited = false;
@@ -1177,30 +1211,35 @@ export function pagePlugin(currentPage) {
                 let unsafe = new Set();
                 for (let attempt = 0; attempt < 3; attempt++) {
                     const geometry = pageGeometry(editor.dom, page);
-                    const zoom = currentZoom();
                     previousZoom = zoom;
                     let measured = cachedFlow;
                     let layout;
-                    if (reuse && attempt === 0) {
-                        textBounds.set(reuse.block, reuse.rect);
-                        shiftBlocks(measured.blocks, editor.state.doc, editedPos, reuse.delta / zoom);
-                        layout = paginate(measured.blocks.slice(), geometry, true);
+                    if (visibleEdit && attempt === 0) {
+                        updateFlow(visibleEdit, zoom);
+                        layout = paginateFlow(measured, geometry, undefined, zoom, unsafe);
                     }
                     if (!layout) {
                         const { positions } = plugin.getState(editor.state);
                         const measuring = columns > 1 || positions.length || hasTableFurniture;
                         if (measuring) paper.classList.add('word-measuring');
-                        const eachBlock = callback => editor.state.doc.forEach((node, pos) => callback(node, pos, editor.nodeDOM(pos)));
-                        measured = measureBlocks(editor.dom, eachBlock, zoom, geometry, textBounds, unsafe);
-                        // paginate consumes its stack. Retain one bound per node until a table expands.
-                        layout = paginate(measured.reusable ? measured.blocks.slice() : measured.blocks, geometry);
-                        cachedFlow = measured.reusable ? measured : null;
-                        if (measuring) paper.classList.remove('word-measuring');
+                        try {
+                            const bounds = editor.dom.getBoundingClientRect();
+                            const edit = canReuse && attempt === 0 && (natural || visibleEdit) &&
+                                measureEdit(bounds, zoom, true);
+                            if (edit) updateFlow(edit, zoom);
+                            else {
+                                const eachBlock = callback => editor.state.doc.forEach((node, pos) =>
+                                    callback(node, pos, editor.nodeDOM(pos)));
+                                measured = measureBlocks(eachBlock, zoom, bounds);
+                            }
+                            layout = paginateFlow(measured, geometry, bounds.top, zoom, unsafe);
+                            cachedFlow = measured;
+                        } finally {
+                            if (measuring) paper.classList.remove('word-measuring');
+                        }
                     }
                     pages = layout.pages;
                     width = measured.width;
-                    for (const split of layout.splits) measured.candidates.delete(split.row);
-                    for (const row of measured.candidates) row.classList.remove('word-split-row');
                     const failed = applyPagination(layout, measured.tables, zoom, geometry);
                     if (!failed.size) break;
                     // Some browsers redistribute merged row heights. Retry without
@@ -1278,6 +1317,7 @@ export function pagePlugin(currentPage) {
             }
             window.addEventListener('resize', invalidate);
             editor.dom.addEventListener('load', contentLoaded, true);
+            editor.dom.addEventListener('error', contentLoaded, true);
             editor.dom.addEventListener('compositionend', invalidate);
             document.fonts?.addEventListener('loadingdone', invalidate);
             if (window.requestAnimationFrame) schedule();
@@ -1301,6 +1341,7 @@ export function pagePlugin(currentPage) {
                     print.removeEventListener?.('change', invalidate);
                     window.removeEventListener('resize', invalidate);
                     editor.dom.removeEventListener('load', contentLoaded, true);
+                    editor.dom.removeEventListener('error', contentLoaded, true);
                     editor.dom.removeEventListener('compositionend', invalidate);
                     document.fonts?.removeEventListener('loadingdone', invalidate);
                     for (const table of editor.dom.querySelectorAll('.word-table')) {

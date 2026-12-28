@@ -23,6 +23,9 @@ internal sealed partial class SqlServerDocumentDatabase
     public IQueryable<ChunkRow> ChunksAtKeys(SqlServerDocumentDbContext db, string[] keys) =>
         QueryChunksAtKeys(db, keys);
 
+    public bool SupportsSequentialChunkReads(SqlServerDocumentDbContext db) =>
+        db.Database.GetDbConnection() is SqlConnection;
+
     internal static IQueryable<ChunkRow> QueryChunksAtKeys(SqlServerDocumentDbContext db, string[] keys)
     {
         if (!UsesDefaultModel(db) || keys.Length == 0) return db.Chunks.AsNoTracking().Where(row => keys.Contains(row.ObjectKey));

@@ -4,7 +4,8 @@ namespace CellBridge.AspNetCore;
 
 /// <summary>Combines independently shaped queries without changing their knowledge or publication order.</summary>
 internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, long maxBytes,
-    RequestHashOptions? hashOptions = null, ProtocolHashingOptions? hashing = null)
+    RequestHashOptions? hashOptions = null, ProtocolHashingOptions? hashing = null,
+    QueryResponseSpool? spool = null)
 {
     private readonly Dictionary<ExGuid, DataElement> _elements = new();
     private readonly HashSet<ExGuid> _saveIds = [];
@@ -16,23 +17,31 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
 
     // This budget counts serialized data elements, as page selection does.
     // Mandatory save payloads must pass this same check before publication.
-    public bool CanAppend(DataElementPackage? package) => TryCombine(package, true, out _, out _, out _, out _);
+    // A cancelled save can also reach this check when recovering an accepted receipt.
+    public bool CanAppend(DataElementPackage? package) =>
+        TryCombine(package, true, CancellationToken.None, out _, out _, out _, out _);
 
     public void AppendSave(FsshttpbResponse save)
     {
-        if (!TryCombine(save.DataElementPackage, true, out var proposed, out var projected, out var saveIds, out var error))
+        // Publication already committed. Preserve its acknowledgment even when the
+        // caller cancelled during commit. The service observes cancellation next.
+        if (!TryCombine(save.DataElementPackage, true, CancellationToken.None,
+            out var proposed, out var projected, out var saveIds, out var error))
             throw new InvalidOperationException($"A published save response failed its preflight: {error}");
         CommitPackage(save.DataElementPackage, proposed, projected, saveIds);
         response.SubResponses.AddRange(save.SubResponses);
     }
 
-    public void Append(FsshttpbResponse query, QueryChangesSubRequestData? controls = null)
+    // Returns whether the admitted package may reference staged query bytes.
+    public bool Append(FsshttpbResponse query, QueryChangesSubRequestData? controls = null,
+        CancellationToken cancellationToken = default)
     {
-        if (!TryCombine(query.DataElementPackage, false, out var proposed, out var projected, out var saveIds, out var error))
+        if (!TryCombine(query.DataElementPackage, false, cancellationToken,
+            out var proposed, out var projected, out var saveIds, out var error))
         {
             Reject(query, error!);
             response.SubResponses.AddRange(query.SubResponses);
-            return;
+            return false;
         }
         CommitPackage(query.DataElementPackage, proposed, projected, saveIds);
         // Selection can finish an element beyond the client threshold, and
@@ -46,9 +55,10 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
                 checked((ulong)ids.Sum(id => Size(projected[id]))))));
         }
         response.SubResponses.AddRange(query.SubResponses);
+        return query.DataElementPackage is { DataElements.Count: > 0 };
     }
 
-    private bool TryCombine(DataElementPackage? package, bool save,
+    private bool TryCombine(DataElementPackage? package, bool save, CancellationToken ct,
         out Dictionary<ExGuid, DataElement> proposed, out Dictionary<ExGuid, DataElement> projected,
         out HashSet<ExGuid> saveIds, out string? error)
     {
@@ -66,12 +76,16 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
                 if (previous.DataElementType == DataElementType.StorageIndexDataElementData &&
                     element.DataElementType == previous.DataElementType)
                 {
-                    try { proposed[element.DataElementExtendedGuid] = CombineIndexes(previous, element); }
+                    try
+                    {
+                        proposed[element.DataElementExtendedGuid] = CombineIndexes(previous, element,
+                            generated: !saveIds.Contains(element.DataElementExtendedGuid), ct);
+                    }
                     catch (InvalidDataException ex) { error = ex.Message; return false; }
                     continue;
                 }
                 if (previous.DataElementType != element.DataElementType ||
-                    !(previous.Data ?? []).SequenceEqual(element.Data ?? []) ||
+                    !PayloadEquals(previous, element, ct) ||
                     !previous.SerialNumber.IsNull && !element.SerialNumber.IsNull && !previous.SerialNumber.Equals(element.SerialNumber))
                 {
                     error = "Response results contain conflicting immutable data-element identities.";
@@ -92,11 +106,12 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
         {
             foreach (var (id, element) in proposed)
             {
+                ct.ThrowIfCancellationRequested();
                 DataElement output;
                 if (saveIds.Contains(id)) output = element;
                 else if (_elements.TryGetValue(id, out var original) && ReferenceEquals(original, element) &&
                     _projections.TryGetValue(id, out var cached)) output = cached;
-                else output = ObjectGroupWireHash.Project(element, hashOptions, _hashing);
+                else output = Project(element, ct);
                 projected.Add(id, output);
                 proposedBytes = checked(proposedBytes + Size(output));
             }
@@ -126,15 +141,46 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
                 used += size;
             }
         }
+        if (package is not null && spool?.CanRetainInline(projected.Values, ct) == false)
+        {
+            error = "The request exceeds the server inline data-element budget.";
+            return false;
+        }
         return true;
     }
 
-    private static DataElement CombineIndexes(DataElement previous, DataElement next)
+    private bool PayloadEquals(DataElement left, DataElement right, CancellationToken ct) =>
+        spool?.PayloadEquals(left, right, ct) ?? left.Data.AsSpan().SequenceEqual(right.Data);
+
+    private DataElement Project(DataElement element, CancellationToken ct)
+    {
+        if (spool is null) return ObjectGroupWireHash.Project(element, hashOptions, _hashing);
+        var source = _hashing.Enabled && hashOptions?.Requested == true &&
+            element.DataElementType == DataElementType.ObjectGroupDataElementData
+                ? spool.ReadForHash(element) : element;
+        var payload = ObjectGroupWireHash.ProjectPayload(source, hashOptions, _hashing);
+        ct.ThrowIfCancellationRequested();
+        if (payload is null) return element;
+        var result = new DataElement(element.DataElementType,
+            new(element.DataElementExtendedGuid.Value, element.DataElementExtendedGuid.Guid),
+            new(element.SerialNumber.Guid, element.SerialNumber.Value));
+        if (hashOptions!.HashesInsteadOfData)
+            result.Data = payload;
+        else
+            spool.PrependPayload(element, result, payload);
+        return result;
+    }
+
+    private DataElement CombineIndexes(DataElement previous, DataElement next, bool generated, CancellationToken ct)
     {
         if (!previous.SerialNumber.IsNull && !next.SerialNumber.IsNull && !previous.SerialNumber.Equals(next.SerialNumber))
             throw new InvalidDataException("Response results contain conflicting storage-index serials.");
-        var mappings = StorageIndexPatch.Read(previous).ToDictionary(mapping => (mapping.Type, mapping.Revision, mapping.Cell));
-        foreach (var mapping in StorageIndexPatch.Read(next))
+        // Generated indexes already use the canonical mapping encoding.
+        if (generated && PayloadEquals(previous, next, ct))
+            return previous.SerialNumber.IsNull && !next.SerialNumber.IsNull ? next : previous;
+        var mappings = StorageIndexPatch.Read(spool?.Materialize(previous) ?? previous)
+            .ToDictionary(mapping => (mapping.Type, mapping.Revision, mapping.Cell));
+        foreach (var mapping in StorageIndexPatch.Read(spool?.Materialize(next) ?? next))
         {
             var key = (mapping.Type, mapping.Revision, mapping.Cell);
             if (mappings.TryGetValue(key, out var existing) &&
@@ -166,7 +212,8 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
 
     // Admission has always counted Current framing, independently of the final
     // response profile. Measure the same bytes without copying every payload.
-    private static long Size(DataElement element) => element.GetSerializedLength();
+    private long Size(DataElement element) => spool is null ? element.GetSerializedLength()
+        : element.GetSerializedLength(FsshttpbSerializationProfile.Current, spool.PayloadLength(element));
 
     private static void Reject(FsshttpbResponse query, string message)
     {

@@ -12,25 +12,92 @@ namespace CellBridge.Lists.PostgreSql.Tests;
 public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
 {
     [PostgreSqlFact]
-    public async Task OrdinalEqualityUsesExactTextWithoutBuildingUtf16SortKeys()
+    public async Task OrdinalEqualityAndInequalityUseExactTextWithoutBuildingUtf16SortKeys()
     {
-        var (list, records) = await TypedRecordsAsync();
-        var field = list.Fields.Single(field => field.Type == ListFieldType.Text);
+        var workspace = await database.NewWorkspaceAsync("ordinal equality");
+        string[] values = ["a", "A", "a ", "é", "e\u0301", "😀", "\uE000"];
+        var text = new ListField(Guid.NewGuid(), "Text", ListFieldType.Text);
+        var choice = new ListField(Guid.NewGuid(), "Choice", ListFieldType.Choice,
+            Choices: values.Select(value => new FieldChoice(value, value)).ToArray());
+        var list = await database.Engine.CreateListAsync(database.AdminActor, workspace,
+            new(Guid.NewGuid(), "Ordinal equality", [text, choice]));
+        var records = new List<ListRecord>();
+        foreach (var valuesJson in values.Select(value => new JsonObject
+                 { [text.Id.ToString("D")] = value, [choice.Id.ToString("D")] = value })
+                 .Append(new() { [text.Id.ToString("D")] = null, [choice.Id.ToString("D")] = null }).Append(new()))
+        {
+            var id = Guid.NewGuid();
+            await database.Engine.CreateRecordAsync(database.AdminActor, workspace, list.Id, new(id, 1, valuesJson));
+            records.Add(await database.Engine.GetRecordAsync(database.AdminActor, workspace, list.Id, id));
+        }
         var observer = new QueryCommandInterceptor();
         var engine = new PostgreSqlListEngine(new DbContextOptionsBuilder<PostgreSqlListDbContext>()
             .UseNpgsql(database.RuntimeSource!).AddInterceptors(observer).Options);
+        foreach (var field in list.Fields)
         foreach (var op in new[] { FilterOperator.Equal, FilterOperator.NotEqual })
+        foreach (var value in values.Append(null))
         {
-            var value = records[3].Values[field.Id.ToString("D")]!.DeepClone();
-            await AssertPagesAsync(list, records, new([new(field.Id, op, value)], Limit: 2), engine);
-        }
-        var queries = observer.Commands.Where(command => Table(command, "records")).ToArray();
-        Assert.NotEmpty(queries);
-        Assert.All(queries, command =>
-        {
-            Assert.Contains("COLLATE", command.Text);
+            observer.Clear();
+            await AssertPagesAsync(list, records, new([new(field.Id, op, JsonValue.Create(value))]), engine);
+            var command = Assert.Single(observer.Commands, command => Table(command, "records"));
             Assert.DoesNotContain("utf16_", command.Text);
+            if (value is not null)
+            {
+                Assert.Contains("COLLATE \"C\"", command.Text);
+                Assert.Contains(op == FilterOperator.Equal ? " = @" : " <> @", command.Text);
+            }
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task OrdinalEqualityCanUseAnExpressionIndexForTheField()
+    {
+        var workspace = await database.NewWorkspaceAsync("equality plan");
+        var field = new ListField(Guid.NewGuid(), "Text", ListFieldType.Text);
+        var list = await database.Engine.CreateListAsync(database.AdminActor, workspace,
+            new(Guid.NewGuid(), "Equality plan", [field]));
+        await database.SetWorkspaceContextAsync(workspace, async (connection, transaction) =>
+        {
+            await using var seed = new NpgsqlCommand("""
+                INSERT INTO cellbridge_lists.records(workspace_id,list_id,record_id,schema_version,revision,number,
+                  values_json,created_utc,modified_utc,created_by,modified_by)
+                SELECT $1,$2,gen_random_uuid(),1,1,n,jsonb_build_object($3::text,n::text),now(),now(),'test','test'
+                FROM generate_series(1,2000) n
+                """, connection, transaction);
+            seed.Parameters.AddWithValue(workspace);
+            seed.Parameters.AddWithValue(list.Id);
+            seed.Parameters.AddWithValue(field.Id.ToString("D"));
+            Assert.Equal(2000, await seed.ExecuteNonQueryAsync());
         });
+
+        var observer = new QueryCommandInterceptor();
+        var engine = new PostgreSqlListEngine(new DbContextOptionsBuilder<PostgreSqlListDbContext>()
+            .UseNpgsql(database.RuntimeSource!).AddInterceptors(observer).Options);
+        var page = await engine.QueryAsync(database.AdminActor, workspace, list.Id,
+            new([new(field.Id, FilterOperator.Equal, JsonValue.Create("1972"))], Limit: 1));
+        Assert.Equal(1972, Assert.Single(page.Records).Number);
+        var command = Assert.Single(observer.Commands, command => Table(command, "records"));
+
+        // Check expression matching as owner. Runtime row security can keep the
+        // JSON expression above the workspace policy instead of in the index condition.
+        await using var owner = await database.AdminSource!.OpenConnectionAsync();
+        await using var indexTransaction = await owner.BeginTransactionAsync();
+        // The UUID is generated by the test. The index exists only in this rolled-back transaction.
+        await using (var index = new NpgsqlCommand($"""
+            CREATE INDEX test_ordinal_field ON cellbridge_lists.records
+            (workspace_id, list_id, (jsonb_extract_path_text(values_json, '{field.Id:D}') COLLATE "C"), record_id);
+            ANALYZE cellbridge_lists.records;
+            """, owner, indexTransaction))
+            await index.ExecuteNonQueryAsync();
+        await using var explain = new NpgsqlCommand("EXPLAIN (COSTS OFF) " + command.Text, owner, indexTransaction);
+        foreach (var (name, value) in command.ParameterNames.Zip(command.ParameterValues))
+            explain.Parameters.AddWithValue(name, value!);
+        await using var plan = await explain.ExecuteReaderAsync();
+        var lines = new List<string>();
+        while (await plan.ReadAsync()) lines.Add(plan.GetString(0));
+        Assert.Contains(lines, line => line.Contains("Index Scan using test_ordinal_field", StringComparison.Ordinal));
+        Assert.Contains(lines, line => line.Contains("Index Cond:", StringComparison.Ordinal) &&
+            line.Contains("jsonb_extract_path_text", StringComparison.Ordinal));
     }
 
     [PostgreSqlFact]
@@ -400,10 +467,11 @@ public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
             CancellationToken cancellationToken = default)
         {
             Commands.Add(new CapturedCommand(command.CommandText,
+                command.Parameters.Cast<DbParameter>().Select(parameter => parameter.ParameterName).ToArray(),
                 command.Parameters.Cast<DbParameter>().Select(parameter => parameter.Value).ToArray()));
             return ValueTask.FromResult(result);
         }
     }
 
-    private sealed record CapturedCommand(string Text, IReadOnlyList<object?> ParameterValues);
+    private sealed record CapturedCommand(string Text, IReadOnlyList<string> ParameterNames, IReadOnlyList<object?> ParameterValues);
 }

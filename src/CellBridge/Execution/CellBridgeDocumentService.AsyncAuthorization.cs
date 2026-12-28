@@ -104,6 +104,22 @@ public sealed partial class CellBridgeDocumentService
     internal ValueTask<DocumentHead?> RevalidateReadStateAsync(DocumentHead observed, CancellationToken cancellationToken) =>
         provider.Documents.FindAsync(new DocumentIdentity.Resource(observed.ResourceId), cancellationToken);
 
+    // A concurrent save may advance the head without invalidating a selected revision.
+    // Deletion, replacement and a change of authorization binding invalidate the read.
+    internal static bool SameReadIdentity(DocumentHead observed, DocumentHead current) =>
+        !current.IsDeleted && observed.ResourceId == current.ResourceId &&
+        observed.LifecycleGeneration == current.LifecycleGeneration &&
+        observed.Security.AuthorizationPolicy == current.Security.AuthorizationPolicy;
+
+    internal async ValueTask<bool> RevalidateDocumentReadAsync(CellBridgeActor actor, DocumentHead observed,
+        CancellationToken cancellationToken)
+    {
+        var admitted = await AuthorizeActorAsync(actor, observed, DocumentAccess.Read, cancellationToken, fresh: true);
+        var current = await RevalidateReadStateAsync(observed, cancellationToken);
+        return current is not null && SameReadIdentity(observed, current) &&
+            Access(admitted, current).HasFlag(DocumentAccess.Read);
+    }
+
     /// <summary>Evaluates a fresh operation-time decision. Synchronous Access remains fail-closed for external actors.</summary>
     public async ValueTask<DocumentAccess> GetAccessAsync(CellBridgeActor actor, DocumentHead state,
         CancellationToken cancellationToken = default)

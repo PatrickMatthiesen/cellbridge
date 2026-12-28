@@ -89,12 +89,12 @@ internal static partial class BrowserDocumentEndpoints
                 if (selected.ResourceId != head.ResourceId || selected.LifecycleGeneration != head.LifecycleGeneration ||
                     selected.RevisionNumber != target.PreviousRevision || Version(selected) != target.PreviousVersion ||
                     selected.Length > MaxPackageBytes ||
-                    BrowserPackageInput.TryRead(historical.Content, MaxPackageBytes, ct) is not { } package ||
-                    package.Bytes.LongLength != selected.Length)
+                    await ReadHistoryPackageAsync(historical.Content, selected.Length, ct) is not { } package ||
+                    package.LongLength != selected.Length)
                     return (null, null, Error(StatusCodes.Status422UnprocessableEntity,
                         $"The {format.Kind} revision cannot be restored in the browser."));
 
-                return (BrowserPackageInput.CreateOwnedStream(package.Bytes),
+                return (BrowserPackageInput.CreateOwnedStream(package),
                     new(protector, prior.ChainId, CanRestore: true, Reset: false), null);
             }
         }
@@ -103,6 +103,16 @@ internal static partial class BrowserDocumentEndpoints
         Guid? chainId = current ? prior!.ChainId : null;
         if (record) chainId ??= Guid.NewGuid();
         return (null, new(protector, chainId, record, Reset: !current && hasHistory), null);
+    }
+
+    private static async ValueTask<byte[]?> ReadHistoryPackageAsync(Stream content, long length, CancellationToken ct)
+    {
+        if (content is not ChunkMapStream indexed)
+            return BrowserPackageInput.TryRead(content, MaxPackageBytes, ct)?.Bytes;
+        if (indexed.Length - indexed.Position != length) return null;
+        var bytes = new byte[(int)length];
+        await indexed.ReadExactlyAsync(bytes, ct);
+        return bytes;
     }
 
     private static void ValidateRestoreHead(DocumentHead head, StorageLimits limits)

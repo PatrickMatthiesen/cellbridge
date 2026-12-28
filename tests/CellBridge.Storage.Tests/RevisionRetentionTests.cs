@@ -1,10 +1,14 @@
 using System.Collections.Immutable;
+using System.Data.Common;
 using CellBridge.AspNetCore;
 using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.PostgreSql;
 using CellBridge.TestFixtures;
 using CellBridge.Tests;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Npgsql;
 
 namespace CellBridge.Storage.Tests;
 
@@ -39,6 +43,7 @@ public sealed class RevisionRetentionTests
             await AssertHistoryAsync(service, saved.ResourceId, 2, 1);
             var snapshot = await SnapshotAsync(provider, saved.ResourceId);
             Assert.Single(snapshot.Receipts);
+            AssertPackageIndexes(snapshot, initial.Package, saved.Package);
         });
 
     [Theory]
@@ -50,6 +55,9 @@ public sealed class RevisionRetentionTests
             var service = new CellBridgeDocumentService(provider);
             var initial = await CreateAsync(service);
             var id = initial.ResourceId;
+            var originalBytes = await StorageTestDocuments.PackageAsync(provider, initial.Package);
+            var other = (await service.CreateAsync("/other.docx", originalBytes, TestActor.Value))!;
+            Assert.Equal(initial.Package.PackageDigest, other.Package.PackageDigest);
             var metadataRequest = StorageTestDocuments.MetadataRequest(new GraphFixture([1, 2, 3], blob: true));
             var metadata = await ExecuteAsync(service, id, DocumentPartitionKind.Metadata, metadataRequest);
             Assert.False(Assert.Single(metadata.Response.SubResponses).Status);
@@ -96,7 +104,54 @@ public sealed class RevisionRetentionTests
             Assert.Equal(5, snapshot.Current.Head.Counters.SaveReceipts);
             Assert.Equal(new ulong[] { 5, 6 }, snapshot.ApplicationRevisions.Select(revision => revision.RevisionNumber).Order());
             Assert.Equal(new ulong[] { 2, 3, 4, 5, 6 }, snapshot.Receipts.Select(receipt => receipt.RevisionNumber).Order());
+            AssertPackageIndexes(snapshot, snapshot.ApplicationRevisions.Select(revision => revision.Package).ToArray());
+            Assert.Equal(initial.Package.PackageDigest, Assert.Single((await SnapshotAsync(provider, other.ResourceId)).PackageIndexes).PackageDigest);
         });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task MetadataPublicationKeepsTheIncomingRevisionsExistingPackageIndex(bool postgreSql) =>
+        WithProviderAsync(postgreSql, new() { RetainLatestRevisions = 1 }, async provider =>
+        {
+            var service = new CellBridgeDocumentService(provider);
+            var initial = await CreateAsync(service);
+            var id = initial.ResourceId;
+            var request = StorageTestDocuments.MetadataRequest(new GraphFixture([1, 2, 3], blob: true));
+
+            var saved = await ExecuteAsync(service, id, DocumentPartitionKind.Metadata, request);
+
+            Assert.False(Assert.Single(saved.Response.SubResponses).Status);
+            Assert.Equal(initial.Package.PackageDigest, saved.State.Package.PackageDigest);
+            await AssertHistoryAsync(service, id, 2);
+            AssertPackageIndexes(await SnapshotAsync(provider, id), saved.State.Package);
+            Assert.Equal(initial.Package.Length, (await StorageTestDocuments.PackageAsync(provider, saved.State.Package)).LongLength);
+        });
+
+    [Fact]
+    public async Task PruningReclaimsIndexesLeftByEarlierRevisionRetention()
+    {
+        var original = StorageTestDocuments.Memory();
+        var service = new CellBridgeDocumentService(original);
+        var initial = await CreateAsync(service);
+        var saved = await RevisionHistoryTests.Save(service, initial, "retained in an older deployment");
+        var snapshot = await SnapshotAsync(original, saved.ResourceId);
+        var legacyHead = saved with { PrunedThroughRevision = 1, Counters = saved.Counters with { Revisions = 1 } };
+        snapshot = snapshot with
+        {
+            ApplicationRevisions = [snapshot.ApplicationRevisions.Single(revision => revision.RevisionNumber == 2)],
+            Current = snapshot.Current with { Head = legacyHead },
+        };
+        legacyHead = legacyHead with { Counters = legacyHead.Counters with { StoredBytes = NormalizedDocumentRecovery.StoredBytes(snapshot) } };
+        snapshot = snapshot with { Current = snapshot.Current with { Head = legacyHead } };
+        AssertPackageIndexes(snapshot, initial.Package, saved.Package);
+        var provider = StorageTestDocuments.Memory(original.Content, new() { RetainLatestRevisions = 1 });
+        await provider.Documents.ImportRecoveryAsync(new([snapshot], []), new(Guid.NewGuid(), new string('a', 64), 1, 1));
+
+        var latest = await RevisionHistoryTests.Save(new CellBridgeDocumentService(provider), legacyHead, "published with index pruning");
+
+        AssertPackageIndexes(await SnapshotAsync(provider, latest.ResourceId), latest.Package);
+    }
 
     [Theory]
     [InlineData(false)]
@@ -193,6 +248,7 @@ public sealed class RevisionRetentionTests
             Assert.Equal(latest.StateVersion, snapshot.Current.Head.StateVersion);
             Assert.Equal(1, snapshot.Current.Head.Counters.WholeFileSaveReceipts);
             Assert.Equal(1, snapshot.Current.Head.Counters.RestoreReceipts);
+            AssertPackageIndexes(snapshot, latest.Package, restored.Revision.Package, wholeFile.Revision.Package);
         });
 
     [Theory]
@@ -215,6 +271,7 @@ public sealed class RevisionRetentionTests
             await AssertHistoryAsync(service, id, 3, 2);
             var before = await SnapshotAsync(provider, id);
             Assert.Equal(2, before.Current.Head.Counters.PendingDeliveries);
+            AssertPackageIndexes(before, first.Package, second.Package);
             var thirdBytes = MinimalDocx.Create("pending three");
             var request = await StorageTestDocuments.SaveRequestAsync(service, second, thirdBytes);
 
@@ -231,6 +288,7 @@ public sealed class RevisionRetentionTests
                 after.ContentReferences.OrderBy(reference => reference.Handle.Key, StringComparer.Ordinal));
             Assert.Equal(before.Receipts.OrderBy(receipt => receipt.RevisionNumber), after.Receipts.OrderBy(receipt => receipt.RevisionNumber));
             Assert.Equal(before.Deliveries.ToArray(), after.Deliveries.ToArray());
+            AssertPackageIndexes(after, first.Package, second.Package);
 
             var pending = (await provider.Documents.ReadNextDeliveryAsync(id))!;
             Assert.Equal(2UL, pending.Revision.Package.RevisionNumber);
@@ -245,7 +303,152 @@ public sealed class RevisionRetentionTests
             var snapshot = await SnapshotAsync(provider, id);
             Assert.Equal(new ulong[] { 3, 4 }, snapshot.Deliveries.Select(delivery => delivery.Package.RevisionNumber).Order());
             Assert.Equal(3, snapshot.Current.Head.Counters.SaveReceipts);
+            AssertPackageIndexes(snapshot, second.Package, accepted.State.Package);
         }, filesystem);
+
+    [PostgreSqlFact]
+    public Task PruningProjectsKeysAndOnlyDecodesExpiredRevisionJson()
+    {
+        var limits = new StorageLimits { RetainLatestRevisions = 2 };
+        return RepositoryTestDatabase.WithDatabase(limits, async source =>
+        {
+            var commands = new RevisionPruningCommands();
+            var options = new DbContextOptionsBuilder<CellBridgeDbContext>().UseNpgsql(source).AddInterceptors(commands).Options;
+            var content = new PostgreSqlContentStore(source);
+            var provider = new StorageProvider(new PostgreSqlStateStore(options, limits, content), content, limits);
+            var service = new CellBridgeDocumentService(provider);
+            var initial = await CreateAsync(service);
+            var second = await RevisionHistoryTests.Save(service, initial, "revision two");
+            var id = second.ResourceId;
+            await using var inject = source.CreateCommand("""
+                UPDATE cellbridge_repository_revisions
+                SET "Json" = replace("Json", '"CreatedUtc":', '"CreatedUtc":"invalid","OriginalCreatedUtc":')
+                WHERE "RevisionNumber" = 2
+                """);
+            Assert.Equal(1, await inject.ExecuteNonQueryAsync());
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Documents.ReadRevisionAsync(id, 2).AsTask());
+
+            var third = await RevisionHistoryTests.Save(service, second, "revision three");
+
+            var keys = Assert.Single(commands.Selects, sql => sql.Contains("retention: revision keys", StringComparison.Ordinal));
+            Assert.Contains(".\"RevisionNumber\",", keys);
+            Assert.Contains(".\"PackageDigest\"", keys);
+            Assert.DoesNotContain("\"PackageIdentityHash\"", keys);
+            var full = Assert.Single(commands.Selects, sql => sql.Contains(".\"Json\"", StringComparison.Ordinal));
+            Assert.Contains("retention: expired revisions", full);
+            Assert.Matches(@"\.""RevisionNumber""\s*(?:=|IN)", full);
+            Assert.Null((await provider.Documents.ReadRevisionAsync(id, 1))!.Revision);
+
+            await using var repair = source.CreateCommand("""
+                UPDATE cellbridge_repository_revisions
+                SET "Json" = replace("Json", '"CreatedUtc":"invalid","OriginalCreatedUtc":', '"CreatedUtc":')
+                WHERE "RevisionNumber" = 2
+                """);
+            Assert.Equal(1, await repair.ExecuteNonQueryAsync());
+            var snapshot = await SnapshotAsync(provider, id);
+            AssertPackageIndexes(snapshot, second.Package, third.Package);
+            Assert.Equal(NormalizedDocumentRecovery.StoredBytes(snapshot), third.Counters.StoredBytes);
+        });
+    }
+
+    [Theory]
+    [InlineData("invalid-digest")]
+    [InlineData("mismatched-digest")]
+    [InlineData("head-identity")]
+    [InlineData("future-revision")]
+    public Task CorruptRevisionProjectionsFailClosed(string fault)
+    {
+        var limits = new StorageLimits { RetainLatestRevisions = 2 };
+        return RepositoryTestDatabase.WithDatabase(limits, async source =>
+        {
+            var content = new PostgreSqlContentStore(source);
+            var provider = new StorageProvider(new PostgreSqlStateStore(source, limits, content), content, limits);
+            var service = new CellBridgeDocumentService(provider);
+            var initial = await CreateAsync(service);
+            var head = await RevisionHistoryTests.Save(service, initial, "revision two");
+            var id = head.ResourceId;
+            const string token = "retention-digest";
+            Assert.True((await new SharedDocumentLocks(service).ApplyAsync(id, HostLockOperation.Acquire, token, TestActor.Value)).Success);
+            var plan = await PublicationTestPlans.WholeFileAsync(provider, id, MinimalDocx.Create("revision three"), token: token);
+            await using var damage = source.CreateCommand(fault switch
+            {
+                "head-identity" => """
+                    UPDATE cellbridge_repository_revisions SET "PackageIdentityHash" = repeat('0', 64) WHERE "RevisionNumber" = 2
+                    """,
+                "future-revision" => """
+                    UPDATE cellbridge_repository_revisions SET "RevisionNumber" = 4 WHERE "RevisionNumber" = 1
+                    """,
+                _ => """
+                    UPDATE cellbridge_repository_revisions SET "PackageDigest" = $1 WHERE "RevisionNumber" = 1
+                    """,
+            });
+            if (fault is "invalid-digest" or "mismatched-digest")
+                damage.Parameters.AddWithValue(fault == "invalid-digest" ? new string('A', 64) : head.Package.PackageDigest);
+            var rejected = await Assert.ThrowsAsync<PostgresException>(() => damage.ExecuteNonQueryAsync());
+            Assert.Equal(PostgresErrorCodes.CheckViolation, rejected.SqlState);
+            await using var drop = source.CreateCommand("""
+                ALTER TABLE cellbridge_repository_revisions DROP CONSTRAINT "CK_repository_revisions_projection"
+                """);
+            await drop.ExecuteNonQueryAsync();
+            Assert.Equal(1, await damage.ExecuteNonQueryAsync());
+
+            await Assert.ThrowsAsync<StorageUnavailableException>(() => provider.Documents.CheckHealthAsync().AsTask());
+            var affected = fault switch { "head-identity" => 2UL, "future-revision" => 4UL, _ => 1UL };
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Documents.ReadRevisionAsync(id, affected).AsTask());
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Documents.ReadRevisionsAsync(id, 0, 10).AsTask());
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Documents.ExportDocumentAsync(id).AsTask());
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => provider.Documents.PublishAsync(plan).AsTask());
+
+            Assert.Equal(2UL, (await provider.Documents.FindAsync(new DocumentIdentity.Resource(id)))!.LatestRevisionNumber);
+            Assert.NotNull(await provider.Documents.ReadPackageIndexAsync(id, initial.LifecycleGeneration, initial.Package.PackageDigest));
+        });
+    }
+
+    private sealed class RevisionPruningCommands : DbCommandInterceptor
+    {
+        public List<string> Selects { get; } = [];
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.StartsWith("-- CellBridge revision retention:", StringComparison.Ordinal))
+                Selects.Add(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    [PostgreSqlFact]
+    public Task StoredByteQuotaUsesThePrunedIndexCreditAndRollsBackOnFailure()
+    {
+        var limits = new StorageLimits { RetainLatestRevisions = 1 };
+        return RepositoryTestDatabase.WithDatabase(limits, async source =>
+        {
+            var content = new PostgreSqlContentStore(source);
+            StorageProvider Provider(StorageLimits configuration) => new(new PostgreSqlStateStore(source, configuration, content), content, configuration);
+            var provider = Provider(limits);
+            var service = new CellBridgeDocumentService(provider);
+            var initial = await CreateAsync(service);
+            var id = initial.ResourceId;
+            const string token = "retention-byte-quota";
+            Assert.True((await new SharedDocumentLocks(service).ApplyAsync(id, HostLockOperation.Acquire, token, TestActor.Value)).Success);
+            var plan = await PublicationTestPlans.WholeFileAsync(provider, id, MinimalDocx.Create("replacement"), token: token);
+            plan = plan with { RequestedModifiedUtc = DateTime.UnixEpoch };
+            var before = await SnapshotAsync(provider, id);
+            var bounded = Provider(limits with { MaxDocumentStoredBytes = before.Current.Head.Counters.StoredBytes });
+
+            var rejected = await Assert.ThrowsAsync<StorageQuotaExceededException>(() => bounded.Documents.PublishAsync(plan).AsTask());
+
+            Assert.Equal("document stored bytes", rejected.Budget);
+            var unchanged = await SnapshotAsync(provider, id);
+            Assert.Equal(before.Current.Head, unchanged.Current.Head);
+            AssertPackageIndexes(unchanged, initial.Package);
+            var exact = Provider(limits with { MaxDocumentStoredBytes = rejected.Used });
+            var accepted = await exact.Documents.PublishAsync(plan);
+            Assert.Equal(PublicationStatus.Accepted, accepted.Status);
+            Assert.Equal(rejected.Used, accepted.Current.Counters.StoredBytes);
+            AssertPackageIndexes(await SnapshotAsync(exact, id), accepted.Current.Package);
+        });
+    }
 
     [PostgreSqlFact]
     public Task PendingDeliveriesCanDrainAfterTheHistoryLimitIsLowered()
@@ -486,6 +689,10 @@ public sealed class RevisionRetentionTests
         Assert.Contains("history revisions", response.Error.ErrorMessage);
         Assert.Empty(rejected.AcceptedSaves);
     }
+
+    private static void AssertPackageIndexes(NormalizedDocumentSnapshot snapshot, params DocumentPackage[] packages) =>
+        Assert.Equal(packages.Select(package => package.PackageDigest).Distinct().Order(StringComparer.Ordinal),
+            snapshot.PackageIndexes.Select(index => index.PackageDigest).Order(StringComparer.Ordinal));
 
     private static async Task<NormalizedDocumentSnapshot> SnapshotAsync(StorageProvider provider, Guid id)
     {

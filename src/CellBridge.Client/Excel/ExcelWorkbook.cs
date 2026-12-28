@@ -3,12 +3,15 @@ using System.Globalization;
 namespace CellBridge.Client.Excel;
 
 public sealed record ExcelMergeResult(
-    ExcelWriteStatus Status, byte[]? Package, IReadOnlyList<ExcelCellConflict> Conflicts, string? Detail = null)
+    ExcelWriteStatus Status, byte[]? Package, IReadOnlyList<ExcelCellConflict> Conflicts, string? Detail = null);
+
+public sealed record ExcelSheetAddition(uint SheetId, byte[] Package);
+
+internal sealed record ExcelSessionMergeResult(
+    ExcelWriteStatus Status, OfficePackageUpdate? Package, IReadOnlyList<ExcelCellConflict> Conflicts, string? Detail = null)
 {
     internal uint? AddedSheetId { get; init; }
 }
-
-public sealed record ExcelSheetAddition(uint SheetId, byte[] Package);
 
 /// <summary>Reads and edits workbook packages without a CellBridge connection.</summary>
 public static class ExcelWorkbook
@@ -99,7 +102,8 @@ public static class ExcelWorkbook
         var expected = expectedValues is null ? null : ParseEdits(
             expectedValues.Select(pair => new ExcelCellEdit(pair.Key, pair.Value)), settings.MaxCellsPerOperation, budget,
             validateValues: false);
-        return MergeCells(new(basePackage), new(currentPackage), sameRevision, sheetId, changes, expected, policy, settings, budget);
+        var merged = MergeCells(new(basePackage), new(currentPackage), sameRevision, sheetId, changes, expected, policy, settings, budget);
+        return new(merged.Status, merged.Package?.Bytes, merged.Conflicts, merged.Detail);
     }
 
     public static ExcelSheetAddition AddSheet(byte[] package, string sheetName, ExcelWorkbookLimits? limits = null)
@@ -116,7 +120,7 @@ public static class ExcelWorkbook
         return new ExcelSheetAddition(sheetId, workbook.Save());
     }
 
-    internal static ExcelMergeResult MergeCells(RawOfficeZip.Snapshot baseBytes, RawOfficeZip.Snapshot currentBytes,
+    internal static ExcelSessionMergeResult MergeCells(RawOfficeZip.Snapshot baseBytes, RawOfficeZip.Snapshot currentBytes,
         bool sameRevision, uint sheetId,
         Dictionary<CellAddress, ExcelCellValue> changes, Dictionary<CellAddress, ExcelCellValue>? expected,
         ExcelConflictPolicy policy, ExcelWorkbookLimits limits, PackageMemoryBudget budget)
@@ -131,18 +135,18 @@ public static class ExcelWorkbook
         if (!(original ?? current).HasSheet(sheetId))
             throw new ArgumentException($"Sheet ID {sheetId} is absent from the base workbook.", nameof(sheetId));
         if (!current.HasSheet(sheetId))
-            return new ExcelMergeResult(ExcelWriteStatus.StructuralConflict, null, [], "The sheet was deleted.");
+            return new(ExcelWriteStatus.StructuralConflict, null, [], "The sheet was deleted.");
         if (original is not null && !string.Equals(original.SheetPath(sheetId), current.SheetPath(sheetId),
             StringComparison.OrdinalIgnoreCase))
-            return new ExcelMergeResult(ExcelWriteStatus.StructuralConflict, null, [], "The worksheet identity changed.");
+            return new(ExcelWriteStatus.StructuralConflict, null, [], "The worksheet identity changed.");
 
         var remote = current.Sheet(sheetId);
         var before = original?.Sheet(sheetId) ?? remote;
         if (original is not null && !string.Equals(original.SheetUid(sheetId), current.SheetUid(sheetId),
             StringComparison.OrdinalIgnoreCase))
-            return new ExcelMergeResult(ExcelWriteStatus.StructuralConflict, null, [], "The worksheet identity changed.");
+            return new(ExcelWriteStatus.StructuralConflict, null, [], "The worksheet identity changed.");
         if (!sameRevision && before.StructureDiffers(remote))
-            return new ExcelMergeResult(ExcelWriteStatus.StructuralConflict, null, [], "The worksheet structure changed.");
+            return new(ExcelWriteStatus.StructuralConflict, null, [], "The worksheet structure changed.");
 
         var conflicts = new List<ExcelCellConflict>();
         var pending = new Dictionary<CellAddress, ExcelCellValue>();
@@ -178,14 +182,14 @@ public static class ExcelWorkbook
             pending.Add(address, local);
         }
         if (conflicts.Count > 0)
-            return new ExcelMergeResult(ExcelWriteStatus.CellConflict, null, conflicts);
+            return new(ExcelWriteStatus.CellConflict, null, conflicts);
         if (FormulaBindingConflict(original, current, sheetId, pending) is { } detail)
-            return new ExcelMergeResult(ExcelWriteStatus.StructuralConflict, null, [], detail);
+            return new(ExcelWriteStatus.StructuralConflict, null, [], detail);
 
         if (!ApplyChangedCells(current, sheetId, remote, pending))
-            return new ExcelMergeResult(ExcelWriteStatus.Success, null, []);
+            return new(ExcelWriteStatus.Success, null, []);
         current.RequestRecalculation();
-        return new ExcelMergeResult(ExcelWriteStatus.Success, current.Save(), []);
+        return new(ExcelWriteStatus.Success, current.SaveForSession(), []);
     }
 
     internal static bool ApplyChangedCells(ExcelPackage workbook, uint sheetId, ExcelWorksheet sheet,

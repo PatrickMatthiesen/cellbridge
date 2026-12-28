@@ -204,7 +204,13 @@ public sealed class SqlServerMaintenanceTests(SqlServerFixture fixture)
         await using var admin=new SqlServerDocumentDbContext(database.Options(admin:true));
         switch(fault)
         {
-            case "history-json": await admin.Database.ExecuteSqlRawAsync("UPDATE cellbridge_documents.repository_revisions SET Json=0xFF"); break;
+            case "history-json":
+                await admin.Database.ExecuteSqlRawAsync("""
+                    UPDATE cellbridge_documents.repository_revisions
+                    SET Json = CONVERT(varbinary(max), REPLACE(CONVERT(varchar(max), Json),
+                        '"CreatedUtc":', '"CreatedUtc":"invalid","OriginalCreatedUtc":'))
+                    """);
+                break;
             case "current-head": await admin.Database.ExecuteSqlRawAsync("UPDATE cellbridge_documents.repository_heads SET Json=0xFF"); break;
             case "reference":
                 await admin.Chunks.Where(row=>row.ObjectKey==handle.Key).ExecuteDeleteAsync();

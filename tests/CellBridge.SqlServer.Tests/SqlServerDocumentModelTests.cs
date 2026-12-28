@@ -10,6 +10,28 @@ namespace CellBridge.SqlServer.Tests;
 public sealed class SqlServerDocumentModelTests
 {
     [Fact]
+    public void RepositoryKeysAndDigestsUseOrdinalCollationAndAppropriateLength()
+    {
+        using var db = new SqlServerDocumentDbContext(new DbContextOptionsBuilder<SqlServerDocumentDbContext>()
+            .UseSqlServer("Server=localhost;Database=model_inspection;Integrated Security=true").Options);
+        var model = db.GetService<IDesignTimeModel>().Model;
+        var properties = model.GetEntityTypes().Where(entity => entity.GetTableName()?.StartsWith("repository_", StringComparison.Ordinal) == true)
+            .SelectMany(entity => entity.GetProperties()).ToArray();
+        foreach (var name in new[] { "PathHash", "ElementKey", "OwnerKey", "RecordKey", "BindingKey", "OperationHash",
+            "ObjectKey", "Sha256", "MappingKey", "IndexKey", "PackageDigest", "PackageIdentityHash" })
+        {
+            var matches = properties.Where(property => property.Name == name).ToArray();
+            Assert.NotEmpty(matches);
+            Assert.All(matches, property =>
+            {
+                Assert.Equal("Latin1_General_100_BIN2", property.GetCollation());
+                Assert.Equal(name is "PathHash" or "OperationHash" or "Sha256" or "PackageDigest" or "PackageIdentityHash" ? "char(64)" : "varchar(64)",
+                    property.GetColumnType());
+            });
+        }
+    }
+
+    [Fact]
     public void JsonRowsUseStrictUtf8BinaryRepresentation()
     {
         using var db = new SqlServerDocumentDbContext(new DbContextOptionsBuilder<SqlServerDocumentDbContext>()

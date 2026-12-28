@@ -8,8 +8,10 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
 
     protected override void Up(MigrationBuilder migrationBuilder) => migrationBuilder.Sql("""
         CREATE TABLE cellbridge_schema (
+            singleton boolean NOT NULL DEFAULT true,
             version integer NOT NULL,
-            CONSTRAINT cellbridge_schema_pkey PRIMARY KEY (version)
+            CONSTRAINT cellbridge_schema_pkey PRIMARY KEY (singleton),
+            CONSTRAINT cellbridge_schema_singleton_check CHECK (singleton)
         );
         INSERT INTO cellbridge_schema (version) VALUES (1);
 
@@ -26,18 +28,22 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
         );
 
         CREATE TABLE cellbridge_objects (
-            object_key text NOT NULL,
+            object_key varchar(64) NOT NULL,
             length bigint NOT NULL,
-            sha256 text NOT NULL,
+            sha256 varchar(64) NOT NULL,
             CONSTRAINT cellbridge_objects_pkey PRIMARY KEY (object_key),
-            CONSTRAINT cellbridge_objects_length_check CHECK (length >= 0)
+            CONSTRAINT cellbridge_objects_length_check CHECK (length >= 0),
+            CONSTRAINT cellbridge_objects_object_key_check CHECK (object_key COLLATE "C" ~ '^[0-9a-f]{64}$'),
+            CONSTRAINT cellbridge_objects_sha256_check CHECK (sha256 COLLATE "C" ~ '^[0-9a-f]{64}$')
         );
 
         CREATE TABLE cellbridge_chunks (
-            object_key text NOT NULL,
+            object_key varchar(64) NOT NULL,
             ordinal integer NOT NULL,
             bytes bytea NOT NULL,
             CONSTRAINT cellbridge_chunks_pkey PRIMARY KEY (object_key, ordinal),
+            CONSTRAINT cellbridge_chunks_ordinal_check CHECK (ordinal >= 0),
+            CONSTRAINT cellbridge_chunks_length_check CHECK (octet_length(bytes) BETWEEN 1 AND 65536),
             CONSTRAINT cellbridge_chunks_object_key_fkey FOREIGN KEY (object_key) REFERENCES cellbridge_objects (object_key)
         );
 
@@ -153,8 +159,22 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
             "ResourceId" uuid NOT NULL,
             "Lifecycle" bigint NOT NULL,
             "RevisionNumber" numeric(20,0) NOT NULL,
+            "PackageDigest" varchar(64) NOT NULL,
+            "PackageIdentityHash" varchar(64) NOT NULL,
             "Json" text NOT NULL,
-            CONSTRAINT "PK_repository_revisions" PRIMARY KEY ("ResourceId", "Lifecycle", "RevisionNumber")
+            CONSTRAINT "PK_repository_revisions" PRIMARY KEY ("ResourceId", "Lifecycle", "RevisionNumber"),
+            CONSTRAINT "CK_repository_revisions_projection" CHECK (
+                COALESCE(
+                    "RevisionNumber" > 0
+                    AND ("Json"::json ->> 'ResourceId') = "ResourceId"::text
+                    AND ("Json"::json ->> 'LifecycleGeneration') = "Lifecycle"::text
+                    AND ("Json"::json ->> 'RevisionNumber') = "RevisionNumber"::text
+                    AND "PackageDigest" COLLATE "C" ~ '^[0-9a-f]{64}$'
+                    AND ("Json"::json -> 'Package' ->> 'PackageDigest') = "PackageDigest"
+                    AND "PackageIdentityHash" = encode(sha256(convert_to(
+                        ("Json"::json ->> 'ContentVersion') || ':' || ("Json"::json -> 'Package')::text, 'UTF8')), 'hex'),
+                    false)
+            )
         );
 
         CREATE TABLE cellbridge_repository_receipts (
@@ -194,6 +214,7 @@ internal sealed partial class InitialNormalizedDocumentStorage : Migration
             "AdmissionBytes" bigint NOT NULL DEFAULT 0,
             CONSTRAINT "PK_repository_references" PRIMARY KEY ("ResourceId", "ObjectKey")
         );
+        CREATE INDEX "IX_repository_references_pending" ON cellbridge_repository_references ("IsPending") WHERE "IsPending" = true;
 
         CREATE TABLE cellbridge_repository_deltas (
             "ResourceId" uuid NOT NULL,

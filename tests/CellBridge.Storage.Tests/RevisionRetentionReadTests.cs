@@ -54,6 +54,9 @@ public sealed class RevisionRetentionReadTests
         var identity = new DocumentIdentity.Resource(saved.ResourceId);
 
         await using var download = await reader.OpenDocumentAsync(identity, saved.LatestRevisionNumber, TestActor.Value);
+        Assert.Null(await provider.Documents.ReadPackageIndexAsync(saved.ResourceId, saved.LifecycleGeneration, saved.Package.PackageDigest));
+        var stream = Assert.IsType<ChunkMapStream>(download.Content);
+        Assert.Equal(saved.Package.ZipIndexSha256, Assert.IsType<ValidatedZipIndex>(stream.ZipIndex).ComputeDigest());
         using var buffer = new MemoryStream();
         await download.Content.CopyToAsync(buffer);
 
@@ -61,6 +64,23 @@ public sealed class RevisionRetentionReadTests
         var missing = await Assert.ThrowsAsync<KeyNotFoundException>(() =>
             writer.OpenDocumentAsync(identity, saved.LatestRevisionNumber, TestActor.Value).AsTask());
         Assert.Equal("The requested version does not exist.", missing.Message);
+    }
+
+    [Fact]
+    public async Task MissingIndexOnARetainedRevisionStillFails()
+    {
+        var provider = StorageTestDocuments.Memory(limits: new() { RetainLatestRevisions = 1 });
+        var head = (await new CellBridgeDocumentService(provider)
+            .CreateAsync("/retained.docx", MinimalDocx.Create(), TestActor.Value))!;
+        var reader = new CellBridgeDocumentService(new(new MissingIndex(provider.Documents), provider.Content, provider.Limits));
+        await Assert.ThrowsAsync<StorageCorruptionException>(() =>
+            reader.OpenDocumentAsync(new DocumentIdentity.Resource(head.ResourceId), head.LatestRevisionNumber, TestActor.Value).AsTask());
+    }
+
+    private sealed class MissingIndex(IDocumentRepository inner) : RepositoryTestProxy(inner)
+    {
+        public override ValueTask<ValidatedZipIndex?> ReadPackageIndexAsync(Guid id, long lifecycleGeneration, string packageDigest,
+            CancellationToken ct = default) => ValueTask.FromResult<ValidatedZipIndex?>(null);
     }
 
     [Fact]

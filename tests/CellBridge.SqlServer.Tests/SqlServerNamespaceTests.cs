@@ -79,7 +79,11 @@ public sealed class SqlServerNamespaceTests(SqlServerFixture fixture)
         var database=await SqlServerDocuments.CreateAsync(fixture); var provider=database.Provider();
         var state=(await new CellBridgeDocumentService(provider).CreateAsync("/namespace.docx",MinimalDocx.Create(),SqlServerDocuments.Actor))!;
         await using var admin=new SqlServerDocumentDbContext(database.Options(admin:true));
-        await admin.Database.ExecuteSqlRawAsync(table=="repository_graph" ? "UPDATE cellbridge_documents.repository_graph SET Json=0xFF" : "UPDATE cellbridge_documents.repository_revisions SET Json=0xFF");
+        await admin.Database.ExecuteSqlRawAsync(table == "repository_graph" ? "UPDATE cellbridge_documents.repository_graph SET Json=0xFF" : """
+            UPDATE cellbridge_documents.repository_revisions
+            SET Json = CONVERT(varbinary(max), REPLACE(CONVERT(varchar(max), Json),
+                '"CreatedUtc":', '"CreatedUtc":"invalid","OriginalCreatedUtc":'))
+            """);
         var guarded=database.Provider(new RejectContentReads()).Documents;
         Assert.Equal(state.PathKey,(await guarded.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!.PathKey);
         Assert.Null(await guarded.FindAsync(new DocumentIdentity.Path("/MISSING.DOCX")));

@@ -185,27 +185,35 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
                 query = query.Where(row => row.RevisionNumber < value);
             }
             var rows = await query.OrderByDescending(row => row.RevisionNumber).Skip(offset).Take(beforeRevision.HasValue ? limit + 1 : limit)
-                .Select(row => new { row.Json, row.RevisionNumber }).ToArrayAsync(cancellationToken);
+                .Select(row => new { row.RevisionNumber, row.PackageDigest, row.PackageIdentityHash, row.Json }).ToArrayAsync(cancellationToken);
             var count = Math.Min(limit, rows.Length);
             var hasMore = beforeRevision.HasValue ? rows.Length > limit : offset + count < head.Counters.Revisions;
-            return new DocumentRevisionPage(head, rows.Take(count).Select(row => ReadRevisionRecord(head, row.RevisionNumber, row.Json)).ToImmutableArray(),
+            return new DocumentRevisionPage(head, rows.Take(count)
+                .Select(row => ReadRevisionRecord(head, row.RevisionNumber, row.PackageDigest, row.PackageIdentityHash, row.Json)).ToImmutableArray(),
                 hasMore ? offset + count : null);
         }, cancellationToken);
     }
     private static async Task<DocumentRevisionRecord?> RevisionAsync(TContext db, DocumentHead head, ulong number, CancellationToken ct)
     {
         var value = (decimal)number;
-        var json = await db.Set<RepositoryRevisionRow>().AsNoTracking().Where(row => row.ResourceId == head.ResourceId &&
-            row.Lifecycle == head.LifecycleGeneration && row.RevisionNumber == value).Select(row => row.Json).SingleOrDefaultAsync(ct);
-        return json is null ? null : ReadRevisionRecord(head, number, json);
+        var row = await db.Set<RepositoryRevisionRow>().AsNoTracking().Where(row => row.ResourceId == head.ResourceId &&
+            row.Lifecycle == head.LifecycleGeneration && row.RevisionNumber == value)
+            .Select(row => new { row.PackageDigest, row.PackageIdentityHash, row.Json }).SingleOrDefaultAsync(ct);
+        return row is null ? null : ReadRevisionRecord(head, value, row.PackageDigest, row.PackageIdentityHash, row.Json);
     }
-    private static DocumentRevisionRecord ReadRevisionRecord(DocumentHead head, decimal number, string json)
+    private static DocumentRevisionRecord ReadRevisionRecord(DocumentHead head, decimal number, string digest, string identityHash, string json)
     {
         var revision = Decode<DocumentRevisionRecord>(json);
-        if (number is < 1 or > ulong.MaxValue || revision.ResourceId != head.ResourceId || revision.LifecycleGeneration != head.LifecycleGeneration ||
-            revision.RevisionNumber != (ulong)number || revision.Package.RevisionNumber != revision.RevisionNumber || revision.ContentVersion == 0)
+        if (number < 1 || number > head.LatestRevisionNumber ||
+            revision.ResourceId != head.ResourceId || revision.LifecycleGeneration != head.LifecycleGeneration ||
+            revision.RevisionNumber != number || revision.ContentVersion == 0 || revision.Package is not { Root: not null } package ||
+            package.RevisionNumber != revision.RevisionNumber || package.PackageDigest != digest)
             throw new StorageCorruptionException("An application revision disagrees with its indexed identity.");
-        ValidatePackage(head, revision.Package);
+        ValidatePackage(head, package);
+        if (identityHash != PackageIdentityHash(package, revision.ContentVersion))
+            throw new StorageCorruptionException("An application revision disagrees with its stored package identity.");
+        if (number == head.LatestRevisionNumber && (package != head.Package || revision.ContentVersion != head.ContentVersion))
+            throw new StorageCorruptionException("The current package disagrees with the latest application revision.");
         return revision;
     }
     public ValueTask<DocumentRevisionSelection?> ReadRevisionAsync(Guid id, ulong number, CancellationToken cancellationToken = default) =>

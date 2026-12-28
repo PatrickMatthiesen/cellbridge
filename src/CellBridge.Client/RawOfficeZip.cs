@@ -1,4 +1,5 @@
 using CellBridge.AspNetCore;
+using CellBridge.FssHttpB;
 using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Text;
@@ -30,17 +31,33 @@ internal sealed class RawOfficeZip : IDisposable
     private readonly IReadOnlyDictionary<string, ValidatedZipEntry>? _validatedEntries;
     private bool _ownsValidatedEditorInput;
 
-    // The owner supplies private, immutable bytes for a single revision. A fresh archive still
-    // checks the directory and all caller limits, but only the first open needs to inflate every part.
-    internal sealed class Snapshot(byte[] bytes)
+    // A revision is backed by private bytes or a host-selected immutable chunk map.
+    // A fresh archive still checks the directory and all caller limits.
+    internal sealed class Snapshot
     {
         private bool _validated;
-        internal byte[] Bytes => bytes;
+        private readonly byte[]? _bytes;
+        internal ChunkMapStream? Stream { get; }
+
+        internal Snapshot(byte[] bytes) => _bytes = bytes;
+        internal Snapshot(ChunkMapStream stream) => Stream = stream;
+
+        internal byte[] Bytes => _bytes ?? throw new InvalidOperationException("The selected revision is stream-backed.");
+        internal long Length => _bytes?.LongLength ?? Stream!.Length;
+        internal long AllocatedBytes => _bytes?.LongLength ?? 0;
+
+        internal bool ContentEquals(Snapshot other) =>
+            ReferenceEquals(this, other) ||
+            (_bytes is { } bytes && other._bytes is { } previous && bytes.AsSpan().SequenceEqual(previous)) ||
+            (Stream is { } stream && other.Stream is { } previousStream &&
+                stream.ChunkMap.PackageDigest == previousStream.ChunkMap.PackageDigest);
 
         internal RawOfficeZip Open(OfficePackageLimits limits, PackageMemoryBudget budget)
         {
-            var zip = new RawOfficeZip(bytes, bytes.Length, limits.MaxExpandedBytes, budget, limits.MaxPartBytes,
-                limits.MaxEntries, validateExpanded: !Volatile.Read(ref _validated));
+            var indexed = Stream?.ZipIndex is not null;
+            var zip = new RawOfficeZip(_bytes, Stream, null, checked((int)Length), limits.MaxExpandedBytes,
+                budget, limits.MaxPartBytes, limits.MaxEntries, validateExpanded: !indexed && !Volatile.Read(ref _validated),
+                skipLocalHeaderReads: indexed);
             Volatile.Write(ref _validated, true);
             return zip;
         }
@@ -247,7 +264,8 @@ internal sealed class RawOfficeZip : IDisposable
             else
             {
                 int maxTail = Math.Min(packageLength, 22 + ushort.MaxValue);
-                int lastLeaf = chunkMapStream?.ChunkMap.Slices.LastOrDefault().Length ?? maxTail;
+                int lastLeaf = chunkMapStream?.ChunkMap.Slices.LastOrDefault().Length
+                    ?? compositeStream?.TailProbeLength ?? maxTail;
                 int tailLength = Math.Min(22, maxTail);
                 while (true)
                 {
@@ -533,19 +551,19 @@ internal sealed class RawOfficeZip : IDisposable
                 offsets.Add(entry.Name, position);
                 if (changedNames.TryGetValue(entry.Name, out var replacement))
                 {
-                    segments.Add(ZipSegment.FromBytes(changedZip._bytes!.AsMemory(replacement.LocalOffset, replacement.LocalLength)));
+                    segments.Add(changedZip.LocalRecord(replacement));
                     position += replacement.LocalLength;
                 }
                 else
                 {
-                    AppendSourceSegment(segments, entry.LocalOffset, entry.LocalLength);
+                    AppendSourceSegment(segments, entry.LocalOffset, entry.LocalLength, CanPackXml(entry));
                     position += entry.LocalLength;
                 }
             }
             foreach (var entry in added)
             {
                 offsets.Add(entry.Name, position);
-                segments.Add(ZipSegment.FromBytes(changedZip._bytes!.AsMemory(entry.LocalOffset, entry.LocalLength)));
+                segments.Add(changedZip.LocalRecord(entry));
                 position += entry.LocalLength;
             }
 
@@ -590,17 +608,27 @@ internal sealed class RawOfficeZip : IDisposable
         }
     }
 
-    private static void AppendSourceSegment(List<ZipSegment> segments, long sourceOffset, int length)
+    private ZipSegment LocalRecord(Entry entry) =>
+        ZipSegment.FromBytes(_bytes!.AsMemory(entry.LocalOffset, entry.LocalLength)) with { CanPackXml = CanPackXml(entry) };
+
+    private bool CanPackXml(Entry entry)
+    {
+        if (entry.LocalLength >= ZipChunking.DefaultMinAlignedRecordSize) return false;
+        int offset = entry.CentralOffset - _directory;
+        return ZipChunking.IsXmlPart(_centralAndEnd.AsSpan(offset + 46, U16(_centralAndEnd, offset + 28)));
+    }
+
+    private static void AppendSourceSegment(List<ZipSegment> segments, long sourceOffset, int length, bool canPackXml = false)
     {
         if (length <= 0) return;
         if (segments.Count > 0 && segments[^1] is { IsSource: true } last &&
             last.SourceOffset + last.Length == sourceOffset &&
             (long)last.Length + length <= int.MaxValue)
         {
-            segments[^1] = last with { Length = last.Length + length };
+            segments[^1] = last with { Length = last.Length + length, CanPackXml = last.CanPackXml && canPackXml };
             return;
         }
-        segments.Add(ZipSegment.FromParent(sourceOffset, length));
+        segments.Add(ZipSegment.FromParent(sourceOffset, length) with { CanPackXml = canPackXml });
     }
 
     internal byte[] Rewrite(IReadOnlyDictionary<string, XDocument> changes, IReadOnlySet<string> removed,
@@ -608,6 +636,15 @@ internal sealed class RawOfficeZip : IDisposable
         (string Path, ReadOnlyMemory<byte> Data)? replacedPart = null,
         IReadOnlyList<(string Path, ReadOnlyMemory<byte> Data)>? additionalParts = null) =>
         Materialize(PlanRewrite(changes, removed, limits, budget, addedPart, replacedPart, additionalParts));
+
+    internal OfficePackageUpdate RewriteForSession(IReadOnlyDictionary<string, XDocument> changes,
+        IReadOnlySet<string> removed, OfficePackageLimits limits, PackageMemoryBudget budget)
+    {
+        var edit = PlanRewrite(changes, removed, limits, budget, null, null, null);
+        return _chunkMapStream is { } parent
+            ? new(new CompositePackageStream(parent, edit.Segments, edit.Length, edit.ProjectedEntries))
+            : new(Materialize(edit));
+    }
 
     private byte[] Materialize(RewritePlan edit)
     {

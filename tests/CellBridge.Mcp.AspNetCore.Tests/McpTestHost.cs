@@ -38,9 +38,10 @@ internal sealed class McpTestHost(WebApplication app, StorageProvider storage) :
         Action<AuthorizationOptions>? configureAuthorization = null,
         Func<IDocumentRepository, IDocumentRepository>? wrapRepository = null,
         TimeProvider? clock = null, string? pathBase = null, string mcpPath = "/mcp", string? routeGroup = null,
-        Action<IServiceCollection>? configureServices = null)
+        Action<IServiceCollection>? configureServices = null, Func<IContentStore, IContentStore>? wrapContent = null)
     {
-        var content = new InMemoryContentStore();
+        var inner = new InMemoryContentStore();
+        var content = wrapContent?.Invoke(inner) ?? inner;
         var repository = new InMemoryDocumentRepository(content);
         var storage = new StorageProvider(wrapRepository?.Invoke(repository) ?? repository, content);
         var builder = WebApplication.CreateSlimBuilder();

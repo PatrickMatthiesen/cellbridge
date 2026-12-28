@@ -11,6 +11,9 @@
     <ProjectReference Include="../../src/CellBridge.Lists.SqlServer/CellBridge.Lists.SqlServer.csproj" />
     <ProjectReference Include="../../src/CellBridge.AspNetCore/CellBridge.AspNetCore.csproj" />
     <ProjectReference Include="../CellBridge.TestFixtures/CellBridge.TestFixtures.csproj" />
+    <ProjectReference Include="../../tools/CellBridge.Storage.Setup/CellBridge.Storage.Setup.csproj" ReferenceOutputAssembly="false" />
+    <Compile Include="../CellBridge.Storage.Tests/DocumentSetupCommand.cs" Link="DocumentSetupCommand.cs" />
+    <Compile Include="../CellBridge.Storage.Tests/RelationalQueryStagingScenario.cs" Link="RelationalQueryStagingScenario.cs" />
     <Compile Include="../CellBridge.GraphFixture.cs" Link="GraphFixture.cs" />
     <Compile Include="../CellBridge.Storage.Tests/NormalizedProviderScenarios.cs" Link="NormalizedProviderScenarios.cs" />
     <Compile Include="../CellBridge.Storage.Tests/PublicationPrefetchScenario.cs" Link="PublicationPrefetchScenario.cs" />

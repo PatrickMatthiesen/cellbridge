@@ -30,7 +30,7 @@ internal sealed class SqlServerRepositoryDatabase(DbContextOptions<SqlServerDocu
         var elementTable = TableName(typeof(RepositoryElementRow));
         var visibilityTable = TableName(typeof(RepositoryVisibilityRow));
         var sql = $$"""
-            DECLARE @requested TABLE ([Ordinal] int PRIMARY KEY, [ElementKey] varchar(64) NULL,
+            DECLARE @requested TABLE ([Ordinal] int PRIMARY KEY, [ElementKey] varchar(64) COLLATE {{RepositoryModel.BinaryKeyCollation}} NULL,
                 [Namespace] uniqueidentifier NULL, [First] decimal(20,0) NULL, [Last] decimal(20,0) NULL);
             DECLARE @selectors xml = CAST({0} AS xml);
             INSERT INTO @requested ([Ordinal], [ElementKey], [Namespace], [First], [Last])
@@ -90,6 +90,7 @@ internal sealed class SqlServerRepositoryDatabase(DbContextOptions<SqlServerDocu
     public Task ConfigureAsync(SqlServerDocumentDbContext db, CancellationToken ct) => SqlServerDocumentDatabase.ConfigureTransactionAsync(db, ct);
     public async Task CheckHealthAsync(SqlServerDocumentDbContext db, CancellationToken ct)
     {
+        await SqlServerDocumentDatabase.CheckSchemaLayoutAsync(db, ct);
         await SqlServerDocumentDatabase.CheckConfigurationAsync(db, ct);
         if (await db.Database.SqlQueryRaw<int>("SELECT CAST(snapshot_isolation_state AS int) AS Value FROM sys.databases WHERE database_id=DB_ID()").SingleAsync(ct) != 1)
             throw new CellBridge.Storage.Abstractions.StorageUnavailableException("CellBridge document reads require ALLOW_SNAPSHOT_ISOLATION ON. Run explicit initialization with hosts stopped.");

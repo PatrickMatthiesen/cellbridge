@@ -5,6 +5,19 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CellBridge.Storage.Shared;
 
+// Created only by the internal save path. A public batch never supplies its own hashes.
+internal sealed class PreparedContentBatch(PreparedContent[] items) : IReadOnlyList<ReadOnlyMemory<byte>>
+{
+    public int Count => items.Length;
+    public ReadOnlyMemory<byte> this[int index] => items[index].Bytes;
+    internal ContentHandle HandleAt(int index) => items[index].Handle;
+    public IEnumerator<ReadOnlyMemory<byte>> GetEnumerator()
+    {
+        foreach (var item in items) yield return item.Bytes;
+    }
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
 internal sealed partial class DocumentContent<TContext> : IContentBatchWriter where TContext : DbContext
 {
     public async ValueTask<IReadOnlyList<ContentHandle>> WriteManyAsync(
@@ -76,13 +89,18 @@ internal sealed partial class DocumentContent<TContext> : IContentBatchWriter wh
         {
             cancellationToken.ThrowIfCancellationRequested();
             var content = contents[index];
-            var digest = Convert.ToHexStringLower(SHA256.HashData(content.Span));
-            var handle = new ContentHandle(digest, content.Length, digest);
+            var handle = contents is PreparedContentBatch batch ? batch.HandleAt(index) : HashContent(content.Span);
             handles[index] = handle;
-            if (!unique.TryAdd(digest, (handle, content)) && !unique[digest].Bytes.Span.SequenceEqual(content.Span))
+            if (!unique.TryAdd(handle.Key, (handle, content)) && !unique[handle.Key].Bytes.Span.SequenceEqual(content.Span))
                 throw new StorageCorruptionException("Conflicting immutable content hashes.");
         }
         return new(handles, unique.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => pair.Value).ToArray());
+
+        static ContentHandle HashContent(ReadOnlySpan<byte> bytes)
+        {
+            var digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            return new(digest, bytes.Length, digest);
+        }
     }
 
     // The caller owns transaction setup and commit. Creation

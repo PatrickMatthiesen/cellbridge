@@ -5,6 +5,9 @@ namespace CellBridge.Client;
 
 internal readonly record struct ZipSegment(bool IsSource, long SourceOffset, int Length, ReadOnlyMemory<byte> Literal)
 {
+    // Set only for ranges made entirely from small XML records. Never pack a
+    // picture, opaque part or the directory into a leaf with adjacent XML.
+    internal bool CanPackXml { get; init; }
     internal static ZipSegment FromParent(long offset, int length) => new(true, offset, length, default);
     internal static ZipSegment FromBytes(ReadOnlyMemory<byte> bytes) => new(false, 0, bytes.Length, bytes);
 }
@@ -62,6 +65,41 @@ internal sealed class CompositePackageStream : MemoryStream
     internal IReadOnlyDictionary<string, ValidatedZipEntry>? ProjectedEntries { get; }
     internal CompositePackageStream CreateIndependentView() => new(this);
 
+    // A commented archive can find its end record without probing earlier
+    // source ranges when the entire comment resides in the final literal or leaf.
+    internal int TailProbeLength
+    {
+        get
+        {
+            if (_segments.Length == 0) return 0;
+            var tail = _segments[^1];
+            if (!tail.IsSource) return tail.Length;
+            long lastByte = tail.SourceOffset + tail.Length - 1;
+            var map = ParentChunkMap;
+            var leaf = map.Slices[map.FindSliceIndex(lastByte)];
+            return (int)Math.Min(tail.Length, lastByte - leaf.StartOffset + 1);
+        }
+    }
+
+    internal IEnumerable<(long Offset, long Length)> ParentRanges(long offset, long length)
+    {
+        ObjectDisposedException.ThrowIf(!CanRead, this);
+        if (offset < 0 || length < 0 || offset > _length || length > _length - offset)
+            throw new ArgumentOutOfRangeException(nameof(length));
+        if (length == 0) yield break;
+
+        int index = SegmentAt(offset);
+        long end = offset + length;
+        for (; index < _segments.Length && _starts[index] < end; index++)
+        {
+            var segment = _segments[index];
+            if (!segment.IsSource) continue;
+            long start = Math.Max(offset, _starts[index]);
+            long limit = Math.Min(end, _starts[index] + segment.Length);
+            yield return (segment.SourceOffset + start - _starts[index], limit - start);
+        }
+    }
+
     public override long Length
     {
         get { ObjectDisposedException.ThrowIf(!CanRead, this); return _length; }
@@ -100,14 +138,19 @@ internal sealed class CompositePackageStream : MemoryStream
     // Position the independent parent cursor or return a slice of a literal.
     private (int Count, ReadOnlyMemory<byte> Literal) Next(int requested)
     {
-        int index = Array.BinarySearch(_starts, _position);
-        if (index < 0) index = ~index - 1;
+        int index = SegmentAt(_position);
         var segment = _segments[index];
         int offset = (int)(_position - _starts[index]);
         int count = Math.Min(requested, segment.Length - offset);
         if (!segment.IsSource) return (count, segment.Literal.Slice(offset, count));
         _parentView.Position = segment.SourceOffset + offset;
         return (count, default);
+    }
+
+    private int SegmentAt(long position)
+    {
+        int index = Array.BinarySearch(_starts, position);
+        return index >= 0 ? index : ~index - 1;
     }
 
     public override int Read(byte[] buffer, int offset, int count)

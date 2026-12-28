@@ -1,9 +1,12 @@
 using System.Data.Common;
 using System.Text.Json.Nodes;
+using System.Xml.Linq;
 using CellBridge.Lists;
 using CellBridge.Lists.SqlServer;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace CellBridge.SqlServer.Tests;
 
@@ -32,14 +35,17 @@ public sealed partial class SqlServerListEngineTests
         var next = await env.Engine.QueryAsync(Admin, env.Workspace, list.Id, query with { AfterRecordId = first.NextRecordId });
         Assert.Equal(ids[1], next.NextRecordId);
         Assert.Equal(2, observer.Commands.Count);
-        Assert.All(observer.Commands, sql =>
+        Assert.All(observer.Commands, command =>
         {
+            var sql = command.Text;
             Assert.Matches(@"ORDER BY \[\w+\]\.\[record_id_key\]" + (descending ? " DESC" : ""), sql);
             Assert.DoesNotContain("uuid_key", sql);
             Assert.DoesNotContain("CONVERT", sql);
         });
-        Assert.Matches(@"\[record_id_key\] " + (descending ? "<" : ">") + @" \[\w+\]\.\[record_id_key\]", observer.Commands[1]);
+        var continuation = observer.Commands[1];
+        Assert.Matches(@"\[record_id_key\] " + (descending ? "<" : ">") + @" \[\w+\]\.\[record_id_key\]", continuation.Text);
         Assert.Empty((await env.Engine.QueryAsync(Admin, env.Workspace, list.Id, query with { AfterRecordId = ids[^1] })).Records);
+        await AssertUuidSeekPlanAsync(env, list.Id, continuation, descending);
         await env.Engine.DeleteRecordAsync(Admin, env.Workspace, list.Id, ids[0], 1);
         await Failure(ListFailure.Validation, () => env.Engine.QueryAsync(Admin, env.Workspace, list.Id, query with { AfterRecordId = ids[0] }));
     }
@@ -155,6 +161,48 @@ public sealed partial class SqlServerListEngineTests
     }
 
     [Fact]
+    public async Task BoundedTextAndTimestampContinuationUseNativeComparisons()
+    {
+        var observer = new RecordCommands();
+        var env = await SetupAsync(observer);
+        var text = new ListField(Guid.NewGuid(), "Text", ListFieldType.Text, MaxLength: 3999);
+        var timestamp = new ListField(Guid.NewGuid(), "Timestamp", ListFieldType.Timestamp);
+        var list = await env.Engine.CreateListAsync(Admin, env.Workspace, new(Guid.NewGuid(), "Native comparisons", [text, timestamp]));
+        var prefix = new string('x', 3998);
+        var values = new (string? Text, string? Time)[]
+        {
+            (null, null), ("A", "0001-01-01T00:00:00Z"), ("a", "2026-01-01T00:00:00Z"),
+            ("a ", "2026-01-01T00:00:00.0000001Z"), ("a  ", "2026-01-01T00:00:00.1Z"),
+            ("é", "2026-01-01T00:00:00.1Z"), ("e\u0301", "2026-01-01T00:00:00.12Z"),
+            ("😀", "2026-01-01T00:00:00.2Z"), ("\uE000", "2026-01-01T00:00:01Z"),
+            (prefix, "9999-12-31T23:59:59.9999998Z"), (prefix + " ", "9999-12-31T23:59:59.9999999Z")
+        };
+        var records = new List<ListRecord>();
+        foreach (var value in values)
+        {
+            var id = Guid.NewGuid();
+            await env.Engine.CreateRecordAsync(Admin, env.Workspace, list.Id,
+                new(id, 1, new() { [text.Id.ToString("D")] = value.Text, [timestamp.Id.ToString("D")] = value.Time }));
+            records.Add(await env.Engine.GetRecordAsync(Admin, env.Workspace, list.Id, id));
+        }
+        observer.Commands.Clear();
+        foreach (var (field, literal) in new[] { (text, prefix), (timestamp, values[3].Time!) })
+        foreach (var op in new[] { FilterOperator.Equal, FilterOperator.NotEqual, FilterOperator.GreaterThan })
+        foreach (var descending in new[] { false, true })
+            await AssertQueryPagesAsync(env, list, records,
+                new([new(field.Id, op, JsonValue.Create(literal))], field.Id, Descending: descending, Limit: 1));
+        Assert.All(observer.Commands, command =>
+        {
+            var sql = command.Text;
+            Assert.Contains("JSON_VALUE", sql);
+            Assert.DoesNotContain("scalar_key", sql);
+            Assert.DoesNotContain("key_compare", sql);
+        });
+        Assert.Contains(observer.Commands, command => command.Text.Contains("CONVERT(datetimeoffset(7)", StringComparison.Ordinal));
+        Assert.Contains(observer.Commands, command => command.Text.Contains("COLLATE Latin1_General_100_BIN2 >", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task QueryBoundsAndChangedDeletedOrFilteredAnchorsMatchTheDomainContract()
     {
         var observer = new RecordCommands();
@@ -174,9 +222,10 @@ public sealed partial class SqlServerListEngineTests
         var second = await env.Engine.QueryAsync(Admin, env.Workspace, list.Id, query with { AfterRecordId = first.NextRecordId });
         Assert.Equal(ids[1], Assert.Single(second.Records).Id);
         Assert.NotEmpty(observer.Commands);
-        Assert.All(observer.Commands, sql => Assert.Contains("TOP(", sql.Replace(" ", "")));
-        Assert.All(observer.Commands, sql =>
+        Assert.All(observer.Commands, command => Assert.Contains("TOP(", command.Text.Replace(" ", "")));
+        Assert.All(observer.Commands, command =>
         {
+            var sql = command.Text;
             Assert.Contains("JSON_VALUE", sql);
             Assert.Contains("ORDER BY", sql);
             Assert.DoesNotContain("scalar_key", sql);
@@ -214,14 +263,14 @@ public sealed partial class SqlServerListEngineTests
         foreach (var value in values)
         {
             observer.Commands.Clear();
-            observer.Parameters.Clear();
             var page = await env.Engine.QueryAsync(Admin, env.Workspace, list.Id,
                 new([new(field.Id, FilterOperator.Equal, JsonValue.Create(value))], field.Id, Limit: 2));
             Assert.Equal(2, page.Records.Count);
             Assert.NotNull(page.NextRecordId);
             Assert.All(page.Records, record => Assert.Equal(value, record.Values[field.Id.ToString("D")]!.GetValue<string>()));
-            var sql = Assert.Single(observer.Commands);
-            var parameters = Assert.Single(observer.Parameters);
+            var command = Assert.Single(observer.Commands);
+            var sql = command.Text;
+            var parameters = command.Parameters.Select(parameter => parameter.Value).ToArray();
             Assert.Contains("TOP(", sql.Replace(" ", ""));
             Assert.DoesNotContain(value, sql);
             Assert.Contains(3, parameters);
@@ -267,17 +316,59 @@ public sealed partial class SqlServerListEngineTests
 
     private sealed class RecordCommands : DbCommandInterceptor
     {
-        public List<string> Commands { get; } = [];
-        public List<object?[]> Parameters { get; } = [];
+        public List<CapturedCommand> Commands { get; } = [];
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
             CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
         {
             if (command.CommandText.Contains("FROM [cellbridge_lists].[records]", StringComparison.Ordinal))
-            {
-                Commands.Add(command.CommandText);
-                Parameters.Add(command.Parameters.Cast<DbParameter>().Select(parameter => parameter.Value).ToArray());
-            }
+                Commands.Add(new(command.CommandText,
+                    command.Parameters.Cast<ICloneable>().Select(parameter => (SqlParameter)parameter.Clone()).ToArray()));
             return ValueTask.FromResult(result);
+        }
+    }
+
+    private sealed record CapturedCommand(string Text, SqlParameter[] Parameters);
+
+    private static async Task AssertUuidSeekPlanAsync(Environment env, Guid listId, CapturedCommand continuation, bool descending)
+    {
+        await using var scope = await SqlServerListWorkspaceTransaction.OpenAsync(env.AdminOptions, env.Workspace);
+        var db = scope.Context;
+        // Give the optimizer a realistic list size without publishing records or
+        // changing the three-record test data. Disposal rolls back these rows.
+        await db.Database.ExecuteSqlAsync($$"""
+            INSERT INTO cellbridge_lists.records (workspace_id, list_id, record_id, schema_version, revision, number,
+                values_json, created_utc, modified_utc, created_by, modified_by)
+            SELECT TOP (2000) {{env.Workspace}}, {{listId}}, NEWID(), 1, 1, 3 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)),
+                N'{}', SYSUTCDATETIME(), SYSUTCDATETIME(), N'test', N'test'
+            FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+            UPDATE STATISTICS cellbridge_lists.records WITH FULLSCAN;
+            """);
+        var connection = (SqlConnection)db.Database.GetDbConnection();
+        var transaction = (SqlTransaction)db.Database.CurrentTransaction!.GetDbTransaction();
+        await using (var enable = new SqlCommand("SET STATISTICS XML ON", connection, transaction))
+            await enable.ExecuteNonQueryAsync();
+        try
+        {
+            await using var replay = new SqlCommand(continuation.Text, connection, transaction);
+            foreach (var parameter in continuation.Parameters)
+                replay.Parameters.Add(parameter);
+            await using var reader = await replay.ExecuteReaderAsync();
+            Assert.True(await reader.NextResultAsync());
+            Assert.True(await reader.ReadAsync());
+            var plan = XDocument.Parse(reader.GetString(0));
+            XNamespace ns = "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+            Assert.True(plan.Descendants(ns + "IndexScan").Any(access =>
+                access.Element(ns + "Object")?.Attribute("Index")?.Value == "[records_by_uuid]" &&
+                access.Descendants(ns + "SeekKeys").Elements()
+                    .Any(range => range.Attribute("ScanType")?.Value == (descending ? "LT" : "GT") &&
+                        range.Elements(ns + "RangeColumns").Elements(ns + "ColumnReference")
+                            .Any(column => column.Attribute("Column")?.Value == "record_id_key"))),
+                string.Join(System.Environment.NewLine, plan.Descendants(ns + "IndexScan")));
+        }
+        finally
+        {
+            await using var disable = new SqlCommand("SET STATISTICS XML OFF", connection, transaction);
+            await disable.ExecuteNonQueryAsync();
         }
     }
 

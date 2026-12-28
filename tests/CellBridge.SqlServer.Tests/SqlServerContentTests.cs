@@ -102,12 +102,50 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
         await using var admin = new SqlServerDocumentDbContext(options);
         await admin.Database.ExecuteSqlRawAsync("""
             EXEC sp_rename N'cellbridge_documents.repository_package_indexes', N'unavailable_indexes';
-            DELETE FROM cellbridge_documents.__CellBridgeDocumentMigrationsHistory;
             """);
         await Assert.ThrowsAsync<StorageUnavailableException>(() => new SqlServerStorageMigrator(options).MigrateAsync());
         var provider = documents.Provider();
         await Assert.ThrowsAsync<StorageUnavailableException>(() => provider.CheckHealthAsync().AsTask());
-        Assert.Empty(await admin.Database.GetAppliedMigrationsAsync());
+        Assert.Single(await admin.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(0, await ScalarAsync<int>(documents.Admin, "SELECT COUNT(*) FROM cellbridge_documents.objects"));
+    }
+
+    [Theory]
+    [InlineData("UPDATE cellbridge_documents.schema_version SET Version = 2")]
+    [InlineData("DELETE FROM cellbridge_documents.schema_version")]
+    [InlineData("DROP INDEX IX_repository_references_pending ON cellbridge_documents.repository_references")]
+    [InlineData("ALTER TABLE cellbridge_documents.objects DROP CONSTRAINT objects_length")]
+    [InlineData("ALTER TABLE cellbridge_documents.chunks DROP CONSTRAINT chunks_ordinal")]
+    [InlineData("ALTER TABLE cellbridge_documents.chunks DROP CONSTRAINT chunks_length")]
+    [InlineData("ALTER TABLE cellbridge_documents.chunks NOCHECK CONSTRAINT chunks_ordinal")]
+    [InlineData("""
+        ALTER TABLE cellbridge_documents.chunks NOCHECK CONSTRAINT chunks_length;
+        ALTER TABLE cellbridge_documents.chunks CHECK CONSTRAINT chunks_length;
+        """)]
+    [InlineData("""
+        CREATE INDEX IX_repository_references_pending ON cellbridge_documents.repository_references (IsPending)
+        WHERE IsPending = 0 WITH (DROP_EXISTING = ON);
+        """)]
+    [InlineData("""
+        CREATE INDEX IX_repository_references_pending ON cellbridge_documents.repository_references (IsPending, ResourceId)
+        WHERE IsPending = 1 WITH (DROP_EXISTING = ON);
+        """)]
+    [InlineData("ALTER INDEX IX_repository_references_pending ON cellbridge_documents.repository_references DISABLE")]
+    public async Task InvalidBaselineRejectsHealthAndSetupWithoutEnablingSnapshotIsolation(string change)
+    {
+        var documents = await SqlServerDocuments.CreateAsync(fixture);
+        var options = documents.Options(admin: true);
+        var provider = documents.Provider();
+        await provider.Documents.CheckHealthAsync();
+        await using var admin = new SqlServerDocumentDbContext(options);
+        await admin.Database.ExecuteSqlRawAsync(change);
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => provider.CheckHealthAsync().AsTask());
+
+        await admin.Database.ExecuteSqlRawAsync("ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION OFF");
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => new SqlServerStorageMigrator(options).MigrateAsync());
+        Assert.Equal(0, await ScalarAsync<int>(documents.Admin,
+            "SELECT CAST(snapshot_isolation_state AS int) FROM sys.databases WHERE database_id = DB_ID()"));
+        Assert.Single(await admin.Database.GetAppliedMigrationsAsync());
         Assert.Equal(0, await ScalarAsync<int>(documents.Admin, "SELECT COUNT(*) FROM cellbridge_documents.objects"));
     }
 

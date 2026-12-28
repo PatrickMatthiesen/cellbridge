@@ -368,6 +368,11 @@ public sealed class OfficeRealTimeEndpointTests
         var allowed = await rtc.AuthorizeTogetherAsync(
             [new(ticket, DocumentAccess.Read, true), new(other, DocumentAccess.Read, true)], default);
         Assert.Equal(new[] { true, false }, allowed);
+
+        using var heldOther = (await rtc.Admission.AcquireAsync(OfficeRealTimeAccess.SubjectKey(other.Actor.Identity.Subject))).Lease;
+        Assert.NotNull(heldOther);
+        await Assert.ThrowsAsync<OfficeRealTimeBusyException>(() => rtc.AuthorizeTogetherAsync(
+            [new(ticket, DocumentAccess.Read, true), new(other, DocumentAccess.Read, true)], default).AsTask());
     }
 
     [Fact]

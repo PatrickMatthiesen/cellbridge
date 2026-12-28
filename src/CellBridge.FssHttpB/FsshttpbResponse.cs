@@ -123,6 +123,50 @@ public sealed class FsshttpbResponse
         return segments;
     }
 
+    // Prepare all framing before exposing the message. The payload source owns
+    // the bytes and can write them without materializing the full package.
+    internal (long Length, Func<Stream, CancellationToken, ValueTask> Write) PrepareStreamedPackage(
+        FsshttpbSerializationProfile profile, Func<DataElement, long> payloadLength,
+        Func<DataElement, Stream, CancellationToken, ValueTask> writePayload, CancellationToken cancellationToken)
+    {
+        if (Status || DataElementPackage is null || !OwnsWriter())
+            throw new InvalidOperationException("Streaming requires a successful response with a data element package and built-in operations.");
+
+        var framing = new BinaryWriterEx();
+        bool legacy = profile.UsesSharePointLegacyDataElementFraming();
+        SerializePrefix(framing, profile);
+        FssHttpB.DataElementPackage.WritePrefix(framing, legacy);
+        var payloads = new List<(int Offset, DataElement Element)>(DataElementPackage.DataElements.Count);
+        long length = 0;
+        foreach (var element in DataElementPackage.DataElements)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            element.WritePrefix(framing, legacy);
+            long size = payloadLength(element);
+            if (size != 0) payloads.Add((framing.Length, element));
+            length = checked(length + size);
+            DataElement.WriteEnd(framing, legacy);
+        }
+        FssHttpB.DataElementPackage.WriteEnd(framing, legacy);
+        SerializeSuffix(framing);
+        var metadata = framing.WrittenMemory;
+        return (checked(length + metadata.Length), Write);
+
+        async ValueTask Write(Stream destination, CancellationToken token)
+        {
+            int start = 0;
+            foreach (var (offset, element) in payloads)
+            {
+                token.ThrowIfCancellationRequested();
+                await destination.WriteAsync(metadata[start..offset], token).ConfigureAwait(false);
+                await writePayload(element, destination, token).ConfigureAwait(false);
+                start = offset;
+            }
+            token.ThrowIfCancellationRequested();
+            await destination.WriteAsync(metadata[start..], token).ConfigureAwait(false);
+        }
+    }
+
     /// <summary>Writes the response at the current stream position and leaves the stream open.</summary>
     public async ValueTask WriteToAsync(Stream destination,
         FsshttpbSerializationProfile profile = FsshttpbSerializationProfile.Current,

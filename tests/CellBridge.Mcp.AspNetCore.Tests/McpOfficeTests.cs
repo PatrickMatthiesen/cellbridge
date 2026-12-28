@@ -818,7 +818,7 @@ public sealed class McpOfficeTests
         return stream.ToArray();
     }
 
-    private static byte[] WordReviewPackage()
+    internal static byte[] WordReviewPackage()
     {
         using var stream = new MemoryStream();
         stream.Write(WordPackage());
@@ -843,7 +843,7 @@ public sealed class McpOfficeTests
         return stream.ToArray();
     }
 
-    private static byte[] PresentationPackage(string text = "Draft")
+    internal static byte[] PresentationPackage(string text = "Draft")
     {
         using var stream = new MemoryStream();
         stream.Write(OfficeDocumentTemplates.CreatePowerPointPresentation());

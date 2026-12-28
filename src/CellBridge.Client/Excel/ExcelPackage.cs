@@ -44,7 +44,7 @@ internal sealed class ExcelPackage : IDisposable
 
     internal ExcelPackage(byte[] bytes, ExcelWorkbookLimits limits, PackageMemoryBudget budget,
         bool requireStandardWorkbook = false)
-        : this(bytes, limits, budget, requireStandardWorkbook, null)
+        : this(new RawOfficeZip.Snapshot(bytes), limits, budget, requireStandardWorkbook, null)
     {
     }
 
@@ -56,21 +56,21 @@ internal sealed class ExcelPackage : IDisposable
 
     internal ExcelPackage(RawOfficeZip.Snapshot snapshot, ExcelWorkbookLimits limits, PackageMemoryBudget budget,
         bool requireStandardWorkbook = false)
-        : this(snapshot.Bytes, limits, budget, requireStandardWorkbook, null, snapshot)
+        : this(snapshot, limits, budget, requireStandardWorkbook, null)
     {
     }
 
-    private ExcelPackage(byte[]? bytes, ExcelWorkbookLimits limits, PackageMemoryBudget budget,
-        bool requireStandardWorkbook, RawOfficeZip.EditorInput? editorInput, RawOfficeZip.Snapshot? snapshot = null)
+    private ExcelPackage(RawOfficeZip.Snapshot? snapshot, ExcelWorkbookLimits limits, PackageMemoryBudget budget,
+        bool requireStandardWorkbook, RawOfficeZip.EditorInput? editorInput)
     {
         _limits = limits;
         _budget = budget;
         _requireStandardWorkbook = requireStandardWorkbook;
-        if ((editorInput?.Length ?? bytes!.Length) > limits.MaxPackageBytes)
+        if ((editorInput?.Length ?? snapshot!.Length) > limits.MaxPackageBytes)
             throw new InvalidDataException("The workbook exceeds the package size limit.");
 
         _zip = editorInput is null
-            ? (snapshot ?? new RawOfficeZip.Snapshot(bytes!)).Open(limits.PackageLimits, budget)
+            ? snapshot!.Open(limits.PackageLimits, budget)
             : new RawOfficeZip(editorInput, limits.PackageLimits, budget);
         try
         {
@@ -760,6 +760,12 @@ internal sealed class ExcelPackage : IDisposable
     {
         PrepareSave();
         return _zip.RewriteForEditor(_changes, _removed, _limits.PackageLimits, _budget);
+    }
+
+    internal OfficePackageUpdate SaveForSession()
+    {
+        PrepareSave();
+        return _zip.RewriteForSession(_changes, _removed, _limits.PackageLimits, _budget);
     }
 
     internal XDocument? WorksheetRelationshipDocument(uint sheetId)

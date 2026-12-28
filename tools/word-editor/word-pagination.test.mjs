@@ -427,26 +427,94 @@ test('a wrap reuses intact pictures and tables until the table needs a row break
     assert.deepEqual(pages(), [['Lead', '', 'AB'], ['Tail', 'More\nZ']]);
 });
 
-test('column typing skips measurement only for a single unchanged fragment at natural width', t => {
-    const { view, flush, measurements, setPage } = editorFixture(t, [...'ABCDEFGHIJK'].map(text => [text]));
-    setPage({ columns: 2 });
+function layoutSnapshot({ paper, view, pages, frames }) {
+    const furniture = [...view.dom.querySelectorAll('.word-page-gap, .word-table-gap, .word-repeated-header, .word-table-continuation')]
+        .map(element => [element.className, element.style.cssText, element.nextElementSibling?.textContent]);
+    const blocks = [];
+    view.state.doc.forEach((node, pos) => {
+        const { top, height } = view.nodeDOM(pos).getBoundingClientRect();
+        blocks.push([node.attrs.key, top, height]);
+    });
+    return { furniture, blocks, pages: pages(), frames: frames().map(frame => frame.outerHTML), size: paper.style.cssText };
+}
+
+function assertFullLayout(fixture) {
+    const incremental = layoutSnapshot(fixture);
+    const window = fixture.paper.ownerDocument.defaultView;
+    window.dispatchEvent(new window.Event('resize'));
+    fixture.flush();
+    assert.deepEqual(layoutSnapshot(fixture), incremental);
+}
+
+function tableBlock(label, count) {
+    return ['', 'div', { table: { columns: [1000], rows: Array.from({ length: count }, (_, index) => ({
+        header: index === 0, cells: [{ paragraphs: [tableParagraph(label + index, index)] }],
+    })) } }];
+}
+
+test('wrapped edits reuse prefix and suffix bounds in a document with pictures and expanded tables', t => {
+    const fixture = editorFixture(t, [
+        ['Prefix'], tableBlock('First', 9), ['', 'picture'],
+        ['Edit', 'p', { paragraph: { breakBefore: true } }], ['Keep'], ['Together'],
+        ['Anchor', 'h1', { paragraph: { breakBefore: true } }], tableBlock('Second', 9),
+        ['', 'picture'], ['Suffix'],
+    ]);
+    const { view, flush, measurements, paper, footers, word } = fixture;
     flush();
-    const first = view.dom.firstElementChild;
-    first.getClientRects = () => [{}];
+    const headers = [...paper.querySelectorAll('.word-repeated-header')];
+    assert.ok(headers.length >= 2);
+    const firstCount = footers().length;
+    const edit = view.dom.querySelectorAll(':scope > p')[1];
+    const pos = view.posAtDOM(edit, 0) + 1;
     measurements.length = 0;
-    view.dispatch(view.state.tr.insertText('x', 2));
+    view.dispatch(view.state.tr.insertText('\nWrap\nWrap\nWrap', pos));
     flush();
-    assertSameNodes(measurements.map(read => read.element), [view.dom, first]);
-    first.getClientRects = () => [{}, {}];
+    assertSameNodes(measurements.filter(read => read.measuring && read.element !== view.dom).map(read => read.element),
+        [edit]);
+    assertSameNodes([...paper.querySelectorAll('.word-repeated-header')], headers);
+    assert.equal(footers().length, firstCount + 1);
+    assertFullLayout(fixture);
+    assert.ok(word.undo(view.state, view.dispatch));
+    flush();
+    assert.equal(footers().length, firstCount);
+    assertFullLayout(fixture);
+});
+
+for (const columns of [2, 3]) test(`edits in ${columns} columns reuse natural bounds across spanners`, t => {
+    const fixture = editorFixture(t, [
+        ...[...'ABCDEFGH'].map(text => [text]), tableBlock('Row', 2), ['', 'picture'],
+        ['Edit', 'p', { paragraph: { breakBefore: true } }], ...[...'IJKLMNOPQRST'].map(text => [text]),
+        ['Anchor', 'h1', { paragraph: { breakBefore: true } }], ['', 'picture'], ['Suffix'],
+    ]);
+    const { view, flush, measurements, setPage, footers, word } = fixture;
+    setPage({ columns, differentFirstPage: true, firstHeader: [{ text: 'Cover', align: 'left' }],
+        firstFooter: [{ text: 'First \f of \v', align: 'left' }] });
+    flush();
+    const edit = [...view.dom.children].find(element => element.textContent === 'Edit');
+    const pos = view.posAtDOM(edit, 0) + 1;
+    const count = footers().length;
     measurements.length = 0;
-    view.dispatch(view.state.tr.insertText('y', 3));
+    view.dispatch(view.state.tr.insertText('\nWrap'.repeat(12), pos));
     flush();
+    assertSameNodes(measurements.filter(read => read.measuring && read.element !== view.dom).map(read => read.element),
+        [edit]);
+    assert.ok(footers().length > count);
+    assert.equal(footers()[0], 'First 1 of ' + footers().length);
+    assertFullLayout(fixture);
+    assert.ok(word.undo(view.state, view.dispatch));
+    flush();
+    assert.equal(footers().length, count);
+    assertFullLayout(fixture);
+
+    // A concurrent metric change invalidates the translation even if the
+    // ResizeObserver notification arrived while the edit was already queued.
+    measurements.length = 0;
+    view.dispatch(view.state.tr.insertText('x', pos));
+    fixture.resize(26);
+    flush();
+    assert.ok(measurements.some(({ measuring, element }) => measuring && element === view.dom.firstElementChild));
     assert.ok(measurements.some(({ measuring, element }) => measuring && element === view.dom.lastElementChild));
-    first.getClientRects = () => [{}];
-    measurements.length = 0;
-    view.dispatch(view.state.tr.insertText('\nz', 4));
-    flush();
-    assert.ok(measurements.some(({ measuring, element }) => measuring && element === view.dom.lastElementChild));
+    assertFullLayout(fixture);
 });
 
 test('font loads, zoom and width changes invalidate cached bounds even with an edit already queued', t => {
@@ -663,6 +731,30 @@ test('one tall row continues inside the original cells and repeats an inert head
     assert.equal(frames().length, 1);
     assertNoNode(paper.querySelector('.word-split-row, .word-shifted-text, .word-table-continuation, .word-row-extension'));
     assertSameNodes([...paper.querySelectorAll('[data-object-edit]')], original);
+});
+
+test('a wrap can replan a continuing row using cached bounds for the surrounding blocks', t => {
+    const table = { columns: [1000], rows: [
+        { header: true, cells: [{ paragraphs: [tableParagraph('Header', 0)] }] },
+        { cells: [{ paragraphs: Array.from({ length: 10 }, (_, index) => tableParagraph('Line ' + index, index + 1)) }] },
+    ] };
+    const fixture = editorFixture(t, [
+        ['Prefix'], ['Edit'], ['', 'div', { table }], ['', 'picture'], ['Anchor'],
+    ]);
+    const { view, flush, measurements, paper } = fixture;
+    flush();
+    const row = paper.querySelector('.word-split-row');
+    const edit = view.dom.querySelectorAll(':scope > p')[1];
+    const editedPos = view.posAtDOM(edit, 0) + 1;
+    const top = paper.querySelector('.word-table-continuation').style.top;
+    measurements.length = 0;
+    view.dispatch(view.state.tr.insertText('\nWrap', editedPos));
+    flush();
+    const readBlocks = measurements.filter(({ measuring, element }) => measuring && element.parentElement === view.dom);
+    assertSameNodes(readBlocks.map(read => read.element), [edit]);
+    assertSameNode(paper.querySelector('.word-split-row'), row);
+    assert.notEqual(paper.querySelector('.word-table-continuation').style.top, top);
+    assertFullLayout(fixture);
 });
 
 test('splits a wrapped paragraph between lines and retains rich text, selection and find across a break', t => {

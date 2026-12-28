@@ -71,6 +71,7 @@ internal static partial class BrowserDocumentEndpoints
         async Task<IEnumerable<BrowserImage>> ReadAsync(CancellationToken cancellationToken)
         {
             await using var content = await documents.Provider.OpenSelectedPackageAsync(current, selectedPackage, cancellationToken);
+            await OfficePackagePrefetch.WarmAsync(content, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             return read(content).ToArray();
         }

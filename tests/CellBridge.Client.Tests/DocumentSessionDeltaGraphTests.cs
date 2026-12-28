@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using CellBridge.AspNetCore;
@@ -66,6 +67,40 @@ public sealed class DocumentSessionDeltaGraphTests
         Assert.Equal(5, (await ResolveAsync(provider, detached.Package.Root)).Bindings.Length);
         await using var detachedPackage = await OpenAsync(provider, detached);
         await AssertBytesAsync(detachedPackage, finalBytes);
+    }
+
+    [Theory]
+    [InlineData(12)]
+    [InlineData(65536)]
+    public async Task PacksSmallXmlEdgesWithoutReadingRetainedLeavesOrMergingBinaryPartsAndTheDirectory(int payloadSize)
+    {
+        var storage = new RecordingStore();
+        var provider = new StorageProvider(new InMemoryDocumentRepository(storage), storage);
+        var service = new CellBridgeDocumentService(provider);
+        var (original, split) = MakeWorkbook("initial");
+        var current = Assert.IsType<DocumentHead>(await service.CreateAsync("/book.xlsx", original, Owner));
+        (current, _) = await SaveDeltaAsync(service, current,
+            [ZipSegment.FromBytes(original.AsMemory(0, split)), ZipSegment.FromBytes(original.AsMemory(split))], original.Length);
+        await using var first = await OpenAsync(provider, current);
+        var prefix = first.ChunkMap.Slices[0];
+        var (changed, _) = MakeWorkbook(new string('x', payloadSize));
+        int part = checked((int)first.ZipIndex!.Entries.Single(e => e.FullName == "test-change.txt").LocalHeaderOffset);
+        int directory = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(changed.AsSpan(changed.Length - 6)));
+        const int edge = 24;
+        Assert.Equal(original[..part], changed[..part]);
+        var (saved, _) = await SaveDeltaAsync(service, current,
+            [ZipSegment.FromParent(0, split + edge) with { CanPackXml = true },
+             ZipSegment.FromBytes(changed.AsMemory(split + edge, 100)) with { CanPackXml = true },
+             ZipSegment.FromBytes(changed.AsMemory(split + edge + 100, part - split - edge - 100)) with { CanPackXml = true },
+             ZipSegment.FromBytes(changed.AsMemory(part, directory - part)),
+             ZipSegment.FromBytes(changed.AsMemory(directory))], changed.Length);
+
+        Assert.DoesNotContain(prefix.ElementHandle, storage.Opened);
+        await using var after = await OpenAsync(provider, saved);
+        Assert.Equal(prefix, after.ChunkMap.Slices[0]);
+        Assert.Equal([split, part - split, directory - part, changed.Length - directory],
+            after.ChunkMap.Slices.Select(slice => slice.Length));
+        await AssertBytesAsync(after, changed);
     }
 
     [Fact]

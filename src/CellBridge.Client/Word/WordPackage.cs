@@ -29,9 +29,9 @@ internal sealed class WordPackage : IDisposable
     private HashSet<int>? _commentIds;
     private int _nextCommentId;
 
-    internal static void CheckSize(byte[] bytes)
+    internal static void CheckSize(long length)
     {
-        if (bytes.LongLength > ZipLimits.MaxPackageBytes)
+        if (length > ZipLimits.MaxPackageBytes)
             throw new InvalidDataException("The Word document exceeds the package size limit.");
     }
 
@@ -40,9 +40,8 @@ internal sealed class WordPackage : IDisposable
 
     internal WordPackage(RawOfficeZip.Snapshot snapshot, PartNames? parts = null)
     {
-        var bytes = snapshot.Bytes;
-        CheckSize(bytes);
-        _budget.Charge(bytes.LongLength);
+        CheckSize(snapshot.Length);
+        _budget.Charge(snapshot.AllocatedBytes);
         _zip = snapshot.Open(ZipLimits, _budget);
         try
         {
@@ -95,6 +94,9 @@ internal sealed class WordPackage : IDisposable
     internal XElement? ReadStyles() => _stylesPart is null ? null : _styles ??= ReadRoot(_stylesPart, W + "styles");
 
     internal byte[] Save() => _zip.Rewrite(_changes, new HashSet<string>(), ZipLimits, _budget);
+
+    internal OfficePackageUpdate SaveForSession() =>
+        _zip.RewriteForSession(_changes, new HashSet<string>(), ZipLimits, _budget);
 
     internal void MarkDocumentChanged() => _changes[_documentPart] = _document;
 

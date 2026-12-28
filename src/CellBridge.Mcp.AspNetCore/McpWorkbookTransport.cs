@@ -10,8 +10,8 @@ namespace CellBridge.Mcp.AspNetCore;
 // The registry serializes calls and clears the invocation before releasing the session gate.
 // The client disables background protocol renewal and uses the transport only inside that gate.
 internal sealed class McpWorkbookTransport(CellBridgeInProcessHost host, Guid resourceId, long generation, string subject,
-    int leaseTimeoutSeconds, TimeProvider clock)
-    : ICellBridgeClientTransport
+    int leaseTimeoutSeconds, TimeProvider clock, long maxGraphBytes)
+    : ICellBridgeClientTransport, IHostOfficePackageTransport
 {
     public bool SupportsConditionalReview => true;
 
@@ -19,6 +19,33 @@ internal sealed class McpWorkbookTransport(CellBridgeInProcessHost host, Guid re
     public CellBridgeActor Actor => (Invocation ?? throw new CellBridgeProtocolException("FileUnauthorizedAccess")).Actor;
     private Guid _clientId;
     private long? _lastLeaseRequest;
+    private long _packageReads;
+
+    public long PackageReads => Interlocked.Read(ref _packageReads);
+
+    private void OnPackageRead() => Interlocked.Increment(ref _packageReads);
+
+    IDocumentRepository IHostOfficePackageTransport.Repository => host.PackageRepository;
+
+    async ValueTask<ChunkMapStream?> IHostOfficePackageTransport.ReadCurrentAsync(DocumentPackage? previous,
+        int maxBytes, CancellationToken cancellationToken)
+    {
+        var invocation = Invocation ?? throw new CellBridgeProtocolException("FileUnauthorizedAccess");
+        invocation.ThrowIfExpired();
+        return await host.ReadOfficePackageAsync(resourceId, invocation.Actor, invocation.PublicOrigin,
+            invocation.PathBase, previous, null, maxBytes, maxGraphBytes, OnPackageRead, OfficePackagePrefetch.WarmAsync,
+            cancellationToken);
+    }
+
+    async ValueTask<ChunkMapStream> IHostOfficePackageTransport.ReadAcceptedAsync(DocumentPackage package,
+        CancellationToken cancellationToken)
+    {
+        var invocation = Invocation ?? throw new CellBridgeProtocolException("FileUnauthorizedAccess");
+        invocation.ThrowIfExpired();
+        return (await host.ReadOfficePackageAsync(resourceId, invocation.Actor, invocation.PublicOrigin,
+            invocation.PathBase, null, package, checked((int)package.Length), maxGraphBytes, OnPackageRead, OfficePackagePrefetch.WarmAsync,
+            cancellationToken))!;
+    }
 
     // The server applies its default to shorter leases. Measure from the end of the last possible renewal,
     // including a failed response, so time spent executing the request does not shorten the bound.

@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using CellBridge.AspNetCore;
 using CellBridge.FssHttpB;
 
 namespace CellBridge.Storage.Abstractions;
@@ -72,6 +73,9 @@ public sealed class GraphDocumentPackageReader(
     IContentStore content, long maxDocumentBytes, long maxObjectBytes,
     Func<DocumentPackage, CancellationToken, ValueTask<ValidatedZipIndex?>>? loadIndex = null) : IDocumentPackageReader
 {
+    internal Func<DocumentPackage, CancellationToken, ValueTask<bool>>? WasPruned { get; init; }
+    internal long? MaxSelectedElementBytes { get; init; }
+
     public async ValueTask<Stream> OpenReadAsync(DocumentPackage package, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -80,13 +84,36 @@ public sealed class GraphDocumentPackageReader(
         if (map.TotalLength != package.Length || map.PackageDigest != package.PackageDigest)
             throw new StorageCorruptionException("Derived package disagrees with its recorded length or digest.");
 
+        // A pruned index can require reading payloads to rebuild it.
+        if (map.PhysicalBytes > MaxSelectedElementBytes)
+            throw new InvalidDataException("The selected package's physical elements exceed the graph byte limit.");
+
         ValidatedZipIndex? index = null;
         if (loadIndex is not null && package.ZipIndexSha256 is not null)
         {
-            index = await loadIndex(package, cancellationToken)
-                ?? throw new StorageCorruptionException("The selected revision is missing its ZIP validation index.");
+            index = await loadIndex(package, cancellationToken);
+            if (index is null)
+            {
+                // A concurrent save may have pruned the selected revision and its last index.
+                // Rebuild only from the selected immutable graph, then check the recorded digest.
+                if (WasPruned is null || !await WasPruned(package, cancellationToken))
+                    throw new StorageCorruptionException("The selected revision is missing its ZIP validation index.");
+                await using var source = new ChunkMapStream(map, content, maxObjectBytes);
+                try
+                {
+                    index = await OfficePackageValidation.ValidateRecoveryPackageAsync(source, maxDocumentBytes, cancellationToken);
+                }
+                catch (InvalidDataException error)
+                {
+                    throw new StorageCorruptionException("The selected Office package failed ZIP validation.", error);
+                }
+            }
             index.ValidateFor(package, maxDocumentBytes);
         }
-        return new ChunkMapStream(map, content, maxObjectBytes) { Package = package, ZipIndex = index };
+        return new ChunkMapStream(map, content, maxObjectBytes)
+        {
+            Package = package, ZipIndex = index,
+            MaxRetainedCacheBytes = MaxSelectedElementBytes.HasValue ? ChunkMapStream.GetSelectedCacheUpperBound(map) : 0,
+        };
     }
 }

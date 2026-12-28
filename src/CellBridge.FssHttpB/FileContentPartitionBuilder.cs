@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 
 namespace CellBridge.FssHttpB;
@@ -9,10 +10,16 @@ public static class FileContentPartitionBuilder
         StorageManifestBuilder.StableIdentity identity, ulong knowledgeSequence)
     {
         ArgumentNullException.ThrowIfNull(content);
+        return BuildLegacyResponse(requestId, content, identity, knowledgeSequence);
+    }
+
+    private static FsshttpbResponse BuildLegacyResponse(ulong requestId, ReadOnlyMemory<byte> content,
+        StorageManifestBuilder.StableIdentity identity, ulong knowledgeSequence)
+    {
         var root = identity.ObjectGuid;
         var leaf = new ExGuid(root.Value ^ 0x80000000U, root.Guid);
         var bytes = new ExGuid(root.Value ^ 0x40000000U, root.Guid);
-        var nodes = FsshttpdNodeSerializer.SerializeLegacyFile(content);
+        var nodes = FsshttpdNodeSerializer.SerializeLegacyFile(content.Span);
         var group = FileObjectGroupSerializer.Serialize(
         [
             new(root, nodes.Root, [leaf]),
@@ -30,31 +37,78 @@ public static class FileContentPartitionBuilder
     internal static FsshttpbResponse BuildChunkedQueryChangesResponse(ulong requestId, byte[] content,
         StorageManifestBuilder.StableIdentity identity, ulong knowledgeSequence,
         int maxChunkSize = FsshttpdChunker.DefaultChunkSize,
-        int minAlignedRecordSize = ZipChunking.DefaultMinAlignedRecordSize)
+        int minAlignedRecordSize = ZipChunking.DefaultMinAlignedRecordSize, IReadOnlyList<int>? validatedBoundaries = null)
     {
         ArgumentNullException.ThrowIfNull(content);
-        var planned = ZipChunking.PlanChunks(content, maxChunkSize, minAlignedRecordSize);
+        var planned = validatedBoundaries is null
+            ? ZipChunking.PlanChunks(content, maxChunkSize, minAlignedRecordSize)
+            : ZipChunking.PlanChunks(content.Length, validatedBoundaries, maxChunkSize);
         if (planned.Count <= 1)
             return BuildQueryChangesResponse(requestId, content, identity, knowledgeSequence);
 
-        var groups = new List<DataElement>(planned.Count);
-        var seen = new HashSet<ExGuid>();
-        var leaves = new List<ExGuid>(planned.Count);
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var graph = new ChunkedFileGraph(identity, planned.Count);
         foreach (var (offset, length) in planned)
+            graph.Add(content.AsMemory(offset, length));
+        return graph.BuildResponse(requestId, knowledgeSequence, content.LongLength);
+    }
+
+    internal static async ValueTask<FsshttpbResponse> BuildChunkedQueryChangesResponseAsync(ulong requestId, Stream content,
+        StorageManifestBuilder.StableIdentity identity, ulong knowledgeSequence, IReadOnlyList<int> validatedBoundaries,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        int length = checked((int)content.Length);
+        var planned = ZipChunking.PlanChunks(length, validatedBoundaries);
+        var buffer = ArrayPool<byte>.Shared.Rent(Math.Min(length, FsshttpdChunker.DefaultChunkSize));
+        try
         {
-            var bytes = content.AsMemory(offset, length);
-            var chunk = IdentifyChunk(hash, bytes.Span);
-            leaves.Add(chunk.Leaf);
-            if (seen.Add(chunk.Group))
-                groups.Add(chunk.CreateGroup(bytes, new(identity.SerialGuid, 5UL + (ulong)groups.Count)));
+            content.Position = 0;
+            if (planned.Count == 1)
+            {
+                var bytes = buffer.AsMemory(0, planned[0].Length);
+                await content.ReadExactlyAsync(bytes, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                return BuildLegacyResponse(requestId, bytes, identity, knowledgeSequence);
+            }
+
+            using var graph = new ChunkedFileGraph(identity, planned.Count);
+            foreach (var (_, count) in planned)
+            {
+                var bytes = buffer.AsMemory(0, count);
+                await content.ReadExactlyAsync(bytes, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                graph.Add(bytes);
+            }
+            return graph.BuildResponse(requestId, knowledgeSequence, length);
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+    }
+
+    private sealed class ChunkedFileGraph(StorageManifestBuilder.StableIdentity identity, int chunkCount) : IDisposable
+    {
+        private readonly List<DataElement> _groups = new(chunkCount);
+        private readonly List<ExGuid> _leaves = new(chunkCount);
+        private readonly HashSet<ExGuid> _seen = [];
+        private readonly IncrementalHash _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+        internal void Add(ReadOnlyMemory<byte> bytes)
+        {
+            var chunk = IdentifyChunk(_hash, bytes.Span);
+            _leaves.Add(chunk.Leaf);
+            if (_seen.Add(chunk.Group))
+                _groups.Add(chunk.CreateGroup(bytes, new(identity.SerialGuid, 5UL + (ulong)_groups.Count)));
         }
 
-        var root = FileObjectGroupSerializer.Serialize(
-        [
-            new(identity.ObjectGuid, FsshttpdNodeSerializer.SerializeSimpleRoot((ulong)content.LongLength), leaves),
-        ]);
-        return StorageManifestBuilder.BuildResponse(requestId, identity, knowledgeSequence, root, groups);
+        internal FsshttpbResponse BuildResponse(ulong requestId, ulong knowledgeSequence, long length)
+        {
+            var root = FileObjectGroupSerializer.Serialize(
+            [
+                new(identity.ObjectGuid, FsshttpdNodeSerializer.SerializeSimpleRoot((ulong)length), _leaves),
+            ]);
+            return StorageManifestBuilder.BuildResponse(requestId, identity, knowledgeSequence, root, _groups);
+        }
+
+        public void Dispose() => _hash.Dispose();
     }
 
     // Initial imports and client saves must frame identical chunks identically.

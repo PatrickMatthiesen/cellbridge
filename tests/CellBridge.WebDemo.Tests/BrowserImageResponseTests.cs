@@ -3,23 +3,32 @@ using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using CellBridge.AspNetCore;
 using CellBridge.Authentication;
 using CellBridge.Client;
+using CellBridge.Mcp.AspNetCore;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
 using CellBridge.Storage.Tests;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using ModelContextProtocol.Client;
+using Xunit.Abstractions;
+using SheetXml = DocumentFormat.OpenXml.Spreadsheet;
 
 namespace CellBridge.WebDemo.Tests;
 
-public sealed class BrowserImageResponseTests
+public sealed class BrowserImageResponseTests(ITestOutputHelper output)
 {
     private const string DigestHeader = "X-CellBridge-Image-Digest";
 
@@ -51,6 +60,11 @@ public sealed class BrowserImageResponseTests
         Assert.NotEmpty(images);
         var media = images.SelectMany(e => CoveringHandles(before, e)).ToHashSet();
         Assert.True(media.Count >= 2);
+        store.BeforeRead = async ct =>
+        {
+            await Task.Yield();
+            ct.ThrowIfCancellationRequested();
+        };
         store.Opened.Clear();
         var initial = await owner.GetFromJsonAsync<JsonElement>(path);
         Assert.DoesNotContain(store.Opened, media.Contains);
@@ -130,6 +144,188 @@ public sealed class BrowserImageResponseTests
     }
 
     [Fact]
+    public async Task McpWorkbookOpenAndEditKeepLargeMediaCold()
+    {
+        const string origin = "https://localhost";
+        const int imageBytes = 6 * 1024 * 1024;
+        var store = new BatchRecordingStore();
+        var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Logging.ClearProviders();
+        builder.Services.AddAuthentication().AddJwtBearer(options =>
+            options.Events.OnMessageReceived = context =>
+            {
+                if (context.Request.Headers.Authorization == "Bearer workbook-test")
+                {
+                    context.Principal = new ClaimsPrincipal(new ClaimsIdentity(
+                        [new Claim(CellBridgeActor.SubjectClaim, actor.Identity.Subject)], "WorkbookTest"));
+                    context.Success();
+                }
+                return Task.CompletedTask;
+            });
+        builder.Services.AddCellBridge(new(new InMemoryDocumentRepository(store), store), requireDurability: false,
+            configure: options =>
+            {
+                options.PublicOrigin = origin;
+                options.EnableOfficeRealTime = false;
+            });
+        builder.Services.AddCellBridgeMcp();
+        await using var app = builder.Build();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.MapCellBridge();
+        app.MapCellBridgeMcp();
+        await app.StartAsync();
+
+        var documents = app.Services.GetRequiredService<CellBridgeDocumentService>();
+        var document = Assert.IsType<DocumentHead>(await documents.CreateAsync("/shared/LargeImage.xlsx",
+            StoreMediaLast(OfficeDocumentTemplates.CreateExcelWorkbook(), addImage: true, imageSize: imageBytes), actor));
+        await using var package = Assert.IsType<ChunkMapStream>(await documents.Provider.Packages.OpenReadAsync(document.Package));
+        var media = Assert.Single(package.ZipIndex!.Entries, entry => entry.FullName == "xl/media/image1.png");
+        Assert.Equal(imageBytes, media.UncompressedBytes);
+        var mediaHandles = package.ChunkMap.Slices.Where(slice => slice.StartOffset >= media.LocalHeaderOffset &&
+            slice.StartOffset + slice.Length <= media.LocalHeaderOffset + media.LocalRecordLength)
+            .Select(slice => slice.ElementHandle).ToHashSet();
+        Assert.NotEmpty(mediaHandles);
+        using var http = app.GetTestClient();
+        http.DefaultRequestHeaders.Authorization = new("Bearer", "workbook-test");
+        var transport = new HttpClientTransport(new()
+        {
+            Endpoint = new Uri(origin + "/mcp"),
+            TransportMode = HttpTransportMode.StreamableHttp,
+        }, http, ownsHttpClient: false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var client = await McpClient.CreateAsync(transport, cancellationToken: timeout.Token);
+
+        var opened = await Measure("open_workbook", maxBatches: 1, maxSingles: 0, new() { ["resourceId"] = document.ResourceId });
+        string handle = opened.GetProperty("workbookHandle").GetString()!;
+        var listed = await Measure("list_sheets", maxBatches: 0, maxSingles: 0, new() { ["workbookHandle"] = handle });
+        uint sheetId = Assert.Single(listed.GetProperty("sheets").EnumerateArray()).GetProperty("sheetId").GetUInt32();
+        var written = await Measure("set_cells", maxBatches: 2, maxSingles: 3, new()
+        {
+            ["workbookHandle"] = handle,
+            ["sheetId"] = sheetId,
+            ["baseRevision"] = opened.GetProperty("revision").GetString(),
+            ["edits"] = new[] { new { address = "A1", value = new { type = "number", rawValue = "23" } } },
+        });
+        Assert.Equal("Success", written.GetProperty("status").GetString());
+        var read = await Measure("read_range", maxBatches: 0, maxSingles: 0,
+            new() { ["workbookHandle"] = handle, ["sheetId"] = sheetId, ["a1Range"] = "A1" });
+        Assert.Equal("23", Assert.Single(read.GetProperty("cells").EnumerateArray())
+            .GetProperty("value").GetProperty("rawValue").GetString());
+
+        async Task<JsonElement> Measure(string tool, int maxBatches, int maxSingles, Dictionary<string, object?> arguments)
+        {
+            store.Opened.Clear();
+            int beforeBatches = store.BatchReads, beforeSingles = store.SingleReads;
+            var result = await client.CallToolAsync(tool, arguments, cancellationToken: timeout.Token);
+            Assert.False(result.IsError ?? false, JsonSerializer.Serialize(result.Content));
+            long bytes = store.Opened.Sum(handle => handle.Length);
+            output.WriteLine("{0} read {1:N0} storage bytes in {2} batches and {3} single reads",
+                tool, bytes, store.BatchReads - beforeBatches, store.SingleReads - beforeSingles);
+            Assert.InRange(store.BatchReads - beforeBatches, 0, maxBatches);
+            Assert.InRange(store.SingleReads - beforeSingles, 0, maxSingles);
+            Assert.DoesNotContain(store.Opened, mediaHandles.Contains);
+            Assert.InRange(bytes, 0, 256 * 1024);
+            return Assert.IsType<JsonElement>(result.StructuredContent);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkbookOperationPrefetchOnlyReadsTheRequestedWorksheet(bool relocated)
+    {
+        var store = new BatchRecordingStore();
+        var service = new CellBridgeDocumentService(new(new InMemoryDocumentRepository(store), store));
+        await using var fixture = await BrowserEditorFixture.StartAsync(services => services.AddSingleton(service));
+        using var owner = await fixture.SignInAsync("owner");
+        var actor = new CellBridgeActor(new("owner", "owner", "owner"), CanCreate: true);
+        using var buffer = new MemoryStream();
+        string[] paths = new string[2];
+        using (var document = SpreadsheetDocument.Create(buffer, SpreadsheetDocumentType.Workbook))
+        {
+            var book = document.AddWorkbookPart();
+            var sheets = new SheetXml.Sheets();
+            book.Workbook = new SheetXml.Workbook(sheets);
+            for (int i = 0; i < paths.Length; i++)
+            {
+                var part = book.AddNewPart<WorksheetPart>();
+                paths[i] = part.Uri.OriginalString.TrimStart('/');
+                var cell = new SheetXml.Cell(new SheetXml.CellValue(i == 0 ? "17" : "29")) { CellReference = "A1" };
+                var padding = new SheetXml.Row { RowIndex = 2U };
+                foreach (char column in "ABC")
+                    padding.Append(new SheetXml.Cell(new SheetXml.InlineString(new SheetXml.Text(new string((char)('a' + i), 25_000))))
+                    {
+                        CellReference = $"{column}2",
+                        DataType = SheetXml.CellValues.InlineString,
+                    });
+                part.Worksheet = new SheetXml.Worksheet(new SheetXml.SheetData(new SheetXml.Row(cell) { RowIndex = 1U }, padding));
+                sheets.Append(new SheetXml.Sheet { Name = $"Sheet{i + 1}", SheetId = (uint)i + 1, Id = book.GetIdOfPart(part) });
+            }
+        }
+        const string relocatedDirectory = "custom/workbook/";
+        var original = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/Selective.xlsx",
+            StoreMediaLast(buffer.ToArray(), addImage: true, workbookDirectory: relocated ? relocatedDirectory : null), actor));
+        await using var package = Assert.IsType<ChunkMapStream>(await service.Provider.Packages.OpenReadAsync(original.Package));
+        var requested = Handles(paths[0]);
+        var unrelated = Handles(paths[1]);
+        Assert.NotEmpty(requested);
+        Assert.NotEmpty(unrelated);
+        Assert.Empty(requested.Intersect(unrelated));
+
+        var url = $"/api/workbooks/{original.ResourceId:D}/operations";
+        var access = await owner.GetFromJsonAsync<JsonElement>(url);
+        store.BeforeRead = async ct =>
+        {
+            await Task.Yield();
+            ct.ThrowIfCancellationRequested();
+        };
+        store.Opened.Clear();
+        int before = store.BatchReads;
+        using (var list = await SendAsync(new { operation = "listSheets" }))
+        {
+            var (items, _) = await ReadAsync(list);
+            Assert.Equal(2, items.GetProperty("sheets").GetArrayLength());
+            Assert.DoesNotContain(store.Opened, requested.Contains);
+            Assert.DoesNotContain(store.Opened, unrelated.Contains);
+            Assert.Equal(2, store.BatchReads - before);
+            output.WriteLine("listSheets read {0:N0} storage bytes in {1} batches",
+                store.Opened.Sum(handle => handle.Length), store.BatchReads - before);
+        }
+        store.Opened.Clear();
+        before = store.BatchReads;
+        using (var result = await SendAsync(new { operation = "readRange", sheetId = 1, range = "A1" }))
+        {
+            var (content, _) = await ReadAsync(result);
+            Assert.Equal("success", content.GetProperty("status").GetString());
+            Assert.Equal("17", content.GetProperty("cells")[0].GetProperty("value").GetProperty("rawValue").GetString());
+            Assert.All(requested, handle => Assert.Equal(1, store.Opened.Count(read => read == handle)));
+            Assert.DoesNotContain(store.Opened, unrelated.Contains);
+            Assert.Equal(3, store.BatchReads - before);
+            output.WriteLine("readRange read {0:N0} storage bytes in {1} batches",
+                store.Opened.Sum(handle => handle.Length), store.BatchReads - before);
+        }
+
+        HashSet<ContentHandle> Handles(string path)
+        {
+            if (relocated) path = path.Replace("xl/", relocatedDirectory, StringComparison.Ordinal);
+            var entry = Assert.Single(package.ZipIndex!.Entries, entry => entry.FullName == path);
+            return package.ChunkMap.Slices.Where(slice => slice.StartOffset < entry.LocalHeaderOffset + entry.LocalRecordLength &&
+                    slice.StartOffset + slice.Length > entry.LocalHeaderOffset)
+                .Select(slice => slice.ElementHandle).ToHashSet();
+        }
+
+        async Task<HttpResponseMessage> SendAsync(object body)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body) };
+            request.Headers.Add(AuthenticationServices.AntiforgeryHeader, access.GetProperty("csrfToken").GetString());
+            return await owner.SendAsync(request);
+        }
+    }
+
+    [Fact]
     public async Task WorkbookSdkEditsKeepUnopenedThumbnailHandlesAcrossPartCreationAndDeletion()
     {
         var store = new RecordingStore();
@@ -201,7 +397,7 @@ public sealed class BrowserImageResponseTests
         Assert.Equal(image, actual.ToArray());
     }
 
-    private static byte[] StoreMediaLast(byte[] source, bool addImage)
+    private static byte[] StoreMediaLast(byte[] source, bool addImage, int? imageSize = null, string? workbookDirectory = null)
     {
         using var input = new ZipArchive(new MemoryStream(source));
         using var result = new MemoryStream();
@@ -210,13 +406,26 @@ public sealed class BrowserImageResponseTests
             foreach (var part in input.Entries.OrderBy(e => e.FullName.EndsWith(".png", StringComparison.OrdinalIgnoreCase)))
             {
                 using var from = part.Open();
-                using var to = output.CreateEntry(part.FullName, CompressionLevel.NoCompression).Open();
-                from.CopyTo(to);
+                var name = workbookDirectory is null ? part.FullName :
+                    part.FullName.Replace("xl/", workbookDirectory, StringComparison.Ordinal);
+                using var to = output.CreateEntry(name, CompressionLevel.NoCompression).Open();
+                if (workbookDirectory is not null &&
+                    (part.FullName == "[Content_Types].xml" || part.FullName.EndsWith(".rels", StringComparison.Ordinal)))
+                {
+                    using var reader = new StreamReader(from);
+                    using var writer = new StreamWriter(to);
+                    writer.Write(reader.ReadToEnd().Replace("xl/", workbookDirectory, StringComparison.Ordinal));
+                }
+                else
+                {
+                    from.CopyTo(to);
+                }
             }
             if (addImage)
             {
-                using var to = output.CreateEntry("xl/media/image1.png", CompressionLevel.NoCompression).Open();
-                to.Write(LargePng((byte)'a'));
+                using var to = output.CreateEntry((workbookDirectory ?? "xl/") + "media/image1.png",
+                    CompressionLevel.NoCompression).Open();
+                to.Write(LargePng((byte)'a', imageSize));
             }
         }
         return result.ToArray();
@@ -260,7 +469,7 @@ public sealed class BrowserImageResponseTests
         Assert.Single(store.Opened);
     }
 
-    private sealed class RecordingStore : IContentStore
+    private class RecordingStore : IContentStore
     {
         private readonly InMemoryContentStore _inner = new();
         public ConcurrentQueue<ContentHandle> Opened { get; } = new();
@@ -268,11 +477,40 @@ public sealed class BrowserImageResponseTests
         public bool Shared => false;
         public ValueTask<ContentHandle> WriteAsync(Stream stream, CancellationToken ct = default) => _inner.WriteAsync(stream, ct);
         public Func<CancellationToken, Task>? BeforeRead { get; set; }
-        public async ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken ct = default)
+        public virtual async ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken ct = default)
         {
             Opened.Enqueue(handle);
             if (BeforeRead is { } before) await before(ct);
             return await _inner.OpenReadAsync(handle, ct);
+        }
+    }
+
+    private sealed class BatchRecordingStore : RecordingStore, IContentBatchReader
+    {
+        private int _batchReads;
+        private int _singleReads;
+        public int BatchReads => Volatile.Read(ref _batchReads);
+        public int SingleReads => Volatile.Read(ref _singleReads);
+
+        public override ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref _singleReads);
+            return base.OpenReadAsync(handle, ct);
+        }
+
+        public async ValueTask<IReadOnlyDictionary<string, byte[]>> ReadManyAsync(
+            IReadOnlyCollection<ContentHandle> handles, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref _batchReads);
+            var result = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            foreach (var handle in handles)
+            {
+                await using var stream = await base.OpenReadAsync(handle, ct);
+                var bytes = new byte[checked((int)handle.Length)];
+                await stream.ReadExactlyAsync(bytes, ct);
+                result.Add(handle.Key, bytes);
+            }
+            return result;
         }
     }
 

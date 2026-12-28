@@ -76,7 +76,9 @@ internal sealed partial class EfListEngine
     private static bool IsUniqueViolation(Exception ex) => ex is SqlException { Number: 2601 or 2627 } || ex.InnerException is not null && IsUniqueViolation(ex.InnerException);
     private static bool IsReferenceViolation(Exception ex) => ex is SqlException { Number: 547 } || ex.InnerException is not null && IsReferenceViolation(ex.InnerException);
     private static ListException InvalidStored() => new(ListFailure.Unavailable, "Persisted list state is invalid or changed during publication.");
-    private Task ConfigureCandidateReadAsync(ListDbContext db, Guid workspaceId, OperationAuthorization authorization, CancellationToken ct) => SqlServerListDatabase.LockAsync(db, SqlServerListDatabase.WorkspaceLock(workspaceId), false, _limits, ct);
+    // The session already has its workspace context. Candidate reads use the immutable host anchor.
+    private static Task ConfigureCandidateReadAsync(ListDbContext db, Guid workspaceId, OperationAuthorization authorization, CancellationToken ct) =>
+        Task.CompletedTask;
 
     private Task LockRegistrationAsync(SqlServerListDbContext db, Guid workspaceId, bool template, CancellationToken ct) =>
         SqlServerListDatabase.LockAsync(db, template ? "CellBridge.Lists.Templates" : SqlServerListDatabase.WorkspaceLock(workspaceId), true, _limits, ct);

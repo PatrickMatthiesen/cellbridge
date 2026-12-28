@@ -48,7 +48,8 @@ internal static partial class BrowserDocumentEndpoints
             routes.MapPost(workbookPath + "/preview", (Guid id, HttpContext context, CellBridgeDocumentService documents,
                 IAntiforgery antiforgery) => RunAsync(context, id, previewFormat,
                     actor => WithCurrentDocumentAsync<WorkbookSaveRequest>(context, id, actor, documents, antiforgery,
-                        previewFormat, ValidWorkbookPreview, (opened, request) => PreviewWorkbook(opened, request, calculations))));
+                        previewFormat, ValidWorkbookPreview, (opened, request) =>
+                            PreviewWorkbook(opened, request, calculations, context.RequestAborted))));
             MapPresence(routes, workbookPath, format, mount);
             MapWorkbook(routes, workbookPath, format, mount, calculations);
         }
@@ -171,11 +172,15 @@ internal static partial class BrowserDocumentEndpoints
                 ? await PrepareHistoryAsync(context, documents, actor, format, current, historyRequest, mount)
                 : default;
             if (historyError is not null) return historyError;
+            var ct = context.RequestAborted;
             using var scope = mount.HasValue ? new BrowserMergeScope(current.Package, format.Extension) : null;
+            if (restored is null)
+                await OfficePackagePrefetch.WarmAsync(original!, ct);
             var (candidate, project) = restored is null ? apply(original!, edit, actor, scope) : (restored, null);
             using var updated = candidate;
             if (CheckPackageSize(updated.Length, format) is { } error) return error;
             updated.Position = 0;
+            await OfficePackagePrefetch.WarmAsync(updated, ct);
             // A prepared reader must validate the same serialized candidate that we pass to commit.
             var content = project is not null ? project(scope) : read(updated, scope);
             var mergeScope = scope?.Finish();
@@ -196,12 +201,13 @@ internal static partial class BrowserDocumentEndpoints
         CellBridgeDocumentService documents, IAntiforgery antiforgery, DocumentFormat format,
         Func<Stream, BrowserMergeScope?, TContent> read, Func<DocumentView, TContent, string?, IResult> respond, Guid? mount)
         => WithOpenDocumentAsync(context, id, actor, documents, format, null, DocumentAccess.Read, operations: false,
-            (opened, access) =>
+            async (opened, access) =>
             {
                 using var scope = mount.HasValue ? new BrowserMergeScope(opened.Package, format.Extension) : null;
+                await OfficePackagePrefetch.WarmAsync(opened.Content, context.RequestAborted);
                 var content = read(opened.Content, scope);
-                return Task.FromResult(respond(View(context, antiforgery, opened.Current.Path, opened.Package, actor,
-                    access.HasFlag(DocumentAccess.Write), scope?.Finish(), mount), content, ReadImageDigestHeader(context.Request)));
+                return respond(View(context, antiforgery, opened.Current.Path, opened.Package, actor,
+                    access.HasFlag(DocumentAccess.Write), scope?.Finish(), mount), content, ReadImageDigestHeader(context.Request));
             });
 
     private static async Task<IResult> WithCurrentDocumentAsync<TRequest>(HttpContext context, Guid id, CellBridgeActor actor,
@@ -280,16 +286,22 @@ internal static partial class BrowserDocumentEndpoints
         return access;
     }
 
-    private static Task<DocumentPackage> CommitPackageAsync(HttpContext context, CellBridgeActor actor,
-        DocumentPackage expected, MemoryStream updated) =>
-        BrowserCoauthor.CommitAsync(context, actor, expected, updated, context.RequestAborted);
-
-    private static Task<IResult> PreviewWorkbook(DocumentDownload opened, WorkbookSaveRequest request,
-        BrowserFormula.CalculationCache calculations)
+    private static async Task<DocumentPackage> CommitPackageAsync(HttpContext context, CellBridgeActor actor,
+        DocumentPackage expected, MemoryStream updated)
     {
+        var ct = context.RequestAborted;
+        if (updated is CompositePackageStream delta)
+            await OfficePackagePrefetch.WarmEditEdgesAsync(delta, ct);
+        return await BrowserCoauthor.CommitAsync(context, actor, expected, updated, ct);
+    }
+
+    private static async Task<IResult> PreviewWorkbook(DocumentDownload opened, WorkbookSaveRequest request,
+        BrowserFormula.CalculationCache calculations, CancellationToken ct)
+    {
+        await OfficePackagePrefetch.WarmAsync(opened.Content, ct);
         var sheets = BrowserWorkbook.Preview(opened.Content, request.Changes!, calculatedOnly: true,
             isolateInvalidFormulas: request.IsolateInvalidFormulas, cache: calculations);
-        return Task.FromResult(Results.Json(new
+        return Results.Json(new
         {
             request.Version,
             sheets = sheets.Select(sheet => new
@@ -300,7 +312,7 @@ internal static partial class BrowserDocumentEndpoints
                 sheet.Charts,
                 sheet.InvalidFormulas
             })
-        }, JsonSerializerOptions.Web));
+        }, JsonSerializerOptions.Web);
     }
 
     private static async Task<(TCommand? Command, IResult? Error)> ReadJsonCommandAsync<TCommand>(HttpContext context,

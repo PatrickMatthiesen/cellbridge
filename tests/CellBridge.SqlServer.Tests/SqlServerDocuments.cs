@@ -40,20 +40,26 @@ internal sealed record SqlServerDocuments(string Admin, string Runtime, StorageL
         await connection.OpenAsync();
         await using (var command = new SqlCommand($"CREATE LOGIN [{name}] WITH PASSWORD='{password}'; CREATE USER [{name}] FOR LOGIN [{name}];", connection))
             await command.ExecuteNonQueryAsync();
-        foreach (var table in new[] { "recovery_receipts", "repository_package_indexes",
+        foreach (var table in new[] { "recovery_receipts",
             "repository_heads", "repository_coordination", "repository_editors", "repository_partitions",
             "repository_elements", "repository_visibility", "repository_graph", "repository_bindings",
-            "repository_binding_changes", "repository_checkpoints", "repository_revisions", "repository_receipts",
+            "repository_binding_changes", "repository_checkpoints", "repository_receipts",
             "repository_paths", "repository_deliveries", "repository_references", "repository_deltas",
             "repository_mappings", "repository_mapping_intervals", "repository_mapping_roots", "repository_mapping_claims" })
         {
             await using var grant = new SqlCommand($"GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.[{table}] TO [{name}]", connection);
             await grant.ExecuteNonQueryAsync();
         }
+        var historyPermissions = configuration.RetainLatestRevisions.HasValue ? "SELECT,INSERT,DELETE" : "SELECT,INSERT";
+        await using (var grant = new SqlCommand($"""
+            GRANT {historyPermissions} ON cellbridge_documents.repository_revisions TO [{name}];
+            GRANT {historyPermissions} ON cellbridge_documents.repository_package_indexes TO [{name}];
+            """, connection)) await grant.ExecuteNonQueryAsync();
         await using (var grant = new SqlCommand($"""
             GRANT SELECT,INSERT ON cellbridge_documents.objects TO [{name}];
             GRANT SELECT,INSERT ON cellbridge_documents.chunks TO [{name}];
             GRANT SELECT ON cellbridge_documents.schema_version TO [{name}];
+            GRANT VIEW DEFINITION ON OBJECT::cellbridge_documents.repository_references TO [{name}];
             """, connection)) await grant.ExecuteNonQueryAsync();
         var runtime = new SqlConnectionStringBuilder(admin) { UserID = name, Password = password }.ConnectionString;
         return new(admin, runtime, configuration);

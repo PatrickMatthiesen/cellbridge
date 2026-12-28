@@ -11,15 +11,14 @@ public sealed record ExcelWorkbookSyncResult(string Revision, IReadOnlyList<Exce
 /// <summary>Applies revision-based Excel edits through a caller-owned document session.</summary>
 public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
 {
-    private sealed record WorkbookRevision(string Revision, RawOfficeZip.Snapshot Package);
-    private sealed record Proposal(string Revision, byte[] Package, uint? AddedSheetId, bool IsTyped = false);
+    private sealed record Proposal(string Revision, OfficePackageUpdate Package, uint? AddedSheetId, bool IsTyped = false);
     private readonly CellBridgeDocumentSession _document;
     private readonly ExcelWorkbookLimits _limits;
     private readonly SessionGate _gate = new();
-    private readonly LinkedList<WorkbookRevision> _history = [];
+    private readonly LinkedList<OfficePackageRevision> _history = [];
     private long _retainedBytes;
     private Proposal? _unresolved;
-    private WorkbookRevision? _syncBaseline;
+    private OfficePackageRevision? _syncBaseline;
 
     public ExcelWorkbookSession(CellBridgeDocumentSession documentSession, ExcelWorkbookLimits? limits = null)
     {
@@ -27,7 +26,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
         _document = documentSession;
         _limits = limits ?? new ExcelWorkbookLimits();
         _limits.Validate();
-        var initial = Remember(_document.BorrowSnapshot());
+        var initial = Remember(_document.BorrowOfficeRevision());
         if (_limits.TrackSyncChanges) _syncBaseline = initial;
     }
 
@@ -56,7 +55,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
         try
         {
             ThrowIfUnresolved();
-            var latest = Remember(await _document.SyncForReadAsync(cancellationToken));
+            var latest = Remember(await _document.SyncOfficeAsync(explicitSync: true, cancellationToken));
             if (_syncBaseline is not null) _syncBaseline = latest;
             TrimHistory();
             return latest.Revision;
@@ -76,7 +75,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
         {
             ThrowIfUnresolved();
             var before = _syncBaseline ?? throw new InvalidOperationException("Enable workbook sync change tracking first.");
-            var latest = Remember(await _document.SyncForReadAsync(cancellationToken));
+            var latest = Remember(await _document.SyncOfficeAsync(explicitSync: true, cancellationToken));
             var (changes, truncated) = before.Revision == latest.Revision
                 ? (Array.Empty<ExcelWorkbookCellChange>(), false)
                 : ExcelWorkbook.DiffValues(before.Package, latest.Package, maxChanges, _limits, Budget(), cancellationToken);
@@ -117,9 +116,9 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
             using var workbook = new ExcelPackage(latest.Package, _limits, Budget());
             if (latest.Revision != original.Revision && workbook.ListSheets().Any(sheet =>
                     string.Equals(sheet.Name, sheetName, StringComparison.OrdinalIgnoreCase)))
-                return new ExcelMergeResult(ExcelWriteStatus.StructuralConflict, null, [], "A sheet with that name was added.");
+                return new ExcelSessionMergeResult(ExcelWriteStatus.StructuralConflict, null, [], "A sheet with that name was added.");
             var sheetId = workbook.AddSheet(sheetName);
-            return new ExcelMergeResult(ExcelWriteStatus.Success, workbook.Save(), []) { AddedSheetId = sheetId };
+            return new ExcelSessionMergeResult(ExcelWriteStatus.Success, workbook.SaveForSession(), []) { AddedSheetId = sheetId };
         }, cancellationToken);
 
     /// <summary>Resends an unresolved proposal with its original revision and package.</summary>
@@ -135,7 +134,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
                 return new ExcelWriteResult(ExcelWriteStatus.Success, result.Revision, []) { AddedSheetId = pending.AddedSheetId };
             if (result.Status == CellBridgeCommitStatus.OutcomeUnknown)
                 return UnknownOutcome(result);
-            var latest = Remember(await _document.SyncForEditAsync(cancellationToken));
+            var latest = Remember(await _document.SyncOfficeAsync(explicitSync: false, cancellationToken));
             return new ExcelWriteResult(ExcelWriteStatus.RetryExhausted, latest.Revision, [],
                 "The recovered proposal had a confirmed revision conflict. Resubmit the original edits to rebase.");
         }
@@ -143,20 +142,20 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
     }
 
     private async Task<ExcelWriteResult> WriteAsync(string? baseRevision,
-        Func<WorkbookRevision, PackageMemoryBudget, Func<WorkbookRevision, ExcelMergeResult>> createEdit,
+        Func<OfficePackageRevision, PackageMemoryBudget, Func<OfficePackageRevision, ExcelSessionMergeResult>> createEdit,
         CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         try
         {
             ThrowIfUnresolved();
-            var current = Remember(_document.BorrowSnapshot(), baseRevision);
+            var current = Remember(_document.BorrowOfficeRevision(), baseRevision);
             var original = baseRevision is null ? current : _history.FirstOrDefault(snapshot => snapshot.Revision == baseRevision);
             if (original is null)
                 return new ExcelWriteResult(ExcelWriteStatus.BaseRevisionUnavailable, current.Revision, []);
 
             var apply = createEdit(original, Budget());
-            current = Remember(await _document.SyncForEditAsync(cancellationToken), original.Revision);
+            current = Remember(await _document.SyncOfficeAsync(explicitSync: false, cancellationToken), original.Revision);
             for (var attempt = 0; attempt < _limits.MaxCommitAttempts; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -165,7 +164,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
                     return new ExcelWriteResult(edit.Status, current.Revision, edit.Conflicts, edit.Detail);
 
                 var proposal = new Proposal(current.Revision, edit.Package, edit.AddedSheetId);
-                var result = await SendProposalAsync(proposal, cancellationToken, original.Revision);
+                var result = await SendProposalAsync(proposal, cancellationToken);
                 if (result.Succeeded)
                     return new ExcelWriteResult(ExcelWriteStatus.Success, result.Revision, []) { AddedSheetId = proposal.AddedSheetId };
                 if (result.Status == CellBridgeCommitStatus.OutcomeUnknown)
@@ -175,7 +174,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
                     var ceiling = 20 * (1 << Math.Min(attempt, 5));
                     await Task.Delay(Random.Shared.Next(ceiling / 2, ceiling + 1), cancellationToken);
                 }
-                current = Remember(await _document.SyncForEditAsync(cancellationToken), original.Revision);
+                current = Remember(await _document.SyncOfficeAsync(explicitSync: false, cancellationToken), original.Revision);
             }
 
             return new ExcelWriteResult(ExcelWriteStatus.RetryExhausted, current.Revision, []);
@@ -187,30 +186,29 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
         }
     }
 
-    private async Task<CellBridgeCommitResult> SendProposalAsync(Proposal proposal, CancellationToken cancellationToken,
-        string? keep = null)
+    private async Task<CellBridgeCommitResult> SendProposalAsync(Proposal proposal, CancellationToken cancellationToken)
     {
         if (_unresolved is null)
-            Budget().Charge(proposal.Package.LongLength);
+            Budget().Charge(proposal.Package.Length);
 
         CellBridgeCommitResult result;
         try
         {
-            result = await _document.CommitOwnedAsync(proposal.Revision, proposal.Package, cancellationToken);
+            result = await _document.CommitOfficeUpdateAsync(proposal.Revision, proposal.Package, cancellationToken);
         }
         catch
         {
-            _unresolved = _document.HasPendingCommit(proposal.Revision, proposal.Package) ? proposal : null;
+            _unresolved = _document.HasPendingOfficeUpdate(proposal.Revision, proposal.Package) ? proposal : null;
             throw;
         }
 
         _unresolved = null;
         if (result.Succeeded)
-            Remember(new CellBridgeDocumentSnapshot(result.Revision, proposal.Package), keep);
+            Remember(_document.CommittedOfficeRevision(result.Revision, proposal.Package));
         return result;
     }
 
-    private WorkbookRevision Remember(CellBridgeDocumentSnapshot snapshot, string? keep = null)
+    private OfficePackageRevision Remember(OfficePackageRevision snapshot, string? keep = null)
     {
         var old = _history.FirstOrDefault(entry => entry.Revision == snapshot.Revision);
         if (old is not null)
@@ -218,36 +216,41 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
             Publish(old);
             return old;
         }
-        if (snapshot.Package.LongLength > Math.Min(_limits.MaxPackageBytes, _limits.MaxSessionBytes))
+        if (snapshot.Package.Length > _limits.MaxPackageBytes || snapshot.RetainedBytes > _limits.MaxSessionBytes)
+        {
+            snapshot.ClearUnretainedCache();
             throw new InvalidDataException("The workbook exceeds the Excel session package limit.");
+        }
         var protectedBytes = _history.Where(entry => entry.Revision == keep || entry == _syncBaseline)
-            .Sum(entry => entry.Package.Bytes.LongLength);
-        if (snapshot.Package.LongLength + protectedBytes + (_unresolved?.Package.LongLength ?? 0) > _limits.MaxSessionBytes)
+            .Sum(entry => entry.RetainedBytes);
+        if (snapshot.RetainedBytes + protectedBytes + (_unresolved?.Package.Length ?? 0) > _limits.MaxSessionBytes)
+        {
+            snapshot.ClearUnretainedCache();
             throw new InvalidDataException("The workbook exceeds the Excel session memory budget.");
-        var revision = new WorkbookRevision(snapshot.Revision, new(snapshot.Package));
-        _history.AddLast(revision);
-        _retainedBytes += snapshot.Package.LongLength;
+        }
+        _history.AddLast(snapshot);
+        _retainedBytes += snapshot.RetainedBytes;
         TrimHistory(keep);
-        Publish(revision);
-        return revision;
+        Publish(snapshot);
+        return snapshot;
     }
 
     private void TrimHistory(string? keep = null)
     {
         var latest = _history.Last?.Value;
         var retainedCount = _history.Count(entry => entry == latest || entry == _syncBaseline || entry.Revision == keep);
-        while (_retainedBytes + (_unresolved?.Package.LongLength ?? 0) > _limits.MaxSessionBytes ||
+        while (_retainedBytes + (_unresolved?.Package.Length ?? 0) > _limits.MaxSessionBytes ||
                _history.Count > Math.Max(_limits.MaxRetainedRevisions, retainedCount))
         {
             var eviction = _history.First!;
             while (eviction.Value.Revision == keep || eviction.Value == _syncBaseline || eviction.Value == latest)
                 eviction = eviction.Next!;
-            _retainedBytes -= eviction.Value.Package.Bytes.LongLength;
+            _retainedBytes -= eviction.Value.RetainedBytes;
             _history.Remove(eviction);
         }
     }
 
-    private PackageMemoryBudget Budget() => new(_limits.MaxSessionBytes - _retainedBytes - (_unresolved?.Package.LongLength ?? 0));
+    private PackageMemoryBudget Budget() => new(_limits.MaxSessionBytes - _retainedBytes - (_unresolved?.Package.Length ?? 0));
 
     private static long IntentBytes(Dictionary<CellAddress, ExcelCellValue> edits,
         Dictionary<CellAddress, ExcelCellValue>? expected) =>

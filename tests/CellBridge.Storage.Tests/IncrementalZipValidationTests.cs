@@ -14,6 +14,35 @@ public sealed class IncrementalZipValidationTests
     private const string Media = "word/media/picture.bin";
     private readonly TestChunkStore _store = new();
 
+    [Theory]
+    [InlineData(CompressionLevel.NoCompression)]
+    [InlineData(CompressionLevel.Optimal)]
+    public async Task ChecksEachZipCrcAcrossBufferBoundaries(CompressionLevel compression)
+    {
+        var payload = new byte[2 * 65536 + 37];
+        for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(i % 251);
+        using var output = new MemoryStream();
+        using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            using (var part = zip.CreateEntry("[Content_Types].xml", compression).Open())
+                part.Write("123456789"u8);
+            zip.CreateEntry("word/document.xml");
+            using var media = zip.CreateEntry(Media, compression).Open();
+            media.Write(payload);
+        }
+
+        var bytes = output.ToArray();
+        var index = await Validate(_store.Map(bytes));
+        Assert.Equal([0xcbf43926u, 0u, 0x50363f4eu], index.Entries.Select(entry => entry.Crc32));
+
+        // Make both headers agree on the wrong checksum. Only the inflated bytes expose it.
+        var (_, central, local) = Offsets(bytes);
+        bytes[central + 16] ^= 1;
+        bytes[local + 14] ^= 1;
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => Validate(_store.Map(bytes), index));
+        Assert.Contains("CRC-32 checksum", error.Message);
+    }
+
     [Fact]
     public async Task IndexDigestCoversThePersistedUtf8AcrossMultipleSerializerBuffers()
     {
@@ -216,6 +245,20 @@ public sealed class IncrementalZipValidationTests
         await Assert.ThrowsAsync<StorageCorruptionException>(() => Validate(rechunked, parent));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task WholeFileValidationIsolatesSmallMediaAndTheDirectoryWithoutReopeningTheZip(bool descriptors, bool prefix)
+    {
+        var bytes = Create(16, descriptors, mediaBytes: 32, prefix: prefix);
+        var (directory, _, media) = Offsets(bytes);
+        bytes[^2] = 3;
+        using var stream = new MemoryStream([.. bytes, 1, 2, 3]);
+        var validated = await OfficePackageValidation.ValidateWholeFileAsync(stream, "/file.docx", Limit, default);
+        Assert.Equal([media, directory], validated.ChunkBoundaries);
+    }
+
     [Fact]
     public async Task ValidatesZip64EndRecordsAndRejectsMismatchedOrOverflowingBounds()
     {
@@ -241,6 +284,8 @@ public sealed class IncrementalZipValidationTests
         bytes.AsSpan(eocd + 8, 12).Fill(0xFF);
         writer.Write(bytes.AsSpan(eocd));
         var zip64 = buffer.ToArray();
+        var whole = await OfficePackageValidation.ValidateWholeFileAsync(buffer, "/file.docx", Limit, default);
+        Assert.Empty(whole.ChunkBoundaries);
         var index = await Validate(_store.Map(zip64));
         Assert.Equal(3, index.Entries.Length);
         zip64[eocd + 32] = 4;

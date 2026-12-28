@@ -161,7 +161,11 @@ readers and writers to be stopped; ordinary operations take no collection gate.
 and provider contracts. The [protocol guide](protocol-version-decision.md#synchronization-knowledge)
 explains changed-part selection, graph retention and materialization constraints.
 
-MTOM responses interleave binary framing with the selected data-element buffers.
-One prepared message supplies matching capture bytes and exact content length. Incoming requests and retained graph payloads still occupy memory.
+HTTP MTOM queries verify selected data elements in bounded batches. The
+service borrows immutable buffers from the in-memory store and replays
+verified files directly from filesystem stores. It stages other payloads
+in memory or a private temporary file. It rechecks access after verification
+and before sending headers. Capture and HTTP use the
+same prepared message and exact content length.
 See [response serialization](protocol-version-decision.md#response-serialization)
 for buffer ownership and XML precedence.

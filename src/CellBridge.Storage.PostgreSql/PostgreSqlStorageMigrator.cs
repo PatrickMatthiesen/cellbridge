@@ -35,27 +35,25 @@ public sealed class PostgreSqlStorageMigrator
             var hasSchema = await HasSchemaTableAsync(conn, npgsqlTransaction, cancellationToken);
             if (hasSchema)
             {
-                await using (var schemaGate = new NpgsqlCommand(
-                    "LOCK TABLE cellbridge_schema IN ACCESS EXCLUSIVE MODE", conn, npgsqlTransaction))
-                    await schemaGate.ExecuteNonQueryAsync(cancellationToken);
-
-                var versions = await context.SchemaVersions.AsNoTracking().Select(row => row.Version).ToListAsync(cancellationToken);
-                if (versions.Count != 1)
-                    throw new StorageUnavailableException(versions.Count == 0
-                        ? "Missing storage schema version."
-                        : "Multiple storage schema versions.");
-                if (versions[0] != 1)
-                    throw new StorageUnavailableException(
-                        "Unsupported storage schema. Only schema version 1 is supported; persisted data was not changed.");
+                await using var schemaGate = new NpgsqlCommand(
+                    "LOCK TABLE cellbridge_schema IN ACCESS EXCLUSIVE MODE", conn, npgsqlTransaction);
+                await schemaGate.ExecuteNonQueryAsync(cancellationToken);
             }
+            else
+                await CreateHistoryTableAsync(conn, npgsqlTransaction, cancellationToken);
 
-            await CreateHistoryTableAsync(conn, npgsqlTransaction, cancellationToken);
             await ValidateHistoryAsync(conn, npgsqlTransaction, expectApplied: hasSchema, cancellationToken);
-
-            await context.Database.MigrateAsync(cancellationToken);
+            if (!hasSchema)
+                await context.Database.MigrateAsync(cancellationToken);
+            await PostgreSqlDocumentDatabase.CheckSchemaLayoutAsync(context, cancellationToken);
+            await PostgreSqlDocumentDatabase.CheckConfigurationAsync(context, cancellationToken);
             await PostgreSqlDocumentDatabase.ValidateRecoverySchemaAsync(conn, npgsqlTransaction, cancellationToken);
-            await PostgreSqlStateStore.ConfigureTransactionAsync(context, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+        }
+        catch (PostgresException error) when (error.SqlState is PostgresErrorCodes.UndefinedTable or
+            PostgresErrorCodes.UndefinedColumn or PostgresErrorCodes.DuplicateTable)
+        {
+            throw new StorageUnavailableException("The document database does not match the normalized storage schema.", error);
         }
         finally
         {
@@ -79,19 +77,15 @@ public sealed class PostgreSqlStorageMigrator
     private static async Task ValidateHistoryAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         bool expectApplied, CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand(
-            $"SELECT \"MigrationId\" FROM \"{CellBridgeDbContext.MigrationsHistoryTable}\"", connection, transaction);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        var applied = new HashSet<string>(StringComparer.Ordinal);
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            var migration = reader.GetString(0);
-            applied.Add(migration);
-            if (!(expectApplied && migration == InitialNormalizedDocumentStorage.MigrationId))
-                throw new StorageUnavailableException("Unsupported or inconsistent document migration history; persisted data was not changed.");
-        }
-        if (expectApplied && !applied.Contains(InitialNormalizedDocumentStorage.MigrationId))
-            throw new StorageUnavailableException("The document storage schema is missing its migration history.");
+        await using var command = new NpgsqlCommand($"""
+            SELECT CASE WHEN $1 THEN count(*) = 1 AND bool_and("MigrationId" COLLATE "C" = $2 AND "ProductVersion" IS NOT NULL)
+                ELSE count(*) = 0 END
+            FROM "{CellBridgeDbContext.MigrationsHistoryTable}"
+            """, connection, transaction);
+        command.Parameters.AddWithValue(expectApplied);
+        command.Parameters.AddWithValue(InitialNormalizedDocumentStorage.MigrationId);
+        if (await command.ExecuteScalarAsync(cancellationToken) is not true)
+            throw new StorageUnavailableException("Unsupported or inconsistent document migration history; persisted data was not changed.");
     }
 
     private static async Task CreateHistoryTableAsync(NpgsqlConnection connection,

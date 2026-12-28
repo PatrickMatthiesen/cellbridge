@@ -7,22 +7,23 @@ namespace CellBridge.Storage;
 // Only the service constructs this wrapper, after evaluating write authorization.
 // Raw IContentStore writes remain available to trusted import and maintenance code.
 internal sealed class DocumentStagingContent(IDocumentRepository documents, IContentStore content,
-    DocumentActorAdmission admission, StorageLimits limits) : IContentStore, IContentBatchWriter, IContentBatchReader, IDisposable
+    DocumentActorAdmission admission, StorageLimits limits) : IContentStore, IContentBatchWriter, IContentBatchReader,
+    IPreparedContentWriter, IDisposable
 {
     private PendingSaveContent? pending = documents is IAtomicDocumentPublisher atomic && atomic.SupportsAtomicContent(content)
         ? new(limits.MaxObjectBytes) : null;
     public void Dispose() => pending?.Dispose();
-    internal ValueTask<PublicationResult> PublishAsync(PreparedDocumentPublication publication, CancellationToken ct) =>
-        pending is not null
-            ? ((IAtomicDocumentPublisher)documents).PublishWithContentAsync(publication, content, PendingReferences(publication), ct)
-            : documents.PublishAsync(publication, ct);
-
-    private IReadOnlyList<ReadOnlyMemory<byte>> PendingReferences(PreparedDocumentPublication publication)
+    internal ValueTask<PublicationResult> PublishAsync(PreparedDocumentPublication publication, CancellationToken ct)
     {
+        if (pending is null) return documents.PublishAsync(publication, ct);
         var handles = publication.NewDocumentReferences.Concat(publication.Partitions.SelectMany(part => part.AddedElements).Select(element => element.Payload));
         if (publication.Receipt.Response is { } response) handles = handles.Append(response);
         var keys = handles.Select(handle => handle.Key).ToHashSet(StringComparer.Ordinal);
-        return pending!.ContentsAt(keys);
+        var batch = pending.ContentsAt(keys);
+        return documents is IPreparedDocumentPublisher publisher
+            ? publisher.PublishPreparedAsync(publication, content, batch, ct)
+            : ((IAtomicDocumentPublisher)documents).PublishWithContentAsync(publication, content,
+                batch.Select(item => (ReadOnlyMemory<byte>)item.Bytes).ToArray(), ct);
     }
 
     private async ValueTask FlushAsync(CancellationToken ct)
@@ -30,12 +31,30 @@ internal sealed class DocumentStagingContent(IDocumentRepository documents, ICon
         if (pending is null) return;
         var buffered = pending;
         pending = null;
-        try { await WriteManyAsync(buffered.Contents, ct); }
+        try { await WritePreparedAsync(buffered.Contents.ToArray(), ct); }
         finally { buffered.Dispose(); }
     }
 
     public bool Durable => content.Durable;
     public bool Shared => content.Shared;
+
+    public async ValueTask WritePreparedAsync(PreparedContent[] batch, CancellationToken cancellationToken)
+    {
+        if (pending is not null)
+        {
+            try
+            {
+                pending.AddPrepared(batch, cancellationToken);
+                return;
+            }
+            catch (StorageQuotaExceededException error) when (error.Budget is "pending save bytes" or "pending save objects")
+            { await FlushAsync(cancellationToken); }
+        }
+        foreach (var item in batch)
+            StorageLimits.Check("object bytes", item.Handle.Length, limits.MaxObjectBytes);
+        await ReserveAsync(batch.Select(item => item.Handle).ToArray(), cancellationToken);
+        await content.WritePreparedAsync(batch, cancellationToken);
+    }
 
     public async ValueTask<IReadOnlyList<ContentHandle>> WriteManyAsync(IReadOnlyList<ReadOnlyMemory<byte>> contents,
         CancellationToken cancellationToken = default)
