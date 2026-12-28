@@ -201,8 +201,11 @@ export function mountDiscussions({
             try {
                 const submitted = draftKey && JSON.stringify(state.drafts.get(draftKey));
                 const result = await request({ ...command, version: state.view.version });
-                if (draftKey && JSON.stringify(state.drafts.get(draftKey)) === submitted)
+                if (draftKey && JSON.stringify(state.drafts.get(draftKey)) === submitted) {
                     state.drafts.delete(draftKey);
+                    // Bind the visible composer to a fresh draft before the next network round trip.
+                    render();
+                }
                 if (result?.thread) state.thread = result.thread;
                 if (result?.review) activeReview = result.review;
                 await load();

@@ -180,6 +180,26 @@ test('a pending reply keeps subsequent edits when the server confirms the post',
     assert.deepEqual(posted.mentions, []);
     assert.equal(dialog.querySelector('textarea').value, 'Next reply');
     assert.equal(dialog.querySelector('input[type="checkbox"]').checked, true);
+
+    // This time the reply is acknowledged before the user types, but the refresh is slow.
+    const fetch = window.fetch;
+    let resume;
+    const pending = new Promise(resolve => { resume = resolve; });
+    window.fetch = async (url, options) => {
+        if (JSON.parse(options.body).action === 'read') await pending;
+        return fetch(url, options);
+    };
+    byText('Post reply').click();
+    view.version++;
+    await setImmediate();
+    assert.equal(dialog.querySelector('textarea').value, '');
+    assert.equal(dialog.querySelector('input[type="checkbox"]').checked, false);
+    type('While refreshing');
+    dialog.querySelector('input[type="checkbox"]').click();
+    resume();
+    await setImmediate();
+    assert.equal(dialog.querySelector('textarea').value, 'While refreshing');
+    assert.equal(dialog.querySelector('input[type="checkbox"]').checked, true);
 });
 
 test('the inbox clears a read indicator, and refreshing after revocation clears discussion content', async t => {
