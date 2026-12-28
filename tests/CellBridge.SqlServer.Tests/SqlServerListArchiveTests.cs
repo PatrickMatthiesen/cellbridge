@@ -1,7 +1,9 @@
+using System.Data.Common;
 using System.Text;
 using System.Text.Json.Nodes;
 using CellBridge.Lists;
 using CellBridge.Lists.SqlServer;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace CellBridge.SqlServer.Tests;
 
@@ -118,6 +120,46 @@ public sealed partial class SqlServerListEngineTests
     }
 
     [Fact]
+    public async Task HostReferenceCreateWaitsForArchiveAfterInboundReferenceCheck()
+    {
+        var env = await SetupAsync();
+        var workspace = Guid.NewGuid();
+        var actor = new ListActor("host", "tenant");
+        var policy = new HostPolicy("policy");
+        await SqlServerListSetup.RegisterHostWorkspaceAsync(env.AdminOptions, workspace, "Host", policy.PolicyDomain, actor.TenantId!);
+        var engine = new SqlServerListEngine(env.RuntimeOptions, null, policy);
+        var target = await engine.CreateListAsync(actor, workspace, NewListRequest());
+        var targetRecord = await engine.CreateRecordAsync(actor, workspace, target.Id, Request(target));
+        var field = new ListField(Guid.NewGuid(), "Target", ListFieldType.Reference, ReferenceListId: target.Id);
+        var source = await engine.CreateListAsync(actor, workspace, new(Guid.NewGuid(), "Source", [field]));
+        var reference = new CreateRecordRequest(Guid.NewGuid(), 1,
+            new JsonObject { [field.Id.ToString("D")] = targetRecord.Id.ToString("D") });
+
+        // The archive found no inbound references but has yet to update the target list.
+        var pause = new PauseBeforeArchiveUpdate();
+        var archiver = new SqlServerListEngine(env.OptionsWith(pause), null, new HostPolicy(policy.PolicyDomain));
+        var archive = archiver.ArchiveListAsync(actor, workspace, target.Id, new(1, 1));
+        try
+        {
+            await pause.Reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var limited = new SqlServerListEngine(env.RuntimeOptions,
+                new ListLimits { StatementTimeout = TimeSpan.FromMilliseconds(500) }, policy);
+            var failure = await Assert.ThrowsAsync<ListException>(() => limited.CreateRecordAsync(actor, workspace, source.Id, reference));
+            Assert.Equal(ListFailure.Unavailable, failure.Failure);
+            Assert.Contains("CellBridge Lists coordination failed.", failure.Message);
+        }
+        finally
+        {
+            pause.Release.TrySetResult();
+            await archive;
+        }
+
+        Assert.Equal(target.Id, (await archive).Id);
+        await Failure(ListFailure.NotFound, () => engine.CreateRecordAsync(actor, workspace, source.Id, reference));
+        Assert.Empty((await engine.QueryAsync(actor, workspace, source.Id, new())).Records);
+    }
+
+    [Fact]
     public async Task HostArchivedPagingAndRecoveryRequireUseListsAndDesign()
     {
         var env = await SetupAsync();
@@ -153,4 +195,23 @@ public sealed partial class SqlServerListEngineTests
 
     private static long AuditBytes(ListActor actor, string action) =>
         96 + Encoding.UTF8.GetByteCount(actor.Subject) + Encoding.UTF8.GetByteCount(action);
+
+    private sealed class PauseBeforeArchiveUpdate : DbCommandInterceptor
+    {
+        public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("UPDATE ", StringComparison.Ordinal) &&
+                command.CommandText.Contains("[cellbridge_lists].[lists]", StringComparison.Ordinal) &&
+                command.CommandText.Contains("[archived_utc]", StringComparison.Ordinal))
+            {
+                Reached.TrySetResult();
+                await Release.Task.WaitAsync(cancellationToken);
+            }
+            return result;
+        }
+    }
 }

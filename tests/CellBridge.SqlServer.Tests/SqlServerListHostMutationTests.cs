@@ -10,7 +10,7 @@ namespace CellBridge.SqlServer.Tests;
 public sealed partial class SqlServerListEngineTests
 {
     [Fact]
-    public async Task HostDiscoveryAndConcurrentCreatesDoNotWaitForWorkspaceRegistrationLock()
+    public async Task HostReadsBypassWorkspaceRegistrationLockAndConcurrentCreatesReplay()
     {
         var env = await SetupAsync();
         var workspace = Guid.NewGuid();
@@ -23,11 +23,14 @@ public sealed partial class SqlServerListEngineTests
         var first = new CreateRecordRequest(Guid.NewGuid(), 1, new());
         var second = first with { Id = Guid.NewGuid() };
 
-        await using var registration = await SqlServerListWorkspaceTransaction.OpenAsync(env.AdminOptions, workspace);
-        await SqlServerListDatabase.LockAsync(registration.Context, SqlServerListDatabase.WorkspaceLock(workspace), true,
-            new ListLimits(), default);
+        await using (var registration = await SqlServerListWorkspaceTransaction.OpenAsync(env.AdminOptions, workspace))
+        {
+            await SqlServerListDatabase.LockAsync(registration.Context, SqlServerListDatabase.WorkspaceLock(workspace), true,
+                new ListLimits(), default);
+            Assert.Equal(list.Id, Assert.Single((await engine.GetListsPageAsync(actor, workspace)).Lists).Id);
+            Assert.Equal(list.Id, (await engine.GetListAsync(actor, workspace, list.Id)).Id);
+        }
 
-        Assert.Equal(list.Id, Assert.Single((await engine.GetListsPageAsync(actor, workspace)).Lists).Id);
         // Give each concurrent operation its own policy observer.
         var writes = await Task.WhenAll(new[] { first, first, second }.Select(request =>
             new SqlServerListEngine(env.RuntimeOptions, null, new HostPolicy(policy.PolicyDomain))
