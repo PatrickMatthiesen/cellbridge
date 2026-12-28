@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Security.Cryptography;
 using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
 
@@ -34,7 +35,7 @@ internal sealed class WholeFileGraph(IndexedCellId cell)
     // unmodified client elements, including the groups that a later save may reuse.
     // Only the fresh revision manifest selects the rewritten file as the current root.
     internal async ValueTask<(FsshttpbCellSubRequest, DataElementPackage)> ReplaceFileRootAsync(
-        ulong requestId, ulong knowledge, PreservedMacroFile file, PutChangesSubRequestData put,
+        IndexedGraphScope scope, ulong requestId, ulong knowledge, PreservedMacroFile file, PutChangesSubRequestData put,
         IReadOnlyDictionary<ExtendedId, DataElement> incoming, IReadOnlyList<StorageIndexMapping> updates,
         ExtendedId revision, CancellationToken ct)
     {
@@ -56,14 +57,29 @@ internal sealed class WholeFileGraph(IndexedCellId cell)
         foreach (var group in generated.DataElements.Where(e => e.DataElementType == DataElementType.ObjectGroupDataElementData))
             if (groups.Add(group.DataElementExtendedGuid)) elements.DataElements.Add(group);
         var manifest = generated.DataElements.Single(e => e.DataElementType == DataElementType.RevisionManifestDataElementData);
+        var target = NormalizedRevisionTarget(scope, mapping, manifest.SerialNumber);
         var roots = client.Roots.Select(r => r.Root.Value == 2 && r.Root.Guid == StorageManifestBuilder.RootExtendedGuid
             ? r with { Object = identity.ObjectGuid } : r);
         elements.DataElements.Add(StorageManifestBuilder.BuildRevisionManifestDataElement(
-            manifest.DataElementExtendedGuid, manifest.SerialNumber, client.Revision, client.BaseRevision, roots, groups));
+            target, manifest.SerialNumber, client.Revision, client.BaseRevision, roots, groups));
         var index = generated.DataElements.Single(e => e.DataElementType == DataElementType.StorageIndexDataElementData);
         index.Data = StorageIndexPatch.Serialize(updates.Select(update => update == mapping
-            ? update with { Target = manifest.DataElementExtendedGuid, Serial = manifest.SerialNumber } : update));
+            ? update with { Target = target, Serial = manifest.SerialNumber } : update));
         elements.DataElements.Add(index);
         return (operation, elements);
+    }
+
+    // The fresh mapping serial lets a later save identify the exact accepted client mapping
+    // from the persisted target without storing a separate mapping for the discarded manifest.
+    internal static ExGuid NormalizedRevisionTarget(IndexedGraphScope scope, StorageIndexMapping mapping, SerialNumber serial)
+    {
+        var writer = new BinaryWriterEx();
+        writer.WriteBytes("CellBridge.VbaPreservedRevision.v1"u8);
+        writer.WriteBytes(scope.ResourceId.ToByteArray());
+        writer.WriteInt64(scope.LifecycleGeneration);
+        writer.WriteInt32(scope.TargetPartition);
+        serial.Serialize(writer);
+        writer.WriteBytes(StorageIndexPatch.Serialize([mapping]));
+        return new(1, new Guid(SHA256.HashData(writer.ToArray()).AsSpan(0, 16)));
     }
 }
