@@ -13,6 +13,30 @@ namespace CellBridge.WebDemo.Tests;
 public sealed class BrowserMacroEditorTests
 {
     [Theory]
+    [InlineData(".docm", "word")]
+    [InlineData(".pptm", "slides")]
+    public async Task SignedMacroFilesStayReadOnlyForTheOwner(string extension, string editor)
+    {
+        const string name = "macro-owner";
+        var actor = new CellBridgeActor(new(name, name, name), CanCreate: true);
+        await using var fixture = await BrowserEditorFixture.StartAsync();
+        using var owner = await fixture.SignInAsync(name);
+        var original = InertMacroOfficePackage.Create(extension, signed: true);
+        var head = Assert.IsType<DocumentHead>(await fixture.Service.CreateAsync("/shared/Signed" + extension, original, actor));
+        var path = $"/api/{editor}/{head.ResourceId:D}";
+        var view = Assert.IsType<EditorView>(await owner.GetFromJsonAsync<EditorView>(path));
+        Assert.False(view.CanEdit);
+
+        var edit = ContentEdit(view, editor == "word", "Blocked");
+        using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(edit) };
+        request.Headers.Add(AuthenticationServices.AntiforgeryHeader, view.CsrfToken);
+        using var save = await owner.SendAsync(request);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, save.StatusCode);
+        Assert.Equal(view.Version, (await owner.GetFromJsonAsync<EditorView>(path))!.Version);
+        Assert.Equal(original, await owner.GetByteArrayAsync(path + "/download?version=" + view.Version));
+    }
+
+    [Theory]
     [InlineData(".docm", "word", "slides", "word/document.xml", "application/vnd.ms-word.document.macroEnabled.12")]
     [InlineData(".pptm", "slides", "word", "ppt/slides/slide1.xml", "application/vnd.ms-powerpoint.presentation.macroEnabled.12")]
     public async Task BrowserEditsPreserveMacroPartsAndDownloadTheOriginalFormat(string extension, string editor,
@@ -56,18 +80,7 @@ public sealed class BrowserMacroEditorTests
             initial.CsrfToken);
         presence.EnsureSuccessStatusCode();
 
-        object edit;
-        if (word)
-        {
-            var paragraph = Assert.Single(initial.Paragraphs!);
-            var run = Assert.Single(paragraph.Runs);
-            edit = new WordSave(initial.Version, [paragraph with { Runs = [run with { Text = editedText }] }]);
-        }
-        else
-        {
-            edit = new SlidesSave(initial.Version, new("insertShape", 0, Type: "textBox", Text: editedText));
-        }
-
+        var edit = ContentEdit(initial, word, editedText);
         using var save = await SendAsync(path, edit, initial.CsrfToken);
         Assert.True(save.IsSuccessStatusCode, await save.Content.ReadAsStringAsync());
         var saved = Assert.IsType<EditorView>(await save.Content.ReadFromJsonAsync<EditorView>());
@@ -123,6 +136,14 @@ public sealed class BrowserMacroEditorTests
             Assert.Equal("nosniff", Assert.Single(download.Headers.GetValues("X-Content-Type-Options")));
             return await download.Content.ReadAsByteArrayAsync();
         }
+    }
+
+    private static object ContentEdit(EditorView view, bool word, string text)
+    {
+        if (!word) return new SlidesSave(view.Version, new("insertShape", 0, Type: "textBox", Text: text));
+        var paragraph = Assert.Single(view.Paragraphs!);
+        var run = Assert.Single(paragraph.Runs);
+        return new WordSave(view.Version, [paragraph with { Runs = [run with { Text = text }] }]);
     }
 
     private sealed record EditorView(string Name, string Version, string CsrfToken, bool CanEdit, string? PresenceScope,
