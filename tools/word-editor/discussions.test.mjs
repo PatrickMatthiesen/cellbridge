@@ -155,6 +155,33 @@ test('a reader with review rights can create a thread, explicitly select a menti
     assert.equal(dialog.querySelector('a').getAttribute('href'), page + '?revision=1');
 });
 
+test('a pending reply keeps subsequent edits when the server confirms the post', async t => {
+    const { window, document, dialog, view, controls, byText } = open(t);
+    await setImmediate();
+    document.getElementById('editor-discussions').click();
+    await setImmediate();
+    const type = text => {
+        const field = dialog.querySelector('textarea');
+        field.value = text;
+        field.dispatchEvent(new window.Event('input'));
+    };
+    type('Start here');
+    byText('Start thread').click();
+    await setImmediate();
+    type('First reply');
+    byText('Post reply').click();
+    // The request has captured the first reply. Type before the response reloads the view.
+    view.version++;
+    type('Next reply');
+    dialog.querySelector('input[type="checkbox"]').click();
+    await setImmediate();
+    const posted = controls.calls.find(command => command.action === 'reply');
+    assert.equal(posted.text, 'First reply');
+    assert.deepEqual(posted.mentions, []);
+    assert.equal(dialog.querySelector('textarea').value, 'Next reply');
+    assert.equal(dialog.querySelector('input[type="checkbox"]').checked, true);
+});
+
 test('the inbox clears a read indicator, and refreshing after revocation clears discussion content', async t => {
     const { document, dialog, inbox, view, controls, byText } = open(t, { deepLink: '?discussion=' + thread });
     view.threads = [{

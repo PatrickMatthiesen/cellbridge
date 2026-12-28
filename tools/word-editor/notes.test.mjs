@@ -301,6 +301,21 @@ test('a stale save stops autosave and keeps the latest local text available to c
     assert.equal(text, 'Continued local editing');
 });
 
+test('a quota rejection allows the smaller edit to use a new save command', async t => {
+    const { get, edit, requests } = await start(t, saved, (_, command) => command.text === 'short'
+        ? response({ revision: nextRevision, lifecycleGeneration: saved.lifecycleGeneration })
+        : response({ error: 'The note exceeds the document storage limit.' }, 507));
+    edit('larger note');
+    get('note-save').click();
+    await until(() => get('note-status').dataset.state === 'failed', 'The server rejected the write');
+    edit('short');
+    get('note-save').click();
+    await until(() => requests.length === 2, 'The smaller note was submitted');
+    assert.equal(requests[1].command.text, 'short');
+    assert.notEqual(requests[0].command.operationId, requests[1].command.operationId);
+    await until(() => get('note-status').textContent === 'Saved', 'The smaller edit was saved');
+});
+
 test('a failed save keeps edits and retries the same command before saving newer text', async t => {
     let attempts = 0;
     const { window, get, edit, requests } = await start(t, saved, (_, command) => {
@@ -441,9 +456,10 @@ function openDrafts({ window, get }) {
     return selector => dialog.querySelector(selector);
 }
 
-async function checkpoint(t, drafts) {
+async function startWithDrafts(t, drafts, save) {
     const client = await start(t, draftNote, (path, command) => {
         if (path === '/draft-key') return drafts.reply(command);
+        if (path === '' && command) return save?.(command);
     }, { drafts });
     const query = openDrafts(client);
     query('[data-opt-in]').click();
@@ -451,6 +467,11 @@ async function checkpoint(t, drafts) {
     client.get('editor-stored-drafts').close();
     client.edit(editedNote);
     await until(() => drafts.records.size === 1, 'The edit was checkpointed');
+    return client;
+}
+
+async function checkpoint(t, drafts) {
+    const client = await startWithDrafts(t, drafts);
     assert.deepEqual(client.requests.map(({ path }) => path), ['/draft-key']);
     assert.equal(client.window.localStorage.length, 0);
     assert.equal(client.window.sessionStorage.length, 0);
@@ -468,6 +489,14 @@ async function reviewDraft(client) {
     await until(() => query('textarea').value === editedNote, 'The draft was decrypted for review');
     return query;
 }
+
+test('a confirmed autosave clears the active encrypted checkpoint', async t => {
+    const drafts = draftFixture();
+    const client = await startWithDrafts(t, drafts, () =>
+        response({ revision: nextRevision, lifecycleGeneration: draftNote.lifecycleGeneration }));
+    await until(() => client.get('note-status').textContent === 'Saved', 'Autosave succeeded');
+    await until(() => drafts.records.size === 0, 'Autosave removed the checkpoint');
+});
 
 test('Notes recovers with renewed credentials, holds autosave and removes the draft only after a confirmed save', async t => {
     const drafts = draftFixture();

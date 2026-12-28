@@ -199,8 +199,10 @@ export function mountDiscussions({
     async function change(command, draftKey) {
         await run(async () => {
             try {
+                const submitted = draftKey && JSON.stringify(state.drafts.get(draftKey));
                 const result = await request({ ...command, version: state.view.version });
-                if (draftKey) state.drafts.delete(draftKey);
+                if (draftKey && JSON.stringify(state.drafts.get(draftKey)) === submitted)
+                    state.drafts.delete(draftKey);
                 if (result?.thread) state.thread = result.thread;
                 if (result?.review) activeReview = result.review;
                 await load();

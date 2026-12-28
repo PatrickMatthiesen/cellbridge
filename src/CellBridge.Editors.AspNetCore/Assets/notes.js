@@ -341,7 +341,8 @@ function writeFailed(error) {
 
 function writeRejected(error, retrying) {
     // A rejection of a retry does not establish the outcome of an earlier request.
-    return error.status === 409 || (!retrying && error.status >= 400 && error.status < 500 && error.status !== 408);
+    return error.status === 409 || (!retrying && (error.status === 507 ||
+        error.status >= 400 && error.status < 500 && error.status !== 408));
 }
 
 async function saveNow() {
@@ -367,17 +368,18 @@ async function saveNow() {
             recoveredDraft = false;
             void storedDrafts?.confirmStagedSave();
         }
-        storedDrafts?.checkpoint(true);
     } catch (error) {
         if (unavailable) return;
         writeFailed(error);
         // Keep the command when the server may have accepted it. A retry uses the same operation ID.
         if (writeRejected(error, retrying)) pendingSave = null;
+        return;
     } finally {
         writing = false;
         updateControls();
         scheduleSave();
     }
+    storedDrafts?.checkpoint(true);
 }
 
 function clearSelection() {
