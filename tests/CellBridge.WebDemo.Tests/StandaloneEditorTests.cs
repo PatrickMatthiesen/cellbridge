@@ -253,7 +253,8 @@ public sealed partial class StandaloneEditorTests
     }
 
     private static async Task<WebApplication> StartAsync(string? onlyEditor = null,
-        Action<JsonSerializerOptions>? configureJson = null, Action<WebApplicationBuilder>? configureHost = null)
+        Action<JsonSerializerOptions>? configureJson = null, Action<WebApplicationBuilder>? configureHost = null,
+        Func<CellBridge.Storage.Abstractions.IDocumentRepository, CellBridge.Storage.Abstractions.IDocumentRepository>? decorateRepository = null)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -262,7 +263,9 @@ public sealed partial class StandaloneEditorTests
         builder.WebHost.UseTestServer();
         builder.Logging.ClearProviders();
         var content = new InMemoryContentStore();
-        builder.Services.AddCellBridge(new(new InMemoryDocumentRepository(content), content), requireDurability: false);
+        CellBridge.Storage.Abstractions.IDocumentRepository repository = new InMemoryDocumentRepository(content);
+        if (decorateRepository is not null) repository = decorateRepository(repository);
+        builder.Services.AddCellBridge(new(repository, content), requireDurability: false);
         builder.Services.AddAuthentication(AuthenticationScheme)
             .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>(AuthenticationScheme, _ => { });
         builder.Services.AddCellBridgeEditors();

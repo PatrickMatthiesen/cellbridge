@@ -487,6 +487,22 @@ See [list measurements](list-performance.md),
 [active Office user capacity](office-performance.md) and
 [isolated allocation measurements](allocation-measurements.md).
 
+Run one diagnostic suite per process to compare peak resident memory across
+revisions. The process peak includes setup and warmup and excludes database
+servers. Managed allocation measurements include other work in the process.
+
+```sh
+dotnet run -c Release --project benchmark/CellBridge.Benchmarks -- --perf-suite macro
+dotnet run -c Release --project benchmark/CellBridge.Benchmarks -- --change-feed pg
+```
+
+`--perf-suite` accepts `macro`, `onenote`, `lists-pg`, `lists-sql`, `web` or
+`all`. The file workloads count bytes opened and submitted through the content
+store, including repeated reads and deduplicated writes. `--change-feed`
+accepts `pg`, `sql` or `all` and checks ordered delivery with one and 12
+pollers. These diagnostics measure service and provider calls. Only the HTTP
+cases include request handling.
+
 Use the standard BenchmarkDotNet entry point to list or run all maintained cases:
 
 ```sh

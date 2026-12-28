@@ -56,7 +56,9 @@ internal static partial class BrowserDocumentEndpoints
             try
             {
                 var actor = new CellBridgeActor(person);
-                var access = await documents.GetAccessAsync(actor, head, ct);
+                var access = documents.UsesStoredGrants
+                    ? documents.Access(actor, head)
+                    : await documents.GetAccessAsync(actor, head, ct);
                 if (access.HasFlag(DocumentAccess.Read) && await CanPostDiscussionAsync(head, actor, access, policy, ct))
                     reviewers.Add(person);
             }

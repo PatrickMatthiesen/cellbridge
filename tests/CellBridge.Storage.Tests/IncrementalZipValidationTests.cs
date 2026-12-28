@@ -5,6 +5,8 @@ using System.Text.Json;
 using System.Text;
 using CellBridge.AspNetCore;
 using CellBridge.Storage.Abstractions;
+using CellBridge.TestFixtures;
+using static CellBridge.Storage.Tests.MacroPackagePreservationTests;
 
 namespace CellBridge.Storage.Tests;
 
@@ -65,6 +67,96 @@ public sealed class IncrementalZipValidationTests
         Assert.True(encoded.Length > JsonSerializerOptions.Default.DefaultBufferSize);
         Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(encoded)), index.ComputeDigest());
         Assert.Equal(index.ComputeDigest(), JsonSerializer.Deserialize<ValidatedZipIndex>(encoded)!.ComputeDigest());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReusesPersistedMacroMetadataWhenOneRelationshipChanges(bool explicitReference)
+    {
+        var (parts, main, relationships, _) = CreatePackage(".docm");
+        if (explicitReference)
+            parts[main] = Replace(parts[main], "<w:document ", """<w:document testId=" rId100 " """);
+        for (int i = 0; i < 5; i++)
+        {
+            parts[$"word/other{i}.xml"] = "<inert />"u8.ToArray();
+            parts[$"word/_rels/other{i}.xml.rels"] = Encoding.UTF8.GetBytes($"""
+                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                  <Relationship Id="rId{i + 1}" Type="urn:inert" Target="https://example.test/" TargetMode="External"/>
+                </Relationships>
+                """);
+        }
+
+        var original = await MapMacro(parts);
+        var initial = await ValidateMacro(original);
+        // A fresh stream and JSON round trip model the data available after a restart.
+        var parent = JsonSerializer.Deserialize<ValidatedZipIndex>(JsonSerializer.SerializeToUtf8Bytes(initial))!;
+        parent.Validate(Limit);
+        Assert.Equal(initial.ComputeDigest(), parent.ComputeDigest());
+
+        parts[relationships] = Replace(parts[relationships], "rId99", "rId100");
+        var edited = await MapMacro(parts);
+        _store.Reads.Clear();
+        var candidate = await ValidateMacro(edited, parent);
+        Assert.NotEqual(parent.MacroPackage!.VbaEnvelopeSha256, candidate.MacroPackage!.VbaEnvelopeSha256);
+        var changed = candidate.Entries.Single(entry => entry.FullName == relationships);
+        var changedChunk = edited.Slices[edited.FindSliceIndex(changed.LocalHeaderOffset)].ElementHandle;
+        Assert.Equal(new[] { edited.Slices[^1].ElementHandle, changedChunk }, _store.Reads);
+        Assert.Equal((await ValidateMacro(edited)).ComputeDigest(), candidate.ComputeDigest());
+
+        _store.Reads.Clear();
+        await using var oldStream = new ChunkMapStream(original, _store, Limit);
+        await using var newStream = new ChunkMapStream(edited, _store, Limit);
+        var plan = MacroPackagePreservation.PlanDeltaAsync(oldStream, newStream, parent, candidate,
+            parent.MacroPackage, candidate.MacroPackage, Limit, default);
+        if (explicitReference)
+            await Assert.ThrowsAsync<InvalidDataException>(() => plan.AsTask());
+        else
+            Assert.Null(await plan);
+        Assert.Equal(new[] { original.Slices[^1].ElementHandle, edited.Slices[^1].ElementHandle }, _store.Reads);
+    }
+
+    [Fact]
+    public async Task RechecksOrdinaryLinksWhenAnOwnedRelationshipAddsAnArbitraryDependentPart()
+    {
+        var (parts, _, _, _) = CreatePackage(".docm");
+        parts["word/dependency.bin"] = "inert"u8.ToArray();
+        const string inbound = "word/_rels/other.xml.rels";
+        parts[inbound] = """
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="ordinary" Type="urn:inert" Target="dependency.bin"/>
+            </Relationships>
+            """u8.ToArray();
+        var original = await MapMacro(parts);
+        var parent = await ValidateMacro(original);
+        Assert.Empty(parent.Entries.Single(entry => entry.FullName == inbound).MacroRelationships!.Links);
+
+        parts[WordRelationships] = Replace(parts[WordRelationships], "</Relationships>",
+            """<Relationship Id="dependent" Type="urn:inert" Target="dependency.bin"/></Relationships>""");
+        var edited = await MapMacro(parts);
+        var candidate = await ValidateMacro(edited, parent);
+        Assert.NotEqual(parent.MacroRelationshipScopeSha256, candidate.MacroRelationshipScopeSha256);
+        var link = Assert.Single(candidate.Entries.Single(entry => entry.FullName == inbound).MacroRelationships!.Links);
+        Assert.Equal("word/dependency.bin", link.Resolved);
+        Assert.Equal((await ValidateMacro(edited)).ComputeDigest(), candidate.ComputeDigest());
+    }
+
+    private async Task<FileChunkMap> MapMacro(Dictionary<string, byte[]> parts)
+    {
+        var bytes = InertMacroOfficePackage.WriteParts(parts);
+        using var stream = new MemoryStream(bytes);
+        var (directory, size, count, _) = await OfficePackageValidation.ReadCentralDirectoryBoundsAsync(
+            stream, stream.Length, Limit, default);
+        var records = OfficePackageValidation.ParseCentralDirectory(bytes.AsSpan((int)directory, (int)size).ToArray(),
+            count, directory, Limit, out _);
+        var boundaries = records.Select(record => (int)record.LocalHeaderOffset).Order().Append((int)directory).ToArray();
+        return _store.Map([.. boundaries.Zip(boundaries.Skip(1), (start, end) => bytes[start..end]), bytes[(int)directory..]]);
+    }
+
+    private async Task<ValidatedZipIndex> ValidateMacro(FileChunkMap map, ValidatedZipIndex? parent = null)
+    {
+        await using var stream = new ChunkMapStream(map, _store, Limit);
+        return await OfficePackageValidation.ValidateChunkedDocumentAsync(stream, "candidate.docm", Limit, parent, default);
     }
 
     [Fact]

@@ -55,7 +55,7 @@ public static partial class OneNoteOnlineChanges
                 throw new InvalidDataException("A new OneNote section cannot reuse a revision identifier.");
 
         var added = uploaded.Values.ToList();
-        var (candidate, _) = MergeGraph([], added, [], proposed, limits);
+        var (candidate, _) = MergeGraph([], null, added, [], proposed, limits);
         var store = ReadStore(candidate);
         if (store.Kind != OneNoteOnlineKind.Section)
             throw new NotSupportedException("The initial OneNote upload must describe a section.");

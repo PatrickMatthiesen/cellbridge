@@ -81,10 +81,12 @@ internal static class OfficePackageValidation
     // Whole-file uploads are validated before the FSSHTTPD graph is built.
     // Bind new records to their final leaf slices only after resolving the graph.
     internal sealed class ValidatedDocumentResult(long totalExpandedBytes, List<ValidatedZipEntry> entries,
-        IReadOnlyList<int> chunkBoundaries, ValidatedMacroPackage? macroPackage)
+        IReadOnlyList<int> chunkBoundaries, ValidatedMacroPackage? macroPackage, string? macroRelationshipScope)
     {
         internal IReadOnlyList<int> ChunkBoundaries => chunkBoundaries;
         internal ValidatedMacroPackage? MacroPackage => macroPackage;
+        internal IReadOnlyList<ValidatedZipEntry> Entries => entries;
+        internal string? MacroRelationshipScope => macroRelationshipScope;
 
         internal ValidatedZipIndex ToIndex(FileChunkMap chunkMap)
         {
@@ -97,11 +99,11 @@ internal static class OfficePackageValidation
             }
             return new ValidatedZipIndex(ValidatedZipIndex.CurrentFormatVersion, chunkMap.PackageDigest,
                 chunkMap.TotalLength, totalExpandedBytes, builder.MoveToImmutable())
-                { MacroPackage = macroPackage };
+                { MacroPackage = macroPackage, MacroRelationshipScopeSha256 = macroRelationshipScope };
         }
     }
 
-    private sealed record CdEntry(
+    internal sealed record CdEntry(
         string FullName,
         byte[] RawName,
         ushort CompressionMethod,
@@ -110,7 +112,9 @@ internal static class OfficePackageValidation
         long CompressedSize,
         long UncompressedSize,
         long LocalHeaderOffset,
-        bool UsesZip64);
+        bool UsesZip64,
+        int CentralOffset = 0,
+        int CentralLength = 0);
 
     private static async ValueTask<ValidatedDocumentResult> ValidateCoreAsync(
         Stream content,
@@ -272,12 +276,13 @@ internal static class OfficePackageValidation
             ArrayPool<byte>.Shared.Return(copyBuffer, clearArray: true);
         }
 
-        var macroPackage = ValidateOfficeMetadata(content, validated, requiredFormat, maxExpandedBytes, cancellationToken);
+        var (macroPackage, macroScope) = await ValidateOfficeMetadataAsync(content, validated, requiredFormat,
+            parent, parentIndex?.MacroRelationshipScopeSha256, maxExpandedBytes, cancellationToken);
         return new ValidatedDocumentResult(totalExpanded, validated,
-            boundaries?.Finish((int)cdOffset, (int)totalLength) ?? [], macroPackage);
+            boundaries?.Finish((int)cdOffset, (int)totalLength) ?? [], macroPackage, macroScope);
     }
 
-    private static async ValueTask<(long CdOffset, long CdSize, int EntryCount, bool Zip64)> ReadCentralDirectoryBoundsAsync(
+    internal static async ValueTask<(long CdOffset, long CdSize, int EntryCount, bool Zip64)> ReadCentralDirectoryBoundsAsync(
         Stream content, long totalLength, long maxExpandedBytes, CancellationToken ct)
     {
         // Most Office archives have no comment. A fixed 64 KiB probe would
@@ -382,7 +387,7 @@ internal static class OfficePackageValidation
         return (cdOffset, cdSize, checked((int)entryCount), hasZip64Locator);
     }
 
-    private static List<CdEntry> ParseCentralDirectory(byte[] cd, int expectedCount, long cdOffset, long maxExpandedBytes,
+    internal static List<CdEntry> ParseCentralDirectory(byte[] cd, int expectedCount, long cdOffset, long maxExpandedBytes,
         out bool zip64Offsets)
     {
         zip64Offsets = false;
@@ -430,7 +435,7 @@ internal static class OfficePackageValidation
             if (uncompSize > maxExpandedBytes)
                 throw new StorageQuotaExceededException("expanded package bytes", uncompSize, maxExpandedBytes);
 
-            entries.Add(new CdEntry(fullName, rawName, method, flags, crc32, compSize, uncompSize, localOffset, usesZip64));
+            entries.Add(new CdEntry(fullName, rawName, method, flags, crc32, compSize, uncompSize, localOffset, usesZip64, pos, recordLen));
             pos += recordLen;
         }
         if (pos != cd.Length)
@@ -438,7 +443,7 @@ internal static class OfficePackageValidation
         return entries;
     }
 
-    private static void ParseZip64Extra(ReadOnlySpan<byte> extra, ref long uncompSize, ref long compSize,
+    internal static void ParseZip64Extra(ReadOnlySpan<byte> extra, ref long uncompSize, ref long compSize,
         ref long localOffset, ref int diskStart)
     {
         int pos = 0;
@@ -483,7 +488,7 @@ internal static class OfficePackageValidation
         throw new InvalidDataException("Missing ZIP64 extra field for sentinel entry values.");
     }
 
-    private static async ValueTask<int> ValidateDataDescriptorAsync(Stream content, long descriptorStart,
+    internal static async ValueTask<int> ValidateDataDescriptorAsync(Stream content, long descriptorStart,
         long nextBoundary, CdEntry entry, CancellationToken ct)
     {
         long available = nextBoundary - descriptorStart;
@@ -576,8 +581,10 @@ internal static class OfficePackageValidation
         }
     }
 
-    private static ValidatedMacroPackage? ValidateOfficeMetadata(Stream content, List<ValidatedZipEntry> entries,
-        OfficeDocumentFormat? requiredFormat, long maxExpandedBytes, CancellationToken cancellationToken)
+    private static async ValueTask<(ValidatedMacroPackage? Package, string? Scope)> ValidateOfficeMetadataAsync(
+        Stream content, List<ValidatedZipEntry> entries, OfficeDocumentFormat? requiredFormat,
+        Dictionary<string, ValidatedZipEntry>? parent, string? previousMacroScope, long maxExpandedBytes,
+        CancellationToken cancellationToken)
     {
         var byName = entries.ToDictionary(entry => entry.FullName, StringComparer.OrdinalIgnoreCase);
         var typesEntry = byName[ExcelWorkbookPart.ContentTypes];
@@ -587,11 +594,13 @@ internal static class OfficePackageValidation
             rootEntry is null ? requiredFormat?.MainPart : null);
         bool cacheable = rootEntry is not null || requiredFormat is not null;
         StandardMetadata? cached = null;
-        if (cacheable && !hasVbaPaths)
+        if (cacheable && !hasVbaPaths && requiredFormat?.MacroEnabled != true)
             lock (MetadataCacheLock) cached = MetadataCache.GetValueOrDefault(key);
 
         try
         {
+            var reusableManifest = Reuse(typesEntry)?.MacroContentTypes;
+            var contentTypes = reusableManifest is { } summary ? new MacroPackageValidation.ContentTypes(summary) : null;
             string part;
             OfficeDocumentFormat? format;
             if (cached is not null)
@@ -603,8 +612,13 @@ internal static class OfficePackageValidation
             {
                 if (rootEntry is not null)
                 {
-                    using var relationships = OpenPart(ExcelWorkbookPart.RootRelationships);
-                    part = ExcelWorkbookPart.ReadOfficeDocumentTarget(relationships, cancellationToken);
+                    if (Reuse(rootEntry)?.MacroOfficeDocumentTarget is { } target)
+                        part = target;
+                    else
+                    {
+                        using var relationships = OpenPart(ExcelWorkbookPart.RootRelationships);
+                        part = await ExcelWorkbookPart.ReadOfficeDocumentTargetAsync(relationships, cancellationToken);
+                    }
                 }
                 else
                 {
@@ -614,34 +628,78 @@ internal static class OfficePackageValidation
                     part = requiredFormat?.MainPart ?? (candidates.Length == 1 ? candidates[0] :
                         throw new InvalidDataException("Missing or ambiguous Office main part."));
                 }
-                using var manifest = OpenPart(ExcelWorkbookPart.ContentTypes);
-                var type = ExcelWorkbookPart.ReadContentType(manifest, part, cancellationToken, out bool hasMacroMain, out bool hasVba);
+
+                bool hasMacroMain;
+                bool hasVba;
+                string? type;
+                if (contentTypes is null)
+                {
+                    using var manifest = OpenPart(ExcelWorkbookPart.ContentTypes);
+                    (type, hasMacroMain, hasVba) = await ExcelWorkbookPart.ReadContentTypeAsync(manifest, part, cancellationToken);
+                }
+                else
+                {
+                    type = contentTypes.GetPartType(part);
+                    hasMacroMain = reusableManifest!.Value.Any(declaration =>
+                        OfficeDocumentFormat.ForMainContentType(declaration.Type)?.MacroEnabled == true);
+                    hasVba = reusableManifest.Value.Any(declaration => MacroPackageValidation.IsVba(declaration.Type));
+                }
+
                 format = OfficeDocumentFormat.ForMainContentType(type);
                 if (format?.MacroEnabled == false && (hasMacroMain || hasVba || hasVbaPaths))
                     throw new InvalidDataException("The macro-free package contains macro-enabled content.");
             }
+
             if (format is null || requiredFormat is not null && format != requiredFormat ||
                 format.MacroEnabled && rootEntry is null || !byName.TryGetValue(part, out var mainEntry))
                 throw new InvalidDataException(FormatMismatch);
-            if (cached?.MainDigest == mainEntry.UncompressedSha256) return null;
-            using (var main = OpenPart(part))
+
+            if (format.MacroEnabled)
             {
-                if (main.MoveToContent() != XmlNodeType.Element || !format.IsMainRoot(main.LocalName, main.NamespaceURI))
-                    throw new InvalidDataException("The Office main part has an unexpected XML root.");
-                if (format.MacroEnabled || part != format.MainPart)
+                contentTypes ??= await MacroPackageValidation.ReadContentTypesAsync(OpenPart, cancellationToken);
+                var main = Reuse(mainEntry)?.MacroMain;
+                if (main?.Extension != format.Extension)
+                    main = new(format.Extension, await ValidateMainXmlAsync(part, format));
+                var metadata = new MacroPackageValidation.RelationshipMetadata(previousMacroScope,
+                    name => Reuse(byName[name])?.MacroRelationships, retain: true);
+                var graph = await MacroPackageValidation.ReadGraphAsync(byName.Keys, OpenPart, cancellationToken,
+                    contentTypes: contentTypes, metadata: metadata);
+                var envelope = MacroPackageValidation.ComputeEnvelope(format, mainEntry.FullName, graph,
+                    path => byName[path].UncompressedSha256);
+                var retainedTypes = reusableManifest ?? contentTypes.Summarize();
+                for (int i = 0; i < entries.Count; i++)
                 {
-                    while (main.Read())
+                    var entry = entries[i];
+                    var types = entry == typesEntry ? retainedTypes : null;
+                    var target = entry == rootEntry && part.Length <= ValidatedZipIndex.MacroOfficeDocumentTargetLimit ? part : null;
+                    var relationships = metadata.Parts.GetValueOrDefault(entry.FullName);
+                    var mainMetadata = entry == mainEntry ? main : null;
+                    if (types is not null || target is not null || relationships is not null ||
+                        mainMetadata is not null || entry.HasMacroMetadata)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        if (main.Depth > 128) throw new InvalidDataException("The main part XML exceeds the nesting limit.");
+                        entries[i] = entry with
+                        {
+                            MacroContentTypes = types,
+                            MacroOfficeDocumentTarget = target,
+                            MacroRelationships = relationships,
+                            MacroMain = mainMetadata,
+                        };
                     }
                 }
+                return (envelope, metadata.Scope);
             }
-            if (format.MacroEnabled)
-                return MacroPackageValidation.Inspect(format, mainEntry.FullName, byName.Keys,
-                    OpenPart, cancellationToken, path => byName[path].UncompressedSha256);
 
-            if (cacheable)
+            if (cached?.MainDigest != mainEntry.UncompressedSha256)
+                await ValidateMainXmlAsync(part, format);
+
+            // A reused ZIP record can come from a different package format.
+            if (previousMacroScope is not null)
+            {
+                for (int i = 0; i < entries.Count; i++)
+                    entries[i] = entries[i].WithoutMacroMetadata();
+            }
+
+            if (cacheable && cached?.MainDigest != mainEntry.UncompressedSha256)
             {
                 lock (MetadataCacheLock)
                 {
@@ -653,11 +711,51 @@ internal static class OfficePackageValidation
                     MetadataCache[key] = new(part, format, mainEntry.UncompressedSha256);
                 }
             }
-            return null;
+            return (null, null);
         }
         catch (XmlException error)
         {
             throw new InvalidDataException("The Office package contains invalid XML metadata.", error);
+        }
+
+        // Entries reach this point after their full record slices matched or
+        // after their local header, payload, checksum and digest were verified.
+        ValidatedZipEntry? Reuse(ValidatedZipEntry entry) =>
+            previousMacroScope is not null && parent!.TryGetValue(entry.FullName, out var previous) &&
+            previous.UncompressedSha256 == entry.UncompressedSha256 ? previous : null;
+
+        async ValueTask<ImmutableArray<string>?> ValidateMainXmlAsync(string mainPartName, OfficeDocumentFormat docFormat)
+        {
+            using var main = OpenPart(mainPartName);
+            if (await main.MoveToContentAsync() != XmlNodeType.Element || !docFormat.IsMainRoot(main.LocalName, main.NamespaceURI))
+                throw new InvalidDataException("The Office main part has an unexpected XML root.");
+            if (!docFormat.MacroEnabled && mainPartName == docFormat.MainPart) return null;
+
+            HashSet<string>? ids = docFormat.MacroEnabled ? new(StringComparer.Ordinal) : null;
+            int idBudget = ValidatedZipIndex.MacroMainIdBudget;
+            do
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (main.Depth > 128) throw new InvalidDataException("The main part XML exceeds the nesting limit.");
+                if (ids is null || main.NodeType != XmlNodeType.Element) continue;
+                while (main.MoveToNextAttribute())
+                {
+                    var id = main.Value.AsSpan().Trim();
+                    if (!MacroPackageValidation.IsNumericRelationshipId(id) ||
+                        ids.GetAlternateLookup<ReadOnlySpan<char>>().Contains(id))
+                        continue;
+                    idBudget -= 16 + id.Length;
+                    if (idBudget < 0)
+                    {
+                        ids = null;
+                        break;
+                    }
+                    ids.Add(id.ToString());
+                }
+                main.MoveToElement();
+            }
+            while (await main.ReadAsync());
+            return ids is null ? null : [.. ids.Order(StringComparer.Ordinal)];
         }
 
         XmlReader OpenPart(string name)
@@ -666,12 +764,13 @@ internal static class OfficePackageValidation
             if (!byName.TryGetValue(name, out var match))
                 throw new InvalidDataException($"The Office package is missing '{name}'.");
 
-            var sub = new BoundedSubStream(content, match.LocalHeaderOffset + match.LocalHeaderLength, match.CompressedSize);
+            Stream source = new BoundedSubStream(content, match.LocalHeaderOffset + match.LocalHeaderLength, match.CompressedSize);
             Stream stream = match.CompressionMethod == 8
-                ? new DeflateStream(sub, CompressionMode.Decompress, leaveOpen: false)
-                : sub;
+                ? new DeflateStream(source, CompressionMode.Decompress, leaveOpen: false)
+                : source;
             return XmlReader.Create(stream, new XmlReaderSettings
             {
+                Async = true,
                 CloseInput = true,
                 DtdProcessing = DtdProcessing.Prohibit,
                 XmlResolver = null,
@@ -750,6 +849,9 @@ internal static class OfficePackageValidation
             _position += read;
             return read;
         }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {

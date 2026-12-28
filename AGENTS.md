@@ -51,6 +51,16 @@ MS-FSSHTTPB for desktop Office editing, saving and coauthoring. Read
   partition uploads. Do not claim support from package creation or download alone.
 - Distinguish offline replay, local desktop package checks and live remote editing.
   Consult the README before describing current client or authentication support.
+- Keep document edits, queries and rewrites `O(touched bytes)`. Use
+  `ChunkMapStream`, `CompositePackageStream`, incremental `ValidatedZipIndex`
+  and `QueryResponseSpool`. Avoid whole-file `byte[]` copies and re-encoding.
+  Preserve untouched ZIP records as in `RawOfficeZip` instead of recompressing
+  them with `ZipArchiveMode.Create`.
+- Batch SQL reads, writes, uniqueness checks and readback verification inside
+  transactions and locks. Select retained history keys and digests without
+  loading and deserializing entire JSON values.
+- For new file formats, rewrites, batch and search endpoints, test or benchmark
+  storage bytes read, SQL query counts and managed allocations.
 
 ## Documentation
 
@@ -81,3 +91,4 @@ replace vague wording with a different vague adjective or claim an untested guar
 - [Storage and reusable hosting](docs/storage-providers.md)
 - [Automated testing](docs/automated-testing.md)
 - [Interoperability coverage](docs/interoperability.md)
+- [Operation costs](docs/office-operation-costs.md)

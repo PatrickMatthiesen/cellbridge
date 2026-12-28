@@ -17,6 +17,19 @@ public sealed record ValidatedImageInfo(string Format, int Width, int Height, in
 /// <summary>Format and edit restrictions derived from the macro-enabled package metadata.</summary>
 public sealed record ValidatedMacroPackage(string Extension, string VbaEnvelopeSha256, bool ReadOnly);
 
+public sealed record ValidatedMacroContentType(bool IsDefault, string Name, string Type);
+
+public sealed record ValidatedMacroLink(string Id, string Type, string Target, string? Mode, string? Resolved);
+
+public sealed record ValidatedMacroRelationships(bool ReadOnly, bool CanonicalVbaLinks, bool CanonicalOwnedXml,
+    bool Owned, ImmutableArray<ValidatedMacroLink> Links)
+{
+    internal long RetainedSize => 64 + Links.Sum(link => 64L + link.Id.Length + link.Type.Length +
+        link.Target.Length + (link.Resolved?.Length ?? 0));
+}
+
+public sealed record ValidatedMacroMain(string Extension, ImmutableArray<string>? NumericRelationshipIds);
+
 /// <summary>Per-entry validation record bound to exact covering chunk slices.</summary>
 public sealed record ValidatedZipEntry(
     [property: JsonPropertyName("name")] string FullName,
@@ -33,6 +46,29 @@ public sealed record ValidatedZipEntry(
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ValidatedImageInfo? Image { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ImmutableArray<ValidatedMacroContentType>? MacroContentTypes { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MacroOfficeDocumentTarget { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ValidatedMacroRelationships? MacroRelationships { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ValidatedMacroMain? MacroMain { get; init; }
+
+    internal bool HasMacroMetadata => MacroContentTypes is not null || MacroOfficeDocumentTarget is not null ||
+        MacroRelationships is not null || MacroMain is not null;
+
+    internal ValidatedZipEntry WithoutMacroMetadata() => HasMacroMetadata ? this with
+    {
+        MacroContentTypes = null,
+        MacroOfficeDocumentTarget = null,
+        MacroRelationships = null,
+        MacroMain = null,
+    } : this;
 }
 
 /// <summary>Compact per-package validated ZIP index persisted for O(changed bytes) delta validation and lazy reads.</summary>
@@ -48,6 +84,15 @@ public sealed record ValidatedZipIndex(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ValidatedMacroPackage? MacroPackage { get; init; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MacroRelationshipScopeSha256 { get; init; }
+
+    internal const int MacroContentTypeBudget = 16 * 1024;
+    internal const int MacroRelationshipBudget = 64 * 1024;
+    internal const int MacroRelationshipPartBudget = 8 * 1024;
+    internal const int MacroMainIdBudget = 4 * 1024;
+    internal const int MacroOfficeDocumentTargetLimit = 1024;
+
     public string ComputeDigest()
     {
         // Hash canonical UTF-8 directly. A large directory can have thousands
@@ -57,6 +102,25 @@ public sealed record ValidatedZipIndex(
         JsonSerializer.Serialize(sink, this);
         sink.FlushFinalBlock();
         return Convert.ToHexStringLower(sha256.Hash!);
+    }
+
+    internal ValidatedZipIndex ForRecordedDigest(string expectedDigest)
+    {
+        if (ComputeDigest() == expectedDigest)
+            return this;
+
+        if (MacroRelationshipScopeSha256 is not null)
+        {
+            // Older revisions authenticated the same ZIP entries without these derived summaries.
+            var legacy = this with
+            {
+                MacroRelationshipScopeSha256 = null,
+                Entries = Entries.Select(entry => entry.WithoutMacroMetadata()).ToImmutableArray(),
+            };
+            if (legacy.ComputeDigest() == expectedDigest)
+                return legacy;
+        }
+        throw new StorageCorruptionException("Rebuilt ZIP validation index disagrees with the immutable package.");
     }
 
     public void ValidateFor(DocumentPackage package, long maxDocumentBytes)
@@ -71,6 +135,7 @@ public sealed record ValidatedZipIndex(
     {
         if (FormatVersion != CurrentFormatVersion || PackageLength < 22 || TotalExpandedBytes < 0 ||
             !DocumentPackage.IsValidSha256(PackageDigest) || Entries.IsDefaultOrEmpty ||
+            MacroRelationshipScopeSha256 is { } scope && (MacroPackage is null || !DocumentPackage.IsValidSha256(scope)) ||
             MacroPackage is { } macro && (OfficeDocumentFormat.ForExtension(macro.Extension)?.MacroEnabled != true ||
                 !DocumentPackage.IsValidSha256(macro.VbaEnvelopeSha256)))
             throw new StorageCorruptionException("Invalid persisted ZIP validation index.");
@@ -78,6 +143,8 @@ public sealed record ValidatedZipIndex(
         StorageLimits.Check("expanded package bytes", TotalExpandedBytes, maxDocumentBytes);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long sum = 0, previousEnd = 0;
+        long relationshipBudget = MacroRelationshipBudget;
+        bool hasMain = false;
         foreach (var entry in Entries)
         {
             if (entry is null || string.IsNullOrEmpty(entry.FullName) || !names.Add(entry.FullName) ||
@@ -89,6 +156,7 @@ public sealed record ValidatedZipIndex(
                 entry.UncompressedBytes > TotalExpandedBytes - sum ||
                 !DocumentPackage.IsValidSha256(entry.UncompressedSha256) || entry.LocalRecordSlices.IsDefaultOrEmpty)
                 throw new StorageCorruptionException("Invalid persisted ZIP validation entry.");
+            ValidateMacroEntry(entry, ref relationshipBudget, ref hasMain);
             int remaining = entry.LocalRecordLength;
             foreach (var slice in entry.LocalRecordSlices)
             {
@@ -104,5 +172,44 @@ public sealed record ValidatedZipIndex(
         }
         if (sum != TotalExpandedBytes)
             throw new StorageCorruptionException("Persisted ZIP validation index expanded byte total disagrees with its entries.");
+        if (MacroRelationshipScopeSha256 is not null && !hasMain)
+            throw new StorageCorruptionException("Missing main part validation in persisted macro metadata.");
+    }
+
+    private void ValidateMacroEntry(ValidatedZipEntry entry, ref long relationshipBudget, ref bool hasMain)
+    {
+        if (!entry.HasMacroMetadata) return;
+
+        if (MacroRelationshipScopeSha256 is null ||
+            entry.MacroContentTypes is { } types &&
+                (!entry.FullName.Equals(ExcelWorkbookPart.ContentTypes, StringComparison.OrdinalIgnoreCase) || types.IsDefault ||
+                 types.Any(type => type is null || string.IsNullOrEmpty(type.Name) || string.IsNullOrWhiteSpace(type.Type)) ||
+                 types.Sum(type => 32L + type.Name.Length + type.Type.Length) > MacroContentTypeBudget) ||
+            entry.MacroOfficeDocumentTarget is { } target &&
+                (!entry.FullName.Equals(ExcelWorkbookPart.RootRelationships, StringComparison.OrdinalIgnoreCase) ||
+                 target.Length is 0 or > MacroOfficeDocumentTargetLimit))
+            throw new StorageCorruptionException("Invalid persisted macro package entry metadata.");
+
+        if (entry.MacroRelationships is { } relationships)
+        {
+            if (!entry.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase) || relationships.Links.IsDefault ||
+                relationships.Links.Any(link => link is null || string.IsNullOrEmpty(link.Id) ||
+                    string.IsNullOrEmpty(link.Type) || string.IsNullOrEmpty(link.Target) ||
+                    link.Mode is not (null or "Internal" or "External")))
+                throw new StorageCorruptionException("Invalid persisted macro relationship metadata.");
+            long size = relationships.RetainedSize;
+            if (size > MacroRelationshipPartBudget || (relationshipBudget -= size) < 0)
+                throw new StorageCorruptionException("Invalid persisted macro relationship metadata.");
+        }
+
+        if (entry.MacroMain is { } main)
+        {
+            if (hasMain || main.Extension != MacroPackage!.Extension ||
+                main.NumericRelationshipIds is { } ids && (ids.IsDefault ||
+                    ids.Any(id => id is null || !AspNetCore.MacroPackageValidation.IsNumericRelationshipId(id)) ||
+                    ids.Sum(id => 16L + id.Length) > MacroMainIdBudget))
+                throw new StorageCorruptionException("Invalid persisted macro main part metadata.");
+            hasMain = true;
+        }
     }
 }

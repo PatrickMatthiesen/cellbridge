@@ -109,8 +109,9 @@ public static class IndexedPartitionSavePreparer
 
     // Only the whole-file builder owns the complete validated input and the private
     // graph it creates from that input. Never trust a public write context as proof.
-    internal readonly record struct ValidatedWholeFile(string Path, long Length, string Sha256,
-        OfficePackageValidation.ValidatedDocumentResult? ValidatedZip);
+    internal readonly record struct ValidatedWholeFile(string Path, long Length, string? Sha256,
+        OfficePackageValidation.ValidatedDocumentResult? ValidatedZip,
+        string? PackageDigest = null, ValidatedZipIndex? ReuseIndex = null);
 
     internal static ValueTask<IndexedPreparedSave> PrepareWholeFileAsync(SavePreparationRead preparation,
         FsshttpbCellSubRequest operation, DataElementPackage package, DocumentActorAdmission admission,
@@ -440,7 +441,8 @@ public static class IndexedPartitionSavePreparer
                         zipIndex = await OfficePackageValidation.ValidateChunkedDocumentAsync(
                             chunkStream, head.Path, limits.MaxDocumentBytes, preparation.CurrentZipIndex, cancellationToken);
                         await using var preserved = await PreservedMacroFile.PrepareAsync(preparation, chunkStream,
-                            zipIndex.MacroPackage, head.Package.PackageDigest != packageDigest, source, content, limits, cancellationToken);
+                            zipIndex.MacroPackage, head.Package.PackageDigest != packageDigest, source, content, limits, cancellationToken,
+                            candidateIndex: zipIndex);
                         if (preserved is not null)
                         {
                             if (writeContext is not null || historicalPackage is not null || redirectsRevision ||
@@ -448,13 +450,16 @@ public static class IndexedPartitionSavePreparer
                                 throw new InvalidDataException("VBA preservation requires a new revision of a single file cell.");
 
                             var graph = new WholeFileGraph(fileCell);
-                            var (replacement, elements) = await graph.ReplaceFileRootAsync(scope, operation.RequestId,
-                                before.Knowledge, preserved, put, incoming, rawUpdates, resolved.Revision, cancellationToken);
+                            var (replacement, elements, preservedDigest) = await graph.ReplaceFileRootFromDeltaAsync(
+                                scope, operation.RequestId, chunkStream, preserved.DeltaPlan!,
+                                put, incoming, rawUpdates, resolved.Revision, cancellationToken);
                             // The original request identifies the receipt. Revalidate the transformed graph and
-                            // all mapping preconditions against this same snapshot, using only the verified file.
+                            // all mapping preconditions against this same snapshot, reusing verified media slices.
+                            var preservedFile = new ValidatedWholeFile(head.Path, preserved.DeltaPlan!.TotalLength,
+                                Sha256: null, ValidatedZip: null, PackageDigest: preservedDigest, ReuseIndex: zipIndex);
                             return await PrepareCoreAsync(preparation with { Graph = null }, replacement, elements, admission,
                                 attributes, source, content, limits, cancellationToken, new(identity.Operation, identity.Digest),
-                                canAppend, null, preserved.File);
+                                canAppend, null, preservedFile);
                         }
                     }
                     else
@@ -462,7 +467,8 @@ public static class IndexedPartitionSavePreparer
                         if (preparation.CurrentZipIndex is not null)
                             throw new StorageCorruptionException("A standalone host file cannot have a ZIP validation index.");
                         if (historicalPackage is null || historicalPackage.PackageDigest != packageDigest ||
-                            historicalPackage.Length != length || historicalPackage.ContentSha256 is null ||
+                            historicalPackage.Length != length ||
+                            (!historicalPackage.IsOneNoteOnline && historicalPackage.ContentSha256 is null) ||
                             historicalPackage.HostFileExtension is { } extension && extension != hostExtension)
                             throw new StorageCorruptionException("The restored graph does not reproduce the selected standalone host file.");
                         if (historicalPackage.IsOneNoteOnline != head.Package.IsOneNoteOnline)
@@ -482,27 +488,63 @@ public static class IndexedPartitionSavePreparer
                 {
                     if (head.Path != validatedFile.Value.Path || length != validatedFile.Value.Length)
                         throw new StorageCorruptionException("The resolved graph disagrees with the validated whole-file upload.");
-                    // Whole-file upload chunks are already in memory; verify flat SHA-256 directly over slices.
-                    using var flatHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                    foreach (var slice in chunkMap.Slices)
+                    if (validatedFile.Value.Sha256 is { } expectedFlatSha256)
                     {
-                        var bytes = inMemoryElements.TryGetValue(slice.ElementHandle.Key, out var payload)
-                            ? payload.Bytes
-                            : await content.ReadVerifiedAsync(slice.ElementHandle, limits.MaxObjectBytes, cancellationToken);
-                        flatHash.AppendData(bytes, slice.OffsetInElement, slice.Length);
+                        // Whole-file upload chunks are already in memory; verify flat SHA-256 directly over slices.
+                        using var flatHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        foreach (var slice in chunkMap.Slices)
+                        {
+                            var bytes = inMemoryElements.TryGetValue(slice.ElementHandle.Key, out var payload)
+                                ? payload.Bytes
+                                : await content.ReadVerifiedAsync(slice.ElementHandle, limits.MaxObjectBytes, cancellationToken);
+                            flatHash.AppendData(bytes, slice.OffsetInElement, slice.Length);
+                        }
+                        if (Convert.ToHexStringLower(flatHash.GetHashAndReset()) != expectedFlatSha256)
+                            throw new StorageCorruptionException("The resolved graph disagrees with the validated whole-file upload.");
+                        zipIndex = validatedFile.Value.ValidatedZip?.ToIndex(chunkMap);
+                        if ((zipIndex is null) != (hostExtension is not null))
+                            throw new StorageCorruptionException("The whole-file validation does not match the document format.");
                     }
-                    if (Convert.ToHexStringLower(flatHash.GetHashAndReset()) != validatedFile.Value.Sha256)
-                        throw new StorageCorruptionException("The resolved graph disagrees with the validated whole-file upload.");
-                    zipIndex = validatedFile.Value.ValidatedZip?.ToIndex(chunkMap);
-                    if ((zipIndex is null) != (hostExtension is not null))
-                        throw new StorageCorruptionException("The whole-file validation does not match the document format.");
+                    else
+                    {
+                        if (validatedFile.Value.PackageDigest != packageDigest)
+                            throw new StorageCorruptionException("The resolved graph disagrees with the validated package.");
+                        if (hostExtension is null)
+                        {
+                            await using var preservedStream = new ChunkMapStream(chunkMap, content, limits.MaxObjectBytes, inMemoryElements);
+                            zipIndex = await OfficePackageValidation.ValidateChunkedDocumentAsync(
+                                preservedStream, head.Path, limits.MaxDocumentBytes, validatedFile.Value.ReuseIndex, cancellationToken);
+                        }
+                        else if (!head.Package.IsOneNoteOnline)
+                        {
+                            throw new StorageCorruptionException("The whole-file validation does not match the document format.");
+                        }
+                    }
+                }
+                // Retained revisions share one index per package digest. Older revisions
+                // authenticated the same entries without the derived macro summaries.
+                string? recordedDigest = null;
+                if (zipIndex?.MacroRelationshipScopeSha256 is not null)
+                {
+                    if (historicalPackage?.PackageDigest == packageDigest)
+                        recordedDigest = historicalPackage.ZipIndexSha256;
+                    else if (head.Package.PackageDigest == packageDigest)
+                        recordedDigest = head.Package.ZipIndexSha256;
+                    else if (head.LatestRevisionNumber > 1 && source is IDocumentRepository repository)
+                    {
+                        var retained = await repository.ReadPackageIndexAsync(head.ResourceId, head.LifecycleGeneration,
+                            packageDigest, cancellationToken);
+                        recordedDigest = retained?.ComputeDigest();
+                    }
+                    if (recordedDigest is not null)
+                        zipIndex = zipIndex.ForRecordedDigest(recordedDigest);
                 }
                 packageDescriptor = new(head.ResourceId, head.LifecycleGeneration,
                     checked(head.LatestRevisionNumber + 1), DocumentPackage.CurrentReconstructionVersion,
                     packageRoot, length, packageDigest)
                 {
                     ContentSha256 = flatSha256,
-                    ZipIndexSha256 = zipIndex?.ComputeDigest(),
+                    ZipIndexSha256 = recordedDigest ?? zipIndex?.ComputeDigest(),
                     HostFileExtension = hostExtension,
                     IsOneNoteOnline = head.Package.IsOneNoteOnline,
                 };

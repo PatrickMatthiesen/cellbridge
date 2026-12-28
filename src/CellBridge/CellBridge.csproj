@@ -22,5 +22,6 @@
     <InternalsVisibleTo Include="CellBridge.Storage.SqlServer" />
     <InternalsVisibleTo Include="CellBridge.SqlServer.Tests" />
     <InternalsVisibleTo Include="CellBridge.Storage.Tests" />
+    <InternalsVisibleTo Include="CellBridge.WebDemo" />
   </ItemGroup>
 </Project>

@@ -10,6 +10,58 @@ namespace CellBridge.Storage.Tests;
 
 public sealed class NormalizedDocumentRecoveryValidationTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReusingAnOlderMacroPackageKeepsItsAuthenticatedIndex(bool restore)
+    {
+        var content = new InMemoryContentStore();
+        var source = new InMemoryDocumentRepository(content);
+        var service = new CellBridgeDocumentService(new(source, content));
+        var original = InertMacroOfficePackage.Create();
+        var head = (await service.CreateAsync("/book.xlsm", original, TestActor.Value))!;
+        var id = head.ResourceId;
+        var snapshot = (await source.ExportDocumentAsync(id))!;
+        var index = Assert.Single(snapshot.PackageIndexes);
+        Assert.NotNull(index.MacroRelationshipScopeSha256);
+        var older = index with
+        {
+            MacroRelationshipScopeSha256 = null,
+            Entries = index.Entries.Select(entry => entry with
+            {
+                MacroContentTypes = null, MacroOfficeDocumentTarget = null, MacroRelationships = null, MacroMain = null,
+            }).ToImmutableArray(),
+        };
+        var package = head.Package with { ZipIndexSha256 = older.ComputeDigest() };
+        snapshot = Recount(snapshot with
+        {
+            Current = snapshot.Current with { Head = head with { Package = package } },
+            ApplicationRevisions = [Assert.Single(snapshot.ApplicationRevisions) with { Package = package }],
+            PackageIndexes = [older],
+        });
+        var target = new InMemoryDocumentRepository(content);
+        await target.ImportRecoveryAsync(new([snapshot], []), new(Guid.NewGuid(), new string('a', 64), 1, 1));
+        service = new CellBridgeDocumentService(new(target, content));
+        var locks = new SharedDocumentLocks(service);
+        Assert.True((await locks.ApplyAsync(id, HostLockOperation.Acquire, "host", TestActor.Value)).Success);
+        var parts = InertMacroOfficePackage.ReadParts(original);
+        parts[InertMacroOfficePackage.Worksheet] = [.. parts[InertMacroOfficePackage.Worksheet], (byte)' '];
+        using var edit = new MemoryStream(InertMacroOfficePackage.WriteParts(parts));
+        await service.SaveWholeFileAsync(id, edit, "edit", TestActor.Value, "host");
+        if (!restore)
+        {
+            using var upload = new MemoryStream(original);
+            await service.SaveWholeFileAsync(id, upload, "resubmit", TestActor.Value, "host");
+        }
+        Assert.True((await locks.ApplyAsync(id, HostLockOperation.Release, "host", TestActor.Value)).Success);
+        if (restore)
+            await service.RestoreRevisionAsync(id, 1, 2, "restore", TestActor.Value);
+        var current = (await service.GetDocumentMetadataAsync(id, TestActor.Value)).Package;
+        Assert.Equal(package.PackageDigest, current.PackageDigest);
+        Assert.Equal(package.ZipIndexSha256, current.ZipIndexSha256);
+        NormalizedDocumentRecovery.Validate((await target.ExportDocumentAsync(id))!, new());
+    }
+
     [Fact]
     public async Task PackageRevisionLabelMustMatchItsSelectedLogicalRootEvenWhenItsBytesAndDigestAreUnchanged()
     {

@@ -160,6 +160,188 @@ public class PostgreSqlListMutationBenchmarks
     }
 }
 
+[MemoryDiagnoser]
+public class PostgreSqlListOperationsBenchmarks
+{
+    private const int BatchSize = 32;
+    private BenchmarkDatabase? database;
+    private PostgreSqlListEngine engine = null!;
+    private Guid workspace;
+    private Guid parentListId;
+    private Guid childListId;
+    private Guid titleField;
+    private Guid amountField;
+    private Guid refField;
+    private Guid linkField;
+    private Guid[] uniqueFields = [];
+    private Guid[] batchRecordIds = [];
+    private long[] batchRevisions = [];
+    private Guid uniqueRecordId;
+    private long uniqueRecordRev;
+    private Guid historyRecordId;
+    private Guid[] parentIds = [];
+    private ReferenceLookup[] resourceLookups = [];
+    private ListChangeCheckpoint changeCheckpoint = null!;
+    private long iterationCounter;
+
+    [GlobalSetup]
+    public async Task Setup()
+    {
+        database = await BenchmarkDatabase.OpenAsync(
+            BenchmarkConnections.Require(BenchmarkConnections.ListsAdmin),
+            BenchmarkConnections.Require(BenchmarkConnections.ListsRuntime));
+        await database.ResetListsAsync();
+        engine = new(database.Runtime);
+        workspace = ListBenchmarkInputs.Workspace;
+        await PostgreSqlListSetup.RegisterWorkspaceAsync(database.Admin, workspace, "Operations benchmark", ListBenchmarkInputs.Actor.Subject);
+
+        titleField = Guid.NewGuid();
+        amountField = Guid.NewGuid();
+        linkField = Guid.NewGuid();
+        uniqueFields = Enumerable.Range(0, 5).Select(_ => Guid.NewGuid()).ToArray();
+
+        var parentFields = new List<ListField>
+        {
+            new(titleField, "Title", ListFieldType.Text, Required: true),
+            new(amountField, "Amount", ListFieldType.Integer),
+            new(linkField, "DocLink", ListFieldType.Document),
+        };
+        for (var i = 0; i < uniqueFields.Length; i++)
+            parentFields.Add(new(uniqueFields[i], $"Code{i}", ListFieldType.Text, MaxLength: 64, Unique: true));
+
+        var parent = await engine.CreateListAsync(ListBenchmarkInputs.Actor, workspace,
+            new(Guid.NewGuid(), "Parents", parentFields));
+        parentListId = parent.Id;
+
+        refField = Guid.NewGuid();
+        var childTitle = Guid.NewGuid();
+        var child = await engine.CreateListAsync(ListBenchmarkInputs.Actor, workspace,
+            new(Guid.NewGuid(), "Children", [
+                new(childTitle, "Title", ListFieldType.Text),
+                new(amountField, "Amount", ListFieldType.Integer),
+                new(refField, "Parent", ListFieldType.Reference, ReferenceListId: parentListId, ReferenceDisplayFieldId: titleField),
+            ]));
+        childListId = child.Id;
+
+        batchRecordIds = new Guid[BatchSize];
+        batchRevisions = new long[BatchSize];
+        for (var i = 0; i < BatchSize; i++)
+        {
+            var values = new JsonObject
+            {
+                [titleField.ToString("D")] = $"Row {i}",
+                [amountField.ToString("D")] = i * 10,
+                [linkField.ToString("D")] = Guid.NewGuid().ToString("D"),
+                [uniqueFields[0].ToString("D")] = $"b0-{i}",
+                [uniqueFields[1].ToString("D")] = $"b1-{i}",
+                [uniqueFields[2].ToString("D")] = $"b2-{i}",
+            };
+            var created = await engine.CreateRecordAsync(ListBenchmarkInputs.Actor, workspace, parentListId,
+                new(Guid.NewGuid(), 1, values));
+            batchRecordIds[i] = created.Id;
+            batchRevisions[i] = created.Revision;
+        }
+
+        parentIds = batchRecordIds.Take(10).ToArray();
+        resourceLookups = batchRecordIds.Take(25).Select(id => new ReferenceLookup(id, linkField)).ToArray();
+
+        for (var i = 0; i < 50; i++)
+        {
+            await engine.CreateRecordAsync(ListBenchmarkInputs.Actor, workspace, childListId, new(Guid.NewGuid(), 1,
+                new JsonObject
+                {
+                    [childTitle.ToString("D")] = $"Child {i}",
+                    [amountField.ToString("D")] = i + 1,
+                    [refField.ToString("D")] = parentIds[i % parentIds.Length].ToString("D"),
+                }));
+        }
+
+        var uniqValues = new JsonObject { [titleField.ToString("D")] = "UniqueTarget" };
+        for (var f = 0; f < uniqueFields.Length; f++)
+            uniqValues[uniqueFields[f].ToString("D")] = $"u-init-{f}";
+        var uniqRec = await engine.CreateRecordAsync(ListBenchmarkInputs.Actor, workspace, parentListId,
+            new(Guid.NewGuid(), 1, uniqValues));
+        uniqueRecordId = uniqRec.Id;
+        uniqueRecordRev = uniqRec.Revision;
+
+        var histRec = await engine.CreateRecordAsync(ListBenchmarkInputs.Actor, workspace, parentListId,
+            new(Guid.NewGuid(), 1, new JsonObject { [titleField.ToString("D")] = "Hist 0" }));
+        historyRecordId = histRec.Id;
+        for (var r = 1; r <= 24; r++)
+            await engine.UpdateRecordAsync(ListBenchmarkInputs.Actor, workspace, parentListId, historyRecordId,
+                new(r, 1, [new(titleField, JsonValue.Create($"Hist {r}"))]));
+
+        changeCheckpoint = (await engine.ReadListChangesAsync(ListBenchmarkInputs.Actor, workspace, childListId)).Checkpoint!;
+    }
+
+    [Benchmark]
+    public async Task<ListRecordBatchResult> ApplyRecordBatch32WithUniqueFields()
+    {
+        var tag = Interlocked.Increment(ref iterationCounter);
+        var ops = new ListRecordBatchOperation[BatchSize];
+        for (var i = 0; i < BatchSize; i++)
+        {
+            ops[i] = new(batchRecordIds[i], batchRevisions[i], ListRecordBatchOperationKind.Patch,
+            [
+                new(uniqueFields[0], JsonValue.Create($"b0-{tag}-{i}")),
+                new(uniqueFields[1], JsonValue.Create($"b1-{tag}-{i}")),
+                new(uniqueFields[2], JsonValue.Create($"b2-{tag}-{i}")),
+            ]);
+        }
+        var result = await engine.ApplyRecordBatchAsync(ListBenchmarkInputs.Actor, workspace, parentListId, new(1, ops));
+        for (var i = 0; i < BatchSize; i++) batchRevisions[i] = result.Operations[i].Revision;
+        return result;
+    }
+
+    [Benchmark]
+    public async Task<ListRecord> Update5UniqueFields()
+    {
+        var tag = Interlocked.Increment(ref iterationCounter);
+        var changes = uniqueFields.Select((f, idx) => new FieldChange(f, JsonValue.Create($"u-{tag}-{idx}"))).ToArray();
+        var updated = await engine.UpdateRecordAsync(ListBenchmarkInputs.Actor, workspace, parentListId, uniqueRecordId,
+            new(uniqueRecordRev, 1, changes));
+        uniqueRecordRev = updated.Revision;
+        return updated;
+    }
+
+    [Benchmark]
+    public Task<IReadOnlyList<ListResourceLinkResolution>> ResolveResourceLinks25() =>
+        engine.ResolveResourceLinksAsync(ListBenchmarkInputs.Actor, workspace, parentListId, resourceLookups,
+            new StaticLinkResolver());
+
+    [Benchmark]
+    public Task<RecordHistoryPage> ReadRecordHistory25() =>
+        engine.GetRecordHistoryAsync(ListBenchmarkInputs.Actor, workspace, parentListId, historyRecordId);
+
+    [Benchmark]
+    public Task<ListSummaryResult> Summarize50Rows() =>
+        engine.SummarizeAsync(ListBenchmarkInputs.Actor, workspace, childListId,
+            new(1, new([], Limit: 50), [new(amountField, ListSummaryOperator.Sum), new(amountField, ListSummaryOperator.Average)]));
+
+    [Benchmark]
+    public Task<ListRollupResult> ComputeRollups10Parents50Children() =>
+        engine.RollupAsync(ListBenchmarkInputs.Actor, workspace, childListId,
+            new(1, 1, refField, parentIds, new([], Limit: 50), [new(amountField, ListSummaryOperator.Sum), new(amountField, ListSummaryOperator.Average)]));
+
+    [Benchmark]
+    public Task<ListChangePage> ReadListChanges() =>
+        engine.ReadListChangesAsync(ListBenchmarkInputs.Actor, workspace, childListId, changeCheckpoint);
+
+    [GlobalCleanup]
+    public async Task Cleanup()
+    {
+        if (database is not null) await database.DisposeAsync();
+    }
+
+    private sealed class StaticLinkResolver : IListResourceLinkResolver
+    {
+        public ValueTask<IReadOnlyList<ListResourceLinkLabel>> ResolveAsync(ListResourceLinkScope scope,
+            IReadOnlyList<ListResourceLinkTarget> targets, CancellationToken ct = default) =>
+            ValueTask.FromResult<IReadOnlyList<ListResourceLinkLabel>>(
+                targets.Select(t => new ListResourceLinkLabel(scope, t, $"Doc {t.ResourceId:N}")).ToArray());
+    }
+}
+
 internal static class ListBenchmarkInputs
 {
     public static readonly Guid Workspace = Guid.Parse("bb000000-0000-0000-0000-000000000001");

@@ -298,6 +298,30 @@ public sealed partial class StandaloneEditorTests
         Assert.Single(thread.GetProperty("messages").EnumerateArray());
     }
 
+    [Fact]
+    public async Task DiscussionReadBoundsMetadataReadsOnStoredGrantHosts()
+    {
+        using var directory = new ReviewTestDirectory();
+        MetadataReadRepository repo = null!;
+        await using var app = await StartAsync("word",
+            configureHost: builder => ConfigureDiscussionHost(builder, directory, true),
+            decorateRepository: inner => repo = new(inner));
+        using var owner = CreateClient(app, Owner);
+        var documents = app.Services.GetRequiredService<CellBridgeDocumentService>();
+        var id = await SeedAsync(documents, "Perf.docx", OfficeDocumentTemplates.CreateWordDocument());
+        for (var i = 0; i < 8; i++)
+            await GrantDiscussionAccess(documents, id, $"candidate-{i}", DocumentAccess.Read);
+
+        var session = await OpenDiscussionAsync(owner, $"{EditorRoot}/api/word/{id:D}");
+        var before = repo.MetadataReads;
+        var view = await session.SendAsync(new { action = "read" });
+        var reads = repo.MetadataReads - before;
+        Assert.True(view.GetProperty("canPost").GetBoolean());
+        Assert.True(view.GetProperty("recipients").GetArrayLength() >= 8);
+        // 1 initial head read + 1 post-store recheck + 1 post-directory recheck = 3 (not 1 + 1 + 1 + 8 + 8 + 1 + 1 = 21).
+        Assert.InRange(reads, 1, 3);
+    }
+
     private static void ConfigureDiscussionHost(WebApplicationBuilder builder, ReviewTestDirectory directory, bool allowReaders)
     {
         builder.Configuration["EditorDiscussions:Enabled"] = "true";

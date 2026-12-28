@@ -122,8 +122,9 @@ internal sealed class ExcelPackage : IDisposable
             if (!_zip.Contains(ContentTypes))
                 return (conventional, null);
             using var manifest = LoadPart(ContentTypes).CreateReader();
-            var selected = OfficeDocumentFormat.ForMainContentType(ExcelWorkbookPart.ReadContentType(manifest, conventional, default,
-                out bool hasMacroMain, out bool hasVba));
+            var (contentType, hasMacroMain, hasVba) =
+                ExcelWorkbookPart.ReadContentTypeAsync(manifest, conventional, default).GetAwaiter().GetResult();
+            var selected = OfficeDocumentFormat.ForMainContentType(contentType);
             if (!hasMacroMain && hasVba)
                 throw new InvalidDataException("A macro-free workbook contains VBA part declarations.");
             return hasMacroMain

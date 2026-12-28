@@ -16,6 +16,7 @@ internal static class DocumentDelivery
         Selection? selection = null;
         ReadOnlyMemory<byte> prefix = default;
         DocumentPackage? notebook = null;
+        OneNoteExportLease? notebookExport = null;
         int? exportError = null;
         DocumentDownload? download;
         try
@@ -25,24 +26,49 @@ internal static class DocumentDelivery
         }
         catch (UnauthorizedAccessException)
         {
+            notebookExport?.Dispose();
             return revision.HasValue || context.RequestServices.GetRequiredService<CellBridgeOptions>().ConcealUnauthorizedDownloads
                 ? Results.NotFound() : Results.StatusCode(StatusCodes.Status403Forbidden);
         }
-        catch (KeyNotFoundException) { return Results.NotFound(); }
+        catch (KeyNotFoundException)
+        {
+            notebookExport?.Dispose();
+            return Results.NotFound();
+        }
+        catch
+        {
+            notebookExport?.Dispose();
+            throw;
+        }
 
         // Wait for the service's final permission and lifecycle check before disclosing metadata.
+        using (notebookExport)
         await using (download)
         {
             context.RequestAborted.ThrowIfCancellationRequested();
             if (selection is null) return Results.NotFound();
             if (exportError is { } status) return Results.StatusCode(status);
             selection.Apply(context);
-            if (download is not null && prefix.Length != 0)
+            if (download is not null)
             {
-                await context.Response.Body.WriteAsync(prefix, context.RequestAborted);
-                if (notebook is null && context.Response.ContentLength > prefix.Length)
-                    await StreamCopyOperation.CopyToAsync(download.Content, context.Response.Body,
-                        context.Response.ContentLength - prefix.Length, context.RequestAborted);
+                if (notebookExport is not null && HttpMethods.IsGet(context.Request.Method))
+                {
+                    if (selection.Status == StatusCodes.Status200OK)
+                        await notebookExport.WriteRangeAsync(0, notebookExport.Length, context.Response.Body, context.RequestAborted);
+                    else if (selection.Status == StatusCodes.Status206PartialContent)
+                    {
+                        var range = selection.Range!;
+                        await notebookExport.WriteRangeAsync(range.From!.Value,
+                            range.To!.Value - range.From.Value + 1, context.Response.Body, context.RequestAborted);
+                    }
+                }
+                else if (prefix.Length != 0)
+                {
+                    await context.Response.Body.WriteAsync(prefix, context.RequestAborted);
+                    if (notebook is null && context.Response.ContentLength > prefix.Length)
+                        await StreamCopyOperation.CopyToAsync(download.Content, context.Response.Body,
+                            context.Response.ContentLength - prefix.Length, context.RequestAborted);
+                }
             }
         }
         return Results.Empty;
@@ -53,34 +79,39 @@ internal static class DocumentDelivery
         {
             if (notebook is not null)
             {
-                var store = await OneNoteOnlinePackage.ReadAsync(content, notebook.HostFileExtension!, service.Provider.Limits, ct);
-                if (store.PendingCells.Count != 0)
+                var cacheKey = new OneNoteExportKey(notebook.ResourceId, notebook.LifecycleGeneration,
+                    notebook.RevisionNumber, notebook.PackageDigest, notebook.ContentSha256, service.Provider.Limits);
+                notebookExport = OneNoteExportCache.TryRent(cacheKey);
+                if (notebookExport is null)
                 {
-                    exportError = StatusCodes.Status409Conflict;
-                    return;
+                    var store = await OneNoteOnlinePackage.ReadAsync(content, notebook.HostFileExtension!, service.Provider.Limits, ct);
+                    if (store.PendingCells.Count != 0)
+                    {
+                        exportError = StatusCodes.Status409Conflict;
+                        return;
+                    }
+                    byte[] exported;
+                    try
+                    {
+                        // Keep a single byte representation for all ranges of this immutable revision.
+                        var seedHex = notebook.ContentSha256 ?? notebook.PackageDigest;
+                        var seed = new Guid(Convert.FromHexString(seedHex.AsSpan(0, 32)));
+                        exported = OneNoteStandaloneWriter.Write(store, seed);
+                    }
+                    catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+                    {
+                        exportError = StatusCodes.Status422UnprocessableEntity;
+                        return;
+                    }
+                    ct.ThrowIfCancellationRequested();
+                    StorageLimits.Check("standalone OneNote bytes", exported.Length, service.Provider.Limits.MaxDocumentBytes);
+                    notebookExport = OneNoteExportCache.StoreAndRent(cacheKey, exported);
                 }
-                byte[] exported;
-                try
+                else
                 {
-                    // Keep a single byte representation for all ranges of this immutable revision.
-                    var seed = new Guid(Convert.FromHexString(notebook.ContentSha256!.AsSpan(0, 32)));
-                    exported = OneNoteStandaloneWriter.Write(store, seed);
+                    StorageLimits.Check("standalone OneNote bytes", notebookExport.Length, service.Provider.Limits.MaxDocumentBytes);
                 }
-                catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
-                {
-                    exportError = StatusCodes.Status422UnprocessableEntity;
-                    return;
-                }
-                ct.ThrowIfCancellationRequested();
-                StorageLimits.Check("standalone OneNote bytes", exported.Length, service.Provider.Limits.MaxDocumentBytes);
-                selection = Select(context.Request, selection!.Path, selection.Tag, selection.Modified, exported.Length);
-                if (!HttpMethods.IsGet(context.Request.Method)) return;
-                if (selection.Status == StatusCodes.Status200OK) prefix = exported;
-                if (selection.Status == StatusCodes.Status206PartialContent)
-                {
-                    var range = selection.Range!;
-                    prefix = exported.AsMemory((int)range.From!.Value, (int)(range.To!.Value - range.From.Value + 1));
-                }
+                selection = Select(context.Request, selection!.Path, selection.Tag, selection.Modified, notebookExport.Length);
                 return;
             }
             var start = selection!.Range?.From ?? 0;
@@ -183,5 +214,163 @@ internal static class DocumentDelivery
         if (type is null || context.Request.Query["download"] == "true")
             context.Response.Headers.ContentDisposition = new System.Net.Http.Headers.ContentDispositionHeaderValue("attachment")
             { FileNameStar = Path.GetFileName(path) }.ToString();
+    }
+
+    private readonly record struct OneNoteExportKey(Guid ResourceId, long LifecycleGeneration, ulong RevisionNumber,
+        string PackageDigest, string? ContentSha256, StorageLimits Limits);
+
+    private sealed class OneNoteExportLease(OneNoteExportEntry entry) : IDisposable
+    {
+        private OneNoteExportEntry? _entry = entry;
+        public long Length => _entry?.Length ?? 0;
+
+        public async ValueTask WriteRangeAsync(long offset, long length, Stream destination, CancellationToken ct)
+        {
+            var entry = _entry ?? throw new ObjectDisposedException(nameof(OneNoteExportLease));
+            await entry.WriteRangeAsync(offset, length, destination, ct);
+        }
+
+        public void Dispose() => Interlocked.Exchange(ref _entry, null)?.Release();
+    }
+
+    private sealed class OneNoteExportEntry
+    {
+        private readonly byte[]? _inline;
+        private readonly FileStream? _file;
+        private int _refCount = 1; // 1 for cache ownership
+
+        public long Length { get; }
+
+        private OneNoteExportEntry(ReadOnlySpan<byte> data)
+        {
+            Length = data.Length;
+            var path = Path.Combine(Path.GetTempPath(), "cellbridge-onenote-export-" + Guid.NewGuid().ToString("N") + ".tmp");
+            var file = ConfidentialFileSystem.CreateFile(path,
+                options: FileOptions.Asynchronous | FileOptions.RandomAccess | FileOptions.DeleteOnClose, bufferSize: 1);
+            try
+            {
+                RandomAccess.Write(file.SafeFileHandle, data, 0);
+                _file = file;
+            }
+            catch
+            {
+                file.Dispose();
+                throw;
+            }
+        }
+
+        private OneNoteExportEntry(byte[] inline)
+        {
+            _inline = inline;
+            Length = inline.Length;
+        }
+
+        internal static OneNoteExportEntry Create(byte[] data, bool allowDiskSpill)
+        {
+            if (!allowDiskSpill)
+                return new OneNoteExportEntry(data);
+            try { return new OneNoteExportEntry(data.AsSpan()); }
+            catch (IOException) { return new OneNoteExportEntry(data); }
+            catch (UnauthorizedAccessException) { return new OneNoteExportEntry(data); }
+        }
+
+        public bool TryAddRef()
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _refCount);
+                if (current <= 0) return false;
+                if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current) return true;
+            }
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _refCount) == 0)
+                _file?.Dispose();
+        }
+
+        public async ValueTask WriteRangeAsync(long offset, long length, Stream destination, CancellationToken ct)
+        {
+            if (_inline is not null)
+            {
+                await destination.WriteAsync(_inline.AsMemory((int)offset, (int)length), ct);
+                return;
+            }
+            var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent((int)Math.Min(length, 64 * 1024));
+            try
+            {
+                long pos = offset;
+                long remaining = length;
+                while (remaining > 0)
+                {
+                    int toRead = (int)Math.Min(remaining, buffer.Length);
+                    int read = await RandomAccess.ReadAsync(_file!.SafeFileHandle, buffer.AsMemory(0, toRead), pos, ct);
+                    if (read == 0) throw new EndOfStreamException("Unexpected end of cached OneNote export.");
+                    await destination.WriteAsync(buffer.AsMemory(0, read), ct);
+                    pos += read;
+                    remaining -= read;
+                }
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+            }
+        }
+    }
+
+    private static class OneNoteExportCache
+    {
+        private const int MaxEntries = 16;
+        private const long MaxTotalBytes = 128L * 1024 * 1024;
+        private const int DiskSpillThresholdBytes = 256 * 1024;
+        private static readonly Lock Gate = new();
+        private static readonly Dictionary<OneNoteExportKey, LinkedListNode<(OneNoteExportKey Key, OneNoteExportEntry Entry)>> Map = [];
+        private static readonly LinkedList<(OneNoteExportKey Key, OneNoteExportEntry Entry)> Lru = [];
+        private static long _totalBytes;
+
+        internal static OneNoteExportLease? TryRent(OneNoteExportKey key)
+        {
+            lock (Gate)
+            {
+                if (!Map.TryGetValue(key, out var node)) return null;
+                if (!node.Value.Entry.TryAddRef()) return null;
+                if (node != Lru.Last)
+                {
+                    Lru.Remove(node);
+                    Lru.AddLast(node);
+                }
+                return new OneNoteExportLease(node.Value.Entry);
+            }
+        }
+
+        internal static OneNoteExportLease StoreAndRent(OneNoteExportKey key, byte[] exported)
+        {
+            if (exported.Length > MaxTotalBytes)
+                return new OneNoteExportLease(OneNoteExportEntry.Create(exported, allowDiskSpill: false));
+            var created = OneNoteExportEntry.Create(exported, exported.Length > DiskSpillThresholdBytes);
+            List<OneNoteExportEntry>? evicted = null;
+            lock (Gate)
+            {
+                if (Map.TryGetValue(key, out var existing) && existing.Value.Entry.TryAddRef())
+                {
+                    created.Release();
+                    return new OneNoteExportLease(existing.Value.Entry);
+                }
+                while ((Map.Count >= MaxEntries || _totalBytes + created.Length > MaxTotalBytes) && Lru.First is { } oldest)
+                {
+                    Map.Remove(oldest.Value.Key);
+                    Lru.RemoveFirst();
+                    _totalBytes -= oldest.Value.Entry.Length;
+                    (evicted ??= []).Add(oldest.Value.Entry);
+                }
+                created.TryAddRef(); // Caller lease ref in addition to cache ownership ref
+                Map[key] = Lru.AddLast((key, created));
+                _totalBytes += created.Length;
+            }
+            if (evicted is not null)
+                foreach (var old in evicted) old.Release();
+            return new OneNoteExportLease(created);
+        }
     }
 }

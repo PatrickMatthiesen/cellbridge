@@ -315,9 +315,15 @@ package metadata.
 Portable archives require an index for Office ZIP revisions and check each
 package against the selected path. [Text notes and standalone OneNote files](notes-storage.md)
 use whole-file validation and the regular file graph. [Online OneNote files](onenote-online.md)
-store their graph in a versioned encoding. HTTP downloads export a standalone
-file from that graph. For these resources even HEAD and range requests may
-need to read and convert the full graph before the server knows the length.
+store graph metadata and an attachment directory before the attachment bytes.
+Scoped queries and page edits can reuse immutable attachment chunks. Reading
+an older section without this directory still loads its full graph.
+
+The first HTTP download, HEAD or range request for an online revision can
+require a full standalone export. The process caches up to 16 exports and
+128 MiB in total. Exports over 256 KiB use temporary files when available.
+Every request still checks access to the selected revision. Eviction or a
+restart forces a new export.
 
 For Office saves, CellBridge reads the ZIP end record and central directory,
 checks the file type and bounds each local record by the next record or
@@ -336,6 +342,12 @@ New or modified entries undergo local-header, descriptor, decompression,
 size and CRC checks. Both reused and freshly verified expanded sizes count
 toward `MaxDocumentBytes`. These checks do not certify every Office XML part
 or establish desktop compatibility.
+
+For macro-enabled files, the index also binds summaries of the main part,
+content types and relationships. Validation reuses a summary only after
+checking the part digest. Changes to the set of VBA-owned parts also require
+rechecking which relationships target them. Older indexes and parts that
+exceed the summary limits require reading the corresponding XML again.
 
 The browser editors, in-process MCP handles and the Excel and PowerPoint
 operations endpoints prefetch the ZIP directory and relevant XML

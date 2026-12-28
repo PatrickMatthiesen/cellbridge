@@ -380,6 +380,44 @@ internal sealed partial class EfListEngine
         ClaimIdentityAsync(db.Database.GetDbConnection(), db.Database.CurrentTransaction!.GetDbTransaction(), workspaceId, listId, recordId, json, ct);
     private static Task<long> CanonicalJsonBytesAsync(PostgreSqlListDbContext db, string json, CancellationToken ct) =>
         CanonicalJsonBytesAsync(db.Database.GetDbConnection(), db.Database.CurrentTransaction!.GetDbTransaction(), json, ct);
+
+    private static async Task<long[]> CanonicalJsonBytesBatchAsync(PostgreSqlListDbContext db, string[] jsons, CancellationToken ct)
+    {
+        if (jsons.Length == 0) return [];
+        var result = await db.Database.SqlQuery<long>($"""
+            SELECT octet_length((v.val::jsonb)::text)::bigint AS "Value"
+            FROM unnest({jsons}::text[]) WITH ORDINALITY AS v(val, ord)
+            ORDER BY v.ord
+            """).ToArrayAsync(ct);
+        if (result.Length != jsons.Length) throw InvalidPublication();
+        return result;
+    }
+
+    private static async Task<HashSet<(Guid ListId, Guid RecordId)>> LockBatchReferenceTargetsAsync(
+        PostgreSqlListDbContext db, Guid workspaceId, (Guid TargetListId, Guid TargetRecordId)[] targets,
+        CancellationToken ct)
+    {
+        if (targets.Length == 0) return [];
+        var listIds = targets.Select(target => target.TargetListId).ToArray();
+        var recordIds = targets.Select(target => target.TargetRecordId).ToArray();
+        var rows = await db.Database.SqlQuery<BatchReferenceTargetKey>($"""
+            SELECT target.list_id AS "ListId", target.record_id AS "RecordId"
+            FROM unnest({listIds}::uuid[], {recordIds}::uuid[]) AS requested(list_id, record_id)
+            JOIN LATERAL (
+                SELECT list_id, record_id FROM cellbridge_lists.records
+                WHERE workspace_id={workspaceId} AND list_id=requested.list_id AND record_id=requested.record_id
+                FOR KEY SHARE
+            ) target ON true
+            """).ToListAsync(ct);
+        return rows.Select(row => (row.ListId, row.RecordId)).ToHashSet();
+    }
+
+    private sealed class BatchReferenceTargetKey
+    {
+        public Guid ListId { get; init; }
+        public Guid RecordId { get; init; }
+    }
+
     private static Task<DateTimeOffset> ClockAsync(PostgreSqlListDbContext db, CancellationToken ct) =>
         ClockAsync(db.Database.GetDbConnection(), db.Database.CurrentTransaction!.GetDbTransaction(), ct);
     private static Task<HashSet<Guid>> LockReferenceTargetsAsync(PostgreSqlListDbContext db, Guid workspaceId, ReferenceAssignment[] ordered, Guid[] lockableFieldIds, CancellationToken ct) =>
