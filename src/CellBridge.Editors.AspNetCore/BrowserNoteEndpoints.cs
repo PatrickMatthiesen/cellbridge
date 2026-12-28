@@ -114,30 +114,30 @@ internal static class BrowserNoteEndpoints
             return Error(400, "Send the operation ID, lifecycle generation and revision.");
         if (generation != head.LifecycleGeneration) return Conflict();
 
-        byte[] bytes;
-        string operation;
+        WholeFileSaveResult result;
         if (restoreRevision is { } source)
         {
             if (command.Text is not null) return Error(400, "Send only the version information when restoring a note.");
             if (source == revision) return Error(409, "This revision is already current.");
 
-            var (historical, _, error) = await ReadContentAsync(documents, id, scoped, source, ct);
-            if (historical is null) return error!;
-            bytes = StrictUtf8.GetBytes(historical.Text);
-            operation = $"notes:restore:{RevisionText(source)}:{operationId:D}";
+            result = await documents.RestoreNoteIfCurrentAsync(id, source, operationId, scoped, generation, revision,
+                async token =>
+                {
+                    var (historical, _, error) = await ReadContentAsync(documents, id, scoped, source, token);
+                    if (historical is null) throw new NoteRestoreRejectedException(error!);
+                    return new MemoryStream(StrictUtf8.GetBytes(historical.Text), writable: false);
+                }, ct);
         }
         else
         {
             if (command.Text is null) return Error(400, "Send the note text.");
             if (command.Text.Contains('\0')) return Error(422, "A note cannot contain NUL characters.");
             if (StrictUtf8.GetByteCount(command.Text) > MaxNoteBytes) return TooLarge();
-            bytes = StrictUtf8.GetBytes(command.Text);
-            operation = $"notes:save:{operationId:D}";
+            using var content = new MemoryStream(StrictUtf8.GetBytes(command.Text), writable: false);
+            result = await documents.SaveWholeFileIfCurrentAsync(id, content, $"notes:save:{operationId:D}", scoped,
+                generation, revision, cancellationToken: ct);
         }
 
-        using var content = new MemoryStream(bytes, writable: false);
-        var result = await documents.SaveWholeFileIfCurrentAsync(id, content, operation, scoped, generation, revision,
-            cancellationToken: ct);
         return Results.Json(new
         {
             revision = RevisionText(result.Revision.RevisionNumber),
@@ -249,6 +249,7 @@ internal static class BrowserNoteEndpoints
         catch (DecoderFallbackException) { return Error(422, "The note and its changes must use valid UTF-8."); }
         catch (EncoderFallbackException) { return Error(422, "The note changes contain invalid characters."); }
         catch (BadHttpRequestException e) { return Error(e.StatusCode, "The note request body is invalid."); }
+        catch (NoteRestoreRejectedException e) { return e.Result; }
         catch (WholeFileSaveConflictException) { return Conflict(); }
         catch (DocumentOperationLockException) { return Error(423, "Another session has the note locked."); }
         catch (StorageQuotaExceededException) { return Error(507, "The note exceeds the document storage limit."); }
@@ -275,4 +276,9 @@ internal static class BrowserNoteEndpoints
         string LifecycleGeneration, int MaxBytes, string? CsrfToken, string? DiscussionVersion,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DraftScope);
     private sealed record NoteCommand(string? OperationId, string? LifecycleGeneration, string? Revision, string? Text);
+
+    private sealed class NoteRestoreRejectedException(IResult result) : Exception
+    {
+        public IResult Result { get; } = result;
+    }
 }

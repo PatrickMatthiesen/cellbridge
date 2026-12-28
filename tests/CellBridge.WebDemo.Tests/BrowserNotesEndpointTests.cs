@@ -348,6 +348,13 @@ public sealed class BrowserNotesEndpointTests
         using var nul = await SendAsync(owner, api, Command(note, "embedded\0zero"), csrf);
         Assert.Equal(HttpStatusCode.UnprocessableEntity, nul.StatusCode);
         await AssertGetStatus(Api(oversized.ResourceId), HttpStatusCode.RequestEntityTooLarge);
+        var largeApi = Api(oversized.ResourceId);
+        var largeHistory = await owner.GetFromJsonAsync<JsonElement>(largeApi + "/versions");
+        using var reduced = await SendAsync(owner, largeApi, Command(largeHistory, "Short note"), csrf);
+        Assert.Equal(HttpStatusCode.OK, reduced.StatusCode);
+        var shortNote = await reduced.Content.ReadFromJsonAsync<JsonElement>();
+        using var oversizedRestore = await SendAsync(owner, largeApi + "/versions/1/restore", Command(shortNote, null), csrf);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, oversizedRestore.StatusCode);
         var unchanged = await owner.GetFromJsonAsync<JsonElement>(api);
         Assert.Equal(note.GetProperty("revision").GetString(), unchanged.GetProperty("revision").GetString());
 
@@ -407,6 +414,67 @@ public sealed class BrowserNotesEndpointTests
         Assert.Equal("next", previous.GetProperty("text").GetString());
     }
 
+    [Fact]
+    public async Task BrowserReplaysAnAcceptedRestoreAfterRetentionPrunesItsSource()
+    {
+        await using var fixture = await StartAsync(services =>
+        {
+            var limits = new StorageLimits { MaxHistoryRevisions = 2, RetainLatestRevisions = 2 };
+            var content = new InMemoryContentStore();
+            services.AddSingleton(new StorageProvider(new InMemoryDocumentRepository(content, limits), content, limits));
+        });
+        var head = (await fixture.Service.CreateAsync("/Plan.md", "Original note"u8.ToArray(), Owner))!;
+        using var owner = await fixture.SignInAsync(Owner.Identity.Subject);
+        var api = Api(head.ResourceId);
+        var initial = await owner.GetFromJsonAsync<JsonElement>(api);
+        var csrf = initial.GetProperty("csrfToken").GetString();
+        using var saved = await SendAsync(owner, api, Command(initial, "Changed note"), csrf);
+        Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
+        var second = await saved.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("2", second.GetProperty("revision").GetString());
+
+        var source = $"{api}/versions/1";
+        var restorePath = source + "/restore";
+        var restore = Command(second, null);
+        var locks = new SharedDocumentLocks(fixture.Service);
+        Assert.True((await locks.ApplyAsync(head.ResourceId, HostLockOperation.Acquire, "editor", Owner)).Success);
+        using var locked = await SendAsync(owner, restorePath, restore, csrf);
+        Assert.Equal(HttpStatusCode.Locked, locked.StatusCode);
+        Assert.True((await locks.ApplyAsync(head.ResourceId, HostLockOperation.Release, "editor", Owner)).Success);
+
+        using var restored = await SendAsync(owner, restorePath, restore, csrf);
+        Assert.Equal(HttpStatusCode.OK, restored.StatusCode);
+        using var pruned = await owner.GetAsync(source);
+        Assert.Equal(HttpStatusCode.NotFound, pruned.StatusCode);
+
+        using var retry = await SendAsync(owner, restorePath, restore, csrf);
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        Assert.Equal(await restored.Content.ReadAsStringAsync(), await retry.Content.ReadAsStringAsync());
+        var latest = await owner.GetFromJsonAsync<JsonElement>(api);
+        Assert.Equal("Original note", latest.GetProperty("text").GetString());
+        Assert.Equal("3", latest.GetProperty("revision").GetString());
+
+        using var missing = await SendAsync(owner, restorePath, Command(latest, null), csrf);
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        using var changedVersion = await SendAsync(owner, restorePath, restore with { Revision = "3" }, csrf);
+        Assert.Equal(HttpStatusCode.Conflict, changedVersion.StatusCode);
+        using var changedSource = await SendAsync(owner, $"{api}/versions/4/restore", restore, csrf);
+        Assert.Equal(HttpStatusCode.Conflict, changedSource.StatusCode);
+        using var changedLifecycle = await SendAsync(owner, restorePath, restore with { LifecycleGeneration = "2" }, csrf);
+        Assert.Equal(HttpStatusCode.Conflict, changedLifecycle.StatusCode);
+
+        var current = await fixture.Service.GetDocumentMetadataAsync(head.ResourceId, Owner);
+        Assert.Equal(DocumentSharingUpdateStatus.Applied, await fixture.Service.SetRecipientGrantAsync(head.ResourceId,
+            current.LifecycleGeneration, current.AuthorityGeneration, Owner, Reader, DocumentAccess.Read | DocumentAccess.Write));
+        using var otherEditor = await fixture.SignInAsync(Reader.Subject, canCreate: false);
+        var otherView = await otherEditor.GetFromJsonAsync<JsonElement>(api);
+        var otherCsrf = otherView.GetProperty("csrfToken").GetString();
+        using var otherActor = await SendAsync(otherEditor, restorePath, restore, otherCsrf);
+        Assert.Equal(HttpStatusCode.Conflict, otherActor.StatusCode);
+        var unchanged = await owner.GetFromJsonAsync<JsonElement>(api);
+        Assert.Equal("3", unchanged.GetProperty("revision").GetString());
+    }
+
     [Theory]
     [InlineData("md", "markdown")]
     [InlineData("txt", "text")]
@@ -446,13 +514,10 @@ public sealed class BrowserNotesEndpointTests
 
     private static string Api(Guid id) => $"/workspace/api/notes/{id:D}";
 
-    private static object Command(JsonElement note, string? text) => new
-    {
-        operationId = Guid.NewGuid().ToString("N"),
-        revision = note.GetProperty("revision").GetString(),
-        lifecycleGeneration = note.GetProperty("lifecycleGeneration").GetString(),
-        text,
-    };
+    private static NoteWriteCommand Command(JsonElement note, string? text) => new(Guid.NewGuid().ToString("N"),
+        note.GetProperty("revision").GetString(), note.GetProperty("lifecycleGeneration").GetString(), text);
+
+    private sealed record NoteWriteCommand(string OperationId, string? Revision, string? LifecycleGeneration, string? Text);
 
     private static async Task<HttpResponseMessage> SendAsync(HttpClient client, string path, object command, string? csrf)
     {

@@ -27,11 +27,26 @@ public sealed partial class CellBridgeDocumentService
         SaveWholeFileCoreAsync(resourceId, content, operationKey, actor, (expectedLifecycleGeneration, expectedRevision),
             hostLockToken, cancellationToken);
 
-    private async ValueTask<WholeFileSaveResult> SaveWholeFileCoreAsync(Guid resourceId, Stream content,
-        string operationKey, CellBridgeActor actor, (long Lifecycle, ulong Revision)? expected, string? hostLockToken,
-        CancellationToken cancellationToken, OneNoteWrite? online = null)
+    internal ValueTask<WholeFileSaveResult> RestoreNoteIfCurrentAsync(Guid resourceId, ulong sourceRevision,
+        Guid operationId, CellBridgeActor actor, long expectedLifecycleGeneration, ulong expectedRevision,
+        Func<CancellationToken, ValueTask<Stream>> openSource, CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(content);
+        // The source is immutable within this lifecycle, so the restore request
+        // can be matched even if retention has since removed its source bytes.
+        var digestInput = string.Create(CultureInfo.InvariantCulture,
+            $"note-restore:{expectedLifecycleGeneration}:{expectedRevision}:{sourceRevision}");
+        var digest = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(digestInput)));
+        return SaveWholeFileCoreAsync(resourceId, null, $"notes:restore:{operationId:D}", actor,
+            (expectedLifecycleGeneration, expectedRevision), null, cancellationToken, restore: new(digest, openSource));
+    }
+
+    private sealed record NoteRestore(string Digest, Func<CancellationToken, ValueTask<Stream>> OpenSource);
+
+    private async ValueTask<WholeFileSaveResult> SaveWholeFileCoreAsync(Guid resourceId, Stream? content,
+        string operationKey, CellBridgeActor actor, (long Lifecycle, ulong Revision)? expected, string? hostLockToken,
+        CancellationToken cancellationToken, OneNoteWrite? online = null, NoteRestore? restore = null)
+    {
+        if (restore is null) ArgumentNullException.ThrowIfNull(content);
         ArgumentNullException.ThrowIfNull(actor);
         ArgumentException.ThrowIfNullOrWhiteSpace(operationKey);
         if (operationKey.Length > 256) throw new ArgumentException("The save key exceeds 256 characters.", nameof(operationKey));
@@ -47,8 +62,23 @@ public sealed partial class CellBridgeDocumentService
             throw new WholeFileSaveConflictException("The selected notebook file lock changed.");
         if (expected is { } target && before.Head.LifecycleGeneration != target.Lifecycle)
             throw new WholeFileSaveConflictException("The selected document lifecycle changed.");
+        RequireNoteFormat(before.Head);
         var identity = new SaveOperationIdentity(before.Head.LifecycleGeneration, SaveOperationFamily.WholeFile, 0, operationKey);
         var prior = await provider.Documents.ReadReceiptAsync(resourceId, identity, cancellationToken) ?? throw TargetChangedOrMissing();
+        string? digest = restore?.Digest ?? online?.Digest;
+        Stream? source = null;
+        if (restore is not null)
+        {
+            if (await ReplayAsync(cancellationToken, prior, requireExpected: false) is { } accepted) return accepted;
+            try { source = await restore.OpenSource(cancellationToken); }
+            catch (KeyNotFoundException)
+            {
+                // A concurrent retry can publish and prune the source after the initial receipt lookup.
+                if (await ReplayAsync(cancellationToken, requireExpected: false) is { } raced) return raced;
+                throw;
+            }
+        }
+        await using var restoreContent = source;
         if (prior.Receipt is null)
         {
             RequireExpected(before.Head);
@@ -59,15 +89,18 @@ public sealed partial class CellBridgeDocumentService
         }
 
         await using var staged = OpenSaveStagingStream();
-        var (length, sha256) = await DocumentStagingContent.CopyAndHashAsync(content, staged,
+        var (length, sha256) = await DocumentStagingContent.CopyAndHashAsync(restoreContent ?? content!, staged,
             "document bytes", Math.Min(provider.Limits.MaxDocumentBytes, Array.MaxLength), cancellationToken);
-        var lockDigest = hostLockToken is null ? "none" : Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(hostLockToken)));
-        var digestInput = expected is { } version
-            ? string.Create(CultureInfo.InvariantCulture, $"conditional:{version.Lifecycle}:{version.Revision}:{length}:{sha256}:{lockDigest}")
-            : string.Create(CultureInfo.InvariantCulture, $"{length}:{sha256}:{lockDigest}");
         // A native upload has client-chosen identities. Its generated merged
         // index and server serials may differ across concurrent retries.
-        var digest = online?.Digest ?? Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(digestInput)));
+        if (digest is null)
+        {
+            var lockDigest = hostLockToken is null ? "none" : Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(hostLockToken)));
+            var digestInput = expected is { } version
+                ? string.Create(CultureInfo.InvariantCulture, $"conditional:{version.Lifecycle}:{version.Revision}:{length}:{sha256}:{lockDigest}")
+                : string.Create(CultureInfo.InvariantCulture, $"{length}:{sha256}:{lockDigest}");
+            digest = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(digestInput)));
+        }
         if (await ReplayAsync(cancellationToken) is { } replay) return replay;
 
         StorageLimits.Check("whole-file save receipts", before.Head.Counters.WholeFileSaveReceipts + 1L, provider.Limits.MaxWholeFileSaveReceipts);
@@ -200,16 +233,24 @@ public sealed partial class CellBridgeDocumentService
         Exception TargetChangedOrMissing() => expected is null ? MissingDocument()
             : new WholeFileSaveConflictException("The selected document is no longer current.");
 
-        async ValueTask<WholeFileSaveResult?> ReplayAsync(CancellationToken ct)
+        void RequireNoteFormat(DocumentHead current)
         {
-            var readReceipt = await provider.Documents.ReadReceiptAsync(resourceId, identity, ct) ?? throw TargetChangedOrMissing();
+            if (restore is not null && HostFileValidation.ExtensionForPath(current.Path) is not (".md" or ".txt"))
+                throw new WholeFileSaveConflictException("The selected document is no longer a note.");
+        }
+
+        async ValueTask<WholeFileSaveResult?> ReplayAsync(CancellationToken ct, SaveReceiptRead? initial = null,
+            bool requireExpected = true)
+        {
+            var readReceipt = initial ?? await provider.Documents.ReadReceiptAsync(resourceId, identity, ct) ?? throw TargetChangedOrMissing();
             actor = await AuthorizeActorAsync(actor, readReceipt.Current, DocumentAccess.Write, ct);
             Demand(actor, readReceipt.Current, DocumentAccess.Write);
+            RequireNoteFormat(readReceipt.Current);
             if (readReceipt.Current.LifecycleGeneration != before.Head.LifecycleGeneration)
                 throw new WholeFileSaveConflictException("The document lifecycle changed while preparing the whole-file save.");
             if (readReceipt.Receipt is not { } receipt)
             {
-                RequireExpected(readReceipt.Current);
+                if (requireExpected) RequireExpected(readReceipt.Current);
                 return null;
             }
             if (receipt.OwnerSubject != actor.Identity.Subject || receipt.Digest != digest)
@@ -219,6 +260,7 @@ public sealed partial class CellBridgeDocumentService
             var current = await provider.Documents.ReadReceiptAsync(resourceId, identity, ct) ?? throw TargetChangedOrMissing();
             actor = await AuthorizeActorAsync(actor, current.Current, DocumentAccess.Write, ct);
             Demand(actor, current.Current, DocumentAccess.Write);
+            RequireNoteFormat(current.Current);
             if (current.Current.LifecycleGeneration != before.Head.LifecycleGeneration || current.Receipt != receipt)
                 throw new WholeFileSaveConflictException("The accepted whole-file save changed during response preparation.");
             return new(accepted, true);
