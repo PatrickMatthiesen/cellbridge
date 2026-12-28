@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 
@@ -44,7 +45,7 @@ public sealed partial class CellBridgeDocumentService
         string operationKey, CellBridgeActor actor, (long Lifecycle, ulong Revision)? expected, string? hostLockToken,
         CancellationToken cancellationToken, OneNoteWrite? online = null, NoteRestore? restore = null)
     {
-        if (restore is null) ArgumentNullException.ThrowIfNull(content);
+        if (restore is null && online is null) ArgumentNullException.ThrowIfNull(content);
         ArgumentNullException.ThrowIfNull(actor);
         ArgumentException.ThrowIfNullOrWhiteSpace(operationKey);
         if (operationKey.Length > 256) throw new ArgumentException("The save key exceeds 256 characters.", nameof(operationKey));
@@ -86,9 +87,20 @@ public sealed partial class CellBridgeDocumentService
                 throw new DocumentOperationLockException(lockError);
         }
 
-        await using var staged = OpenSaveStagingStream();
-        var (length, sha256) = await DocumentStagingContent.CopyAndHashAsync(restoreContent ?? content!, staged,
-            "document bytes", Math.Min(provider.Limits.MaxDocumentBytes, Array.MaxLength), cancellationToken);
+        await using var staged = online is null ? OpenSaveStagingStream() : null;
+        long length;
+        string? sha256;
+        if (online is not null)
+        {
+            length = online.Plan?.TotalLength ?? before.Head.Package.Length;
+            StorageLimits.Check("document bytes", length, Math.Min(provider.Limits.MaxDocumentBytes, Array.MaxLength));
+            sha256 = null;
+        }
+        else
+        {
+            (length, sha256) = await DocumentStagingContent.CopyAndHashAsync(restoreContent ?? content!, staged!,
+                "document bytes", Math.Min(provider.Limits.MaxDocumentBytes, Array.MaxLength), cancellationToken);
+        }
         // A native upload has client-chosen identities. Its generated merged
         // index and server serials may differ across concurrent retries.
         if (digest is null)
@@ -102,18 +114,21 @@ public sealed partial class CellBridgeDocumentService
         if (await ReplayAsync(cancellationToken) is { } replay) return replay;
 
         StorageLimits.Check("whole-file save receipts", before.Head.Counters.WholeFileSaveReceipts + 1L, provider.Limits.MaxWholeFileSaveReceipts);
-        staged.Position = 0;
         var hostExtension = HostFileValidation.ExtensionForPath(before.Head.Path);
         OfficePackageValidation.ValidatedDocumentResult? validatedDoc = null;
-        if (hostExtension is null)
-            validatedDoc = await OfficePackageValidation.ValidateWholeFileAsync(staged, before.Head.Path, provider.Limits.MaxDocumentBytes, cancellationToken);
-        else if (before.Head.Package.IsOneNoteOnline)
-            await OneNoteOnlinePackage.ReadAsync(staged, hostExtension, provider.Limits, cancellationToken);
-        else
-            await HostFileValidation.ValidateAsync(staged, hostExtension, provider.Limits.MaxDocumentBytes, cancellationToken);
+        if (staged is not null)
+        {
+            staged.Position = 0;
+            if (hostExtension is null)
+                validatedDoc = await OfficePackageValidation.ValidateWholeFileAsync(staged, before.Head.Path, provider.Limits.MaxDocumentBytes, cancellationToken);
+            else if (before.Head.Package.IsOneNoteOnline)
+                await OneNoteOnlinePackage.ReadAsync(staged, hostExtension, provider.Limits, cancellationToken);
+            else
+                await HostFileValidation.ValidateAsync(staged, hostExtension, provider.Limits.MaxDocumentBytes, cancellationToken);
+        }
         using var stagingContent = new DocumentStagingContent(provider.Documents, provider.Content, Admission(actor, before.Head), provider.Limits);
-        bool unchanged = false;
-        if (before.Head.Package.Length == length && before.Head.Package.HostFileExtension == hostExtension)
+        bool unchanged = online is { Plan: null };
+        if (staged is not null && before.Head.Package.Length == length && before.Head.Package.HostFileExtension == hostExtension)
         {
             if (before.Head.Package.ContentSha256 is { } existingFlat)
                 unchanged = existingFlat == sha256;
@@ -157,13 +172,25 @@ public sealed partial class CellBridgeDocumentService
             // The receipt identifies the submitted bytes. Only the graph and its validation
             // index describe the normalized bytes that readers will receive.
             await using var preserved = macro
-                ? await PreservedMacroFile.PrepareAsync(preparation, staged, validatedDoc?.MacroPackage,
+                ? await PreservedMacroFile.PrepareAsync(preparation, staged!, validatedDoc?.MacroPackage,
                     true, provider.Documents, stagingContent, provider.Limits, cancellationToken)
                 : null;
-            var selectedFile = preserved?.File ?? new IndexedPartitionSavePreparer.ValidatedWholeFile(
-                before.Head.Path, length, sha256, validatedDoc);
-            var (operation, package) = await graph.BuildAsync(1, preserved?.Content ?? staged, file.Knowledge,
-                selectedFile, cancellationToken);
+            IndexedPartitionSavePreparer.ValidatedWholeFile selectedFile;
+            FsshttpbCellSubRequest operation;
+            DataElementPackage package;
+            if (online is { PreviousChunks: { } prevChunks, Plan: { } deltaPlan })
+            {
+                (operation, package, var packageDigest) = await graph.BuildFromOneNoteDeltaAsync(
+                    1, prevChunks, deltaPlan, cancellationToken);
+                selectedFile = new(before.Head.Path, deltaPlan.TotalLength, Sha256: null, ValidatedZip: null, PackageDigest: packageDigest);
+            }
+            else
+            {
+                selectedFile = preserved?.File ?? new IndexedPartitionSavePreparer.ValidatedWholeFile(
+                    before.Head.Path, length, sha256, validatedDoc);
+                (operation, package) = await graph.BuildAsync(1, preserved?.Content ?? staged!, file.Knowledge,
+                    selectedFile, cancellationToken);
+            }
             var admission = Admission(actor, before.Head);
             IndexedPreparedSave prepared;
             try
@@ -185,7 +212,8 @@ public sealed partial class CellBridgeDocumentService
                 throw new DocumentOperationLockException(error);
             }
             publication = prepared.Publication ?? throw new WholeFileSaveConflictException("The whole-file graph could not be prepared.");
-            if (publication.Package is not { } descriptor || descriptor.Length != selectedFile.Length || descriptor.ContentSha256 != selectedFile.Sha256)
+            if (publication.Package is not { } descriptor || descriptor.Length != selectedFile.Length ||
+                (selectedFile.Sha256 is not null ? descriptor.ContentSha256 != selectedFile.Sha256 : descriptor.PackageDigest != selectedFile.PackageDigest))
                 throw new StorageCorruptionException("The prepared graph does not reproduce the selected package.");
         }
 

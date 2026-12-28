@@ -56,13 +56,10 @@ internal static partial class NoteDiscovery
     }
 
     private static async Task<NoteResult?> ReadMatchAsync(CellBridgeDocumentService service, CellBridgeActor actor,
-        DocumentHead candidate, string? search, string? tag, Guid? backlinks, CancellationToken ct)
+        DocumentHead head, string? search, string? tag, Guid? backlinks, CancellationToken ct)
     {
         try
         {
-            var head = await service.GetDocumentMetadataAsync(candidate.ResourceId, actor, ct);
-            if (head.PathKey != candidate.PathKey) return null;
-
             var name = Path.GetFileName(head.Path);
             if (await ReadBodyAsync(service, actor, head, ct) is not { } content) return null;
             var (body, status) = content;
@@ -80,29 +77,17 @@ internal static partial class NoteDiscovery
     private static async Task<(string? Text, string? Status)?> ReadBodyAsync(
         CellBridgeDocumentService service, CellBridgeActor actor, DocumentHead head, CancellationToken ct)
     {
-        if (head.Package.Length > MaxNoteBytes) return (null, "Too large to search.");
-        if (head.Package.HostFileExtension is not (null or ".md" or ".txt") || head.Package.ZipIndexSha256 is not null)
-            return (null, "Text is unavailable for search.");
-
-        // Bind the read to the revision whose format and size were checked. A concurrent save
-        // can publish a larger package without changing this revision.
-        var scoped = actor with
+        if (head.Package.Length > MaxNoteBytes || head.Package.HostFileExtension is not (null or ".md" or ".txt") ||
+            head.Package.ZipIndexSha256 is not null)
         {
-            AccessLimit = new(head.ResourceId, DocumentAccess.Read) { LifecycleGeneration = head.LifecycleGeneration },
-        };
-        var bytes = new byte[checked((int)head.Package.Length)];
-        await using (var opened = await service.OpenDocumentAsync(new DocumentIdentity.Resource(head.ResourceId),
-            head.LatestRevisionNumber, scoped, ct))
-        {
-            if (opened.Current.PathKey != head.PathKey || opened.Package != head.Package)
-                return null;
-            await opened.Content.ReadExactlyAsync(bytes, ct);
+            // No content read will trigger a final permission check for this result.
+            var current = await service.GetDocumentMetadataAsync(head.ResourceId, actor, ct);
+            if (current.PathKey != head.PathKey || current.Package != head.Package) return null;
+            return (null, head.Package.Length > MaxNoteBytes ? "Too large to search." : "Text is unavailable for search.");
         }
 
-        // Reading the stream can block. Recheck access after the bytes have been read.
-        var current = await service.GetDocumentMetadataAsync(head.ResourceId, scoped, ct);
-        if (current.PathKey != head.PathKey || current.LatestRevisionNumber != head.LatestRevisionNumber)
-            return null;
+        var bytes = await service.ReadBoundedDocumentAsync(head, actor, MaxNoteBytes, ct);
+        if (bytes is null) return null;
 
         try
         {

@@ -42,6 +42,37 @@ internal sealed partial class EfListEngine
     private static Task ConfigureWorkspaceAsync(DbConnection connection, DbTransaction transaction, Guid workspaceId, CancellationToken ct) => Task.CompletedTask;
     private static Task<long> CanonicalJsonBytesAsync(SqlServerListDbContext db, string json, CancellationToken ct) =>
         Task.FromResult((long)Encoding.UTF8.GetByteCount(JsonNode.Parse(json)!.ToJsonString()));
+
+    private static Task<long[]> CanonicalJsonBytesBatchAsync(SqlServerListDbContext db, string[] jsons, CancellationToken ct)
+    {
+        var result = new long[jsons.Length];
+        for (var i = 0; i < jsons.Length; i++)
+            result[i] = Encoding.UTF8.GetByteCount(JsonNode.Parse(jsons[i])!.ToJsonString());
+        return Task.FromResult(result);
+    }
+
+    private static async Task<HashSet<(Guid ListId, Guid RecordId)>> LockBatchReferenceTargetsAsync(
+        SqlServerListDbContext db, Guid workspaceId, (Guid TargetListId, Guid TargetRecordId)[] targets,
+        CancellationToken ct)
+    {
+        if (targets.Length == 0) return [];
+        var payload = JsonSerializer.Serialize(targets.Select(t => new { t.TargetListId, t.TargetRecordId }));
+        var rows = await db.Database.SqlQuery<BatchReferenceTargetKey>($"""
+            SELECT r.list_id AS [ListId], r.record_id AS [RecordId]
+            FROM OPENJSON({payload}) WITH (
+                TargetListId uniqueidentifier, TargetRecordId uniqueidentifier
+            ) AS t
+            JOIN cellbridge_lists.records AS r ON r.workspace_id = {workspaceId}
+                AND r.list_id = t.TargetListId AND r.record_id = t.TargetRecordId
+            """).ToListAsync(ct);
+        return rows.Select(r => (r.ListId, r.RecordId)).ToHashSet();
+    }
+
+    private sealed class BatchReferenceTargetKey
+    {
+        public Guid ListId { get; init; }
+        public Guid RecordId { get; init; }
+    }
     private static Task<DateTimeOffset> ClockAsync(SqlServerListDbContext db, CancellationToken ct) => SqlServerListDatabase.ClockAsync(db, ct);
 
     private async Task<(long Bytes, bool Claimed)> ClaimIdentityAsync(SqlServerListDbContext db,

@@ -28,6 +28,7 @@ internal static class OfficePackageValidation
     private const uint DataDescriptorSignature = 0x08074b50;
     private const int MaxZipEntries = 100_000;
     private const int StandardMetadataCacheSize = 512;
+    private const int MacroGraphCacheSize = 256;
     private const string FormatMismatch = "The proposed package does not match the document's file type.";
 
     // The keys are digests of already-validated ZIP entries. A hit can reuse
@@ -35,9 +36,13 @@ internal static class OfficePackageValidation
     private static readonly object MetadataCacheLock = new();
     private static readonly Dictionary<MetadataKey, StandardMetadata> MetadataCache = [];
     private static readonly Queue<MetadataKey> MetadataCacheOrder = [];
+    private static readonly Dictionary<string, CachedMacroMetadata> MacroMetadataCache = new(StringComparer.Ordinal);
+    private static readonly Queue<string> MacroMetadataCacheOrder = [];
 
     private readonly record struct MetadataKey(string ManifestDigest, string? RootRelationshipsDigest, string? ConventionalPath);
     private sealed record StandardMetadata(string MainPart, OfficeDocumentFormat Format, string MainDigest);
+    private sealed record CachedMacroMetadata(string MainPart, OfficeDocumentFormat Format,
+        MacroPackageValidation.VbaGraph Graph, string MainDigest);
 
     internal static async ValueTask ValidateDocumentAsync(Stream content, string documentUrl,
         long maxExpandedBytes, CancellationToken cancellationToken)
@@ -101,7 +106,7 @@ internal static class OfficePackageValidation
         }
     }
 
-    private sealed record CdEntry(
+    internal sealed record CdEntry(
         string FullName,
         byte[] RawName,
         ushort CompressionMethod,
@@ -110,7 +115,9 @@ internal static class OfficePackageValidation
         long CompressedSize,
         long UncompressedSize,
         long LocalHeaderOffset,
-        bool UsesZip64);
+        bool UsesZip64,
+        int CentralOffset = 0,
+        int CentralLength = 0);
 
     private static async ValueTask<ValidatedDocumentResult> ValidateCoreAsync(
         Stream content,
@@ -272,12 +279,12 @@ internal static class OfficePackageValidation
             ArrayPool<byte>.Shared.Return(copyBuffer, clearArray: true);
         }
 
-        var macroPackage = ValidateOfficeMetadata(content, validated, requiredFormat, maxExpandedBytes, cancellationToken);
+        var macroPackage = await ValidateOfficeMetadataAsync(content, validated, requiredFormat, maxExpandedBytes, cancellationToken);
         return new ValidatedDocumentResult(totalExpanded, validated,
             boundaries?.Finish((int)cdOffset, (int)totalLength) ?? [], macroPackage);
     }
 
-    private static async ValueTask<(long CdOffset, long CdSize, int EntryCount, bool Zip64)> ReadCentralDirectoryBoundsAsync(
+    internal static async ValueTask<(long CdOffset, long CdSize, int EntryCount, bool Zip64)> ReadCentralDirectoryBoundsAsync(
         Stream content, long totalLength, long maxExpandedBytes, CancellationToken ct)
     {
         // Most Office archives have no comment. A fixed 64 KiB probe would
@@ -382,7 +389,7 @@ internal static class OfficePackageValidation
         return (cdOffset, cdSize, checked((int)entryCount), hasZip64Locator);
     }
 
-    private static List<CdEntry> ParseCentralDirectory(byte[] cd, int expectedCount, long cdOffset, long maxExpandedBytes,
+    internal static List<CdEntry> ParseCentralDirectory(byte[] cd, int expectedCount, long cdOffset, long maxExpandedBytes,
         out bool zip64Offsets)
     {
         zip64Offsets = false;
@@ -430,7 +437,7 @@ internal static class OfficePackageValidation
             if (uncompSize > maxExpandedBytes)
                 throw new StorageQuotaExceededException("expanded package bytes", uncompSize, maxExpandedBytes);
 
-            entries.Add(new CdEntry(fullName, rawName, method, flags, crc32, compSize, uncompSize, localOffset, usesZip64));
+            entries.Add(new CdEntry(fullName, rawName, method, flags, crc32, compSize, uncompSize, localOffset, usesZip64, pos, recordLen));
             pos += recordLen;
         }
         if (pos != cd.Length)
@@ -438,7 +445,7 @@ internal static class OfficePackageValidation
         return entries;
     }
 
-    private static void ParseZip64Extra(ReadOnlySpan<byte> extra, ref long uncompSize, ref long compSize,
+    internal static void ParseZip64Extra(ReadOnlySpan<byte> extra, ref long uncompSize, ref long compSize,
         ref long localOffset, ref int diskStart)
     {
         int pos = 0;
@@ -483,7 +490,7 @@ internal static class OfficePackageValidation
         throw new InvalidDataException("Missing ZIP64 extra field for sentinel entry values.");
     }
 
-    private static async ValueTask<int> ValidateDataDescriptorAsync(Stream content, long descriptorStart,
+    internal static async ValueTask<int> ValidateDataDescriptorAsync(Stream content, long descriptorStart,
         long nextBoundary, CdEntry entry, CancellationToken ct)
     {
         long available = nextBoundary - descriptorStart;
@@ -576,7 +583,7 @@ internal static class OfficePackageValidation
         }
     }
 
-    private static ValidatedMacroPackage? ValidateOfficeMetadata(Stream content, List<ValidatedZipEntry> entries,
+    private static async ValueTask<ValidatedMacroPackage?> ValidateOfficeMetadataAsync(Stream content, List<ValidatedZipEntry> entries,
         OfficeDocumentFormat? requiredFormat, long maxExpandedBytes, CancellationToken cancellationToken)
     {
         var byName = entries.ToDictionary(entry => entry.FullName, StringComparer.OrdinalIgnoreCase);
@@ -590,8 +597,40 @@ internal static class OfficePackageValidation
         if (cacheable && !hasVbaPaths)
             lock (MetadataCacheLock) cached = MetadataCache.GetValueOrDefault(key);
 
+        // For macro-enabled packages, ReadGraph and manifest/root resolution depend solely
+        // on the full set of part names plus the verified digests of [Content_Types].xml and
+        // every .rels part. A cache hit avoids re-reading unchanged XML and .rels leaves.
+        string? macroCacheKey = null;
+        CachedMacroMetadata? cachedMacro = null;
+        if (cached is null && rootEntry is not null && (requiredFormat?.MacroEnabled == true || hasVbaPaths))
+        {
+            macroCacheKey = ComputeMacroGraphCacheKey(entries, typesEntry, rootEntry);
+            lock (MetadataCacheLock) cachedMacro = MacroMetadataCache.GetValueOrDefault(macroCacheKey);
+        }
+
+        // Pre-read compressed bytes asynchronously so XML parsing never blocks synchronously on ChunkMapStream.
+        var partPayloadCache = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+
         try
         {
+            if (cachedMacro is not null)
+            {
+                if (requiredFormat is not null && cachedMacro.Format != requiredFormat ||
+                    !byName.TryGetValue(cachedMacro.MainPart, out var cachedMainEntry))
+                    throw new InvalidDataException(FormatMismatch);
+                if (cachedMacro.MainDigest != cachedMainEntry.UncompressedSha256)
+                {
+                    await ValidateMainXmlAsync(cachedMainEntry.FullName, cachedMacro.Format);
+                    lock (MetadataCacheLock)
+                    {
+                        if (MacroMetadataCache.ContainsKey(macroCacheKey!))
+                            MacroMetadataCache[macroCacheKey!] = cachedMacro with { MainDigest = cachedMainEntry.UncompressedSha256 };
+                    }
+                }
+                return MacroPackageValidation.ComputeEnvelope(cachedMacro.Format, cachedMainEntry.FullName,
+                    cachedMacro.Graph, path => byName[path].UncompressedSha256);
+            }
+
             string part;
             OfficeDocumentFormat? format;
             if (cached is not null)
@@ -601,6 +640,10 @@ internal static class OfficePackageValidation
             }
             else
             {
+                var initialParts = new List<ValidatedZipEntry>(2) { typesEntry };
+                if (rootEntry is not null) initialParts.Add(rootEntry);
+                await PreloadPartsAsync(initialParts);
+
                 if (rootEntry is not null)
                 {
                     using var relationships = OpenPart(ExcelWorkbookPart.RootRelationships);
@@ -624,22 +667,45 @@ internal static class OfficePackageValidation
                 format.MacroEnabled && rootEntry is null || !byName.TryGetValue(part, out var mainEntry))
                 throw new InvalidDataException(FormatMismatch);
             if (cached?.MainDigest == mainEntry.UncompressedSha256) return null;
-            using (var main = OpenPart(part))
-            {
-                if (main.MoveToContent() != XmlNodeType.Element || !format.IsMainRoot(main.LocalName, main.NamespaceURI))
-                    throw new InvalidDataException("The Office main part has an unexpected XML root.");
-                if (format.MacroEnabled || part != format.MainPart)
-                {
-                    while (main.Read())
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        if (main.Depth > 128) throw new InvalidDataException("The main part XML exceeds the nesting limit.");
-                    }
-                }
-            }
+
             if (format.MacroEnabled)
-                return MacroPackageValidation.Inspect(format, mainEntry.FullName, byName.Keys,
-                    OpenPart, cancellationToken, path => byName[path].UncompressedSha256);
+            {
+                var macroInputs = new List<ValidatedZipEntry>();
+                foreach (var entry in entries)
+                {
+                    if (entry.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase) &&
+                        !partPayloadCache.ContainsKey(entry.FullName))
+                        macroInputs.Add(entry);
+                }
+                await PreloadPartsAsync(macroInputs);
+                await ValidateMainXmlAsync(part, format);
+                var graph = MacroPackageValidation.ReadGraph(byName.Keys, OpenPart, cancellationToken);
+                var envelope = MacroPackageValidation.ComputeEnvelope(format, mainEntry.FullName, graph,
+                    path => byName[path].UncompressedSha256);
+
+                // Keep unusually large relationship graphs out of the process-wide cache.
+                // This is a retention limit only. Validation above applies to every package.
+                if (graph.Parts.Count + graph.Links.Count > 256 ||
+                    graph.Parts.Sum(p => (long)p.Path.Length + (p.Type?.Length ?? 0)) +
+                    graph.Links.Sum(l => (long)l.RelationshipPart.Length + l.Id.Length + l.Type.Length +
+                        l.Target.Length + (l.Resolved?.Length ?? 0)) > 32 * 1024)
+                    return envelope;
+
+                macroCacheKey ??= ComputeMacroGraphCacheKey(entries, typesEntry, rootEntry!);
+                lock (MetadataCacheLock)
+                {
+                    if (!MacroMetadataCache.ContainsKey(macroCacheKey))
+                    {
+                        if (MacroMetadataCache.Count == MacroGraphCacheSize)
+                            MacroMetadataCache.Remove(MacroMetadataCacheOrder.Dequeue());
+                        MacroMetadataCacheOrder.Enqueue(macroCacheKey);
+                    }
+                    MacroMetadataCache[macroCacheKey] = new(mainEntry.FullName, format, graph, mainEntry.UncompressedSha256);
+                }
+                return envelope;
+            }
+
+            await ValidateMainXmlAsync(part, format);
 
             if (cacheable)
             {
@@ -660,23 +726,104 @@ internal static class OfficePackageValidation
             throw new InvalidDataException("The Office package contains invalid XML metadata.", error);
         }
 
-        XmlReader OpenPart(string name)
+        async ValueTask PreloadPartsAsync(List<ValidatedZipEntry> needed)
+        {
+            if (needed.Count == 0) return;
+            if (content is ChunkMapStream chunkStream)
+            {
+                var ranges = new List<(long Offset, long Length)>(needed.Count);
+                foreach (var item in needed)
+                {
+                    if (partPayloadCache.ContainsKey(item.FullName) || item.CompressedSize == 0) continue;
+                    ranges.Add((item.LocalHeaderOffset + item.LocalHeaderLength, item.CompressedSize));
+                }
+                if (ranges.Count > 0)
+                    await chunkStream.WarmRangesAsync(ranges, cancellationToken);
+            }
+            foreach (var item in needed)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (partPayloadCache.ContainsKey(item.FullName)) continue;
+                var compressed = new byte[checked((int)item.CompressedSize)];
+                if (compressed.Length > 0)
+                    await ReadExactAtAsync(content, item.LocalHeaderOffset + item.LocalHeaderLength, compressed, cancellationToken);
+                partPayloadCache[item.FullName] = compressed;
+            }
+        }
+
+        async ValueTask ValidateMainXmlAsync(string mainPartName, OfficeDocumentFormat docFormat)
+        {
+            using var main = OpenXml(mainPartName, asynchronous: true);
+            if (await main.MoveToContentAsync() != XmlNodeType.Element || !docFormat.IsMainRoot(main.LocalName, main.NamespaceURI))
+                throw new InvalidDataException("The Office main part has an unexpected XML root.");
+            if (docFormat.MacroEnabled || mainPartName != docFormat.MainPart)
+            {
+                while (await main.ReadAsync())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (main.Depth > 128) throw new InvalidDataException("The main part XML exceeds the nesting limit.");
+                }
+            }
+        }
+
+        XmlReader OpenPart(string name) => OpenXml(name, asynchronous: false);
+
+        XmlReader OpenXml(string name, bool asynchronous)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!byName.TryGetValue(name, out var match))
                 throw new InvalidDataException($"The Office package is missing '{name}'.");
 
-            var sub = new BoundedSubStream(content, match.LocalHeaderOffset + match.LocalHeaderLength, match.CompressedSize);
+            Stream source = partPayloadCache.TryGetValue(match.FullName, out var preloaded)
+                ? new MemoryStream(preloaded, writable: false)
+                : new BoundedSubStream(content, match.LocalHeaderOffset + match.LocalHeaderLength, match.CompressedSize);
             Stream stream = match.CompressionMethod == 8
-                ? new DeflateStream(sub, CompressionMode.Decompress, leaveOpen: false)
-                : sub;
+                ? new DeflateStream(source, CompressionMode.Decompress, leaveOpen: false)
+                : source;
             return XmlReader.Create(stream, new XmlReaderSettings
             {
+                Async = asynchronous,
                 CloseInput = true,
                 DtdProcessing = DtdProcessing.Prohibit,
                 XmlResolver = null,
                 MaxCharactersInDocument = maxExpandedBytes,
             });
+        }
+    }
+
+    private static string ComputeMacroGraphCacheKey(List<ValidatedZipEntry> entries, ValidatedZipEntry typesEntry,
+        ValidatedZipEntry rootEntry)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> lenBuf = stackalloc byte[4];
+        AppendString(hash, lenBuf, typesEntry.UncompressedSha256);
+        AppendString(hash, lenBuf, rootEntry.UncompressedSha256);
+        var ordered = entries.OrderBy(e => e.FullName, StringComparer.Ordinal);
+        foreach (var entry in ordered)
+        {
+            AppendString(hash, lenBuf, entry.FullName);
+            if (entry.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase))
+                AppendString(hash, lenBuf, entry.UncompressedSha256);
+            else
+                hash.AppendData([0]);
+        }
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
+
+        static void AppendString(IncrementalHash hasher, Span<byte> buf, string value)
+        {
+            int byteCount = Encoding.UTF8.GetByteCount(value);
+            BinaryPrimitives.WriteInt32LittleEndian(buf, byteCount);
+            hasher.AppendData(buf);
+            if (byteCount <= 256)
+            {
+                Span<byte> tmp = stackalloc byte[byteCount];
+                Encoding.UTF8.GetBytes(value, tmp);
+                hasher.AppendData(tmp);
+            }
+            else
+            {
+                hasher.AppendData(Encoding.UTF8.GetBytes(value));
+            }
         }
     }
 
@@ -750,6 +897,9 @@ internal static class OfficePackageValidation
             _position += read;
             return read;
         }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {

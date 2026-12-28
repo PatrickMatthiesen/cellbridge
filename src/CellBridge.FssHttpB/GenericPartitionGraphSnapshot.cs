@@ -13,13 +13,16 @@ public sealed record RevisionRootReference(ExGuid Root, ExGuid Object);
 /// </summary>
 public sealed class GenericPartitionGraphSnapshot
 {
+    internal sealed record DeferredBlobInfo(ExGuid Id, SerialNumber SerialNumber, long PayloadOffset, int PayloadLength, byte[] Sha256);
+
     private readonly Dictionary<ExGuid, DataElement> _elements = new();
     private readonly Dictionary<CellId, ExGuid> _cellMappings = new();
     private readonly Dictionary<ExGuid, ExGuid> _revisionMappings = new();
     private readonly Dictionary<ExGuid, RevisionInfo> _revisions = new();
     private readonly Dictionary<ExGuid, IReadOnlyList<ObjectGroupObject>> _groups = new();
     private readonly Dictionary<CellId, CellInfo> _cells = new();
-    private readonly Dictionary<ExGuid, byte[]> _blobs = new();
+    private readonly Dictionary<ExGuid, ReadOnlyMemory<byte>> _blobs = new();
+    private readonly Dictionary<ExGuid, DeferredBlobInfo> _deferredBlobs = new();
     private readonly HashSet<ExGuid> _required = new();
     private readonly List<StorageRootReference> _roots = new();
     private readonly HashSet<CellId> _pendingCells = [];
@@ -31,7 +34,8 @@ public sealed class GenericPartitionGraphSnapshot
     private int _referenceVisits;
 
     private GenericPartitionGraphSnapshot(IEnumerable<DataElement> elements, ExGuid storageIndex, GenericGraphLimits limits,
-        CellId? onlyRoot = null, bool online = false)
+        CellId? onlyRoot = null, bool online = false, bool copyElements = true,
+        IReadOnlyDictionary<ExGuid, DeferredBlobInfo>? deferredBlobs = null)
     {
         if (limits.MaxElements <= 0 || limits.MaxPayloadBytes < 0 || limits.MaxRevisionDepth <= 0 ||
             limits.MaxObjectVisits <= 0 || limits.MaxReferenceVisits <= 0)
@@ -48,9 +52,24 @@ public sealed class GenericPartitionGraphSnapshot
             payloadBytes = checked(payloadBytes + (element.Data?.LongLength ?? 0));
             if (payloadBytes > limits.MaxPayloadBytes)
                 throw new InvalidDataException("Generic graph payload budget exceeded.");
-            var copy = Copy(element);
-            if (!_elements.TryAdd(copy.DataElementExtendedGuid, copy))
+            var stored = copyElements ? Copy(element) : element;
+            if (!_elements.TryAdd(stored.DataElementExtendedGuid, stored))
                 throw new InvalidDataException("Generic graph contains duplicate data-element identifiers.");
+        }
+        if (deferredBlobs is not null)
+        {
+            foreach (var info in deferredBlobs.Values)
+            {
+                if (_elements.Count >= limits.MaxElements)
+                    throw new InvalidDataException("Generic graph element budget exceeded.");
+                payloadBytes = checked(payloadBytes + info.PayloadLength);
+                if (payloadBytes > limits.MaxPayloadBytes)
+                    throw new InvalidDataException("Generic graph payload budget exceeded.");
+                var stub = new DataElement(DataElementType.ObjectDataBLOBDataElementData, info.Id, info.SerialNumber);
+                if (!_elements.TryAdd(info.Id, stub))
+                    throw new InvalidDataException("Generic graph contains duplicate data-element identifiers.");
+                _deferredBlobs.Add(info.Id, info);
+            }
         }
         PayloadBytes = payloadBytes;
         ReadIndex(Require(_storageIndex, DataElementType.StorageIndexDataElementData));
@@ -85,6 +104,14 @@ public sealed class GenericPartitionGraphSnapshot
     // Both storage roots, every mapped cell, revision and object must resolve.
     internal static GenericPartitionGraphSnapshot CreateOnline(IEnumerable<DataElement> elements, ExGuid storageIndex,
         GenericGraphLimits? limits = null) => new(elements, storageIndex, limits ?? new(), online: true);
+
+    internal static GenericPartitionGraphSnapshot CreateOnlineOwned(IEnumerable<DataElement> elements, ExGuid storageIndex,
+        GenericGraphLimits? limits = null, IReadOnlyDictionary<ExGuid, DeferredBlobInfo>? deferredBlobs = null) =>
+        new(elements, storageIndex, limits ?? new(), online: true, copyElements: false, deferredBlobs: deferredBlobs);
+
+    internal IReadOnlyCollection<DataElement> OwnedElements => _elements.Values;
+    internal IReadOnlyDictionary<ExGuid, DeferredBlobInfo> DeferredBlobs => _deferredBlobs;
+    internal bool TryGetOwnedElement(ExGuid id, out DataElement element) => _elements.TryGetValue(id, out element!);
 
     internal bool IsPending(CellId cell) => _pendingCells.Contains(cell);
     internal IReadOnlyList<CellId> PendingCells => _pendingCells.Select(Copy).ToArray();
@@ -364,7 +391,12 @@ public sealed class GenericPartitionGraphSnapshot
     private void ReadBlob(ExGuid id)
     {
         if (_blobs.ContainsKey(id)) return;
-        _blobs.Add(id, IndexedGraphRecords.ReadBlob(Require(id, DataElementType.ObjectDataBLOBDataElementData)));
+        if (_deferredBlobs.ContainsKey(id))
+        {
+            _required.Add(id);
+            return;
+        }
+        _blobs.Add(id, IndexedGraphRecords.ReadBlobView(Require(id, DataElementType.ObjectDataBLOBDataElementData)));
     }
 
     private DataElement Require(ExGuid id, DataElementType type)

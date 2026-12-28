@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace CellBridge.FssHttpB;
 
 /// <summary>The Put Changes mapping expectations or rooting requirements were not met.</summary>
@@ -28,12 +30,23 @@ public static partial class OneNoteOnlineChanges
         IEnumerable<DataElement> elements)
     {
         ArgumentNullException.ThrowIfNull(current);
+        return ApplyStore(ReadStore(current), put, elements).Graph;
+    }
+
+    internal static OneNoteOnlineStore ApplyStore(OneNoteOnlineStore before, PutChangesSubRequestData put,
+        IEnumerable<DataElement> elements)
+    {
+        ArgumentNullException.ThrowIfNull(before);
         ArgumentNullException.ThrowIfNull(put);
         ArgumentNullException.ThrowIfNull(elements);
 
         ValidatePutFields(put);
 
-        var stored = current.Elements.ToDictionary(element => element.DataElementExtendedGuid);
+        var current = before.Graph;
+        var deferred = current.DeferredBlobs;
+        var stored = new Dictionary<ExGuid, DataElement>(current.OwnedElements.Count);
+        foreach (var element in current.OwnedElements)
+            stored.Add(element.DataElementExtendedGuid, element);
         var uploaded = ReadUpload(elements, current.Limits);
         if (!uploaded.TryGetValue(put.StorageIndex, out var proposedIndex) ||
             !put.ExpectedStorageIndex.IsNull && !uploaded.ContainsKey(put.ExpectedStorageIndex))
@@ -66,7 +79,6 @@ public static partial class OneNoteOnlineChanges
         if (!StorageIndexPatch.IsCoherent(actual, updates, expected, (put.Flags & ImplyNullExpected) != 0))
             throw new OneNoteOnlineCoherencyException("An affected OneNote storage mapping is no longer coherent.");
 
-        var before = ReadStore(current);
         // A revision ID identifies an immutable revision, including when it is a
         // historical base. Updating a cell head must not repoint that identity.
         foreach (var update in updates)
@@ -87,7 +99,7 @@ public static partial class OneNoteOnlineChanges
         foreach (var element in uploaded.Values)
         {
             var id = element.DataElementExtendedGuid;
-            if (stored.TryGetValue(id, out var old) && !SamePayload(old, element))
+            if (stored.TryGetValue(id, out var old) && !SamePayload(old, element, deferred))
                 throw new InvalidDataException("A OneNote data-element identifier was reused for different content.");
             if (element.DataElementType == DataElementType.StorageIndexDataElementData &&
                 !id.Equals(put.StorageIndex) && !id.Equals(put.ExpectedStorageIndex))
@@ -102,10 +114,10 @@ public static partial class OneNoteOnlineChanges
             (update.Serial.IsNull || prior.Serial.Equals(update.Serial))))
         {
             if (rooted) ValidateRooted(before, updates, actualByKey, allowTombstones: true);
-            return current;
+            return before;
         }
 
-        var (candidate, applied) = MergeGraph(stored, added, actualByKey, updates, current.Limits, current.StorageIndex);
+        var (candidate, applied) = MergeGraph(stored, deferred, added, actualByKey, updates, current.Limits, current.StorageIndex);
         var after = ReadStore(candidate);
         if (before.Kind != after.Kind || before.Header.FileId != after.Header.FileId ||
             before.Header.AncestorFileId != after.Header.AncestorFileId)
@@ -123,7 +135,7 @@ public static partial class OneNoteOnlineChanges
         if (added.Any(element => !element.DataElementExtendedGuid.Equals(put.StorageIndex) &&
             !required.Contains(element.DataElementExtendedGuid)))
             throw new InvalidDataException("The OneNote upload contains an unreferenced data element.");
-        return candidate;
+        return after;
     }
 
     private static void ValidatePutFields(PutChangesSubRequestData put)
@@ -145,7 +157,9 @@ public static partial class OneNoteOnlineChanges
     }
 
     private static (GenericPartitionGraphSnapshot Snapshot, StorageIndexMapping[] Applied) MergeGraph(
-        Dictionary<ExGuid, DataElement> stored, List<DataElement> added,
+        Dictionary<ExGuid, DataElement> stored,
+        IReadOnlyDictionary<ExGuid, GenericPartitionGraphSnapshot.DeferredBlobInfo>? deferred,
+        List<DataElement> added,
         Dictionary<(StreamObjectTypeHeaderStart, ExGuid?, CellId?), StorageIndexMapping> actual,
         IReadOnlyList<StorageIndexMapping> updates, GenericGraphLimits limits, ExGuid? currentIndex = null)
     {
@@ -178,8 +192,11 @@ public static partial class OneNoteOnlineChanges
         {
             Data = StorageIndexPatch.Merge(actual.Values.ToArray(), applied),
         };
-        var candidate = ReadRecords(() => GenericPartitionGraphSnapshot.CreateOnline(
-            stored.Values.Append(mergedIndex), indexId, limits), "Invalid merged OneNote graph.");
+        var loadedElements = deferred is { Count: > 0 }
+            ? stored.Values.Where(e => !deferred.ContainsKey(e.DataElementExtendedGuid)).Append(mergedIndex)
+            : stored.Values.Append(mergedIndex);
+        var candidate = ReadRecords(() => GenericPartitionGraphSnapshot.CreateOnlineOwned(
+            loadedElements, indexId, limits, deferred), "Invalid merged OneNote graph.");
         return (candidate, applied);
 
         void Claim(SerialNumber serial, ExGuid? element, StorageIndexMapping? mapping)
@@ -281,6 +298,18 @@ public static partial class OneNoteOnlineChanges
     private static (StreamObjectTypeHeaderStart, ExGuid?, CellId?) Key(StorageIndexMapping mapping) =>
         (mapping.Type, mapping.Revision, mapping.Cell);
 
-    private static bool SamePayload(DataElement left, DataElement right) =>
-        left.DataElementType == right.DataElementType && left.Data is not null && left.Data.AsSpan().SequenceEqual(right.Data);
+    private static bool SamePayload(DataElement left, DataElement right,
+        IReadOnlyDictionary<ExGuid, GenericPartitionGraphSnapshot.DeferredBlobInfo>? deferred = null)
+    {
+        if (left.DataElementType != right.DataElementType) return false;
+        if (left.Data is not null) return left.Data.AsSpan().SequenceEqual(right.Data);
+        if (deferred is not null && deferred.TryGetValue(left.DataElementExtendedGuid, out var info) &&
+            right.Data is { } rightBytes && rightBytes.Length == info.PayloadLength)
+        {
+            Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+            SHA256.HashData(rightBytes, digest);
+            return digest.SequenceEqual(info.Sha256);
+        }
+        return false;
+    }
 }

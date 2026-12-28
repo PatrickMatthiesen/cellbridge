@@ -24,5 +24,8 @@
   </PropertyGroup>
 
   <ItemGroup><ProjectReference Include="../CellBridge.Authentication/CellBridge.Authentication.csproj" /></ItemGroup>
-  <ItemGroup><InternalsVisibleTo Include="CellBridge.WebDemo.Tests" /></ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="CellBridge.WebDemo.Tests" />
+    <InternalsVisibleTo Include="CellBridge.Benchmarks" />
+  </ItemGroup>
 </Project>

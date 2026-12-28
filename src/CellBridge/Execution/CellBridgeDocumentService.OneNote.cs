@@ -60,24 +60,27 @@ public sealed partial class CellBridgeDocumentService
     }
 
     private async ValueTask<CellExecution> QueryOneNoteAsync(Guid id, FsshttpbCellSubRequest operation,
-        CellBridgeActor actor, DocumentPackage? expected, ulong? revision, CancellationToken ct)
+        CellBridgeActor actor, DocumentPackage? expected, ulong? revision, CancellationToken ct,
+        QueryResponseSpool? querySpool = null)
     {
         await using var opened = await OpenDocumentAsync(new DocumentIdentity.Resource(id), revision, actor, ct);
         var head = opened.Current;
+        querySpool?.Observe(head);
         if (expected is not null && !MatchesPackageRevision(expected, head))
             return Wrap(Failure(operation.RequestId, CellErrorCode.CoherencyFailure,
                 "The selected notebook file changed.", RequestTypes.QueryChanges), head);
         if (!opened.Package.IsOneNoteOnline)
             return new(FileQueryResponseBuilder.Unsupported(operation.RequestId), head);
-        var store = await OneNoteOnlinePackage.ReadAsync(opened.Content, opened.Package.HostFileExtension!, provider.Limits, ct);
+        var store = await OneNoteOnlinePackage.ReadMetadataAsync(opened.Content, opened.Package.HostFileExtension!, provider.Limits, ct);
         var graph = store.Graph;
+        var deferred = graph.DeferredBlobs;
         var request = operation.Data as QueryChangesSubRequestData;
         var scoped = FileQueryResponseBuilder.IsScoped(request);
         var cell = scoped ? request!.CellId! : store.DataCell;
         if (scoped && !graph.Cells.Contains(cell))
             return new(FileQueryResponseBuilder.Unsupported(operation.RequestId), head);
         var index = graph.StorageIndex;
-        var elements = graph.Elements.ToList();
+        var elements = graph.OwnedElements.ToList();
         if (scoped)
         {
             // A header-only open must not advertise mappings for unrequested
@@ -93,18 +96,38 @@ public sealed partial class CellBridgeDocumentService
         }
         var mappings = elements.Where(e => e.DataElementType == DataElementType.StorageIndexDataElementData)
             .ToDictionary(e => e.DataElementExtendedGuid, e => StorageIndexMappingSerials.Read(e.Data!));
+        var payloadLengths = request?.MaxDataElements is > 0 && deferred.Count > 0
+            ? deferred.ToDictionary(pair => pair.Key, pair => (long)pair.Value.PayloadLength) : null;
         var selection = FileQueryResponseBuilder.Select(elements, index, cell, opened.Package.RevisionNumber,
-            request, mappings, cellStorageId: store.DataCell.ShortId);
-        var response = FileQueryResponseBuilder.Build(operation.RequestId, selection,
-            elements.Where(e => selection.PayloadIds.Contains(e.DataElementExtendedGuid)), request);
-        var current = await CurrentAsync(id, ct);
-        Demand(actor, current, DocumentAccess.Read);
-        if (current.LifecycleGeneration != head.LifecycleGeneration)
-            throw new UnauthorizedAccessException("The notebook file changed.");
+            request, mappings, cellStorageId: store.DataCell.ShortId, payloadLengths: payloadLengths);
+        if (selection.Error is { } selectionError)
+            return new(FileQueryResponseBuilder.Unsupported(operation.RequestId, selectionError), head);
+
+        var payloads = new List<DataElement>(selection.PayloadIds.Count);
+        foreach (var element in elements)
+        {
+            if (!selection.PayloadIds.Contains(element.DataElementExtendedGuid)) continue;
+            if (deferred.TryGetValue(element.DataElementExtendedGuid, out var info))
+            {
+                var blob = await OneNoteOnlinePackage.ReadBlobAsync(opened.Content, info, ct);
+                if (querySpool is not null) await querySpool.StageVerifiedBlobAsync(blob, ct);
+                payloads.Add(blob);
+            }
+            else payloads.Add(element);
+        }
+        var response = FileQueryResponseBuilder.Build(operation.RequestId, selection, payloads, request);
+        if (querySpool is null)
+        {
+            var current = await CurrentAsync(id, ct);
+            Demand(actor, current, DocumentAccess.Read);
+            if (current.LifecycleGeneration != head.LifecycleGeneration)
+                throw new UnauthorizedAccessException("The notebook file changed.");
+        }
         return new(response, head);
     }
 
-    private sealed record OneNoteWrite(string Digest, long Coordination);
+    private sealed record OneNoteWrite(string Digest, long Coordination,
+        ChunkMapStream PreviousChunks, OneNoteOnlinePackage.DeltaPlan? Plan);
 
     private async ValueTask<CellExecution> SaveOneNoteAsync(DocumentHead initial, FsshttpbCellSubRequest operation,
         DataElementPackage? package, bool ownsPackage, IReadOnlyDictionary<string, string> attributes,
@@ -164,7 +187,7 @@ public sealed partial class CellBridgeDocumentService
         }
         await using var opened = await OpenDocumentAsync(new DocumentIdentity.Resource(id), null, actor, ct);
         if (!MatchesPackageRevision(selected.Package, opened.Current)) return Conflict(opened.Current);
-        var current = await OneNoteOnlinePackage.ReadAsync(opened.Content, selected.Package.HostFileExtension!, provider.Limits, ct);
+        var current = await OneNoteOnlinePackage.ReadMetadataAsync(opened.Content, selected.Package.HostFileExtension!, provider.Limits, ct);
         if (prior.Receipt is not null ||
             selected.LatestRevisionNumber == 1 && selected.LifecycleGeneration == 1 &&
             selected.Security.CreatedBy?.Subject == actor.Identity.Subject &&
@@ -174,8 +197,7 @@ public sealed partial class CellBridgeDocumentService
         OneNoteOnlineStore candidate;
         try
         {
-            var graph = OneNoteOnlineChanges.Apply(current.Graph, put, upload.DataElements);
-            candidate = OneNoteOnlineStore.Read(graph, OneNoteOnlineReadProfile.OneDrive);
+            candidate = OneNoteOnlineChanges.ApplyStore(current, put, upload.DataElements);
         }
         catch (OneNoteOnlineCoherencyException) { return Conflict(selected); }
         catch (NotSupportedException) { return Unsupported(); }
@@ -184,14 +206,14 @@ public sealed partial class CellBridgeDocumentService
             return Invalid();
         }
 
-        var bytes = OneNoteOnlinePackage.Encode(candidate.Graph);
-        using var content = new MemoryStream(bytes, writable: false);
         WholeFileSaveResult saved;
         try
         {
-            saved = await SaveWholeFileCoreAsync(id, content, identity.OperationKey, actor,
+            // ApplyStore returns the same store for a coherent echo. Publish only its receipt.
+            var plan = ReferenceEquals(current, candidate) ? null : OneNoteOnlinePackage.PlanDelta(candidate.Graph);
+            saved = await SaveWholeFileCoreAsync(id, null, identity.OperationKey, actor,
                 (selected.LifecycleGeneration, selected.LatestRevisionNumber), null, ct,
-                new(digest, selected.CoordinationGeneration));
+                new(digest, selected.CoordinationGeneration, (ChunkMapStream)opened.Content, plan));
         }
         catch (WholeFileSaveConflictException) { return Conflict(await CurrentAsync(id, ct)); }
         catch (DocumentOperationLockException ex) { return new(new(), selected, ex.ErrorCode); }
@@ -208,7 +230,7 @@ public sealed partial class CellBridgeDocumentService
             {
                 await using var committed = await provider.OpenSelectedPackageAsync(latest, saved.Revision.Package,
                     CancellationToken.None);
-                candidate = await OneNoteOnlinePackage.ReadAsync(committed, latest.Package.HostFileExtension!,
+                candidate = await OneNoteOnlinePackage.ReadMetadataAsync(committed, latest.Package.HostFileExtension!,
                     provider.Limits, CancellationToken.None);
             }
             return Accepted(latest, candidate, saved.IsReplay);
@@ -247,7 +269,7 @@ public sealed partial class CellBridgeDocumentService
     {
         var graph = store.Graph;
         var keys = upload.DataElements.Select(e => e.DataElementExtendedGuid).ToHashSet();
-        var elements = graph.Elements;
+        var elements = graph.OwnedElements;
         var admitted = elements.Where(e => keys.Contains(e.DataElementExtendedGuid)).ToList();
         var ack = new PutChangesSubResponseData
         {

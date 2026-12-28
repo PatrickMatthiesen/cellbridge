@@ -143,6 +143,16 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
             throw new UnauthorizedAccessException("The document read identity changed.");
     }
 
+    // Online OneNote BLOBs are verified slices of a package, not standalone content handles.
+    internal async ValueTask StageVerifiedBlobAsync(DataElement element, CancellationToken ct)
+    {
+        var bytes = element.Data!;
+        var offset = _stream.PrepareAppend(bytes.Length);
+        await _stream.WriteAsync(bytes, ct);
+        _elements.Add(element, new(offset, bytes.Length));
+        element.Data = null;
+    }
+
     internal async ValueTask StageAsync(IContentStore content, List<(DataElement Element, ContentHandle Handle)> elements,
         long maxObjectBytes, CancellationToken cancellationToken)
     {

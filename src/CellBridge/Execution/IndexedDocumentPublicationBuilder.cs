@@ -22,7 +22,7 @@ public static class IndexedDocumentPublicationBuilder
         var filePartition = document.FilePartition;
         var built = FileContentPartitionBuilder.BuildChunkedQueryChangesResponse(
             1, input.Bytes, filePartition.FssHttpBIdentity, filePartition.KnowledgeSequence,
-            validatedBoundaries: input.Validation?.ChunkBoundaries);
+            validatedBoundaries: input.Validation?.ChunkBoundaries ?? input.OneNoteBoundaries);
         var queryData = (QueryChangesSubResponseData)built.SubResponses[0].Data!;
         var knowledge = filePartition.KnowledgeSequence;
         var elements = built.DataElementPackage!.DataElements;
@@ -44,7 +44,7 @@ public static class IndexedDocumentPublicationBuilder
     }
 
     private readonly record struct PreparedInput(byte[] Bytes, OfficePackageValidation.ValidatedDocumentResult? Validation,
-        string? HostExtension, bool IsOneNoteOnline);
+        string? HostExtension, bool IsOneNoteOnline, int[]? OneNoteBoundaries = null);
 
     private static async ValueTask<PreparedInput> PrepareInputAsync(
         byte[] bytes, string path, StorageLimits limits, CancellationToken cancellationToken)
@@ -56,11 +56,12 @@ public static class IndexedDocumentPublicationBuilder
         var hostExtension = HostFileValidation.ExtensionForPath(path);
         bool online = hostExtension is ".one" or ".onetoc2" && OneNoteOnlinePackage.Matches(bytes);
         OfficePackageValidation.ValidatedDocumentResult? validation = null;
+        int[]? oneNoteBoundaries = null;
         if (hostExtension is not null)
         {
             using var input = new MemoryStream(bytes, writable: false);
             if (online)
-                await OneNoteOnlinePackage.ReadAsync(input, hostExtension, limits, cancellationToken);
+                (_, oneNoteBoundaries) = await OneNoteOnlinePackage.ReadWithBoundariesAsync(input, hostExtension, limits, cancellationToken);
             else
                 await HostFileValidation.ValidateAsync(input, hostExtension, limits.MaxDocumentBytes, cancellationToken);
         }
@@ -74,7 +75,7 @@ public static class IndexedDocumentPublicationBuilder
             using var input = new MemoryStream(bytes, writable: false);
             validation = await OfficePackageValidation.ValidateWholeFileAsync(input, path, limits.MaxDocumentBytes, cancellationToken);
         }
-        return new(bytes, validation, hostExtension, online);
+        return new(bytes, validation, hostExtension, online, oneNoteBoundaries);
     }
 
     private static async ValueTask<PreparedDocumentCreate> CreateFromOwnedGraphAsync(Guid resourceId, long lifecycleGeneration,
@@ -82,7 +83,7 @@ public static class IndexedDocumentPublicationBuilder
         IReadOnlyCollection<DataElement> elements, ulong knowledge, DocumentSecurity security, IContentStore content,
         StorageLimits limits, CancellationToken cancellationToken)
     {
-        var (bytes, validation, hostExtension, online) = input;
+        var (bytes, validation, hostExtension, online, _) = input;
         var indexSerial = elements.Single(element => element.DataElementType == DataElementType.StorageIndexDataElementData).SerialNumber;
         StorageLimits.Check("graph elements", elements.Count, limits.MaxGraphElements);
         StorageLimits.Check("graph bytes", elements.Sum(element => (long)element.Data!.Length), limits.MaxGraphBytes);

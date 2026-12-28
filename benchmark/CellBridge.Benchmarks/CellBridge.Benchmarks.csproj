@@ -16,6 +16,8 @@
     <ProjectReference Include="../../src/CellBridge.Storage.SqlServer/CellBridge.Storage.SqlServer.csproj" />
     <ProjectReference Include="../../src/CellBridge.Storage.FileSystem/CellBridge.Storage.FileSystem.csproj" />
     <ProjectReference Include="../../src/CellBridge.Storage.InMemory/CellBridge.Storage.InMemory.csproj" />
+    <ProjectReference Include="../../src/CellBridge.Editors.AspNetCore/CellBridge.Editors.AspNetCore.csproj" />
+    <ProjectReference Include="../../src/CellBridge.WebDemo/CellBridge.WebDemo.csproj" />
     <ProjectReference Include="../../tests/CellBridge.TestFixtures/CellBridge.TestFixtures.csproj" />
     <ProjectReference Include="../../tests/CellBridge.TestInfrastructure/CellBridge.TestInfrastructure.csproj" />
     <ProjectReference Include="../CellBridge.Allocations.Benchmark/CellBridge.Allocations.Benchmark.csproj" />

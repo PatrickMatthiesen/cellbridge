@@ -4,10 +4,21 @@ using CellBridge.TestInfrastructure;
 if (args.Length > 0 && args[0] == "--load-test")
     return await CellBridgeLoadTests.RunAsync(args[1..]);
 
-if (args is ["--change-feed"])
+// Build with dotnet build -c Release benchmark/CellBridge.Benchmarks.
+// Run a single suite in a fresh process for comparable process-lifetime peak RSS:
+// dotnet run -c Release --no-build --project benchmark/CellBridge.Benchmarks -- --perf-suite macro
+// Replace macro with onenote, web, lists-pg, or lists-sql. Lists runs both providers.
+// dotnet run -c Release --no-build --project benchmark/CellBridge.Benchmarks -- --change-feed pg
+// Use sql for SQL Server. Both entry points default to all, with cumulative peak RSS.
+// Database cases start disposable Aspire containers and require a working Docker runtime.
+if (args.Length > 0 && args[0] == "--change-feed")
 {
-    await ChangeFeedDiagnostics.RunAsync();
-    return 0;
+    return await ChangeFeedDiagnostics.RunAsync(args[1..]);
+}
+
+if (args.Length > 0 && args[0] == "--perf-suite")
+{
+    return await FormatAndCollaborationDiagnostics.RunAsync(args[1..]);
 }
 
 var inspect = args.Any(argument => argument is "--list" or "--help" or "-h");

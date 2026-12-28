@@ -45,7 +45,7 @@ public sealed record DocumentPackage(Guid ResourceId, long LifecycleGeneration,
         (!IsOpaqueHostContent || ContentSha256 is not null && ZipIndexSha256 is null && HostFileExtension is null) &&
         (!IsOneNoteOnline || HostFileExtension is ".one" or ".onetoc2") &&
         (HostFileExtension is null || HostFileValidation.IsSupported(HostFileExtension) &&
-            ContentSha256 is not null && ZipIndexSha256 is null);
+            (IsOneNoteOnline || ContentSha256 is not null) && ZipIndexSha256 is null);
 
     internal void ValidateDescriptor(long maxDocumentBytes)
     {

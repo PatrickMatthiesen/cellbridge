@@ -20,11 +20,9 @@ internal static class MacroPackageValidation
         value.Contains("macrosheet", StringComparison.OrdinalIgnoreCase) ||
         value.Contains("activeX", StringComparison.OrdinalIgnoreCase);
 
-    internal static ValidatedMacroPackage Inspect(OfficeDocumentFormat format, string mainPart,
-        IEnumerable<string> partPaths, Func<string, XmlReader> openPart, CancellationToken ct,
-        Func<string, string> partDigest)
+    internal static ValidatedMacroPackage ComputeEnvelope(OfficeDocumentFormat format, string mainPart,
+        VbaGraph graph, Func<string, string> partDigest)
     {
-        var graph = ReadGraph(partPaths, openPart, ct);
         var envelope = new
         {
             MainPart = mainPart,

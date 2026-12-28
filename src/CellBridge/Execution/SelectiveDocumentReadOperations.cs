@@ -30,6 +30,39 @@ public sealed partial class CellBridgeDocumentService
         return (observed, participant => Access(participant, observed));
     }
 
+    // The catalog already selected this exact package. Check access before reading and
+    // verify the current revision, lifecycle and grants again before returning any bytes.
+    internal async ValueTask<byte[]?> ReadBoundedDocumentAsync(DocumentHead observed, CellBridgeActor actor,
+        int maximumBytes, CancellationToken cancellationToken)
+    {
+        var head = await ReadAuthorizedMetadataAsync(observed, actor, cancellationToken);
+        var package = head.Package;
+        if (head.PathKey != observed.PathKey || package != observed.Package || package.Length > maximumBytes) return null;
+        if (package.RevisionNumber != head.LatestRevisionNumber)
+            throw new StorageCorruptionException("The current package disagrees with the latest revision number.");
+
+        var bytes = new byte[checked((int)package.Length)];
+        await using (var content = await provider.OpenSelectedPackageAsync(head, package, cancellationToken,
+            includeZipIndex: false))
+        {
+            await content.ReadExactlyAsync(bytes, cancellationToken);
+        }
+
+        // Reading the stream can block. Recheck access, lifecycle, path, and revision after the bytes have been read.
+        var current = await CurrentAsync(head.ResourceId, cancellationToken);
+        if (!UsesStoredGrants)
+        {
+            actor = await AuthorizeActorAsync(actor, current, DocumentAccess.Read, cancellationToken, fresh: true);
+            current = await RevalidateReadStateAsync(current, cancellationToken) ?? throw MissingDocument();
+        }
+        Demand(actor, current, DocumentAccess.Read);
+        if (!SameReadIdentity(head, current) || current.PathKey != head.PathKey ||
+            current.Package != package)
+            return null;
+
+        return bytes;
+    }
+
     internal async ValueTask<DocumentHead> ReadAuthorizedMetadataAsync(DocumentHead observed, CellBridgeActor actor,
         CancellationToken cancellationToken)
     {

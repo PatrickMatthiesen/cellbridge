@@ -71,7 +71,7 @@ internal static partial class BrowserDocumentEndpoints
             var snapshot = await store.ReadAsync(key, ct) ?? EmptyDiscussion;
             head = await RecheckDiscussionAsync(documents, actor, key, ct);
             if (route.CheckFormat(head) is { } changedFormat) return changedFormat;
-            var access = await RequireAccessAsync(documents, actor, head, DocumentAccess.Read, ct);
+            var access = await RequireFreshDiscussionAccessAsync(documents, actor, head, DocumentAccess.Read, ct);
 
             if (command.Action == "readNotice")
                 return await ReadNoticeAsync(store, key, snapshot, actor, command.Notice, RecheckReadAsync, ct);
@@ -84,11 +84,25 @@ internal static partial class BrowserDocumentEndpoints
                 var canWrite = access.HasFlag(DocumentAccess.Write);
                 var candidates = canPost ? await DiscussionCandidatesAsync(documents, head, actor, directory, ct) : [];
                 var reviewers = canWrite && !route.IsNote ? await EligibleReviewersAsync(documents, head, actor, candidates, policy, ct) : [];
-                var latest = await RecheckDiscussionAsync(documents, actor, key, ct);
-                var currentAccess = await RequireAccessAsync(documents, actor, latest, DocumentAccess.Read, ct);
-                if (!SameDiscussionAuthority(head, latest) || access != currentAccess ||
-                    canPost != await CanPostDiscussionAsync(latest, actor, currentAccess, policy, ct))
-                    return DiscussionConflict();
+                var hadPostReadIo = !documents.UsesStoredGrants ||
+                    (!canWrite && policy is not null) ||
+                    (canPost && directory is not null) ||
+                    (canWrite && !route.IsNote && policy is not null && candidates.Length > 0);
+                DocumentHead latest;
+                DocumentAccess currentAccess;
+                if (hadPostReadIo)
+                {
+                    latest = await RecheckDiscussionAsync(documents, actor, key, ct);
+                    currentAccess = await RequireFreshDiscussionAccessAsync(documents, actor, latest, DocumentAccess.Read, ct);
+                    if (!SameDiscussionAuthority(head, latest) || access != currentAccess ||
+                        canPost != await CanPostDiscussionAsync(latest, actor, currentAccess, policy, ct))
+                        return DiscussionConflict();
+                }
+                else
+                {
+                    latest = head;
+                    currentAccess = access;
+                }
                 var documentVersion = Version(latest.Package);
                 return Results.Json(new
                 {
@@ -124,7 +138,7 @@ internal static partial class BrowserDocumentEndpoints
             {
                 var current = await RecheckDiscussionAsync(documents, actor, key, token);
                 if (route.CheckFormat(current) is not null) throw new KeyNotFoundException();
-                await RequireAccessAsync(documents, actor, current, DocumentAccess.Read, token);
+                await RequireFreshDiscussionAccessAsync(documents, actor, current, DocumentAccess.Read, token);
             }
         }
         catch (DiscussionChangedException change)
@@ -274,7 +288,7 @@ internal static partial class BrowserDocumentEndpoints
         async ValueTask RecheckPostAsync(CancellationToken token)
         {
             var latest = await RecheckDiscussionAsync(documents, actor, key, token);
-            var access = await RequireAccessAsync(documents, actor, latest, DocumentAccess.Read, token);
+            var access = await RequireFreshDiscussionAccessAsync(documents, actor, latest, DocumentAccess.Read, token);
             if (!await CanPostDiscussionAsync(latest, actor, access, policy, token)) throw new UnauthorizedAccessException();
             if (!SameDiscussionAuthority(head, latest)) throw new DiscussionChangedException();
             if (creating && latest.Package != head.Package) throw new DiscussionChangedException(anchorChanged: true);
@@ -288,7 +302,7 @@ internal static partial class BrowserDocumentEndpoints
             var afterDirectory = await RecheckDiscussionAsync(documents, actor, key, token);
             if (!SameDiscussionAuthority(latest, afterDirectory)) throw new DiscussionChangedException();
             if (creating && afterDirectory.Package != latest.Package) throw new DiscussionChangedException(anchorChanged: true);
-            access = await RequireAccessAsync(documents, actor, afterDirectory, DocumentAccess.Read, token);
+            access = await RequireFreshDiscussionAccessAsync(documents, actor, afterDirectory, DocumentAccess.Read, token);
             if (!await CanPostDiscussionAsync(afterDirectory, actor, access, policy, token)) throw new UnauthorizedAccessException();
         }
 
@@ -347,7 +361,7 @@ internal static partial class BrowserDocumentEndpoints
             try
             {
                 head = await RecheckDiscussionAsync(documents, actor, item.Key, ct);
-                await RequireAccessAsync(documents, actor, head, DocumentAccess.Read, ct);
+                await RequireFreshDiscussionAccessAsync(documents, actor, head, DocumentAccess.Read, ct);
             }
             catch (Exception exception) when (exception is KeyNotFoundException or UnauthorizedAccessException or
                 HttpRequestException { StatusCode: System.Net.HttpStatusCode.Forbidden })
@@ -394,7 +408,10 @@ internal static partial class BrowserDocumentEndpoints
             try
             {
                 var person = new CellBridgeActor(candidate);
-                if ((await documents.GetAccessAsync(person, head, ct)).HasFlag(DocumentAccess.Read))
+                var access = documents.UsesStoredGrants
+                    ? documents.Access(person, head)
+                    : await documents.GetAccessAsync(person, head, ct);
+                if (access.HasFlag(DocumentAccess.Read))
                     result.Add(candidate with { DisplayName = DiscussionName(candidate.DisplayName) });
             }
             catch (Exception exception) when (exception is UnauthorizedAccessException or KeyNotFoundException or
@@ -412,6 +429,17 @@ internal static partial class BrowserDocumentEndpoints
         var head = await documents.GetDocumentMetadataAsync(key.ResourceId, actor, ct);
         if (head.IsDeleted || head.ReplacedBy is not null || DiscussionKey(head) != key) throw new KeyNotFoundException();
         return head;
+    }
+
+    // Stored-grant hosts already loaded the latest grants in RecheckDiscussionAsync immediately prior.
+    private static ValueTask<DocumentAccess> RequireFreshDiscussionAccessAsync(CellBridgeDocumentService documents,
+        CellBridgeActor actor, DocumentHead head, DocumentAccess required, CancellationToken ct)
+    {
+        if (!documents.UsesStoredGrants)
+            return RequireAccessAsync(documents, actor, head, required, ct);
+        var access = documents.Access(actor, head);
+        if (!access.HasFlag(required)) throw new UnauthorizedAccessException();
+        return ValueTask.FromResult(access);
     }
 
     private static bool SameDiscussionAuthority(DocumentHead previous, DocumentHead current) =>

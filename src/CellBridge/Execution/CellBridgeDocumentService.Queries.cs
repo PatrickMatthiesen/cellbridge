@@ -26,7 +26,7 @@ public sealed partial class CellBridgeDocumentService
         if (kind == DocumentPartitionKind.FileContents && state.Package.IsOneNoteOnline)
         {
             if (unsupportedControls) return new(FileQueryResponseBuilder.Unsupported(operation.RequestId), state);
-            try { return await QueryOneNoteAsync(id, operation, actor, expectedPackage, revisionNumber, cancellationToken); }
+            try { return await QueryOneNoteAsync(id, operation, actor, expectedPackage, revisionNumber, cancellationToken, querySpool); }
             catch (KeyNotFoundException) when (revisionNumber.HasValue) { return await MissingRevisionAsync(); }
         }
         if (kind == DocumentPartitionKind.EditorsTable)

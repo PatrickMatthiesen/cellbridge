@@ -212,6 +212,35 @@ public sealed partial class LibraryIntegrationTests
         Assert.Contains("No matching notes", await writer.GetStringAsync("/library/notes"));
     }
 
+    [Fact]
+    public async Task NotesWindowSkipsPerNoteMetadataReadsForUnauthorizedAndBoundsRechecks()
+    {
+        NoteScanRepository repository = null!;
+        await using var fixture = await Fixture.Start(decorate: inner => repository = new(inner));
+        var service = fixture.Service;
+        var readable = new List<DocumentHead>();
+        for (var i = 0; i < NoteDiscovery.WindowSize; i++)
+            readable.Add(await CreateNote(service, $"Note{i:D2}.md", $"body {i} #perf"));
+
+        var outsider = new CellBridgeActor(new("outsider", "outsider", "Outsider"));
+        repository.ResetCounts();
+        var (hidden, _) = await NoteDiscovery.ReadWindowAsync(service, outsider, null, "body", null, null, CancellationToken.None);
+        Assert.Empty(hidden);
+        Assert.Equal(0, repository.HeadReads);
+        Assert.Equal(0, repository.RevisionReads);
+        Assert.Empty(repository.Opened);
+
+        foreach (var note in readable) await GrantNoteRead(service, note);
+        var readerActor = new CellBridgeActor(NoteReader);
+        repository.ResetCounts();
+        var (visible, _) = await NoteDiscovery.ReadWindowAsync(service, readerActor, null, "body", null, null, CancellationToken.None);
+        Assert.Equal(NoteDiscovery.WindowSize, visible.Count);
+        // Exactly 1 post-read FindAsync recheck per readable note and 0 ReadRevisionAsync calls.
+        Assert.Equal(NoteDiscovery.WindowSize, repository.HeadReads);
+        Assert.Equal(0, repository.RevisionReads);
+        Assert.Equal(NoteDiscovery.WindowSize, repository.Opened.Count);
+    }
+
     private static async Task<DocumentHead> CreateNote(CellBridgeDocumentService service, string name, string text) =>
         (await service.CreateAsync("/shared/" + Uri.EscapeDataString(name), Encoding.UTF8.GetBytes(text), NoteOwner))!;
 
@@ -230,6 +259,27 @@ public sealed partial class LibraryIntegrationTests
         public List<int> Limits { get; } = [];
         public List<Guid> Opened { get; } = [];
         public bool Unavailable { get; set; }
+        public int HeadReads { get; private set; }
+        public int RevisionReads { get; private set; }
+
+        public void ResetCounts()
+        {
+            Opened.Clear();
+            HeadReads = 0;
+            RevisionReads = 0;
+        }
+
+        public override ValueTask<DocumentHead?> FindAsync(DocumentIdentity identity, CancellationToken ct = default)
+        {
+            HeadReads++;
+            return base.FindAsync(identity, ct);
+        }
+
+        public override ValueTask<DocumentRevisionSelection?> ReadRevisionAsync(Guid id, ulong number, CancellationToken ct = default)
+        {
+            RevisionReads++;
+            return base.ReadRevisionAsync(id, number, ct);
+        }
 
         public override ValueTask<IReadOnlyList<DocumentHead>> ListAfterAsync(DocumentCatalogKey? after, int limit,
             CancellationToken ct = default)
