@@ -612,9 +612,8 @@ internal static partial class BrowserDocumentEndpoints
     private static IResult? CheckFormat(DocumentHead head, DocumentFormat format)
     {
         var extension = OfficeDocumentFormat.ForPath(head.Path)?.Extension;
-        if (extension == format.Extension || format.Extension == ".xlsx" && extension == ".xlsm")
-            return null;
-        var supported = format.Extension == ".xlsx" ? ".xlsx and .xlsm" : format.Extension;
+        if (extension is not null && format.SupportsExtension(extension)) return null;
+        var supported = format.MacroExtension is { } macro ? $"{format.Extension} and {macro}" : format.Extension;
         return Error(StatusCodes.Status415UnsupportedMediaType, $"The browser editor supports {supported} {format.Kind}s.");
     }
 
@@ -638,7 +637,20 @@ internal static partial class BrowserDocumentEndpoints
         Results.Json(new { error }, JsonSerializerOptions.Web, statusCode: statusCode);
 
     private sealed record DocumentFormat(string Kind, string Extension, string DesktopApp, int MaxRequestBytes,
-        string RequestLimit, string InvalidEditMessage);
+        string RequestLimit, string InvalidEditMessage)
+    {
+        internal string? MacroExtension => Extension switch
+        {
+            ".docx" => ".docm",
+            ".xlsx" => ".xlsm",
+            ".pptx" => ".pptm",
+            _ => null,
+        };
+
+        internal bool SupportsExtension(string extension) =>
+            Extension.Equals(extension, StringComparison.OrdinalIgnoreCase) ||
+            MacroExtension?.Equals(extension, StringComparison.OrdinalIgnoreCase) == true;
+    }
     private sealed record DocumentView(string Name, string Version, bool CanWrite, string CsrfToken, string? MergeScope,
         string? PresenceScope, DocumentPackage Package, string ApiPath, string? DraftScope);
 

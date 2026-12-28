@@ -80,9 +80,7 @@ internal sealed class ExcelPackage : IDisposable
             MacroEnabled = format.Format?.MacroEnabled == true;
             if (MacroEnabled)
             {
-                var macros = MacroPackageValidation.Inspect(format.Format!, _workbookPart, _zip.PartPaths,
-                    part => LoadPart(part).CreateReader(), CancellationToken.None);
-                _macroReadOnly = macros.ReadOnly;
+                _macroReadOnly = OfficeMacroPackage.RequiresReadOnly(_zip.PartPaths, part => LoadPart(part).CreateReader());
             }
             _workbookRelationships = RelationshipsPath(_workbookPart);
             var workbook = Root(_workbookPart, S + "workbook");

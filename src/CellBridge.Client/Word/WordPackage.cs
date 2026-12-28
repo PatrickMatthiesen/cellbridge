@@ -20,6 +20,7 @@ internal sealed class WordPackage : IDisposable
     private readonly RawOfficeZip _zip;
     private readonly string _documentPart;
     private readonly string? _stylesPart;
+    internal bool MacroReadOnly { get; }
     private string? _commentsPart;
     private readonly XDocument _document;
     private readonly Dictionary<string, XDocument> _changes = new(StringComparer.OrdinalIgnoreCase);
@@ -35,8 +36,8 @@ internal sealed class WordPackage : IDisposable
             throw new InvalidDataException("The Word document exceeds the package size limit.");
     }
 
-    internal sealed record PartNames(string Document, string? Styles, string? Comments);
-    internal PartNames Parts => new(_documentPart, _stylesPart, _commentsPart);
+    internal sealed record PartNames(string Document, string? Styles, string? Comments, bool MacroReadOnly);
+    internal PartNames Parts => new(_documentPart, _stylesPart, _commentsPart, MacroReadOnly);
 
     internal WordPackage(RawOfficeZip.Snapshot snapshot, PartNames? parts = null)
     {
@@ -45,7 +46,7 @@ internal sealed class WordPackage : IDisposable
         _zip = snapshot.Open(ZipLimits, _budget);
         try
         {
-            (_documentPart, _stylesPart, _commentsPart) = parts ?? FindParts(_zip, _budget);
+            (_documentPart, _stylesPart, _commentsPart, MacroReadOnly) = parts ?? FindParts(_zip, _budget);
             _document = _zip.ReadXml(_documentPart, _budget);
             W = _document.Root?.Name.Namespace ?? XNamespace.None;
             if ((W.NamespaceName is not Transitional and not Strict) || _document.Root?.Name != W + "document")
@@ -70,10 +71,13 @@ internal sealed class WordPackage : IDisposable
             {
                 MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013),
             });
-            if (package.DocumentType != WordprocessingDocumentType.Document || package.MainDocumentPart is not { } main)
-                throw new InvalidDataException("Expected a .docx document with a main Word part.");
+            if (package.DocumentType is not (WordprocessingDocumentType.Document or WordprocessingDocumentType.MacroEnabledDocument) ||
+                package.MainDocumentPart is not { } main)
+                throw new InvalidDataException("Expected a .docx or .docm document with a main Word part.");
             return new(PartName(main), main.StyleDefinitionsPart is { } styles ? PartName(styles) : null,
-                main.WordprocessingCommentsPart is { } comments ? PartName(comments) : null);
+                main.WordprocessingCommentsPart is { } comments ? PartName(comments) : null,
+                package.DocumentType == WordprocessingDocumentType.MacroEnabledDocument &&
+                    OfficeMacroPackage.RequiresReadOnly(main, zip, budget, ZipLimits.MaxXmlDepth));
         }
         catch (Exception exception) when (exception is not InvalidDataException &&
             exception is OpenXmlPackageException or XmlException or IOException or ArgumentException or FormatException or InvalidOperationException)

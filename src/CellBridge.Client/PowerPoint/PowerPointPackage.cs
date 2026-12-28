@@ -37,8 +37,10 @@ internal sealed partial class PowerPointPackage : IDisposable
     private sealed record Shape(uint Id, XElement Element, XElement Properties);
     internal sealed record TextTarget(string SlideIdentity, string? Identity, string? Text, string? Markup);
 
-    internal PowerPointPackage(RawOfficeZip.Snapshot snapshot) : this(snapshot, new PackageMemoryBudget(Limits.MaxSessionBytes))
+    internal PowerPointPackage(RawOfficeZip.Snapshot snapshot, bool macroReadOnly = false)
+        : this(snapshot, new PackageMemoryBudget(Limits.MaxSessionBytes))
     {
+        MacroReadOnly = macroReadOnly;
     }
 
     private PowerPointPackage(RawOfficeZip.Snapshot snapshot, PackageMemoryBudget budget)
@@ -89,6 +91,7 @@ internal sealed partial class PowerPointPackage : IDisposable
     }
 
     internal string PresentationPart { get; }
+    internal bool MacroReadOnly { get; private set; }
     internal bool HasChanges => _changed.Count != 0 || _removed.Count != 0;
 
     private const string SizeError = "The presentation exceeds the package size limit.";
@@ -121,7 +124,7 @@ internal sealed partial class PowerPointPackage : IDisposable
             var manifest = OfficePackageView.ReadManifest(_zip, _budget, _maxXmlDepth);
             using var view = OfficePackageView.Open(_zip, _budget, manifest);
             using var document = PresentationDocument.Open(view, settings);
-            ValidatePresentationPart(document);
+            ValidatePresentationPart(document, manifest);
             _loaded.Add(ContentTypes, manifest);
             return;
         }
@@ -131,16 +134,24 @@ internal sealed partial class PowerPointPackage : IDisposable
         ValidatePresentationPart(snapshot);
     }
 
-    private void ValidatePresentationPart(PresentationDocument document)
+    private void ValidatePresentationPart(PresentationDocument document, XDocument? manifest = null)
     {
-        if (document.DocumentType != PresentationDocumentType.Presentation ||
-            document.PresentationPart?.Uri.OriginalString != "/" + PresentationPart)
-            throw new InvalidDataException("The package must be a .pptx presentation.");
+        if (document.DocumentType is not (PresentationDocumentType.Presentation or PresentationDocumentType.MacroEnabledPresentation) ||
+            document.PresentationPart is not { } main || main.Uri.OriginalString != "/" + PresentationPart)
+            throw new InvalidDataException("The package must be a .pptx or .pptm presentation.");
+        MacroReadOnly = document.DocumentType == PresentationDocumentType.MacroEnabledPresentation &&
+            OfficeMacroPackage.RequiresReadOnly(main, _zip, _budget, _maxXmlDepth, manifest);
+    }
+
+    private void RequireMacroEditsAllowed()
+    {
+        if (MacroReadOnly)
+            throw new InvalidOperationException(OfficeMacroPackage.ReadOnlyMessage);
     }
 
     internal bool IsReadOnly()
     {
-        if (_zip.ContainsPathPrefix("_xmlsignatures/") || Relationships("").Any(relationship =>
+        if (MacroReadOnly || _zip.ContainsPathPrefix("_xmlsignatures/") || Relationships("").Any(relationship =>
                 ((string?)relationship.Attribute("Type"))?.Contains("/digital-signature/", StringComparison.OrdinalIgnoreCase) == true) ||
             Root(ContentTypes, Ct + "Types").Elements().Any(element =>
                 ((string?)element.Attribute("ContentType"))?.Contains("digital-signature", StringComparison.OrdinalIgnoreCase) == true) ||
@@ -192,6 +203,7 @@ internal sealed partial class PowerPointPackage : IDisposable
 
     internal void SetShapeText(uint slideId, uint shapeId, string text)
     {
+        RequireMacroEditsAllowed();
         var slide = GetSlide(slideId);
         var shape = EditableShape(slide, shapeId);
         var body = shape.Element.Element(P + "txBody")!;

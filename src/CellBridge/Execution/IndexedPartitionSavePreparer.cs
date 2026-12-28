@@ -433,8 +433,23 @@ public static class IndexedPartitionSavePreparer
                     {
                         zipIndex = await OfficePackageValidation.ValidateChunkedDocumentAsync(
                             chunkStream, head.Path, limits.MaxDocumentBytes, preparation.CurrentZipIndex, cancellationToken);
-                        MacroPackageValidation.RequireUnchanged(preparation.CurrentZipIndex?.MacroPackage, zipIndex.MacroPackage,
-                            head.Package.PackageDigest != packageDigest);
+                        await using var preserved = await PreservedMacroFile.PrepareAsync(preparation, chunkStream,
+                            zipIndex.MacroPackage, head.Package.PackageDigest != packageDigest, source, content, limits, cancellationToken);
+                        if (preserved is not null)
+                        {
+                            if (writeContext is not null || historicalPackage is not null || redirectsRevision ||
+                                fileCell != head.Package.Root.Cell || resolvedCells.Count != 1 || storageManifest.Roots.Count != 1)
+                                throw new InvalidDataException("VBA preservation requires a new revision of a single file cell.");
+
+                            var graph = new WholeFileGraph(fileCell);
+                            var (replacement, elements) = await graph.ReplaceFileRootAsync(operation.RequestId,
+                                before.Knowledge, preserved, put, incoming, updates, resolved.Revision, cancellationToken);
+                            // The original request identifies the receipt. Revalidate the transformed graph and
+                            // all mapping preconditions against this same snapshot, using only the verified file.
+                            return await PrepareCoreAsync(preparation with { Graph = null }, replacement, elements, admission,
+                                attributes, source, content, limits, cancellationToken, new(identity.Operation, identity.Digest),
+                                canAppend, null, preserved.File);
+                        }
                     }
                     else
                     {
@@ -522,7 +537,10 @@ public static class IndexedPartitionSavePreparer
                 .Select(serial => new GraphSerialRange(serial.Guid, serial.Value, serial.Value))
                 .Concat(updates.Where(mapping => !mapping.Serial.IsNull).Select(mapping => new GraphSerialRange(mapping.Serial.Guid, mapping.Serial.Value, mapping.Serial.Value)))
                 .Append(new(selected.SerialNumber.Guid, selected.SerialNumber.Value, selected.SerialNumber.Value)));
-            var response = Response(operation.RequestId, before, put, selected, admitted.Values, addedIds, ranges, knowledge);
+            // A client cannot have knowledge of the server-generated elements in a rewritten file.
+            var response = validatedFile is null || identity.Operation.Family != SaveOperationFamily.Protocol
+                ? Response(operation.RequestId, before, put, selected, admitted.Values, addedIds, ranges, knowledge)
+                : Response(operation.RequestId, before, put, selected, [], [], [], knowledge);
             if (canAppend is not null && !canAppend(response.DataElementPackage))
                 return Reject(operation.RequestId, CellErrorCode.RequestNotSupported, "The save response exceeds the combined response budget.");
             var responseBytes = response.ToByteArray();

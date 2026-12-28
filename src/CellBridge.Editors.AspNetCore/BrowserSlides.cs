@@ -124,15 +124,18 @@ internal static partial class BrowserSlides
                 MaxCharactersInPart = Limits.MaxPartBytes,
                 MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013)
             });
-            if (package.DocumentType != PresentationDocumentType.Presentation || package.PresentationPart is not { } main)
-                throw new InvalidDataException("Open a .pptx presentation to use the browser editor.");
-            return action(new Deck(main, zip, budget, manifest));
+            if (package.DocumentType is not (PresentationDocumentType.Presentation or PresentationDocumentType.MacroEnabledPresentation) ||
+                package.PresentationPart is not { } main)
+                throw new InvalidDataException("Open a .pptx or .pptm presentation to use the browser editor.");
+            var macroReadOnly = package.DocumentType == PresentationDocumentType.MacroEnabledPresentation &&
+                OfficeMacroPackage.RequiresReadOnly(main, zip, budget, Limits.MaxXmlDepth, manifest);
+            return action(new Deck(main, zip, budget, manifest, macroReadOnly));
         }
         catch (Exception error) when (error is not InvalidDataException && error is
             (XmlException or IOException or ArgumentException or InvalidOperationException or FormatException or
                 OverflowException or NotSupportedException or OpenXmlPackageException))
         {
-            throw new InvalidDataException("Open a valid, unencrypted .pptx within the browser's package limits.", error);
+            throw new InvalidDataException("Open a valid, unencrypted .pptx or .pptm within the browser's package limits.", error);
         }
     }
 

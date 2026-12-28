@@ -40,6 +40,7 @@ internal sealed partial class PowerPointPackage
 
     internal uint AddSlide(string layout)
     {
+        RequireMacroEditsAllowed();
         var id = _slides.Keys.DefaultIfEmpty(255u).Max() + 1;
         if (id >= 2147483648)
         {
@@ -68,6 +69,7 @@ internal sealed partial class PowerPointPackage
 
     internal void DeleteSlide(uint id)
     {
+        RequireMacroEditsAllowed();
         var slide = GetSlide(id);
         var notes = FindRelatedPart(slide.Part, "notesSlide");
         if (notes is not null)

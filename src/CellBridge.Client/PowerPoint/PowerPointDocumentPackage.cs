@@ -23,7 +23,7 @@ internal static class PowerPointDocumentPackage
 
     internal static (PowerPointDocumentResult Result, OfficePackageUpdate? UpdatedPackage) ExecuteSnapshot(PowerPointPresentation input,
         PowerPointDocumentCommand command, string version, bool canEdit, CancellationToken cancellationToken) =>
-        ExecuteCore(() => new PowerPointPackage(input.Snapshot), static package => package.SaveForSession(),
+        ExecuteCore(input.OpenPackage, static package => package.SaveForSession(),
             command, version, canEdit, cancellationToken, input);
 
     internal static bool IsRead(PowerPointDocumentOperation operation) =>
@@ -109,7 +109,8 @@ internal static class PowerPointDocumentPackage
             }
             if (!canEdit)
                 return (new(PowerPointDocumentStatus.Unsupported,
-                    "Signed or protected presentations cannot be edited.", version, false), null);
+                    package.MacroReadOnly ? OfficeMacroPackage.ReadOnlyMessage : "Signed or protected presentations cannot be edited.",
+                    version, false), null);
 
             switch (command.Operation)
             {

@@ -48,7 +48,7 @@ internal static partial class BrowserSlides
         private XElement? _blankSlide;
         private int _nextSlideNumber = 1;
 
-        internal Deck(PresentationPart main, RawOfficeZip zip, PackageMemoryBudget budget, XDocument manifest)
+        internal Deck(PresentationPart main, RawOfficeZip zip, PackageMemoryBudget budget, XDocument manifest, bool macroReadOnly)
         {
             _zip = zip;
             _budget = budget;
@@ -75,7 +75,7 @@ internal static partial class BrowserSlides
             _width = width / EmuPerPoint;
             _height = height / EmuPerPoint;
 
-            _locked = _zip.ContainsPathPrefix("_xmlsignatures/") ||
+            _locked = macroReadOnly || _zip.ContainsPathPrefix("_xmlsignatures/") ||
                 rootRelationships.Elements(Relationships + "Relationship").Any(element =>
                     ((string?)element.Attribute("Type"))?.Contains("/digital-signature/", StringComparison.OrdinalIgnoreCase) == true) ||
                 _types.Elements().Any(element =>

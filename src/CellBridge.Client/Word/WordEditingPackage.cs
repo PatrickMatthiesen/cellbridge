@@ -32,8 +32,8 @@ internal static partial class WordEditingPackage
     private static readonly XNamespace Relationships = "http://schemas.openxmlformats.org/package/2006/relationships";
     private static readonly XNamespace ContentTypes = "http://schemas.openxmlformats.org/package/2006/content-types";
     private static readonly XNamespace MarkupCompatibility = "http://schemas.openxmlformats.org/markup-compatibility/2006";
-    private const string ProjectionPackageError = "Open a valid, unencrypted .docx within the browser's package limits.";
-    private const string ReviewPackageError = "Open a valid, unencrypted .docx within the Word review package limits.";
+    private const string ProjectionPackageError = "Open a valid, unencrypted .docx or .docm within the browser's package limits.";
+    private const string ReviewPackageError = "Open a valid, unencrypted .docx or .docm within the Word review package limits.";
     private static readonly OfficePackageLimits ProjectionLimits = new()
     {
         MaxPackageBytes = 32 * 1024 * 1024,
@@ -188,7 +188,8 @@ internal static partial class WordEditingPackage
                 MaxCharactersInPart = limits.MaxPartBytes,
                 MarkupCompatibilityProcessSettings = new(MarkupCompatibilityProcessMode.NoProcess, FileFormatVersions.Office2013)
             });
-            if (package.DocumentType != WordprocessingDocumentType.Document || package.MainDocumentPart is not { } main)
+            if (package.DocumentType is not (WordprocessingDocumentType.Document or WordprocessingDocumentType.MacroEnabledDocument) ||
+                package.MainDocumentPart is not { } main)
                 throw new InvalidDataException();
 
             _documentPath = PartPath(main);
@@ -206,7 +207,9 @@ internal static partial class WordEditingPackage
                 throw new InvalidDataException();
             LoadNumbering(main.NumberingDefinitionsPart);
 
-            _locked = _zip.ContainsPathPrefix("_xmlsignatures/") || _rootRelationships.Root!.Elements().Any(relationship =>
+            var macroReadOnly = package.DocumentType == WordprocessingDocumentType.MacroEnabledDocument &&
+                OfficeMacroPackage.RequiresReadOnly(main, zip, budget, limits.MaxXmlDepth, _types);
+            _locked = macroReadOnly || _zip.ContainsPathPrefix("_xmlsignatures/") || _rootRelationships.Root!.Elements().Any(relationship =>
                 ((string?)relationship.Attribute("Type"))?.StartsWith(Relationships.NamespaceName + "/digital-signature/",
                     StringComparison.Ordinal) == true) || _types.Root!.Elements().Any(type =>
                 ((string?)type.Attribute("ContentType"))?.Contains("digital-signature", StringComparison.OrdinalIgnoreCase) == true);
