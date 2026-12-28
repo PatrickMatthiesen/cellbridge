@@ -197,8 +197,7 @@ internal sealed class OfficeRevisionSession<T> where T : class
             if (!RememberPending(proposal))
                 throw;
             return new(OfficeWriteStatus.OutcomeUnknown, Current.Revision, [],
-                Detail: $"The original upload may have been applied. {CellBridgeDocumentSession.DescribeSaveFailure(error.InnerException ?? error)} " +
-                    "The proposal is still pending. Use RetryPendingCommitAsync() to retry it. A new edit could duplicate the change.");
+                Detail: CellBridgeDocumentSession.DescribePendingOfficeSave(error));
         }
         catch
         {

@@ -1277,6 +1277,10 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
         _ => "The request failed before a usable response was available.",
     };
 
+    internal static string DescribePendingOfficeSave(IOException error) =>
+        $"The original upload may have been applied. {DescribeSaveFailure(error.InnerException ?? error)} " +
+        "The proposal is still pending. Use RetryPendingCommitAsync() to retry it. A new edit could duplicate the change.";
+
     private static IOException UnknownSaveOutcome(Exception error) =>
         new($"The original upload may have been applied. {DescribeSaveFailure(error)} The proposal is still pending. " +
             "Retry on this session with the original revision and package. Submitting a new edit could duplicate the change.", error);

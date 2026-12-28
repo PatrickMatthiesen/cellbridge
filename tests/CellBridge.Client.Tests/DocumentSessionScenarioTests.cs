@@ -1298,7 +1298,8 @@ public sealed class DocumentSessionScenarioTests
         ExcelWriteResult result;
         if (lostReplies == 2)
         {
-            await Assert.ThrowsAsync<IOException>(EditAsync);
+            Assert.Equal(ExcelWriteStatus.OutcomeUnknown, (await EditAsync()).Status);
+            Assert.True(workbook.HasPendingCommit);
             result = await workbook.RetryPendingCommitAsync();
         }
         else
@@ -1306,6 +1307,7 @@ public sealed class DocumentSessionScenarioTests
             result = await EditAsync();
         }
         Assert.Equal(ExcelWriteStatus.OutcomeUnknown, result.Status);
+        Assert.False(workbook.HasPendingCommit);
         Assert.Equal(lostReplies + 1, transport.Payloads.Count);
         Assert.All(transport.Payloads, payload => Assert.Equal(transport.Payloads[0], payload));
         Assert.Equal(document.ContentVersion + 2, (await host.ReadControlAsync(document.ResourceId)).Head.ContentVersion);

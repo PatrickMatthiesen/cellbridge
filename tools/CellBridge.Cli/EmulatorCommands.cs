@@ -36,19 +36,38 @@ static class EmulatorCommands
     internal static async Task<int> SaveAsync(ICellBridgeClientTransport transport, Uri document, uint sheet,
         string address, ExcelCellValue value, CancellationToken ct)
     {
-        await using var session = await CellBridgeDocumentSession.OpenAsync(transport, document,
+        var session = await CellBridgeDocumentSession.OpenAsync(transport, document,
             new() { Mode = CellBridgeDocumentSessionMode.EagerWriter }, ct);
-        var workbook = new ExcelWorkbookSession(session);
-        var result = await workbook.SetCellsAsync(sheet, [new(address, value)], session.Revision,
-            cancellationToken: ct);
-        PrintWrite(result);
-        return result.Status == ExcelWriteStatus.Success ? 0 : 1;
+        try
+        {
+            var workbook = new ExcelWorkbookSession(session);
+            var result = await workbook.SetCellsAsync(sheet, [new(address, value)], session.Revision,
+                cancellationToken: ct);
+            PrintWrite(result, workbook, interactive: false);
+            return result.Status == ExcelWriteStatus.Success ? 0 : 1;
+        }
+        finally { await LeaveWorkbookAsync(session); }
     }
 
     internal static async Task InteractiveAsync(ICellBridgeClientTransport transport, Uri document, CancellationToken ct)
     {
-        await using var session = await CellBridgeDocumentSession.OpenAsync(transport, document,
+        var session = await CellBridgeDocumentSession.OpenAsync(transport, document,
             new() { Mode = CellBridgeDocumentSessionMode.LazyWriter }, ct);
+        try { await RunInteractiveAsync(session, ct); }
+        finally { await LeaveWorkbookAsync(session); }
+    }
+
+    private static async Task LeaveWorkbookAsync(CellBridgeDocumentSession session)
+    {
+        try { await session.DisposeAsync(); }
+        catch (AggregateException)
+        {
+            Console.Error.WriteLine("Warning: Office session cleanup failed. Membership may remain until expiry.");
+        }
+    }
+
+    private static async Task RunInteractiveAsync(CellBridgeDocumentSession session, CancellationToken ct)
+    {
         var workbook = new ExcelWorkbookSession(session);
         PrintHelp();
 
@@ -79,7 +98,7 @@ static class EmulatorCommands
                         break;
                     case "retry":
                         var retried = await workbook.RetryPendingCommitAsync(ct);
-                        PrintWrite(retried);
+                        PrintWrite(retried, workbook);
                         if (retried.Status == ExcelWriteStatus.Success)
                             revision = retried.Revision;
                         break;
@@ -100,7 +119,7 @@ static class EmulatorCommands
                         var set = ParseSheetArguments(arguments, 3);
                         var saved = await workbook.SetCellsAsync(set.Sheet, [new(set.Fields[0], ParseValue(set.Fields[1]))],
                             revision, cancellationToken: ct);
-                        PrintWrite(saved);
+                        PrintWrite(saved, workbook);
                         if (saved.Status == ExcelWriteStatus.Success)
                             revision = saved.Revision;
                         break;
@@ -108,13 +127,13 @@ static class EmulatorCommands
                         var clear = ParseSheetArguments(arguments, 2);
                         var cleared = await workbook.ClearRangeAsync(clear.Sheet, clear.Fields[0], revision,
                             cancellationToken: ct);
-                        PrintWrite(cleared);
+                        PrintWrite(cleared, workbook);
                         if (cleared.Status == ExcelWriteStatus.Success)
                             revision = cleared.Revision;
                         break;
                     case "add-sheet":
                         var added = await workbook.AddSheetAsync(arguments, cancellationToken: ct);
-                        PrintWrite(added);
+                        PrintWrite(added, workbook);
                         if (added.Status == ExcelWriteStatus.Success)
                             revision = added.Revision;
                         break;
@@ -172,10 +191,15 @@ static class EmulatorCommands
     internal static void PrintEditors(CellBridgeDocumentSession session) =>
         Console.WriteLine($"EditorsTable {JsonSerializer.Serialize(session.GetEditors())}");
 
-    private static void PrintWrite(ExcelWriteResult result)
+    private static void PrintWrite(ExcelWriteResult result, ExcelWorkbookSession workbook, bool interactive = true)
     {
         Console.WriteLine($"{result.Status} {result.Revision}");
-        if (result.Detail is not null)
+        if (result.Status == ExcelWriteStatus.OutcomeUnknown && workbook.HasPendingCommit)
+            Console.WriteLine(interactive
+                ? "The upload may have succeeded. Use retry in this session to resend the original proposal. " +
+                    "If you quit, reopen the workbook and inspect it before editing again."
+                : "The upload may have succeeded. Reopen the workbook and inspect the cell before submitting another edit.");
+        else if (result.Detail is not null)
             Console.WriteLine(result.Detail);
         if (result.AddedSheetId is { } sheetId)
             Console.WriteLine($"Added sheet {sheetId}");

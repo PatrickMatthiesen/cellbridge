@@ -196,9 +196,14 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
         {
             (result, committed) = await _document.CommitOfficeUpdateAsync(proposal.Revision, proposal.Package, cancellationToken);
         }
-        catch
+        catch (Exception error)
         {
             _unresolved = _document.HasPendingOfficeUpdate(proposal.Revision, proposal.Package) ? proposal : null;
+            if (_unresolved is { IsTyped: false } && error is IOException lost && !cancellationToken.IsCancellationRequested)
+                return new(CellBridgeCommitStatus.OutcomeUnknown, proposal.Revision)
+                {
+                    Detail = CellBridgeDocumentSession.DescribePendingOfficeSave(lost),
+                };
             throw;
         }
 
