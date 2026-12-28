@@ -603,8 +603,11 @@
         if (item.id === 'document-info') {
             const filename = masthead.querySelector('h1')?.textContent;
             row('Name', filename);
-            row('Type', { word: 'Word document (.docx)', workbook: /\.xlsm$/i.test(filename)
-                ? 'Macro-enabled workbook (.xlsm)' : 'Workbook (.xlsx)', slides: 'Presentation (.pptx)' }[app]);
+            row('Type', {
+                word: /\.docm$/i.test(filename) ? 'Macro-enabled Word document (.docm)' : 'Word document (.docx)',
+                workbook: /\.xlsm$/i.test(filename) ? 'Macro-enabled workbook (.xlsm)' : 'Workbook (.xlsx)',
+                slides: /\.pptm$/i.test(filename) ? 'Macro-enabled presentation (.pptm)' : 'Presentation (.pptx)'
+            }[app]);
             row('Status', (masthead.querySelector('.preview-version-label') ?? masthead.querySelector('.save-status'))?.textContent);
             row('Version', document.body.dataset.previewRevision);
             row('Document ID', document.body.dataset.documentId);

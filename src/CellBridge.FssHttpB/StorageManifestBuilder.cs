@@ -370,6 +370,12 @@ public static class StorageManifestBuilder
         ExGuid rootDeclare,
         ExGuid objectDeclare,
         IEnumerable<ExGuid> objectGroups)
+        => BuildRevisionManifestDataElement(dataElementGuid, serialNumber, revisionId, baseRevisionId,
+            [new RevisionRootReference(rootDeclare, objectDeclare)], objectGroups);
+
+    internal static DataElement BuildRevisionManifestDataElement(
+        ExGuid dataElementGuid, SerialNumber serialNumber, ExGuid revisionId, ExGuid baseRevisionId,
+        IEnumerable<RevisionRootReference> roots, IEnumerable<ExGuid> objectGroups)
     {
         ArgumentNullException.ThrowIfNull(objectGroups);
         var payloadWriter = new BinaryWriterEx();
@@ -381,10 +387,13 @@ public static class StorageManifestBuilder
         baseRevisionId.Serialize(payloadWriter);
 
         // Revision Manifest Root Declare: 16-bit header + Root ExGuid + Object ExGuid.
-        int rootLength = rootDeclare.GetSerializedLength() + objectDeclare.GetSerializedLength();
-        StreamObjectHeaderStart.WriteStart16Bit(payloadWriter, StreamObjectTypeHeaderStart.RevisionManifestRootDeclare, rootLength);
-        rootDeclare.Serialize(payloadWriter);
-        objectDeclare.Serialize(payloadWriter);
+        foreach (var (rootDeclare, objectDeclare) in roots)
+        {
+            int rootLength = rootDeclare.GetSerializedLength() + objectDeclare.GetSerializedLength();
+            StreamObjectHeaderStart.WriteStart16Bit(payloadWriter, StreamObjectTypeHeaderStart.RevisionManifestRootDeclare, rootLength);
+            rootDeclare.Serialize(payloadWriter);
+            objectDeclare.Serialize(payloadWriter);
+        }
 
         // Revision Manifest Object Group References: one object-group ExGuid
         // per reference, in the order supplied by the caller.

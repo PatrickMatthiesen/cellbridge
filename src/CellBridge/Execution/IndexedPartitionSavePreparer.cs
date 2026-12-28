@@ -181,10 +181,10 @@ public static class IndexedPartitionSavePreparer
             var knownDescriptors = MergeKnownElements(descriptors, graphRead?.CurrentElements ?? []);
             if (!incoming.TryGetValue(IndexedDocumentGraph.Capture(put.StorageIndex), out var proposed))
                 return Reject(operation.RequestId, CellErrorCode.ReferencedDataElementNotFound, "Missing uploaded storage index.");
-            var updates = snapshot?.Updates ?? StorageIndexPatch.Read(proposed);
+            var rawUpdates = snapshot?.Updates ?? StorageIndexPatch.Read(proposed);
             var currentMappings = new List<StorageIndexMapping>();
             var currentByKey = new Dictionary<IndexedMappingKey, IndexedStorageMapping>();
-            foreach (var update in updates)
+            foreach (var update in rawUpdates)
                 if (before.StorageIndex is { } currentIndex &&
                     await currentSource.FindMappingAsync(scope, currentIndex, Key(update), cancellationToken) is { } current)
                 {
@@ -199,6 +199,10 @@ public static class IndexedPartitionSavePreparer
                     return Reject(operation.RequestId, CellErrorCode.ReferencedDataElementNotFound, "Missing expected storage index in request package.");
                 expected = StorageIndexPatch.Read(expectedElement);
             }
+            var updates = rawUpdates;
+            if (before.Kind == 0 && identity.Operation.Family == SaveOperationFamily.Protocol &&
+                preparation.CurrentZipIndex?.MacroPackage is { ReadOnly: false } && expected.Count != 0)
+                (updates, expected) = ResolveRevisionEchoes(scope, rawUpdates, expected, currentByKey);
             // Check coherency before resolving references. This also satisfies
             // Favor Coherency Failure Over Not Found (0x08): a missing referenced
             // element cannot mask an already demonstrable mapping conflict.
@@ -210,9 +214,11 @@ public static class IndexedPartitionSavePreparer
             StorageLimits.Check("graph bytes", head.Counters.GraphBytes + addedIds.Sum(id => incoming[id].Data!.LongLength), limits.MaxGraphBytes);
             // MS-FSSHTTPB 2.2.2.1.4 applies only the selected index. Expected mappings
             // constrain target coherency; they do not create stored serial claims.
-            var claims = graphRead?.MappingClaims ?? await source.ReadMappingClaimsAsync(scope, updates.Where(mapping => !mapping.Serial.IsNull)
+            // Validate submitted serial claims even when an echo reuses a persisted mapping.
+            var claims = graphRead?.MappingClaims ?? await source.ReadMappingClaimsAsync(scope, rawUpdates.Where(mapping => !mapping.Serial.IsNull)
                 .Select(mapping => new SerialId(mapping.Serial.Guid, mapping.Serial.Value)).Distinct().ToArray(), cancellationToken);
-            ValidateMappingClaims(updates, claims);
+            ValidateMappingClaims(rawUpdates, claims);
+            var selectedIndexData = ReferenceEquals(updates, rawUpdates) ? proposed.Data : StorageIndexPatch.Serialize(updates);
             ulong knowledge = before.Knowledge;
             foreach (var serial in incoming.Values.Select(element => element.SerialNumber).Concat(updates.Select(mapping => mapping.Serial)))
                 if (serial.Guid == before.Identity.SerialGuid) knowledge = Math.Max(knowledge, serial.Value);
@@ -248,7 +254,7 @@ public static class IndexedPartitionSavePreparer
                 // Validate immutable identities and mapping claims above, then preserve the current version.
                 var unchanged = new DataElement(DataElementType.StorageIndexDataElementData, put.StorageIndex,
                     before.StorageIndexSerial is { } existingSerial ? new(existingSerial.Guid, existingSerial.Value) : SerialNumber.Null)
-                    { Data = proposed.Data };
+                    { Data = selectedIndexData };
                 var known = existing.Values.Select(element => element.Serial).Concat(currentMappings.Select(mapping => new SerialId(mapping.Serial.Guid,mapping.Serial.Value)))
                     .Append(new(unchanged.SerialNumber.Guid,unchanged.SerialNumber.Value)).Where(serial => serial.Guid != Guid.Empty)
                     .Distinct().Select(serial => new GraphSerialRange(serial.Guid,serial.Value,serial.Value)).ToImmutableArray();
@@ -260,7 +266,7 @@ public static class IndexedPartitionSavePreparer
             var proposedWithSerial = incoming[proposedId];
             // Request envelope identities belong to retry receipts. Every accepted map has a server-owned logical token.
             var selected = new DataElement(DataElementType.StorageIndexDataElementData, new(1, Guid.NewGuid()),
-                proposedWithSerial.SerialNumber) { Data = proposedWithSerial.Data };
+                proposedWithSerial.SerialNumber) { Data = selectedIndexData };
             var index = IndexedDocumentGraph.Capture(selected.DataElementExtendedGuid);
             var parsed = before.Kind == 0 ? new IndexedDocumentGraph.ParsedFileElements(ownsBuffers: true) : null;
             var records = incoming.Values.Where(element => element.DataElementType != DataElementType.StorageIndexDataElementData ||
@@ -433,8 +439,23 @@ public static class IndexedPartitionSavePreparer
                     {
                         zipIndex = await OfficePackageValidation.ValidateChunkedDocumentAsync(
                             chunkStream, head.Path, limits.MaxDocumentBytes, preparation.CurrentZipIndex, cancellationToken);
-                        MacroPackageValidation.RequireUnchanged(preparation.CurrentZipIndex?.MacroPackage, zipIndex.MacroPackage,
-                            head.Package.PackageDigest != packageDigest);
+                        await using var preserved = await PreservedMacroFile.PrepareAsync(preparation, chunkStream,
+                            zipIndex.MacroPackage, head.Package.PackageDigest != packageDigest, source, content, limits, cancellationToken);
+                        if (preserved is not null)
+                        {
+                            if (writeContext is not null || historicalPackage is not null || redirectsRevision ||
+                                fileCell != head.Package.Root.Cell || resolvedCells.Count != 1)
+                                throw new InvalidDataException("VBA preservation requires a new revision of a single file cell.");
+
+                            var graph = new WholeFileGraph(fileCell);
+                            var (replacement, elements) = await graph.ReplaceFileRootAsync(scope, operation.RequestId,
+                                before.Knowledge, preserved, put, incoming, rawUpdates, resolved.Revision, cancellationToken);
+                            // The original request identifies the receipt. Revalidate the transformed graph and
+                            // all mapping preconditions against this same snapshot, using only the verified file.
+                            return await PrepareCoreAsync(preparation with { Graph = null }, replacement, elements, admission,
+                                attributes, source, content, limits, cancellationToken, new(identity.Operation, identity.Digest),
+                                canAppend, null, preserved.File);
+                        }
                     }
                     else
                     {
@@ -522,7 +543,10 @@ public static class IndexedPartitionSavePreparer
                 .Select(serial => new GraphSerialRange(serial.Guid, serial.Value, serial.Value))
                 .Concat(updates.Where(mapping => !mapping.Serial.IsNull).Select(mapping => new GraphSerialRange(mapping.Serial.Guid, mapping.Serial.Value, mapping.Serial.Value)))
                 .Append(new(selected.SerialNumber.Guid, selected.SerialNumber.Value, selected.SerialNumber.Value)));
-            var response = Response(operation.RequestId, before, put, selected, admitted.Values, addedIds, ranges, knowledge);
+            // A client cannot have knowledge of the server-generated elements in a rewritten file.
+            var response = validatedFile is null || identity.Operation.Family != SaveOperationFamily.Protocol
+                ? Response(operation.RequestId, before, put, selected, admitted.Values, addedIds, ranges, knowledge)
+                : Response(operation.RequestId, before, put, selected, [], [], [], knowledge);
             if (canAppend is not null && !canAppend(response.DataElementPackage))
                 return Reject(operation.RequestId, CellErrorCode.RequestNotSupported, "The save response exceeds the combined response budget.");
             var responseBytes = response.ToByteArray();
@@ -686,6 +710,33 @@ public static class IndexedPartitionSavePreparer
         mapping.Key.Revision is { } revision ? IndexedDocumentGraph.Restore(revision) : null,
         mapping.Key.Cell is { } cell ? IndexedDocumentGraph.Restore(cell) : null,
         IndexedDocumentGraph.Restore(mapping.Target), new(mapping.Serial.Guid, mapping.Serial.Value));
+
+    private static (IReadOnlyList<StorageIndexMapping> Updates, IReadOnlyList<StorageIndexMapping> Expected) ResolveRevisionEchoes(
+        IndexedGraphScope scope, IReadOnlyList<StorageIndexMapping> updates, IReadOnlyList<StorageIndexMapping> expected,
+        IReadOnlyDictionary<IndexedMappingKey, IndexedStorageMapping> currentByKey)
+    {
+        Dictionary<IndexedMappingKey, int>? expectedPositions = null;
+        StorageIndexMapping[]? restoredUpdates = null;
+        StorageIndexMapping[]? restoredExpected = null;
+        for (int i = 0; i < updates.Count; i++)
+        {
+            var update = updates[i];
+            if (update.Revision is null || update.Target.IsNull) continue;
+            var key = Key(update);
+            if (!currentByKey.TryGetValue(key, out var current) || IsNull(current.Target) ||
+                current.Serial.Guid == Guid.Empty || current.Target == IndexedDocumentGraph.Capture(update.Target)) continue;
+
+            // Only an identical proposal and expectation can be an unchanged echo.
+            expectedPositions ??= Enumerable.Range(0, expected.Count).ToDictionary(position => Key(expected[position]));
+            if (!expectedPositions.TryGetValue(key, out int position) || expected[position] != update) continue;
+            var persisted = Restore(current);
+            if (!WholeFileGraph.NormalizedRevisionTarget(scope, update, persisted.Serial).Equals(persisted.Target)) continue;
+
+            (restoredUpdates ??= updates.ToArray())[i] = persisted;
+            (restoredExpected ??= expected.ToArray())[position] = persisted;
+        }
+        return (restoredUpdates ?? updates, restoredExpected ?? expected);
+    }
 
     // Preparation contains only affected keys. Missing entries still require a provider lookup;
     // successful lookups (including absence) are stable under this immutable logical index.

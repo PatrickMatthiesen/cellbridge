@@ -47,6 +47,7 @@ internal sealed partial class PowerPointPackage
 
     internal void SetSlideNotes(uint slideId, string text)
     {
+        RequireMacroEditsAllowed();
         var slide = GetSlide(slideId);
         var notes = FindRelatedPart(slide.Part, "notesSlide");
         if (notes is null)

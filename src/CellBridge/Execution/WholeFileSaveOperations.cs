@@ -1,8 +1,6 @@
-using System.Collections.Immutable;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
-using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 
@@ -138,19 +136,9 @@ public sealed partial class CellBridgeDocumentService
         else
         {
             var file = before.Partitions.Single(p => p.Kind == 0);
-            var cell = IndexedDocumentGraph.Restore(before.Head.Package.Root.Cell);
-            ExGuid Fresh() => new(1, Guid.NewGuid());
-            var graphIdentity = new StorageManifestBuilder.StableIdentity(Fresh(), Fresh(), Fresh(), Fresh(),
-                Fresh(), Fresh(), Fresh(), cell, Guid.NewGuid());
-            var imported = await FileContentPartitionBuilder.BuildChunkedQueryChangesResponseAsync(
-                1, staged, graphIdentity, file.Knowledge, validatedDoc?.ChunkBoundaries ?? [], cancellationToken);
-            var index = ((QueryChangesSubResponseData)imported.SubResponses[0].Data!).StorageIndexExtendedGuid;
-            var package = imported.DataElementPackage!;
-            var scope = new IndexedGraphScope(resourceId, before.Head.LifecycleGeneration, 0);
-            var keys = IndexedDocumentGraph.ReadMetadata(scope,
-                package.DataElements.Single(element => element.DataElementExtendedGuid.Equals(index))).Mappings.Select(m => m.Key).ToImmutableArray();
+            var graph = new WholeFileGraph(before.Head.Package.Root.Cell);
             var preparation = await provider.Documents.PrepareSaveAsync(resourceId,
-                new(0, identity, keys) { IncludeBindings = true }, cancellationToken) ?? throw TargetChangedOrMissing();
+                new(0, identity, graph.MappingKeys) { IncludeBindings = true }, cancellationToken) ?? throw TargetChangedOrMissing();
             if (preparation.Control.Head.StateVersion != before.Head.StateVersion ||
                 expected is { } selectedVersion && (preparation.Control.Head.LifecycleGeneration != selectedVersion.Lifecycle ||
                     preparation.Control.Head.LatestRevisionNumber != selectedVersion.Revision))
@@ -159,16 +147,23 @@ public sealed partial class CellBridgeDocumentService
                 Demand(actor, preparation.Control.Head, DocumentAccess.Write);
                 throw new WholeFileSaveConflictException("The document changed while preparing the whole-file save.");
             }
-            if (OfficeDocumentFormat.ForPath(before.Head.Path)?.MacroEnabled == true)
+            bool macro = OfficeDocumentFormat.ForPath(before.Head.Path)?.MacroEnabled == true;
+            if (macro)
             {
                 if (preparation.CurrentZipIndex is null && before.Head.Package.ZipIndexSha256 is not null)
                     throw new StorageCorruptionException("The current package is missing its ZIP validation index.");
                 preparation.CurrentZipIndex?.ValidateFor(before.Head.Package, provider.Limits.MaxDocumentBytes);
-                MacroPackageValidation.RequireUnchanged(preparation.CurrentZipIndex?.MacroPackage,
-                    validatedDoc?.MacroPackage, packageChanged: true);
             }
-            var operation = new FsshttpbCellSubRequest(RequestTypes.PutChanges)
-            { RequestId = 1, Data = new PutChangesSubRequestData { StorageIndex = index } };
+            // The receipt identifies the submitted bytes. Only the graph and its validation
+            // index describe the normalized bytes that readers will receive.
+            await using var preserved = macro
+                ? await PreservedMacroFile.PrepareAsync(preparation, staged, validatedDoc?.MacroPackage,
+                    true, provider.Documents, stagingContent, provider.Limits, cancellationToken)
+                : null;
+            var selectedFile = preserved?.File ?? new IndexedPartitionSavePreparer.ValidatedWholeFile(
+                before.Head.Path, length, sha256, validatedDoc);
+            var (operation, package) = await graph.BuildAsync(1, preserved?.Content ?? staged, file.Knowledge,
+                selectedFile, cancellationToken);
             var admission = Admission(actor, before.Head);
             IndexedPreparedSave prepared;
             try
@@ -177,7 +172,7 @@ public sealed partial class CellBridgeDocumentService
                     admission, provider.Documents,
                     stagingContent, provider.Limits,
                     cancellationToken, new DocumentWriteContext(identity, digest, hostLockToken) { ExpectedRevisionNumber = expected?.Revision },
-                    new(before.Head.Path, length, sha256, validatedDoc));
+                    selectedFile);
             }
             catch (StagingAdmissionChangedException)
             {
@@ -190,8 +185,8 @@ public sealed partial class CellBridgeDocumentService
                 throw new DocumentOperationLockException(error);
             }
             publication = prepared.Publication ?? throw new WholeFileSaveConflictException("The whole-file graph could not be prepared.");
-            if (publication.Package is not { } descriptor || descriptor.Length != length || descriptor.ContentSha256 != sha256)
-                throw new StorageCorruptionException("The prepared graph does not reproduce the supplied package.");
+            if (publication.Package is not { } descriptor || descriptor.Length != selectedFile.Length || descriptor.ContentSha256 != selectedFile.Sha256)
+                throw new StorageCorruptionException("The prepared graph does not reproduce the selected package.");
         }
 
         PublicationResult result;

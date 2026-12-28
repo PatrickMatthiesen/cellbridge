@@ -179,7 +179,7 @@ export function bindExport() {
     download.addEventListener('click', async () => {
         updateExport();
         if (download.disabled || view.composing) return;
-        const name = controls.name.textContent.replace(/\.docx$/i, '') || 'Document';
+        const name = controls.name.textContent.replace(/\.doc[xm]$/i, '') || 'Document';
         exporting = true;
         updateExport();
         try {

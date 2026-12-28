@@ -112,9 +112,9 @@
                 var extension = System.IO.Path.GetExtension(document.Name).TrimStart('.').ToUpperInvariant();
                 var editor = extension switch
                 {
-                    "DOCX" => "word",
+                    "DOCX" or "DOCM" => "word",
                     "XLSX" or "XLSM" => "workbooks",
-                    "PPTX" => "slides",
+                    "PPTX" or "PPTM" => "slides",
                     "MD" or "TXT" => "notes",
                     _ => null,
                 };

@@ -4,6 +4,7 @@ using System.Text.Json;
 using CellBridge.AspNetCore;
 using CellBridge.Editors.AspNetCore;
 using CellBridge.Storage.Abstractions;
+using CellBridge.TestFixtures;
 using CellBridge.WebDemo;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
@@ -74,6 +75,40 @@ public sealed partial class StandaloneEditorTests
         var after = await OpenDiscussionAsync(owner, path);
         Assert.Equal(session.DocumentVersion, after.DocumentVersion);
         Assert.Equal(bytes, await owner.GetByteArrayAsync(path + "/download?version=" + session.DocumentVersion));
+    }
+
+    [Theory]
+    [InlineData("word", ".docm")]
+    [InlineData("slides", ".pptm")]
+    public async Task InboxLinksToDiscussionsOnMacroEnabledDocuments(string route, string extension)
+    {
+        using var directory = new ReviewTestDirectory();
+        await using var app = await StartAsync(configureHost: builder => ConfigureDiscussionHost(builder, directory, true));
+        using var owner = CreateClient(app, Owner);
+        using var reviewer = CreateClient(app, Reviewer);
+        var documents = app.Services.GetRequiredService<CellBridgeDocumentService>();
+        var name = "Review" + extension.ToUpperInvariant();
+        var id = await SeedAsync(documents, name, InertMacroOfficePackage.Create(extension));
+        var inboxId = await SeedAsync(documents, "Inbox.docx", OfficeDocumentTemplates.CreateWordDocument());
+        await GrantDiscussionAccess(documents, id, Reviewer, DocumentAccess.Read);
+        await GrantDiscussionAccess(documents, inboxId, Reviewer, DocumentAccess.Read);
+
+        var discussion = await OpenDiscussionAsync(owner, $"{EditorRoot}/api/{route}/{id:D}");
+        var inbox = await OpenDiscussionAsync(reviewer, $"{EditorRoot}/api/word/{inboxId:D}");
+        var recipients = (await discussion.SendAsync(new { action = "read" })).GetProperty("recipients");
+        var reviewerId = recipients.EnumerateArray().Single(person => person.GetProperty("name").GetString() == "Reviewer Name")
+            .GetProperty("id").GetString();
+        object anchor = route == "word" ? new { paragraph = 0 } : new { slide = 0 };
+        var created = await discussion.SendAsync(new
+        {
+            action = "create", version = 0, discussion.DocumentVersion, anchor, text = "Please look", mentions = new[] { reviewerId },
+        });
+        var thread = created.GetProperty("thread").GetGuid();
+        var state = await inbox.SendAsync(new { action = "inbox" });
+        var notice = Assert.Single(state.GetProperty("notices").EnumerateArray());
+        Assert.Equal(name, notice.GetProperty("document").GetString());
+        Assert.Equal($"{EditorRoot}/{route}/{id:D}?discussion={thread:D}", notice.GetProperty("url").GetString());
+        Assert.Equal(discussion.Endpoint, notice.GetProperty("api").GetString());
     }
 
     [Fact]

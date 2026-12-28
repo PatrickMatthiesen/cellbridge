@@ -27,9 +27,10 @@ public sealed record PowerPointMergeResult(PowerPointPresentation? Presentation,
 /// <summary>Reads and edits an OOXML presentation package in memory.</summary>
 public sealed class PowerPointPresentation
 {
-    private sealed class Revision(RawOfficeZip.Snapshot snapshot)
+    private sealed class Revision(RawOfficeZip.Snapshot snapshot, bool macroReadOnly)
     {
         internal readonly RawOfficeZip.Snapshot Snapshot = snapshot;
+        internal readonly bool MacroReadOnly = macroReadOnly;
         internal long ProjectionBytes = long.MaxValue;
         internal IReadOnlyList<PowerPointSlide>? Slides;
         internal Dictionary<uint, PowerPointSlide>? SlidesById;
@@ -39,8 +40,13 @@ public sealed class PowerPointPresentation
 
     private Revision _revision;
     internal RawOfficeZip.Snapshot Snapshot => _revision.Snapshot;
+    internal PowerPointPackage OpenPackage()
+    {
+        var revision = _revision;
+        return new(revision.Snapshot, revision.MacroReadOnly);
+    }
 
-    private PowerPointPresentation(RawOfficeZip.Snapshot snapshot) => _revision = new(snapshot);
+    private PowerPointPresentation(RawOfficeZip.Snapshot snapshot, bool macroReadOnly) => _revision = new(snapshot, macroReadOnly);
 
     public static PowerPointPresentation Open(byte[] package)
     {
@@ -51,10 +57,9 @@ public sealed class PowerPointPresentation
 
     internal static PowerPointPresentation OpenSnapshot(RawOfficeZip.Snapshot snapshot)
     {
-        var model = new PowerPointPresentation(snapshot);
-        using var raw = new PowerPointPackage(model.Snapshot);
+        using var raw = new PowerPointPackage(snapshot);
         raw.ValidatePresentation();
-        return model;
+        return new(snapshot, raw.MacroReadOnly);
     }
 
     // Slides are projected lazily. Reserve the model, revision and collection headers
@@ -108,7 +113,7 @@ public sealed class PowerPointPresentation
             }
             if ((id is null ? revision.Slides is null : slide is null) || (canEdit && revision.ReadOnly is null))
             {
-                using var package = new PowerPointPackage(revision.Snapshot);
+                using var package = new PowerPointPackage(revision.Snapshot, revision.MacroReadOnly);
                 if (canEdit)
                     canEdit = !(revision.ReadOnly ??= package.IsReadOnly());
                 if (id is null && revision.Slides is null)
@@ -135,13 +140,13 @@ public sealed class PowerPointPresentation
     private void Save(PowerPointPackage package)
     {
         if (package.HasChanges)
-            _revision = new(new(package.Save()));
+            _revision = new(new(package.Save()), package.MacroReadOnly);
     }
 
     public void SetShapeText(uint slideId, uint shapeId, string text)
     {
         text = NormalizeText(text);
-        using var package = new PowerPointPackage(Snapshot);
+        using var package = OpenPackage();
         package.SetShapeText(slideId, shapeId, text);
         Save(package);
     }
@@ -149,7 +154,7 @@ public sealed class PowerPointPresentation
     public void SetSlideNotes(uint slideId, string text)
     {
         text = NormalizeText(text);
-        using var package = new PowerPointPackage(Snapshot);
+        using var package = OpenPackage();
         package.SetSlideNotes(slideId, text);
         Save(package);
     }
@@ -157,7 +162,7 @@ public sealed class PowerPointPresentation
     /// <summary>Appends a slide using the specified slide's layout, or an available blank layout.</summary>
     public uint AddSlide(uint? layoutFromSlideId = null)
     {
-        using var package = new PowerPointPackage(Snapshot);
+        using var package = OpenPackage();
         var id = package.AddSlide(package.SelectLayout(layoutFromSlideId));
         Save(package);
         return id;
@@ -165,7 +170,7 @@ public sealed class PowerPointPresentation
 
     public void DeleteSlide(uint slideId)
     {
-        using var package = new PowerPointPackage(Snapshot);
+        using var package = OpenPackage();
         package.DeleteSlide(slideId);
         Save(package);
     }
@@ -194,7 +199,7 @@ public sealed class PowerPointPresentation
         PowerPointPresentation original, PowerPointPresentation latest, PowerPointEdit edit)
     {
         var (presentation, addedSlideId, conflict) = MergeCore(original, latest, edit, current =>
-            new PowerPointPresentation(current.HasChanges ? new(current.Save()) : latest.Snapshot));
+            new PowerPointPresentation(current.HasChanges ? new(current.Save()) : latest.Snapshot, current.MacroReadOnly));
         return new(presentation, addedSlideId, conflict);
     }
 
@@ -211,7 +216,7 @@ public sealed class PowerPointPresentation
         ArgumentNullException.ThrowIfNull(edit);
         var currentSnapshot = latest.Snapshot;
         var originalSnapshot = original.Snapshot;
-        using var current = new PowerPointPackage(currentSnapshot);
+        using var current = latest.OpenPackage();
         var samePackage = originalSnapshot.ContentEquals(currentSnapshot);
         using var baseline = samePackage ? null : new PowerPointPackage(originalSnapshot);
         uint? addedSlideId = null;

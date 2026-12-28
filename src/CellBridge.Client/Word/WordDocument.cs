@@ -3,7 +3,7 @@ using System.Xml.Linq;
 
 namespace CellBridge.Client.Word;
 
-/// <summary>Reads and edits direct body paragraphs in a Word .docx package.</summary>
+/// <summary>Reads and edits direct body paragraphs in DOCX and supported DOCM packages.</summary>
 public sealed class WordDocument
 {
     internal RawOfficeZip.Snapshot Snapshot { get; private set; }
@@ -160,6 +160,9 @@ public sealed class WordDocument
 
     private static IReadOnlyList<WordEditConflict> Apply(WordParagraphs original, WordPackage latest, IReadOnlyList<WordEdit> edits)
     {
+        if (latest.MacroReadOnly)
+            return [new(0, null, OfficeMacroPackage.ReadOnlyMessage)];
+
         var paragraphs = new WordParagraphs(latest);
         int?[]? map = null;
         var plan = new List<(WordEdit Edit, XElement? Target, string Text)>();

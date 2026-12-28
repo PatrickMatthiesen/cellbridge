@@ -337,7 +337,7 @@ internal static partial class BrowserDocumentEndpoints
             .Where(item => item.Route is { } route && RoutePattern(item.Endpoint) == mountPattern + route.Pattern)
             .Select(item => item.Route!)
             .Distinct()
-            .ToDictionary(route => route.Format.Extension, StringComparer.OrdinalIgnoreCase);
+            .ToArray();
         var inbox = await store.ReadInboxAsync(actor.Identity.Subject, ct);
         var visible = new List<DiscussionInboxItem>();
         foreach (var item in inbox)
@@ -356,9 +356,9 @@ internal static partial class BrowserDocumentEndpoints
             }
 
             var extension = Path.GetExtension(head.Path);
-            if (extension.Equals(".xlsm", StringComparison.OrdinalIgnoreCase)) extension = ".xlsx";
             if (extension.Equals(".md", StringComparison.OrdinalIgnoreCase)) extension = ".txt";
-            if (!sections.TryGetValue(extension, out var targetRoute)) continue;
+            var targetRoute = sections.FirstOrDefault(route => route.Format.SupportsExtension(extension));
+            if (targetRoute is null) continue;
             var route = $"/{targetRoute.Section}/{head.ResourceId:D}";
             var page = mount.Add(new PathString(route)).ToUriComponent();
             var api = mount.Add(new PathString($"/api{route}/discussions")).ToUriComponent();

@@ -22,7 +22,25 @@ internal static class MacroPackageValidation
 
     internal static ValidatedMacroPackage Inspect(OfficeDocumentFormat format, string mainPart,
         IEnumerable<string> partPaths, Func<string, XmlReader> openPart, CancellationToken ct,
-        Func<string, string>? partDigest = null)
+        Func<string, string> partDigest)
+    {
+        var graph = ReadGraph(partPaths, openPart, ct);
+        var envelope = new
+        {
+            MainPart = mainPart,
+            Parts = graph.Parts.OrderBy(part => part.Path, StringComparer.Ordinal).Select(part =>
+                new { part.Path, part.Type, Sha256 = partDigest(part.Path) }),
+            Links = graph.Links.OrderBy(link => link.RelationshipPart, StringComparer.Ordinal).ThenBy(link => link.Id, StringComparer.Ordinal),
+        };
+        using var sha256 = SHA256.Create();
+        using var sink = new CryptoStream(Stream.Null, sha256, CryptoStreamMode.Write);
+        JsonSerializer.Serialize(sink, envelope);
+        sink.FlushFinalBlock();
+        return new(format.Extension, Convert.ToHexStringLower(sha256.Hash!), graph.ReadOnly);
+    }
+
+    internal static VbaGraph ReadGraph(IEnumerable<string> partPaths, Func<string, XmlReader> openPart,
+        CancellationToken ct, bool canonicalVbaLinks = false)
     {
         var entries = partPaths.ToDictionary(path => path, StringComparer.OrdinalIgnoreCase);
         var overrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -55,6 +73,7 @@ internal static class MacroPackageValidation
         var protectedParts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var path in entries.Keys)
         {
+            ct.ThrowIfCancellationRequested();
             if (IsVba(path) || ContentType(path) is { } type && IsVba(type))
                 protectedParts.Add(path);
         }
@@ -83,7 +102,8 @@ internal static class MacroPackageValidation
         {
             ct.ThrowIfCancellationRequested();
             if (RelationshipSource(name) is not { } source) continue;
-            foreach (var link in ReadRelationships(name, source, openPart, ct))
+            foreach (var link in ReadRelationships(name, source, openPart, ct, canonicalVbaLinks,
+                         canonicalVbaLinks && protectedParts.Contains(source)))
             {
                 readOnly |= RequiresReadOnly(link.Type);
                 if (IsVba(link.Type) && (link.Resolved is not { } vbaPart || !entries.ContainsKey(vbaPart) ||
@@ -94,18 +114,7 @@ internal static class MacroPackageValidation
             }
         }
 
-        var envelope = new
-        {
-            MainPart = mainPart,
-            Parts = protectedParts.Order(StringComparer.Ordinal).Select(path =>
-                new { Path = path, Type = ContentType(path), Sha256 = partDigest?.Invoke(path) }),
-            Links = links.OrderBy(link => link.RelationshipPart, StringComparer.Ordinal).ThenBy(link => link.Id, StringComparer.Ordinal),
-        };
-        using var sha256 = SHA256.Create();
-        using var sink = new CryptoStream(Stream.Null, sha256, CryptoStreamMode.Write);
-        JsonSerializer.Serialize(sink, envelope);
-        sink.FlushFinalBlock();
-        return new(format.Extension, Convert.ToHexStringLower(sha256.Hash!), readOnly);
+        return new(protectedParts.Select(path => new VbaPart(path, ContentType(path))).ToArray(), links, readOnly);
     }
 
     internal static void RequireUnchanged(ValidatedMacroPackage? before, ValidatedMacroPackage? after, bool packageChanged)
@@ -119,16 +128,32 @@ internal static class MacroPackageValidation
     }
 
     private static IEnumerable<PackageLink> ReadRelationships(string name, string source, Func<string, XmlReader> openPart,
-        CancellationToken ct)
+        CancellationToken ct, bool canonicalVbaLinks = false, bool ownedByVba = false)
     {
         using var reader = openPart(name);
-        if (reader.MoveToContent() != XmlNodeType.Element || reader.LocalName != "Relationships" ||
-            reader.NamespaceURI != RelationshipNamespace)
+        if (ownedByVba)
+        {
+            while (reader.Read() && reader.NodeType is XmlNodeType.XmlDeclaration or XmlNodeType.Whitespace or XmlNodeType.Comment)
+                ct.ThrowIfCancellationRequested();
+        }
+        else
+        {
+            reader.MoveToContent();
+        }
+        if (reader.NodeType != XmlNodeType.Element || reader.LocalName != "Relationships" || reader.NamespaceURI != RelationshipNamespace)
             throw new InvalidDataException("Invalid macro-enabled package relationships.");
+        bool canonicalRoot = !canonicalVbaLinks || HasOnlyAttributes(reader, 0);
+        bool insideVbaLink = false;
         var ids = new HashSet<string>(StringComparer.Ordinal);
         while (reader.Read())
         {
             ct.ThrowIfCancellationRequested();
+            if (insideVbaLink || ownedByVba)
+            {
+                if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.ProcessingInstruction)
+                    throw new InvalidDataException("A VBA relationship contains unsupported XML content.");
+                if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == 1) insideVbaLink = false;
+            }
             if (reader.NodeType != XmlNodeType.Element) continue;
             var mode = reader.GetAttribute("TargetMode");
             if (reader.Depth != 1 || reader.LocalName != "Relationship" || reader.NamespaceURI != RelationshipNamespace ||
@@ -137,12 +162,30 @@ internal static class MacroPackageValidation
                 reader.GetAttribute("Target") is not { Length: > 0 } target || mode is not (null or "Internal" or "External"))
                 throw new InvalidDataException("Invalid macro-enabled package relationship.");
 
+            if (canonicalVbaLinks && IsVba(type))
+            {
+                if (!canonicalRoot || mode is not null || !HasOnlyAttributes(reader, 3))
+                    throw new InvalidDataException("A VBA relationship has unsupported XML attributes.");
+                insideVbaLink = !reader.IsEmptyElement;
+            }
+
             var fragment = target.IndexOf('#');
             var partTarget = fragment < 0 || IsVba(type) ? target : target[..fragment];
             var resolved = mode == "External" ? null : partTarget.Length == 0 ? source :
                 ExcelWorkbookPart.ResolvePart(source, partTarget, mode, requirePackageTarget: true);
             yield return new(name, id, type, target, mode, resolved);
         }
+    }
+
+    private static bool HasOnlyAttributes(XmlReader reader, int expected)
+    {
+        int count = 0;
+        while (reader.MoveToNextAttribute())
+        {
+            if (reader.NamespaceURI != "http://www.w3.org/2000/xmlns/") count++;
+        }
+        reader.MoveToElement();
+        return count == expected;
     }
 
     private static bool MatchesVbaRelationship(string type, string? contentType)
@@ -163,6 +206,8 @@ internal static class MacroPackageValidation
         return path[..(directory - 5)] + path[(directory + 1)..^5];
     }
 
-    private sealed record PackageLink(string RelationshipPart, string Id, string Type,
+    internal sealed record VbaGraph(IReadOnlyList<VbaPart> Parts, IReadOnlyList<PackageLink> Links, bool ReadOnly);
+    internal sealed record VbaPart(string Path, string? Type);
+    internal sealed record PackageLink(string RelationshipPart, string Id, string Type,
         string Target, string? Mode, string? Resolved);
 }

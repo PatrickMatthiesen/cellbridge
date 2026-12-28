@@ -44,7 +44,7 @@ Hosts provide their own customer lifecycle and user interface.
 | Word editing | Open, edit, save and reopen tested while signed in. |
 | Excel editing | Open, edit, save and reopen tested while signed in on the PostgreSQL-backed host. |
 | PowerPoint editing | Save and reopen presentations, including complex Copilot-generated slides. |
-| Macro-enabled files | Store and download validated `.xlsm`, `.docm` and `.pptm` files. The browser and .NET client can edit supported XLSM cells. [Desktop saves can fail with existing VBA](docs/macro-enabled-office.md). |
+| Macro-enabled files | Edit supported cells, paragraphs and slides in existing `.xlsm`, `.docm` and `.pptm` files. CellBridge preserves the original VBA without running it. See [supported desktop saves and read-only files](docs/macro-enabled-office.md). |
 | OneNote | [Experimental desktop notebooks](docs/onenote-online.md) synchronize sections and the notebook index over HTTPS. Opt in to folder discovery. The [standalone file API](docs/notes-storage.md) preserves original file bytes. |
 | Browser Notes | Edit [Markdown and plain text](docs/browser-notes.md) with autosave, checklists, saved revisions and merge review. [Find notes](docs/find-notes.md) by text, tag or backlink. |
 | Review and discussion | [Discuss saved content](docs/editor-discussions.md), mention people, assign follow-ups and check the inbox. [Office editor review](docs/review-decisions.md) supports suggestions and revision-specific decisions. |
@@ -56,7 +56,7 @@ Hosts provide their own customer lifecycle and user interface.
 | Incremental transfers | Reuse stored file parts and send parts the client does not already have. |
 | Coauthoring | Two Windows desktops exchanged saved Word, Excel and PowerPoint changes under distinct accounts with AutoSave. Independent downloads retained both editors' changes. See [client coverage](docs/interoperability.md#client-coverage). |
 | Real-time collaboration | RTC is enabled by default. Multiple hosts require [Redis coordination](docs/multi-host-rtc.md). Set `CellBridgeOptions.EnableOfficeRealTime = false` to disable it, or `Protocol:EnableOfficeRealTime=false` in WebDemo. Tests observed remote Excel selections and Word cursor indicators on a single host. Desktop trials have not reproduced [live typing before a save](docs/capture-kit.md#compare-typing-before-commit). Reliable startup across all three apps remains unverified. OCS is unimplemented. |
-| Programmatic Office editing | The .NET client, CellBridge CLI and opt-in MCP endpoint support targeted edits to existing `.xlsx`, `.docx` and `.pptx` files. See the [demo guide](docs/demo-library.md), [MCP Office tools](docs/mcp-workbooks.md) and [migration plan](docs/document-client-migration.md). The [macro-enabled Office guide](docs/macro-enabled-office.md) covers XLSM cell edits and file support. |
+| Programmatic Office editing | The .NET client, CellBridge CLI and opt-in MCP endpoint support targeted edits to existing `.xlsx`, `.docx` and `.pptx` files. See the [demo guide](docs/demo-library.md), [MCP Office tools](docs/mcp-workbooks.md) and [migration plan](docs/document-client-migration.md). The .NET client also supports [macro-enabled Office files](docs/macro-enabled-office.md). |
 
 Direct personal Microsoft accounts are currently unsupported in CellBridge's
 native Office integration. Got a personal account through the maze? Send us a
