@@ -31,16 +31,16 @@ public sealed class IncrementalZipValidationTests
         using var output = new MemoryStream();
         using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
         {
-            using (var part = zip.CreateEntry("[Content_Types].xml", compression).Open())
-                part.Write("123456789"u8);
-            zip.CreateEntry("word/document.xml");
-            using var media = zip.CreateEntry(Media, compression).Open();
-            media.Write(payload);
+            using (var manifest = zip.CreateEntry("[Content_Types].xml", compression).Open()) manifest.Write(ContentTypes);
+            using (var main = zip.CreateEntry("word/document.xml", compression).Open()) main.Write(Encoding.UTF8.GetBytes(MainXml));
+            using (var media = zip.CreateEntry(Media, compression).Open()) media.Write(payload);
+            using (var part = zip.CreateEntry("word/media/check.bin", compression).Open()) part.Write("123456789"u8);
+            zip.CreateEntry("word/media/empty.bin");
         }
 
         var bytes = output.ToArray();
         var index = await Validate(_store.Map(bytes));
-        Assert.Equal([0xcbf43926u, 0u, 0x50363f4eu], index.Entries.Select(entry => entry.Crc32));
+        Assert.Equal([0x50363f4eu, 0xcbf43926u, 0u], index.Entries.Skip(2).Select(entry => entry.Crc32));
 
         // Make both headers agree on the wrong checksum. Only the inflated bytes expose it.
         var (_, central, local) = Offsets(bytes);

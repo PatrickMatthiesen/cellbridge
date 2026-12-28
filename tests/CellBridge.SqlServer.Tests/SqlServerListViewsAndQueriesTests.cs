@@ -84,7 +84,6 @@ public sealed partial class SqlServerListEngineTests
             records.Add(await env.Engine.GetRecordAsync(Admin, env.Workspace, list.Id, id));
         }
         observer.Commands.Clear();
-        observer.Parameters.Clear();
         var query = new ListQuery(
             [new(text.Id, FilterOperator.Contains, JsonValue.Create(literal)),
              new(text.Id, FilterOperator.StartsWith, JsonValue.Create(" ")),
@@ -92,13 +91,11 @@ public sealed partial class SqlServerListEngineTests
             SortFields: [new(rank.Id, true), new(text.Id)]);
         await AssertQueryPagesAsync(env, list, records, query);
         Assert.NotEmpty(observer.Commands);
-        Assert.All(observer.Commands, sql =>
+        Assert.All(observer.Commands, command =>
         {
-            Assert.Contains("CHARINDEX", sql);
-            Assert.DoesNotContain(literal, sql);
-        });
-        Assert.All(observer.Parameters, parameters =>
-        {
+            Assert.Contains("CHARINDEX", command.Text);
+            Assert.DoesNotContain(literal, command.Text);
+            var parameters = command.Parameters.Select(parameter => parameter.Value).ToArray();
             Assert.Contains(literal, parameters);
             Assert.Contains(" ", parameters);
         });
