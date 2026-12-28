@@ -173,7 +173,7 @@ public sealed partial class CellBridgeDocumentService
             // index describe the normalized bytes that readers will receive.
             await using var preserved = macro
                 ? await PreservedMacroFile.PrepareAsync(preparation, staged!, validatedDoc?.MacroPackage,
-                    true, provider.Documents, stagingContent, provider.Limits, cancellationToken)
+                    true, provider.Documents, stagingContent, provider.Limits, cancellationToken, wholeCandidate: validatedDoc)
                 : null;
             IndexedPartitionSavePreparer.ValidatedWholeFile selectedFile;
             FsshttpbCellSubRequest operation;

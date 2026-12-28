@@ -26,10 +26,14 @@ internal sealed partial class EfListEngine
     {
         // Batch ordinary record writes with the audit. Interceptors can change
         // the stored values and hence the field IDs in the immutable audit.
+        if (!HasPublicationInterceptors(db)) db.AuditEvents.Add(audit);
+    }
+
+    private static bool HasPublicationInterceptors(ListDbContext db)
+    {
         var interceptors = db.GetService<IInterceptors>();
-        if (interceptors.Aggregate<ISaveChangesInterceptor>() is null &&
-            (!RequiresPublicationReadback || interceptors.Aggregate<IDbCommandInterceptor>() is null))
-            db.AuditEvents.Add(audit);
+        return interceptors.Aggregate<ISaveChangesInterceptor>() is not null ||
+            RequiresPublicationReadback && interceptors.Aggregate<IDbCommandInterceptor>() is not null;
     }
 
     private void CheckPreparedPublication(WorkspaceRow workspace)

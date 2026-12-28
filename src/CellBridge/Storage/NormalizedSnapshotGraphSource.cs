@@ -130,8 +130,7 @@ public sealed class NormalizedSnapshotGraphSource : IIndexedGraphSource
                     ? await OfficePackageValidation.ValidateChunkedDocumentAsync(stream, path, limits.MaxDocumentBytes, parentIndex: null, ct)
                     : await OfficePackageValidation.ValidateRecoveryPackageAsync(stream, limits.MaxDocumentBytes, ct);
                 if (portableEntryLimit is { } limit) StorageLimits.Check("recovery entries", computed.Entries.Length, limit);
-                if (computed.ComputeDigest() != package.ZipIndexSha256)
-                    throw new StorageCorruptionException("Recovered ZIP validation index disagrees with its bytes.");
+                _ = computed.ForRecordedDigest(package.ZipIndexSha256!);
             }
             catch (InvalidDataException error)
             {

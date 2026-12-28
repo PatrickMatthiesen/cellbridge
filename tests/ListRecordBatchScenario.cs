@@ -358,6 +358,30 @@ internal static class ListRecordBatchScenario
                 new ListResourceLinkLabel(scope, target, "Document")).ToArray());
     }
 
+    internal static async Task VerifyDuplicateAuditRollbackAsync(IListEngine engine, Guid workspace, ListActor actor,
+        Func<Guid, Guid, Task> seedAudit)
+    {
+        var title = new ListField(Guid.NewGuid(), "Title", ListFieldType.Text);
+        var list = await engine.CreateListAsync(actor, workspace, new(Guid.NewGuid(), "Duplicate audit", [title]));
+        var first = await engine.CreateRecordAsync(actor, workspace, list.Id, new(Guid.NewGuid(), 1, new()));
+        var second = await engine.CreateRecordAsync(actor, workspace, list.Id, new(Guid.NewGuid(), 1, new()));
+        await seedAudit(list.Id, second.Id);
+        var feed = (IListChangeFeed)engine;
+        var checkpoint = (await feed.ReadListChangesAsync(actor, workspace, list.Id)).Checkpoint;
+
+        var batch = (IListRecordBatchMutations)engine;
+        await Failure(ListFailure.Unavailable, () => batch.ApplyRecordBatchAsync(actor, workspace, list.Id,
+            new(1, [Patch(first.Id, title.Id, "edited"), Delete(second.Id)])));
+
+        Assert.Empty((await feed.ReadListChangesAsync(actor, workspace, list.Id, checkpoint)).Changes);
+        var history = (IListRecordHistory)engine;
+        Assert.Empty((await history.GetDeletedRecordsAsync(actor, workspace, list.Id)).Records);
+        foreach (var recordId in new[] { first.Id, second.Id })
+            Assert.Equal(1, (await history.GetRecordHistoryAsync(actor, workspace, list.Id, recordId)).CurrentRevision);
+        var seeded = Assert.Single(await engine.GetAuditAsync(actor, workspace), item => item.Revision == 2);
+        Assert.Equal((second.Id, "record.delete"), (seeded.RecordId, seeded.Action));
+    }
+
     internal static async Task VerifyCommandInterceptionAsync(IListEngine engine, Guid workspace, ListActor actor,
         Func<IInterceptor, IListEngine> interceptedEngine)
     {

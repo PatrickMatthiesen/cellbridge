@@ -191,6 +191,20 @@ public sealed class MacroPackagePreservationTests
         Assert.Empty(output.ToArray());
     }
 
+    [Fact]
+    public async Task StreamsUncachedMacroMetadataAsynchronously()
+    {
+        var (parts, _, relationships, _) = CreatePackage(".docm");
+        using var original = new AsyncZipStream(InertMacroOfficePackage.WriteParts(parts));
+        parts[relationships] = Replace(parts[relationships], "rId99", "rId100");
+        using var candidate = new AsyncZipStream(InertMacroOfficePackage.WriteParts(parts));
+        using var output = new MemoryStream();
+        var before = await ValidateAsync(original, ".docm");
+        var after = await ValidateAsync(candidate, ".docm");
+
+        Assert.False(await MacroPackagePreservation.PreserveAsync(original, candidate, output, before, after, Limit, default));
+    }
+
     private static async Task<bool> PreserveAsync(MemoryStream original, MemoryStream candidate, MemoryStream output,
         string extension, long limit = Limit)
     {
@@ -233,4 +247,27 @@ public sealed class MacroPackagePreservationTests
     private static byte[] Encode(string value) => Encoding.UTF8.GetBytes(value);
     internal static byte[] Replace(byte[] value, string oldText, string newText) =>
         Encode(Encoding.UTF8.GetString(value).Replace(oldText, newText, StringComparison.Ordinal));
+
+    private sealed class AsyncZipStream(byte[] bytes) : Stream
+    {
+        private readonly MemoryStream _source = new(bytes, writable: false);
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => _source.Length;
+        public override long Position { get => _source.Position; set => _source.Position = value; }
+        public override long Seek(long offset, SeekOrigin origin) => _source.Seek(offset, origin);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            _source.ReadAsync(buffer, cancellationToken);
+        public override int Read(byte[] buffer, int offset, int count) =>
+            throw new InvalidOperationException("ZIP metadata must use asynchronous reads.");
+        public override void Flush() => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _source.Dispose();
+            base.Dispose(disposing);
+        }
+    }
 }

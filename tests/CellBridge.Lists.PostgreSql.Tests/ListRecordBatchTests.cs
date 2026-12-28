@@ -50,6 +50,27 @@ public sealed class ListRecordBatchTests(ListDatabaseFixture database)
             await database.NewWorkspaceAsync("ordered unique values"), database.AdminActor);
 
     [PostgreSqlFact]
+    public async Task RollsBackBatchWithDuplicateAuditForRecordRevision()
+    {
+        var workspace = await database.NewWorkspaceAsync("duplicate batch audit");
+        await ListRecordBatchScenario.VerifyDuplicateAuditRollbackAsync(database.Engine, workspace, database.AdminActor,
+            SeedAudit);
+
+        async Task SeedAudit(Guid listId, Guid recordId)
+        {
+            await using var command = database.AdminSource!.CreateCommand("""
+                INSERT INTO cellbridge_lists.audit_events (workspace_id, utc, actor, action, list_id, record_id, revision)
+                VALUES ($1, clock_timestamp(), $2, 'record.delete', $3, $4, 2)
+                """);
+            command.Parameters.Add(new NpgsqlParameter { Value = workspace });
+            command.Parameters.Add(new NpgsqlParameter { Value = database.AdminActor.Subject });
+            command.Parameters.Add(new NpgsqlParameter { Value = listId });
+            command.Parameters.Add(new NpgsqlParameter { Value = recordId });
+            Assert.Equal(1, await command.ExecuteNonQueryAsync());
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task RejectsCorruptAuditFromCommandInterceptor() =>
         await ListRecordBatchScenario.VerifyCommandInterceptionAsync(database.Engine,
             await database.NewWorkspaceAsync("batch command interception"), database.AdminActor,

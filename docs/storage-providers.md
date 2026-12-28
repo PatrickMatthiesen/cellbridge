@@ -343,6 +343,12 @@ size and CRC checks. Both reused and freshly verified expanded sizes count
 toward `MaxDocumentBytes`. These checks do not certify every Office XML part
 or establish desktop compatibility.
 
+For macro-enabled files, the index also binds summaries of the main part,
+content types and relationships. Validation reuses a summary only after
+checking the part digest. Changes to the set of VBA-owned parts also require
+rechecking which relationships target them. Older indexes and parts that
+exceed the summary limits require reading the corresponding XML again.
+
 The browser editors, in-process MCP handles and the Excel and PowerPoint
 operations endpoints prefetch the ZIP directory and relevant XML
 asynchronously within the cache budget. One batch can cover parts at

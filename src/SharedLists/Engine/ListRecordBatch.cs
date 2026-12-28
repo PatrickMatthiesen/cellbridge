@@ -2,8 +2,6 @@ using System.Data.Common;
 using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Diagnostics;
-using Microsoft.EntityFrameworkCore.Infrastructure;
 
 #if CELLBRIDGE_SQLSERVER
 namespace CellBridge.Lists.SqlServer;
@@ -48,9 +46,9 @@ internal sealed partial class EfListEngine : IListRecordBatchMutations
         return await InTransactionAsync(workspaceId, exclusiveAuthorization: true, authorization,
             async (db, connection, transaction) =>
             {
-                // Save interceptors may replace patch values. Keep their established
-                // per-operation publication callbacks and validation.
-                if (db.GetService<IInterceptors>().Aggregate<ISaveChangesInterceptor>() is not null)
+                // Use the ordinary publication callbacks to reconcile values changed
+                // by save interceptors or SQL Server command interceptors.
+                if (HasPublicationInterceptors(db))
                     return await ApplyRecordBatchWithInterceptorsAsync(db, connection, transaction,
                         actor, workspaceId, listId, request, operations, access, authorization, ct);
 
@@ -543,7 +541,7 @@ internal sealed partial class EfListEngine : IListRecordBatchMutations
                 ModifiedBy = actor.Subject
             }, item.AuditFields?.ToHashSet(), item.PreviousBytes, auditRows[index].Id,
             patchBytesByIndex.TryGetValue(index, out var updatedBytes) ? updatedBytes : null)).ToArray();
-        await VerifyBatchPublicationAsync(db, publications, ct);
+        await VerifyBatchPublicationAsync(db, publications, lastAuditId: 0, ct);
         var ledger = await db.Workspaces.AsNoTracking().Where(row => row.WorkspaceId == workspaceId)
             .Select(row => new { row.StoredBytes, row.AuditCount }).SingleOrDefaultAsync(ct);
         if (ledger is null || ledger.StoredBytes != workspace.StoredBytes || ledger.AuditCount != workspace.AuditCount)
@@ -577,6 +575,7 @@ internal sealed partial class EfListEngine : IListRecordBatchMutations
         OperationAuthorization? authorization, CancellationToken ct)
     {
         var results = new ListRecordBatchItem[operations.Length];
+        long lastAuditId = 0;
         for (var index = 0; index < operations.Length; index++)
         {
             ct.ThrowIfCancellationRequested();
@@ -588,21 +587,22 @@ internal sealed partial class EfListEngine : IListRecordBatchMutations
                 throw Conflict("The current schema version is required.");
             var current = RequireRecordRevision(context, operation.ExpectedRevision);
             var revision = checked(current.Revision + 1);
+            BatchPublication publication;
             if (deleting)
             {
-                var deletedUtc = await ApplyRecordDeleteAsync(db, current, context, actor.Subject, ct);
-                await VerifyBatchPublicationAsync(db, [new(current, revision, actor.Subject, deletedUtc,
-                    null, null, context.RecordBytes)], ct);
+                var (deletedUtc, auditId) = await ApplyRecordDeleteAsync(db, current, context, actor.Subject, ct);
+                publication = new(current, revision, actor.Subject, deletedUtc, null, null, context.RecordBytes, auditId);
             }
             else
             {
-                var updated = await ApplyRecordPatchAsync(db, connection, transaction, current, context,
+                var (updated, auditId) = await ApplyRecordPatchAsync(db, connection, transaction, current, context,
                     operation.Changes!, actor.Subject, authorization, ct);
                 var fields = operation.Changes!.Select(change => change.FieldId)
                     .Concat(ChangedFields(current.Values, updated.Values)).ToHashSet();
-                await VerifyBatchPublicationAsync(db, [new(current, revision, actor.Subject, updated.ModifiedUtc,
-                    updated, fields, context.RecordBytes)], ct);
+                publication = new(current, revision, actor.Subject, updated.ModifiedUtc, updated, fields,
+                    context.RecordBytes, auditId);
             }
+            lastAuditId = await VerifyBatchPublicationAsync(db, [publication], lastAuditId, ct);
             results[index] = new(current.Id, operation.Operation, revision);
             // The next operation must load the ledger and edges as saved by this one.
             db.ChangeTracker.Clear();
@@ -624,11 +624,11 @@ internal sealed partial class EfListEngine : IListRecordBatchMutations
         UniqueChange[] UniqueChanges);
 
     private sealed record BatchPublication(ListRecord Previous, long Revision, string Subject, DateTimeOffset Utc,
-        ListRecord? Updated, HashSet<Guid>? PatchFields, long PreviousBytes, long? AuditId = null,
+        ListRecord? Updated, HashSet<Guid>? PatchFields, long PreviousBytes, long AuditId,
         long? UpdatedBytes = null);
 
-    private static async Task VerifyBatchPublicationAsync(ListDbContext db, BatchPublication[] publications,
-        CancellationToken ct)
+    private static async Task<long> VerifyBatchPublicationAsync(ListDbContext db, BatchPublication[] publications,
+        long lastAuditId, CancellationToken ct)
     {
         var workspaceId = publications[0].Previous.WorkspaceId;
         var listId = publications[0].Previous.ListId;
@@ -674,24 +674,14 @@ internal sealed partial class EfListEngine : IListRecordBatchMutations
             select snapshot).ToDictionaryAsync(row => row.RecordId, ct);
         var listAudits = db.AuditEvents.AsNoTracking().Where(audit =>
             !audit.Security && audit.WorkspaceId == workspaceId && audit.ListId == listId);
-        List<AuditEventRow> audits;
-        if (publications[0].AuditId is not null)
-        {
-            var auditIds = publications.Select(item => item.AuditId!.Value).ToArray();
-            audits = await listAudits.Where(audit => auditIds.Contains(audit.Id)).ToListAsync(ct);
-        }
-        else
-        {
-            audits = await (from audit in listAudits
-                join head in revisions on new { audit.RecordId, audit.Revision }
-                    equals new { RecordId = (Guid?)head.RecordId, Revision = (long?)head.Revision }
-                select audit).ToListAsync(ct);
-        }
+        var audits = await (from audit in listAudits
+            join head in revisions on new { audit.RecordId, audit.Revision }
+                equals new { RecordId = (Guid?)head.RecordId, Revision = (long?)head.Revision }
+            select audit).ToListAsync(ct);
         if (audits.Count != publications.Length || audits.Any(row => row.RecordId is null) ||
             audits.Select(row => row.RecordId).Distinct().Count() != publications.Length)
             throw InvalidPublication();
         var auditByRecord = audits.ToDictionary(row => row.RecordId!.Value);
-        long lastAuditId = 0;
         foreach (var item in publications)
         {
             var previous = item.Previous;
@@ -707,7 +697,7 @@ internal sealed partial class EfListEngine : IListRecordBatchMutations
 
             var action = item.Updated is null ? "record.delete" : "record.update";
             if (!auditByRecord.TryGetValue(previous.Id, out var audit) || audit.Id <= lastAuditId ||
-                item.AuditId is { } auditId && audit.Id != auditId ||
+                audit.Id != item.AuditId ||
                 audit.Revision != item.Revision || audit.Actor != item.Subject || audit.Utc != item.Utc ||
                 audit.Action != action || audit.TargetSubject is not null ||
                 audit.FieldIds is null || audit.FieldIds.Length != (item.PatchFields?.Count ?? 0) ||
@@ -715,5 +705,6 @@ internal sealed partial class EfListEngine : IListRecordBatchMutations
                 throw InvalidPublication();
             lastAuditId = audit.Id;
         }
+        return lastAuditId;
     }
 }

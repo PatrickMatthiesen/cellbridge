@@ -50,6 +50,8 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
     private long _inlineBytes;
     private readonly Dictionary<string, (ContentHandle Handle, Extent Extent)> _verified = new(StringComparer.Ordinal);
     private readonly List<string> _verifiedKeys = [];
+    private readonly Dictionary<(string Digest, int Length), Extent> _attachments = [];
+    private readonly List<(string Digest, int Length)> _attachmentKeys = [];
     private readonly Dictionary<Guid, DocumentHead> _observedQueries = new();
     private readonly QueryPayloadBuffer _stream = new(maximumBytes, openFile);
     private readonly List<Stream> _files = [];
@@ -108,9 +110,9 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
         }
     }
 
-    internal readonly record struct Checkpoint(long Length, int VerifiedCount, int FileCount);
+    internal readonly record struct Checkpoint(long Length, int VerifiedCount, int FileCount, int AttachmentCount);
 
-    internal Checkpoint Mark() => new(_stream.Length, _verifiedKeys.Count, _files.Count);
+    internal Checkpoint Mark() => new(_stream.Length, _verifiedKeys.Count, _files.Count, _attachmentKeys.Count);
 
     // Discarded packages no longer own their element keys. Later queries can
     // only reuse handles still in the verified cache. Keep observed identities
@@ -126,6 +128,11 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
         {
             _files[i].Dispose();
             _files.RemoveAt(i);
+        }
+        for (int i = _attachmentKeys.Count - 1; i >= mark.AttachmentCount; i--)
+        {
+            _attachments.Remove(_attachmentKeys[i]);
+            _attachmentKeys.RemoveAt(i);
         }
         _stream.Rewind(mark.Length);
     }
@@ -143,14 +150,25 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
             throw new UnauthorizedAccessException("The document read identity changed.");
     }
 
-    // Online OneNote BLOBs are verified slices of a package, not standalone content handles.
-    internal async ValueTask StageVerifiedBlobAsync(DataElement element, CancellationToken ct)
+    // A package can be selected more than once in one request. Charge each
+    // verified BLOB once, independently of its element identity or serial.
+    internal async ValueTask<DataElement> StageOneNoteBlobAsync(Stream input,
+        GenericPartitionGraphSnapshot.DeferredBlobInfo info, CancellationToken ct)
     {
-        var bytes = element.Data!;
-        var offset = _stream.PrepareAppend(bytes.Length);
-        await _stream.WriteAsync(bytes, ct);
-        _elements.Add(element, new(offset, bytes.Length));
-        element.Data = null;
+        ct.ThrowIfCancellationRequested();
+        var key = (Convert.ToHexStringLower(info.Sha256), info.PayloadLength);
+        if (!_attachments.TryGetValue(key, out var extent))
+        {
+            var offset = _stream.PrepareAppend(info.PayloadLength);
+            var blob = await OneNoteOnlinePackage.ReadBlobAsync(input, info, ct);
+            await _stream.WriteAsync(blob.Data!, ct);
+            extent = new(offset, info.PayloadLength);
+            _attachments.Add(key, extent);
+            _attachmentKeys.Add(key);
+        }
+        var element = new DataElement(DataElementType.ObjectDataBLOBDataElementData, info.Id, info.SerialNumber);
+        _elements.Add(element, extent);
+        return element;
     }
 
     internal async ValueTask StageAsync(IContentStore content, List<(DataElement Element, ContentHandle Handle)> elements,

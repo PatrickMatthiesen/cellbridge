@@ -19,10 +19,10 @@ internal static class ExcelWorkbookPart
         {
             string path;
             using (var relationships = openPart(RootRelationships))
-                path = ReadOfficeDocumentTarget(relationships, cancellationToken);
+                path = ReadOfficeDocumentTargetAsync(relationships, cancellationToken).GetAwaiter().GetResult();
             using var manifest = openPart(ContentTypes);
-            var format = OfficeDocumentFormat.ForMainContentType(ReadContentType(manifest, path, cancellationToken,
-                out _, out bool hasVba));
+            var (contentType, _, hasVba) = ReadContentTypeAsync(manifest, path, cancellationToken).GetAwaiter().GetResult();
+            var format = OfficeDocumentFormat.ForMainContentType(contentType);
             if (format?.Extension is not (".xlsx" or ".xlsm"))
                 throw new InvalidDataException("The package is not an .xlsx or .xlsm workbook.");
             if (!format.MacroEnabled && hasVba)
@@ -35,12 +35,12 @@ internal static class ExcelWorkbookPart
         }
     }
 
-    internal static string ReadOfficeDocumentTarget(XmlReader reader, CancellationToken cancellationToken)
+    internal static async ValueTask<string> ReadOfficeDocumentTargetAsync(XmlReader reader, CancellationToken cancellationToken)
     {
-        RequireRoot(reader, "Relationships", PackageRelationshipsNamespace);
+        await RequireRootAsync(reader, "Relationships", PackageRelationshipsNamespace);
         var ids = new HashSet<string>(StringComparer.Ordinal);
         string? path = null;
-        while (ReadMetadataElement(reader, PackageRelationshipsNamespace, cancellationToken))
+        while (await ReadMetadataElementAsync(reader, PackageRelationshipsNamespace, cancellationToken))
         {
             var id = reader.GetAttribute("Id");
             var type = reader.GetAttribute("Type");
@@ -60,17 +60,17 @@ internal static class ExcelWorkbookPart
         return path ?? throw new InvalidDataException("The workbook has no Office document relationship.");
     }
 
-    internal static string? ReadContentType(XmlReader reader, string path, CancellationToken cancellationToken,
-        out bool hasMacroMain, out bool hasVba)
+    internal static async ValueTask<(string? ContentType, bool HasMacroMain, bool HasVba)> ReadContentTypeAsync(
+        XmlReader reader, string path, CancellationToken cancellationToken)
     {
-        RequireRoot(reader, "Types", ContentTypesNamespace);
+        await RequireRootAsync(reader, "Types", ContentTypesNamespace);
         var extension = Path.GetExtension(path).TrimStart('.');
         var partName = "/" + path;
         string? overrideType = null;
         string? defaultType = null;
-        hasMacroMain = false;
-        hasVba = false;
-        while (ReadMetadataElement(reader, ContentTypesNamespace, cancellationToken))
+        bool hasMacroMain = false;
+        bool hasVba = false;
+        while (await ReadMetadataElementAsync(reader, ContentTypesNamespace, cancellationToken))
         {
             if (reader.GetAttribute("ContentType") is { } contentType)
             {
@@ -92,7 +92,7 @@ internal static class ExcelWorkbookPart
                     throw new InvalidDataException("The workbook has an invalid content type manifest.");
             }
         }
-        return overrideType ?? defaultType;
+        return (overrideType ?? defaultType, hasMacroMain, hasVba);
     }
 
     private static string ReadUniqueContentType(XmlReader reader, string? previousType)
@@ -102,15 +102,18 @@ internal static class ExcelWorkbookPart
         return contentType;
     }
 
-    private static void RequireRoot(XmlReader reader, string name, string xmlNamespace)
+    private static async ValueTask RequireRootAsync(XmlReader reader, string name, string xmlNamespace)
     {
-        if (reader.MoveToContent() != XmlNodeType.Element || reader.LocalName != name || reader.NamespaceURI != xmlNamespace)
+        var node = reader.Settings?.Async == true ? await reader.MoveToContentAsync() : reader.MoveToContent();
+        if (node != XmlNodeType.Element || reader.LocalName != name || reader.NamespaceURI != xmlNamespace)
             throw new InvalidDataException($"The workbook package is missing a valid '{name}' XML root.");
     }
 
-    private static bool ReadMetadataElement(XmlReader reader, string xmlNamespace, CancellationToken cancellationToken)
+    private static async ValueTask<bool> ReadMetadataElementAsync(XmlReader reader, string xmlNamespace,
+        CancellationToken cancellationToken)
     {
-        while (reader.Read())
+        bool asynchronous = reader.Settings?.Async == true;
+        while (asynchronous ? await reader.ReadAsync() : reader.Read())
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA && !string.IsNullOrWhiteSpace(reader.Value))

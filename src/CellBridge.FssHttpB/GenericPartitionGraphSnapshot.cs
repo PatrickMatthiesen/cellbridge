@@ -111,7 +111,6 @@ public sealed class GenericPartitionGraphSnapshot
 
     internal IReadOnlyCollection<DataElement> OwnedElements => _elements.Values;
     internal IReadOnlyDictionary<ExGuid, DeferredBlobInfo> DeferredBlobs => _deferredBlobs;
-    internal bool TryGetOwnedElement(ExGuid id, out DataElement element) => _elements.TryGetValue(id, out element!);
 
     internal bool IsPending(CellId cell) => _pendingCells.Contains(cell);
     internal IReadOnlyList<CellId> PendingCells => _pendingCells.Select(Copy).ToArray();

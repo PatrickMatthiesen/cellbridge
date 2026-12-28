@@ -521,12 +521,30 @@ public static class IndexedPartitionSavePreparer
                         }
                     }
                 }
+                // Retained revisions share one index per package digest. Older revisions
+                // authenticated the same entries without the derived macro summaries.
+                string? recordedDigest = null;
+                if (zipIndex?.MacroRelationshipScopeSha256 is not null)
+                {
+                    if (historicalPackage?.PackageDigest == packageDigest)
+                        recordedDigest = historicalPackage.ZipIndexSha256;
+                    else if (head.Package.PackageDigest == packageDigest)
+                        recordedDigest = head.Package.ZipIndexSha256;
+                    else if (head.LatestRevisionNumber > 1 && source is IDocumentRepository repository)
+                    {
+                        var retained = await repository.ReadPackageIndexAsync(head.ResourceId, head.LifecycleGeneration,
+                            packageDigest, cancellationToken);
+                        recordedDigest = retained?.ComputeDigest();
+                    }
+                    if (recordedDigest is not null)
+                        zipIndex = zipIndex.ForRecordedDigest(recordedDigest);
+                }
                 packageDescriptor = new(head.ResourceId, head.LifecycleGeneration,
                     checked(head.LatestRevisionNumber + 1), DocumentPackage.CurrentReconstructionVersion,
                     packageRoot, length, packageDigest)
                 {
                     ContentSha256 = flatSha256,
-                    ZipIndexSha256 = zipIndex?.ComputeDigest(),
+                    ZipIndexSha256 = recordedDigest ?? zipIndex?.ComputeDigest(),
                     HostFileExtension = hostExtension,
                     IsOneNoteOnline = head.Package.IsOneNoteOnline,
                 };

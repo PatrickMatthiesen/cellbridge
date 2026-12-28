@@ -51,20 +51,16 @@ MS-FSSHTTPB for desktop Office editing, saving and coauthoring. Read
   partition uploads. Do not claim support from package creation or download alone.
 - Distinguish offline replay, local desktop package checks and live remote editing.
   Consult the README before describing current client or authentication support.
-- Stay `O(touched bytes)` on document paths: use `ChunkMapStream`,
-  `CompositePackageStream`, raw ZIP record preservation (as in `RawOfficeZip`),
-  incremental `ValidatedZipIndex`, and `QueryResponseSpool` instead of
-  materializing full `byte[]` copies, re-compressing untouched ZIP entries via
-  `ZipArchiveMode.Create`, or re-encoding whole files on edits, queries, or
-  rewrites.
-- Avoid per-item SQL loops inside transactions and locks: batch reads, writes,
-  and uniqueness checks instead of issuing per-item round-trips or per-item
-  readback verification loops under database locks; project key and digest
-  columns instead of loading and deserializing full JSON blobs for retained
-  history.
-- Verify scaling on new formats and batch/query paths: add targeted assertions
-  or benchmarks for storage bytes read, SQL query counts, and allocations
-  whenever adding a file format, rewrite path, or batch/search endpoint.
+- Keep document edits, queries and rewrites `O(touched bytes)`. Use
+  `ChunkMapStream`, `CompositePackageStream`, incremental `ValidatedZipIndex`
+  and `QueryResponseSpool`. Avoid whole-file `byte[]` copies and re-encoding.
+  Preserve untouched ZIP records as in `RawOfficeZip` instead of recompressing
+  them with `ZipArchiveMode.Create`.
+- Batch SQL reads, writes, uniqueness checks and readback verification inside
+  transactions and locks. Select retained history keys and digests without
+  loading and deserializing entire JSON values.
+- For new file formats, rewrites, batch and search endpoints, test or benchmark
+  storage bytes read, SQL query counts and managed allocations.
 
 ## Documentation
 

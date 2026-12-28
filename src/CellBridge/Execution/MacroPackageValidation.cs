@@ -1,3 +1,5 @@
+using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Xml;
@@ -37,42 +39,22 @@ internal static class MacroPackageValidation
         return new(format.Extension, Convert.ToHexStringLower(sha256.Hash!), graph.ReadOnly);
     }
 
-    internal static VbaGraph ReadGraph(IEnumerable<string> partPaths, Func<string, XmlReader> openPart,
-        CancellationToken ct, bool canonicalVbaLinks = false)
+    internal static VbaGraph ReadGraph(IEnumerable<string> partPaths, Func<string, XmlReader> openPart, CancellationToken ct) =>
+        ReadGraphAsync(partPaths, openPart, ct).GetAwaiter().GetResult();
+
+    internal static async ValueTask<VbaGraph> ReadGraphAsync(IEnumerable<string> partPaths, Func<string, XmlReader> openPart,
+        CancellationToken ct, bool canonicalVbaLinks = false, ContentTypes? contentTypes = null,
+        RelationshipMetadata? metadata = null)
     {
         var entries = partPaths.ToDictionary(path => path, StringComparer.OrdinalIgnoreCase);
-        var overrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var defaults = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        using (var manifest = openPart(ExcelWorkbookPart.ContentTypes))
-        {
-            while (manifest.Read())
-            {
-                ct.ThrowIfCancellationRequested();
-                if (manifest.NodeType != XmlNodeType.Element || manifest.Depth != 1) continue;
-                var contentType = manifest.GetAttribute("ContentType");
-                bool added = manifest.NamespaceURI == ContentTypeNamespace && !string.IsNullOrWhiteSpace(contentType) &&
-                    (manifest.LocalName switch
-                    {
-                        "Override" when manifest.GetAttribute("PartName") is { Length: > 1 } part && part[0] == '/' =>
-                            overrides.TryAdd(part[1..], contentType),
-                        "Default" when manifest.GetAttribute("Extension") is { Length: > 0 } extension =>
-                            defaults.TryAdd(extension, contentType),
-                        _ => false,
-                    });
-                if (!added) throw new InvalidDataException("Invalid macro-enabled package content type declaration.");
-            }
-        }
-
-        string? ContentType(string part) => overrides.GetValueOrDefault(part) ??
-            defaults.GetValueOrDefault(Path.GetExtension(part).TrimStart('.'));
-
+        contentTypes ??= await ReadContentTypesAsync(openPart, ct);
         var readOnly = entries.Keys.Any(path => path.StartsWith("_xmlsignatures/", StringComparison.OrdinalIgnoreCase) ||
-            RequiresReadOnly(path)) || overrides.Values.Concat(defaults.Values).Any(RequiresReadOnly);
+            RequiresReadOnly(path)) || contentTypes.ReadOnly;
         var protectedParts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var path in entries.Keys)
         {
             ct.ThrowIfCancellationRequested();
-            if (IsVba(path) || ContentType(path) is { } type && IsVba(type))
+            if (IsVba(path) || contentTypes.GetPartType(path) is { } type && IsVba(type))
                 protectedParts.Add(path);
         }
 
@@ -85,13 +67,19 @@ internal static class MacroPackageValidation
             var relationshipPath = part[..directory] + "_rels/" + part[directory..] + ".rels";
             if (!entries.TryGetValue(relationshipPath, out var name)) continue;
             protectedParts.Add(name);
-            foreach (var link in ReadRelationships(name, part, openPart, ct))
+            if (metadata?.Find(name) is { Owned: true } cached)
             {
-                if (link.Resolved is not { } target || !entries.TryGetValue(target, out var entry))
-                    throw new InvalidDataException("A VBA part has an unsupported relationship target.");
-                if (protectedParts.Add(entry)) pending.Enqueue(entry);
+                foreach (var link in cached.Links) AddTarget(link.Resolved);
+            }
+            else
+            {
+                await foreach (var link in ReadRelationshipsAsync(name, part, openPart, new(), ct))
+                    AddTarget(link.Resolved);
             }
         }
+
+        if (metadata is not null)
+            metadata.Scope = ComputeRelationshipScope(protectedParts);
 
         // Keep only relationships in the VBA graph. Ordinary Office relationship
         // files may be large and are read without retaining their full contents.
@@ -100,19 +88,148 @@ internal static class MacroPackageValidation
         {
             ct.ThrowIfCancellationRequested();
             if (RelationshipSource(name) is not { } source) continue;
-            foreach (var link in ReadRelationships(name, source, openPart, ct, canonicalVbaLinks,
-                         canonicalVbaLinks && protectedParts.Contains(source)))
+            bool owned = protectedParts.Contains(source);
+            var cached = metadata?.Find(name);
+            if (cached is not null && (cached.Owned && owned || metadata!.Scope == metadata.PreviousScope))
             {
-                readOnly |= RequiresReadOnly(link.Type);
-                if (IsVba(link.Type) && (link.Resolved is not { } vbaPart || !entries.ContainsKey(vbaPart) ||
-                    !MatchesVbaRelationship(link.Type, ContentType(vbaPart))))
-                    throw new InvalidDataException("A VBA relationship has no matching internal VBA part.");
-                if (protectedParts.Contains(source) || link.Resolved is { } resolved && protectedParts.Contains(resolved))
+                CheckCanonical(cached.CanonicalVbaLinks, cached.CanonicalOwnedXml, owned, canonicalVbaLinks);
+                readOnly |= cached.ReadOnly;
+                foreach (var link in cached.Links)
+                {
+                    var value = new PackageLink(name, link.Id, link.Type, link.Target, link.Mode, link.Resolved);
+                    CheckVbaTarget(value);
+                    links.Add(value);
+                }
+                metadata!.Retain(name, cached);
+                continue;
+            }
+
+            var checks = new RelationshipChecks();
+            bool partReadOnly = false;
+            int first = links.Count;
+            await foreach (var link in ReadRelationshipsAsync(name, source, openPart, checks, ct))
+            {
+                partReadOnly |= RequiresReadOnly(link.Type);
+                CheckVbaTarget(link);
+                if (owned || link.Resolved is { } resolved && protectedParts.Contains(resolved))
                     links.Add(link);
             }
+            CheckCanonical(checks.CanonicalVbaLinks, checks.CanonicalOwnedXml, owned, canonicalVbaLinks);
+            readOnly |= partReadOnly;
+            metadata?.Retain(name, partReadOnly, checks.CanonicalVbaLinks, checks.CanonicalOwnedXml, owned, links, first);
         }
 
-        return new(protectedParts.Select(path => new VbaPart(path, ContentType(path))).ToArray(), links, readOnly);
+        return new(protectedParts.Select(path => new VbaPart(path, contentTypes.GetPartType(path))).ToArray(), links, readOnly);
+
+        void AddTarget(string? target)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (target is null || !entries.TryGetValue(target, out var entry))
+                throw new InvalidDataException("A VBA part has an unsupported relationship target.");
+            if (protectedParts.Add(entry)) pending.Enqueue(entry);
+        }
+
+        void CheckVbaTarget(PackageLink link)
+        {
+            if (IsVba(link.Type) && (link.Resolved is not { } vbaPart || !entries.ContainsKey(vbaPart) ||
+                !MatchesVbaRelationship(link.Type, contentTypes.GetPartType(vbaPart))))
+                throw new InvalidDataException("A VBA relationship has no matching internal VBA part.");
+        }
+    }
+
+    internal static async ValueTask<ContentTypes> ReadContentTypesAsync(Func<string, XmlReader> openPart, CancellationToken ct)
+    {
+        var overrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var defaults = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        using var manifest = openPart(ExcelWorkbookPart.ContentTypes);
+        bool asynchronous = manifest.Settings?.Async == true;
+        while (asynchronous ? await manifest.ReadAsync() : manifest.Read())
+        {
+            ct.ThrowIfCancellationRequested();
+            if (manifest.NodeType != XmlNodeType.Element || manifest.Depth != 1) continue;
+            var contentType = manifest.GetAttribute("ContentType");
+            bool added = manifest.NamespaceURI == ContentTypeNamespace && !string.IsNullOrWhiteSpace(contentType) &&
+                (manifest.LocalName switch
+                {
+                    "Override" when manifest.GetAttribute("PartName") is { Length: > 1 } part && part[0] == '/' =>
+                        overrides.TryAdd(part[1..], contentType),
+                    "Default" when manifest.GetAttribute("Extension") is { Length: > 0 } extension =>
+                        defaults.TryAdd(extension, contentType),
+                    _ => false,
+                });
+            if (!added) throw new InvalidDataException("Invalid macro-enabled package content type declaration.");
+        }
+        return new(overrides, defaults);
+    }
+
+    internal sealed class ContentTypes(Dictionary<string, string> overrides, Dictionary<string, string> defaults)
+    {
+        internal ContentTypes(ImmutableArray<ValidatedMacroContentType> summary) : this(
+            summary.Where(type => !type.IsDefault).ToDictionary(type => type.Name, type => type.Type, StringComparer.OrdinalIgnoreCase),
+            summary.Where(type => type.IsDefault).ToDictionary(type => type.Name, type => type.Type, StringComparer.OrdinalIgnoreCase))
+        {
+        }
+
+        internal bool ReadOnly => overrides.Values.Concat(defaults.Values).Any(RequiresReadOnly);
+        internal string? GetPartType(string part) => overrides.GetValueOrDefault(part) ??
+            defaults.GetValueOrDefault(Path.GetExtension(part).TrimStart('.'));
+
+        internal ImmutableArray<ValidatedMacroContentType>? Summarize()
+        {
+            if (overrides.Sum(pair => 32L + pair.Key.Length + pair.Value.Length) +
+                defaults.Sum(pair => 32L + pair.Key.Length + pair.Value.Length) > ValidatedZipIndex.MacroContentTypeBudget)
+                return null;
+            return [.. overrides.Select(pair => new ValidatedMacroContentType(false, pair.Key, pair.Value)),
+                .. defaults.Select(pair => new ValidatedMacroContentType(true, pair.Key, pair.Value))];
+        }
+    }
+
+    // The full set of protected paths determines which ordinary links must be
+    // retained. An owned relationship summary already contains every link.
+    private static string ComputeRelationshipScope(HashSet<string> protectedParts)
+    {
+        using var sha256 = SHA256.Create();
+        using var sink = new CryptoStream(Stream.Null, sha256, CryptoStreamMode.Write);
+        JsonSerializer.Serialize(sink, protectedParts.Order(StringComparer.Ordinal));
+        sink.FlushFinalBlock();
+        return Convert.ToHexStringLower(sha256.Hash!);
+    }
+
+    internal sealed class RelationshipMetadata(string? previousScope, Func<string, ValidatedMacroRelationships?> find,
+        bool retain)
+    {
+        private long _remaining = ValidatedZipIndex.MacroRelationshipBudget;
+        internal string? PreviousScope => previousScope;
+        internal string? Scope { get; set; }
+        internal Dictionary<string, ValidatedMacroRelationships> Parts { get; } = new(StringComparer.Ordinal);
+        internal ValidatedMacroRelationships? Find(string name) => find(name);
+
+        internal void Retain(string name, ValidatedMacroRelationships summary)
+        {
+            if (!retain || summary.RetainedSize > _remaining) return;
+            _remaining -= summary.RetainedSize;
+            Parts.Add(name, summary);
+        }
+
+        internal void Retain(string name, bool readOnly, bool canonicalVbaLinks, bool canonicalOwnedXml,
+            bool owned, List<PackageLink> links, int first)
+        {
+            if (!retain) return;
+            long budget = Math.Min(ValidatedZipIndex.MacroRelationshipPartBudget, _remaining) - 64;
+            for (int i = first; i < links.Count && budget >= 0; i++)
+            {
+                var link = links[i];
+                budget -= 64L + link.Id.Length + link.Type.Length + link.Target.Length + (link.Resolved?.Length ?? 0);
+            }
+            if (budget < 0) return;
+            var summary = ImmutableArray.CreateBuilder<ValidatedMacroLink>(links.Count - first);
+            for (int i = first; i < links.Count; i++)
+            {
+                var link = links[i];
+                summary.Add(new(link.Id, link.Type, link.Target, link.Mode, link.Resolved));
+            }
+            Retain(name, new(readOnly, canonicalVbaLinks, canonicalOwnedXml, owned, summary.MoveToImmutable()));
+        }
     }
 
     internal static void RequireUnchanged(ValidatedMacroPackage? before, ValidatedMacroPackage? after, bool packageChanged)
@@ -125,33 +242,44 @@ internal static class MacroPackageValidation
             throw new InvalidDataException("Signed macro-enabled packages and packages with XLM or ActiveX are read-only.");
     }
 
-    private static IEnumerable<PackageLink> ReadRelationships(string name, string source, Func<string, XmlReader> openPart,
-        CancellationToken ct, bool canonicalVbaLinks = false, bool ownedByVba = false)
+    private sealed class RelationshipChecks
+    {
+        internal bool CanonicalVbaLinks = true;
+        internal bool CanonicalOwnedXml = true;
+    }
+
+    private static void CheckCanonical(bool canonicalVbaLinks, bool canonicalOwnedXml, bool owned, bool required)
+    {
+        if (required && (!canonicalVbaLinks || owned && !canonicalOwnedXml))
+            throw new InvalidDataException("A VBA relationship contains unsupported XML attributes or content.");
+    }
+
+    private static async IAsyncEnumerable<PackageLink> ReadRelationshipsAsync(string name, string source,
+        Func<string, XmlReader> openPart, RelationshipChecks checks, [EnumeratorCancellation] CancellationToken ct)
     {
         using var reader = openPart(name);
-        if (ownedByVba)
+        bool asynchronous = reader.Settings?.Async == true;
+        while ((asynchronous ? await reader.ReadAsync() : reader.Read()) &&
+                   reader.NodeType is XmlNodeType.XmlDeclaration or XmlNodeType.Whitespace or
+                   XmlNodeType.Comment or XmlNodeType.ProcessingInstruction)
         {
-            while (reader.Read() && reader.NodeType is XmlNodeType.XmlDeclaration or XmlNodeType.Whitespace or XmlNodeType.Comment)
-                ct.ThrowIfCancellationRequested();
-        }
-        else
-        {
-            reader.MoveToContent();
+            ct.ThrowIfCancellationRequested();
+            if (reader.NodeType == XmlNodeType.ProcessingInstruction) checks.CanonicalOwnedXml = false;
         }
         if (reader.NodeType != XmlNodeType.Element || reader.LocalName != "Relationships" || reader.NamespaceURI != RelationshipNamespace)
             throw new InvalidDataException("Invalid macro-enabled package relationships.");
-        bool canonicalRoot = !canonicalVbaLinks || HasOnlyAttributes(reader, 0);
+        bool canonicalRoot = HasOnlyAttributes(reader, 0);
         bool insideVbaLink = false;
         var ids = new HashSet<string>(StringComparer.Ordinal);
-        while (reader.Read())
+        while (asynchronous ? await reader.ReadAsync() : reader.Read())
         {
             ct.ThrowIfCancellationRequested();
-            if (insideVbaLink || ownedByVba)
+            if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.ProcessingInstruction)
             {
-                if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.ProcessingInstruction)
-                    throw new InvalidDataException("A VBA relationship contains unsupported XML content.");
-                if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == 1) insideVbaLink = false;
+                checks.CanonicalOwnedXml = false;
+                if (insideVbaLink) checks.CanonicalVbaLinks = false;
             }
+            if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == 1) insideVbaLink = false;
             if (reader.NodeType != XmlNodeType.Element) continue;
             var mode = reader.GetAttribute("TargetMode");
             if (reader.Depth != 1 || reader.LocalName != "Relationship" || reader.NamespaceURI != RelationshipNamespace ||
@@ -160,10 +288,10 @@ internal static class MacroPackageValidation
                 reader.GetAttribute("Target") is not { Length: > 0 } target || mode is not (null or "Internal" or "External"))
                 throw new InvalidDataException("Invalid macro-enabled package relationship.");
 
-            if (canonicalVbaLinks && IsVba(type))
+            if (IsVba(type))
             {
                 if (!canonicalRoot || mode is not null || !HasOnlyAttributes(reader, 3))
-                    throw new InvalidDataException("A VBA relationship has unsupported XML attributes.");
+                    checks.CanonicalVbaLinks = false;
                 insideVbaLink = !reader.IsEmptyElement;
             }
 
@@ -203,6 +331,10 @@ internal static class MacroPackageValidation
             directory > 5 && path[directory - 6] != '/') return null;
         return path[..(directory - 5)] + path[(directory + 1)..^5];
     }
+
+    internal static bool IsNumericRelationshipId(ReadOnlySpan<char> id) =>
+        id.Length > 3 && id.StartsWith("rId", StringComparison.Ordinal) && id[3] is >= '1' and <= '9' &&
+        id[4..].IndexOfAnyExceptInRange('0', '9') < 0;
 
     internal sealed record VbaGraph(IReadOnlyList<VbaPart> Parts, IReadOnlyList<PackageLink> Links, bool ReadOnly);
     internal sealed record VbaPart(string Path, string? Type);

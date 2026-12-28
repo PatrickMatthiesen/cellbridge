@@ -150,7 +150,7 @@ internal sealed partial class EfListEngine : IListRecordHistory
                     var previous = ToListRecord(current);
                     var referenceFields = definition.Fields.Where(field => field.Type == ListFieldType.Reference)
                         .Select(field => field.Id).ToHashSet();
-                    restored = await PersistUpdateAsync(db, connection, transaction, workspaceId, listId, previous,
+                    (restored, _) = await PersistUpdateAsync(db, connection, transaction, workspaceId, listId, previous,
                         current, definition.SchemaVersion, values.ToJsonString(), values, actor.Subject,
                         ChangedFields(previous.Values, values).Order().ToArray(), "record.restore", referenceFields,
                         references, StoredRecordBytes(current.ValuesJson), definition, authorization, ct);

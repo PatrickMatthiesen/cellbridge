@@ -14,7 +14,8 @@ internal sealed record PreservedMacroFile(
 
     internal static async ValueTask<PreservedMacroFile?> PrepareAsync(SavePreparationRead preparation, Stream candidate,
         ValidatedMacroPackage? after, bool packageChanged, IIndexedSaveSource source, IContentStore content,
-        StorageLimits limits, CancellationToken ct, ValidatedZipIndex? candidateIndex = null)
+        StorageLimits limits, CancellationToken ct, ValidatedZipIndex? candidateIndex = null,
+        OfficePackageValidation.ValidatedDocumentResult? wholeCandidate = null)
     {
         var before = preparation.CurrentZipIndex?.MacroPackage;
         if (before is null || after is null || before.ReadOnly || after.ReadOnly ||
@@ -47,7 +48,7 @@ internal sealed record PreservedMacroFile(
         try
         {
             if (await MacroPackagePreservation.PreserveAsync(original, candidate, output, before, after, maximum, ct,
-                preparation.CurrentZipIndex, candidateIndex))
+                preparation.CurrentZipIndex, candidateIndex, wholeCandidate))
             {
                 StorageLimits.Check("document bytes", output.Length, maximum);
                 output.Position = 0;

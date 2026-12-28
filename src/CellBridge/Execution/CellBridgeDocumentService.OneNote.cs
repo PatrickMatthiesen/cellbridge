@@ -109,9 +109,9 @@ public sealed partial class CellBridgeDocumentService
             if (!selection.PayloadIds.Contains(element.DataElementExtendedGuid)) continue;
             if (deferred.TryGetValue(element.DataElementExtendedGuid, out var info))
             {
-                var blob = await OneNoteOnlinePackage.ReadBlobAsync(opened.Content, info, ct);
-                if (querySpool is not null) await querySpool.StageVerifiedBlobAsync(blob, ct);
-                payloads.Add(blob);
+                payloads.Add(querySpool is null
+                    ? await OneNoteOnlinePackage.ReadBlobAsync(opened.Content, info, ct)
+                    : await querySpool.StageOneNoteBlobAsync(opened.Content, info, ct));
             }
             else payloads.Add(element);
         }
@@ -270,7 +270,10 @@ public sealed partial class CellBridgeDocumentService
         var graph = store.Graph;
         var keys = upload.DataElements.Select(e => e.DataElementExtendedGuid).ToHashSet();
         var elements = graph.OwnedElements;
-        var admitted = elements.Where(e => keys.Contains(e.DataElementExtendedGuid)).ToList();
+        // The persisted BLOB directory has its own order. Keep the wire assignments
+        // stable across the first acknowledgment and a replay after reopening.
+        var admitted = elements.Where(e => keys.Contains(e.DataElementExtendedGuid))
+            .OrderBy(e => e.DataElementExtendedGuid.Guid).ThenBy(e => e.DataElementExtendedGuid.Value);
         var ack = new PutChangesSubResponseData
         {
             PutChangesResponse = new PutChangesResponse { AppliedStorageIndexID = ExGuid.Null },

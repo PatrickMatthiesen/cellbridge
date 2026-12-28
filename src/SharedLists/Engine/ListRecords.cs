@@ -122,8 +122,9 @@ internal sealed partial class EfListEngine
             if (request.SchemaVersion != context.Definition.SchemaVersion)
                 throw Conflict("The current schema version is required.");
             var current = RequireRecordRevision(context, request.ExpectedRevision);
-            return await ApplyRecordPatchAsync(db, connection, transaction, current, context,
+            var (updated, _) = await ApplyRecordPatchAsync(db, connection, transaction, current, context,
                 request.Changes, actor.Subject, authorization, ct);
+            return updated;
         }, ct, mutation: true);
     }
 
@@ -149,7 +150,7 @@ internal sealed partial class EfListEngine
         return current;
     }
 
-    private async Task<ListRecord> ApplyRecordPatchAsync(ListDbContext db, DbConnection connection,
+    private async Task<(ListRecord Record, long AuditId)> ApplyRecordPatchAsync(ListDbContext db, DbConnection connection,
         DbTransaction transaction, ListRecord current, RecordMutationContext context,
         IReadOnlyList<FieldChange> changes, string subject, OperationAuthorization? authorization, CancellationToken ct)
     {
@@ -176,7 +177,7 @@ internal sealed partial class EfListEngine
         { throw Validation("The reference target does not exist."); }
     }
 
-    private async Task<DateTimeOffset> ApplyRecordDeleteAsync(ListDbContext db, ListRecord current,
+    private async Task<(DateTimeOffset Utc, long AuditId)> ApplyRecordDeleteAsync(ListDbContext db, ListRecord current,
         RecordMutationContext context, string subject, CancellationToken ct)
     {
         try
@@ -522,7 +523,7 @@ internal sealed partial class EfListEngine
         return new CreateRecordResult(request.Id, replay.Revision, replay.Number, true);
     }
 
-    private async Task<ListRecord> PersistUpdateAsync(ListDbContext db,
+    private async Task<(ListRecord Record, long AuditId)> PersistUpdateAsync(ListDbContext db,
         DbConnection connection, DbTransaction transaction,
         Guid workspaceId, Guid listId, ListRecord current, RecordRow record, long schemaVersion,
         string valuesJson, JsonObject responseValues, string actor,
@@ -592,12 +593,13 @@ internal sealed partial class EfListEngine
         await ValidatePublishedRecordAsync(db, connection, transaction, definition, record, expected, null, null,
             workspace, audit, valueBytes, current.Values, changedReferenceIds, authorization, ct);
         // Save interceptors may replace the tracked JSON before persistence.
-        return StringComparer.Ordinal.Equals(record.ValuesJson, valuesJson)
+        var updated = StringComparer.Ordinal.Equals(record.ValuesJson, valuesJson)
             ? ToListRecord(record, responseValues)
             : ToListRecord(record);
+        return (updated, audit.Id);
     }
 
-    private async Task<DateTimeOffset> PersistDeleteAsync(ListDbContext db,
+    private async Task<(DateTimeOffset Utc, long AuditId)> PersistDeleteAsync(ListDbContext db,
         Guid workspaceId, Guid listId, ListRecord current, RecordRow record, string actor,
         long previousBytes, ListDefinition definition, CancellationToken ct)
     {
@@ -629,12 +631,13 @@ internal sealed partial class EfListEngine
         db.DeletedRecords.Add(new DeletedRecordRow { WorkspaceId = workspaceId, ListId = listId,
             RecordId = current.Id, Number = current.Number, Revision = revision,
             DeletedUtc = state.Now, DeletedBy = actor, StoredBytes = deletionBytes });
-        db.AuditEvents.Add(new AuditEventRow { WorkspaceId = workspaceId,
+        var audit = new AuditEventRow { WorkspaceId = workspaceId,
             Utc = state.Now, Actor = actor, Action = "record.delete",
-            ListId = listId, RecordId = current.Id, Revision = revision, FieldIds = [] });
+            ListId = listId, RecordId = current.Id, Revision = revision, FieldIds = [] };
+        db.AuditEvents.Add(audit);
         await SaveRequiredAsync(db, ct);
         await ReconcileUniqueValuesAsync(db, definition, current.Id, current.Values, null, ct);
-        return state.Now;
+        return (state.Now, audit.Id);
     }
 
     private void RequireAuditCapacity(WorkspaceRow workspace)

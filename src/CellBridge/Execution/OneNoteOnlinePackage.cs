@@ -253,7 +253,11 @@ internal static class OneNoteOnlinePackage
                     SHA256.HashData(blobData, actualHash);
                     if (!actualHash.AsSpan().SequenceEqual(info.Sha256))
                         throw new InvalidDataException("OneNote v2 BLOB payload disagrees with its directory digest.");
-                    allElements.Add(new(DataElementType.ObjectDataBLOBDataElementData, info.Id, info.SerialNumber) { Data = blobData });
+                    var blob = new DataElement(DataElementType.ObjectDataBLOBDataElementData, info.Id, info.SerialNumber)
+                        { Data = blobData };
+                    // Unscoped queries can also return BLOBs outside the current cell closure.
+                    _ = IndexedGraphRecords.ReadBlobView(blob);
+                    allElements.Add(blob);
                 }
                 graph = GenericPartitionGraphSnapshot.CreateOnlineOwned(allElements, index, limits.GraphTraversalLimits());
             }

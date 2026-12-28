@@ -112,7 +112,8 @@ public sealed class GraphDocumentPackageReader(
                 await using var source = new ChunkMapStream(map, content, maxObjectBytes);
                 try
                 {
-                    index = await OfficePackageValidation.ValidateRecoveryPackageAsync(source, maxDocumentBytes, cancellationToken);
+                    index = (await OfficePackageValidation.ValidateRecoveryPackageAsync(source, maxDocumentBytes, cancellationToken))
+                        .ForRecordedDigest(package.ZipIndexSha256);
                 }
                 catch (InvalidDataException error)
                 {

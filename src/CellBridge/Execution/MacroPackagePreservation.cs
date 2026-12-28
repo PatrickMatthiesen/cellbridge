@@ -37,9 +37,10 @@ internal static class MacroPackagePreservation
 
     internal static async ValueTask<bool> PreserveAsync(Stream original, Stream candidate, Stream destination,
         ValidatedMacroPackage before, ValidatedMacroPackage after, long maxDocumentBytes, CancellationToken ct,
-        ValidatedZipIndex? originalIndex = null, ValidatedZipIndex? candidateIndex = null)
+        ValidatedZipIndex? originalIndex = null, ValidatedZipIndex? candidateIndex = null,
+        OfficePackageValidation.ValidatedDocumentResult? wholeCandidate = null)
     {
-        var plan = await PlanAsync(original, candidate, originalIndex, candidateIndex, before, after, maxDocumentBytes, ct);
+        var plan = await PlanAsync(original, candidate, originalIndex, candidateIndex, before, after, maxDocumentBytes, ct, wholeCandidate);
         if (plan is null) return false;
 
         destination.Position = 0;
@@ -86,7 +87,8 @@ internal static class MacroPackagePreservation
 
     private static async ValueTask<PreservedDeltaPlan?> PlanAsync(Stream original, Stream candidate,
         ValidatedZipIndex? originalIndex, ValidatedZipIndex? candidateIndex,
-        ValidatedMacroPackage before, ValidatedMacroPackage after, long maxDocumentBytes, CancellationToken ct)
+        ValidatedMacroPackage before, ValidatedMacroPackage after, long maxDocumentBytes, CancellationToken ct,
+        OfficePackageValidation.ValidatedDocumentResult? wholeCandidate = null)
     {
         ct.ThrowIfCancellationRequested();
         if (before.ReadOnly || after.ReadOnly || before.Extension != after.Extension ||
@@ -97,7 +99,7 @@ internal static class MacroPackagePreservation
         StorageLimits.Check("document bytes", candidate.Length, maxDocumentBytes);
 
         var stored = await RawZipArchive.OpenAsync(original, originalIndex, maxDocumentBytes, ct);
-        var proposed = await RawZipArchive.OpenAsync(candidate, candidateIndex, maxDocumentBytes, ct);
+        var proposed = await RawZipArchive.OpenAsync(candidate, candidateIndex, maxDocumentBytes, ct, wholeCandidate);
 
         var storedGraph = await ReadCanonicalGraphAsync(stored, format, maxDocumentBytes, ct);
         var proposedGraph = await ReadCanonicalGraphAsync(proposed, format, maxDocumentBytes, ct);
@@ -105,7 +107,7 @@ internal static class MacroPackagePreservation
         string oldId = storedGraph.ProjectLink.Id;
         string newId = proposedGraph.ProjectLink.Id;
         if (storedGraph.WordDataLink != proposedGraph.WordDataLink ||
-            oldId != newId && !(IsNumericRelationshipId(oldId) && IsNumericRelationshipId(newId)))
+            oldId != newId && !(MacroPackageValidation.IsNumericRelationshipId(oldId) && MacroPackageValidation.IsNumericRelationshipId(newId)))
             throw new InvalidDataException(Error);
 
         var oldProject = stored.Require(storedGraph.ProjectLink.Resolved!);
@@ -323,34 +325,37 @@ internal static class MacroPackagePreservation
             var mainRelationships = directory + "_rels/" + format.MainPart[directory.Length..] + ".rels";
             var project = directory + ProjectName;
 
-            // Read relationship metadata before the synchronous graph walk.
-            var toPreload = new List<RawZipEntry>();
-            if (zip.TryGet(ExcelWorkbookPart.RootRelationships, out var rootRels)) toPreload.Add(rootRels);
-            if (zip.TryGet(ExcelWorkbookPart.ContentTypes, out var contentTypes)) toPreload.Add(contentTypes);
+            var root = zip.Require(ExcelWorkbookPart.RootRelationships);
+            var types = zip.Require(ExcelWorkbookPart.ContentTypes);
             foreach (var entry in zip.CdOrder)
             {
-                if (entry.Cd.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase) &&
-                    !entry.Cd.FullName.Equals(ExcelWorkbookPart.RootRelationships, StringComparison.OrdinalIgnoreCase))
-                    toPreload.Add(entry);
+                if (entry.Cd.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase) || entry == types)
+                    await zip.EnsureLocalHeaderLengthAsync(entry, ct);
             }
-            var preloaded = await zip.PreloadCompressedAsync(toPreload, ct);
 
-            using (var rootRelationships = OpenPreloadedXml(zip.Require(ExcelWorkbookPart.RootRelationships), preloaded, maxDocumentBytes))
+            var target = root.Validated?.MacroOfficeDocumentTarget;
+            if (target is null)
             {
-                if (ExcelWorkbookPart.ReadOfficeDocumentTarget(rootRelationships, ct) != format.MainPart)
-                    throw new InvalidDataException(Error);
+                using var relationships = OpenPart(root.Cd.FullName);
+                target = await ExcelWorkbookPart.ReadOfficeDocumentTargetAsync(relationships, ct);
             }
+            if (target != format.MainPart)
+                throw new InvalidDataException(Error);
 
             var main = zip.Require(format.MainPart);
-            var graph = MacroPackageValidation.ReadGraph(zip.CdOrder.Select(entry => entry.Cd.FullName),
-                name => OpenPreloadedXml(zip.Require(name), preloaded, maxDocumentBytes), ct, canonicalVbaLinks: true);
+            var contentTypes = types.Validated?.MacroContentTypes is { } summary
+                ? new MacroPackageValidation.ContentTypes(summary) : null;
+            var metadata = new MacroPackageValidation.RelationshipMetadata(zip.MacroRelationshipScope,
+                name => zip.Require(name).Validated?.MacroRelationships, retain: false);
+            var graph = await MacroPackageValidation.ReadGraphAsync(zip.CdOrder.Select(entry => entry.Cd.FullName),
+                OpenPart, ct, canonicalVbaLinks: true, contentTypes, metadata);
             bool word = format.Extension == ".docm";
             if (graph.ReadOnly || graph.Parts.Count != (word ? 3 : 1) || graph.Links.Count != (word ? 2 : 1) ||
                 !graph.Parts.Contains(new MacroPackageValidation.VbaPart(project, ProjectType)))
                 throw new InvalidDataException(Error);
 
             var projectLink = FindLink(graph, mainRelationships, "vbaProject", ProjectName, project);
-            await RequireImplicitLinkAsync(zip, main, projectLink.Id, maxDocumentBytes, ct);
+            await RequireImplicitLinkAsync(zip, main, format, projectLink.Id, maxDocumentBytes, ct);
 
             if (!word) return (projectLink, null);
             var wordData = directory + WordDataName;
@@ -364,6 +369,14 @@ internal static class MacroPackagePreservation
         {
             throw new InvalidDataException(Error, error);
         }
+
+        XmlReader OpenPart(string name)
+        {
+            var entry = zip.Require(name);
+            return OpenXml(entry, new OfficePackageValidation.BoundedSubStream(zip.Stream,
+                entry.Cd.LocalHeaderOffset + entry.LocalHeaderLength, entry.Cd.CompressedSize),
+                maxDocumentBytes);
+        }
     }
 
     private static MacroPackageValidation.PackageLink FindLink(MacroPackageValidation.VbaGraph graph,
@@ -372,16 +385,19 @@ internal static class MacroPackagePreservation
             link.Type == MicrosoftRelationships + type && link.Mode is null && link.Target == target &&
             link.Resolved == resolved) ?? throw new InvalidDataException(Error);
 
-    private static bool IsNumericRelationshipId(string id) =>
-        id.Length > 3 && id.StartsWith("rId", StringComparison.Ordinal) && id[3] is >= '1' and <= '9' &&
-        id.AsSpan(4).IndexOfAnyExceptInRange('0', '9') < 0;
-
     private static async ValueTask RequireImplicitLinkAsync(RawZipArchive zip, RawZipEntry main,
-        string id, long maxBytes, CancellationToken ct)
+        OfficeDocumentFormat format, string id, long maxBytes, CancellationToken ct)
     {
+        if (main.Validated?.MacroMain is { NumericRelationshipIds: { } ids } summary &&
+            summary.Extension == format.Extension && MacroPackageValidation.IsNumericRelationshipId(id))
+        {
+            if (ids.Contains(id, StringComparer.Ordinal))
+                throw new InvalidDataException(Error);
+            return;
+        }
         await zip.EnsureLocalHeaderLengthAsync(main, ct);
         using var reader = OpenXml(main, new OfficePackageValidation.BoundedSubStream(zip.Stream,
-            main.Cd.LocalHeaderOffset + main.LocalHeaderLength, main.Cd.CompressedSize), maxBytes, asynchronous: true);
+            main.Cd.LocalHeaderOffset + main.LocalHeaderLength, main.Cd.CompressedSize), maxBytes);
         while (await reader.ReadAsync())
         {
             ct.ThrowIfCancellationRequested();
@@ -482,17 +498,14 @@ internal static class MacroPackagePreservation
         return oldBytes.AsSpan().SequenceEqual(newBytes);
     }
 
-    private static XmlReader OpenPreloadedXml(RawZipEntry entry, Dictionary<string, byte[]> preloaded, long maxBytes) =>
-        OpenXml(entry, new MemoryStream(preloaded[entry.Cd.FullName], writable: false), maxBytes, asynchronous: false);
-
-    private static XmlReader OpenXml(RawZipEntry entry, Stream source, long maxBytes, bool asynchronous)
+    private static XmlReader OpenXml(RawZipEntry entry, Stream source, long maxBytes)
     {
         Stream stream = entry.Cd.CompressionMethod == 8
             ? new DeflateStream(source, CompressionMode.Decompress, leaveOpen: false)
             : source;
         return XmlReader.Create(stream, new XmlReaderSettings
         {
-            Async = asynchronous,
+            Async = true,
             CloseInput = true,
             DtdProcessing = DtdProcessing.Prohibit,
             XmlResolver = null,
@@ -517,10 +530,11 @@ internal static class MacroPackagePreservation
         internal RawZipEntry[] LocalOrder { get; }
         internal bool Zip64 { get; }
         internal byte[] Comment { get; }
+        internal string? MacroRelationshipScope { get; }
         private readonly Dictionary<string, RawZipEntry> _byName;
 
         private RawZipArchive(Stream stream, byte[] cdBytes, List<RawZipEntry> cdOrder, RawZipEntry[] localOrder,
-            bool zip64, byte[] comment)
+            bool zip64, byte[] comment, string? macroRelationshipScope)
         {
             Stream = stream;
             CdBytes = cdBytes;
@@ -528,13 +542,17 @@ internal static class MacroPackagePreservation
             LocalOrder = localOrder;
             Zip64 = zip64;
             Comment = comment;
+            MacroRelationshipScope = macroRelationshipScope;
             _byName = cdOrder.ToDictionary(e => e.Cd.FullName, StringComparer.Ordinal);
         }
 
         internal static async ValueTask<RawZipArchive> OpenAsync(Stream stream, ValidatedZipIndex? index,
-            long maxBytes, CancellationToken ct)
+            long maxBytes, CancellationToken ct, OfficePackageValidation.ValidatedDocumentResult? wholeFile = null)
         {
             long totalLength = stream.Length;
+            if (index is not null && (index.PackageLength != totalLength ||
+                stream is ChunkMapStream chunks && index.PackageDigest != chunks.ChunkMap.PackageDigest))
+                throw new InvalidDataException(Error);
             var (cdOffset, cdSize, entryCount, zip64) =
                 await OfficePackageValidation.ReadCentralDirectoryBoundsAsync(stream, totalLength, maxBytes, ct);
             var cdBytes = new byte[checked((int)cdSize)];
@@ -561,7 +579,10 @@ internal static class MacroPackagePreservation
                 tailLen = lastLeaf > tailLen ? Math.Min(lastLeaf, maxTail) : maxTail;
             }
 
-            var validatedMap = index?.Entries.ToDictionary(e => e.FullName, StringComparer.Ordinal);
+            IReadOnlyList<ValidatedZipEntry>? validatedEntries = index is null ? wholeFile?.Entries : index.Entries;
+            var validatedMap = validatedEntries?.ToDictionary(e => e.FullName, StringComparer.Ordinal);
+            if (validatedMap is not null && validatedMap.Count != cdEntries.Count)
+                throw new InvalidDataException(Error);
             var sortedByLocal = cdEntries.OrderBy(e => e.LocalHeaderOffset).ToArray();
             var nextByLocal = new Dictionary<string, long>(sortedByLocal.Length, StringComparer.Ordinal);
             for (int i = 0; i < sortedByLocal.Length; i++)
@@ -573,17 +594,21 @@ internal static class MacroPackagePreservation
                 ValidatedZipEntry? v = null;
                 if (validatedMap is not null && validatedMap.TryGetValue(cd.FullName, out var candidateV) &&
                     candidateV.LocalHeaderOffset == cd.LocalHeaderOffset &&
+                    candidateV.CompressionMethod == cd.CompressionMethod &&
+                    candidateV.Flags == cd.Flags &&
                     candidateV.CompressedSize == cd.CompressedSize &&
                     candidateV.UncompressedBytes == cd.UncompressedSize &&
-                    candidateV.Crc32 == cd.Crc32)
+                    candidateV.Crc32 == cd.Crc32 &&
+                    candidateV.LocalRecordLength <= nextByLocal[cd.FullName] - cd.LocalHeaderOffset)
                     v = candidateV;
+                if (validatedMap is not null && v is null)
+                    throw new InvalidDataException(Error);
                 cdOrder.Add(new RawZipEntry(cd, nextByLocal[cd.FullName], v));
             }
             var localOrder = cdOrder.OrderBy(e => e.Cd.LocalHeaderOffset).ToArray();
-            return new RawZipArchive(stream, cdBytes, cdOrder, localOrder, zip64, comment);
+            return new RawZipArchive(stream, cdBytes, cdOrder, localOrder, zip64, comment,
+                index?.MacroRelationshipScopeSha256 ?? wholeFile?.MacroRelationshipScope);
         }
-
-        internal bool TryGet(string name, out RawZipEntry entry) => _byName.TryGetValue(name, out entry!);
 
         internal RawZipEntry Require(string name) =>
             _byName.TryGetValue(name, out var entry) ? entry : throw new InvalidDataException(Error);
@@ -613,32 +638,6 @@ internal static class MacroPackagePreservation
                     : 0;
                 entry.LocalRecordLength = checked((int)(entry.LocalHeaderLength + entry.Cd.CompressedSize + descriptorLength));
             }
-        }
-
-        internal async ValueTask<Dictionary<string, byte[]>> PreloadCompressedAsync(List<RawZipEntry> entries, CancellationToken ct)
-        {
-            foreach (var entry in entries)
-                await EnsureLocalHeaderLengthAsync(entry, ct);
-            if (Stream is ChunkMapStream chunks)
-            {
-                var ranges = new List<(long Offset, long Length)>(entries.Count);
-                foreach (var entry in entries)
-                    if (entry.Cd.CompressedSize > 0)
-                        ranges.Add((entry.Cd.LocalHeaderOffset + entry.LocalHeaderLength, entry.Cd.CompressedSize));
-                if (ranges.Count > 0) await chunks.WarmRangesAsync(ranges, ct);
-            }
-
-            var result = new Dictionary<string, byte[]>(entries.Count, StringComparer.Ordinal);
-            foreach (var entry in entries)
-            {
-                ct.ThrowIfCancellationRequested();
-                if (result.ContainsKey(entry.Cd.FullName)) continue;
-                var buf = new byte[checked((int)entry.Cd.CompressedSize)];
-                if (buf.Length > 0)
-                    await ReadExactAtAsync(Stream, entry.Cd.LocalHeaderOffset + entry.LocalHeaderLength, buf, ct);
-                result[entry.Cd.FullName] = buf;
-            }
-            return result;
         }
 
         internal async ValueTask<byte[]> ReadRawLocalRecordAsync(RawZipEntry entry, CancellationToken ct)

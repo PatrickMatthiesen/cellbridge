@@ -1,8 +1,12 @@
 using System.Data.Common;
+using System.Diagnostics;
+using System.Text;
 using System.Text.Json.Nodes;
 using CellBridge.Lists;
 using CellBridge.Lists.SqlServer;
 using CellBridge.Tests;
+using Microsoft.Data.SqlClient;
+using Microsoft.Data.SqlClient.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 
@@ -37,9 +41,8 @@ public sealed partial class SqlServerListEngineTests
     public async Task ReadCommandBudgetsDoNotGrowWithRequestedRows()
     {
         var env = await SetupAsync();
-        var counter = new BatchSqlCommandCounter();
-        var engine = new SqlServerListEngine(env.OptionsWith(counter));
-        await ListRecordBatchScenario.VerifyReadCommandBudgetsAsync(engine, env.Workspace, Admin, () => counter.Count);
+        using var counter = new SqlClientCommandCounter(env.Runtime);
+        await ListRecordBatchScenario.VerifyReadCommandBudgetsAsync(env.Engine, env.Workspace, Admin, () => counter.Count);
     }
 
     [Fact]
@@ -50,11 +53,99 @@ public sealed partial class SqlServerListEngineTests
     }
 
     [Fact]
+    public async Task RollsBackBatchWithDuplicateAuditForRecordRevision()
+    {
+        var env = await SetupAsync();
+        await ListRecordBatchScenario.VerifyDuplicateAuditRollbackAsync(env.Engine, env.Workspace, Admin, SeedAudit);
+
+        async Task SeedAudit(Guid listId, Guid recordId)
+        {
+            await using var scope = await SqlServerListWorkspaceTransaction.OpenAsync(env.AdminOptions, env.Workspace);
+            scope.Context.AuditEvents.Add(new AuditEventRow
+            {
+                WorkspaceId = env.Workspace,
+                Utc = await SqlServerListDatabase.ClockAsync(scope.Context, default),
+                Actor = Admin.Subject,
+                Action = "record.delete",
+                ListId = listId,
+                RecordId = recordId,
+                Revision = 2,
+                FieldIds = []
+            });
+            await scope.Context.SaveChangesAsync();
+            await scope.CommitAsync();
+        }
+    }
+
+    [Fact]
     public async Task RejectsCorruptAuditFromCommandInterceptor()
     {
         var env = await SetupAsync();
         await ListRecordBatchScenario.VerifyCommandInterceptionAsync(env.Engine, env.Workspace, Admin,
             interceptor => new SqlServerListEngine(env.OptionsWith(interceptor)));
+    }
+
+    [Fact]
+    public async Task ReconcilesPatchValuesRewrittenByCommandInterceptor()
+    {
+        var env = await SetupAsync();
+        var targets = await env.CreateListAsync();
+        var requested = await env.Engine.CreateRecordAsync(Admin, env.Workspace, targets.Id, Request(targets));
+        var accepted = await env.Engine.CreateRecordAsync(Admin, env.Workspace, targets.Id, Request(targets));
+        var code = new ListField(Guid.NewGuid(), "Code", ListFieldType.Text, MaxLength: 64, Unique: true);
+        var link = new ListField(Guid.NewGuid(), "Link", ListFieldType.Reference, ReferenceListId: targets.Id);
+        var extra = new ListField(Guid.NewGuid(), "Extra", ListFieldType.Text);
+        var list = await env.Engine.CreateListAsync(Admin, env.Workspace,
+            new(Guid.NewGuid(), "Rewritten batch", [code, link, extra]));
+        var record = await env.Engine.CreateRecordAsync(Admin, env.Workspace, list.Id, new(Guid.NewGuid(), 1, new()));
+        var request = new ListRecordBatchRequest(1,
+        [
+            new(record.Id, 1, ListRecordBatchOperationKind.Patch,
+            [
+                new(code.Id, JsonValue.Create("requested-code")),
+                new(link.Id, JsonValue.Create(requested.Id.ToString("D")))
+            ])
+        ]);
+        var rewrittenJson = new JsonObject
+        {
+            [code.Id.ToString("D")] = "accepted-code",
+            [link.Id.ToString("D")] = accepted.Id.ToString("D"),
+            [extra.Id.ToString("D")] = "intercepted"
+        }.ToJsonString();
+        var rewrite = new RewriteBatchPatchCommand(rewrittenJson);
+        var options = env.OptionsWith(rewrite);
+        var baseline = await env.SnapshotAsync(list.Id);
+        var actorBytes = Encoding.UTF8.GetByteCount(Admin.Subject);
+        var historyOverhead = 128 + 2 * actorBytes;
+        var auditBytes = 96 + actorBytes + "record.update".Length + 3 * 16;
+        var expectedDelta = Encoding.UTF8.GetByteCount(rewrittenJson) + historyOverhead + auditBytes;
+        var limited = new SqlServerListEngine(options,
+            new ListLimits { MaxWorkspaceBytes = baseline.Bytes + expectedDelta - 1 });
+        await Failure(ListFailure.Limit, () => limited.ApplyRecordBatchAsync(Admin, env.Workspace, list.Id, request));
+        Assert.Equal(baseline, await env.SnapshotAsync(list.Id));
+        Assert.Equal(1, (await env.Engine.GetRecordAsync(Admin, env.Workspace, list.Id, record.Id)).Revision);
+
+        var result = await new SqlServerListEngine(options).ApplyRecordBatchAsync(Admin, env.Workspace, list.Id, request);
+        Assert.Equal(new ListRecordBatchItem(record.Id, ListRecordBatchOperationKind.Patch, 2),
+            Assert.Single(result.Operations));
+        Assert.Equal(2, rewrite.Rewrites);
+        var published = await env.Engine.GetRecordAsync(Admin, env.Workspace, list.Id, record.Id);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(rewrittenJson), published.Values));
+        Assert.Equal(baseline with { Bytes = baseline.Bytes + expectedDelta, Audits = baseline.Audits + 1 },
+            await env.SnapshotAsync(list.Id));
+
+        var audit = Assert.Single(await env.Engine.GetAuditAsync(Admin, env.Workspace),
+            item => item.RecordId == record.Id && item.Action == "record.update");
+        Assert.Equal(new[] { code.Id, link.Id, extra.Id }.Order(), audit.FieldIds);
+        await env.Engine.DeleteRecordAsync(Admin, env.Workspace, targets.Id, requested.Id, 1);
+        await Failure(ListFailure.Conflict,
+            () => env.Engine.DeleteRecordAsync(Admin, env.Workspace, targets.Id, accepted.Id, 1));
+        await Failure(ListFailure.Conflict, () => CreateWithCode("accepted-code"));
+        await CreateWithCode("requested-code");
+
+        Task<CreateRecordResult> CreateWithCode(string value) =>
+            env.Engine.CreateRecordAsync(Admin, env.Workspace, list.Id,
+                new(Guid.NewGuid(), 1, new() { [code.Id.ToString("D")] = value }));
     }
 
     [Fact]
@@ -126,8 +217,8 @@ public sealed partial class SqlServerListEngineTests
     public async Task BatchMutationsAndUniqueValueReconciliationKeepSqlCommandCountsBounded()
     {
         var env = await SetupAsync();
-        var counter = new BatchSqlCommandCounter();
-        var engine = new SqlServerListEngine(env.OptionsWith(counter));
+        using var counter = new SqlClientCommandCounter(env.Runtime);
+        var engine = env.Engine;
 
         var title = new ListField(Guid.NewGuid(), "Title", ListFieldType.Text, Required: true);
         var uniqueFields = Enumerable.Range(0, 5)
@@ -194,23 +285,43 @@ public sealed partial class SqlServerListEngineTests
         Assert.InRange(uniqueCommands, 1, 16);
     }
 
-    private sealed class BatchSqlCommandCounter : DbCommandInterceptor
+    private sealed class SqlClientCommandCounter : IDisposable, IObserver<DiagnosticListener>,
+        IObserver<KeyValuePair<string, object?>>
     {
+        private readonly IDisposable _allListeners;
+        private readonly List<IDisposable> _subscriptions = [];
+        private readonly string _database;
         private int _count;
+
+        public SqlClientCommandCounter(string connectionString)
+        {
+            _database = new SqlConnectionStringBuilder(connectionString).InitialCatalog;
+            _allListeners = DiagnosticListener.AllListeners.Subscribe(this);
+        }
+
         public int Count => Volatile.Read(ref _count);
         public void Reset() => Interlocked.Exchange(ref _count, 0);
 
-        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
-            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
-        { Interlocked.Increment(ref _count); return base.ReaderExecutingAsync(command, eventData, result, cancellationToken); }
+        public void OnNext(DiagnosticListener listener)
+        {
+            if (listener.Name == "SqlClientDiagnosticListener")
+                _subscriptions.Add(listener.Subscribe(this, name => name == SqlClientCommandBefore.Name));
+        }
 
-        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
-            CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
-        { Interlocked.Increment(ref _count); return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken); }
+        public void OnNext(KeyValuePair<string, object?> item)
+        {
+            if (item.Value is SqlClientCommandBefore command && command.Command.Connection?.Database == _database)
+                Interlocked.Increment(ref _count);
+        }
 
-        public override ValueTask<InterceptionResult<object>> ScalarExecutingAsync(DbCommand command,
-            CommandEventData eventData, InterceptionResult<object> result, CancellationToken cancellationToken = default)
-        { Interlocked.Increment(ref _count); return base.ScalarExecutingAsync(command, eventData, result, cancellationToken); }
+        public void OnCompleted() { }
+        public void OnError(Exception error) { }
+
+        public void Dispose()
+        {
+            _allListeners.Dispose();
+            foreach (var subscription in _subscriptions) subscription.Dispose();
+        }
     }
 
     private sealed class PauseBeforeQuotaLock : DbCommandInterceptor
@@ -227,6 +338,28 @@ public sealed partial class SqlServerListEngineTests
                 await Release.Task.WaitAsync(cancellationToken);
             }
             return result;
+        }
+    }
+
+    private sealed class RewriteBatchPatchCommand(string rewrittenJson) : DbCommandInterceptor
+    {
+        public int Rewrites { get; private set; }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("UPDATE [cellbridge_lists].[records]", StringComparison.Ordinal))
+            {
+                foreach (DbParameter parameter in command.Parameters)
+                {
+                    if (parameter.Value is string value && value.Contains("requested-code", StringComparison.Ordinal))
+                    {
+                        parameter.Value = rewrittenJson;
+                        Rewrites++;
+                    }
+                }
+            }
+            return ValueTask.FromResult(result);
         }
     }
 }
