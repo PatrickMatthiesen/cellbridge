@@ -1,4 +1,6 @@
 using CellBridge.AspNetCore;
+using CellBridge.Client.Excel;
+using CellBridge.Client.PowerPoint;
 using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
@@ -69,6 +71,43 @@ public sealed class PowerPointQueryDiagnosticTests
         AssertContext(failure, "client knowledge parsing", "metadata", 0, knowledge.Length, 0,
             "ClientKnowledge.Deserialize");
         Assert.Equal(1, transport.PageCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ListAfterSuccessfulOpenReportsSafeQueryContext(bool excel)
+    {
+        var path = excel ? "/shared/private-test-book.xlsx" : DocumentPath;
+        await using var host = await ScenarioHost.StartAsync(overHttp: false, documentPath: path);
+        await host.CreateAsync(excel ? OfficeDocumentTemplates.CreateExcelWorkbook()
+            : OfficeDocumentTemplates.CreatePowerPointPresentation());
+        var transport = new RewriteQueryResponse(host.Transport, StoredDocument.MetadataPartitionId, (outer, binary, page) =>
+        {
+            if (page == 0) return;
+            var query = Assert.IsType<QueryChangesSubResponseData>(Assert.Single(binary.SubResponses).Data);
+            query.KnowledgeBytes = [0x03, 0xFE, 0xED];
+            outer.SetBinaryResponse(binary);
+        });
+        await using var document = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, Reader);
+
+        string? message;
+        if (excel)
+        {
+            var result = await new ExcelWorkbookSession(document).ExecuteAsync(new(ExcelDocumentOperation.ListSheets));
+            Assert.Equal(ExcelDocumentStatus.RequestFailed, result.Status);
+            message = result.Message;
+        }
+        else
+        {
+            var result = await new PowerPointPresentationSession(document).ExecuteAsync(new(PowerPointDocumentOperation.ListSlides));
+            Assert.Equal(PowerPointDocumentStatus.RequestFailed, result.Status);
+            message = result.Message;
+        }
+
+        Assert.Equal(2, transport.PageCount);
+        Assert.Equal("QueryChanges failed in client knowledge parsing (metadata partition, page index 0). " +
+            "Stream object header start reader buffer length 3, position 0.", message);
     }
 
     [Theory]

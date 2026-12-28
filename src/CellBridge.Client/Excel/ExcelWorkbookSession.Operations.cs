@@ -128,6 +128,7 @@ public sealed partial class ExcelWorkbookSession
 
     private static ExcelDocumentResult? RequestFailure(Exception error) => error switch
     {
+        CellBridgeQueryException query => new(ExcelDocumentStatus.RequestFailed, query.Context),
         HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden } => AccessDenied(),
         CellBridgeProtocolException { IsSoapFault: false } protocol when protocol.ErrorCode == "FileUnauthorizedAccess" ||
             protocol.ErrorCode == $"HResult {CellBridgeAuthorization.AccessDeniedHResult}" => AccessDenied(),

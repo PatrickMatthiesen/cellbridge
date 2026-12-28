@@ -139,6 +139,7 @@ public sealed partial class PowerPointPresentationSession
 
     private PowerPointDocumentResult MapError(Exception error) => error switch
     {
+        CellBridgeQueryException query => new(PowerPointDocumentStatus.RequestFailed, query.Context),
         _ when IsAccessDenied(error) =>
             new(PowerPointDocumentStatus.AccessDenied, "The server denied access to the PowerPoint presentation.",
                 CanEdit: false),
