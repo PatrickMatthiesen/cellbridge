@@ -241,17 +241,17 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
     }
 
     /// <summary>Attempts to commit one package against the supplied revision.</summary>
-    /// <remarks>If the response is lost, retry with the same revision and package. If the result is
-    /// <see cref="CellBridgeCommitStatus.OutcomeUnknown"/>, sync and inspect the current document before editing.</remarks>
-    public Task<CellBridgeCommitResult> TryCommitAsync(string expectedRevision, ReadOnlyMemory<byte> package,
+    /// <remarks>If an <see cref="IOException"/> reports a pending save, retry on this session with the same
+    /// revision and package. For any failure other than <see cref="CellBridgeCommitStatus.Conflict"/>, read
+    /// <see cref="CellBridgeCommitResult.Detail"/> and sync and inspect the document before resubmitting.
+    /// A verified Word save can have a normalized ZIP writer version. Use <see cref="GetSnapshot"/> for
+    /// the accepted bytes.</remarks>
+    public async Task<CellBridgeCommitResult> TryCommitAsync(string expectedRevision, ReadOnlyMemory<byte> package,
         CancellationToken cancellationToken = default) =>
-        TryCommitAsync(expectedRevision, package, _options.HostManagedCommit.HasValue, cancellationToken);
+        (await TryCommitAsync(expectedRevision, package, _options.HostManagedCommit.HasValue, cancellationToken)).Result;
 
-    // Typed edits already own an immutable, complete proposal. Share it with the retry and verified state.
-    internal Task<CellBridgeCommitResult> CommitOwnedAsync(string expectedRevision, byte[] package, CancellationToken cancellationToken) =>
-        TryCommitAsync(expectedRevision, package, true, cancellationToken);
-
-    private async Task<CellBridgeCommitResult> TryCommitAsync(string expectedRevision, ReadOnlyMemory<byte> package,
+    private async Task<(CellBridgeCommitResult Result, OfficePackageRevision? Committed)> TryCommitAsync(
+        string expectedRevision, ReadOnlyMemory<byte> package,
         bool takeOwnership, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(expectedRevision);
@@ -277,7 +277,7 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
             if (expectedRevision != current.Revision ||
                 (_options.HostManagedCommit is { ExpectedPackage: var expected } &&
                     !current.MatchesPackage(expected)))
-                return new(CellBridgeCommitStatus.Conflict, current.Revision);
+                return (new(CellBridgeCommitStatus.Conflict, current.Revision), null);
 
             var pending = _pending;
             if (pending is null)
@@ -314,7 +314,8 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
             var result = await ExecuteSaveAsync(current, pending, cancellationToken);
             if (result.Succeeded && !_options.HostManagedCommit.HasValue)
                 await NotifySavedAsync(CancellationToken.None);
-            return result;
+            // Capture the verified bytes under the gate, before another sync can replace them.
+            return (result, result.Succeeded ? OfficeRevision(State) : null);
         }
         finally { _gate.Release(); }
     }
@@ -342,8 +343,9 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
         var request = CreateRequest(upload);
         request.ExpectedPackage = expected;
         var outer = await SendSingleAsync(request, cancellationToken);
-        if (outer.FailedCoalesceHResult is not null)
-            return new(CellBridgeCommitStatus.OutcomeUnknown, index.ToString());
+        if (outer.FailedCoalesceHResult is { } hresult)
+            return UnverifiedSave(CellBridgeCommitStatus.AcknowledgedButUnverified, index.ToString(),
+                $"The server acknowledged the upload, but the receipt {DescribeCoalesceFailure(hresult)}");
         var (_, operation) = ReadCell(outer, RequestTypes.PutChanges);
         if (operation is { Status: true, Error: { Type: ErrorType.Cell, ErrorCode: (ulong)CellErrorCode.CoherencyFailure } })
             return new(CellBridgeCommitStatus.Conflict, index.ToString());
@@ -390,11 +392,8 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
                 {
                     _pending = null;
                     _fileNeedsRefresh = true;
-                    var message = outer.SubResponseDataAttributes.GetValueOrDefault("CoalesceErrorMessage");
-                    var detail = $"The server acknowledged the upload and reported CoalesceHResult {hresult}.";
-                    if (!string.IsNullOrWhiteSpace(message))
-                        detail += $" {message}";
-                    return new(CellBridgeCommitStatus.OutcomeUnknown, current.Revision) { Detail = detail };
+                    return UnverifiedSave(CellBridgeCommitStatus.AcknowledgedButUnverified, current.Revision,
+                        $"The server acknowledged the upload, but the receipt {DescribeCoalesceFailure(hresult)}");
                 }
 
                 (response, var operation) = ReadCell(outer, RequestTypes.PutChanges);
@@ -403,8 +402,10 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
                     // A newer save can supersede an accepted receipt before we receive its response.
                     _pending = null;
                     _fileNeedsRefresh = pending.HadAmbiguousResponse;
-                    return new(pending.HadAmbiguousResponse ? CellBridgeCommitStatus.OutcomeUnknown :
-                        CellBridgeCommitStatus.Conflict, current.Revision);
+                    return pending.HadAmbiguousResponse
+                        ? UnverifiedSave(CellBridgeCommitStatus.OutcomeUnknown, current.Revision,
+                            "The retry conflicted with the current revision. The original upload may have been applied.")
+                        : new(CellBridgeCommitStatus.Conflict, current.Revision);
                 }
 
                 CheckCellError(operation.Status, operation.Error);
@@ -474,7 +475,7 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
             try
             {
                 var file = current.File!.ApplySave(pending.Binary, response, save, maxGraphBytes);
-                next = VerifySavedFile(current, file, pending.Package!);
+                next = VerifySavedFile(current, file, pending.Package!, fullQuery: false);
             }
             catch (Exception error) when (error is InvalidDataException or IOException or ArgumentException or OverflowException)
             {
@@ -488,15 +489,19 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
                 // Query without retained elements or knowledge so the server supplies its own serials and mappings.
                 var file = await QueryPartitionAsync(Guid.Empty, null, maxGraphBytes, cancellationToken,
                     receiptMayContainHotboxData ? QueryPurpose.VerifyCachedSave : QueryPurpose.VerifySave);
-                next = VerifySavedFile(current, file, pending.Package!);
+                next = VerifySavedFile(current, file, pending.Package!, fullQuery: true);
             }
             catch (Exception refreshError) when (IsAmbiguous(refreshError) ||
                 refreshError is CellBridgeProtocolException or ArgumentException or OverflowException)
             {
-                return new(CellBridgeCommitStatus.OutcomeUnknown, current.Revision)
-                {
-                    Detail = $"The server acknowledged the upload, but its file could not be verified. {refreshError.Message}",
-                };
+                var receipt = receiptMayContainHotboxData
+                    ? "The server acknowledged the upload without confirming persistence."
+                    : "The server acknowledged the upload with an incomplete or inconsistent receipt.";
+                var status = refreshError is ContentMismatchException
+                    ? CellBridgeCommitStatus.ContentMismatch
+                    : CellBridgeCommitStatus.AcknowledgedButUnverified;
+                return UnverifiedSave(status, current.Revision,
+                    $"{receipt} Full readback could not verify the save. {DescribeSaveFailure(refreshError)}");
             }
         }
 
@@ -505,9 +510,10 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
         return new(CellBridgeCommitStatus.Committed, next.Revision);
     }
 
-    private SessionState VerifySavedFile(SessionState current, DocumentSessionGraph file, byte[] expectedPackage)
+    private SessionState VerifySavedFile(SessionState current, DocumentSessionGraph file, byte[] expectedPackage,
+        bool fullQuery)
     {
-        var (cell, package) = ReadFileSnapshot(file, current, expectedPackage);
+        var (cell, package) = ReadFileSnapshot(file, current, expectedPackage, fullQuery);
         return current with { File = file, FileCell = cell, Package = package, PackageDigest = null };
     }
 
@@ -713,18 +719,43 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
     }
 
     private (CellId Cell, byte[] Package) ReadFileSnapshot(DocumentSessionGraph file, SessionState? current,
-        byte[]? expectedPackage = null, PartitionGraphSnapshot? graph = null)
+        byte[]? expectedPackage = null, bool fullQuery = false, PartitionGraphSnapshot? graph = null)
     {
-        graph ??= file.ReadFile();
-        if (expectedPackage is not null && !graph.ContentEquals(expectedPackage, _options.MaxPackageBytes))
-            throw new InvalidDataException("The file graph does not reproduce the proposed package.");
-        var package = expectedPackage ?? graph.Materialize(_options.MaxPackageBytes);
-        if (current?.File is { } previousFile && previousFile.Index.DataElementExtendedGuid.Equals(file.Index.DataElementExtendedGuid) &&
-            !(current.Package is { } previous
-                ? package.AsSpan().SequenceEqual(previous)
-                : previousFile.ReadFile().ContentEquals(package, _options.MaxPackageBytes)))
-            throw new InvalidDataException("The file graph returned different package bytes under the same storage index.");
-        return (graph.FileCell, package);
+        // Graphs resolve manifests here and parse object groups lazily during materialization.
+        // The last page identifies query completion, not the origin of each retained element.
+        try
+        {
+            graph ??= file.ReadFile();
+            bool sameIndex = current?.File?.Index.DataElementExtendedGuid.Equals(file.Index.DataElementExtendedGuid) == true;
+            if (expectedPackage is not null && !graph.ContentEquals(expectedPackage, _options.MaxPackageBytes, out var actual))
+            {
+                if (actual.FirstDifference is not { } offset)
+                    throw new ContentMismatchException($"The server returned {actual.Length} bytes for a {expectedPackage.Length}-byte proposal.");
+                // Receipts reuse proposal elements. Only a fresh server graph can establish
+                // a rewrite, and host-managed commits require the exact package digest.
+                if (!fullQuery || sameIndex || _options.HostManagedCommit.HasValue ||
+                    RawOfficeZip.TryNormalizeWordWriterVersion(expectedPackage, offset) is not { } candidate ||
+                    !graph.ContentEquals(candidate, _options.MaxPackageBytes))
+                    throw new ContentMismatchException($"The returned and proposed packages first differ at byte offset {offset}.");
+                expectedPackage = candidate;
+            }
+            var package = expectedPackage ?? graph.Materialize(_options.MaxPackageBytes);
+            if (sameIndex && !(current!.Package is { } previous
+                    ? package.AsSpan().SequenceEqual(previous)
+                    : current.File!.ReadFile().ContentEquals(package, _options.MaxPackageBytes)))
+            {
+                const string reusedIndex = "The file graph returned different package bytes under the same storage index.";
+                if (fullQuery)
+                    throw new SaveVerificationException(reusedIndex);
+                throw new InvalidDataException(reusedIndex);
+            }
+            return (graph.FileCell, package);
+        }
+        catch (Exception error) when (file.CompletedPage is { } page &&
+            StreamObjectHeaderStart.GetReadFailure(error) is { } failure)
+        {
+            throw page.WrapReadFailure("partition graph resolution after the final response", failure, error);
+        }
     }
 
     private enum QueryPurpose { Sync, VerifySave, VerifyCachedSave }
@@ -739,6 +770,9 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
         // dependency graph without loading payloads from unrelated revisions.
         var hostPackage = partition == Guid.Empty ? _options.HostManagedCommit?.ExpectedPackage : null;
         var cell = scopeHostFile && hostPackage is not null ? IndexedDocumentGraph.Restore(hostPackage.Root.Cell) : null;
+        string partitionKind = partition == Guid.Empty ? "file" :
+            partition == StoredDocument.MetadataPartitionId ? "metadata" :
+            partition == StoredDocument.EditorsTablePartitionId ? "editors table" : "other";
         for (int page = 0; page < _options.MaxQueryPages; page++)
         {
             var binary = new FsshttpbCellRequest
@@ -764,39 +798,55 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
             // initial read to the same revision as the subsequent host upload.
             if (purpose == QueryPurpose.Sync)
                 request.ExpectedPackage = hostPackage;
-            var outer = await SendSingleAsync(request, cancellationToken);
-            if (purpose != QueryPurpose.Sync)
+            var context = new DocumentSessionGraph.QueryPageContext(partitionKind, page);
+            string stage = "FSSHTTPB response parsing";
+            try
             {
-                if (outer.FailedCoalesceHResult is { } hresult)
-                    throw new InvalidDataException($"The file query reported CoalesceHResult {hresult}.");
-                if (outer.MayContainHotboxData || (purpose == QueryPurpose.VerifyCachedSave &&
-                    !outer.SubResponseDataAttributes.ContainsKey("ContainsHotboxData")))
-                    throw new InvalidDataException("The file query did not establish that its data was persisted.");
+                // HTTP parses the Cell response in the transport. In-process transports may defer it to ReadCell.
+                var outer = await SendSingleAsync(request, cancellationToken);
+                if (purpose != QueryPurpose.Sync)
+                {
+                    if (outer.FailedCoalesceHResult is { } hresult)
+                        throw new SaveVerificationException($"The file query {DescribeCoalesceFailure(hresult)}");
+                    if (outer.MayContainHotboxData)
+                        throw new SaveVerificationException($"Page {page + 1} may contain cached changes (ContainsHotboxData).");
+                    if (purpose == QueryPurpose.VerifyCachedSave && !outer.SubResponseDataAttributes.ContainsKey("ContainsHotboxData"))
+                        throw new SaveVerificationException($"Page {page + 1} omitted ContainsHotboxData, so persistence is unconfirmed.");
+                }
+                var (response, operation) = ReadCell(outer, RequestTypes.QueryChanges);
+                CheckCellError(operation.Status, operation.Error);
+                var query = operation.Data as QueryChangesSubResponseData ??
+                    throw new InvalidDataException("Query response did not include QueryChanges data.");
+
+                var elements = response.DataElementPackage?.DataElements ?? [];
+                // A server can omit storage-index mappings already covered by client knowledge.
+                // Recover a complete file index before preparing a save that depends on it.
+                if (partition == Guid.Empty && current is not null && elements.Any(element =>
+                    element.DataElementType == DataElementType.StorageIndexDataElementData &&
+                    element.Data is not { Length: > 0 }))
+                    return await QueryPartitionAsync(partition, null, maxGraphBytes, cancellationToken, purpose, scopeHostFile);
+
+                stage = "data element staging";
+                bool progress = pages.Stage(elements);
+                stage = "client knowledge parsing";
+                var nextKnowledge = DocumentSessionGraph.ReadKnowledge(query.KnowledgeBytes);
+                if (!query.PartialResult)
+                    return pages.Complete(query.StorageIndexExtendedGuid, nextKnowledge, context);
+                // Opaque knowledge can advance the server's query even when the decoded ranges match.
+                if (!progress && knowledge is not null && nextKnowledge.HasSameWireEncoding(knowledge))
+                    throw new InvalidDataException("A partial query cannot advance its data element knowledge.");
+                knowledge = nextKnowledge;
             }
-            var (response, operation) = ReadCell(outer, RequestTypes.QueryChanges);
-            CheckCellError(operation.Status, operation.Error);
-            var query = operation.Data as QueryChangesSubResponseData ??
-                throw new InvalidDataException("Query response did not include QueryChanges data.");
-
-            var elements = response.DataElementPackage?.DataElements ?? [];
-            // A server can omit storage-index mappings already covered by client knowledge.
-            // Recover a complete file index before preparing a save that depends on it.
-            if (partition == Guid.Empty && current is not null && elements.Any(element =>
-                element.DataElementType == DataElementType.StorageIndexDataElementData &&
-                element.Data is not { Length: > 0 }))
-                return await QueryPartitionAsync(partition, null, maxGraphBytes, cancellationToken, purpose, scopeHostFile);
-
-            bool progress = pages.Stage(elements);
-            var nextKnowledge = DocumentSessionGraph.ReadKnowledge(query.KnowledgeBytes);
-            if (!query.PartialResult)
-                return pages.Complete(query.StorageIndexExtendedGuid, nextKnowledge);
-            // Opaque knowledge can advance the server's query even when the decoded ranges match.
-            if (!progress && knowledge is not null && nextKnowledge.HasSameWireEncoding(knowledge))
-                throw new InvalidDataException("A partial query cannot advance its data element knowledge.");
-            knowledge = nextKnowledge;
+            catch (Exception error) when (StreamObjectHeaderStart.GetReadFailure(error) is { } failure)
+            {
+                throw context.WrapReadFailure(stage, failure, error);
+            }
         }
 
-        throw new InvalidDataException("Query exceeded the configured page limit.");
+        const string pageLimit = "Query exceeded the configured page limit.";
+        if (purpose != QueryPurpose.Sync)
+            throw new SaveVerificationException(pageLimit);
+        throw new InvalidDataException(pageLimit);
     }
 
     private async Task RenewLeaseAsync()
@@ -1200,8 +1250,39 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
             or InvalidDataException or XmlException or FormatException ||
         error is CellBridgeProtocolException { ErrorCode: "CellRequestFail" or "SubRequestFail" };
 
+    private static CellBridgeCommitResult UnverifiedSave(CellBridgeCommitStatus status, string revision, string detail) =>
+        new(status, revision)
+        {
+            Detail = detail + " No proposal is pending. Sync and inspect the document before resubmitting to avoid duplicate edits.",
+        };
+
+    private static string DescribeCoalesceFailure(string hresult) =>
+        int.TryParse(hresult, NumberStyles.Integer, CultureInfo.InvariantCulture, out int code)
+            ? $"reported CoalesceHResult {code.ToString(CultureInfo.InvariantCulture)}."
+            : "reported a malformed CoalesceHResult.";
+
+    internal static string DescribeSaveFailure(Exception error) => error switch
+    {
+        SaveVerificationException verification => verification.Message,
+        HttpRequestException { StatusCode: { } status } => $"The Office service returned HTTP {(int)status}.",
+        TimeoutException or HttpRequestException { InnerException: OperationCanceledException or TimeoutException } =>
+            "The Office request timed out.",
+        OperationCanceledException => "The request was canceled or the response was incomplete.",
+        HttpRequestException => "The HTTP request failed.",
+        CellBridgeProtocolException { IsSoapFault: true } => "The Office service returned a SOAP fault.",
+        CellBridgeProtocolException => "The Office service reported a protocol error.",
+        InvalidDataException or XmlException or FormatException or EndOfStreamException or ArgumentException or OverflowException =>
+            "The response was malformed or incomplete.",
+        IOException => "The response could not be read.",
+        _ => "The request failed before a usable response was available.",
+    };
+
     private static IOException UnknownSaveOutcome(Exception error) =>
-        new("The save outcome is unknown. Retry with the original revision and package.", error);
+        new($"The original upload may have been applied. {DescribeSaveFailure(error)} The proposal is still pending. " +
+            "Retry on this session with the original revision and package. Submitting a new edit could duplicate the change.", error);
+
+    private class SaveVerificationException(string message) : IOException(message);
+    private sealed class ContentMismatchException(string message) : SaveVerificationException(message);
 
     // A deleted document or revoked read grant can prevent release. Local ACL
     // changes remove the affected membership, and other leases expire server-side.

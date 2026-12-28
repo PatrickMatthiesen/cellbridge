@@ -259,7 +259,7 @@ public sealed class ExcelDocumentOperationsTests
     }
 
     [Fact]
-    public async Task UnverifiedAcknowledgementRequiresReopenWhenNoProposalIsRetained()
+    public async Task UnverifiedAcknowledgementPreservesTheOutcomeUntilAReadSynchronizes()
     {
         await using var host = await DocumentSessionScenarioTests.ScenarioHost.StartAsync(false);
         var head = await host.CreateAsync(CreateWorkbook());
@@ -275,16 +275,76 @@ public sealed class ExcelDocumentOperationsTests
         var original = await excel.ExecuteAsync(new(ListSheets));
         var add = new ExcelDocumentCommand(AddSheet, original.Version, SheetName: "Archive");
 
-        Assert.Equal(ExcelDocumentStatus.OutcomeUnknown, (await excel.ExecuteAsync(add)).Status);
+        var result = await excel.ExecuteAsync(add);
+        Assert.Equal(ExcelDocumentStatus.AcknowledgedButUnverified, result.Status);
+        Assert.Contains("CoalesceHResult -2147467259", result.Message);
+        Assert.Contains("Sync and inspect", result.Message);
         Assert.False(excel.HasPendingCommit);
-        Assert.Equal(ExcelDocumentStatus.OutcomeUnknown, (await excel.RetryPendingOperationAsync()).Status);
-        Assert.Equal(ExcelDocumentStatus.OutcomeUnknown, (await excel.ExecuteAsync(add with { SheetName = "Other" })).Status);
+        Assert.Equal(result, await excel.RetryPendingOperationAsync());
+        Assert.Equal(result, await excel.ExecuteAsync(add with { SheetName = "Other" }));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => excel.AddSheetAsync("Other"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => excel.RetryPendingCommitAsync());
         Assert.Single(transport.Proposals);
 
-        await using var reopened = await CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl);
-        var list = await new ExcelWorkbookSession(reopened).ExecuteAsync(new(ListSheets));
+        var list = await excel.ExecuteAsync(new(ListSheets));
+        Assert.Equal(ExcelDocumentStatus.Success, list.Status);
         Assert.Equal("Archive", list.Sheets![^1].Name);
+        Assert.NotEqual(original.Version, list.Version);
+        Assert.Equal(ExcelDocumentStatus.InvalidCommand, (await excel.RetryPendingOperationAsync()).Status);
+        Assert.Equal(ExcelDocumentStatus.Conflict, (await excel.ExecuteAsync(add)).Status);
+        Assert.Single(transport.Proposals);
         Assert.Equal(head.ContentVersion + 1, (await host.ReadControlAsync(head.ResourceId)).Head.ContentVersion);
+    }
+
+    [Fact]
+    public async Task ConfirmedContentMismatchRequiresSyncAndDoesNotRebase()
+    {
+        await using var host = await DocumentSessionScenarioTests.ScenarioHost.StartAsync(false);
+        var head = await host.CreateAsync(CreateWorkbook());
+        await host.SetPeerAccessAsync(head.ResourceId, DocumentAccess.Read | DocumentAccess.Write);
+        await using var peerDocument = await CellBridgeDocumentSession.OpenAsync(host.PeerTransport, host.DocumentUrl, Writer);
+        var peer = new ExcelWorkbookSession(peerDocument);
+        var transport = new ObserveSaves(host.Transport, async (attempt, send) =>
+        {
+            var execution = await send();
+            if (attempt == 1)
+            {
+                var response = Assert.Single(Assert.Single(execution.Response.Responses).SubResponses);
+                var binary = Assert.IsType<FsshttpbResponse>(response.BinaryResponse);
+                Assert.IsType<PutChangesSubResponseData>(Assert.Single(binary.SubResponses).Data).PutChangesResponse = null;
+
+                var latest = await peer.SyncAsync();
+                var competingWrite = await peer.SetCellsAsync(1, [new("A1", ExcelCellValue.Number(99))], latest);
+                Assert.Equal(ExcelWriteStatus.Success, competingWrite.Status);
+            }
+            return execution;
+        });
+        await using var document = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, Writer);
+        var excel = new ExcelWorkbookSession(document, new() { TrackSyncChanges = true });
+        var before = await excel.ExecuteAsync(new(ListSheets));
+        var revision = excel.Revision;
+
+        var result = await excel.SetCellsAsync(1, [new("A1", ExcelCellValue.Number(42))], revision);
+
+        Assert.Equal(ExcelWriteStatus.ContentMismatch, result.Status);
+        Assert.Equal(revision, result.Revision);
+        Assert.Contains("Sync and inspect", result.Detail);
+        Assert.False(excel.HasPendingCommit);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => excel.RetryPendingCommitAsync());
+        var blocked = await excel.RetryPendingOperationAsync();
+        Assert.Equal(ExcelDocumentStatus.ContentMismatch, blocked.Status);
+        Assert.Equal(result.Detail, blocked.Message);
+        Assert.Equal(blocked, await excel.ExecuteAsync(new(AddSheet, before.Version, SheetName: "Archive")));
+        Assert.Single(transport.Proposals);
+
+        var synced = await excel.SyncWithChangesAsync(10);
+        var change = Assert.Single(synced.Changes);
+        Assert.Equal("A1", change.Address);
+        Assert.Equal(ExcelCellValue.Blank, change.Before);
+        Assert.Equal(ExcelCellValue.Number(99), change.After);
+        Assert.Equal(ExcelDocumentStatus.InvalidCommand, (await excel.RetryPendingOperationAsync()).Status);
+        Assert.Single(transport.Proposals);
+        Assert.Equal(head.ContentVersion + 2, (await host.ReadControlAsync(head.ResourceId)).Head.ContentVersion);
     }
 
     private static byte[] CreateWorkbook(bool protectedSheet = false, bool signed = false)

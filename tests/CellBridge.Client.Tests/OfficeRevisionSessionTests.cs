@@ -204,8 +204,10 @@ public sealed class OfficeRevisionSessionTests
 
         var unknown = await session.ApplyAsync(append, original);
 
-        Assert.Equal(OfficeWriteStatus.OutcomeUnknown, unknown.Status);
-        Assert.Contains("its file could not be verified", unknown.Detail);
+        Assert.Equal(OfficeWriteStatus.AcknowledgedButUnverified, unknown.Status);
+        Assert.Equal("The server acknowledged the upload with an incomplete or inconsistent receipt. " +
+            "Full readback could not verify the save. The HTTP request failed. " +
+            "No proposal is pending. Sync and inspect the document before resubmitting to avoid duplicate edits.", unknown.Detail);
         Assert.False(session.HasPendingCommit);
         Assert.Equal(original, session.Revision);
         var fileQueries = transport.FileQueryCount;
@@ -241,8 +243,8 @@ public sealed class OfficeRevisionSessionTests
 
         var unknown = await EditAsync();
 
-        Assert.Equal(ExcelWriteStatus.OutcomeUnknown, unknown.Status);
-        Assert.Contains("its file could not be verified", unknown.Detail);
+        Assert.Equal(ExcelWriteStatus.AcknowledgedButUnverified, unknown.Status);
+        Assert.Contains("Full readback could not verify the save", unknown.Detail);
         Assert.False(workbook.HasPendingCommit);
         var fileQueries = transport.FileQueryCount;
         var blocked = await Assert.ThrowsAsync<InvalidOperationException>(EditAsync);
@@ -348,6 +350,8 @@ public sealed class OfficeRevisionSessionTests
         var replay = await session.RetryPendingCommitAsync();
 
         Assert.Equal(OfficeWriteStatus.OutcomeUnknown, replay.Status);
+        Assert.Contains("The retry conflicted with the current revision.", replay.Detail);
+        Assert.Contains("No proposal is pending. Sync and inspect", replay.Detail);
         Assert.False(session.HasPendingCommit);
         Assert.Equal(3, transport.Proposals.Count);
         Assert.Equal(peerSave.Revision, await session.SyncAsync());

@@ -33,8 +33,12 @@ public enum CellBridgeCommitStatus
 {
     Committed,
     Conflict,
-    /// <summary>A replay conflicted after a lost response, or an acknowledged save could not be verified.</summary>
+    /// <summary>A retry conflicted after a lost response. The original upload may have succeeded.</summary>
     OutcomeUnknown,
+    /// <summary>The server acknowledged the upload, but persistence could not be verified.</summary>
+    AcknowledgedButUnverified,
+    /// <summary>After acknowledgement, a full readback returned different content from the proposal.</summary>
+    ContentMismatch,
 }
 
 public sealed record CellBridgeCommitResult(CellBridgeCommitStatus Status, string Revision)

@@ -12,7 +12,7 @@ public sealed partial class PowerPointPresentationSession
     private readonly string _versionPrefix;
     private readonly SessionGate _commandGate = new();
     private bool _hasPendingOperation;
-    private bool _requiresRefresh;
+    private OfficeWriteResult? _writeRequiringRefresh;
 
     private bool CanEdit => !_document.IsReader && _document.SupportsConditionalReview &&
         Guid.TryParse(_document.ResourceId, out _);
@@ -24,7 +24,7 @@ public sealed partial class PowerPointPresentationSession
         if (PowerPointDocumentPackage.Validate(command) is { } message)
             return new PowerPointDocumentResult(PowerPointDocumentStatus.InvalidCommand, message);
         if (_session.HasPendingCommit)
-            return UnknownOutcome();
+            return PendingOutcome();
 
         if (PowerPointDocumentPackage.IsRead(command.Operation))
         {
@@ -34,7 +34,7 @@ public sealed partial class PowerPointPresentationSession
                 var result = _session.Read(package => PowerPointDocumentPackage.ExecuteSnapshot(package, command,
                     GetVersion(revision), CanEdit, cancellationToken).Result);
                 if (result.Status == PowerPointDocumentStatus.Success)
-                    _requiresRefresh = false;
+                    _writeRequiringRefresh = null;
                 return WithKnownEditPermission(result);
             }
             catch (Exception error) when (IsOperationError(error, cancellationToken))
@@ -43,8 +43,8 @@ public sealed partial class PowerPointPresentationSession
             }
         }
 
-        if (_requiresRefresh)
-            return UnknownOutcome();
+        if (_writeRequiringRefresh is { } blocked)
+            return MapWriteResult(blocked);
         if (_document.IsReader)
             return new(PowerPointDocumentStatus.AccessDenied, "The presentation is read-only.", CanEdit: false);
         if (!CanEdit)
@@ -55,14 +55,14 @@ public sealed partial class PowerPointPresentationSession
         return await WriteOperationAsync(async () =>
         {
             PowerPointDocumentResult? resultWithoutProposal = null;
-            var result = await _session.ApplyAsync(baseRevision, (_, current) =>
+            var result = await TrackWriteAsync(_session.ApplyAsync(baseRevision, (_, current) =>
             {
                 var (result, updatedPackage) = PowerPointDocumentPackage.ExecuteSnapshot(current, command,
                     GetVersion(baseRevision), canEdit: true, cancellationToken);
                 if (updatedPackage is null)
                     resultWithoutProposal = result;
                 return new(updatedPackage, [], result.AddedSlideId);
-            }, cancellationToken, requireExactRevision: true).ConfigureAwait(false);
+            }, cancellationToken, requireExactRevision: true)).ConfigureAwait(false);
 
             return resultWithoutProposal is { } prepared ? WithKnownEditPermission(prepared) : MapWriteResult(result);
         }, cancellationToken).ConfigureAwait(false);
@@ -73,14 +73,15 @@ public sealed partial class PowerPointPresentationSession
         InSessionAsync(() =>
         {
             if (!_hasPendingOperation)
-                return Task.FromResult(_requiresRefresh ? UnknownOutcome() :
+                return Task.FromResult(_writeRequiringRefresh is { } blocked ? MapWriteResult(blocked) :
                     new PowerPointDocumentResult(PowerPointDocumentStatus.InvalidCommand,
                         "There is no unresolved PowerPoint command to retry."));
             if (!_document.CanRetryConditionalCommit)
-                return Task.FromResult(UnknownOutcome());
+                return Task.FromResult(PendingOutcome());
 
             return WriteOperationAsync(async () => MapWriteResult(
-                await _session.RetryPendingCommitAsync(cancellationToken).ConfigureAwait(false)), cancellationToken);
+                await TrackWriteAsync(_session.RetryPendingCommitAsync(cancellationToken)).ConfigureAwait(false)),
+                cancellationToken);
         }, cancellationToken);
 
     private async Task<PowerPointDocumentResult> WriteOperationAsync(Func<Task<PowerPointDocumentResult>> write,
@@ -92,7 +93,7 @@ public sealed partial class PowerPointPresentationSession
         }
         catch (Exception error) when (IsOperationError(error, cancellationToken))
         {
-            return _session.HasPendingCommit ? UnknownOutcome() : MapError(error);
+            return _session.HasPendingCommit ? PendingOutcome() : MapError(error);
         }
         finally
         {
@@ -117,14 +118,23 @@ public sealed partial class PowerPointPresentationSession
         OfficeWriteStatus.BaseRevisionUnavailable => BaseUnavailable(result.Revision),
         OfficeWriteStatus.RetryExhausted => new(PowerPointDocumentStatus.RetryExhausted,
             "The PowerPoint command could not commit.", GetVersion(result.Revision), KnownEditPermission),
-        OfficeWriteStatus.OutcomeUnknown => RecordUnknownOutcome(),
+        OfficeWriteStatus.OutcomeUnknown when _session.HasPendingCommit => PendingOutcome(),
+        OfficeWriteStatus.OutcomeUnknown => new(PowerPointDocumentStatus.OutcomeUnknown,
+            result.Detail ?? "The save outcome is unknown. Read the presentation before editing."),
+        OfficeWriteStatus.AcknowledgedButUnverified => new(PowerPointDocumentStatus.AcknowledgedButUnverified,
+            result.Detail ?? "The save was acknowledged. Read the presentation to verify its content before editing."),
+        OfficeWriteStatus.ContentMismatch => new(PowerPointDocumentStatus.ContentMismatch,
+            result.Detail ?? "The saved content differs from the proposal. Read the presentation before editing."),
         _ => new(PowerPointDocumentStatus.RequestFailed, "The Office provider returned an unrecognized write status."),
     };
 
-    private PowerPointDocumentResult RecordUnknownOutcome()
+    private async Task<OfficeWriteResult> TrackWriteAsync(Task<OfficeWriteResult> write)
     {
-        _requiresRefresh = !_session.HasPendingCommit;
-        return UnknownOutcome();
+        var result = await write.ConfigureAwait(false);
+        if (!_session.HasPendingCommit && result.Status is
+            OfficeWriteStatus.OutcomeUnknown or OfficeWriteStatus.AcknowledgedButUnverified or OfficeWriteStatus.ContentMismatch)
+            _writeRequiringRefresh = result;
+        return result;
     }
 
     private PowerPointDocumentResult MapError(Exception error) => error switch
@@ -161,8 +171,8 @@ public sealed partial class PowerPointPresentationSession
     private static PowerPointDocumentResult UnsupportedProvider() => new(PowerPointDocumentStatus.Unsupported,
         "PowerPoint writes require an Office provider with conditional writes and stable resource identity.", CanEdit: false);
 
-    private static PowerPointDocumentResult UnknownOutcome() => new(PowerPointDocumentStatus.OutcomeUnknown,
-        "The save outcome is unknown. Resolve any pending proposal and read the presentation before editing.");
+    private static PowerPointDocumentResult PendingOutcome() => new(PowerPointDocumentStatus.OutcomeUnknown,
+        "The save outcome is unknown. Resolve the pending proposal before reading or editing the presentation.");
 
     private string GetVersion(string revision) => _versionPrefix + Base64Url.EncodeToString(Encoding.UTF8.GetBytes(revision));
 

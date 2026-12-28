@@ -154,7 +154,14 @@ public sealed class HttpSaveDispatchTests
         var change = word.ListTrackedChanges()[0];
         Task<OfficeWriteResult> Review() => word.ReviewAsync(change.Source, change.Id, WordReviewDecision.Accept, word.Revision);
 
-        Assert.Equal(OfficeWriteStatus.OutcomeUnknown, (await Review()).Status);
+        var unknown = await Review();
+        Assert.Equal(OfficeWriteStatus.OutcomeUnknown, unknown.Status);
+        // The transport tries to parse XML on 408 and 429 before checking the HTTP status.
+        Assert.Contains(failure is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests
+            ? "The response was malformed or incomplete."
+            : $"The Office service returned HTTP {(int)failure}.", unknown.Detail);
+        Assert.Contains("Use RetryPendingCommitAsync() to retry it.", unknown.Detail);
+        Assert.DoesNotContain("Sync and inspect", unknown.Detail);
         Assert.False(session.SupportsConditionalReview);
         await Assert.ThrowsAsync<InvalidOperationException>(Review);
         handler.Refresh();

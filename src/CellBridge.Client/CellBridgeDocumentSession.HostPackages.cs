@@ -16,9 +16,6 @@ public sealed partial class CellBridgeDocumentSession
     internal async Task<OfficePackageRevision> SyncOfficeAsync(bool explicitSync, CancellationToken cancellationToken) =>
         OfficeRevision(await SyncStateAsync(explicitSync, cancellationToken).ConfigureAwait(false));
 
-    internal OfficePackageRevision CommittedOfficeRevision(string revision, OfficePackageUpdate update) =>
-        update.Bytes is { } bytes ? new(revision, new(bytes)) : BorrowOfficeRevision();
-
     private OfficePackageRevision OfficeRevision(SessionState state) =>
         new(state.Revision, state.HostFile ?? new(Snapshot(state, detached: false).Package));
 
@@ -43,10 +40,11 @@ public sealed partial class CellBridgeDocumentSession
         return bytes;
     }
 
-    internal Task<CellBridgeCommitResult> CommitOfficeUpdateAsync(string revision, OfficePackageUpdate package,
+    internal Task<(CellBridgeCommitResult Result, OfficePackageRevision? Committed)> CommitOfficeUpdateAsync(
+        string revision, OfficePackageUpdate package,
         CancellationToken cancellationToken) =>
         package.Bytes is { } bytes
-            ? CommitOwnedAsync(revision, bytes, cancellationToken)
+            ? TryCommitAsync(revision, bytes, takeOwnership: true, cancellationToken)
             : CommitHostOfficeUpdateAsync(revision, package, cancellationToken);
 
     internal bool HasPendingOfficeUpdate(string revision, OfficePackageUpdate update) =>
@@ -54,7 +52,8 @@ public sealed partial class CellBridgeDocumentSession
         Volatile.Read(ref _pending) is { } pending && pending.Revision == revision &&
         ReferenceEquals(pending.HostEdit?.Update, update);
 
-    private async Task<CellBridgeCommitResult> CommitHostOfficeUpdateAsync(string revision, OfficePackageUpdate update,
+    private async Task<(CellBridgeCommitResult Result, OfficePackageRevision? Committed)> CommitHostOfficeUpdateAsync(
+        string revision, OfficePackageUpdate update,
         CancellationToken cancellationToken)
     {
         if (update.Length > _options.MaxPackageBytes)
@@ -72,7 +71,7 @@ public sealed partial class CellBridgeDocumentSession
             if (_pending is not null && !HasPendingOfficeUpdate(revision, update))
                 throw new InvalidOperationException("A save is unresolved. Retry it with its original revision and package.");
             if (revision != current.Revision)
-                return new(CellBridgeCommitStatus.Conflict, current.Revision);
+                return (new(CellBridgeCommitStatus.Conflict, current.Revision), null);
 
             var pending = _pending;
             if (pending is null)
@@ -87,7 +86,7 @@ public sealed partial class CellBridgeDocumentSession
                 var prepared = await PrepareDeltaAsync(edit, expected, host.Repository,
                     _options.MaxGraphBytes - current.AuxiliaryGraphBytes, cancellationToken);
                 if (prepared is not { } delta)
-                    return new(CellBridgeCommitStatus.Conflict, current.Revision);
+                    return (new(CellBridgeCommitStatus.Conflict, current.Revision), null);
 
                 if (!_joinedAsWriter)
                     await JoinWriterAsync(cancellationToken);
@@ -115,7 +114,7 @@ public sealed partial class CellBridgeDocumentSession
             var result = await ExecuteSaveAsync(current, pending, cancellationToken);
             if (result.Succeeded)
                 await NotifySavedAsync(CancellationToken.None);
-            return result;
+            return (result, result.Succeeded ? OfficeRevision(State) : null);
         }
         finally { _gate.Release(); }
     }
@@ -156,7 +155,7 @@ public sealed partial class CellBridgeDocumentSession
                 receipt.Package.RevisionNumber <= edit.Expected.RevisionNumber ||
                 receipt.Package.Root.StorageIndex != IndexedDocumentGraph.Capture(applied) ||
                 receipt.Package.Length != edit.Update.Length || receipt.Package.PackageDigest != edit.Digest)
-                throw new InvalidDataException("The accepted save receipt does not match the proposed package.");
+                throw new SaveVerificationException("The accepted save receipt does not match the proposed package.");
 
             var host = (IHostOfficePackageTransport)_transport;
             var stream = await host.ReadAcceptedAsync(receipt.Package, cancellationToken).ConfigureAwait(false);
@@ -167,10 +166,8 @@ public sealed partial class CellBridgeDocumentSession
         }
         catch (Exception error) when (IsAmbiguous(error) || error is CellBridgeProtocolException or ArgumentException or OverflowException)
         {
-            return new(CellBridgeCommitStatus.OutcomeUnknown, current.Revision)
-            {
-                Detail = $"The server acknowledged the upload, but its file could not be verified. {error.Message}",
-            };
+            return UnverifiedSave(CellBridgeCommitStatus.AcknowledgedButUnverified, current.Revision,
+                $"The server acknowledged the upload, but its file could not be verified. {DescribeSaveFailure(error)}");
         }
     }
 

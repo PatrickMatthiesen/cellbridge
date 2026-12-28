@@ -24,6 +24,10 @@ public enum WordReviewStatus
     RequestFailed,
     RetryExhausted,
     OutcomeUnknown,
+    /// <summary>The provider acknowledged the save, but verification could not complete.</summary>
+    AcknowledgedButUnverified,
+    /// <summary>Verification found different content from the submitted document.</summary>
+    ContentMismatch,
 }
 
 /// <param name="Status">The result of the review operation.</param>
@@ -40,6 +44,7 @@ public sealed class OfficeWordReviewSession(CellBridgeDocumentSession document) 
     private readonly WordDocumentSession _word = new(document);
     private readonly SessionGate _gate = new();
     private bool _used;
+    private WordReviewResult? _decisionRequiringRefresh;
 
     public async Task<WordReviewResult> ListAsync(CancellationToken cancellationToken = default)
     {
@@ -47,13 +52,14 @@ public sealed class OfficeWordReviewSession(CellBridgeDocumentSession document) 
         try
         {
             if (_word.HasPendingCommit)
-                return OutcomeUnknown(_word.Revision);
+                return PendingOutcome(_word.Revision);
             if (_used)
                 await _word.SyncAsync(cancellationToken).ConfigureAwait(false);
             _used = true;
 
             bool reviewUnavailable = document.IsReader || !document.SupportsConditionalReview;
             var revisions = _word.ListTrackedChanges();
+            _decisionRequiringRefresh = null;
             return new(WordReviewStatus.Success, Version: _word.Revision, CanReview: reviewUnavailable ? false : null,
                 Revisions: reviewUnavailable ? revisions.Select(change => change with { CanReview = false }).ToArray() : revisions);
         }
@@ -82,7 +88,9 @@ public sealed class OfficeWordReviewSession(CellBridgeDocumentSession document) 
         CancellationToken cancellationToken)
     {
         if (_word.HasPendingCommit)
-            return OutcomeUnknown(_word.Revision);
+            return PendingOutcome(_word.Revision);
+        if (_decisionRequiringRefresh is { } blocked)
+            return blocked;
         if (document.IsReader)
             return new(WordReviewStatus.Unsupported, "Office review writes require a writer-capable document session.");
         if (!document.SupportsConditionalReview)
@@ -108,7 +116,7 @@ public sealed class OfficeWordReviewSession(CellBridgeDocumentSession document) 
         catch (Exception error) when (_word.HasPendingCommit &&
             error is OperationCanceledException or HttpRequestException or IOException or InvalidOperationException)
         {
-            return OutcomeUnknown(_word.Revision);
+            return PendingOutcome(_word.Revision);
         }
         catch (HttpRequestException error) when (error.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
@@ -119,7 +127,7 @@ public sealed class OfficeWordReviewSession(CellBridgeDocumentSession document) 
         {
             return new(WordReviewStatus.AccessDenied, "The server denied write access to the Word document.");
         }
-        return result.Status switch
+        WordReviewResult review = result.Status switch
         {
             OfficeWriteStatus.Success => new(WordReviewStatus.Success, Version: result.Revision),
             OfficeWriteStatus.Conflict => new(WordReviewStatus.Conflict,
@@ -127,9 +135,21 @@ public sealed class OfficeWordReviewSession(CellBridgeDocumentSession document) 
             OfficeWriteStatus.BaseRevisionUnavailable => BaseUnavailable(result.Revision),
             OfficeWriteStatus.RetryExhausted => new(WordReviewStatus.RetryExhausted,
                 "The Word review could not commit because the document changed.", result.Revision),
-            OfficeWriteStatus.OutcomeUnknown => OutcomeUnknown(result.Revision),
+            OfficeWriteStatus.OutcomeUnknown when _word.HasPendingCommit => PendingOutcome(result.Revision),
+            OfficeWriteStatus.OutcomeUnknown => new(WordReviewStatus.OutcomeUnknown,
+                result.Detail ?? "The review outcome is unknown. List revisions before reviewing again.", result.Revision),
+            OfficeWriteStatus.AcknowledgedButUnverified => new(WordReviewStatus.AcknowledgedButUnverified,
+                result.Detail ?? "The save was acknowledged. List revisions to verify the document before reviewing again.",
+                result.Revision),
+            OfficeWriteStatus.ContentMismatch => new(WordReviewStatus.ContentMismatch,
+                result.Detail ?? "The saved content differs from the proposal. List revisions before reviewing again.",
+                result.Revision),
             _ => new(WordReviewStatus.RequestFailed, "The Word review returned an unrecognized status."),
         };
+        if (!_word.HasPendingCommit && result.Status is
+            OfficeWriteStatus.OutcomeUnknown or OfficeWriteStatus.AcknowledgedButUnverified or OfficeWriteStatus.ContentMismatch)
+            _decisionRequiringRefresh = review;
+        return review;
     }
 
     private static WordReviewResult UnsupportedProvider() => new(WordReviewStatus.Unsupported,
@@ -138,6 +158,6 @@ public sealed class OfficeWordReviewSession(CellBridgeDocumentSession document) 
     private static WordReviewResult BaseUnavailable(string version) => new(WordReviewStatus.BaseRevisionUnavailable,
         "The supplied Word revision version is unavailable. List revisions again before reviewing.", version);
 
-    private static WordReviewResult OutcomeUnknown(string version) => new(WordReviewStatus.OutcomeUnknown,
-        "The review outcome is unknown. List revisions before attempting another review.", version);
+    private static WordReviewResult PendingOutcome(string version) => new(WordReviewStatus.OutcomeUnknown,
+        "The review outcome is unknown. Reopen the document and list revisions before attempting another review.", version);
 }

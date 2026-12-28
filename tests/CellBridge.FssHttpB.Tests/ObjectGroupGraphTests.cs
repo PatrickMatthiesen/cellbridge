@@ -194,8 +194,11 @@ public sealed class ObjectGroupGraphTests
         Assert.True(destination.CanWrite);
         Assert.Equal(new byte[] { 1, 2, 3, 1, 2, 3 }, graph.Materialize(root, maxBytes: 6));
         Assert.True(graph.ContentEquals(root, [1, 2, 3, 1, 2, 3], maxBytes: 6));
-        Assert.False(graph.ContentEquals(root, [1, 2, 3, 1, 2, 4], maxBytes: 6));
-        Assert.False(graph.ContentEquals(root, [1, 2, 3], maxBytes: 6));
+        Assert.False(graph.ContentEquals(root, [1, 2, 3, 1, 2, 4], maxBytes: 6, out var mismatch));
+        Assert.Equal(5, mismatch.FirstDifference);
+        Assert.False(graph.ContentEquals(root, [1, 2, 3], maxBytes: 6, out var shorter));
+        Assert.Equal(6, shorter.Length);
+        Assert.Null(shorter.FirstDifference);
         Assert.Throws<GraphMaterializationLimitException>(() => graph.ContentEquals(root, [], maxBytes: 5));
     }
 

@@ -170,6 +170,9 @@ public sealed partial class PartitionGraphSnapshot
     internal bool ContentEquals(ReadOnlySpan<byte> expected, long maxBytes)
         => SelectedObjectGraph().ContentEquals(_rootObject!, expected, maxBytes);
 
+    internal bool ContentEquals(ReadOnlySpan<byte> expected, long maxBytes, out (long Length, int? FirstDifference) actual)
+        => SelectedObjectGraph().ContentEquals(_rootObject!, expected, maxBytes, out actual);
+
     internal (long Length, string PackageDigest) GetPackageDigest(long maxBytes)
         => SelectedObjectGraph().GetPackageDigest(_rootObject!, maxBytes);
 

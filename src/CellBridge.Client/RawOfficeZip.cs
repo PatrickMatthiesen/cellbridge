@@ -190,6 +190,33 @@ internal sealed class RawOfficeZip : IDisposable
     {
     }
 
+    // Test only the observed 2.0 to 4.5 change in the low byte of "version made by".
+    // Locate the field through the directory. A signature can also occur inside a part.
+    internal static byte[]? TryNormalizeWordWriterVersion(byte[] proposal, int offset)
+    {
+        if (proposal[offset] != 20 || offset < 4 || U32(proposal, offset - 4) != DirectorySignature)
+            return null;
+        var limits = new OfficePackageLimits();
+        try
+        {
+            using var zip = new RawOfficeZip(proposal, proposal.Length, limits.MaxExpandedBytes,
+                new PackageMemoryBudget(limits.MaxSessionBytes), limits.MaxPartBytes, limits.MaxEntries,
+                validateExpanded: false);
+            if (!zip._parts.TryGetValue("word/document.xml", out var entry) ||
+                offset != entry.CentralOffset + 4 || U16(proposal, entry.CentralOffset + 6) != 20)
+                return null;
+
+            var candidate = proposal.ToArray();
+            candidate[entry.CentralOffset + 4] = 45;
+            return candidate;
+        }
+        catch (InvalidDataException)
+        {
+            // Raw document sessions can submit files outside the supported ZIP format.
+            return null;
+        }
+    }
+
     internal RawOfficeZip(EditorInput input, OfficePackageLimits limits, PackageMemoryBudget budget)
         : this(
             input.HasBytes ? input.Bytes : null,

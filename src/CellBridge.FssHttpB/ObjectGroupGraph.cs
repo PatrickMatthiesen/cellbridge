@@ -469,14 +469,25 @@ public sealed class ObjectGroupGraph
         return plan.ToArray();
     }
 
-    internal bool ContentEquals(ExGuid rootObjectGuid, ReadOnlySpan<byte> expected, long maxBytes)
+    internal bool ContentEquals(ExGuid rootObjectGuid, ReadOnlySpan<byte> expected, long maxBytes) =>
+        ContentEquals(rootObjectGuid, expected, maxBytes, out _);
+
+    internal bool ContentEquals(ExGuid rootObjectGuid, ReadOnlySpan<byte> expected, long maxBytes,
+        out (long Length, int? FirstDifference) actual)
     {
         var plan = PlanMaterialization(rootObjectGuid, Math.Min(maxBytes, Array.MaxLength));
+        actual = (plan.Length, null);
         if (plan.Length != expected.Length) return false;
+        int offset = 0;
         foreach (var chunk in plan.Chunks)
         {
-            if (!expected.StartsWith(chunk.Span)) return false;
-            expected = expected[chunk.Length..];
+            var part = expected.Slice(offset, chunk.Length);
+            if (!part.SequenceEqual(chunk.Span))
+            {
+                actual.FirstDifference = offset + part.CommonPrefixLength(chunk.Span);
+                return false;
+            }
+            offset += chunk.Length;
         }
         return true;
     }

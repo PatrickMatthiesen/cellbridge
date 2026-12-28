@@ -10,22 +10,37 @@ internal sealed class DocumentSessionGraph
     private readonly Dictionary<ExGuid, DataElement> _elements;
 
     private DocumentSessionGraph(Dictionary<ExGuid, DataElement> elements, DataElement index, ClientKnowledge knowledge,
-        long size, bool provisionalIndex = false)
+        long size, bool provisionalIndex = false, QueryPageContext? completedPage = null)
     {
         _elements = elements;
         Index = index;
         Knowledge = knowledge;
         Size = size;
         _provisionalIndex = provisionalIndex;
+        CompletedPage = completedPage;
     }
 
     private readonly bool _provisionalIndex;
+    internal QueryPageContext? CompletedPage { get; }
     internal DataElement Index { get; }
     internal ClientKnowledge Knowledge { get; }
     internal long Size { get; }
 
     internal PartitionGraphSnapshot ReadFile() =>
         PartitionGraphSnapshot.FromOwnedElements(_elements, Index.DataElementExtendedGuid);
+
+    internal readonly record struct QueryPageContext(string Partition, int Index)
+    {
+        internal Exception WrapReadFailure(string stage, StreamObjectHeaderStart.ReadFailure failure, Exception error)
+        {
+            string message = $"QueryChanges failed in {stage} ({Partition} partition, page index {Index}). " +
+                $"Stream object header start reader buffer length {failure.BufferLength}, position {failure.Position}. " +
+                error.Message;
+            return error is EndOfStreamException
+                ? new EndOfStreamException(message, error)
+                : new InvalidDataException(message, error);
+        }
+    }
 
     internal sealed class QueryPages(DocumentSessionGraph? current, long maxBytes)
     {
@@ -64,7 +79,7 @@ internal sealed class DocumentSessionGraph
             return progress;
         }
 
-        internal DocumentSessionGraph Complete(ExGuid selected, ClientKnowledge knowledge)
+        internal DocumentSessionGraph Complete(ExGuid selected, ClientKnowledge knowledge, QueryPageContext? page = null)
         {
             if (selected.IsNull || !_elements.TryGetValue(selected, out var index) ||
                 index.DataElementType != DataElementType.StorageIndexDataElementData)
@@ -79,7 +94,7 @@ internal sealed class DocumentSessionGraph
                 _elements.Remove(other.DataElementExtendedGuid);
                 _size -= ElementSize(other);
             }
-            return new(_elements, index, knowledge, _size, _provisionalIndex && ReferenceEquals(current?.Index, index));
+            return new(_elements, index, knowledge, _size, _provisionalIndex && ReferenceEquals(current?.Index, index), page);
         }
     }
 

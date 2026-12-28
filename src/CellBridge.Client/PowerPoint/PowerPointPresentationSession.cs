@@ -22,7 +22,7 @@ public sealed partial class PowerPointPresentationSession : IPowerPointDocumentS
         InSessionAsync(async () =>
         {
             var revision = await _session.SyncAsync(cancellationToken).ConfigureAwait(false);
-            _requiresRefresh = false;
+            _writeRequiringRefresh = null;
             return revision;
         }, cancellationToken);
 
@@ -42,13 +42,18 @@ public sealed partial class PowerPointPresentationSession : IPowerPointDocumentS
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(edit);
-        return InSessionAsync(() => _session.ApplyAsync(baseRevision, (original, latest) =>
+        return InSessionAsync(() =>
         {
-            var result = PowerPointPresentation.MergeForSession(original, latest, edit);
-            return result.Conflict is null
-                ? new(result.Package, [], result.AddedSlideId)
-                : new(null, [result.Conflict!]);
-        }, cancellationToken), cancellationToken);
+            if (_writeRequiringRefresh is not null)
+                throw new InvalidOperationException("Sync and inspect the presentation before editing.");
+            return TrackWriteAsync(_session.ApplyAsync(baseRevision, (original, latest) =>
+            {
+                var result = PowerPointPresentation.MergeForSession(original, latest, edit);
+                return result.Conflict is null
+                    ? new(result.Package, [], result.AddedSlideId)
+                    : new(null, [result.Conflict!]);
+            }, cancellationToken));
+        }, cancellationToken);
     }
 
     /// <summary>Replays the unresolved proposal with its original base revision and package.</summary>
@@ -57,6 +62,6 @@ public sealed partial class PowerPointPresentationSession : IPowerPointDocumentS
         {
             if (_hasPendingOperation)
                 throw new InvalidOperationException("Retry the pending command using RetryPendingOperationAsync.");
-            return _session.RetryPendingCommitAsync(cancellationToken);
+            return TrackWriteAsync(_session.RetryPendingCommitAsync(cancellationToken));
         }, cancellationToken);
 }

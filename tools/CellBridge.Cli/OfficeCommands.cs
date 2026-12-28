@@ -360,9 +360,12 @@ static class OfficeCommands
         A mark stores the current revision. Use @name or current in diff.
         base pins edits across reads and sync. base current resumes using the latest local revision.
         Scripts require Success for each edit or retry unless expect names another status.
-        Write statuses are Success, Conflict, BaseRevisionUnavailable, RetryExhausted, and OutcomeUnknown.
+        Write statuses are Success, Conflict, BaseRevisionUnavailable, RetryExhausted, OutcomeUnknown,
+        AcknowledgedButUnverified, and ContentMismatch.
         expect-output checks the most recent JSON read, diff, or pending output.
         After OutcomeUnknown, use pending to check whether retry can replay the unresolved save.
+        After AcknowledgedButUnverified, ContentMismatch, or OutcomeUnknown with no pending save,
+        sync and inspect the document before editing again.
         """;
 
     private const string WordHelp = """

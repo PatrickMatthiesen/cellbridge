@@ -341,9 +341,11 @@ sending another write with a fresh version and operation ID. If the response
 is lost or the tool asks you to retry an unresolved write, send the same
 operation ID, version and command on the same handle. The server can retry the
 original save proposal and returns a previously confirmed result without
-repeating the edit. The handle can track up to 1,024 operation IDs. If the
-result gives recovery instructions after an unknown outcome, follow them
-and check whether the write took effect before editing again.
+repeating the edit. The handle can track up to 1,024 operation IDs.
+For `AcknowledgedButUnverified` or `ContentMismatch`, the server acknowledged
+the upload and no proposal is pending. Follow the recovery instructions and
+check whether the write took effect before editing again. Do the same for
+`OutcomeUnknown` if the tool has no pending proposal to retry.
 
 ## Word and PowerPoint revisions and edits
 
