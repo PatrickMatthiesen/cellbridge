@@ -89,9 +89,9 @@ page index, reader buffer length and position without including the file URL
 or contents. The inner exception retains the parser call stack.
 
 `ExcelWorkbookSession` reads and edits supported `.xlsx` and `.xlsm` cells
-and reports conflicts when edits overlap. The server also accepts existing
-`.docm` and `.pptm` files for desktop editing. Saves must preserve existing
-VBA content. See the [macro restrictions](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/macro-enabled-office.md)
+and reports conflicts when edits overlap. The server also stores existing
+`.docm` and `.pptm` files. Desktop saves can fail if Office rewrites VBA
+metadata. See the [macro restrictions](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/macro-enabled-office.md)
 before accepting uploads.
 
 Hosts can enable [browser notes](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/browser-notes.md)

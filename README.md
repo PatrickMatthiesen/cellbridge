@@ -44,7 +44,7 @@ Hosts provide their own customer lifecycle and user interface.
 | Word editing | Open, edit, save and reopen tested while signed in. |
 | Excel editing | Open, edit, save and reopen tested while signed in on the PostgreSQL-backed host. |
 | PowerPoint editing | Save and reopen presentations, including complex Copilot-generated slides. |
-| Macro-enabled files | Preserve existing VBA in validated `.xlsm`, `.docm` and `.pptm` files. The browser and .NET client can edit supported XLSM cells. See [restrictions](docs/macro-enabled-office.md). |
+| Macro-enabled files | Store and download validated `.xlsm`, `.docm` and `.pptm` files. The browser and .NET client can edit supported XLSM cells. [Desktop saves can fail with existing VBA](docs/macro-enabled-office.md). |
 | OneNote | [Experimental desktop notebooks](docs/onenote-online.md) synchronize sections and the notebook index over HTTPS. Opt in to folder discovery. The [standalone file API](docs/notes-storage.md) preserves original file bytes. |
 | Browser Notes | Edit [Markdown and plain text](docs/browser-notes.md) with autosave, checklists, saved revisions and merge review. [Find notes](docs/find-notes.md) by text, tag or backlink. |
 | Review and discussion | [Discuss saved content](docs/editor-discussions.md), mention people, assign follow-ups and check the inbox. [Office editor review](docs/review-decisions.md) supports suggestions and revision-specific decisions. |

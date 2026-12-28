@@ -5,19 +5,29 @@ current bytes with the original extension and the Office media type. Supply
 the package bytes through the host's document creation or import flow. The
 blank-document templates create DOCX, XLSX and PPTX.
 
-| Format | Host storage, download and portable recovery | FSSHTTP file-partition and whole-file saves | CellBridge client and browser editing |
+**Desktop saves with VBA can fail even when Office reports success.**
+Keep a local copy. Check a fresh download for the edit before relying on
+the server copy. Office can rewrite project metadata or renumber a VBA
+relationship during an ordinary edit. CellBridge rejects that upload and
+keeps the previous revision.
+
+| Format | Host storage, download and portable recovery | Desktop save with VBA in Windows tests | CellBridge client and browser editing |
 | --- | --- | --- | --- |
-| XLSM | Supported | Existing package and VBA preserved | Supported worksheet cell edits |
-| DOCM | Supported | Existing package and VBA preserved | Download only |
-| PPTM | Supported | Existing package and VBA preserved | Download only |
+| XLSM | Supported | Cell edit rejected | Supported worksheet cell edits |
+| DOCM | Supported | Paragraph edit rejected | Download only |
+| PPTM | Supported | Slide edit rejected on the generated file, accepted on a copy previously saved by PowerPoint | Download only |
 
 On Windows, Word, Excel and PowerPoint saved and reopened their respective
 macro-enabled formats over HTTPS against a PostgreSQL-backed test host.
 The host supplied test identities. Excel also reopened an XLSM workbook
 with a second writer's edit from the browser editor API. These files had
-no VBA project. Offline tests cover preservation of inert project bytes
-and rejection of changed VBA parts. Live coauthoring with an actual VBA
-project remains unverified.
+no VBA project.
+
+The table reports separate HTTPS tests with embedded, unsigned VBA and
+macro execution disabled. Each test checked the server revision and a
+fresh download. The browser editor API and .NET client both saved XLSM
+cell edits with identical VBA bytes. Excel reopened the workbook with the
+browser edit. Live coauthoring with an actual VBA project remains unverified.
 
 ## What survives a save
 
